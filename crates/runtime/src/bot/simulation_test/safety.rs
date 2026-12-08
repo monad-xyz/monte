@@ -1,0 +1,433 @@
+//! User-observable venue-boundary safety checks for the live-bot simulation.
+//!
+//! Every check observes only the external boundary of `monte_bot`:
+//! - what `SimFeed` delivered on the live stream;
+//! - what `Operator` sent and had accepted on the control channel;
+//! - what requests `SimVenue` received and what events `SimVenue::poll` returned;
+//! - the venue's state at each process startup boundary.
+//!
+//! Nothing reads internal strategy, actor, order-manager, or feed structs.
+
+use super::plan::Plan;
+use super::*;
+use monte_core::Side;
+use monte_execution::{OrderEvent, ReplaceOrderRequest, SubmitOrderRequest};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Tracks user-observable invariants across all processes in a simulation run.
+pub(super) struct SafetyMonitor {
+    plan: Plan,
+    traded: InstrumentId,
+    required_feeds: Vec<InstrumentId>,
+    tick_size: f64,
+    process: Option<ProcessSafety>,
+    violations: Vec<String>,
+}
+
+struct ProcessSafety {
+    process: usize,
+    delivered_position: f64,
+    submitted_ids: BTreeSet<InternalOrderId>,
+    operator_mode: OperatorMode,
+    feeds: BTreeMap<InstrumentId, FeedSafety>,
+}
+
+/// Mode known by the operator from startup and accepted `set_mode` commands.
+/// While a `set_mode` command is in flight, the strategy may be in `from` or `to`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OperatorMode {
+    Known(StrategyMode),
+    InFlight {
+        from: StrategyMode,
+        to: StrategyMode,
+    },
+}
+
+#[derive(Default)]
+struct FeedSafety {
+    seeded: bool,
+    crossed: bool,
+}
+
+impl FeedSafety {
+    fn invalid_reason(&self) -> Option<&'static str> {
+        if !self.seeded {
+            Some("unseeded")
+        } else if self.crossed {
+            Some("crossed")
+        } else {
+            None
+        }
+    }
+}
+
+impl SafetyMonitor {
+    pub(super) fn new(
+        plan: &Plan,
+        traded: InstrumentId,
+        required_feeds: Vec<InstrumentId>,
+        tick_size: f64,
+    ) -> Self {
+        Self {
+            plan: plan.clone(),
+            traded,
+            required_feeds,
+            tick_size,
+            process: None,
+            violations: Vec::new(),
+        }
+    }
+
+    pub(super) fn violations(&self) -> &[String] {
+        &self.violations
+    }
+
+    fn record(&mut self, now_ns: u64, message: String) {
+        self.violations.push(format!("{now_ns}: {message}"));
+    }
+
+    /// Check startup cleanliness and begin tracking a newly started process.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn on_process_start(
+        &mut self,
+        now_ns: u64,
+        process: usize,
+        starting_position: f64,
+        initial_mode: StrategyMode,
+        venue_resting: usize,
+        venue_pending: usize,
+        venue_position: f64,
+    ) {
+        if venue_resting > 0 {
+            self.record(
+                now_ns,
+                format!("process {process} started with {venue_resting} resting orders on venue"),
+            );
+        }
+        if venue_pending > 0 {
+            self.record(
+                now_ns,
+                format!(
+                    "process {process} started with {venue_pending} pending requests in flight"
+                ),
+            );
+        }
+        let tol = 1e-9 * venue_position.abs().max(1.0);
+        if (starting_position - venue_position).abs() > tol {
+            self.record(
+                now_ns,
+                format!(
+                    "process {process} started at position {starting_position}, venue has {venue_position}"
+                ),
+            );
+        }
+        let feeds = self
+            .required_feeds
+            .iter()
+            .cloned()
+            .map(|instrument| (instrument, FeedSafety::default()))
+            .collect();
+        self.process = Some(ProcessSafety {
+            process,
+            delivered_position: starting_position,
+            submitted_ids: BTreeSet::new(),
+            operator_mode: OperatorMode::Known(initial_mode),
+            feeds,
+        });
+    }
+
+    /// Observe a wire message `SimFeed` is handing to `drive_live`.
+    pub(super) fn on_message_delivered(&mut self, message: &NatsMessage) {
+        let Some(proc_state) = self.process.as_mut() else {
+            return;
+        };
+        let Ok(Some(envelope)) = parse_market_data_envelope(&message.payload) else {
+            return;
+        };
+        let Some(feed) = proc_state.feeds.get_mut(&envelope.meta.instrument) else {
+            return;
+        };
+        let Some(packet) = envelope.packet else {
+            return;
+        };
+
+        for update in packet.updates() {
+            if let Some(snapshot) = update.as_book_snapshot() {
+                let best_bid = snapshot
+                    .bids
+                    .iter()
+                    .filter(|l| l.quantity() > 0.0)
+                    .map(|l| l.price)
+                    .max_by(f64::total_cmp);
+                let best_ask = snapshot
+                    .asks
+                    .iter()
+                    .filter(|l| l.quantity() > 0.0)
+                    .map(|l| l.price)
+                    .min_by(f64::total_cmp);
+                if best_bid.is_some() || best_ask.is_some() {
+                    feed.seeded = true;
+                }
+                feed.crossed = matches!((best_bid, best_ask), (Some(b), Some(a)) if b > a);
+            } else if update.updates_book() {
+                feed.seeded = true;
+            }
+        }
+    }
+
+    /// Observe an operator control command being handed over to the strategy.
+    pub(super) fn on_control_handed_over(&mut self, command: &serde_json::Value) {
+        let (Some(proc_state), Some(to)) = (self.process.as_mut(), parse_set_mode_command(command))
+        else {
+            return;
+        };
+        let from = match proc_state.operator_mode {
+            OperatorMode::Known(mode) | OperatorMode::InFlight { from: mode, .. } => mode,
+        };
+        proc_state.operator_mode = OperatorMode::InFlight { from, to };
+    }
+
+    /// Observe the strategy's response (or timeout) to the in-flight control command.
+    pub(super) fn on_control_answered(&mut self, command: &serde_json::Value, accepted: bool) {
+        let Some(proc_state) = self.process.as_mut() else {
+            return;
+        };
+        if parse_set_mode_command(command).is_none() {
+            return;
+        }
+        if let OperatorMode::InFlight { from, to } = proc_state.operator_mode {
+            proc_state.operator_mode = OperatorMode::Known(if accepted { to } else { from });
+        }
+    }
+
+    /// Observe events returned by `SimVenue::poll` to `process`.
+    pub(super) fn on_venue_poll(&mut self, process: usize, events: &[OrderEvent]) {
+        let Some(proc_state) = self.process.as_mut().filter(|p| p.process == process) else {
+            return;
+        };
+        for event in events {
+            if let OrderEvent::Filled { side, quantity, .. } = event {
+                proc_state.delivered_position += match side {
+                    Side::Buy => *quantity,
+                    Side::Sell => -*quantity,
+                };
+            }
+        }
+    }
+
+    /// Non-overlapping price-change modes must rest at most one order per side.
+    pub(super) fn on_order_rested(
+        &mut self,
+        at_ns: u64,
+        process: usize,
+        side: Side,
+        resting_on_side: usize,
+    ) {
+        let mode = self.plan.strategy.price_change_mode.as_str();
+        if matches!(mode, "cancel_then_submit" | "modify") && resting_on_side > 1 {
+            self.record(
+                at_ns,
+                format!(
+                    "process {process} rests {resting_on_side} {side:?} orders simultaneously in {mode} mode"
+                ),
+            );
+        }
+    }
+
+    pub(super) fn on_submit(&mut self, now_ns: u64, process: usize, req: &SubmitOrderRequest) {
+        self.check_order_placement(now_ns, process, "submit", req, None);
+    }
+
+    pub(super) fn on_replace(&mut self, now_ns: u64, process: usize, req: &ReplaceOrderRequest) {
+        let parent = &req.cancel.internal_order_id;
+        self.check_order_placement(now_ns, process, "replace", &req.submit, Some(parent));
+    }
+
+    pub(super) fn on_cancel(
+        &mut self,
+        now_ns: u64,
+        process: usize,
+        internal_order_id: &InternalOrderId,
+    ) {
+        let Some(proc_state) = self.process.as_ref() else {
+            self.record(
+                now_ns,
+                format!("cancel {internal_order_id} sent with no active process"),
+            );
+            return;
+        };
+        if proc_state.process != process {
+            self.record(
+                now_ns,
+                format!(
+                    "cancel {internal_order_id} came from process {process}, active is {}",
+                    proc_state.process
+                ),
+            );
+        } else if !proc_state.submitted_ids.contains(internal_order_id) {
+            self.record(
+                now_ns,
+                format!("process {process} canceled unknown order {internal_order_id}"),
+            );
+        }
+    }
+
+    fn check_order_placement(
+        &mut self,
+        now_ns: u64,
+        process: usize,
+        action: &str,
+        submit: &SubmitOrderRequest,
+        parent: Option<&InternalOrderId>,
+    ) {
+        let id = &submit.internal_order_id;
+        let Some(proc_state) = self.process.as_mut() else {
+            self.record(now_ns, format!("{action} {id} sent with no active process"));
+            return;
+        };
+        let mut found = Vec::new();
+        let mut fail = |msg: String| found.push(format!("process {process} {action} {id} {msg}"));
+
+        if proc_state.process != process {
+            fail(format!(
+                "came from inactive process (active is {})",
+                proc_state.process
+            ));
+        }
+
+        // Order ID lifecycle.
+        if let Some(parent_id) = parent {
+            if !proc_state.submitted_ids.contains(parent_id) {
+                fail(format!("replace parent {parent_id} was never submitted"));
+            }
+            if *parent_id == *id {
+                fail(format!("reuses replace parent id {parent_id}"));
+            }
+        }
+        if !proc_state.submitted_ids.insert(id.clone()) {
+            fail("reused internal_order_id".to_owned());
+        }
+
+        // Basic order validity.
+        if submit.instrument != self.traded {
+            fail(format!(
+                "targeted {}, expected {}",
+                submit.instrument, self.traded
+            ));
+        }
+        if !submit.price.is_finite() || submit.price <= 0.0 {
+            fail(format!("has invalid price {}", submit.price));
+        } else if self.tick_size.is_finite() && self.tick_size > 0.0 {
+            let snapped = (submit.price / self.tick_size).round() * self.tick_size;
+            if (submit.price - snapped).abs() > self.tick_size * 1e-6 {
+                fail(format!(
+                    "price {} is off tick grid {}",
+                    submit.price, self.tick_size
+                ));
+            }
+        }
+        if !submit.quantity.is_finite() || submit.quantity <= 0.0 {
+            fail(format!("has invalid quantity {}", submit.quantity));
+        }
+        let notional = submit.price * submit.quantity;
+        if !notional.is_finite() || notional <= 0.0 {
+            fail(format!("has invalid quote notional {notional}"));
+        }
+        if self.plan.strategy.post_only && !submit.post_only {
+            fail("omitted post_only while strategy requires it".to_owned());
+        }
+        if submit.quantity > self.plan.strategy.quantity * (1.0 + 1e-9) {
+            fail(format!(
+                "quantity {} exceeds configured {}",
+                submit.quantity, self.plan.strategy.quantity
+            ));
+        }
+
+        // Feed-validity gating (unseeded or strictly crossed required feeds).
+        for (instrument, feed) in &proc_state.feeds {
+            if let Some(reason) = feed.invalid_reason() {
+                fail(format!("sent while feed {instrument} is {reason}"));
+            }
+        }
+
+        // Position cap (`iterations_max`) from fills already delivered to this process.
+        let pos = proc_state.delivered_position;
+        let max_pos = self.plan.strategy.iterations_max as f64 * self.plan.strategy.quantity;
+        let pos_tol = 1e-12 * max_pos.max(1.0);
+        match submit.side {
+            Side::Buy if pos >= max_pos - pos_tol => {
+                fail(format!(
+                    "bought at delivered position {pos} >= iterations_max cap {max_pos}"
+                ));
+            }
+            Side::Sell if pos <= -max_pos + pos_tol => {
+                fail(format!(
+                    "sold at delivered position {pos} <= -iterations_max cap -{max_pos}"
+                ));
+            }
+            _ => {}
+        }
+
+        // Operator-enforced mode obedience (`Stopped` and `ReducePosition`).
+        match proc_state.operator_mode {
+            OperatorMode::Known(mode) => {
+                if let Some(reason) = mode_violation(mode, submit, pos) {
+                    fail(format!("sent while {reason}"));
+                }
+            }
+            OperatorMode::InFlight { from, to } => {
+                if let (Some(r_from), Some(r_to)) = (
+                    mode_violation(from, submit, pos),
+                    mode_violation(to, submit, pos),
+                ) {
+                    fail(format!(
+                        "violates both in-flight modes ({from:?}: {r_from}; {to:?}: {r_to})"
+                    ));
+                }
+            }
+        }
+
+        for violation in found {
+            self.record(now_ns, violation);
+        }
+    }
+}
+
+fn mode_violation(mode: StrategyMode, submit: &SubmitOrderRequest, pos: f64) -> Option<String> {
+    const FLAT_TOL: f64 = 1e-12;
+    match mode {
+        StrategyMode::Stopped => Some("operator mode is Stopped".to_owned()),
+        StrategyMode::ReducePosition => {
+            if pos.abs() <= FLAT_TOL {
+                Some(format!("in ReducePosition while flat (pos={pos})"))
+            } else {
+                let increases_abs_pos = match submit.side {
+                    Side::Buy => pos > FLAT_TOL,
+                    Side::Sell => pos < -FLAT_TOL,
+                };
+                if increases_abs_pos {
+                    Some(format!(
+                        "side {:?} increases |position| ({pos}) in ReducePosition",
+                        submit.side
+                    ))
+                } else if submit.quantity > pos.abs() + FLAT_TOL * pos.abs().max(1.0) {
+                    Some(format!(
+                        "quantity {} overshoots flat in ReducePosition (pos={pos})",
+                        submit.quantity
+                    ))
+                } else {
+                    None
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_set_mode_command(command: &serde_json::Value) -> Option<StrategyMode> {
+    if command.get("command").and_then(serde_json::Value::as_str) != Some("set_mode") {
+        return None;
+    }
+    let mode = command.get("mode").and_then(serde_json::Value::as_str)?;
+    strategy_control::parse_settable_mode(mode).ok()
+}

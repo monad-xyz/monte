@@ -13,7 +13,8 @@
 
 use super::book_truth::BookTruthOracle;
 use super::feed::{Crashed, SimFeed};
-use super::plan::{Plan, TRADED};
+use super::plan::{Plan, REFERENCE, TICK_SIZE, TRADED};
+use super::safety::SafetyMonitor;
 use super::venue::{Key, SimVenue, Venue};
 use super::*;
 use crate::build_strategy_engine_starting_at;
@@ -42,6 +43,8 @@ pub(super) struct Run {
     pub(super) record: Vec<String>,
     /// Book-truth oracle mismatches recorded after applied packets.
     pub(super) book_truth_violations: Vec<String>,
+    /// User-observable venue-boundary safety violations recorded during the run.
+    pub(super) safety_violations: Vec<String>,
 }
 
 /// A bound on restarts, so a plan that never lets a process start ends.
@@ -51,10 +54,21 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
     let clock = Rc::new(SimulatedClock::install(plan.run.start_ns));
     let ms = |at_ms: u64| plan.run.start_ns + at_ms * 1_000_000;
     let traded = InstrumentId::from(TRADED);
+    let required_feeds = vec![traded.clone(), InstrumentId::from(REFERENCE)];
     let market = Rc::new(market::generate(plan));
     let book_truth = Rc::new(RefCell::new(BookTruthOracle::new(&market)));
-    let venue = Rc::new(RefCell::new(Venue::new(plan, Rc::clone(&market))));
-    let mut feed = SimFeed::new(plan, &market, Rc::clone(&clock));
+    let safety = Rc::new(RefCell::new(SafetyMonitor::new(
+        plan,
+        traded.clone(),
+        required_feeds,
+        TICK_SIZE,
+    )));
+    let venue = Rc::new(RefCell::new(Venue::new(
+        plan,
+        Rc::clone(&market),
+        Rc::clone(&safety),
+    )));
+    let mut feed = SimFeed::new(plan, &market, Rc::clone(&clock), Rc::clone(&safety));
     let mut crashes = plan.crashes_at_ms.iter().map(|at_ms| ms(*at_ms)).peekable();
     let restart_delay_ns = plan.restart.delay_ms * 1_000_000;
     let mut record = Vec::new();
@@ -154,6 +168,23 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
         while crashes.next_if(|at_ns| *at_ns < ready_ns).is_some() {}
         feed.crash_ns = crashes.next();
 
+        let initial_mode = match process {
+            0 => StrategyMode::Normal,
+            _ => StrategyMode::Stopped,
+        };
+        {
+            let venue_ref = venue.borrow();
+            safety.borrow_mut().on_process_start(
+                ready_ns,
+                process,
+                position,
+                initial_mode,
+                venue_ref.resting_count(),
+                venue_ref.pending_requests(),
+                venue_ref.position,
+            );
+        }
+
         let engine = build_strategy_engine_starting_at(
             config,
             &SignalRegistry::with_builtins(),
@@ -166,7 +197,12 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
         let sink = RuntimePostTradeSink::disconnected();
         let runner = StrategyRunner::new(
             engine,
-            SimVenue::new(Rc::clone(&venue), Rc::clone(&book_truth), process),
+            SimVenue::new(
+                Rc::clone(&venue),
+                Rc::clone(&book_truth),
+                Rc::clone(&safety),
+                process,
+            ),
             sink,
         );
         let mut runtime = LiveRuntime::new(
@@ -176,10 +212,7 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
         )
         .expect("the live runtime builds");
         book_truth.borrow_mut().begin_process(process);
-        runtime.apply_initial_mode(Some(match process {
-            0 => StrategyMode::Normal,
-            _ => StrategyMode::Stopped,
-        }));
+        runtime.apply_initial_mode(Some(initial_mode));
         let settings = ShadowLiveSettings {
             // Without a disconnect, a process ends after the last message.
             max_messages: plan
@@ -190,12 +223,7 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
             ..ShadowLiveSettings::default()
         };
         record.push(format!(
-            "{ready_ns} process {process} runs: mode {:?}, crash {}, operator resume {}, {} left",
-            if process == 0 {
-                StrategyMode::Normal
-            } else {
-                StrategyMode::Stopped
-            },
+            "{ready_ns} process {process} runs: mode {initial_mode:?}, crash {}, operator resume {}, {} left",
             feed.crash_ns
                 .map_or("none".to_owned(), |at_ns| format!("at {}", seconds(at_ns))),
             resume_ns.map_or("none".to_owned(), |at_ns| format!("at {}", seconds(at_ns))),
@@ -261,6 +289,7 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
         count(venue.fills, "fill")
     ));
     let book_truth_violations = book_truth.borrow().violations().to_vec();
+    let safety_violations = safety.borrow().violations().to_vec();
     Run {
         strategy_position,
         venue_position: venue.position - venue.unreported_quantity(process),
@@ -270,6 +299,7 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
         simulated_ns: clock.now_ns() - plan.run.start_ns,
         record,
         book_truth_violations,
+        safety_violations,
     }
 }
 

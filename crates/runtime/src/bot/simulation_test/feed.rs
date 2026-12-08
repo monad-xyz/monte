@@ -11,6 +11,7 @@
 use super::market::{MarketEvent, MarketEventKind};
 use super::plan::Plan;
 use super::rng::Rng;
+use super::safety::SafetyMonitor;
 use super::*;
 use monte_core::clock::SimulatedClock;
 use monte_engine::{BookSnapshot, MarketDataUpdate};
@@ -18,6 +19,7 @@ use monte_feed::{FeedBookLevel, TradeUpdate};
 use monte_market_data::live_publish::{
     LiveEnvelopeMeta, encode_envelope_payload, live_updates_from_market_data_updates,
 };
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
@@ -31,6 +33,7 @@ pub(super) struct SimFeed {
     cursor: usize,
     disconnect_ns: Option<u64>,
     clock: Rc<SimulatedClock>,
+    safety: Rc<RefCell<SafetyMonitor>>,
     /// When the current process dies, if it does.
     pub(super) crash_ns: Option<u64>,
     pub(super) operator: Operator,
@@ -39,7 +42,12 @@ pub(super) struct SimFeed {
 }
 
 impl SimFeed {
-    pub(super) fn new(plan: &Plan, market: &[MarketEvent], clock: Rc<SimulatedClock>) -> Self {
+    pub(super) fn new(
+        plan: &Plan,
+        market: &[MarketEvent],
+        clock: Rc<SimulatedClock>,
+        safety: Rc<RefCell<SafetyMonitor>>,
+    ) -> Self {
         let disconnect_ns = plan
             .feed
             .disconnect_at_ms
@@ -59,8 +67,9 @@ impl SimFeed {
             cursor: 0,
             disconnect_ns,
             clock,
+            safety: Rc::clone(&safety),
             crash_ns: None,
-            operator: Operator::new(plan),
+            operator: Operator::new(plan, safety),
             log,
         }
     }
@@ -128,7 +137,9 @@ impl LiveFeed for SimFeed {
             self.clock.advance_to(at_ns);
             self.operator.hand_over(at_ns);
             self.cursor += 1;
-            return Ok(LiveRead::Message(self.messages[self.cursor - 1].1.clone()));
+            let message = self.messages[self.cursor - 1].1.clone();
+            self.safety.borrow_mut().on_message_delivered(&message);
+            return Ok(LiveRead::Message(message));
         }
         if let Some(at_ns) = self.disconnect_ns.filter(|at_ns| *at_ns <= deadline) {
             self.clock.advance_to(at_ns);
@@ -303,12 +314,13 @@ pub(super) struct Operator {
         serde_json::Value,
         Receiver<strategy_control::StrategyControlResponse>,
     )>,
+    safety: Rc<RefCell<SafetyMonitor>>,
     /// Each command and its answer, for the run record.
     pub(super) log: Vec<String>,
 }
 
 impl Operator {
-    fn new(plan: &Plan) -> Self {
+    fn new(plan: &Plan, safety: Rc<RefCell<SafetyMonitor>>) -> Self {
         Self {
             sender: None,
             waiting: plan
@@ -320,6 +332,7 @@ impl Operator {
                 })
                 .collect(),
             in_flight: None,
+            safety,
             log: Vec::new(),
         }
     }
@@ -330,11 +343,17 @@ impl Operator {
         let Some((handed_ns, command, response_rx)) = &self.in_flight else {
             return;
         };
-        let answer = match response_rx.try_recv() {
-            Ok(response) => format!("accepted={} {}", response.accepted, response.message),
+        let (accepted, answer) = match response_rx.try_recv() {
+            Ok(response) => (
+                response.accepted,
+                format!("accepted={} {}", response.accepted, response.message),
+            ),
             Err(TryRecvError::Empty) if now < handed_ns + RESPONSE_TIMEOUT_NS => return,
-            Err(_) => "timed out".to_owned(),
+            Err(_) => (false, "timed out".to_owned()),
         };
+        self.safety
+            .borrow_mut()
+            .on_control_answered(command, accepted);
         self.log.push(format!(
             "{handed_ns} control {command} answered at {now}: {answer}"
         ));
@@ -370,6 +389,7 @@ impl Operator {
                     .push(format!("{now} control {command} refused: queue full"));
                 continue;
             }
+            self.safety.borrow_mut().on_control_handed_over(&command);
             self.in_flight = Some((now, command, response_rx));
         }
     }

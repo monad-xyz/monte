@@ -529,7 +529,7 @@ fn connect_publisher(nats_addr: &str) -> Option<NatsClient> {
     }
 }
 
-fn parse_settable_mode(value: &str) -> Result<StrategyMode, String> {
+pub(super) fn parse_settable_mode(value: &str) -> Result<StrategyMode, String> {
     match normalized_token(value).as_str() {
         "normal" => Ok(StrategyMode::Normal),
         "reduceposition" | "reduce_position" => Ok(StrategyMode::ReducePosition),

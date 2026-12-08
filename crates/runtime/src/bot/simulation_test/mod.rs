@@ -54,6 +54,7 @@ mod feed;
 mod market;
 mod plan;
 mod rng;
+mod safety;
 mod venue;
 mod world;
 
@@ -227,19 +228,24 @@ fn check(plan: &Plan, determinism: bool) -> Result<(), String> {
     if run.resting > 0 {
         problems.push(format!("{} orders rest after shutdown", run.resting));
     }
-    let mut check_books = |label: &str, violations: &[String]| {
-        if !violations.is_empty() {
-            let preview = violations[..violations.len().min(5)].join(", ");
-            problems.push(format!(
-                "{label}: {} book-truth violation(s): {preview}",
-                violations.len()
-            ));
+    let mut check_violations = |label: &str, run: &world::Run| {
+        for (kind, violations) in [
+            ("book-truth", &run.book_truth_violations),
+            ("safety", &run.safety_violations),
+        ] {
+            if !violations.is_empty() {
+                let preview = violations[..violations.len().min(5)].join(", ");
+                problems.push(format!(
+                    "{label}: {} {kind} violation(s): {preview}",
+                    violations.len()
+                ));
+            }
         }
     };
-    check_books("first run", &run.book_truth_violations);
+    check_violations("first run", &run);
     if determinism {
         let again = world::run(plan, &config);
-        check_books("replay", &again.book_truth_violations);
+        check_violations("replay", &again);
         if let Some(line) = (0..run.record.len().max(again.record.len()))
             .find(|line| run.record.get(*line) != again.record.get(*line))
         {

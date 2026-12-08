@@ -25,6 +25,7 @@ use super::book_truth::BookTruthOracle;
 use super::market::{MarketEvent, MarketEventKind};
 use super::plan::{Plan, TRADED, VenuePlan};
 use super::rng::Rng;
+use super::safety::SafetyMonitor;
 use super::*;
 use monte_core::{Side, TimeInForce};
 use monte_execution::{FillLiquidity, RejectReason, ReplaceOrderRequest};
@@ -54,6 +55,7 @@ struct Resting {
 pub(super) struct Venue {
     traded: &'static str,
     plan: VenuePlan,
+    safety: Rc<RefCell<SafetyMonitor>>,
     latency_rng: Rng,
     report_rng: Rng,
     reject_rng: Rng,
@@ -82,11 +84,16 @@ pub(super) struct Venue {
 }
 
 impl Venue {
-    pub(super) fn new(plan: &Plan, market: Rc<Vec<MarketEvent>>) -> Self {
+    pub(super) fn new(
+        plan: &Plan,
+        market: Rc<Vec<MarketEvent>>,
+        safety: Rc<RefCell<SafetyMonitor>>,
+    ) -> Self {
         let rng = |name: &str| Rng::new(plan.seed, &format!("venue:{name}"));
         Self {
             traded: TRADED,
             plan: plan.venue.clone(),
+            safety,
             latency_rng: rng("latency"),
             report_rng: rng("report"),
             reject_rng: rng("reject"),
@@ -426,6 +433,14 @@ impl Venue {
                 sequence: self.sequence,
             },
         );
+        let resting_on_side = self
+            .resting
+            .values()
+            .filter(|order| order.side == submit.side)
+            .count();
+        self.safety
+            .borrow_mut()
+            .on_order_rested(at_ns, process, submit.side, resting_on_side);
     }
 
     fn apply_cancel(&mut self, at_ns: u64, key: Key) {
@@ -561,6 +576,7 @@ fn signed(side: Side, quantity: f64) -> f64 {
 pub(super) struct SimVenue {
     venue: Rc<RefCell<Venue>>,
     book_truth: Rc<RefCell<BookTruthOracle>>,
+    safety: Rc<RefCell<SafetyMonitor>>,
     process: usize,
 }
 
@@ -568,11 +584,13 @@ impl SimVenue {
     pub(super) fn new(
         venue: Rc<RefCell<Venue>>,
         book_truth: Rc<RefCell<BookTruthOracle>>,
+        safety: Rc<RefCell<SafetyMonitor>>,
         process: usize,
     ) -> Self {
         Self {
             venue,
             book_truth,
+            safety,
             process,
         }
     }
@@ -580,6 +598,10 @@ impl SimVenue {
 
 impl ExecutionVenue for SimVenue {
     fn submit(&mut self, request: SubmitOrderRequest) -> Result<(), ExecutionError> {
+        let now = Venue::now_ns();
+        self.safety
+            .borrow_mut()
+            .on_submit(now, self.process, &request);
         self.venue
             .borrow_mut()
             .send(self.process, Request::Submit(request));
@@ -587,6 +609,10 @@ impl ExecutionVenue for SimVenue {
     }
 
     fn cancel(&mut self, request: CancelOrderRequest) -> Result<(), ExecutionError> {
+        let now = Venue::now_ns();
+        self.safety
+            .borrow_mut()
+            .on_cancel(now, self.process, &request.internal_order_id);
         self.venue
             .borrow_mut()
             .send(self.process, Request::Cancel(request.internal_order_id));
@@ -594,6 +620,10 @@ impl ExecutionVenue for SimVenue {
     }
 
     fn replace(&mut self, request: ReplaceOrderRequest) -> Result<(), ExecutionError> {
+        let now = Venue::now_ns();
+        self.safety
+            .borrow_mut()
+            .on_replace(now, self.process, &request);
         self.venue
             .borrow_mut()
             .send(self.process, Request::Replace(request));
@@ -601,7 +631,11 @@ impl ExecutionVenue for SimVenue {
     }
 
     fn poll(&mut self) -> Vec<OrderEvent> {
-        self.venue.borrow_mut().poll(self.process)
+        let events = self.venue.borrow_mut().poll(self.process);
+        self.safety
+            .borrow_mut()
+            .on_venue_poll(self.process, &events);
+        events
     }
 }
 
