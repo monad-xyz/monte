@@ -193,6 +193,16 @@ impl SafetyMonitor {
                 feed.crossed = matches!((best_bid, best_ask), (Some(b), Some(a)) if b > a);
             } else if update.updates_book() {
                 feed.seeded = true;
+                // Incremental deltas and order updates can uncross an earlier
+                // crossed snapshot without sending another full snapshot.
+                feed.crossed = false;
+            } else if update.as_trade_update().is_some() {
+                let exchange = SourceExchange::from_instrument(&envelope.meta.instrument);
+                // A leading trade or order-by-order trade removes crossed
+                // levels/orders and can uncross an earlier crossed snapshot.
+                if exchange.trades_lead_the_book() || exchange.is_order_by_order() {
+                    feed.crossed = false;
+                }
             }
         }
     }

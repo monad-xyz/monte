@@ -2,7 +2,7 @@
 //! and can jump, and each instrument's public book and trades around it. Decided by the
 //! plan alone, before the run starts, so the strategy cannot change it.
 
-use super::plan::{BookPlan, Plan, REFERENCE, TICK_SIZE, TRADED};
+use super::plan::{BookPlan, Plan, TICK_SIZE};
 use super::rng::Rng;
 use monte_core::Side;
 
@@ -28,7 +28,7 @@ pub(super) enum MarketEventKind {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct MarketEvent {
     pub(super) at_ns: u64,
-    pub(super) instrument: &'static str,
+    pub(super) instrument: String,
     pub(super) kind: MarketEventKind,
 }
 
@@ -37,9 +37,13 @@ pub(super) fn generate(plan: &Plan) -> Vec<MarketEvent> {
     let mut walk = Rng::new(plan.seed, "market:walk");
     let mut timing = Rng::new(plan.seed, "market:timing");
     let mut books = [
-        (TRADED, &market.traded, Rng::new(plan.seed, "market:traded")),
         (
-            REFERENCE,
+            market.traded_instrument.as_str(),
+            &market.traded,
+            Rng::new(plan.seed, "market:traded"),
+        ),
+        (
+            market.reference_instrument.as_str(),
             &market.reference,
             Rng::new(plan.seed, "market:reference"),
         ),
@@ -83,13 +87,13 @@ pub(super) fn generate(plan: &Plan) -> Vec<MarketEvent> {
             });
             events.push(MarketEvent {
                 at_ns,
-                instrument,
+                instrument: (*instrument).to_owned(),
                 kind: MarketEventKind::Book(book),
             });
             if let Some(kind) = trade {
                 events.push(MarketEvent {
                     at_ns,
-                    instrument,
+                    instrument: (*instrument).to_owned(),
                     kind,
                 });
             }
