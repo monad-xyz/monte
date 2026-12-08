@@ -11,12 +11,13 @@
 //! (`monte_venues::resting_at_startup`), reads the account's position,
 //! and starts from it, `Stopped` until an operator resumes it.
 
+use super::book_truth::BookTruthOracle;
 use super::feed::{Crashed, SimFeed};
 use super::plan::{Plan, TRADED};
 use super::venue::{Key, SimVenue, Venue};
 use super::*;
-use monte_core::clock::SimulatedClock;
 use crate::build_strategy_engine_starting_at;
+use monte_core::clock::SimulatedClock;
 use monte_venues::resting_at_startup::{
     RestingAtStartup, RestingOrders, cancel_resting_at_startup,
 };
@@ -39,6 +40,8 @@ pub(super) struct Run {
     /// Everything that happened, each line stamped with when, in time
     /// order: a form two runs of the same plan must agree on.
     pub(super) record: Vec<String>,
+    /// Book-truth oracle mismatches recorded after applied packets.
+    pub(super) book_truth_violations: Vec<String>,
 }
 
 /// A bound on restarts, so a plan that never lets a process start ends.
@@ -49,6 +52,7 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
     let ms = |at_ms: u64| plan.run.start_ns + at_ms * 1_000_000;
     let traded = InstrumentId::from(TRADED);
     let market = Rc::new(market::generate(plan));
+    let book_truth = Rc::new(RefCell::new(BookTruthOracle::new(&market)));
     let venue = Rc::new(RefCell::new(Venue::new(plan, Rc::clone(&market))));
     let mut feed = SimFeed::new(plan, &market, Rc::clone(&clock));
     let mut crashes = plan.crashes_at_ms.iter().map(|at_ms| ms(*at_ms)).peekable();
@@ -160,13 +164,18 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
         )
         .expect("the plan's strategy builds");
         let sink = RuntimePostTradeSink::disconnected();
-        let runner = StrategyRunner::new(engine, SimVenue::new(Rc::clone(&venue), process), sink);
+        let runner = StrategyRunner::new(
+            engine,
+            SimVenue::new(Rc::clone(&venue), Rc::clone(&book_truth), process),
+            sink,
+        );
         let mut runtime = LiveRuntime::new(
             runner,
             config,
             Duration::from_millis(plan.run.shutdown_grace_ms),
         )
         .expect("the live runtime builds");
+        book_truth.borrow_mut().begin_process(process);
         runtime.apply_initial_mode(Some(match process {
             0 => StrategyMode::Normal,
             _ => StrategyMode::Stopped,
@@ -195,6 +204,9 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drive_live(&mut runtime, &mut feed, &comms, &settings, "simulation")
         }));
+        book_truth
+            .borrow_mut()
+            .flush_pending(&runtime.runner.engine.market_data);
         let outcome = match result {
             Err(payload) if payload.is::<Crashed>() => {
                 let venue = venue.borrow();
@@ -251,6 +263,7 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
         venue.position,
         count(venue.fills, "fill")
     ));
+    let book_truth_violations = book_truth.borrow().violations().to_vec();
     Run {
         strategy_position,
         venue_position: venue.position - venue.unreported_quantity(process),
@@ -259,6 +272,7 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
         fills: venue.fills,
         simulated_ns: clock.now_ns() - plan.run.start_ns,
         record,
+        book_truth_violations,
     }
 }
 

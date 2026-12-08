@@ -10,10 +10,12 @@
 //! sockets, or environment variables. The clock is the thread's, so a
 //! sweep runs its seeds on several threads at once.
 //!
-//! The venue is the source of truth, and every run is checked against it:
+//! The venue and market are the sources of truth, and every run is checked
+//! against them:
 //! - the strategy's position is the account's, less fills still on their
 //!   way to it;
-//! - after the last process shuts down, nothing rests at the venue.
+//! - after the last process shuts down, nothing rests at the venue;
+//! - after every packet, every valid feed matches the market's true public book.
 //!
 //! It runs only when asked, so `cargo test` and CI skip it. Set exactly one
 //! of `SEED`, `SEEDS` or `PLAN`.
@@ -47,6 +49,7 @@
 
 use super::*;
 
+mod book_truth;
 mod feed;
 mod market;
 mod plan;
@@ -215,6 +218,14 @@ fn check(plan: &Plan, determinism: bool) -> Result<(), String> {
     }
     if run.resting > 0 {
         problems.push(format!("{} orders rest after shutdown", run.resting));
+    }
+    if !run.book_truth_violations.is_empty() {
+        let preview =
+            run.book_truth_violations[..run.book_truth_violations.len().min(5)].join(", ");
+        problems.push(format!(
+            "{} book-truth violation(s): {preview}",
+            run.book_truth_violations.len()
+        ));
     }
     if determinism {
         let again = world::run(plan, &config);

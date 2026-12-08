@@ -21,6 +21,7 @@
 //! a new process numbers its orders from 1 again, and tells each process
 //! only of its own.
 
+use super::book_truth::BookTruthOracle;
 use super::market::{MarketEvent, MarketEventKind};
 use super::plan::{Plan, TRADED, VenuePlan};
 use super::rng::Rng;
@@ -559,12 +560,21 @@ fn signed(side: Side, quantity: f64) -> f64 {
 /// One process's view of the venue.
 pub(super) struct SimVenue {
     venue: Rc<RefCell<Venue>>,
+    book_truth: Rc<RefCell<BookTruthOracle>>,
     process: usize,
 }
 
 impl SimVenue {
-    pub(super) fn new(venue: Rc<RefCell<Venue>>, process: usize) -> Self {
-        Self { venue, process }
+    pub(super) fn new(
+        venue: Rc<RefCell<Venue>>,
+        book_truth: Rc<RefCell<BookTruthOracle>>,
+        process: usize,
+    ) -> Self {
+        Self {
+            venue,
+            book_truth,
+            process,
+        }
     }
 }
 
@@ -605,9 +615,14 @@ impl LiveVenue for SimVenue {
     }
 
     fn on_market_data_packet(
-        _runner: &mut LiveRunner<Self>,
-        _packet: &MarketDataPacket,
+        runner: &mut LiveRunner<Self>,
+        packet: &MarketDataPacket,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, CliError> {
+        runner
+            .venue
+            .book_truth
+            .borrow_mut()
+            .before_packet(&runner.engine.market_data, packet);
         Ok(Vec::new())
     }
 }
