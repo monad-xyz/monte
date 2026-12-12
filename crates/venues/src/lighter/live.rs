@@ -3,10 +3,11 @@
 //! Startup checks that the configured instrument and tick fit the market's
 //! definition, that the venue holds this API key's public key, reads the
 //! key's transaction nonce, cancels the orders the account already rests on
-//! the market (see [`crate::resting_at_startup`]), and reads the account's
-//! position. It then opens the websocket and subscribes to the account's
-//! orders on the market (`account_orders`), its trades (`account_all_trades`),
-//! and its transactions' outcomes (`account_tx`).
+//! the market (see [`crate::resting_at_startup`]), reads the account's
+//! position, and reads recent trades to seed `seen_trades`. It then opens the
+//! websocket and subscribes to the account's orders on the market
+//! (`account_orders`), its trades (`account_all_trades`), and its
+//! transactions' outcomes (`account_tx`).
 //!
 //! From then on, the worker signs the strategy's requests into batches (see
 //! [`super::orders`]) and sends them over the WebSocket (`jsonapi/sendtx`,

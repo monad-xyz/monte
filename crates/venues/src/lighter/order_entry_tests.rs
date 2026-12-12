@@ -2049,14 +2049,24 @@ fn trades_since_excludes_trades_older_than_since_ms_on_the_final_page() {
     let page1: Vec<Value> = (0..100i64)
         .map(|i| trade_json_at(1000 - i, 10, 700, Side::Buy, "10.0", true, since_ms + 500 - i as u64))
         .collect();
-    // Page 2: two trades >= since_ms (including exact boundary) and two older
-    // trades < since_ms, plus a next_cursor that must not be followed.
-    let page2 = vec![
+    // Page 2: full page (100 trades) with two trades >= since_ms (including
+    // exact boundary) and 98 older trades < since_ms, plus a next_cursor that
+    // must not be followed (proving `reached` stops pagination).
+    let mut page2 = vec![
         trade_json_at(50, 10, 700, Side::Buy, "10.0", true, since_ms + 10),
         trade_json_at(49, 10, 700, Side::Buy, "10.0", true, since_ms),
-        trade_json_at(48, 9, 699, Side::Buy, "10.0", true, since_ms - 1),
-        trade_json_at(47, 8, 698, Side::Buy, "10.0", true, since_ms - 60_000),
     ];
+    for i in 0..98i64 {
+        page2.push(trade_json_at(
+            48 - i,
+            9,
+            699,
+            Side::Buy,
+            "10.0",
+            true,
+            since_ms - 1 - i as u64,
+        ));
+    }
     api.replies(
         "trades",
         vec![
@@ -2074,6 +2084,13 @@ fn trades_since_excludes_trades_older_than_since_ms_on_the_final_page() {
     let fetched = rt
         .block_on(rest.trades_since(MARKET, since_ms, "test-auth"))
         .unwrap();
+    let req1 = api.expect("trades");
+    assert!(!req1.fields.contains_key("cursor"));
+    let req2 = api.expect("trades");
+    assert_eq!(
+        req2.fields.get("cursor").map(String::as_str),
+        Some("cursor-2")
+    );
     assert_eq!(fetched.len(), 102);
     assert!(
         fetched
@@ -2088,7 +2105,7 @@ fn trades_since_excludes_trades_older_than_since_ms_on_the_final_page() {
     assert!(ids.contains(&50));
     assert!(ids.contains(&49));
     assert!(!ids.contains(&48));
-    assert!(!ids.contains(&47));
+    assert!(!ids.contains(&-49));
 
     // Single page containing only older trades returns an empty vec.
     api.reply(
@@ -2152,19 +2169,12 @@ fn reconnect_recovery_ignores_older_prior_run_trades_on_same_page() {
 fn reconnect_recovery_ignores_recent_prior_run_trade_within_lookback_window() {
     let socket = MockSocket::start();
     let api = MockApi::start();
-    let now_ms = now_timestamp_ns() / 1_000_000;
-    let prior_trade = trade_json_at(
-        98,
-        42,
-        640,
-        Side::Sell,
-        "500.0",
-        true,
-        now_ms.saturating_sub(1_000),
-    );
+    let startup_ms = now_timestamp_ns() / 1_000_000;
+    let prior_trade = trade_json_at(98, 42, 640, Side::Sell, "500.0", true, startup_ms);
     // Startup reads recent trades and seeds `seen_trades` with trade 98.
     api.reply("trades", json!({"code": 200, "trades": [prior_trade.clone()]}));
     let (mut venue, index) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(2));
+    let recovery_now_ms = now_timestamp_ns() / 1_000_000;
     api.reply("nextNonce", json!({"code": 200, "nonce": 41}));
     api.reply(
         "accountInactiveOrders",
@@ -2176,8 +2186,8 @@ fn reconnect_recovery_ignores_recent_prior_run_trade_within_lookback_window() {
     api.reply(
         "trades",
         json!({"code": 200, "trades": [
-            trade_json_at(2, index, 700, Side::Buy, "500.0", true, now_ms),
-            trade_json_at(1, index, 700, Side::Buy, "1000.0", true, now_ms),
+            trade_json_at(2, index, 700, Side::Buy, "500.0", true, recovery_now_ms),
+            trade_json_at(1, index, 700, Side::Buy, "1000.0", true, recovery_now_ms),
             prior_trade,
         ]}),
     );
@@ -2190,6 +2200,63 @@ fn reconnect_recovery_ignores_recent_prior_run_trade_within_lookback_window() {
         "{events:?}"
     );
     assert!(venue.check_health().is_ok());
+}
+
+/// `seed_seen_trades` records trade IDs for this market so prior-run trades
+/// (including non-ordinary trades like liquidations, deleverages, or
+/// self-trades) are skipped without mutating position, while unseeded foreign
+/// trades on this market remain fatal and other-market/malformed entries are
+/// ignored.
+#[test]
+fn seed_seen_trades_skips_seeded_prior_run_trades_and_keeps_unseeded_fatal() {
+    let mut orders = orders();
+    let prior_ordinary = trade_json(501, 42, 600, Side::Sell, "100.0", true);
+    let mut prior_liquidation = trade_json(502, 43, 601, Side::Buy, "100.0", false);
+    prior_liquidation["type"] = json!("liquidation");
+    let mut prior_deleverage = trade_json(503, 44, 602, Side::Sell, "100.0", true);
+    prior_deleverage["type"] = json!("deleverage");
+    let mut prior_self_trade = trade_json(504, 45, 603, Side::Buy, "100.0", true);
+    prior_self_trade["bid_account_id"] = json!(ACCOUNT);
+    prior_self_trade["ask_account_id"] = json!(ACCOUNT);
+    let mut other_market = trade_json(505, 46, 604, Side::Buy, "100.0", true);
+    other_market["market_id"] = json!(MARKET + 1);
+    let missing_id = json!({"market_id": MARKET, "type": "trade"});
+
+    orders.seed_seen_trades(&[
+        prior_ordinary.clone(),
+        prior_liquidation.clone(),
+        prior_deleverage.clone(),
+        prior_self_trade.clone(),
+        other_market,
+        missing_id,
+    ]);
+
+    // All seeded prior-run trades on this market are skipped with no events
+    // and no position change.
+    let events = orders
+        .apply_trades(
+            &[
+                prior_ordinary,
+                prior_liquidation,
+                prior_deleverage,
+                prior_self_trade,
+            ],
+            NOW,
+        )
+        .unwrap();
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(orders.position(), 0);
+
+    // Trade ID 505 was on another market when seeded, so an unseeded trade with
+    // ID 505 on this market is still fatal.
+    let unseeded_same_id = trade_json(505, 46, 604, Side::Buy, "100.0", true);
+    let err = orders.apply_trades(&[unseeded_same_id], NOW).unwrap_err();
+    assert!(err.message().contains("did not place"), "{err}");
+
+    // Any brand-new foreign trade on this market is still fatal.
+    let new_foreign = trade_json(506, 47, 605, Side::Buy, "100.0", true);
+    let err = orders.apply_trades(&[new_foreign], NOW).unwrap_err();
+    assert!(err.message().contains("did not place"), "{err}");
 }
 
 /// A server's websocket ping is answered with a pong carrying its payload.
