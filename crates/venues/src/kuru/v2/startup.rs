@@ -290,6 +290,16 @@ pub struct OccupiedSlot {
     pub order_id: u64,
 }
 
+/// One reconciliation read: every occupied slot and the AccountCore base
+/// balance (free + reserved), all from the single block Multicall3 reports.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReconcileObservation {
+    /// Block the Multicall3 `aggregate` call executed at.
+    pub block_number: u64,
+    pub occupied: Vec<OccupiedSlot>,
+    pub base_balance: f64,
+}
+
 /// Per-call HTTP timeout for reconciliation RPC calls.
 const RECONCILE_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Overall wall-clock budget for one reconciliation pass (65 calls), bounding
@@ -405,14 +415,14 @@ impl Kuru2ReconcileReader {
 
     /// Read all 62 slots and the AccountCore base balance (free + reserved)
     /// atomically at one block via Multicall3 `aggregate`.
-    pub fn read_state(&self) -> Result<(Vec<OccupiedSlot>, f64), ExecutionError> {
+    pub fn read_state(&self) -> Result<ReconcileObservation, ExecutionError> {
         self.read_state_with_deadline(Instant::now() + RECONCILE_PASS_TIMEOUT)
     }
 
     fn read_state_with_deadline(
         &self,
         deadline: Instant,
-    ) -> Result<(Vec<OccupiedSlot>, f64), ExecutionError> {
+    ) -> Result<ReconcileObservation, ExecutionError> {
         if Instant::now() >= deadline {
             return Err(ExecutionError::new(
                 "KURU2 reconciliation pass timed out before multicall",
@@ -422,40 +432,52 @@ impl Kuru2ReconcileReader {
             .rpc
             .eth_call(MULTICALL3_ADDRESS, &self.multicall_calldata)
             .map_err(|error| ExecutionError::new(error.to_string()))?;
-        let (_block_number, results) =
-            decode_aggregate(&raw).map_err(|error| ExecutionError::new(error.to_string()))?;
-        let slot_count = usize::from(slots::MAX_SLOTS);
-        if results.len() != slot_count + 2 {
-            return Err(ExecutionError::new(format!(
-                "KURU2 reconciliation multicall returned {} results, expected {}",
-                results.len(),
-                slot_count + 2
-            )));
-        }
-
-        let mut occupied = Vec::new();
-        for (idx, data) in results[..slot_count].iter().enumerate() {
-            let order_id = data
-                .get(..32)
-                .and_then(word_to_u64)
-                .ok_or_else(|| ExecutionError::new("KURU2 getOrderId is missing or too large"))?;
-            if order_id != 0 {
-                occupied.push(OccupiedSlot {
-                    slot: idx as u8,
-                    order_id,
-                });
-            }
-        }
-        let free_word = results[slot_count]
-            .get(..32)
-            .ok_or_else(|| ExecutionError::new("KURU2 getBalance returned fewer than 32 bytes"))?;
-        let reserved_word = results[slot_count + 1].get(..32).ok_or_else(|| {
-            ExecutionError::new("KURU2 getSpotReservedBalance returned fewer than 32 bytes")
-        })?;
-        let total = BigUint::from_bytes_be(free_word) + BigUint::from_bytes_be(reserved_word);
-        let base_balance = biguint_to_f64(&total, self.base_decimals)?;
-        Ok((occupied, base_balance))
+        decode_reconcile_observation(&raw, self.base_decimals)
     }
+}
+
+/// Decode the `aggregate` return of [`Kuru2ReconcileReader`]'s Multicall3
+/// call: 62 `getOrderId` words, then `getBalance` and `getSpotReservedBalance`.
+pub fn decode_reconcile_observation(
+    raw: &[u8],
+    base_decimals: u32,
+) -> Result<ReconcileObservation, ExecutionError> {
+    let (block_number, results) =
+        decode_aggregate(raw).map_err(|error| ExecutionError::new(error.to_string()))?;
+    let slot_count = usize::from(slots::MAX_SLOTS);
+    if results.len() != slot_count + 2 {
+        return Err(ExecutionError::new(format!(
+            "KURU2 reconciliation multicall returned {} results, expected {}",
+            results.len(),
+            slot_count + 2
+        )));
+    }
+
+    let mut occupied = Vec::new();
+    for (idx, data) in results[..slot_count].iter().enumerate() {
+        let order_id = data
+            .get(..32)
+            .and_then(word_to_u64)
+            .ok_or_else(|| ExecutionError::new("KURU2 getOrderId is missing or too large"))?;
+        if order_id != 0 {
+            occupied.push(OccupiedSlot {
+                slot: idx as u8,
+                order_id,
+            });
+        }
+    }
+    let free_word = results[slot_count]
+        .get(..32)
+        .ok_or_else(|| ExecutionError::new("KURU2 getBalance returned fewer than 32 bytes"))?;
+    let reserved_word = results[slot_count + 1].get(..32).ok_or_else(|| {
+        ExecutionError::new("KURU2 getSpotReservedBalance returned fewer than 32 bytes")
+    })?;
+    let total = BigUint::from_bytes_be(free_word) + BigUint::from_bytes_be(reserved_word);
+    Ok(ReconcileObservation {
+        block_number,
+        occupied,
+        base_balance: biguint_to_f64(&total, base_decimals)?,
+    })
 }
 
 fn read_contract_address(
@@ -813,9 +835,10 @@ mod tests {
         let (url, server) = mock_rpc(script);
         let reader = Kuru2ReconcileReader::new(url, MARKET, 7, 143, 6).unwrap();
 
-        let (occupied, base_balance) = reader.read_state().unwrap();
+        let observation = reader.read_state().unwrap();
+        assert_eq!(observation.block_number, 0x123);
         assert_eq!(
-            occupied,
+            observation.occupied,
             vec![
                 OccupiedSlot {
                     slot: 2,
@@ -827,6 +850,7 @@ mod tests {
                 },
             ]
         );
+        let base_balance = observation.base_balance;
         assert!((base_balance - 10.0).abs() < 1e-12, "got {base_balance}");
         let params = server.join().unwrap();
         // 3 startup calls + 1 Multicall3 eth_call.

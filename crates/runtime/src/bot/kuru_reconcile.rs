@@ -20,6 +20,14 @@
 //! observed 16s KURU2 market-data feed lag (`live.rs`), and only a specific
 //! mismatch key (balance or a particular slot) that persists across every
 //! confirmation read triggers a fatal stop via [`live_wake`].
+//!
+//! Each read also carries the block height Multicall3 executed at. The checker
+//! counts reads that repeat or go below the highest height read so far, and a
+//! fatal reason states how many distinct heights the confirmation reads
+//! covered plus that run record, so five reads at one height are not mistaken
+//! for five reads of an advancing chain. Height alone proves neither recency
+//! against the chain tip nor finality. It adds no RPC call and no log write,
+//! and does not change which passes are fatal.
 
 use super::super::CliError;
 use monte_config::VenueConfig;
@@ -28,7 +36,9 @@ use monte_execution::live_wake;
 use monte_venues::evm::fees;
 use monte_venues::kuru::KuruOrderBookParams;
 use monte_venues::kuru::v2::slots::{MAX_SLOTS, SlotState};
-use monte_venues::kuru::v2::{Kuru2Context, Kuru2ReconcileReader, OccupiedSlot};
+use monte_venues::kuru::v2::{
+    Kuru2Context, Kuru2ReconcileReader, OccupiedSlot, ReconcileObservation,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -64,12 +74,100 @@ const DEFAULT_MAX_CONSECUTIVE_ERRORS: usize = 3;
 pub(super) const RECONCILE_INTERVAL_ENV: &str = "KURU2_RECONCILE_INTERVAL_SECS";
 
 trait ChainReconcileSource: Send + 'static {
-    fn read_state(&self) -> Result<(Vec<OccupiedSlot>, f64), String>;
+    fn read_state(&self) -> Result<ReconcileObservation, String>;
 }
 
 impl ChainReconcileSource for Kuru2ReconcileReader {
-    fn read_state(&self) -> Result<(Vec<OccupiedSlot>, f64), String> {
+    fn read_state(&self) -> Result<ReconcileObservation, String> {
         Kuru2ReconcileReader::read_state(self).map_err(|error| error.to_string())
+    }
+}
+
+/// Where a read's block sits against the highest block read so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockProgress {
+    First,
+    Advanced,
+    /// Same block as the highest read so far.
+    Repeated,
+    /// Below the highest read so far.
+    Regressed {
+        highest: u64,
+    },
+}
+
+/// Block heights seen by this reconciler's reads, kept for the thread's life.
+/// It writes nothing itself: [`BlockHeightTracker::describe`] goes into the
+/// fatal reason, so height adds no stderr writes to any path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BlockHeightTracker {
+    highest: Option<u64>,
+    /// Reads in a row, up to the latest, that did not advance past `highest`.
+    stalled_reads: u64,
+    repeated_reads: u64,
+    regressed_reads: u64,
+}
+
+impl BlockHeightTracker {
+    fn observe(&mut self, block: u64) -> BlockProgress {
+        let progress = match self.highest {
+            None => BlockProgress::First,
+            Some(highest) if block > highest => BlockProgress::Advanced,
+            Some(highest) if block == highest => BlockProgress::Repeated,
+            Some(highest) => BlockProgress::Regressed { highest },
+        };
+        match progress {
+            BlockProgress::First | BlockProgress::Advanced => {
+                self.highest = Some(block);
+                self.stalled_reads = 0;
+            }
+            BlockProgress::Repeated => {
+                self.repeated_reads += 1;
+                self.stalled_reads += 1;
+            }
+            BlockProgress::Regressed { .. } => {
+                self.regressed_reads += 1;
+                self.stalled_reads += 1;
+            }
+        }
+        progress
+    }
+
+    /// The run's block height record, for a fatal reason.
+    fn describe(&self) -> String {
+        match self.highest {
+            None => "no block height read this run".to_owned(),
+            Some(highest) => format!(
+                "highest block height {highest}; {} repeated and {} regressed read(s) this \
+                 run, {} in a row without progress",
+                self.repeated_reads, self.regressed_reads, self.stalled_reads
+            ),
+        }
+    }
+}
+
+/// How many distinct blocks a pass's confirmation reads covered, and whether
+/// the height went backwards between them.
+fn describe_pass_blocks(blocks: &[u64]) -> String {
+    let distinct: BTreeSet<u64> = blocks.iter().copied().collect();
+    let regressed = blocks.windows(2).any(|pair| pair[1] < pair[0]);
+    let summary = match (distinct.first(), distinct.last()) {
+        (Some(only), _) if distinct.len() == 1 && blocks.len() > 1 => format!(
+            "all {} confirmation reads at block height {only}, not {} distinct heights",
+            blocks.len(),
+            blocks.len()
+        ),
+        (Some(low), Some(high)) => format!(
+            "{} confirmation read(s) across {} distinct block height(s) {low}..={high}",
+            blocks.len(),
+            distinct.len()
+        ),
+        _ => "no confirmation reads".to_owned(),
+    };
+    if regressed {
+        format!("{summary}; block height went backwards between reads")
+    } else {
+        summary
     }
 }
 
@@ -320,6 +418,7 @@ fn run_reconcile_loop(
     let confirm_attempts = timings.confirm_attempts.max(1);
     let max_errors = timings.max_consecutive_errors.max(1);
     let mut consecutive_errors: usize = 0;
+    let mut heights = BlockHeightTracker::default();
 
     // Run the first pass immediately (before sleeping) so a forged startup
     // balance or hidden resting slot cannot enjoy a 30s unchecked window.
@@ -336,6 +435,7 @@ fn run_reconcile_loop(
             &stop,
             confirm_attempts,
             timings.confirm_delay,
+            &mut heights,
         ) {
             Ok(PassOutcome::Matched | PassOutcome::Stopped) => {
                 consecutive_errors = 0;
@@ -395,21 +495,29 @@ fn reconcile_pass(
     stop: &(Mutex<bool>, Condvar),
     confirm_attempts: usize,
     confirm_delay: Duration,
+    heights: &mut BlockHeightTracker,
 ) -> Result<PassOutcome, String> {
     let mut persisting: Option<BTreeMap<MismatchKey, String>> = None;
+    let mut pass_blocks = Vec::with_capacity(confirm_attempts);
     for attempt in 0..confirm_attempts {
         if is_stopped(stop) {
             return Ok(PassOutcome::Stopped);
         }
         let slots_before = context.slot_snapshot();
         let pos_before = f64::from_bits(position_bits.load(Ordering::Acquire));
-        let (chain_occupied, actual_base) = source.read_state()?;
+        let ReconcileObservation {
+            block_number,
+            occupied: chain_occupied,
+            base_balance: actual_base,
+        } = source.read_state()?;
         let slots_after = context.slot_snapshot();
         let pos_after = f64::from_bits(position_bits.load(Ordering::Acquire));
         let open_ids = open_venue_order_ids
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
+        heights.observe(block_number);
+        pass_blocks.push(block_number);
 
         let expected_before = target_base_quantity + pos_before;
         let expected_after = target_base_quantity + pos_after;
@@ -440,8 +548,8 @@ fn reconcile_pass(
         if attempt + 1 < confirm_attempts {
             if let Some(first_reason) = active.values().next() {
                 eprintln!(
-                    "KURU2 reconciliation mismatch (attempt {}/{confirm_attempts}), re-checking: \
-                     {first_reason}",
+                    "KURU2 reconciliation mismatch (attempt {}/{confirm_attempts}, block \
+                     {block_number}), re-checking: {first_reason}",
                     attempt + 1
                 );
             }
@@ -454,7 +562,9 @@ fn reconcile_pass(
                 .into_values()
                 .next()
                 .unwrap_or_else(|| "KURU2 reconciliation mismatch".to_owned());
-            return Ok(PassOutcome::Diverged(reason));
+            let blocks = describe_pass_blocks(&pass_blocks);
+            let run = heights.describe();
+            return Ok(PassOutcome::Diverged(format!("{reason} ({blocks}; {run})")));
         }
     }
     Ok(PassOutcome::Matched)
@@ -571,7 +681,9 @@ fn check_slot_divergences(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use monte_venues::evm::abi::{push_word_u128, uint_word};
     use monte_venues::kuru::v2::Kuru2Gas;
+    use monte_venues::kuru::v2::decode_reconcile_observation;
     use monte_venues::kuru::v2::slots::SlotBook;
     use std::collections::VecDeque;
 
@@ -586,9 +698,12 @@ mod tests {
         ))
     }
 
+    /// Scripted reads, each at the next block, so these tests see advancing
+    /// height.
     struct ScriptedSource {
         reads: Mutex<VecDeque<Result<(Vec<OccupiedSlot>, f64), String>>>,
         fallback: Result<(Vec<OccupiedSlot>, f64), String>,
+        next_block: AtomicU64,
     }
 
     impl ScriptedSource {
@@ -599,21 +714,90 @@ mod tests {
             Self {
                 reads: Mutex::new(reads.into()),
                 fallback,
+                next_block: AtomicU64::new(1),
             }
         }
     }
 
     impl ChainReconcileSource for ScriptedSource {
-        fn read_state(&self) -> Result<(Vec<OccupiedSlot>, f64), String> {
+        fn read_state(&self) -> Result<ReconcileObservation, String> {
             let mut reads = self.reads.lock().unwrap();
-            reads.pop_front().unwrap_or_else(|| self.fallback.clone())
+            let (occupied, base_balance) =
+                reads.pop_front().unwrap_or_else(|| self.fallback.clone())?;
+            Ok(ReconcileObservation {
+                block_number: self.next_block.fetch_add(1, Ordering::Relaxed),
+                occupied,
+                base_balance,
+            })
+        }
+    }
+
+    /// Raw Multicall3 `aggregate` returns, decoded by the production decoder
+    /// exactly as [`Kuru2ReconcileReader`] decodes the RPC reply.
+    struct MulticallReplies(Mutex<VecDeque<Vec<u8>>>);
+
+    impl ChainReconcileSource for MulticallReplies {
+        fn read_state(&self) -> Result<ReconcileObservation, String> {
+            let raw = self.0.lock().unwrap().pop_front().expect("scripted reply");
+            decode_reconcile_observation(&raw, 6).map_err(|error| error.to_string())
+        }
+    }
+
+    /// ABI-encode `(uint256 blockNumber, bytes[] returnData)` for the reader's
+    /// 62 `getOrderId` calls plus free and reserved base balance (6 decimals).
+    fn multicall_reply(block: u64, occupied: &[(u8, u64)], free_base_units: u128) -> Vec<u8> {
+        let mut words = vec![0u128; usize::from(MAX_SLOTS)];
+        for &(slot, order_id) in occupied {
+            words[usize::from(slot)] = u128::from(order_id);
+        }
+        words.extend([free_base_units, 0]);
+        let mut out = uint_word(u128::from(block)).to_vec();
+        push_word_u128(&mut out, 64);
+        push_word_u128(&mut out, words.len() as u128);
+        for idx in 0..words.len() {
+            // Each element is a 32-byte length word plus one data word.
+            push_word_u128(&mut out, (words.len() * 32 + idx * 64) as u128);
+        }
+        for word in words {
+            push_word_u128(&mut out, 32);
+            out.extend_from_slice(&uint_word(word));
+        }
+        out
+    }
+
+    fn run_pass(
+        replies: Vec<Vec<u8>>,
+        heights: &mut BlockHeightTracker,
+    ) -> Result<PassOutcome, String> {
+        let source = MulticallReplies(Mutex::new(replies.into()));
+        let context = test_context(&[]);
+        let stop = (Mutex::new(false), Condvar::new());
+        reconcile_pass(
+            &source,
+            &context,
+            10.0,
+            &AtomicU64::new(0.0f64.to_bits()),
+            &Mutex::new(None),
+            &stop,
+            3,
+            Duration::ZERO,
+            heights,
+        )
+    }
+
+    fn diverged_reason(outcome: Result<PassOutcome, String>) -> String {
+        match outcome {
+            Ok(PassOutcome::Diverged(reason)) => reason,
+            Ok(PassOutcome::Matched) => panic!("expected divergence, got match"),
+            Ok(PassOutcome::Stopped) => panic!("expected divergence, got stop"),
+            Err(error) => panic!("expected divergence, got read error {error}"),
         }
     }
 
     struct PanickingSource;
 
     impl ChainReconcileSource for PanickingSource {
-        fn read_state(&self) -> Result<(Vec<OccupiedSlot>, f64), String> {
+        fn read_state(&self) -> Result<ReconcileObservation, String> {
             panic!("simulated reconciler panic");
         }
     }
@@ -893,5 +1077,130 @@ mod tests {
             "{}",
             error.message()
         );
+    }
+
+    #[test]
+    fn mismatch_on_advancing_blocks_reports_distinct_blocks() {
+        let mut heights = BlockHeightTracker::default();
+        // 12.5 on chain against an expected 10.0, at blocks 101, 102, 103.
+        let replies = (101..=103)
+            .map(|block| multicall_reply(block, &[], 12_500_000))
+            .collect();
+        let reason = diverged_reason(run_pass(replies, &mut heights));
+        assert!(
+            reason.contains("AccountCore base balance mismatch"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("3 confirmation read(s) across 3 distinct block height(s) 101..=103"),
+            "{reason}"
+        );
+        assert_eq!(heights.highest, Some(103));
+        assert_eq!((heights.repeated_reads, heights.regressed_reads), (0, 0));
+        assert_eq!(heights.stalled_reads, 0);
+    }
+
+    #[test]
+    fn mismatch_on_repeated_reads_reports_one_distinct_height() {
+        let mut heights = BlockHeightTracker::default();
+        let replies = (0..3)
+            .map(|_| multicall_reply(500, &[(4, 777)], 10_000_000))
+            .collect();
+        // Policy is unchanged: the persistent mismatch is still fatal, but
+        // the reason says the three reads shared one height.
+        let reason = diverged_reason(run_pass(replies, &mut heights));
+        assert!(reason.contains("slot 4 mismatch"), "{reason}");
+        assert!(
+            reason.contains("all 3 confirmation reads at block height 500, not 3 distinct heights"),
+            "{reason}"
+        );
+        assert!(!reason.contains("distinct block height(s)"), "{reason}");
+        assert_eq!(heights.highest, Some(500));
+        assert_eq!(heights.repeated_reads, 2);
+        assert_eq!(heights.stalled_reads, 2);
+    }
+
+    #[test]
+    fn regressing_block_is_counted_and_never_lowers_the_highest_block() {
+        let mut heights = BlockHeightTracker::default();
+        let replies = [900, 899, 898]
+            .into_iter()
+            .map(|block| multicall_reply(block, &[], 12_500_000))
+            .collect();
+        let reason = diverged_reason(run_pass(replies, &mut heights));
+        assert!(
+            reason.contains(
+                "3 confirmation read(s) across 3 distinct block height(s) 898..=900; block \
+                 height went backwards between reads"
+            ),
+            "{reason}"
+        );
+        assert_eq!(heights.highest, Some(900));
+        assert_eq!(heights.regressed_reads, 2);
+        assert_eq!(heights.stalled_reads, 2);
+        assert_eq!(
+            heights.observe(897),
+            BlockProgress::Regressed { highest: 900 }
+        );
+        assert!(
+            reason.contains("highest block height 900; 0 repeated and 2 regressed read(s)"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn matching_read_after_stalled_blocks_recovers_and_resets_the_stall() {
+        let mut heights = BlockHeightTracker::default();
+        assert_eq!(heights.observe(40), BlockProgress::First);
+        assert_eq!(heights.observe(40), BlockProgress::Repeated);
+        assert_eq!(
+            heights.observe(39),
+            BlockProgress::Regressed { highest: 40 }
+        );
+        assert_eq!(heights.stalled_reads, 2);
+
+        // A matching read at a new block passes on the first read and clears
+        // the stall; the lifetime repeat and regression counts stay.
+        let outcome = run_pass(vec![multicall_reply(41, &[], 10_000_000)], &mut heights);
+        assert!(matches!(outcome, Ok(PassOutcome::Matched)));
+        assert_eq!(heights.highest, Some(41));
+        assert_eq!(heights.stalled_reads, 0);
+        assert_eq!((heights.repeated_reads, heights.regressed_reads), (1, 1));
+        assert_eq!(heights.observe(42), BlockProgress::Advanced);
+    }
+
+    #[test]
+    fn run_record_counts_repeats_and_regressions_and_resets_the_stall() {
+        let mut heights = BlockHeightTracker::default();
+        assert_eq!(heights.describe(), "no block height read this run");
+        for block in [900, 899, 900, 900, 899, 898] {
+            heights.observe(block);
+        }
+        assert_eq!(
+            heights.describe(),
+            "highest block height 900; 2 repeated and 3 regressed read(s) this run, 5 in a \
+             row without progress"
+        );
+        assert_eq!(heights.observe(901), BlockProgress::Advanced);
+        assert_eq!(heights.stalled_reads, 0);
+        assert_eq!((heights.repeated_reads, heights.regressed_reads), (2, 3));
+    }
+
+    #[test]
+    fn pass_block_summary_covers_single_read_and_mixed_blocks() {
+        assert_eq!(
+            describe_pass_blocks(&[7]),
+            "1 confirmation read(s) across 1 distinct block height(s) 7..=7"
+        );
+        assert_eq!(
+            describe_pass_blocks(&[7, 7, 8]),
+            "3 confirmation read(s) across 2 distinct block height(s) 7..=8"
+        );
+        assert_eq!(
+            describe_pass_blocks(&[8, 7, 8]),
+            "3 confirmation read(s) across 2 distinct block height(s) 7..=8; block height \
+             went backwards between reads"
+        );
+        assert_eq!(describe_pass_blocks(&[]), "no confirmation reads");
     }
 }
