@@ -952,7 +952,7 @@ pub(crate) fn validate_feed_settings(
 /// The longest `max_feed_silence_seconds` a feed may set: a day. A limit is a
 /// wall-clock deadline the live loop wakes for, so it must stay far from
 /// overflowing nanoseconds.
-const MAX_FEED_SILENCE_SECONDS: f64 = 86_400.0;
+pub(crate) const MAX_FEED_SILENCE_SECONDS: f64 = 86_400.0;
 
 pub(crate) fn validate_max_feed_silence(
     max_feed_silence_seconds: &BTreeMap<InstrumentId, f64>,

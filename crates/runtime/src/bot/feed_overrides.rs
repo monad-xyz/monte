@@ -3,91 +3,23 @@
 
 use super::*;
 
-/// Per-feed arriving-data staleness limits from
-/// `RuntimeConfig.feed_overrides.<instrument>.stale_age_seconds`, in
-/// nanoseconds. Instruments absent here use [`STALE_FEED_AGE_NS`].
-#[derive(Debug, Default)]
-pub(super) struct FeedStaleAges {
-    limits_ns: BTreeMap<InstrumentId, u64>,
+use crate::live_feed_health::{FeedAgePolicy, FeedSubjectOverride};
+
+pub(super) fn age_policy(config: &RuntimeConfig) -> FeedAgePolicy {
+    let limits = config.feed_overrides.iter().filter_map(|(instrument, settings)| {
+        let seconds = settings.stale_age_seconds?;
+        Some((instrument.clone(), ((seconds * 1e9).round() as u64).max(1)))
+    }).collect();
+    FeedAgePolicy::new(STALE_FEED_AGE_NS, limits)
 }
 
-impl FeedStaleAges {
-    pub(super) fn from_config(config: &RuntimeConfig) -> Self {
-        Self {
-            limits_ns: config
-                .feed_overrides
-                .iter()
-                .filter_map(|(instrument, override_cfg)| {
-                    let seconds = override_cfg.stale_age_seconds?;
-                    let limit_ns = ((seconds * 1e9).round() as u64).max(1);
-                    Some((instrument.clone(), limit_ns))
-                })
-                .collect(),
-        }
-    }
-
-    pub(super) fn stale_limit_ns(&self, instrument: &InstrumentId) -> u64 {
-        self.limits_ns
-            .get(instrument)
-            .copied()
-            .unwrap_or(STALE_FEED_AGE_NS)
-    }
-
-    /// Recovery threshold for a stale feed: [`FRESH_FEED_AGE_NS`], capped at
-    /// half the feed's own stale limit (at least 1 ns) so a feed configured
-    /// below 4 s keeps recovery hysteresis and does not flap between stale and
-    /// fresh.
-    pub(super) fn fresh_limit_ns(&self, instrument: &InstrumentId) -> u64 {
-        FRESH_FEED_AGE_NS
-            .min(self.stale_limit_ns(instrument) / 2)
-            .max(1)
-    }
-}
-
-/// Default NATS subject for `instrument`, honoring `feed_overrides.subject`,
-/// then `feed_overrides.channel`, then `onchain_blocks` / `default`.
-pub(super) fn default_subject_for_feed(config: &RuntimeConfig, instrument: &InstrumentId) -> String {
-    if let Some(override_cfg) = config.feed_overrides.get(instrument) {
-        if let Some(subject) = &override_cfg.subject {
-            return subject.clone();
-        }
-        if let Some(channel) = &override_cfg.channel {
-            return market_data_subject_for_instrument(instrument, channel);
-        }
-    }
-    // Only an on-chain venue's recorder publishes proposed blocks.
-    let channel = match SourceExchange::from_instrument(instrument).is_onchain() {
-        true => config.onchain_blocks.channel(),
-        false => DEFAULT_CHANNEL,
-    };
-    market_data_subject_for_instrument(instrument, channel)
-}
-
-/// Every NATS subject a configured `--subject` pattern may legitimately match
-/// for `instrument`: its standard live channels plus any `feed_overrides`
-/// channel or explicit subject.
-pub(super) fn candidate_subjects_for_feed(
-    config: &RuntimeConfig,
-    instrument: &InstrumentId,
-) -> Vec<String> {
-    let mut subjects: Vec<String> = live_channels(instrument)
-        .iter()
-        .map(|channel| market_data_subject_for_instrument(instrument, channel))
-        .collect();
-    if let Some(override_cfg) = config.feed_overrides.get(instrument) {
-        let extra = override_cfg.subject.clone().or_else(|| {
-            override_cfg
-                .channel
-                .as_deref()
-                .map(|channel| market_data_subject_for_instrument(instrument, channel))
-        });
-        if let Some(extra) = extra
-            && !subjects.contains(&extra)
-        {
-            subjects.push(extra);
-        }
-    }
-    subjects
+pub(super) fn subject_overrides(config: &RuntimeConfig) -> BTreeMap<InstrumentId, FeedSubjectOverride> {
+    config.feed_overrides.iter().map(|(instrument, settings)| {
+        (instrument.clone(), FeedSubjectOverride {
+            channel: settings.channel.clone(),
+            subject: settings.subject.clone(),
+        })
+    }).collect()
 }
 
 #[cfg(test)]
@@ -225,10 +157,9 @@ mod tests {
             ] {
                 let err = shadow_subjects(cfg, &bad).unwrap_err().to_string();
                 assert!(
-                    err.contains(
-                        "feed BINANCE.XAUTUSDTP on more than one channel \
-                         (md.binance.xautusdtp.default, md.binance.xautusdtp.bbo)"
-                    ),
+                    err.contains("feed BINANCE.XAUTUSDTP on more than one channel")
+                        && err.contains("md.binance.xautusdtp.default")
+                        && err.contains("md.binance.xautusdtp.bbo"),
                     "{bad:?}: {err}"
                 );
             }
@@ -576,24 +507,27 @@ mod tests {
             env.packet = Some(older_recorder_snap.clone());
             silence.heard_envelope(&rt.runner.engine.market_data, &env, t + 60_000_000);
             assert!(
-                silence
-                    .should_drop_out_of_order(&older_recorder_snap, true)
-                    .is_none()
+                matches!(
+                    silence.inner_mut().check_packet_order(&older_recorder_snap, true),
+                    crate::live_feed_health::PacketOrderDecision::Keep
+                )
             );
 
             let older_plain_snap = bbo_envelope("BINANCE.XAUTUSDTP", "s2", 3, old_ts, 99.0)
                 .packet
                 .unwrap();
             assert!(
-                silence
-                    .should_drop_out_of_order(&older_plain_snap, false)
-                    .is_none(),
+                matches!(
+                    silence.inner_mut().check_packet_order(&older_plain_snap, false),
+                    crate::live_feed_health::PacketOrderDecision::Keep
+                ),
                 "unseeded feed must still accept older periodic minute BookSnapshot"
             );
             assert!(
-                silence
-                    .should_drop_out_of_order(&older_plain_snap, true)
-                    .is_some(),
+                matches!(
+                    silence.inner_mut().check_packet_order(&older_plain_snap, true),
+                    crate::live_feed_health::PacketOrderDecision::DropOutOfOrder(_)
+                ),
                 "seeded feed drops strictly older BBO BookSnapshot"
             );
 
@@ -602,7 +536,10 @@ mod tests {
                 monte_feed::BookUpdate::new(old_ts, monte_core::Side::Buy, 99.0, 5.0, 0.0),
             );
             assert!(
-                silence.should_drop_out_of_order(&older_delta, true).is_none(),
+                matches!(
+                    silence.inner_mut().check_packet_order(&older_delta, true),
+                    crate::live_feed_health::PacketOrderDecision::Keep
+                ),
                 "incremental BookUpdate deltas must never be dropped out-of-order"
             );
 
@@ -615,18 +552,20 @@ mod tests {
                 )),
             );
             assert!(
-                silence
-                    .should_drop_out_of_order(&older_empty_snap, true)
-                    .is_none(),
+                matches!(
+                    silence.inner_mut().check_packet_order(&older_empty_snap, true),
+                    crate::live_feed_health::PacketOrderDecision::Keep
+                ),
                 "empty BookSnapshot unseed markers must never be dropped"
             );
 
-            silence.reset_packet_watermark(&binance);
+            silence.reset_packet_ts(&binance);
             assert!(
-                silence
-                    .should_drop_out_of_order(&older_plain_snap, true)
-                    .is_none(),
-                "reset_packet_watermark allows validated backlog-recovery resync snapshot"
+                matches!(
+                    silence.inner_mut().check_packet_order(&older_plain_snap, true),
+                    crate::live_feed_health::PacketOrderDecision::Keep
+                ),
+                "reset_packet_ts allows validated backlog-recovery resync snapshot"
             );
         }
         drop(live_runtime);
@@ -673,13 +612,13 @@ mod tests {
         let kuru2 = InstrumentId::from("KURU2.XAUT0USDC");
 
         // Half-hysteresis recovery threshold: 1s stale -> 0.5s recovery; default 30s -> 2s recovery.
-        let stale_ages = FeedStaleAges::from_config(&config);
+        let stale_ages = age_policy(&config);
         assert_eq!(stale_ages.stale_limit_ns(&binance), 1_000_000_000);
-        assert_eq!(stale_ages.fresh_limit_ns(&binance), 500_000_000);
+        assert_eq!(stale_ages.stale_and_fresh_limits_ns(&binance).1, 500_000_000);
         assert_eq!(stale_ages.stale_limit_ns(&kuru2), 2_000_000_000);
-        assert_eq!(stale_ages.fresh_limit_ns(&kuru2), 1_000_000_000);
+        assert_eq!(stale_ages.stale_and_fresh_limits_ns(&kuru2).1, 1_000_000_000);
         assert_eq!(
-            FeedStaleAges::default().fresh_limit_ns(&binance),
+            FeedAgePolicy::default().stale_and_fresh_limits_ns(&binance).1,
             FRESH_FEED_AGE_NS
         );
 

@@ -166,12 +166,13 @@ A `SignalRunnerConfig` JSON document rejects unknown fields
   "feed_overrides": {
     "BINANCE.BTCUSDT": {
       "channel": "bbo",
-      "stale_age_seconds": 5.0
+      "stale_age_seconds": 5.0,
+      "max_feed_silence_seconds": 15.0
     }
   },
   "stale_feed_age_seconds": 30.0,
   "max_feed_silence_seconds": {
-    "BINANCE.BTCUSDT": 30.0
+    "OKX.BTCUSDTP": 30.0
   }
 }
 ```
@@ -183,13 +184,13 @@ A `SignalRunnerConfig` JSON document rejects unknown fields
 | `group` | string | Yes | Non-empty ASCII subject token (`[A-Za-z0-9_-]+`) naming this runner's output namespace. |
 | `feeds` | array of `{instrument}` | No | Market-data Feeds to construct and subscribe to. When omitted or empty, inferred from the instruments subscribed by `signals`. When provided, must cover every instrument subscribed by `signals`. |
 | `feed_settings` | map keyed by instrument | No | [Per-instrument Feed settings](../concepts/strategies/config.md#feed-settings) control seeding, whether trades lead the book, and depth caps. Per-instrument `max_book_depth_bps` takes precedence over the top-level value. |
-| `feed_overrides` | map `<instrument> -> {channel?, subject?, stale_age_seconds?}` | No | Per-instrument stream and staleness overrides. `channel` (lowercase `[a-z0-9_]` without leading/trailing `_`) and `subject` (concrete NATS subject with no wildcards or whitespace) are mutually exclusive; `stale_age_seconds` (`> 0`, `<= 86400`) overrides top-level `stale_feed_age_seconds` (and default silence limit when `max_feed_silence_seconds` is unset for that Feed). |
+| `feed_overrides` | map `<instrument> -> {channel?, subject?, stale_age_seconds?, max_feed_silence_seconds?}` | No | Per-instrument stream, staleness, and silence overrides. `channel` (lowercase `[a-z0-9_]` without leading/trailing `_`) and `subject` (concrete NATS subject with no wildcards or whitespace) are mutually exclusive; `stale_age_seconds` (`> 0`, `<= 86400`) overrides top-level `stale_feed_age_seconds` (and default silence limit when no silence override is set for that Feed); `max_feed_silence_seconds` (`> 0`, `<= 86400`) overrides the Feed's silence timeout and cannot be combined with a top-level `max_feed_silence_seconds` entry for the same instrument. |
 | `signals` | array of `SignalConfig` | No | Signal definitions forming the `SignalGraph`. Validated for known types, dependency existence, and acyclicity. |
 | `outputs` | array of `SignalOutputConfig` | Yes | Non-empty list of named outputs to stream. |
 | `sink` | `SignalSinkConfig` | Yes | Output transport (`nats`, `tcp`, `unix`, or `stdout`). |
 | `onchain_blocks` | `"finalized"` \| `"proposed"` | No | Live stream channel for on-chain venue Feeds (`default` vs `proposed`). Defaults to `"finalized"`. Off-chain Feeds read `default` unless overridden via `feed_overrides` or `subjects`. |
 | `max_book_depth_bps` | number (`>= 0`) | No | Default level-venue book depth cap in basis points (`0` keeps every level; omitted uses Monte's default). |
-| `max_feed_silence_seconds` | map `<instrument> -> number` | No | Per-instrument silence timeout overrides in seconds (`> 0`, `<= 86400`). Defaults to the Feed's effective `stale_age_seconds` off-chain and `60 + stale_age_seconds` on-chain. |
+| `max_feed_silence_seconds` | map `<instrument> -> number` | No | Backwards-compatible top-level per-instrument silence timeout overrides in seconds (`> 0`, `<= 86400`). Cannot specify an instrument that already sets `feed_overrides.<instrument>.max_feed_silence_seconds`. Defaults to the Feed's effective `stale_age_seconds` off-chain and `60 + stale_age_seconds` on-chain. |
 | `stale_feed_age_seconds` | number (`> 0`, `<= 86400`) | No | Default arriving-data age limit in seconds before marking a Feed stale. Defaults to `30.0`. |
 | `subjects` | array of string | No | Explicit NATS subscription subjects overriding automatic derivation from `feeds`, `feed_overrides`, and `onchain_blocks`. Explicit non-default concrete channels (such as `md.binance.btcusdt.bbo` or `md.binance.*.bbo`) are accepted; wildcards spanning multiple channels (such as `md.binance.btcusdt.*` or `md.>`) and overlapping patterns are rejected. Incoming messages on unexpected subjects for tracked Feeds are ignored. |
 
@@ -265,7 +266,7 @@ output before exiting.
 | `sink.type` | Fields | Wire framing | Backpressure & reconnect |
 | --- | --- | --- | --- |
 | `"nats"` | `subject_prefix` (optional, default `"signal"`) | One UTF-8 JSON envelope published on `<prefix>.<group>.<name>`. | Dedicated background publisher thread with bounded queue; answers server pings, logs permission denials on powers of two, reconnects with backoff even during market silence, and replays the latest envelope per output in strictly ascending `sequence` order after reconnect. Synchronous drops do not advance runner publish state and schedule a bounded retry even during market silence. |
-| `"tcp"` | `addr` (`host:port`) | Newline-delimited JSON (`\n`) written with `TCP_NODELAY` (runner connects out to the consumer's listening socket). | Dedicated background writer thread with bounded queue, write timeout, and peer-disconnect detection; reconnects with backoff even during silence and replays the latest envelope per output (including `valid: false`) in strictly ascending `sequence` order after reconnect. |
+| `"tcp"` | `addr` (`host:port`) | Newline-delimited JSON (`\n`) written with `TCP_NODELAY` (runner connects out to the consumer's listening socket). | Dedicated background writer thread with bounded queue, 2 s bounded connect and write timeouts (so a blackholed peer cannot hang startup or shutdown), and peer-disconnect detection; reconnects with backoff even during silence and replays the latest envelope per output (including `valid: false`) in strictly ascending `sequence` order after reconnect. |
 | `"unix"` | `path` (Unix platforms only) | Newline-delimited JSON (`\n`) over a `UnixStream` (runner connects out to the consumer's listening socket). | Same non-blocking background writer, reconnect, and ascending-sequence current-state replay behavior as `tcp`. |
 | `"stdout"` | *(none)* | Newline-delimited JSON (`\n`) flushed per envelope to `stdout`. | Handles `BrokenPipe` cleanly without panicking; operational logs go to `stderr`. |
 
@@ -482,7 +483,8 @@ staleness limit than `stale_feed_age_seconds`:
   "feed_overrides": {
     "BINANCE.BTCUSDT": {
       "channel": "bbo",
-      "stale_age_seconds": 5.0
+      "stale_age_seconds": 5.0,
+      "max_feed_silence_seconds": 15.0
     },
     "OKX.BTCUSDTP": {
       "subject": "custom.md.okx.btcusdtp.bbo",
@@ -497,9 +499,13 @@ staleness limit than `stale_feed_age_seconds`:
   (`md.binance.btcusdt.bbo`); `subject` specifies an exact concrete NATS
   subject without wildcards (`*`, `>`). Set `channel` or `subject`, not both.
 - `stale_age_seconds` overrides `stale_feed_age_seconds` for that Feed and also
-  sets its default silence limit when `max_feed_silence_seconds` is unset for
-  that instrument.
-- In Python, pass `feed_overrides={"BINANCE.BTCUSDT": SignalRunnerFeedOverride(channel="bbo", stale_age_seconds=5.0)}`.
+  sets its default silence limit when neither `max_feed_silence_seconds` nor
+  `feed_overrides.<instrument>.max_feed_silence_seconds` is set for that
+  instrument.
+- `max_feed_silence_seconds` sets that Feed's silence timeout directly inside
+  `feed_overrides` (do not also list the same instrument in top-level
+  `max_feed_silence_seconds`).
+- In Python, pass `feed_overrides={"BINANCE.BTCUSDT": SignalRunnerFeedOverride(channel="bbo", stale_age_seconds=5.0, max_feed_silence_seconds=15.0)}`.
 
 ### On-Chain Proposed Blocks
 

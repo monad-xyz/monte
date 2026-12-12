@@ -97,6 +97,7 @@ class SignalRunnerConfigTests(unittest.TestCase):
                         "BINANCE.ETHUSDT": SignalRunnerFeedOverride(
                             channel="bbo",
                             stale_age_seconds=5.0,
+                            max_feed_silence_seconds=12.0,
                         )
                     },
                     stale_feed_age_seconds=20.0,
@@ -112,6 +113,7 @@ class SignalRunnerConfigTests(unittest.TestCase):
                         "BINANCE.ETHUSDT": SignalRunnerFeedOverride(
                             channel="bbo",
                             stale_age_seconds=5.0,
+                            max_feed_silence_seconds=12.0,
                         )
                     },
                 )
@@ -149,7 +151,31 @@ class SignalRunnerConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             SignalRunnerFeedOverride(stale_age_seconds=0.0)
         with self.assertRaises(ValueError):
+            SignalRunnerFeedOverride(max_feed_silence_seconds=0.0)
+        with self.assertRaises(ValueError):
+            SignalRunnerFeedOverride(max_feed_silence_seconds=86_401.0)
+        with self.assertRaises(ValueError):
+            SignalRunnerFeedOverride(max_feed_silence_seconds=float("nan"))
+        with self.assertRaises(ValueError):
             SignalRunnerFeedOverride.from_dict({"unknown": 1})
+        with self.assertRaises(ValueError):
+            SignalRunnerConfig(
+                group="fv",
+                outputs=[SignalOutput("mid", mid)],
+                max_feed_silence_seconds={"BINANCE.BTCUSDT": 10.0},
+                feed_overrides={
+                    "BINANCE.BTCUSDT": SignalRunnerFeedOverride(max_feed_silence_seconds=20.0)
+                },
+            )
+        with self.assertRaises(ValueError):
+            SignalRunnerConfig(
+                group="fv",
+                outputs=[SignalOutput("mid", mid)],
+                max_feed_silence_seconds={"BINANCE.BTCUSDT": 10.0},
+                feed_overrides={
+                    "BINANCE.BTCUSDT": SignalRunnerFeedOverride(max_feed_silence_seconds=10.0)
+                },
+            )
 
     def test_generated_json_validates_with_rust_binary(self) -> None:
         btc_mid = Midpoint("BINANCE.BTCUSDT")
@@ -176,6 +202,9 @@ class SignalRunnerConfigTests(unittest.TestCase):
                     channel="bbo",
                     stale_age_seconds=5.0,
                 ),
+                "OKX.BTCUSDTP": SignalRunnerFeedOverride(
+                    max_feed_silence_seconds=45.0,
+                ),
             },
             max_feed_silence_seconds={"BINANCE.BTCUSDT": 30.0},
             stale_feed_age_seconds=25.0,
@@ -186,6 +215,17 @@ class SignalRunnerConfigTests(unittest.TestCase):
         self.assertIn("group=fair_values", output)
         self.assertIn("outputs=2", output)
         self.assertIn("md.binance.btcusdt.bbo", output)
+
+        # Rust binary rejects tampered JSON specifying max_feed_silence_seconds
+        # in both top-level and feed_overrides for the same instrument.
+        dup_silence_payload = config.to_dict()
+        dup_silence_payload["feed_overrides"]["BINANCE.BTCUSDT"]["max_feed_silence_seconds"] = 30.0
+        with TemporaryDirectory(prefix="monte-signal-runner-dup-") as tmpdir:
+            dup_path = Path(tmpdir) / "dup.json"
+            dup_path.write_text(json.dumps(dup_silence_payload), encoding="utf-8")
+            completed = run_signal_runner_binary(dup_path, ["--validate-only"])
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("both", completed.stderr)
 
         # Rust binary rejects tampered JSON with unknown field / broken signal_id.
         bad_payload = config.to_dict()

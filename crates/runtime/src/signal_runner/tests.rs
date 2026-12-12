@@ -1507,6 +1507,7 @@ fn resolve_subjects_supports_explicit_channels_feed_overrides_and_rejects_multi_
             channel: Some("bbo".to_owned()),
             subject: None,
             stale_age_seconds: Some(2.0),
+            max_feed_silence_seconds: None,
         },
     );
     overrides.insert(
@@ -1515,6 +1516,7 @@ fn resolve_subjects_supports_explicit_channels_feed_overrides_and_rejects_multi_
             channel: None,
             subject: Some("custom.okx.eth".to_owned()),
             stale_age_seconds: None,
+            max_feed_silence_seconds: None,
         },
     );
     let resolved = resolve_subjects(
@@ -2526,4 +2528,104 @@ fn reconnect_nats_replays_multiple_outputs_in_ascending_sequence_order() {
     assert!(seqs[0] < seqs[1]);
     assert_eq!(replayed[0].0, "signal.order.z");
     assert_eq!(replayed[1].0, "signal.order.a");
+}
+
+#[test]
+fn connect_tcp_with_timeout_bounds_connect_attempts() {
+    use super::sink::connect_tcp_with_timeout;
+
+    // 1. Live local listener connects cleanly within the timeout.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+    let live_addr = listener.local_addr().unwrap().to_string();
+    let stream = connect_tcp_with_timeout(&live_addr, Duration::from_secs(2))
+        .expect("connect to live local listener");
+    drop(stream);
+
+    // 2. Zero deadline fails immediately with TimedOut even against a live listener.
+    let err = connect_tcp_with_timeout(&live_addr, Duration::ZERO)
+        .expect_err("zero deadline must time out immediately");
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    drop(listener);
+
+    // 3. Closed loopback port returns promptly without hanging.
+    let start = Instant::now();
+    let err = connect_tcp_with_timeout(&live_addr, Duration::from_millis(500))
+        .expect_err("closed loopback port must fail");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "closed port connect took too long: {:?} ({err})",
+        start.elapsed()
+    );
+
+    // 4. Non-routable TEST-NET-1 address is bounded by the tight connect timeout
+    //    (returns TimedOut or unreachable quickly instead of hanging for the OS SYN timeout).
+    let start = Instant::now();
+    let err = connect_tcp_with_timeout("192.0.2.1:81", Duration::from_millis(50))
+        .expect_err("non-routable address must fail within timeout");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "non-routable TCP connect was not bounded by timeout: {:?} ({err})",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn feed_override_max_feed_silence_seconds_controls_silence_deadline() {
+    let base_ns: u64 = 1_700_000_000_000_000_000;
+    let clock = SimulatedClock::install(base_ns);
+    let config = parse_config(json!({
+        "group": "ov_silence",
+        "signals": [
+            {"id": "Midpoint:btc", "type": "Midpoint", "instrument": "BINANCE.BTCUSDT"},
+            {"id": "Midpoint:eth", "type": "Midpoint", "instrument": "OKX.ETHUSDT"}
+        ],
+        "outputs": [
+            {"name": "btc", "signal_id": "Midpoint:btc"},
+            {"name": "eth", "signal_id": "Midpoint:eth"}
+        ],
+        "sink": {"type": "stdout"},
+        "stale_feed_age_seconds": 30.0,
+        "feed_overrides": {
+            "BINANCE.BTCUSDT": {
+                "channel": "bbo",
+                "stale_age_seconds": 10.0,
+                "max_feed_silence_seconds": 3.0
+            }
+        }
+    }));
+
+    let mut runner = SignalRunner::new(&config, &SignalRegistry::with_builtins()).unwrap();
+    let mut sink = RecordingSink::default();
+
+    runner.on_envelope(
+        snapshot_envelope("BINANCE.BTCUSDT", base_ns, 0, 100.0, 102.0),
+        base_ns,
+        &mut sink,
+    );
+    runner.on_envelope(
+        snapshot_envelope("OKX.ETHUSDT", base_ns, 0, 3000.0, 3002.0),
+        base_ns,
+        &mut sink,
+    );
+    assert_eq!(sink.envelopes.len(), 2);
+
+    // At +3.0s (at limit, not strictly past): BTC is still valid.
+    let t_at_limit = base_ns + 3_000_000_000;
+    clock.advance_to(t_at_limit);
+    assert_eq!(runner.on_health_maintenance(t_at_limit, &mut sink), 0);
+
+    // At +3.1s (past feed_overrides.max_feed_silence_seconds=3.0s, well before
+    // stale_age_seconds=10.0s): BTC flips invalid while ETH (30s) stays valid.
+    let t_past = base_ns + 3_100_000_000;
+    clock.advance_to(t_past);
+    let emitted = runner.on_health_maintenance(t_past, &mut sink);
+    assert_eq!(emitted, 1);
+    assert_eq!(sink.envelopes[2].name, "btc");
+    assert!(!sink.envelopes[2].valid);
+    assert_eq!(sink.envelopes[2].value, None);
+    assert!(
+        runner
+            .market_data()
+            .feed_is_valid(&InstrumentId::from("OKX.ETHUSDT"))
+    );
 }

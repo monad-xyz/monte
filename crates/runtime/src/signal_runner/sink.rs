@@ -7,7 +7,7 @@ use monte_signals::SignalValue;
 use serde::{Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::io::{self, BufWriter, ErrorKind, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::io::{AsRawFd, RawFd};
 #[cfg(unix)]
@@ -26,6 +26,7 @@ pub const SIGNAL_ENVELOPE_SCHEMA_VERSION: u32 = 1;
 
 const SINK_QUEUE_CAPACITY: usize = 16_384;
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const STREAM_CONNECT_TIMEOUT: Duration = STREAM_WRITE_TIMEOUT;
 const FLUSH_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(not(test))]
 const RECONNECT_INITIAL_DELAY: Duration = Duration::from_millis(250);
@@ -517,6 +518,39 @@ fn socket_peer_closed(fd: RawFd) -> bool {
     false
 }
 
+pub(super) fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> io::Result<TcpStream> {
+    let deadline = Instant::now() + timeout;
+    let addrs: Vec<SocketAddr> = addr.to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("could not resolve any socket addresses for {addr}"),
+        ));
+    }
+    let mut last_error = None;
+    for socket_addr in addrs {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(last_error.unwrap_or_else(|| {
+                io::Error::new(
+                    ErrorKind::TimedOut,
+                    format!("TCP connect to {addr} timed out after {timeout:?}"),
+                )
+            }));
+        }
+        match TcpStream::connect_timeout(&socket_addr, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            ErrorKind::TimedOut,
+            format!("TCP connect to {addr} timed out after {timeout:?}"),
+        )
+    }))
+}
+
 #[derive(Clone, Debug)]
 enum StreamEndpoint {
     Tcp(String),
@@ -536,7 +570,7 @@ impl StreamEndpoint {
     fn connect(&self) -> io::Result<StreamConn> {
         match self {
             Self::Tcp(addr) => {
-                let stream = TcpStream::connect(addr)?;
+                let stream = connect_tcp_with_timeout(addr, STREAM_CONNECT_TIMEOUT)?;
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT));
                 Ok(StreamConn::Tcp(stream))

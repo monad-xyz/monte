@@ -1,6 +1,6 @@
 use crate::validation::{
-    ValidationError, finish_validation, validate_feed_settings, validate_feeds,
-    validate_max_feed_silence, validate_signals,
+    MAX_FEED_SILENCE_SECONDS, ValidationError, finish_validation, validate_feed_settings,
+    validate_feeds, validate_max_feed_silence, validate_signals,
 };
 use crate::{
     ConfigError, FeedConfig, FeedSettings, OnchainBlocks, SignalConfig, ValidationRegistry,
@@ -69,8 +69,8 @@ pub struct SignalRunnerConfig {
     pub subjects: Vec<String>,
 }
 
-/// Per-instrument overrides for stream channel/subject selection and staleness
-/// age threshold.
+/// Per-instrument overrides for stream channel/subject selection, staleness
+/// age threshold, and feed silence timeout.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignalRunnerFeedOverride {
@@ -88,6 +88,11 @@ pub struct SignalRunnerFeedOverride {
     /// stale, overriding top-level `stale_feed_age_seconds`.
     #[serde(default)]
     pub stale_age_seconds: Option<f64>,
+    /// Silence timeout in seconds after which no arriving envelopes mark this
+    /// feed stale, overriding the derived default. Cannot be combined with a
+    /// top-level `max_feed_silence_seconds` entry for the same instrument.
+    #[serde(default)]
+    pub max_feed_silence_seconds: Option<f64>,
 }
 
 /// One named output emitted by `monte_signal_runner`.
@@ -236,7 +241,12 @@ impl SignalRunnerConfig {
                 .collect();
             validate_feed_settings(&self.feed_settings, &inferred, &mut errors);
             validate_max_feed_silence(&self.max_feed_silence_seconds, &inferred, &mut errors);
-            validate_feed_overrides(&self.feed_overrides, &inferred, &mut errors);
+            validate_feed_overrides(
+                &self.feed_overrides,
+                &self.max_feed_silence_seconds,
+                &inferred,
+                &mut errors,
+            );
         } else {
             let configured: BTreeSet<InstrumentId> =
                 self.configured_feed_instruments().into_iter().collect();
@@ -250,7 +260,12 @@ impl SignalRunnerConfig {
             }
             validate_feed_settings(&self.feed_settings, &self.feeds, &mut errors);
             validate_max_feed_silence(&self.max_feed_silence_seconds, &self.feeds, &mut errors);
-            validate_feed_overrides(&self.feed_overrides, &self.feeds, &mut errors);
+            validate_feed_overrides(
+                &self.feed_overrides,
+                &self.max_feed_silence_seconds,
+                &self.feeds,
+                &mut errors,
+            );
         }
 
         if let Some(bps) = self.max_book_depth_bps
@@ -316,6 +331,19 @@ impl SignalRunnerConfig {
             collect_instruments_from_map(&signal.params, &mut instruments);
         }
         instruments
+    }
+
+    /// Effective per-instrument silence limits in seconds, merging top-level
+    /// `max_feed_silence_seconds` with per-instrument
+    /// `feed_overrides.<instrument>.max_feed_silence_seconds`.
+    pub fn effective_max_feed_silence_seconds(&self) -> BTreeMap<InstrumentId, f64> {
+        let mut merged = self.max_feed_silence_seconds.clone();
+        for (instrument, override_cfg) in &self.feed_overrides {
+            if let Some(seconds) = override_cfg.max_feed_silence_seconds {
+                merged.insert(instrument.clone(), seconds);
+            }
+        }
+        merged
     }
 
     fn validate_and_return(
@@ -436,6 +464,7 @@ fn validate_sink(sink: &SignalSinkConfig, errors: &mut Vec<ValidationError>) {
 
 fn validate_feed_overrides(
     feed_overrides: &BTreeMap<InstrumentId, SignalRunnerFeedOverride>,
+    max_feed_silence_seconds: &BTreeMap<InstrumentId, f64>,
     feeds: &[FeedConfig],
     errors: &mut Vec<ValidationError>,
 ) {
@@ -482,6 +511,25 @@ fn validate_feed_overrides(
                     "must be a positive number of seconds, at most {MAX_STALE_FEED_AGE_SECONDS}"
                 ),
             ));
+        }
+        if let Some(seconds) = override_cfg.max_feed_silence_seconds {
+            if !(seconds.is_finite() && seconds > 0.0 && seconds <= MAX_FEED_SILENCE_SECONDS) {
+                errors.push(ValidationError::new(
+                    format!("{owner}.max_feed_silence_seconds"),
+                    format!(
+                        "must be a positive number of seconds, at most {MAX_FEED_SILENCE_SECONDS}"
+                    ),
+                ));
+            }
+            if max_feed_silence_seconds.contains_key(instrument) {
+                errors.push(ValidationError::new(
+                    format!("{owner}.max_feed_silence_seconds"),
+                    format!(
+                        "max_feed_silence_seconds for {instrument} is set in both \
+                         max_feed_silence_seconds and {owner}; set it in one place only"
+                    ),
+                ));
+            }
         }
     }
 }
@@ -932,6 +980,98 @@ mod tests {
                 "stale_age={bad_age}: {err}"
             );
         }
+
+        // Valid max_feed_silence_seconds inside feed_overrides (and effective merge).
+        let mut silence_override = valid_config_value();
+        silence_override["feed_overrides"] = json!({
+            "BINANCE.BTCUSDT": {
+                "channel": "bbo",
+                "max_feed_silence_seconds": 12.5
+            }
+        });
+        let parsed = SignalRunnerConfig::from_json(&silence_override.to_string())
+            .expect("valid feed_overrides.max_feed_silence_seconds");
+        assert_eq!(
+            parsed
+                .effective_max_feed_silence_seconds()
+                .get(&InstrumentId::from("BINANCE.BTCUSDT"))
+                .copied(),
+            Some(12.5)
+        );
+
+        // Invalid max_feed_silence_seconds inside feed_overrides rejected.
+        for bad_silence in [0.0, -1.0, MAX_FEED_SILENCE_SECONDS + 1.0] {
+            let mut bad = valid_config_value();
+            bad["feed_overrides"] = json!({
+                "BINANCE.BTCUSDT": {"max_feed_silence_seconds": bad_silence}
+            });
+            let err = SignalRunnerConfig::from_json(&bad.to_string()).unwrap_err();
+            assert!(
+                err.validation_errors()
+                    .iter()
+                    .any(|e| e.path == "feed_overrides.BINANCE.BTCUSDT.max_feed_silence_seconds"),
+                "max_feed_silence_seconds={bad_silence}: {err}"
+            );
+        }
+
+        // NaN max_feed_silence_seconds inside feed_overrides rejected via direct validate.
+        let mut nan_silence =
+            SignalRunnerConfig::from_json(&valid_config_value().to_string()).unwrap();
+        nan_silence.feed_overrides.insert(
+            InstrumentId::from("BINANCE.BTCUSDT"),
+            SignalRunnerFeedOverride {
+                max_feed_silence_seconds: Some(f64::NAN),
+                ..Default::default()
+            },
+        );
+        let err = nan_silence.validate().unwrap_err();
+        assert!(
+            err.validation_errors()
+                .iter()
+                .any(|e| e.path == "feed_overrides.BINANCE.BTCUSDT.max_feed_silence_seconds"),
+            "{err}"
+        );
+
+        // Setting max_feed_silence_seconds in BOTH top-level and feed_overrides for the
+        // same instrument is rejected (both identical and conflicting values).
+        for (top_val, override_val) in [(15.0, 15.0), (15.0, 30.0)] {
+            let mut duplicate = valid_config_value();
+            duplicate["max_feed_silence_seconds"] = json!({"BINANCE.BTCUSDT": top_val});
+            duplicate["feed_overrides"] = json!({
+                "BINANCE.BTCUSDT": {"max_feed_silence_seconds": override_val}
+            });
+            let err = SignalRunnerConfig::from_json(&duplicate.to_string()).unwrap_err();
+            assert!(
+                err.validation_errors().iter().any(|e| {
+                    e.path == "feed_overrides.BINANCE.BTCUSDT.max_feed_silence_seconds"
+                        && e.message.contains("both")
+                }),
+                "top={top_val}, override={override_val}: {err}"
+            );
+        }
+
+        // Setting top-level max_feed_silence_seconds for one feed and
+        // feed_overrides.max_feed_silence_seconds for another feed is allowed.
+        let mut disjoint = valid_config_value();
+        disjoint["feeds"] = json!([
+            {"instrument": "BINANCE.BTCUSDT"},
+            {"instrument": "OKX.ETHUSDT"}
+        ]);
+        disjoint["max_feed_silence_seconds"] = json!({"BINANCE.BTCUSDT": 10.0});
+        disjoint["feed_overrides"] = json!({
+            "OKX.ETHUSDT": {"max_feed_silence_seconds": 25.0}
+        });
+        let parsed = SignalRunnerConfig::from_json(&disjoint.to_string())
+            .expect("disjoint top-level and feed_overrides silence limits");
+        let effective = parsed.effective_max_feed_silence_seconds();
+        assert_eq!(
+            effective.get(&InstrumentId::from("BINANCE.BTCUSDT")).copied(),
+            Some(10.0)
+        );
+        assert_eq!(
+            effective.get(&InstrumentId::from("OKX.ETHUSDT")).copied(),
+            Some(25.0)
+        );
 
         // Override referencing an unknown feed instrument rejected.
         let mut unknown_inst = valid_config_value();

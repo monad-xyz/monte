@@ -246,11 +246,12 @@ class SignalOutput:
 
 @dataclass(frozen=True)
 class SignalRunnerFeedOverride:
-    """Per-instrument channel, concrete subject, and staleness age overrides."""
+    """Per-instrument channel, concrete subject, staleness age, and silence overrides."""
 
     channel: str | None = None
     subject: str | None = None
     stale_age_seconds: float | None = None
+    max_feed_silence_seconds: float | None = None
 
     def __post_init__(self) -> None:
         if self.channel is not None and self.subject is not None:
@@ -265,6 +266,12 @@ class SignalRunnerFeedOverride:
                 "SignalRunnerFeedOverride.stale_age_seconds",
                 upper_bound=MAX_FEED_TIMEOUT_SECONDS,
             )
+        if self.max_feed_silence_seconds is not None:
+            _validate_positive_finite(
+                self.max_feed_silence_seconds,
+                "SignalRunnerFeedOverride.max_feed_silence_seconds",
+                upper_bound=MAX_FEED_TIMEOUT_SECONDS,
+            )
 
     def to_json(self) -> JsonObject:
         payload: JsonObject = {}
@@ -274,13 +281,15 @@ class SignalRunnerFeedOverride:
             payload["subject"] = self.subject
         if self.stale_age_seconds is not None:
             payload["stale_age_seconds"] = self.stale_age_seconds
+        if self.max_feed_silence_seconds is not None:
+            payload["max_feed_silence_seconds"] = self.max_feed_silence_seconds
         return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SignalRunnerFeedOverride:
         if not isinstance(data, Mapping):
             raise ValueError("SignalRunnerFeedOverride entry must be an object")
-        allowed = {"channel", "subject", "stale_age_seconds"}
+        allowed = {"channel", "subject", "stale_age_seconds", "max_feed_silence_seconds"}
         unknown = set(data.keys()) - allowed
         if unknown:
             raise ValueError(f"unknown SignalRunnerFeedOverride field(s): {sorted(unknown)}")
@@ -288,6 +297,7 @@ class SignalRunnerFeedOverride:
             channel=data.get("channel"),
             subject=data.get("subject"),
             stale_age_seconds=data.get("stale_age_seconds"),
+            max_feed_silence_seconds=data.get("max_feed_silence_seconds"),
         )
 
 
@@ -385,6 +395,22 @@ class SignalRunnerConfig:
                         f"got {type(raw_override).__name__}"
                     )
             object.__setattr__(self, "feed_overrides", normalized_overrides)
+
+        if self.max_feed_silence_seconds is not None and self.feed_overrides is not None:
+            top_level_instruments = {
+                canonical_instrument_id(inst) for inst in self.max_feed_silence_seconds
+            }
+            for instrument, override in self.feed_overrides.items():
+                if (
+                    override.max_feed_silence_seconds is not None
+                    and canonical_instrument_id(instrument) in top_level_instruments
+                ):
+                    canon = canonical_instrument_id(instrument)
+                    raise ValueError(
+                        f"max_feed_silence_seconds for {canon} is set in both "
+                        f"max_feed_silence_seconds and feed_overrides[{canon!r}]; "
+                        "set it in one place only"
+                    )
 
         subjects = tuple(self.subjects)
         for subject in subjects:

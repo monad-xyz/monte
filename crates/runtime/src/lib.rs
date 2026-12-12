@@ -30,6 +30,7 @@ pub mod hellotrade;
 pub mod hyperliquid;
 pub mod kraken;
 pub mod lighter;
+pub(crate) mod live_feed_health;
 pub mod markout_mark;
 pub mod okx;
 mod onchain;
