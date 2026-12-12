@@ -11,6 +11,7 @@ and [Strategy Simulation](../core-workflow/build-a-strategy.md).
 
 ## Contents
 
+- [Quickstart (5-Minute Local Setup)](#quickstart-5-minute-local-setup)
 - [Architecture](#architecture)
 - [Configuration Schema](#configuration-schema)
   - [Building Configs In Python](#building-configs-in-python)
@@ -18,8 +19,96 @@ and [Strategy Simulation](../core-workflow/build-a-strategy.md).
 - [Output Sinks](#output-sinks)
 - [Output Envelope Format](#output-envelope-format)
   - [Reconnect And Consumer Contract](#reconnect-and-consumer-contract)
+  - [Consumer Integration Examples](#consumer-integration-examples)
 - [Evaluation, Throttling, And Validity Semantics](#evaluation-throttling-and-validity-semantics)
+- [Common Deployment Recipes](#common-deployment-recipes)
+- [Troubleshooting](#troubleshooting)
 - [Extension Repo Usage](#extension-repo-usage)
+
+## Quickstart (5-Minute Local Setup)
+
+Go from a fresh checkout to streaming live Signal envelopes in four steps:
+
+1. **Build the release binary:**
+
+   ```sh
+   cargo build --release -p monte-runtime --bin monte_signal_runner
+   ```
+
+2. **Create a minimal `signal_runner.json`** using the `stdout` sink (`feeds`
+   are inferred automatically from `signals`):
+
+   ```json
+   {
+     "group": "fair_values",
+     "signals": [
+       {
+         "id": "Midpoint:btc",
+         "type": "Midpoint",
+         "instrument": "BINANCE.BTCUSDT"
+       }
+     ],
+     "outputs": [
+       {
+         "name": "btc_mid",
+         "signal_id": "Midpoint:btc"
+       }
+     ],
+     "sink": {
+       "type": "stdout"
+     }
+   }
+   ```
+
+   Or generate the same file deterministically from Python with
+   `monte.signal_runner` (see [Building Configs In Python](#building-configs-in-python)):
+
+   ```sh
+   PYTHONPATH=src python3 -c '
+   from pathlib import Path
+   from monte.signal_runner import SignalOutput, SignalRunnerConfig, StdoutSink
+   from monte.signals import Midpoint
+
+   cfg = SignalRunnerConfig(
+       group="fair_values",
+       outputs=[SignalOutput(name="btc_mid", signal=Midpoint("BINANCE.BTCUSDT"))],
+       sink=StdoutSink(),
+   )
+   Path("signal_runner.json").write_text(cfg.to_json() + "\n", encoding="utf-8")
+   '
+   ```
+
+3. **Validate offline** without connecting to NATS or opening the sink. This
+   checks JSON schema, `SignalGraph` wiring, `TimeClock` configuration, and
+   derived NATS market-data subjects:
+
+   ```sh
+   target/release/monte_signal_runner \
+     --config signal_runner.json \
+     --validate-only
+   ```
+
+   Expected output on `stdout`:
+
+   ```text
+   valid signal runner config: signal_runner.json group=fair_values outputs=1 subjects=md.binance.btcusdt.default
+   ```
+
+4. **Run locally** against a local unauthenticated NATS server carrying live
+   recorder streams:
+
+   ```sh
+   target/release/monte_signal_runner \
+     --config signal_runner.json \
+     --nats-url nats://127.0.0.1:4222 \
+     --allow-unauthenticated-nats
+   ```
+
+   Newline-delimited JSON (NDJSON) envelopes stream to `stdout` (pipe to `jq .`
+   to inspect), while startup lines, Feed validity notices, and periodic status
+   lines go to `stderr`. Once outputs match expectations, switch `sink` to
+   `unix`, `tcp`, or `nats`, remove `--allow-unauthenticated-nats`, and supply
+   authenticated NATS credentials via `NATS_URL` or `--secrets-env`.
 
 ## Architecture
 
@@ -176,8 +265,8 @@ output before exiting.
 | `sink.type` | Fields | Wire framing | Backpressure & reconnect |
 | --- | --- | --- | --- |
 | `"nats"` | `subject_prefix` (optional, default `"signal"`) | One UTF-8 JSON envelope published on `<prefix>.<group>.<name>`. | Dedicated background publisher thread with bounded queue; answers server pings, logs permission denials on powers of two, reconnects with backoff even during market silence, and replays the latest envelope per output in strictly ascending `sequence` order after reconnect. Synchronous drops do not advance runner publish state and schedule a bounded retry even during market silence. |
-| `"tcp"` | `addr` (`host:port`) | Newline-delimited JSON (`\n`) written with `TCP_NODELAY`. | Dedicated background writer thread with bounded queue, write timeout, and peer-disconnect detection; reconnects with backoff even during silence and replays the latest envelope per output (including `valid: false`) in strictly ascending `sequence` order after reconnect. |
-| `"unix"` | `path` (Unix platforms only) | Newline-delimited JSON (`\n`) over a `UnixStream`. | Same non-blocking background writer, reconnect, and ascending-sequence current-state replay behavior as `tcp`. |
+| `"tcp"` | `addr` (`host:port`) | Newline-delimited JSON (`\n`) written with `TCP_NODELAY` (runner connects out to the consumer's listening socket). | Dedicated background writer thread with bounded queue, write timeout, and peer-disconnect detection; reconnects with backoff even during silence and replays the latest envelope per output (including `valid: false`) in strictly ascending `sequence` order after reconnect. |
+| `"unix"` | `path` (Unix platforms only) | Newline-delimited JSON (`\n`) over a `UnixStream` (runner connects out to the consumer's listening socket). | Same non-blocking background writer, reconnect, and ascending-sequence current-state replay behavior as `tcp`. |
 | `"stdout"` | *(none)* | Newline-delimited JSON (`\n`) flushed per envelope to `stdout`. | Handles `BrokenPipe` cleanly without panicking; operational logs go to `stderr`. |
 
 ## Output Envelope Format
@@ -218,13 +307,115 @@ Every emitted update is serialized as a JSON object with `schema_version: 1`:
 
 ### Reconnect And Consumer Contract
 
-- `sequence` is strictly increasing per `session_id` across emitted envelopes.
+- `sequence` is strictly increasing per `session_id` across all emitted
+  envelopes from that runner.
 - On reconnect, the sink replays the latest known state per output in strictly
   ascending `sequence` order (including `valid: false` invalidations).
-- Consumers should track high-water marks per `(session_id, group, name)` —
-  ignoring envelopes with `sequence <= last_seen` so stateful snapshots are
-  idempotent and one-shot impulse Signals are not re-triggered on reconnect —
-  and enforce an independent receiver-side staleness TTL.
+- Every downstream consumer (in Rust, Go, Python, C++, TypeScript, or any other
+  language) should follow the same four-step state machine:
+  1. **Detect runner restarts via `session_id`:** when `session_id` changes for
+     a `group`, reset stored high-water marks and clear all cached values for
+     that `group` so stale values from the previous process never linger.
+  2. **Deduplicate reconnect replays per `(session_id, group, name)`:** apply
+     an envelope only when `sequence > last_seen` (do not require
+     `sequence == last_seen + 1`). This keeps stateful Signals idempotent,
+     handles subset subscriptions cleanly, and prevents reconnect replays from
+     re-triggering one-shot impulse Signals.
+  3. **Clear immediately when `valid` is `false`:** drop or disable the Signal
+     at once (`value` is `null`) — never hold onto the previous numeric value.
+  4. **Enforce an independent receiver-side staleness TTL:** treat a cached
+     value as unavailable when `now_ns - received_at_ns > ttl_ns` (monotonic
+     local clock) or `now_ns - published_ts_ns > ttl_ns` (wall clock on
+     time-synced hosts), so a dead runner or severed connection never leaves an
+     old value active. Size `ttl_ns` above the output's expected quiet interval
+     (or include a `TimeClock`-driven liveness Signal if an output can stay
+     unchanged for long periods).
+
+### Consumer Integration Examples
+
+#### Python TCP / Unix NDJSON Consumer
+
+For `tcp` and `unix` sinks, your bot **listens** on the configured socket and
+`monte_signal_runner` connects out to it (reconnecting automatically with
+backoff if your bot restarts). This self-contained standard-library consumer
+implements the four-step contract above:
+
+```python
+import json, socket, time
+
+class SignalCache:
+    def __init__(self, ttl_ns: int = 5_000_000_000) -> None:
+        self.ttl_ns = ttl_ns
+        self.session_by_group: dict[str, str] = {}
+        self.last_seq: dict[tuple[str, str, str], int] = {}
+        self.values: dict[tuple[str, str], tuple[object, int]] = {}
+
+    def apply(self, env: dict) -> None:
+        if env.get("schema_version") != 1:
+            return
+        sid, grp, name, seq = env["session_id"], env["group"], env["name"], env["sequence"]
+        # 1. Detect runner restart: reset per-group high-water marks and clear stale values.
+        if self.session_by_group.get(grp) not in (None, sid):
+            self.last_seq = {k: v for k, v in self.last_seq.items() if k[1] != grp}
+            self.values = {k: v for k, v in self.values.items() if k[0] != grp}
+        self.session_by_group[grp] = sid
+        # 2. Deduplicate reconnect replays per (session_id, group, name).
+        if seq <= self.last_seq.get((sid, grp, name), 0):
+            return
+        self.last_seq[(sid, grp, name)] = seq
+        # 3. Immediately clear/disable on valid=false; never keep a previous numeric value.
+        if not env["valid"]:
+            self.values.pop((grp, name), None)
+            return
+        self.values[(grp, name)] = (env["value"], time.monotonic_ns())
+
+    def get(self, group: str, name: str):
+        # 4. Enforce independent staleness TTL (or check time.time_ns() - published_ts_ns).
+        entry = self.values.get((group, name))
+        if entry is None or time.monotonic_ns() - entry[1] > self.ttl_ns:
+            return None
+        return entry[0]
+
+cache = SignalCache(ttl_ns=5_000_000_000)
+with socket.create_server(("127.0.0.1", 9100)) as server:
+    # For a Unix sink, bind socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) instead.
+    while True:
+        conn, _ = server.accept()
+        with conn, conn.makefile("r", encoding="utf-8") as stream:
+            for line in stream:
+                if line.strip():
+                    cache.apply(json.loads(line))
+```
+
+In a multi-threaded bot, protect `SignalCache` with a lock (or run `apply` and
+`get` on the same event loop). On time-synced or single-host deployments, you
+can also drop envelopes on arrival when `time.time_ns() - env["published_ts_ns"] > ttl_ns`
+to bound transport queueing delay.
+
+#### NATS Subject Subscription Pattern
+
+With `"sink": {"type": "nats"}`, subscribe to either an entire group
+(`signal.<group>.>`) or a specific output (`signal.<group>.<name>`) and feed
+decoded payloads into the same `SignalCache`:
+
+```python
+import asyncio, json, nats
+
+async def consume_nats(cache: SignalCache) -> None:
+    nc = await nats.connect("nats://user:pass@127.0.0.1:4222")
+    # Use "signal.<group>.>" for every output or "signal.<group>.<name>" for a subset.
+    sub = await nc.subscribe("signal.fair_values.>")
+    async for msg in sub.messages:
+        cache.apply(json.loads(msg.data))
+```
+
+Because `sequence` increments globally across all outputs in a runner's
+`session_id`, a consumer subscribed to a subset of outputs (such as
+`signal.fair_values.btc_mid`) legitimately observes gaps whenever other outputs
+emit in between — and reconnect replays likewise skip superseded sequence
+numbers. Tracking `sequence > last_seen` per `(session_id, group, name)` rather
+than expecting contiguous `last_seen + 1` handles subset subscriptions and
+reconnect resyncs cleanly while still blocking duplicate replays.
 
 ## Evaluation, Throttling, And Validity Semantics
 
@@ -260,6 +451,151 @@ Every emitted update is serialized as a JSON object with `schema_version: 1`:
    `min_publish_interval_ms` compares elapsed time since the last emission.
    Updates suppressed solely by `min_publish_interval_ms` schedule a trailing
    flush once the interval elapses.
+
+## Common Deployment Recipes
+
+### Alternate Channel Or Custom NATS Subject
+
+Use `feed_overrides` when a Feed should read a non-default live channel (such
+as `.bbo`) or a custom concrete NATS subject, or when one Feed needs a tighter
+staleness limit than `stale_feed_age_seconds`:
+
+```json
+{
+  "group": "fair_values",
+  "signals": [
+    {
+      "id": "Midpoint:btc",
+      "type": "Midpoint",
+      "instrument": "BINANCE.BTCUSDT"
+    },
+    {
+      "id": "Midpoint:okx",
+      "type": "Midpoint",
+      "instrument": "OKX.BTCUSDTP"
+    }
+  ],
+  "outputs": [
+    { "name": "btc_mid", "signal_id": "Midpoint:btc" },
+    { "name": "okx_mid", "signal_id": "Midpoint:okx" }
+  ],
+  "feed_overrides": {
+    "BINANCE.BTCUSDT": {
+      "channel": "bbo",
+      "stale_age_seconds": 5.0
+    },
+    "OKX.BTCUSDTP": {
+      "subject": "custom.md.okx.btcusdtp.bbo",
+      "stale_age_seconds": 5.0
+    }
+  },
+  "sink": { "type": "nats" }
+}
+```
+
+- `channel` appends `.<channel>` to the standard market-data subject
+  (`md.binance.btcusdt.bbo`); `subject` specifies an exact concrete NATS
+  subject without wildcards (`*`, `>`). Set `channel` or `subject`, not both.
+- `stale_age_seconds` overrides `stale_feed_age_seconds` for that Feed and also
+  sets its default silence limit when `max_feed_silence_seconds` is unset for
+  that instrument.
+- In Python, pass `feed_overrides={"BINANCE.BTCUSDT": SignalRunnerFeedOverride(channel="bbo", stale_age_seconds=5.0)}`.
+
+### On-Chain Proposed Blocks
+
+To follow on-chain recorders' [proposed channel](../glossary.md#market-data-recording)
+(`.proposed`) instead of finalized blocks (`.default`), set
+`"onchain_blocks": "proposed"`:
+
+```json
+{
+  "group": "monad_fair",
+  "signals": [
+    {
+      "id": "Midpoint:kuru_mon",
+      "type": "Midpoint",
+      "instrument": "KURU2.MONUSDC"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "kuru_mon_mid",
+      "signal_id": "Midpoint:kuru_mon"
+    }
+  ],
+  "onchain_blocks": "proposed",
+  "sink": {
+    "type": "unix",
+    "path": "/run/monte/signals.sock"
+  }
+}
+```
+
+- Off-chain Feeds in the same config stay on `.default` unless overridden via
+  `feed_overrides`.
+- When a proposal is abandoned, the recorder publishes a resync on a new
+  `publisher_session_id` and `monte_signal_runner` automatically re-seeds the
+  Feed from it.
+
+### Tuning Deadband And Throttling
+
+Combine `min_delta` and `min_publish_interval_ms` on an output entry to cut
+downstream churn without sacrificing correctness or freshness:
+
+```json
+{
+  "name": "btc_mid",
+  "signal_id": "Midpoint:btc",
+  "min_publish_interval_ms": 25,
+  "min_delta": 0.05
+}
+```
+
+- **Cumulative deadband (`min_delta`):** compares
+  `abs(current - last_published) >= min_delta`, so small price moves are
+  filtered out while gradual drift still emits as soon as cumulative movement
+  reaches `min_delta`. Leave `min_delta` unset for one-shot impulse Signals or
+  text outputs.
+- **Trailing-edge throttle (`min_publish_interval_ms`):** caps steady-state
+  publish rate during bursts. Updates suppressed solely by the cooldown
+  schedule a **trailing-edge flush** once the interval elapses (preserving the
+  triggering `event_ts_ns` unless superseded), so consumers never stay pinned
+  to a pre-burst value.
+- **Validity flips bypass both:** every `valid: true -> false` invalidation and
+  `valid: false -> true` recovery emits immediately regardless of `min_delta`
+  or `min_publish_interval_ms`.
+
+### Low-Latency Host Tuning
+
+On Linux production hosts, pair `--busy-poll` with `--pin-cpu N` on an isolated
+core to eliminate socket wake-up jitter:
+
+```sh
+target/release/monte_signal_runner \
+  --config /etc/monte/signal_runner.json \
+  --secrets-env /etc/monte/nats.env \
+  --busy-poll \
+  --pin-cpu 6
+```
+
+- Reserve CPU `N` with kernel/systemd isolation (avoid CPU 0 and avoid sharing
+  a physical core's hyperthread sibling with another spinning process; see
+  [CPU isolation](host-tuning.md#cpu-isolation)).
+- `--pin-cpu` pins the main market-data and Signal evaluation loop. Background
+  sink I/O (`nats`, `tcp`, `unix`) runs on its own thread so slow consumers or
+  reconnects never block the pinned loop.
+- On the same host, use `unix` or loopback `tcp` for minimal transport hop
+  latency, or `nats` when multiple independent consumers fan out from one
+  runner.
+
+## Troubleshooting
+
+| Symptom / Error | Likely Cause | Resolution |
+| --- | --- | --- |
+| `subjects match feed <instrument> on more than one channel` | An explicit `subjects` or `--subject` wildcard (such as `md.binance.btcusdt.*` or `md.>`) matches more than one live stream channel for a Feed. | Name the channel explicitly (for example `md.binance.*.bbo` or `md.binance.btcusdt.default`), or remove `subjects` and set per-instrument `feed_overrides` (`channel` or concrete `subject`). |
+| `monte_signal_runner requires credentials in NATS_URL ...` | NATS credential enforcement is enabled by default and the resolved URL has no `user:pass@` or `token@`. | For local unauthenticated testing, pass `--allow-unauthenticated-nats`. For production, supply authenticated credentials in `NATS_URL`, `--nats-url`, or `--secrets-env` (see [NATS Authentication](nats-server.md#authentication)). |
+| Output never emits, or `waiting_for_feeds=[...]` appears in the `stderr` status line | Outputs stay silent at startup until first valid; listed Feeds are unseeded, silent, stale, gapped (held 10 s on skipped `publisher_sequence`), or crossed. | Run `--validate-only` to check the resolved `subjects=...` list against what the recorder publishes (`feed_overrides` / `onchain_blocks`), and inspect `stderr` for `stale`, `lost ... message`, `crossed`, or `ignored envelope ... on unexpected subject` logs. |
+| `dropped > 0` in the `stderr` status line (or `sink dropped ... signal envelope(s)`) | Consumer stalled, disconnected, or fell behind, saturating the bounded background sink queue (`16,384` envelopes) or hitting stream write timeouts / NATS publish errors. | Check consumer liveness, socket/NATS connectivity, and consumer read throughput, or raise `min_publish_interval_ms` / `min_delta`. The runner stays non-blocking, retries synchronously rejected emits with bounded backoff (50 ms to 1 s) so validity transitions are preserved even during silence, and replays the latest envelope per output in ascending `sequence` order after reconnect. |
 
 ## Extension Repo Usage
 
