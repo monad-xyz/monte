@@ -105,6 +105,18 @@ must not contain `strategy` or `strategy_path`.
 | `onchain_blocks` | no | Which blocks on-chain feeds follow: `finalized` (the default) or `proposed`, on the live stream's proposed channel. See [Proposed Channel](market-data-spec/onchain-engine.md#proposed-channel). |
 | `post_trade` | no | Post-trade writer settings: `async_queue_capacity`. Output paths are not config; `monte_bot` writes to `--output-dir` (see [Output Files](../operations/live-strategies.md#output-files)), and `jsonl_path`, `actions_csv_path`, and `responses_csv_path` are rejected. |
 | `max_feed_silence_seconds` | no | Instrument-to-seconds map: how long a feed may go without an envelope before the live runtime marks it stale, for feeds that should not use the default of 30 s (90 s for an on-chain feed). Each instrument must be one of the strategy's feeds, and each limit positive. See [Silent Feeds](../architecture/feed-validity.md#silent-feeds). |
+| `feed_overrides` | no | Instrument-to-override map: per-feed live runtime overrides for NATS subject/channel routing, seeding policy, trade-impact behavior, book depth capping, and arriving-data staleness limits. Each instrument must be one of the strategy's feeds. |
+
+`feed_overrides.<instrument>` takes only these fields (unknown fields are rejected):
+
+| Field | Meaning |
+| --- | --- |
+| `channel` | Override the channel token in `md.<venue>.<symbol>.<channel>` (for example `"bbo"`, `"proposed"`, or `"default"`). Must be a non-empty ASCII NATS token without `.`, whitespace, or wildcards (`*`, `>`). Mutually exclusive with `subject`. |
+| `subject` | Explicit full NATS subject override (non-empty dot-separated ASCII tokens without whitespace or wildcards). Mutually exclusive with `channel`. |
+| `seeding_mode` | Override how the feed becomes valid: `default` (venue default), `immediate` (seed on the first book update or non-empty book snapshot), or `wait_for_snapshot` (require a non-empty book snapshot). |
+| `trades_lead_the_book` | Boolean overriding `SourceExchange::trades_lead_the_book` for this instrument. |
+| `caps_book_depth` | Boolean overriding `SourceExchange::caps_book_depth` (whether `max_book_depth_bps` trimming applies to this instrument). |
+| `stale_age_seconds` | Finite positive number of seconds (at most `86400`) overriding the live arriving-data staleness limit (`30` s by default). If lower than the 2 s recovery threshold, recovery uses the same tighter threshold. Silence timeouts remain controlled by `max_feed_silence_seconds`. |
 
 Every venue type also takes `private_key_env`, the environment variable its
 signing key is read from (default `STRATEGY_PRIVATE_KEY`), except `Okx`,

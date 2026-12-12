@@ -724,6 +724,7 @@ pub(super) struct LiveRuntime<V: LiveVenue> {
     pub(super) strategy_log: strategy_control::StrategyLog,
     feed_sequences: FeedSequences,
     feed_silence: FeedSilence,
+    feed_stale_ages: FeedStaleAges,
     packet_order_event_cycles: Vec<StrategyEngineOrderEventCycle>,
     pub(super) backlog_recovery: BacklogRecovery,
 }
@@ -764,6 +765,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
             strategy_log: strategy_control::StrategyLog::disabled(),
             feed_sequences: FeedSequences::default(),
             feed_silence: FeedSilence::from_config(config),
+            feed_stale_ages: FeedStaleAges::from_config(config),
             packet_order_event_cycles: Vec::new(),
             backlog_recovery: BacklogRecovery::default(),
         })
@@ -932,7 +934,13 @@ impl<V: LiveVenue> LiveRuntime<V> {
             || is_unexpected_snapshot(&packet, &self.runner.engine.market_data)
         {
             true => None,
-            false => update_feed_age(&mut self.runner.engine.market_data, &packet, envelope, now),
+            false => update_feed_age_with_limits(
+                &mut self.runner.engine.market_data,
+                &packet,
+                envelope,
+                now,
+                &self.feed_stale_ages,
+            ),
         };
         let fresh_again = age_change.as_ref().is_some_and(|hold| !hold.holds);
         if let Some(hold) = age_change

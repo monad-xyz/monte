@@ -217,6 +217,14 @@ impl Feeds {
         }
     }
 
+    pub(crate) fn set_trades_lead_the_book_at(
+        &mut self,
+        index: FeedIndex,
+        trades_lead_the_book: bool,
+    ) {
+        self.slots[index.get()].trades_lead_the_book = trades_lead_the_book;
+    }
+
     /// Whether the mark changed.
     pub(crate) fn set_stale_at(&mut self, index: FeedIndex, stale: bool) -> bool {
         let slot = &mut self.slots[index.get()];
@@ -235,7 +243,11 @@ impl Feeds {
 
     /// Build a feed for a new instrument, after every existing one. The
     /// caller checks it has none yet.
-    pub(crate) fn push(&mut self, feed: Feed) -> FeedIndex {
+    pub(crate) fn push_with_trades_lead_the_book(
+        &mut self,
+        feed: Feed,
+        trades_lead_the_book: bool,
+    ) -> FeedIndex {
         let source = SourceExchange::from_instrument(feed.instrument());
         let index = FeedIndex(
             u32::try_from(self.slots.len()).expect("an engine holds fewer than 2^32 feeds"),
@@ -255,7 +267,7 @@ impl Feeds {
             stale: false,
             gapped: false,
             order_by_order: source.is_order_by_order(),
-            trades_lead_the_book: source.trades_lead_the_book(),
+            trades_lead_the_book,
             trades_lead_the_book_by_sequence: source.trades_lead_the_book_by_sequence(),
             last_book_source_sequence: None,
             last_book_venue_timestamp_ns: None,
@@ -302,7 +314,7 @@ mod tests {
     #[test]
     fn atlas_sequence_gated_trade_cleaning_respects_sequence_venue_time_and_unseed_resets() {
         let mut feeds = Feeds::default();
-        let idx = feeds.push(Feed::new("ATLAS.BTCUSDTP"));
+        let idx = feeds.push_with_trades_lead_the_book(Feed::new("ATLAS.BTCUSDTP"), false);
 
         // Missing header or missing source_sequence never cleans.
         assert!(!feeds.should_apply_trade_impact_at(idx, None));

@@ -57,12 +57,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 mod envelope_timing;
+mod feed_overrides;
 mod feed_silence;
 mod kuru_live;
 mod live;
 mod live_sim;
 mod multi_venue;
 mod strategy_control;
+
+use feed_overrides::{FeedStaleAges, candidate_subjects_for_feed, default_subject_for_feed};
 
 use feed_silence::FeedSilence;
 #[cfg(test)]
@@ -883,6 +886,7 @@ struct ShadowRuntime {
     strategy_log: strategy_control::StrategyLog,
     feed_sequences: FeedSequences,
     feed_silence: FeedSilence,
+    feed_stale_ages: FeedStaleAges,
 }
 
 impl ShadowRuntime {
@@ -933,6 +937,7 @@ impl ShadowRuntime {
             strategy_log: strategy_control::StrategyLog::disabled(),
             feed_sequences: FeedSequences::default(),
             feed_silence: FeedSilence::from_config(config),
+            feed_stale_ages: FeedStaleAges::from_config(config),
         })
     }
 
@@ -1058,7 +1063,15 @@ impl ShadowRuntime {
         let skip_age = !self.feed_silence.last_envelope_was_new(packet.instrument())
             || is_unexpected_snapshot(&packet, &self.runner.engine.market_data);
         let age_change = (!skip_age)
-            .then(|| update_feed_age(&mut self.runner.engine.market_data, &packet, envelope, now))
+            .then(|| {
+                update_feed_age_with_limits(
+                    &mut self.runner.engine.market_data,
+                    &packet,
+                    envelope,
+                    now,
+                    &self.feed_stale_ages,
+                )
+            })
             .flatten();
         let fresh_again = age_change.as_ref().is_some_and(|hold| !hold.holds);
         if let Some(hold) = age_change
@@ -1429,10 +1442,12 @@ enum FeedAgeChange {
     Stale {
         instrument: InstrumentId,
         age_ns: u64,
+        limit_ns: u64,
     },
     Fresh {
         instrument: InstrumentId,
         age_ns: u64,
+        limit_ns: u64,
     },
 }
 
@@ -1447,15 +1462,23 @@ impl FeedAgeChange {
 
     fn message(&self) -> String {
         match self {
-            Self::Stale { instrument, age_ns } => format!(
+            Self::Stale {
+                instrument,
+                age_ns,
+                limit_ns,
+            } => format!(
                 "feed {instrument} stale: data arrived {:.1}s old (limit {}s); cancelling open orders and holding until it is fresh",
                 *age_ns as f64 / 1e9,
-                STALE_FEED_AGE_NS / 1_000_000_000
+                *limit_ns as f64 / 1e9,
             ),
-            Self::Fresh { instrument, age_ns } => format!(
+            Self::Fresh {
+                instrument,
+                age_ns,
+                limit_ns,
+            } => format!(
                 "feed {instrument} fresh again: data arrived {:.1}s old (under {}s)",
                 *age_ns as f64 / 1e9,
-                FRESH_FEED_AGE_NS / 1_000_000_000
+                *limit_ns as f64 / 1e9,
             ),
         }
     }
@@ -1468,32 +1491,59 @@ impl FeedAgeChange {
 /// its age comes from the envelope's block time: an RPC node that has fallen
 /// behind hands the recorder old blocks, which it receives, and stamps, late.
 /// A recorder that has fallen behind delivers old data and goes stale here,
-/// and stays stale until it has caught up to within `FRESH_FEED_AGE_NS`; one
-/// that sends nothing at all goes stale on the wall clock instead (see
-/// [`FeedSilence`]) and recovers here the same way. See
-/// docs/architecture/feed-validity.md.
+/// and stays stale until it has caught up to within `FRESH_FEED_AGE_NS` (or
+/// the feed's own stale limit when tighter); one that sends nothing at all
+/// goes stale on the wall clock instead (see [`FeedSilence`]) and recovers
+/// here the same way. See docs/architecture/feed-validity.md.
+#[cfg(test)]
 fn update_feed_age(
     market_data: &mut MarketDataEngine,
     packet: &MarketDataPacket,
     envelope: Option<&EnvelopeMeta>,
     now_ns: u64,
 ) -> Option<FeedHold> {
+    update_feed_age_with_limits(
+        market_data,
+        packet,
+        envelope,
+        now_ns,
+        &FeedStaleAges::default(),
+    )
+}
+
+fn update_feed_age_with_limits(
+    market_data: &mut MarketDataEngine,
+    packet: &MarketDataPacket,
+    envelope: Option<&EnvelopeMeta>,
+    now_ns: u64,
+    stale_ages: &FeedStaleAges,
+) -> Option<FeedHold> {
     let instrument = packet.instrument().clone();
     let block_ns = envelope
         .filter(|_| SourceExchange::from_instrument(&instrument).is_onchain())
         .and_then(|meta| meta.event_ts_ns);
     let age_ns = now_ns.saturating_sub(block_ns.unwrap_or(packet.timestamp()));
+    let stale_limit_ns = stale_ages.stale_limit_ns(&instrument);
+    let fresh_limit_ns = stale_ages.fresh_limit_ns(&instrument);
     let stale = match market_data.feed_is_stale(&instrument) {
-        true => age_ns >= FRESH_FEED_AGE_NS,
-        false => age_ns > STALE_FEED_AGE_NS,
+        true => age_ns >= fresh_limit_ns,
+        false => age_ns > stale_limit_ns,
     };
     if !market_data.set_feed_stale(&instrument, stale) {
         return None;
     }
     Some(
         match stale {
-            true => FeedAgeChange::Stale { instrument, age_ns },
-            false => FeedAgeChange::Fresh { instrument, age_ns },
+            true => FeedAgeChange::Stale {
+                instrument,
+                age_ns,
+                limit_ns: stale_limit_ns,
+            },
+            false => FeedAgeChange::Fresh {
+                instrument,
+                age_ns,
+                limit_ns: fresh_limit_ns,
+            },
         }
         .hold(),
     )
@@ -1975,12 +2025,7 @@ fn shadow_subjects(
             ));
         };
         let instrument = InstrumentId::from(instrument);
-        // Only an on-chain venue's recorder publishes proposed blocks.
-        let channel = match SourceExchange::from_instrument(&instrument).is_onchain() {
-            true => config.onchain_blocks.channel(),
-            false => DEFAULT_CHANNEL,
-        };
-        subjects.push(market_data_subject_for_instrument(&instrument, channel));
+        subjects.push(default_subject_for_feed(config, &instrument));
     }
     subjects.sort();
     subjects.dedup();
@@ -2009,8 +2054,7 @@ fn check_configured_subjects(
         let instrument = InstrumentId::from(instrument);
         let mut subjects = Vec::new();
         let mut patterns = Vec::new();
-        for channel in live_channels(&instrument) {
-            let subject = market_data_subject_for_instrument(&instrument, channel);
+        for subject in candidate_subjects_for_feed(config, &instrument) {
             let matching = configured_subjects
                 .iter()
                 .filter(|pattern| subject_matches(pattern, &subject))
@@ -3014,6 +3058,7 @@ mod tests {
                 FeedAgeChange::Stale {
                     instrument: okx.clone(),
                     age_ns: STALE_FEED_AGE_NS + 1,
+                    limit_ns: STALE_FEED_AGE_NS,
                 }
                 .hold()
             )
@@ -3042,6 +3087,7 @@ mod tests {
                 FeedAgeChange::Fresh {
                     instrument: okx.clone(),
                     age_ns: FRESH_FEED_AGE_NS - 1,
+                    limit_ns: FRESH_FEED_AGE_NS,
                 }
                 .hold()
             )
@@ -3099,6 +3145,7 @@ mod tests {
                 FeedAgeChange::Stale {
                     instrument: kuru.clone(),
                     age_ns: now - block_ns,
+                    limit_ns: STALE_FEED_AGE_NS,
                 }
                 .hold()
             )
