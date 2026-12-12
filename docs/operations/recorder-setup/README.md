@@ -9,6 +9,10 @@
 Related docs:
 - [Recording](../../architecture/recording.md) — why the recording contract is
   shaped this way.
+- [On-chain Venue Recording](onchain.md) — shared setup for KURU2, Crystal,
+  Perpl, UNIV3, and UNIV4 recorders.
+- [Chain Event Stream Integration](chain-event-stream.md) — connecting a
+  custom block-and-log listener via `ONCHAIN_EVENT_STREAM_URL`.
 - [Finalizer And Repair](repair.md) — recovering files left open by a crash.
 - [Data Backfill](../data-backfill/README.md) — backfilling on-chain venues,
   Databento, and Pyth Pro.
@@ -120,6 +124,10 @@ segments fall back to `legacy-market.json`; see
 | [UNIV3](../../venues/market-data/univ3.md) | `univ3_recorder` | `chain_id`, `pool_address` |
 | [UNIV4](../../venues/market-data/univ4.md) | `univ4_recorder` | `chain_id`, `pool_id`, pool key |
 | [Upbit](../../venues/market-data/upbit.md) | `upbit_recorder` | `market` |
+
+Shared settings for on-chain venues (Crystal, KURU2, Perpl, UNIV3, UNIV4) live
+in [On-chain Venue Recording](onchain.md) and
+[Chain Event Stream Integration](chain-event-stream.md).
 
 ## Build And Smoke Test
 

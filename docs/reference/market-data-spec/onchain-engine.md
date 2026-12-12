@@ -160,6 +160,9 @@ Follow-mode recorders optionally consume a push-based block and log stream inste
 of subscribing to `monadNewHeads` and calling `eth_getBlockReceipts` /
 `eth_getLogs` on every live block
 ([src/onchain/event_stream.rs](../../../crates/market_data/src/onchain/event_stream.rs)).
+For step-by-step listener setup, runnable producer examples, integration
+patterns, and error troubleshooting, see the
+[Chain Event Stream Integration Guide](../../operations/recorder-setup/chain-event-stream.md).
 
 - **Configuration:** set `ONCHAIN_EVENT_STREAM_URL` to `tcp://host:port` (or
   bare `host:port`) or `unix:///path/to.sock`. Blank values are treated as unset,
