@@ -53,9 +53,12 @@ bounded backfill: see the
 
 Follow-mode on-chain recorders can opt into a push-based block and log stream
 with `ONCHAIN_EVENT_STREAM_URL` (`tcp://host:port`, bare `host:port`, or
-`unix:///path/to.sock`; empty opts out). When unset, recorders follow
-`monadNewHeads` and query JSON-RPC as before; bounded backfills ignore
-`ONCHAIN_EVENT_STREAM_URL`. See the
+`unix:///path/to.sock`; empty opts out), and tune the silent-stream read timeout
+with `ONCHAIN_EVENT_STREAM_READ_TIMEOUT_SECS` (positive integer seconds,
+default `60`; empty uses the default). When `ONCHAIN_EVENT_STREAM_URL` is unset,
+recorders follow `monadNewHeads` and query JSON-RPC as before; bounded backfills
+ignore `ONCHAIN_EVENT_STREAM_URL`. Incomplete pushed finalized blocks
+(`logs_complete: false`) verify the canonical block hash and returned log hashes
+against the fallback RPC before applying. See the
 [chain event stream specification](../../reference/market-data-spec/onchain-engine.md#chain-event-stream)
-for the `schema_version: 1` wire format, RPC fallback (gaps and
-`logs_complete: false`), and fail-fast behavior.
+for the `schema_version: 1` wire format, RPC fallback, and fail-fast behavior.

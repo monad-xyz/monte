@@ -19,7 +19,7 @@ use super::source::{LogSource, log_position};
 use super::speculative::{Speculator, Tee};
 use super::{BlockRef, OnchainVenue};
 use crate::evm_rpc::{RpcLog, parse_hex_u64};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use std::{
@@ -29,12 +29,18 @@ use std::{
     path::PathBuf,
     pin::Pin,
     task::{Context as TaskContext, Poll},
+    time::Duration,
 };
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
 
 /// Environment variable selecting the push-based chain event stream.
 pub(crate) const EVENT_STREAM_URL_ENV: &str = "ONCHAIN_EVENT_STREAM_URL";
+/// Environment variable overriding the silent-stream read timeout in seconds.
+pub(crate) const EVENT_STREAM_READ_TIMEOUT_SECS_ENV: &str =
+    "ONCHAIN_EVENT_STREAM_READ_TIMEOUT_SECS";
+/// Default read timeout for a silent or half-open chain event stream.
+pub(crate) const DEFAULT_EVENT_STREAM_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Wire protocol schema version accepted by this client.
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 
@@ -486,6 +492,7 @@ pub(crate) struct ChainEventStream<R = Transport> {
     line_buf: Vec<u8>,
     endpoint: String,
     max_frame_bytes: usize,
+    read_timeout: Duration,
 }
 
 impl ChainEventStream<Transport> {
@@ -528,7 +535,13 @@ impl<R: AsyncRead + Unpin> ChainEventStream<R> {
             line_buf: Vec::with_capacity(4096),
             endpoint: endpoint.into(),
             max_frame_bytes: MAX_FRAME_BYTES,
+            read_timeout: DEFAULT_EVENT_STREAM_READ_TIMEOUT,
         }
+    }
+
+    pub(crate) fn with_read_timeout(mut self, timeout: Duration) -> Self {
+        self.read_timeout = timeout;
+        self
     }
 
     #[cfg(test)]
@@ -537,16 +550,26 @@ impl<R: AsyncRead + Unpin> ChainEventStream<R> {
         self
     }
 
-    /// Read and validate the next wire frame, failing fast on EOF, transport
-    /// errors, oversized frames, or invalid JSON/schema.
+    /// Read and validate the next wire frame, failing fast on read timeout,
+    /// EOF, transport errors, oversized frames, or invalid JSON/schema.
     pub(crate) async fn next_event(&mut self) -> Result<ChainEvent> {
         self.line_buf.clear();
         let limit = (self.max_frame_bytes + 1) as u64;
-        let read = (&mut self.reader)
-            .take(limit)
-            .read_until(b'\n', &mut self.line_buf)
-            .await
-            .with_context(|| format!("chain event stream read failed ({})", self.endpoint))?;
+        let read = tokio::time::timeout(
+            self.read_timeout,
+            (&mut self.reader)
+                .take(limit)
+                .read_until(b'\n', &mut self.line_buf),
+        )
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "chain event stream silent for {:?} ({})",
+                self.read_timeout,
+                self.endpoint
+            )
+        })?
+        .with_context(|| format!("chain event stream read failed ({})", self.endpoint))?;
         if read == 0 {
             bail!("chain event stream disconnected (EOF) ({})", self.endpoint);
         }
@@ -648,10 +671,40 @@ impl<S: LogSource> LogSource for PushLogSource<'_, S> {
             return Ok(logs);
         }
         for (gap_from, gap_to) in missing {
+            let expected_hashes: BTreeMap<u64, String> = {
+                let headers = self.headers.borrow();
+                headers
+                    .range(gap_from..=gap_to)
+                    .map(|(&height, block)| (height, block.hash.clone()))
+                    .collect()
+            };
+            for (&height, expected_hash) in &expected_hashes {
+                let rpc_block = self.fallback.block(height).await.with_context(|| {
+                    format!(
+                        "fallback RPC failed to fetch canonical header for block {height} \
+                         (expected hash {expected_hash})"
+                    )
+                })?;
+                ensure!(
+                    rpc_block.number == height,
+                    "fallback RPC block {height} number mismatch: RPC returned {}",
+                    rpc_block.number
+                );
+                ensure!(
+                    rpc_block.hash.eq_ignore_ascii_case(expected_hash),
+                    "fallback RPC block {height} hash mismatch: RPC returned {}, \
+                     expected {expected_hash}",
+                    rpc_block.hash
+                );
+            }
             let gap_logs = self.fallback.logs(filters, gap_from, gap_to).await?;
-            logs.extend(gap_logs);
+            logs.extend(validate_fallback_gap_logs(
+                gap_from,
+                gap_to,
+                &expected_hashes,
+                gap_logs,
+            )?);
         }
-        logs.retain(|log| log.removed != Some(true));
         logs.sort_by_key(log_position);
         Ok(logs)
     }
@@ -712,6 +765,86 @@ fn missing_ranges_from_map<V>(map: &BTreeMap<u64, V>, from: u64, to: u64) -> Vec
         ranges.push((cursor, to));
     }
     ranges
+}
+
+fn eq_opt_ascii_case(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn rpc_logs_equivalent(a: &RpcLog, b: &RpcLog) -> bool {
+    eq_opt_ascii_case(a.address.as_deref(), b.address.as_deref())
+        && a.topics.len() == b.topics.len()
+        && a.topics
+            .iter()
+            .zip(&b.topics)
+            .all(|(lhs, rhs)| lhs.eq_ignore_ascii_case(rhs))
+        && a.data.eq_ignore_ascii_case(&b.data)
+        && eq_opt_ascii_case(a.block_hash.as_deref(), b.block_hash.as_deref())
+        && a.transaction_hash.eq_ignore_ascii_case(&b.transaction_hash)
+}
+
+/// Validate fallback RPC logs for `[gap_from, gap_to]`, checking expected
+/// block hashes for remembered headers and deduplicating identical logs across
+/// overlapping filters while failing fast on conflicting positions.
+fn validate_fallback_gap_logs(
+    gap_from: u64,
+    gap_to: u64,
+    expected_hashes: &BTreeMap<u64, String>,
+    gap_logs: Vec<RpcLog>,
+) -> Result<Vec<RpcLog>> {
+    let mut kept: Vec<RpcLog> = Vec::with_capacity(gap_logs.len());
+    let mut seen: BTreeMap<(u64, u64, u64), usize> = BTreeMap::new();
+    for (idx, log) in gap_logs.into_iter().enumerate() {
+        if log.removed == Some(true) {
+            continue;
+        }
+        let log_block = parse_hex_u64(&log.block_number).with_context(|| {
+            format!(
+                "fallback RPC log[{idx}] has invalid blockNumber {:?}",
+                log.block_number
+            )
+        })?;
+        let tx_idx = parse_hex_u64(&log.transaction_index).with_context(|| {
+            format!(
+                "fallback RPC log[{idx}] has invalid transactionIndex {:?}",
+                log.transaction_index
+            )
+        })?;
+        let log_idx = parse_hex_u64(&log.log_index).with_context(|| {
+            format!(
+                "fallback RPC log[{idx}] has invalid logIndex {:?}",
+                log.log_index
+            )
+        })?;
+        ensure!(
+            (gap_from..=gap_to).contains(&log_block),
+            "fallback RPC log[{idx}] blockNumber {log_block} is outside requested range {gap_from}..={gap_to}"
+        );
+        if let Some(expected_hash) = expected_hashes.get(&log_block) {
+            let actual_hash = log.block_hash.as_deref().with_context(|| {
+                format!("fallback RPC log[{idx}] in block {log_block} is missing blockHash (expected {expected_hash})")
+            })?;
+            ensure!(
+                actual_hash.eq_ignore_ascii_case(expected_hash),
+                "fallback RPC log[{idx}] in block {log_block} blockHash {actual_hash} does not match expected finalized hash {expected_hash}"
+            );
+        }
+        let pos = (log_block, tx_idx, log_idx);
+        if let Some(&existing_idx) = seen.get(&pos) {
+            ensure!(
+                rpc_logs_equivalent(&kept[existing_idx], &log),
+                "fallback RPC returned conflicting logs at block {log_block} (transactionIndex={tx_idx}, logIndex={log_idx})"
+            );
+            continue;
+        }
+        seen.insert(pos, kept.len());
+        kept.push(log);
+    }
+    Ok(kept)
 }
 
 /// Drive `engine` and a [`Speculator`] from a push-based [`ChainEventReceiver`].

@@ -163,7 +163,11 @@ of subscribing to `monadNewHeads` and calling `eth_getBlockReceipts` /
 
 - **Configuration:** set `ONCHAIN_EVENT_STREAM_URL` to `tcp://host:port` (or
   bare `host:port`) or `unix:///path/to.sock`. Blank values are treated as unset,
-  so operators can opt out with `ONCHAIN_EVENT_STREAM_URL=`.
+  so operators can opt out with `ONCHAIN_EVENT_STREAM_URL=`. Optionally set
+  `ONCHAIN_EVENT_STREAM_READ_TIMEOUT_SECS` (positive integer seconds, default
+  `60`; blank uses the default) to bound how long a silent or half-open stream
+  may go without delivering a complete frame (including `Heartbeat`) before
+  failing fast.
 - **Scope:** shared across all on-chain recorders (`kuru2_recorder`,
   `crystal_recorder`, `perpl_recorder`, `univ3_recorder`, `univ4_recorder`) in
   follow mode (`END_BLOCK` omitted). When `ONCHAIN_EVENT_STREAM_URL` is unset,
@@ -173,8 +177,13 @@ of subscribing to `monadNewHeads` and calling `eth_getBlockReceipts` /
   block and the finalized head, missing-block gap fills between `next_block` and
   a pushed `FinalizedBlock`, incomplete pushed finalized blocks
   (`"logs_complete": false`), and window-boundary `OnchainVenue::verify`
-  continue to use `RpcLogSource`. Exact-once segment publication and restart
-  recovery are unchanged.
+  continue to use `RpcLogSource`. When falling back to RPC for an incomplete
+  finalized block, the recorder first checks the fallback RPC's canonical block
+  header against the pushed `block_hash`, verifies every returned non-removed
+  log falls in the requested range with a matching `blockHash`, and deduplicates
+  identical logs from overlapping filters while rejecting conflicting logs at
+  the same `(blockNumber, transactionIndex, logIndex)`. Exact-once segment
+  publication and restart recovery are unchanged.
 - **Local filtering and zero-RPC steady state:** pushed `ProposedBlock` frames
   feed directly into the proposed channel (`Speculator`), filtered locally
   against `OnchainVenue::log_filters()` without `eth_getBlockReceipts` polling.
@@ -186,11 +195,13 @@ of subscribing to `monadNewHeads` and calling `eth_getBlockReceipts` /
   channel, the proposed channel immediately resyncs from the finalized book on a
   new publisher session. Competing `FinalizedBlock` frames without a preceding
   `AbandonedBlock` resync on finalization as usual.
-- **Fail-fast contract:** any transport error, EOF, truncated frame, oversized
-  frame (> 64 MiB), invalid JSON, unsupported `schema_version`, finalized
-  `parent_hash` ancestry mismatch, duplicate `(transactionIndex, logIndex)`
-  within a block frame, or log/block header mismatch terminates the recorder
-  with an error so the host supervisor restarts it cleanly.
+- **Fail-fast contract:** any transport error, silent-stream read timeout, EOF,
+  truncated frame, oversized frame (> 64 MiB), invalid JSON, unsupported
+  `schema_version`, finalized `parent_hash` ancestry mismatch, duplicate
+  `(transactionIndex, logIndex)` within a block frame, log/block header
+  mismatch, or fallback RPC block-hash, log-hash, or conflicting log-position
+  mismatch terminates the recorder with an error so the host supervisor restarts
+  it cleanly.
 
 ### Wire Protocol (`schema_version: 1`)
 

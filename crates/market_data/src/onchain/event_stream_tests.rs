@@ -288,6 +288,8 @@ impl OnchainVenue for FilteredVenue {
 #[derive(Default)]
 struct CountingLogSource {
     block_logs: BTreeMap<u64, Vec<RpcLog>>,
+    block_hash_overrides: BTreeMap<u64, String>,
+    failing_blocks: HashSet<u64>,
     logs_calls: RefCell<Vec<(u64, u64)>>,
     block_calls: RefCell<Vec<u64>>,
     prefetch_calls: RefCell<Vec<(u64, u64)>>,
@@ -315,9 +317,17 @@ impl LogSource for CountingLogSource {
 
     async fn block(&self, number: u64) -> Result<BlockRef> {
         self.block_calls.borrow_mut().push(number);
+        if self.failing_blocks.contains(&number) {
+            bail!("Block requested not found: {number}");
+        }
+        let hash = self
+            .block_hash_overrides
+            .get(&number)
+            .cloned()
+            .unwrap_or_else(|| canonical_hash(number));
         Ok(BlockRef {
             number,
-            hash: canonical_hash(number),
+            hash,
             timestamp_ns: block_ts_ns(number),
         })
     }
@@ -1509,6 +1519,7 @@ fn run_wires_event_stream_url_end_to_end_with_rpc_catchup() {
             ("BATCH_BLOCKS", None),
             ("MARKET_DATA_SEGMENT_SPOOL", Some("none")),
             ("ONCHAIN_EVENT_STREAM_URL", Some(&stream_url)),
+            ("ONCHAIN_EVENT_STREAM_READ_TIMEOUT_SECS", None),
             ("NATS_URL", None),
         ],
         || {
@@ -1917,10 +1928,11 @@ async fn incomplete_finalized_block_falls_back_to_rpc_logs_while_complete_uses_z
     .unwrap_err();
     assert!(format!("{err:#}").contains("EOF"), "{err:#}");
 
-    // Fallback logs() ran ONLY for logs_complete=false blocks 101 and 104;
-    // block headers were remembered from the pushed frames with zero header RPC calls.
+    // Fallback logs() and canonical header verification ran ONLY for
+    // logs_complete=false blocks 101 and 104; complete blocks 102 and 103 made
+    // zero fallback RPC calls.
     assert_eq!(*fallback.logs_calls.borrow(), vec![(101, 101), (104, 104)]);
-    assert!(fallback.block_calls.borrow().is_empty());
+    assert_eq!(*fallback.block_calls.borrow(), vec![101, 104]);
     assert!(fallback.prefetch_calls.borrow().is_empty());
 
     assert_eq!(
@@ -2084,4 +2096,445 @@ async fn incomplete_proposed_block_skips_speculative_application() {
             "trade MARKET_A log=3 count=2",
         ]
     );
+}
+
+#[tokio::test]
+async fn incomplete_finalized_block_rejects_mismatched_rpc_log_hash() {
+    let dir = TempDir::new("incomplete_mismatched_log_hash");
+    let settings = engine_settings(dir.path());
+    let mut fallback = CountingLogSource::default();
+    // Fallback block(101) returns canonical_hash(101), but eth_getLogs returns
+    // a log tagged with a different fork hash.
+    fallback.block_logs.insert(
+        101,
+        vec![make_rpc_log(
+            101,
+            Some(&canonical_hash(999)),
+            MARKET_A_ADDR,
+            &[TRADE_TOPIC],
+            0,
+            5,
+            None,
+        )],
+    );
+
+    let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
+        .await
+        .unwrap();
+    let mut finalized_sink = RecordingSink::default();
+    engine
+        .record_to(&fallback, &settings, &mut finalized_sink, START)
+        .await
+        .unwrap();
+    fallback.reset_counts();
+
+    let wire = format!(
+        "{}\n",
+        json!({
+            "schema_version": 1,
+            "type": "FinalizedBlock",
+            "block_number": 101,
+            "block_hash": canonical_hash(101),
+            "parent_hash": canonical_hash(100),
+            "timestamp_ns": block_ts_ns(101),
+            "logs": [],
+            "logs_complete": false,
+        })
+    );
+    let mut stream = ChainEventStream::from_reader(wire.as_bytes(), "test://mismatch-log-hash");
+    let proposed_sink = RecordingSink::default();
+    let err = follow_event_stream(
+        &mut engine,
+        &fallback,
+        &settings,
+        &mut stream,
+        &mut finalized_sink,
+        proposed_sink.clone(),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        format!("{err:#}").contains("does not match expected finalized hash"),
+        "expected log blockHash mismatch error, got: {err:#}"
+    );
+    assert_eq!(engine.last_block().number, 100);
+    assert_eq!(engine.next_block(), 101);
+    assert_eq!(*fallback.block_calls.borrow(), vec![101]);
+    assert_eq!(*fallback.logs_calls.borrow(), vec![(101, 101)]);
+    assert_eq!(
+        finalized_sink.take(),
+        vec!["snapshot MARKET_A count=0", "snapshot MARKET_B count=0"]
+    );
+    assert_eq!(
+        proposed_sink.take(),
+        vec!["snapshot MARKET_A count=0", "snapshot MARKET_B count=0"]
+    );
+}
+
+#[tokio::test]
+async fn incomplete_finalized_block_rejects_missing_rpc_log_hash() {
+    let dir = TempDir::new("incomplete_missing_log_hash");
+    let settings = engine_settings(dir.path());
+    let mut fallback = CountingLogSource::default();
+    fallback.block_logs.insert(
+        101,
+        vec![make_rpc_log(
+            101,
+            None,
+            MARKET_A_ADDR,
+            &[TRADE_TOPIC],
+            0,
+            5,
+            None,
+        )],
+    );
+
+    let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
+        .await
+        .unwrap();
+    let mut finalized_sink = RecordingSink::default();
+    engine
+        .record_to(&fallback, &settings, &mut finalized_sink, START)
+        .await
+        .unwrap();
+    fallback.reset_counts();
+
+    let wire = format!(
+        "{}\n",
+        json!({
+            "schema_version": 1,
+            "type": "FinalizedBlock",
+            "block_number": 101,
+            "block_hash": canonical_hash(101),
+            "parent_hash": canonical_hash(100),
+            "timestamp_ns": block_ts_ns(101),
+            "logs": [],
+            "logs_complete": false,
+        })
+    );
+    let mut stream = ChainEventStream::from_reader(wire.as_bytes(), "test://missing-log-hash");
+    let proposed_sink = RecordingSink::default();
+    let err = follow_event_stream(
+        &mut engine,
+        &fallback,
+        &settings,
+        &mut stream,
+        &mut finalized_sink,
+        proposed_sink.clone(),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        format!("{err:#}").contains("missing blockHash"),
+        "expected missing blockHash error, got: {err:#}"
+    );
+    assert_eq!(engine.last_block().number, 100);
+    assert_eq!(engine.next_block(), 101);
+    assert_eq!(*fallback.block_calls.borrow(), vec![101]);
+    assert_eq!(*fallback.logs_calls.borrow(), vec![(101, 101)]);
+}
+
+#[tokio::test]
+async fn incomplete_finalized_block_rejects_mismatched_or_lagging_rpc_header() {
+    let wire = format!(
+        "{}\n",
+        json!({
+            "schema_version": 1,
+            "type": "FinalizedBlock",
+            "block_number": 101,
+            "block_hash": canonical_hash(101),
+            "parent_hash": canonical_hash(100),
+            "timestamp_ns": block_ts_ns(101),
+            "logs": [],
+            "logs_complete": false,
+        })
+    );
+
+    // Case 1: fallback RPC serves a different block hash for 101 while eth_getLogs
+    // would return []. Must fail fast before calling logs() and never record empty 101.
+    let dir1 = TempDir::new("incomplete_mismatched_header");
+    let settings1 = engine_settings(dir1.path());
+    let mut mismatched = CountingLogSource::default();
+    mismatched
+        .block_hash_overrides
+        .insert(101, canonical_hash(999));
+    let mut engine1 = Engine::open(FilteredVenue::new(), &mismatched, &settings1, START)
+        .await
+        .unwrap();
+    let mut finalized_sink1 = RecordingSink::default();
+    engine1
+        .record_to(&mismatched, &settings1, &mut finalized_sink1, START)
+        .await
+        .unwrap();
+    mismatched.reset_counts();
+
+    let mut stream1 = ChainEventStream::from_reader(wire.as_bytes(), "test://mismatched-header");
+    let err1 = follow_event_stream(
+        &mut engine1,
+        &mismatched,
+        &settings1,
+        &mut stream1,
+        &mut finalized_sink1,
+        RecordingSink::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err1:#}").contains("hash mismatch"),
+        "expected RPC header hash mismatch, got: {err1:#}"
+    );
+    assert_eq!(engine1.last_block().number, 100);
+    assert_eq!(*mismatched.block_calls.borrow(), vec![101]);
+    assert!(
+        mismatched.logs_calls.borrow().is_empty(),
+        "fallback logs() must not be called when canonical header check fails"
+    );
+
+    // Case 2: fallback RPC lags behind block 101 and returns an error from block(101).
+    let dir2 = TempDir::new("incomplete_lagging_header");
+    let settings2 = engine_settings(dir2.path());
+    let mut lagging = CountingLogSource::default();
+    lagging.failing_blocks.insert(101);
+    let mut engine2 = Engine::open(FilteredVenue::new(), &lagging, &settings2, START)
+        .await
+        .unwrap();
+    let mut finalized_sink2 = RecordingSink::default();
+    engine2
+        .record_to(&lagging, &settings2, &mut finalized_sink2, START)
+        .await
+        .unwrap();
+    lagging.reset_counts();
+
+    let mut stream2 = ChainEventStream::from_reader(wire.as_bytes(), "test://lagging-header");
+    let err2 = follow_event_stream(
+        &mut engine2,
+        &lagging,
+        &settings2,
+        &mut stream2,
+        &mut finalized_sink2,
+        RecordingSink::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err2:#}").contains("Block requested not found"),
+        "expected lagging RPC header error, got: {err2:#}"
+    );
+    assert_eq!(engine2.last_block().number, 100);
+    assert_eq!(*lagging.block_calls.borrow(), vec![101]);
+    assert!(
+        lagging.logs_calls.borrow().is_empty(),
+        "fallback logs() must not be called when RPC lags behind header"
+    );
+}
+
+#[tokio::test]
+async fn incomplete_finalized_block_accepts_verified_empty_rpc_result() {
+    let dir = TempDir::new("incomplete_verified_empty");
+    let settings = engine_settings(dir.path());
+    let fallback = CountingLogSource::default();
+
+    let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
+        .await
+        .unwrap();
+    let mut finalized_sink = RecordingSink::default();
+    engine
+        .record_to(&fallback, &settings, &mut finalized_sink, START)
+        .await
+        .unwrap();
+    fallback.reset_counts();
+
+    let wire = format!(
+        "{}\n",
+        json!({
+            "schema_version": 1,
+            "type": "FinalizedBlock",
+            "block_number": 101,
+            "block_hash": canonical_hash(101),
+            "parent_hash": canonical_hash(100),
+            "timestamp_ns": block_ts_ns(101),
+            "logs": [],
+            "logs_complete": false,
+        })
+    );
+    let mut stream = ChainEventStream::from_reader(wire.as_bytes(), "test://verified-empty");
+    let proposed_sink = RecordingSink::default();
+    let err = follow_event_stream(
+        &mut engine,
+        &fallback,
+        &settings,
+        &mut stream,
+        &mut finalized_sink,
+        proposed_sink.clone(),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(format!("{err:#}").contains("EOF"), "{err:#}");
+    assert_eq!(engine.last_block().number, 101);
+    assert_eq!(engine.last_block().hash, canonical_hash(101));
+    assert_eq!(engine.next_block(), 102);
+    assert_eq!(*fallback.block_calls.borrow(), vec![101]);
+    assert_eq!(*fallback.logs_calls.borrow(), vec![(101, 101)]);
+    assert_eq!(
+        finalized_sink.take(),
+        vec!["snapshot MARKET_A count=0", "snapshot MARKET_B count=0"]
+    );
+}
+
+#[tokio::test]
+async fn fallback_rpc_deduplicates_overlapping_filter_logs_and_rejects_conflicting_positions() {
+    let filters = FilteredVenue::new().log_filters();
+
+    // Case 1: identical log repeated (e.g. overlapping RPC filters, mixed hex case)
+    // is cleanly deduplicated to one log.
+    let mut dup_fallback = CountingLogSource::default();
+    let first = make_rpc_log(
+        101,
+        Some(&canonical_hash(101)),
+        MARKET_A_ADDR,
+        &[TRADE_TOPIC],
+        0,
+        5,
+        None,
+    );
+    let mut repeated_mixed_case = make_rpc_log(
+        101,
+        Some(&canonical_hash(101).to_ascii_uppercase()),
+        &MARKET_A_ADDR.to_ascii_uppercase(),
+        &[&TRADE_TOPIC.to_ascii_uppercase()],
+        0,
+        5,
+        None,
+    );
+    repeated_mixed_case.transaction_hash = first.transaction_hash.to_ascii_uppercase();
+    dup_fallback.block_logs.insert(
+        101,
+        vec![
+            first,
+            repeated_mixed_case,
+            make_rpc_log(
+                101,
+                Some(&canonical_hash(101)),
+                MARKET_B_ADDR,
+                &[TRADE_TOPIC],
+                0,
+                6,
+                None,
+            ),
+        ],
+    );
+    let push_dup = PushLogSource::new(&dup_fallback);
+    push_dup.remember_block(BlockRef {
+        number: 101,
+        hash: canonical_hash(101),
+        timestamp_ns: block_ts_ns(101),
+    });
+    let deduped = push_dup.logs(&filters, 101, 101).await.unwrap();
+    assert_eq!(deduped.len(), 2);
+    assert_eq!(deduped[0].log_index, "0x5");
+    assert_eq!(deduped[1].log_index, "0x6");
+
+    // Case 2: two distinct logs colliding at the same (block, tx_idx, log_idx)
+    // fail fast rather than silently keeping one.
+    let mut conflict_fallback = CountingLogSource::default();
+    let mut conflicting = make_rpc_log(
+        101,
+        Some(&canonical_hash(101)),
+        MARKET_A_ADDR,
+        &[TRADE_TOPIC],
+        0,
+        5,
+        None,
+    );
+    conflicting.data = "0xdeadbeef".into();
+    conflict_fallback.block_logs.insert(
+        101,
+        vec![
+            make_rpc_log(
+                101,
+                Some(&canonical_hash(101)),
+                MARKET_A_ADDR,
+                &[TRADE_TOPIC],
+                0,
+                5,
+                None,
+            ),
+            conflicting,
+        ],
+    );
+    let push_conflict = PushLogSource::new(&conflict_fallback);
+    push_conflict.remember_block(BlockRef {
+        number: 101,
+        hash: canonical_hash(101),
+        timestamp_ns: block_ts_ns(101),
+    });
+    let err = push_conflict.logs(&filters, 101, 101).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("conflicting logs"),
+        "expected conflicting logs error, got: {err:#}"
+    );
+
+    // Case 3: log reporting a blockNumber outside the requested range fails fast.
+    let mut out_of_range_fallback = CountingLogSource::default();
+    out_of_range_fallback.block_logs.insert(
+        101,
+        vec![make_rpc_log(
+            102,
+            Some(&canonical_hash(102)),
+            MARKET_A_ADDR,
+            &[TRADE_TOPIC],
+            0,
+            1,
+            None,
+        )],
+    );
+    let push_oor = PushLogSource::new(&out_of_range_fallback);
+    let err = push_oor.logs(&filters, 101, 101).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("outside requested range"),
+        "expected out-of-range blockNumber error, got: {err:#}"
+    );
+}
+
+#[tokio::test]
+async fn event_stream_read_timeout_fails_fast_on_silent_stream() {
+    // Silent half-open connection: peer writes one heartbeat, then stays silent.
+    let (mut writer, reader) = tokio::io::duplex(1024);
+    let mut stream = ChainEventStream::from_reader(reader, "test://silent")
+        .with_read_timeout(Duration::from_millis(50));
+
+    let heartbeat = "{\"schema_version\":1,\"type\":\"Heartbeat\",\"timestamp_ns\":42}\n";
+    writer.write_all(heartbeat.as_bytes()).await.unwrap();
+    match stream.next_event().await.unwrap() {
+        ChainEvent::Heartbeat { timestamp_ns } => assert_eq!(timestamp_ns, 42),
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // Keep `writer` alive without sending more data; next_event must time out.
+    let err = stream.next_event().await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("chain event stream silent for") && msg.contains("test://silent"),
+        "expected silent stream timeout error, got: {msg}"
+    );
+    drop(writer);
+
+    // Mid-frame stall (partial JSON without newline) must also time out.
+    let (mut partial_writer, partial_reader) = tokio::io::duplex(1024);
+    let mut partial_stream = ChainEventStream::from_reader(partial_reader, "test://partial-stall")
+        .with_read_timeout(Duration::from_millis(50));
+    partial_writer
+        .write_all(br#"{"schema_version":1,"type":"Heartbeat""#)
+        .await
+        .unwrap();
+    let err = partial_stream.next_event().await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("chain event stream silent for") && msg.contains("test://partial-stall"),
+        "expected silent timeout on stalled partial frame, got: {msg}"
+    );
+    drop(partial_writer);
 }

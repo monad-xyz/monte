@@ -1,7 +1,8 @@
 //! Bounded and follow-mode runs of the engine, configured from the environment.
 use super::engine::{Engine, EngineSettings};
 use super::event_stream::{
-    ChainEventStream, EVENT_STREAM_URL_ENV, EventStreamEndpoint, follow_event_stream,
+    ChainEventStream, DEFAULT_EVENT_STREAM_READ_TIMEOUT, EVENT_STREAM_READ_TIMEOUT_SECS_ENV,
+    EVENT_STREAM_URL_ENV, EventStreamEndpoint, follow_event_stream,
 };
 use super::files::codec_from_env;
 use super::live::{LiveSink, NatsLiveSink};
@@ -14,7 +15,7 @@ use crate::live_consume::PROPOSED_CHANNEL;
 use crate::monad_blocks::{BlockEvent, MonadBlockTracker, MonadHead};
 use anyhow::{Context, Result, bail, ensure};
 use apache_avro::Codec;
-use std::{env, future::Future, path::PathBuf, pin::Pin};
+use std::{env, future::Future, path::PathBuf, pin::Pin, time::Duration};
 
 const SECOND_NS: i64 = 1_000_000_000;
 const SNAPSHOT_SECONDS: i64 = 60;
@@ -30,6 +31,9 @@ pub(crate) struct RunConfig {
     /// Optional push-based chain event stream (`ONCHAIN_EVENT_STREAM_URL`),
     /// active only in follow mode (`end.is_none()`).
     pub event_stream: Option<EventStreamEndpoint>,
+    /// Maximum silent interval on the push chain event stream
+    /// (`ONCHAIN_EVENT_STREAM_READ_TIMEOUT_SECS`, default 60 s).
+    pub event_stream_read_timeout: Duration,
     segment_seconds: i64,
     batch: u64,
     codec: Codec,
@@ -57,9 +61,30 @@ fn event_stream_url_from_env() -> Option<String> {
         .filter(|url| !url.is_empty())
 }
 
+/// Read `ONCHAIN_EVENT_STREAM_READ_TIMEOUT_SECS` (positive integer seconds),
+/// defaulting to [`DEFAULT_EVENT_STREAM_READ_TIMEOUT`] when unset or blank.
+fn event_stream_read_timeout_from_env() -> Result<Duration> {
+    let Some(raw) = env::var(EVENT_STREAM_READ_TIMEOUT_SECS_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(DEFAULT_EVENT_STREAM_READ_TIMEOUT);
+    };
+    let secs: u64 = raw
+        .parse()
+        .with_context(|| format!("invalid {EVENT_STREAM_READ_TIMEOUT_SECS_ENV}: {raw:?}"))?;
+    ensure!(
+        secs > 0,
+        "{EVENT_STREAM_READ_TIMEOUT_SECS_ENV} must be positive, got 0"
+    );
+    Ok(Duration::from_secs(secs))
+}
+
 impl RunConfig {
     /// `MARKET_DATA_ROOT`, `START_BLOCK`, `END_BLOCK` / `FOLLOW`,
-    /// `ONCHAIN_EVENT_STREAM_URL`, `SEGMENT_SECONDS` (default 900),
+    /// `ONCHAIN_EVENT_STREAM_URL`, `ONCHAIN_EVENT_STREAM_READ_TIMEOUT_SECS`
+    /// (default 60), `SEGMENT_SECONDS` (default 900),
     /// `BATCH_BLOCKS` (default 100), `AVRO_CODEC`, and
     /// `MARKET_DATA_SEGMENT_SPOOL`.
     ///
@@ -105,6 +130,7 @@ impl RunConfig {
             }
             None => None,
         };
+        let event_stream_read_timeout = event_stream_read_timeout_from_env()?;
         let segment_seconds = env_u64("SEGMENT_SECONDS")?.unwrap_or(900);
         ensure!(
             segment_seconds > 0 && 86_400 % segment_seconds == 0 && segment_seconds % 60 == 0,
@@ -120,6 +146,7 @@ impl RunConfig {
             start,
             end,
             event_stream,
+            event_stream_read_timeout,
             segment_seconds: segment_seconds as i64,
             batch,
             codec: codec_from_env()?,
@@ -286,7 +313,9 @@ pub(crate) async fn run_with_source<V: OnchainVenue>(
                             .await?;
                     }
                 }
-                let mut stream = ChainEventStream::connect(endpoint).await?;
+                let mut stream = ChainEventStream::connect(endpoint)
+                    .await?
+                    .with_read_timeout(config.event_stream_read_timeout);
                 return follow_event_stream(
                     &mut engine,
                     source,
@@ -520,12 +549,13 @@ mod tests {
         assert_eq!(announced_block(&head("", 0)), None);
     }
 
-    const BASE: [(&str, Option<&str>); 6] = [
+    const BASE: [(&str, Option<&str>); 7] = [
         ("MARKET_DATA_ROOT", Some("/tmp/onchain-run-tests")),
         ("START_BLOCK", None),
         ("END_BLOCK", None),
         ("FOLLOW", None),
         ("ONCHAIN_EVENT_STREAM_URL", None),
+        ("ONCHAIN_EVENT_STREAM_READ_TIMEOUT_SECS", None),
         ("MARKET_DATA_SEGMENT_SPOOL", Some("none")),
     ];
 
@@ -663,5 +693,60 @@ mod tests {
                 assert_eq!(config.event_stream, None);
             },
         );
+    }
+
+    #[test]
+    fn event_stream_read_timeout_defaults_when_unset_or_blank_and_validates_positive_secs() {
+        with_env(&env_with(&[]), || {
+            assert_eq!(
+                RunConfig::from_env().unwrap().event_stream_read_timeout,
+                DEFAULT_EVENT_STREAM_READ_TIMEOUT
+            );
+        });
+        for blank in ["", "   "] {
+            with_env(
+                &env_with(&[("ONCHAIN_EVENT_STREAM_READ_TIMEOUT_SECS", Some(blank))]),
+                || {
+                    assert_eq!(
+                        RunConfig::from_env().unwrap().event_stream_read_timeout,
+                        DEFAULT_EVENT_STREAM_READ_TIMEOUT
+                    );
+                },
+            );
+        }
+        with_env(
+            &env_with(&[("ONCHAIN_EVENT_STREAM_READ_TIMEOUT_SECS", Some(" 15 "))]),
+            || {
+                assert_eq!(
+                    RunConfig::from_env().unwrap().event_stream_read_timeout,
+                    Duration::from_secs(15)
+                );
+            },
+        );
+        with_env(
+            &env_with(&[("ONCHAIN_EVENT_STREAM_READ_TIMEOUT_SECS", Some("0"))]),
+            || {
+                let error = match RunConfig::from_env() {
+                    Err(error) => format!("{error:#}"),
+                    Ok(_) => panic!("zero timeout must be rejected"),
+                };
+                assert!(error.contains("must be positive"), "{error}");
+            },
+        );
+        for invalid in ["abc", "-5", "1.5"] {
+            with_env(
+                &env_with(&[("ONCHAIN_EVENT_STREAM_READ_TIMEOUT_SECS", Some(invalid))]),
+                || {
+                    let error = match RunConfig::from_env() {
+                        Err(error) => format!("{error:#}"),
+                        Ok(_) => panic!("non-numeric timeout {invalid:?} must be rejected"),
+                    };
+                    assert!(
+                        error.contains("invalid ONCHAIN_EVENT_STREAM_READ_TIMEOUT_SECS"),
+                        "{error}"
+                    );
+                },
+            );
+        }
     }
 }
