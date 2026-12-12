@@ -51,6 +51,7 @@ pub(crate) use bybit::load_test_packets as load_bybit_test_packets;
 #[cfg(test)]
 pub(crate) use kraken::load_test_packets as load_kraken_test_packets;
 
+pub use generic::{HistoricalArchiveSource, HistoricalFeedSource};
 pub use size_rules::{RecordedSizeRules, recorded_base_asset, recorded_size_rules, units_per_step};
 
 use crate::aftermath_perps::replay::AftermathPerpsHistoricalSource;
@@ -90,7 +91,7 @@ use upbit::UpbitHistoricalSource;
 use std::cell::RefCell;
 #[cfg(feature = "profiling")]
 use std::time::Instant;
-use std::{path::PathBuf, sync::mpsc, thread};
+use std::{collections::BTreeMap, path::PathBuf, sync::mpsc, thread};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ChainPosition {
@@ -121,6 +122,7 @@ pub const CONTINUOUS_REPLAY_WINDOW_NS: Timestamp = 60 * 1_000_000_000;
 #[derive(Clone)]
 pub struct HistoricalMarketDataReader {
     market_data_root: PathBuf,
+    feed_sources: BTreeMap<InstrumentId, HistoricalFeedSource>,
 }
 
 struct InstrumentReplayLoad {
@@ -447,7 +449,27 @@ impl HistoricalMarketDataReader {
         let market_data_root = market_data_root
             .or_else(|| env_var_any(&["MARKET_DATA_ROOT", "DATA_DIR"]).map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("data"));
-        Ok(Self { market_data_root })
+        Ok(Self {
+            market_data_root,
+            feed_sources: BTreeMap::new(),
+        })
+    }
+
+    pub fn with_feed_sources(
+        mut self,
+        feed_sources: impl IntoIterator<Item = (InstrumentId, HistoricalFeedSource)>,
+    ) -> Self {
+        self.feed_sources.extend(feed_sources);
+        self
+    }
+
+    pub fn with_feed_source(
+        mut self,
+        instrument: impl Into<InstrumentId>,
+        source: HistoricalFeedSource,
+    ) -> Self {
+        self.feed_sources.insert(instrument.into(), source);
+        self
     }
 
     /// Load packets for one instrument in the order persisted in the underlying Avro files.
@@ -499,7 +521,40 @@ impl HistoricalMarketDataReader {
                 )
             };
         }
-        let packets = match exchange {
+        let (allow_external_fallback, explicit_external) = match self.feed_sources.get(instrument) {
+            Some(HistoricalFeedSource {
+                source: HistoricalArchiveSource::External,
+                channel,
+            }) => (
+                false,
+                Some(GenericHistoricalSource.load_packets(
+                    &self.market_data_root,
+                    instrument,
+                    channel.as_deref(),
+                    start_ns,
+                    end_ns,
+                    require_end_coverage,
+                    continuation.as_deref_mut(),
+                    #[cfg(feature = "profiling")]
+                    profile.as_deref_mut(),
+                )),
+            ),
+            Some(HistoricalFeedSource {
+                source: HistoricalArchiveSource::Native,
+                channel,
+            }) => {
+                if let Some(ch) = channel {
+                    bail!(
+                        "native archive source for {instrument} does not support channel {ch:?}"
+                    );
+                }
+                (false, None)
+            }
+            None => (true, None),
+        };
+        let packets = match explicit_external {
+            Some(result) => result,
+            None => match exchange {
             "KURU1" => load!(KuruHistoricalSource),
             "EXTENDED" => load!(ExtendedHistoricalSource),
             "LIGHTER" => load!(LighterHistoricalSource),
@@ -710,12 +765,17 @@ impl HistoricalMarketDataReader {
                 )
             }
             other
-                if crate::instrument_metadata::is_external_venue(other)
-                    || GenericHistoricalSource::has_archive(&self.market_data_root, instrument) =>
+                if allow_external_fallback
+                    && (crate::instrument_metadata::is_external_venue(other)
+                        || GenericHistoricalSource::has_archive(
+                            &self.market_data_root,
+                            instrument,
+                        )) =>
             {
                 GenericHistoricalSource.load_packets(
                     &self.market_data_root,
                     instrument,
+                    None,
                     start_ns,
                     end_ns,
                     require_end_coverage,
@@ -725,6 +785,7 @@ impl HistoricalMarketDataReader {
                 )
             }
             other => bail!("unsupported historical market data exchange {other}"),
+        },
         }?;
         // Archives hold decoded venue quantities; convert once per instrument load.
         // Read only from the catalog, as live consumers do: a segment's

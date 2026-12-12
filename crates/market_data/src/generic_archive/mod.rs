@@ -8,7 +8,7 @@
 //! Segments rotate on UTC-aligned `SEGMENT_SECONDS` windows (default 900 s),
 //! finalize cleanly on SIGINT/SIGTERM, announce every finalized segment to
 //! `MARKET_DATA_SEGMENT_SPOOL`, and exit with an error if the NATS connection
-//! drops (fail-fast recorder semantics).
+//! drops or an archive write fails (fail-fast recorder semantics).
 
 use crate::live_consume::{NatsClient, parse_unscaled_market_data_envelope};
 use crate::recorder_common::{ShutdownSignal, now_timestamp_ns};
@@ -18,7 +18,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use writer::EnvelopeArchiveWriters;
 
 pub mod config;
@@ -70,7 +70,8 @@ pub async fn run_from_env() -> Result<()> {
 }
 
 /// Core blocking NATS-to-Avro archive loop. Exits cleanly when `stop` becomes
-/// `true` and exits with an error whenever the NATS connection drops or fails.
+/// `true` and exits with an error whenever the NATS connection drops or an
+/// archive write/rotation fails.
 pub fn run_archiver_loop(config: &ArchiverConfig, stop: &AtomicBool) -> Result<()> {
     let mut client = NatsClient::connect(
         &config.nats_addr,
@@ -84,6 +85,7 @@ pub fn run_archiver_loop(config: &ArchiverConfig, stop: &AtomicBool) -> Result<(
         config.codec,
     );
 
+    let mut last_expiry_check = Instant::now();
     let loop_result = loop {
         if stop.load(Ordering::Acquire) {
             break Ok(());
@@ -97,10 +99,12 @@ pub fn run_archiver_loop(config: &ArchiverConfig, stop: &AtomicBool) -> Result<(
                             && let Err(error) =
                                 writers.write_packet(&parsed.meta, packet, wall_now_ns)
                         {
-                            eprintln!(
-                                "envelope_archiver: failed to archive message on {}: {error:#}",
-                                message.subject
-                            );
+                            break Err(error).with_context(|| {
+                                format!(
+                                    "envelope_archiver failed to archive message on {}",
+                                    message.subject
+                                )
+                            });
                         }
                     }
                     Ok(None) => {
@@ -113,12 +117,19 @@ pub fn run_archiver_loop(config: &ArchiverConfig, stop: &AtomicBool) -> Result<(
                         );
                     }
                 }
+                if last_expiry_check.elapsed() >= IDLE_POLL_TIMEOUT {
+                    if let Err(error) = writers.close_expired(wall_now_ns) {
+                        break Err(error);
+                    }
+                    last_expiry_check = Instant::now();
+                }
             }
             Ok(None) => {
                 let wall_now_ns = now_timestamp_ns()?;
                 if let Err(error) = writers.close_expired(wall_now_ns) {
                     break Err(error);
                 }
+                last_expiry_check = Instant::now();
             }
             Err(error) => {
                 // Fail-fast on NATS connection drops or server errors so the

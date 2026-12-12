@@ -16,14 +16,15 @@ use super::{
         SimulationRunSummary, SimulationSummary, final_pnl_marks, final_pnl_marks_from_snapshots,
     },
 };
-use monte_config::SignalConfig;
+use monte_config::{ArchiveSource, FeedSettings, SignalConfig};
 use monte_core::{InstrumentId, SignalId, Timestamp};
 use monte_engine::{
     EventLoopClockConfig, MarketDataEngine, MarketDataPacket, VenueEventLoop,
     max_book_depth_bps_from_settings,
 };
 use monte_market_data::replay::{
-    CONTINUOUS_REPLAY_WINDOW_NS, HistoricalMarketDataReader, HistoricalReplayRun,
+    CONTINUOUS_REPLAY_WINDOW_NS, HistoricalArchiveSource, HistoricalFeedSource,
+    HistoricalMarketDataReader, HistoricalReplayRun,
 };
 use monte_signals::SignalRegistry;
 use monte_simulator::{
@@ -652,8 +653,10 @@ fn replay_from_spec(
     init_ns: Timestamp,
     end_ns: Timestamp,
 ) -> Result<HistoricalReplayRun> {
+    let feed_sources = combined_feed_sources(&spec.strategy_cases)?;
     Ok(HistoricalReplayRun::new(
-        HistoricalMarketDataReader::new(Some(spec.market_data_root.clone()))?,
+        HistoricalMarketDataReader::new(Some(spec.market_data_root.clone()))?
+            .with_feed_sources(feed_sources),
         spec.instruments.clone(),
         init_ns,
         end_ns,
@@ -771,4 +774,59 @@ fn combined_signal_configs(cases: &[SimulationStrategyCaseSpec]) -> Result<Vec<S
     let mut signals = keyed.into_values().collect::<Vec<_>>();
     signals.extend(unkeyed);
     Ok(signals)
+}
+
+fn historical_feed_source_from_settings(settings: &FeedSettings) -> Option<HistoricalFeedSource> {
+    match settings.archive_source {
+        Some(ArchiveSource::Native) => Some(HistoricalFeedSource {
+            source: HistoricalArchiveSource::Native,
+            channel: settings.archive_channel.clone(),
+        }),
+        Some(ArchiveSource::External) => {
+            Some(HistoricalFeedSource::external(settings.archive_channel.clone()))
+        }
+        None => settings
+            .archive_channel
+            .clone()
+            .map(|channel| HistoricalFeedSource::external(Some(channel))),
+    }
+}
+
+fn combined_feed_sources(
+    cases: &[SimulationStrategyCaseSpec],
+) -> Result<BTreeMap<InstrumentId, HistoricalFeedSource>> {
+    let mut configured: BTreeMap<InstrumentId, Option<HistoricalFeedSource>> = BTreeMap::new();
+    for case in cases {
+        let mut case_instruments: BTreeSet<InstrumentId> = case
+            .strategy
+            .feeds
+            .iter()
+            .filter_map(|feed| feed.params.get("instrument").and_then(|v| v.as_str()))
+            .map(InstrumentId::from)
+            .collect();
+        case_instruments.extend(case.strategy.feed_settings.keys().cloned());
+        for instrument in case_instruments {
+            let source = case
+                .strategy
+                .feed_settings
+                .get(&instrument)
+                .and_then(historical_feed_source_from_settings);
+            match configured.entry(instrument.clone()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(source);
+                }
+                Entry::Occupied(entry) if *entry.get() == source => {}
+                Entry::Occupied(_) => {
+                    bail!(
+                        "strategy case {} configures archive source for {instrument} differently from another case",
+                        case.name
+                    );
+                }
+            }
+        }
+    }
+    Ok(configured
+        .into_iter()
+        .filter_map(|(instrument, source)| source.map(|source| (instrument, source)))
+        .collect())
 }

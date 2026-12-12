@@ -1,6 +1,9 @@
 use crate::{
     formatting::{format_signal_value, signal_labels_from_config, timestamp_iso},
-    util::{feed_instruments_from_config, init_ns_from_config, required_timestamp_ns},
+    util::{
+        feed_instruments_from_config, feed_sources_from_settings, init_ns_from_config,
+        required_timestamp_ns,
+    },
 };
 use monte_config::SignalSamplingConfig;
 use monte_core::{BookEvent, BookLevel, InstrumentId, SignalId, Timestamp};
@@ -183,7 +186,8 @@ impl HistoricalSignalTraceRun {
         let market_data =
             MarketDataEngine::from_signal_configs(&config.signals, instruments.clone(), registry)?;
         let replay = HistoricalReplayRun::new(
-            HistoricalMarketDataReader::new(market_data_root)?,
+            HistoricalMarketDataReader::new(market_data_root)?
+                .with_feed_sources(feed_sources_from_settings(&config.feed_settings)),
             instruments,
             init_ns,
             end_ns,

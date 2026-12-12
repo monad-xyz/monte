@@ -1453,6 +1453,7 @@ mod depth_cap_tests {
                 InstrumentId::from(instrument),
                 FeedSettings {
                     max_book_depth_bps: Some(bps),
+                    ..Default::default()
                 },
             )])));
         }

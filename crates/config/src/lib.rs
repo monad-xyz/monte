@@ -637,6 +637,14 @@ where
     actor_config::from_value_at("pnl_monitor_params", Value::deserialize(deserializer)?)
 }
 
+/// Which historical archive layout an instrument's feed replays from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveSource {
+    Native,
+    External,
+}
+
 /// What a feed does with its market data, beyond subscribing to it. Keyed by
 /// instrument so the feeds themselves stay generated.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -647,6 +655,12 @@ pub struct FeedSettings {
     /// level whatever this says.
     #[serde(default)]
     pub max_book_depth_bps: Option<f64>,
+    /// Historical archive source (`native` or `external`).
+    #[serde(default)]
+    pub archive_source: Option<ArchiveSource>,
+    /// External archive channel subdirectory (implies `external` when source is omitted).
+    #[serde(default)]
+    pub archive_channel: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

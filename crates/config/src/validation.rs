@@ -1,7 +1,8 @@
 use crate::{
-    ActorConfig, ActorFields, FeedConfig, FeedSettings, GlobalPositionProjectorConfig,
-    LookaheadConfig, PnlMarkSignalConfig, PnlMonitorParams, PostTradeConfig, PriceChangeMode,
-    QuoterConfig, SamplerConfig, SignalConfig, StrategyConfig, VenueConfig,
+    ActorConfig, ActorFields, ArchiveSource, FeedConfig, FeedSettings,
+    GlobalPositionProjectorConfig, LookaheadConfig, PnlMarkSignalConfig, PnlMonitorParams,
+    PostTradeConfig, PriceChangeMode, QuoterConfig, SamplerConfig, SignalConfig, StrategyConfig,
+    VenueConfig,
 };
 use monte_core::venue_capabilities::{ModifySupport, venue_capabilities};
 use monte_core::{InstrumentId, SignalId, StrategyId};
@@ -894,6 +895,24 @@ pub(crate) fn validate_feed_settings(
                 format!("{owner}.max_book_depth_bps"),
                 "must be a non-negative number of basis points, or 0 to keep every level",
             ));
+        }
+        if let Some(channel) = &settings.archive_channel {
+            let valid = !channel.is_empty()
+                && channel.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
+                });
+            if !valid {
+                errors.push(ValidationError::new(
+                    format!("{owner}.archive_channel"),
+                    "must be a non-empty lowercase ASCII token ([a-z0-9_-])",
+                ));
+            }
+            if settings.archive_source == Some(ArchiveSource::Native) {
+                errors.push(ValidationError::new(
+                    format!("{owner}.archive_channel"),
+                    "cannot be set when archive_source is \"native\"",
+                ));
+            }
         }
     }
 }

@@ -2,7 +2,6 @@
 //! `envelope_archiver` under
 //! `MARKET_DATA_ROOT/external/<exchange_lower>/<instrument_lower>/<channel>/`.
 
-use super::collect_packets;
 use super::continuation::ReplayContinuation;
 use super::recorded_markets::newest_definition_json;
 use super::segments::Segments;
@@ -20,6 +19,39 @@ use std::{
 
 #[cfg(feature = "profiling")]
 use super::{HistoricalReplayProfile, record_replay_avro_read, replay_profile_start};
+
+/// Which historical archive layout a feed replays from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoricalArchiveSource {
+    /// Built-in venue recorder archive only (never falls back to `external/`).
+    Native,
+    /// Generic canonical live-envelope archive under `MARKET_DATA_ROOT/external/`.
+    External,
+}
+
+/// Explicit per-instrument historical archive selection for
+/// [`super::HistoricalMarketDataReader`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoricalFeedSource {
+    pub source: HistoricalArchiveSource,
+    pub channel: Option<String>,
+}
+
+impl HistoricalFeedSource {
+    pub fn native() -> Self {
+        Self {
+            source: HistoricalArchiveSource::Native,
+            channel: None,
+        }
+    }
+
+    pub fn external(channel: Option<String>) -> Self {
+        Self {
+            source: HistoricalArchiveSource::External,
+            channel,
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct ArchivedCanonicalEvent {
@@ -42,6 +74,9 @@ struct ArchivedCanonicalEvent {
     #[serde(rename = "publisherSequence")]
     #[allow(dead_code)]
     publisher_sequence: Option<i64>,
+    #[serde(default, rename = "publisherSessionId")]
+    #[allow(dead_code)]
+    publisher_session_id: Option<String>,
     #[serde(rename = "updatesJson")]
     updates_json: String,
 }
@@ -60,7 +95,7 @@ impl GenericHistoricalSource {
     /// Whether `market_data_root/external/` contains an archived partition for
     /// `instrument`.
     pub(crate) fn has_archive(market_data_root: &Path, instrument: &InstrumentId) -> bool {
-        resolve_partition_dir(market_data_root, instrument).is_ok()
+        resolve_partition_dir(market_data_root, instrument, None).is_ok()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -68,13 +103,14 @@ impl GenericHistoricalSource {
         &self,
         market_data_root: &Path,
         instrument: &InstrumentId,
+        channel: Option<&str>,
         start_ns: Timestamp,
         end_ns: Timestamp,
         require_end_coverage: bool,
         continuation: Option<&mut ReplayContinuation>,
         #[cfg(feature = "profiling")] mut profile: Option<&mut HistoricalReplayProfile>,
     ) -> Result<Vec<MarketDataPacket>> {
-        let partition_dir = resolve_partition_dir(market_data_root, instrument)?;
+        let partition_dir = resolve_partition_dir(market_data_root, instrument, channel)?;
         let start_ns = i64::try_from(start_ns).context("start_ts exceeds i64")?;
         let end_ns = i64::try_from(end_ns).context("end_ts exceeds i64")?;
         #[cfg(feature = "profiling")]
@@ -112,14 +148,26 @@ impl GenericHistoricalSource {
         #[cfg(feature = "profiling")]
         record_replay_avro_read(profile.as_deref_mut(), avro_start, events.len());
 
-        collect_packets(
-            events,
-            |row| row.packet_timestamp_ns,
-            end_ns,
-            |row| Ok(row.updates),
-            #[cfg(feature = "profiling")]
-            profile.as_deref_mut(),
-        )
+        // Each archived row corresponds to one live NATS envelope; preserve
+        // exact live packet boundaries rather than merging distinct envelopes
+        // that happen to share a timestamp.
+        #[cfg(feature = "profiling")]
+        let normalize_start = replay_profile_start(profile.as_deref());
+        let mut packets = Vec::with_capacity(events.len());
+        for row in events {
+            let packet_timestamp_ns = row.packet_timestamp_ns;
+            if !row.updates.is_empty() {
+                packets.push(MarketDataPacket::new(row.updates));
+            }
+            if packet_timestamp_ns >= end_ns {
+                break;
+            }
+        }
+        #[cfg(feature = "profiling")]
+        if let (Some(profile), Some(normalize_start)) = (profile.as_deref_mut(), normalize_start) {
+            profile.record_packet_normalize(normalize_start.elapsed());
+        }
+        Ok(packets)
     }
 }
 
@@ -148,12 +196,14 @@ fn decode_row(row: ArchivedCanonicalEvent) -> Result<DecodedRow> {
 
 /// Locate the channel partition directory under
 /// `MARKET_DATA_ROOT/external/<exchange_lower>/<instrument_lower>/<channel>/`.
-/// Prefers `default` when present, falls back to the unique channel directory
-/// under `<exchange_lower>/<instrument_lower>/`, and finally checks
+/// When `channel` is `Some(ch)`, requires that exact channel partition; when
+/// `None`, prefers `default`, falls back to the unique channel directory under
+/// `<exchange_lower>/<instrument_lower>/`, and finally checks
 /// `market_definition` headers under `<exchange_lower>/*/*`.
 pub(crate) fn resolve_partition_dir(
     market_data_root: &Path,
     instrument: &InstrumentId,
+    channel: Option<&str>,
 ) -> Result<PathBuf> {
     let (exchange, symbol) = instrument
         .as_str()
@@ -161,11 +211,19 @@ pub(crate) fn resolve_partition_dir(
         .ok_or_else(|| anyhow!("instrument must have exchange prefix: {instrument}"))?;
     let exchange_dir_name = sanitize_path_component(exchange, "exchange")?;
     let symbol_dir_name = sanitize_path_component(symbol, "instrument")?;
+    let requested_channel = channel
+        .map(|ch| sanitize_path_component(ch, "channel"))
+        .transpose()?;
     let exchange_root = market_data_root
         .join(EXTERNAL_ARCHIVE_DIR)
         .join(&exchange_dir_name);
     let direct_instrument_dir = exchange_root.join(&symbol_dir_name);
-    if direct_instrument_dir.is_dir() {
+    if let Some(ref channel_dir_name) = requested_channel {
+        let direct_channel_dir = direct_instrument_dir.join(channel_dir_name);
+        if direct_channel_dir.is_dir() {
+            return Ok(direct_channel_dir);
+        }
+    } else if direct_instrument_dir.is_dir() {
         return pick_channel_dir(&direct_instrument_dir, instrument);
     }
 
@@ -179,6 +237,16 @@ pub(crate) fn resolve_partition_dir(
             .collect();
         inst_dirs.sort();
         for inst_dir in inst_dirs {
+            if let Some(ref channel_dir_name) = requested_channel {
+                let channel_dir = inst_dir.join(channel_dir_name);
+                if channel_dir.is_dir()
+                    && newest_definition_json(&channel_dir)
+                        .is_some_and(|raw| definition_names(&raw, canonical_target.as_ref()))
+                {
+                    matches.push(channel_dir);
+                }
+                continue;
+            }
             let Ok(channels) = fs::read_dir(&inst_dir) else {
                 continue;
             };
@@ -197,6 +265,19 @@ pub(crate) fn resolve_partition_dir(
                 }
             }
         }
+    }
+    if let Some(ch) = channel {
+        return match matches.len() {
+            1 => Ok(matches.remove(0)),
+            0 => bail!(
+                "no external market archive found under {} for instrument {instrument} on channel {ch:?}",
+                exchange_root.display()
+            ),
+            _ => bail!(
+                "multiple external market archives found under {} for {instrument} on channel {ch:?}",
+                exchange_root.display()
+            ),
+        };
     }
     if let Some(default_match) = matches
         .iter()

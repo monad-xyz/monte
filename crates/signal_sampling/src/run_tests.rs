@@ -207,3 +207,62 @@ fn custom_signal_runs_through_signal_sampling_with_custom_registry() {
     assert_eq!(lines.len(), 2);
     assert!(lines[1].ends_with(",7.5"));
 }
+
+#[test]
+fn feed_sources_from_settings_maps_archive_source_and_channel() {
+    use crate::util::feed_sources_from_settings;
+    use monte_config::{ArchiveSource, FeedSettings};
+    use monte_core::InstrumentId;
+    use monte_market_data::replay::HistoricalFeedSource;
+    use std::collections::BTreeMap;
+
+    let settings = BTreeMap::from([
+        (
+            InstrumentId::from("BINANCE.BTCUSDT"),
+            FeedSettings {
+                max_book_depth_bps: None,
+                archive_source: Some(ArchiveSource::External),
+                archive_channel: Some("bbo".to_owned()),
+            },
+        ),
+        (
+            InstrumentId::from("EXT_MODEL.MONUSDC"),
+            FeedSettings {
+                max_book_depth_bps: None,
+                archive_source: None,
+                archive_channel: Some("custom".to_owned()),
+            },
+        ),
+        (
+            InstrumentId::from("COINBASE.MONUSD"),
+            FeedSettings {
+                max_book_depth_bps: Some(200.0),
+                archive_source: Some(ArchiveSource::Native),
+                archive_channel: None,
+            },
+        ),
+        (
+            InstrumentId::from("OKX.MONUSDT"),
+            FeedSettings {
+                max_book_depth_bps: Some(100.0),
+                archive_source: None,
+                archive_channel: None,
+            },
+        ),
+    ]);
+
+    let sources = feed_sources_from_settings(&settings);
+    assert_eq!(
+        sources.get(&InstrumentId::from("BINANCE.BTCUSDT")),
+        Some(&HistoricalFeedSource::external(Some("bbo".to_owned())))
+    );
+    assert_eq!(
+        sources.get(&InstrumentId::from("EXT_MODEL.MONUSDC")),
+        Some(&HistoricalFeedSource::external(Some("custom".to_owned())))
+    );
+    assert_eq!(
+        sources.get(&InstrumentId::from("COINBASE.MONUSD")),
+        Some(&HistoricalFeedSource::native())
+    );
+    assert!(!sources.contains_key(&InstrumentId::from("OKX.MONUSDT")));
+}

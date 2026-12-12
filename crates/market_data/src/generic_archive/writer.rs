@@ -155,6 +155,10 @@ impl EnvelopeArchiveWriters {
                 "publisherSequence".to_owned(),
                 optional_long_value(publisher_sequence),
             ),
+            (
+                "publisherSessionId".to_owned(),
+                optional_value(meta.publisher_session_id.clone().map(AvroValue::String)),
+            ),
             ("updatesJson".to_owned(), AvroValue::String(updates_json)),
         ]);
 

@@ -111,6 +111,45 @@ impl<'a> FeedScalarUpdate<'a> {
     }
 }
 
+impl Feed {
+    pub fn with_scalars(mut self, scalars: FeedScalars) -> Self {
+        self.scalars = scalars;
+        self
+    }
+
+    pub fn scalars(&self) -> &FeedScalars {
+        &self.scalars
+    }
+
+    pub fn scalars_mut(&mut self) -> &mut FeedScalars {
+        &mut self.scalars
+    }
+
+    pub fn scalar(&self, key: &str) -> Option<f64> {
+        self.scalars.get(key)
+    }
+
+    pub fn apply_scalar_update(&mut self, update: &ScalarUpdate) {
+        self.scalars.apply(update);
+    }
+
+    pub fn is_stale(&self) -> bool {
+        self.stale
+    }
+
+    pub fn set_stale(&mut self, stale: bool) {
+        self.stale = stale;
+    }
+
+    pub fn is_gapped(&self) -> bool {
+        self.gapped
+    }
+
+    pub fn set_gapped(&mut self, gapped: bool) {
+        self.gapped = gapped;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

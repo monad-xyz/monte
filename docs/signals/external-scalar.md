@@ -52,6 +52,26 @@ archive them to `MARKET_DATA_ROOT/external/` with `envelope_archiver`, and
 replay them identically in `signal_sampling`, `strategy_simulation`, and
 `feed_replay`.
 
+When replaying an instrument archived under `MARKET_DATA_ROOT/external/` on a
+built-in venue prefix (for example, `BINANCE.BTCUSDT` on channel `bbo`) or on
+one of multiple external channels, select the archive explicitly in
+`feed_settings`:
+
+```json
+{
+  "feed_settings": {
+    "BINANCE.BTCUSDT": {
+      "archive_source": "external",
+      "archive_channel": "bbo"
+    }
+  }
+}
+```
+
+Setting `archive_channel` implies `archive_source: "external"` when
+`archive_source` is omitted; `archive_source: "native"` forces built-in venue
+replay and cannot be combined with `archive_channel`.
+
 ## Related Signals
 
 - [`BlockchainAttr`](blockchain-attr.md): exposes on-chain metadata carried by a

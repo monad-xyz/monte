@@ -48,6 +48,12 @@
       "doc": "Optional per-session publisher sequence number carried on the live envelope."
     },
     {
+      "name": "publisherSessionId",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "Optional publisher session identifier carried on the live envelope."
+    },
+    {
       "name": "updatesJson",
       "type": "string",
       "doc": "JSON array of serialized monte_engine::MarketDataUpdate values."

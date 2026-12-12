@@ -88,6 +88,7 @@ def _encode_canonical_event(row: dict[str, Any]) -> bytes:
             _avro_string(str(row["channel"])),
             _avro_opt_string(row["marketType"]),
             _avro_opt_long(row["publisherSequence"]),
+            _avro_opt_string(row["publisherSessionId"]),
             _avro_string(str(row["updatesJson"])),
         ]
     )
@@ -246,6 +247,7 @@ def _canonical_row(
         "channel": channel,
         "marketType": "external",
         "publisherSequence": seq,
+        "publisherSessionId": "synthetic-session-1",
         "updatesJson": json.dumps(updates, separators=(",", ":")),
     }
 

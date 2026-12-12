@@ -235,19 +235,27 @@ and fetch examples.
 - Object storage supplies archive partitions to historical hosts; local
   catalogs and caches support repeated replay.
 - `envelope_archiver` writes canonical Avro segments (schema
-  [canonical_market_event.avsc](../../crates/market_data/schemas/canonical_market_event.avsc))
-  under
+  [canonical_market_event.avsc](../../crates/market_data/schemas/canonical_market_event.avsc),
+  carrying envelope metadata including `publisherSequence` and
+  `publisherSessionId`) under
   `MARKET_DATA_ROOT/external/<exchange_lower>/<instrument_lower>/<channel>/YYYY/MM/DD/<segment_start_ns>_<segment_end_ns>.avro`
-  using UTC-aligned windows (`SEGMENT_SECONDS`, default `900`), announces
-  finalized segments to `MARKET_DATA_SEGMENT_SPOOL`, and exits with an error if
-  its NATS connection drops. Configuration uses `MARKET_DATA_ROOT`,
-  `MARKET_DATA_SEGMENT_SPOOL`, `MARKET_DATA_NATS_URL` (or `NATS_URL`),
-  `ARCHIVE_NATS_SUBJECTS`, `SEGMENT_SECONDS`, and `AVRO_CODEC`.
+  using UTC-aligned windows (`SEGMENT_SECONDS`, default `900`), rotates expired
+  idle partitions even during steady traffic on other subjects, announces
+  finalized segments to `MARKET_DATA_SEGMENT_SPOOL`, and exits fail-fast with
+  an error if its NATS connection drops or an archive write or rotation fails.
+  Configuration uses `MARKET_DATA_ROOT`, `MARKET_DATA_SEGMENT_SPOOL`,
+  `MARKET_DATA_NATS_URL` (or `NATS_URL`), `ARCHIVE_NATS_SUBJECTS`,
+  `SEGMENT_SECONDS`, and `AVRO_CODEC`.
 - `GenericHistoricalSource` replays archived canonical envelopes (book
   snapshots, book deltas, trades, and scalar updates) directly through
   `HistoricalMarketDataReader` for `signal_sampling`, `strategy_simulation`,
-  and `feed_replay`, and `monte.market_data.catalog` indexes `external/`
-  partitions while preserving their channel.
+  and `feed_replay`, preserving exact live envelope packet boundaries without
+  merging distinct envelopes that share a timestamp. Per-instrument
+  `feed_settings` accepts `archive_source` (`"native"` or `"external"`) and
+  `archive_channel` (lowercase `[a-z0-9_-]`, implying `"external"` and
+  disallowed with `"native"`) to select an external archive or specific channel
+  even when a native venue archive exists. `monte.market_data.catalog` indexes
+  `external/` partitions while preserving their channel.
 - `scripts/signal_sampling/historical_research.py` fetches partitions and runs
   signal sampling.
 - `scripts/signal_sampling/historical_dispatch.py` builds SSH plans for

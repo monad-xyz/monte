@@ -378,6 +378,12 @@ impl FeedSubscriptions {
     pub fn scalar_update_subscribers(&self) -> &[SignalId] {
         &self.0.scalar_update_subscribers
     }
+
+    pub fn contains_subscriber(&self, id: &SignalId) -> bool {
+        self.0.book_update_subscribers.contains(id)
+            || self.0.trade_update_subscribers.contains(id)
+            || self.0.scalar_update_subscribers.contains(id)
+    }
 }
 
 impl fmt::Debug for FeedSubscriptions {
@@ -492,11 +498,6 @@ impl Feed {
         }
     }
 
-    pub fn with_scalars(mut self, scalars: FeedScalars) -> Self {
-        self.scalars = scalars;
-        self
-    }
-
     /// Give each side the curve ranges a book snapshot lists for its
     /// levels, for a book drawn from an AMM pool.
     pub fn with_curves(mut self, curves: Option<&BookCurves>) -> Self {
@@ -526,38 +527,6 @@ impl Feed {
 
     pub fn blockchain_attrs(&self) -> Option<&BlockchainAttrs> {
         self.blockchain_attrs.as_ref()
-    }
-
-    pub fn scalars(&self) -> &FeedScalars {
-        &self.scalars
-    }
-
-    pub fn scalars_mut(&mut self) -> &mut FeedScalars {
-        &mut self.scalars
-    }
-
-    pub fn scalar(&self, key: &str) -> Option<f64> {
-        self.scalars.get(key)
-    }
-
-    pub fn apply_scalar_update(&mut self, update: &ScalarUpdate) {
-        self.scalars.apply(update);
-    }
-
-    pub fn is_stale(&self) -> bool {
-        self.stale
-    }
-
-    pub fn set_stale(&mut self, stale: bool) {
-        self.stale = stale;
-    }
-
-    pub fn is_gapped(&self) -> bool {
-        self.gapped
-    }
-
-    pub fn set_gapped(&mut self, gapped: bool) {
-        self.gapped = gapped;
     }
 
     pub fn subscriptions(&self) -> &FeedSubscriptions {
@@ -2421,6 +2390,24 @@ mod tests {
 
         assert!(feed.has_book_data());
         assert!(!feed.is_valid());
+    }
+
+    #[test]
+    fn feed_subscriptions_contains_subscriber_checks_all_update_kinds() {
+        let mut subs = FeedSubscriptions::new();
+        let book_id = SignalId::from("Midpoint:b");
+        let trade_id = SignalId::from("TradeAttrImpulse:t");
+        let scalar_id = SignalId::from("ExternalScalar:s");
+        let other_id = SignalId::from("Midpoint:other");
+
+        subs.subscribe_book_updates(book_id.clone());
+        subs.subscribe_trade_updates(trade_id.clone());
+        subs.subscribe_scalar_updates(scalar_id.clone());
+
+        assert!(subs.contains_subscriber(&book_id));
+        assert!(subs.contains_subscriber(&trade_id));
+        assert!(subs.contains_subscriber(&scalar_id));
+        assert!(!subs.contains_subscriber(&other_id));
     }
 }
 
