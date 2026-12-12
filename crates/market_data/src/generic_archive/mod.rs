@@ -73,6 +73,7 @@ pub async fn run_from_env() -> Result<()> {
 /// `true` and exits with an error whenever the NATS connection drops or an
 /// archive write/rotation fails.
 pub fn run_archiver_loop(config: &ArchiverConfig, stop: &AtomicBool) -> Result<()> {
+    config::validate_non_overlapping_subjects(&config.subjects)?;
     let mut client = NatsClient::connect(
         &config.nats_addr,
         "monte-envelope-archiver",

@@ -58,6 +58,70 @@ impl ArchiverConfig {
     }
 }
 
+fn validate_subject_pattern(subject: &str) -> Result<()> {
+    ensure!(
+        !subject.is_empty() && !subject.chars().any(char::is_whitespace),
+        "invalid NATS subject in ARCHIVE_NATS_SUBJECTS: {subject:?}"
+    );
+    let tokens: Vec<&str> = subject.split('.').collect();
+    for (index, token) in tokens.iter().enumerate() {
+        ensure!(
+            !token.is_empty(),
+            "invalid NATS subject in ARCHIVE_NATS_SUBJECTS: {subject:?} (empty token)"
+        );
+        if *token == ">" {
+            ensure!(
+                index + 1 == tokens.len(),
+                "invalid NATS subject in ARCHIVE_NATS_SUBJECTS: {subject:?} ('>' must be the final token)"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whether two valid NATS subject patterns match at least one common concrete subject.
+pub(crate) fn subjects_overlap(a: &str, b: &str) -> bool {
+    let ta: Vec<&str> = a.split('.').collect();
+    let tb: Vec<&str> = b.split('.').collect();
+    let mut i = 0;
+    loop {
+        if ta.get(i) == Some(&">") {
+            return i < tb.len();
+        }
+        if tb.get(i) == Some(&">") {
+            return i < ta.len();
+        }
+        match (ta.get(i), tb.get(i)) {
+            (None, None) => return true,
+            (None, Some(_)) | (Some(_), None) => return false,
+            (Some(&x), Some(&y)) if x == "*" || y == "*" || x == y => i += 1,
+            (Some(_), Some(_)) => return false,
+        }
+    }
+}
+
+pub(crate) fn validate_non_overlapping_subjects(subjects: &[String]) -> Result<()> {
+    if subjects.is_empty() {
+        bail!("ARCHIVE_NATS_SUBJECTS must contain at least one NATS subject");
+    }
+    for subject in subjects {
+        validate_subject_pattern(subject)?;
+    }
+    for i in 0..subjects.len() {
+        for j in (i + 1)..subjects.len() {
+            if subjects_overlap(&subjects[i], &subjects[j]) {
+                bail!(
+                    "overlapping ARCHIVE_NATS_SUBJECTS patterns {:?} and {:?} would duplicate \
+                     NATS deliveries; configure disjoint subject patterns",
+                    subjects[i],
+                    subjects[j]
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_subjects(raw: &str) -> Result<Vec<String>> {
     let mut subjects = Vec::new();
     for entry in raw.split(',') {
@@ -65,16 +129,10 @@ pub(crate) fn parse_subjects(raw: &str) -> Result<Vec<String>> {
         if subject.is_empty() {
             continue;
         }
-        ensure!(
-            !subject.chars().any(char::is_whitespace),
-            "invalid NATS subject in ARCHIVE_NATS_SUBJECTS: {subject:?}"
-        );
         if !subjects.iter().any(|existing| existing == subject) {
             subjects.push(subject.to_owned());
         }
     }
-    if subjects.is_empty() {
-        bail!("ARCHIVE_NATS_SUBJECTS must contain at least one NATS subject");
-    }
+    validate_non_overlapping_subjects(&subjects)?;
     Ok(subjects)
 }

@@ -868,3 +868,41 @@ fn envelope_archiver_rotates_expired_idle_partition_during_steady_traffic() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn run_archiver_loop_rejects_overlapping_subjects_before_connecting() {
+    let root = temp_dir("overlapping-subjects");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let config = ArchiverConfig {
+        market_data_root: root.clone(),
+        archive_dir: root.join(EXTERNAL_ARCHIVE_DIR),
+        nats_addr: addr,
+        subjects: vec!["md.>".to_owned(), "md.binance.*.bbo".to_owned()],
+        segment_duration: Some(Duration::from_secs(60)),
+        codec: AvroCodecChoice::Null,
+        run_seconds: None,
+    };
+    let stop = AtomicBool::new(false);
+    let err = run_archiver_loop(&config, &stop)
+        .expect_err("overlapping ArchiverConfig subjects must be rejected immediately");
+    assert!(
+        format!("{err:#}").contains("overlapping"),
+        "unexpected error: {err:#}"
+    );
+    assert!(
+        matches!(
+            listener.accept(),
+            Err(io_err) if io_err.kind() == std::io::ErrorKind::WouldBlock
+        ),
+        "run_archiver_loop must fail before connecting to NATS"
+    );
+    assert!(
+        !config.archive_dir.exists(),
+        "no archive directory or duplicate records should be written"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -244,8 +244,9 @@ and fetch examples.
   finalized segments to `MARKET_DATA_SEGMENT_SPOOL`, and exits fail-fast with
   an error if its NATS connection drops or an archive write or rotation fails.
   Configuration uses `MARKET_DATA_ROOT`, `MARKET_DATA_SEGMENT_SPOOL`,
-  `MARKET_DATA_NATS_URL` (or `NATS_URL`), `ARCHIVE_NATS_SUBJECTS`,
-  `SEGMENT_SECONDS`, and `AVRO_CODEC`.
+  `MARKET_DATA_NATS_URL` (or `NATS_URL`), `ARCHIVE_NATS_SUBJECTS` (subject
+  patterns must be disjoint so NATS does not deliver duplicate copies of a
+  message), `SEGMENT_SECONDS`, and `AVRO_CODEC`.
 - `GenericHistoricalSource` replays archived canonical envelopes (book
   snapshots, book deltas, trades, and scalar updates) directly through
   `HistoricalMarketDataReader` for `signal_sampling`, `strategy_simulation`,
