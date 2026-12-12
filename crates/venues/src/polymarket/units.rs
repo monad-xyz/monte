@@ -154,13 +154,21 @@ pub fn quantize_limit_order(
             "quantity {quantity} must be positive"
         )));
     }
-    // Round down to 0.01-share lots (with tiny epsilon for binary float noise).
-    let lots = ((quantity * SHARE_LOT_UNITS) + 1e-9).floor() as u128;
-    if lots == 0 {
+    // Enforce Polymarket's 0.01-share lot grid (reject off-grid sizes rather than
+    // silently flooring, so tracked order quantity always matches submitted atoms).
+    let lots_f = quantity * SHARE_LOT_UNITS;
+    if !lots_f.is_finite() || lots_f > (u64::MAX as f64) {
         return Err(RejectReason::InvalidSize(format!(
-            "quantity {quantity} rounds to zero 0.01-share lots"
+            "quantity {quantity} overflows Polymarket 0.01-share lots"
         )));
     }
+    let lots_rounded = lots_f.round();
+    if (lots_f - lots_rounded).abs() > 1e-6 || lots_rounded < 1.0 {
+        return Err(RejectReason::InvalidSize(format!(
+            "quantity {quantity} is not aligned to Polymarket 0.01-share size step"
+        )));
+    }
+    let lots = lots_rounded as u128;
     let quantized_qty = (lots as f64) / SHARE_LOT_UNITS;
     if min_order_size.is_finite() && min_order_size > 0.0 && quantized_qty + 1e-12 < min_order_size
     {
@@ -170,13 +178,20 @@ pub fn quantize_limit_order(
     }
 
     // Shares in 6-decimal atoms: `lots * 10_000`.
-    let share_atoms = lots * SHARE_LOT_ATOMS;
+    let share_atoms = lots.checked_mul(SHARE_LOT_ATOMS).ok_or_else(|| {
+        RejectReason::InvalidSize(format!("quantity {quantity} overflows share atoms"))
+    })?;
     // Exact USDC amount in 6-decimal atoms:
     //   usdc_atoms = (lots / 100) * (scaled_price / 10^price_decimals) * 10^6
     //              = lots * scaled_price * 10^(4 - price_decimals)
     // Since price_decimals <= 4, `10^(4 - price_decimals)` is always an integer!
     let factor = 10u128.pow(4 - rounding.price_decimals);
-    let usdc_atoms = lots * u128::from(scaled_price) * factor;
+    let usdc_atoms = lots
+        .checked_mul(u128::from(scaled_price))
+        .and_then(|v| v.checked_mul(factor))
+        .ok_or_else(|| {
+            RejectReason::InvalidSize(format!("quantity {quantity} overflows USDC atoms"))
+        })?;
     if usdc_atoms == 0 {
         return Err(RejectReason::InvalidSize(
             "order collateral amount is zero".to_owned(),
@@ -269,6 +284,14 @@ mod tests {
         ));
         assert!(matches!(
             quantize_limit_order(Side::Buy, 0.50, 0.0, r01, 5.0),
+            Err(RejectReason::InvalidSize(_))
+        ));
+        assert!(matches!(
+            quantize_limit_order(Side::Buy, 0.50, 10.005, r01, 5.0),
+            Err(RejectReason::InvalidSize(_))
+        ));
+        assert!(matches!(
+            quantize_limit_order(Side::Buy, 0.50, 1e30, r01, 5.0),
             Err(RejectReason::InvalidSize(_))
         ));
     }

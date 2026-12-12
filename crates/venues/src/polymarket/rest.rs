@@ -8,13 +8,24 @@ use super::units::{TickRounding, parse_raw_atoms};
 use super::{MarketDefinition, MarketId, fetch_definitions};
 use monte_execution::RejectReason;
 use reqwest::{Client, Method, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const REST_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_PAGINATION_PAGES: usize = 50;
+
+/// Deserialize a JSON field that may be missing OR explicitly `null` (common in
+/// Go-backed APIs for nil slices/maps/strings) as `T::default()`.
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// Validated market metadata fetched at startup from Polymarket's CLOB REST API.
 #[derive(Clone, Debug)]
@@ -28,30 +39,38 @@ pub struct PolymarketMarketInfo {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PostOrderResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub success: bool,
     #[serde(default)]
     pub error_msg: Option<String>,
-    #[serde(rename = "orderID", default)]
+    #[serde(rename = "orderID", default, deserialize_with = "deserialize_null_default")]
     pub order_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub making_amount: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub taking_amount: String,
-    #[serde(default, alias = "transactionsHashes")]
+    #[serde(
+        default,
+        alias = "transactionsHashes",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub transaction_hashes: Vec<String>,
-    #[serde(default, alias = "tradeIDs")]
+    #[serde(
+        default,
+        alias = "tradeIDs",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub trade_ids: Vec<String>,
 }
 
 /// Response from `DELETE /order`, `DELETE /orders`, or `DELETE /cancel-market-orders`.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct CancelOrdersResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub canceled: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub not_canceled: HashMap<String, String>,
 }
 
@@ -59,19 +78,19 @@ pub struct CancelOrdersResponse {
 #[derive(Clone, Debug, Deserialize)]
 pub struct OpenOrderRecord {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub market: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub asset_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub side: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub original_size: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub size_matched: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub price: String,
     #[serde(default)]
     pub created_at: Option<i64>,
@@ -81,11 +100,11 @@ pub struct OpenOrderRecord {
 #[derive(Clone, Debug, Deserialize)]
 pub struct MakerOrderRecord {
     pub order_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub asset_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub matched_amount: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub price: String,
     #[serde(default)]
     pub fee_rate_bps: Option<String>,
@@ -99,21 +118,21 @@ pub struct MakerOrderRecord {
 #[derive(Clone, Debug, Deserialize)]
 pub struct TradeRecord {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub taker_order_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub market: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub asset_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub side: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub size: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub price: String,
     #[serde(default)]
     pub fee_rate_bps: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub status: String,
     #[serde(default)]
     pub match_time: Option<Value>,
@@ -125,14 +144,15 @@ pub struct TradeRecord {
     pub trader_side: Option<String>,
     #[serde(default)]
     pub transaction_hash: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub maker_orders: Vec<MakerOrderRecord>,
 }
 
 /// Paginated wrapper returned by `GET /data/orders` and `GET /data/trades`.
 #[derive(Clone, Debug, Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
 struct PaginatedResponse<T> {
-    #[serde(default = "Vec::new")]
+    #[serde(default = "Vec::new", deserialize_with = "deserialize_null_default")]
     data: Vec<T>,
     #[serde(default)]
     next_cursor: Option<String>,
@@ -141,7 +161,7 @@ struct PaginatedResponse<T> {
 /// Response from `GET /balance-allowance`.
 #[derive(Clone, Debug, Deserialize)]
 pub struct BalanceAllowanceResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub balance: String,
 }
 
@@ -314,7 +334,7 @@ impl PolymarketRestClient {
     ) -> Result<Vec<OpenOrderRecord>, RestError> {
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;
-        for _ in 0..50 {
+        for _ in 0..MAX_PAGINATION_PAGES {
             let mut params: Vec<(&str, String)> = Vec::new();
             if let Some(m) = market {
                 params.push(("market", m.to_owned()));
@@ -328,6 +348,9 @@ impl PolymarketRestClient {
             let val: Value = self
                 .send_json(Method::GET, "/data/orders", Some(&params), None)
                 .await?;
+            if val.is_null() {
+                return Ok(all);
+            }
             if val.is_array() {
                 let page: Vec<OpenOrderRecord> =
                     serde_json::from_value(val).map_err(|e| RestError {
@@ -335,7 +358,7 @@ impl PolymarketRestClient {
                         message: format!("failed to parse /data/orders array: {e}"),
                     })?;
                 all.extend(page);
-                break;
+                return Ok(all);
             }
             let page: PaginatedResponse<OpenOrderRecord> =
                 serde_json::from_value(val).map_err(|e| RestError {
@@ -345,10 +368,15 @@ impl PolymarketRestClient {
             all.extend(page.data);
             match page.next_cursor {
                 Some(next) if !next.is_empty() && next != "LTE=" => cursor = Some(next),
-                _ => break,
+                _ => return Ok(all),
             }
         }
-        Ok(all)
+        Err(RestError {
+            status: None,
+            message: format!(
+                "GET /data/orders exceeded {MAX_PAGINATION_PAGES}-page pagination limit"
+            ),
+        })
     }
 
     /// `GET /data/order/{order_id}`
@@ -377,7 +405,7 @@ impl PolymarketRestClient {
     ) -> Result<Vec<TradeRecord>, RestError> {
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;
-        for _ in 0..50 {
+        for _ in 0..MAX_PAGINATION_PAGES {
             let mut params: Vec<(&str, String)> = Vec::new();
             if let Some(m) = market {
                 params.push(("market", m.to_owned()));
@@ -394,6 +422,9 @@ impl PolymarketRestClient {
             let val: Value = self
                 .send_json(Method::GET, "/data/trades", Some(&params), None)
                 .await?;
+            if val.is_null() {
+                return Ok(all);
+            }
             if val.is_array() {
                 let page: Vec<TradeRecord> =
                     serde_json::from_value(val).map_err(|e| RestError {
@@ -401,7 +432,7 @@ impl PolymarketRestClient {
                         message: format!("failed to parse /data/trades array: {e}"),
                     })?;
                 all.extend(page);
-                break;
+                return Ok(all);
             }
             let page: PaginatedResponse<TradeRecord> =
                 serde_json::from_value(val).map_err(|e| RestError {
@@ -411,10 +442,15 @@ impl PolymarketRestClient {
             all.extend(page.data);
             match page.next_cursor {
                 Some(next) if !next.is_empty() && next != "LTE=" => cursor = Some(next),
-                _ => break,
+                _ => return Ok(all),
             }
         }
-        Ok(all)
+        Err(RestError {
+            status: None,
+            message: format!(
+                "GET /data/trades exceeded {MAX_PAGINATION_PAGES}-page pagination limit"
+            ),
+        })
     }
 
     /// `GET /balance-allowance` for `COLLATERAL` (USDC/pUSD) or `CONDITIONAL` (outcome shares).
@@ -563,6 +599,10 @@ pub fn classify_submit_reject(status: Option<StatusCode>, message: &str) -> Reje
     {
         return RejectReason::InvalidPrice(message.to_owned());
     }
+    if lower.contains("minimum notional") || lower.contains("min notional") || lower.contains("$1")
+    {
+        return RejectReason::BelowMinimumValue(message.to_owned());
+    }
     if lower.contains("lower than the minimum")
         || lower.contains("min size")
         || lower.contains("minimum size")
@@ -570,10 +610,6 @@ pub fn classify_submit_reject(status: Option<StatusCode>, message: &str) -> Reje
         || lower.contains("invalid amounts")
     {
         return RejectReason::InvalidSize(message.to_owned());
-    }
-    if lower.contains("minimum notional") || lower.contains("min notional") || lower.contains("$1")
-    {
-        return RejectReason::BelowMinimumValue(message.to_owned());
     }
     if lower.contains("invalid order")
         || lower.contains("invalid signature")
@@ -637,6 +673,13 @@ mod tests {
             RejectReason::InvalidSize(_)
         ));
         assert!(matches!(
+            classify_submit_reject(
+                Some(StatusCode::BAD_REQUEST),
+                "invalid amount for a marketable BUY order ($0.50), min size: $1"
+            ),
+            RejectReason::BelowMinimumValue(_)
+        ));
+        assert!(matches!(
             classify_submit_reject(Some(StatusCode::BAD_REQUEST), "not enough balance / allowance"),
             RejectReason::VenueError(_)
         ));
@@ -648,5 +691,33 @@ mod tests {
             classify_cancel_reject(Some(StatusCode::BAD_REQUEST), "order already canceled"),
             RejectReason::OrderNotLive(_)
         ));
+    }
+
+    #[test]
+    fn deserializes_go_style_null_fields_as_defaults() {
+        let post: PostOrderResponse = serde_json::from_str(
+            r#"{"success":true,"errorMsg":null,"orderID":"0x1","status":"live","makingAmount":null,"takingAmount":null,"transactionsHashes":null,"tradeIDs":null}"#,
+        )
+        .unwrap();
+        assert!(post.success);
+        assert_eq!(post.order_id, "0x1");
+        assert!(post.transaction_hashes.is_empty());
+        assert!(post.trade_ids.is_empty());
+
+        let cancel: CancelOrdersResponse =
+            serde_json::from_str(r#"{"canceled":null,"not_canceled":null}"#).unwrap();
+        assert!(cancel.canceled.is_empty());
+        assert!(cancel.not_canceled.is_empty());
+
+        let page: PaginatedResponse<OpenOrderRecord> =
+            serde_json::from_str(r#"{"data":null,"next_cursor":"LTE="}"#).unwrap();
+        assert!(page.data.is_empty());
+
+        let trade: TradeRecord = serde_json::from_str(
+            r#"{"id":"t1","taker_order_id":null,"market":"0xm","asset_id":"1","side":"BUY","size":"5","price":"0.5","status":"MATCHED","maker_orders":null}"#,
+        )
+        .unwrap();
+        assert!(trade.taker_order_id.is_empty());
+        assert!(trade.maker_orders.is_empty());
     }
 }

@@ -1,4 +1,4 @@
-use crate::validation::{ValidationError, validate_order_caps};
+use crate::validation::{ValidationError, validate_env_names, validate_order_caps};
 use monte_core::InstrumentId;
 use serde::Deserialize;
 
@@ -164,6 +164,17 @@ pub(crate) fn validate_polymarket_venue(
             "must be a 0x-prefixed 40-hex-char EVM address",
         ));
     }
+    validate_env_names(
+        &[
+            (venue.api_key_env.as_deref(), "venue.api_key_env"),
+            (venue.api_secret_env.as_deref(), "venue.api_secret_env"),
+            (
+                venue.api_passphrase_env.as_deref(),
+                "venue.api_passphrase_env",
+            ),
+        ],
+        errors,
+    );
     if let Some(0) = venue.shutdown_grace_secs {
         errors.push(ValidationError::new(
             "venue.shutdown_grace_secs",

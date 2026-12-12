@@ -1050,14 +1050,14 @@ fn validate_separate_signing_keys(
             format!(
                 "{} all sign with {name}, and their nonces would collide; give each venue \
                  that sends its own transactions (Perpl, Crystal, Kuru2 direct, Univ3, Univ4) or trades \
-                 HelloTrade, Hyperliquid, Kraken, Lighter, Extended, Coinbase, or Travix its own key. A Kuru2 venue through Relay may share \
+                 HelloTrade, Hyperliquid, Kraken, Lighter, Extended, Coinbase, Travix, or Polymarket its own key. A Kuru2 venue through Relay may share \
                  one",
                 paths.join(", ")
             ),
         ));
     }
-    // API-key venues (Kraken, OKX, Binance, Bybit, Coinbase) must not share an
-    // API key / account across two venues on the same exchange in one strategy.
+    // API-key venues (Kraken, OKX, Binance, Bybit, Coinbase, Polymarket) must not
+    // share an API key / account across two venues on the same exchange in one strategy.
     validate_distinct_api_key_envs(
         venues,
         listed_venues,
@@ -1129,6 +1129,21 @@ fn validate_separate_signing_keys(
         |paths, name| {
             format!(
                 "{paths} all use Coinbase API key name env {name}; give each Coinbase venue its own API key and portfolio"
+            )
+        },
+        errors,
+    );
+    validate_distinct_api_key_envs(
+        venues,
+        listed_venues,
+        "api_key_env",
+        |venue| match venue {
+            VenueConfig::Polymarket(pm) => Some(pm.api_key_env()),
+            _ => None,
+        },
+        |paths, name| {
+            format!(
+                "{paths} all use Polymarket API key {name}; give each Polymarket venue its own API key and account"
             )
         },
         errors,

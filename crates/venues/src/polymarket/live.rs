@@ -138,12 +138,12 @@ pub fn read_polymarket_wallet_balances(
         Ok(vec![
             WalletBalance {
                 asset: params.outcome_label.clone(),
-                kind: "spot".to_owned(),
+                kind: "deposited".to_owned(),
                 amount: format!("{shares:.6}"),
             },
             WalletBalance {
                 asset: "USDC".to_owned(),
-                kind: "collateral".to_owned(),
+                kind: "deposited".to_owned(),
                 amount: format!("{collateral:.6}"),
             },
         ])
@@ -207,6 +207,13 @@ pub(crate) fn connect_polymarket_live_venue_with_limits(
             cancel_resting_at_startup(&mut startup_cleaner, VENUE_NAME)
                 .map_err(|e| e.to_string())?;
 
+            // Capture session start timestamp (with 60s clock-skew buffer) for bounded
+            // trade reconciliation on reconnect.
+            let session_start_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| (d.as_secs() as i64).saturating_sub(60))
+                .unwrap_or(0);
+
             // Read starting conditional share balance and seed existing trade IDs.
             let (starting_balance, existing_trades) = rt.block_on(async {
                 let bal = rest
@@ -216,8 +223,8 @@ pub(crate) fn connect_polymarket_live_venue_with_limits(
                 let trades = rest
                     .get_trades(
                         Some(&info.definition.condition_id),
-                        Some(&config.token_id),
                         None,
+                        Some(session_start_secs),
                     )
                     .await
                     .map_err(|e| format!("failed to read existing trades: {e}"))?;
@@ -247,10 +254,12 @@ pub(crate) fn connect_polymarket_live_venue_with_limits(
                 use_exchange_v3: config.use_exchange_v3,
                 enable_heartbeats: config.enable_heartbeats,
                 starting_balance,
+                session_start_secs,
                 tracker,
                 untimed: UntimedRequests::default(),
                 next_salt: initial_salt(),
                 heartbeat_id: None,
+                pending_ambiguous_submit: None,
                 limits,
             };
 
@@ -347,10 +356,12 @@ struct PolymarketWorker {
     use_exchange_v3: bool,
     enable_heartbeats: bool,
     starting_balance: f64,
+    session_start_secs: i64,
     tracker: PolymarketOrderTracker,
     untimed: UntimedRequests,
     next_salt: u64,
     heartbeat_id: Option<String>,
+    pending_ambiguous_submit: Option<(monte_core::InternalOrderId, String)>,
     limits: RecoveryLimits,
 }
 
@@ -364,12 +375,12 @@ impl PolymarketWorker {
         loop {
             match self.run_session(&mut socket, &mut commands, &output).await {
                 SessionEnd::Shutdown => {
-                    self.cancel_all_on_exit().await;
+                    self.cancel_all_on_exit(false).await;
                     self.untimed.drain(&output);
                     return;
                 }
                 SessionEnd::Fatal { error, .. } => {
-                    self.cancel_all_on_exit().await;
+                    self.cancel_all_on_exit(true).await;
                     self.untimed.drain(&output);
                     output.stop(error);
                     drain_commands_after_fatal(&mut commands, &output).await;
@@ -383,11 +394,11 @@ impl PolymarketWorker {
                             socket = new_socket;
                         }
                         Ok(None) => {
-                            self.cancel_all_on_exit().await;
+                            self.cancel_all_on_exit(false).await;
                             return;
                         }
                         Err(error) => {
-                            self.cancel_all_on_exit().await;
+                            self.cancel_all_on_exit(true).await;
                             output.stop(error);
                             drain_commands_after_fatal(&mut commands, &output).await;
                             return;
@@ -416,8 +427,10 @@ impl PolymarketWorker {
                     let Some(command) = cmd else {
                         return SessionEnd::Shutdown;
                     };
-                    if let Err(err) = self.handle_command(command, output).await {
-                        return live_session::fatal(err);
+                    match self.handle_command(command, output).await {
+                        Ok(None) => {}
+                        Ok(Some(end)) => return end,
+                        Err(err) => return live_session::fatal(err),
                     }
                 }
                 frame = socket.next() => {
@@ -468,6 +481,7 @@ impl PolymarketWorker {
                     match self.rest.post_heartbeat(self.heartbeat_id.as_deref()).await {
                         Ok(resp) => self.heartbeat_id = Some(resp.heartbeat_id),
                         Err(err) => {
+                            self.heartbeat_id = None;
                             return live_session::disconnected(format!("heartbeat failed: {err}"));
                         }
                     }
@@ -480,12 +494,18 @@ impl PolymarketWorker {
         &mut self,
         command: WorkerCommand,
         output: &WorkerOutput,
-    ) -> Result<(), ExecutionError> {
+    ) -> Result<Option<SessionEnd>, ExecutionError> {
         self.untimed.take(&command);
         match command {
             WorkerCommand::Submit(request) => self.handle_submit(request, output).await,
-            WorkerCommand::Cancel(request) => self.handle_cancel(request, output).await,
-            WorkerCommand::CancelAll(requests) => self.handle_cancel_all(requests, output).await,
+            WorkerCommand::Cancel(request) => {
+                self.handle_cancel(request, output).await?;
+                Ok(None)
+            }
+            WorkerCommand::CancelAll(requests) => {
+                self.handle_cancel_all(requests, output).await?;
+                Ok(None)
+            }
             WorkerCommand::Replace(request) => {
                 let now = now_timestamp_ns();
                 let reason = RejectReason::InvalidOrder(
@@ -500,7 +520,7 @@ impl PolymarketWorker {
                         .map(VenueEvent::local),
                 );
                 self.untimed.not_sent(output, &id);
-                Ok(())
+                Ok(None)
             }
         }
     }
@@ -509,7 +529,7 @@ impl PolymarketWorker {
         &mut self,
         request: SubmitOrderRequest,
         output: &WorkerOutput,
-    ) -> Result<(), ExecutionError> {
+    ) -> Result<Option<SessionEnd>, ExecutionError> {
         let internal_id = request.internal_order_id.clone();
         if request.instrument != self.instrument {
             output.emit(VenueEvent::local(OrderEvent::Rejected {
@@ -522,26 +542,29 @@ impl PolymarketWorker {
                 transaction_hash: None,
             }));
             self.untimed.not_sent(output, &internal_id);
-            return Ok(());
+            return Ok(None);
         }
 
-        let (order_type_str, post_only) = match (request.order_type, request.time_in_force, request.post_only) {
-            (OrderType::Limit, TimeInForce::Gtc, true) => ("GTC", Some(true)),
-            (OrderType::Limit, TimeInForce::Gtc, false) => ("GTC", None),
-            (OrderType::Ioc, _, false) | (OrderType::Limit, TimeInForce::Ioc, false) => ("FAK", None),
-            (OrderType::Ioc, _, true) | (OrderType::Limit, TimeInForce::Ioc, true) => {
-                output.emit(VenueEvent::local(OrderEvent::Rejected {
-                    timestamp: now_timestamp_ns(),
-                    internal_order_id: internal_id.clone(),
-                    reason: RejectReason::InvalidOrder(
-                        "postOnly is only supported on GTC/GTD orders on Polymarket".to_owned(),
-                    ),
-                    transaction_hash: None,
-                }));
-                self.untimed.not_sent(output, &internal_id);
-                return Ok(());
-            }
-        };
+        let (order_type_str, post_only) =
+            match (request.order_type, request.time_in_force, request.post_only) {
+                (OrderType::Limit, TimeInForce::Gtc, true) => ("GTC", Some(true)),
+                (OrderType::Limit, TimeInForce::Gtc, false) => ("GTC", None),
+                (OrderType::Ioc, _, false) | (OrderType::Limit, TimeInForce::Ioc, false) => {
+                    ("FAK", None)
+                }
+                (OrderType::Ioc, _, true) | (OrderType::Limit, TimeInForce::Ioc, true) => {
+                    output.emit(VenueEvent::local(OrderEvent::Rejected {
+                        timestamp: now_timestamp_ns(),
+                        internal_order_id: internal_id.clone(),
+                        reason: RejectReason::InvalidOrder(
+                            "postOnly is only supported on GTC/GTD orders on Polymarket".to_owned(),
+                        ),
+                        transaction_hash: None,
+                    }));
+                    self.untimed.not_sent(output, &internal_id);
+                    return Ok(None);
+                }
+            };
 
         let quantized = match quantize_limit_order(
             request.side,
@@ -559,7 +582,7 @@ impl PolymarketWorker {
                     transaction_hash: None,
                 }));
                 self.untimed.not_sent(output, &internal_id);
-                return Ok(());
+                return Ok(None);
             }
         };
 
@@ -597,7 +620,7 @@ impl PolymarketWorker {
                     transaction_hash: None,
                 }));
                 self.untimed.not_sent(output, &internal_id);
-                return Ok(());
+                return Ok(None);
             }
         };
         let body = PostOrderBody {
@@ -618,23 +641,34 @@ impl PolymarketWorker {
                     .sent(output, [&internal_id], send_start, Some(send_done));
                 let events = self.tracker.on_post_order_response(&request, resp);
                 output.emit_all(events);
+                Ok(None)
             }
             Err(err) => {
                 let done = err.status.map(|_| send_done);
                 self.untimed.sent(output, [&internal_id], send_start, done);
-                let reason = match err.status {
-                    Some(status) => classify_submit_reject(Some(status), &err.message),
-                    None => RejectReason::NotSent(err.message),
-                };
-                output.emit(VenueEvent::local(OrderEvent::Rejected {
-                    timestamp: send_done,
-                    internal_order_id: internal_id,
-                    reason,
-                    transaction_hash: None,
-                }));
+                // Definitive 4xx HTTP errors guarantee the order was not accepted.
+                if let Some(status) = err.status
+                    && status.is_client_error()
+                {
+                    let reason = classify_submit_reject(Some(status), &err.message);
+                    output.emit(VenueEvent::local(OrderEvent::Rejected {
+                        timestamp: send_done,
+                        internal_order_id: internal_id,
+                        reason,
+                        transaction_hash: None,
+                    }));
+                    return Ok(None);
+                }
+                // Transport failures, 5xx, or 2xx decode failures are ambiguous:
+                // the order may have landed on the CLOB. Enter recovery to cancel
+                // resting orders and reconcile trades + balance before resuming.
+                let detail = err.to_string();
+                self.pending_ambiguous_submit = Some((internal_id, detail.clone()));
+                Ok(Some(live_session::disconnected(format!(
+                    "ambiguous POST /order result: {detail}"
+                ))))
             }
         }
-        Ok(())
     }
 
     async fn handle_cancel(
@@ -674,6 +708,7 @@ impl PolymarketWorker {
             Err(err) => {
                 let done = err.status.map(|_| send_done);
                 self.untimed.sent(output, [&internal_id], send_start, done);
+                self.tracker.clear_cancel_requested(&internal_id);
                 let reason = match err.status {
                     Some(status) => classify_cancel_reject(Some(status), &err.message),
                     None => RejectReason::NotSent(err.message),
@@ -712,13 +747,15 @@ impl PolymarketWorker {
 
         match result {
             Ok(resp) => {
-                self.untimed.sent(output, ids.iter(), send_start, Some(send_done));
+                self.untimed
+                    .sent(output, ids.iter(), send_start, Some(send_done));
                 let events = self.tracker.on_cancel_all_response(&ids, resp);
                 output.emit_all(events);
             }
             Err(err) => {
                 let done = err.status.map(|_| send_done);
                 self.untimed.sent(output, ids.iter(), send_start, done);
+                self.tracker.clear_cancel_all_requested();
                 let reason = match err.status {
                     Some(status) => classify_cancel_reject(Some(status), &err.message),
                     None => RejectReason::NotSent(err.message),
@@ -737,10 +774,9 @@ impl PolymarketWorker {
     }
 
     fn handle_ws_text(&mut self, text: &str, output: &WorkerOutput) -> Result<(), ExecutionError> {
-        let value: Value = match serde_json::from_str(text) {
-            Ok(v) => v,
-            Err(_) => return Ok(()),
-        };
+        let value: Value = serde_json::from_str(text).map_err(|err| {
+            ExecutionError::new(format!("Polymarket User WS invalid JSON frame: {err}"))
+        })?;
         if let Some(arr) = value.as_array() {
             for item in arr {
                 self.handle_ws_value(item, output)?;
@@ -761,16 +797,22 @@ impl PolymarketWorker {
         };
         match event_type {
             "order" => {
-                if let Ok(msg) = serde_json::from_value::<WsOrderMessage>(value.clone()) {
-                    let events = self.tracker.on_ws_order(&msg)?;
-                    output.emit_all(events);
-                }
+                let msg = serde_json::from_value::<WsOrderMessage>(value.clone()).map_err(|e| {
+                    ExecutionError::new(format!(
+                        "Polymarket User WS failed to decode order event: {e}"
+                    ))
+                })?;
+                let events = self.tracker.on_ws_order(&msg)?;
+                output.emit_all(events);
             }
             "trade" => {
-                if let Ok(msg) = serde_json::from_value::<WsTradeMessage>(value.clone()) {
-                    let events = self.tracker.on_ws_trade(&msg)?;
-                    output.emit_all(events);
-                }
+                let msg = serde_json::from_value::<WsTradeMessage>(value.clone()).map_err(|e| {
+                    ExecutionError::new(format!(
+                        "Polymarket User WS failed to decode trade event: {e}"
+                    ))
+                })?;
+                let events = self.tracker.on_ws_trade(&msg)?;
+                output.emit_all(events);
             }
             _ => {}
         }
@@ -782,9 +824,249 @@ impl PolymarketWorker {
         commands: &mut mpsc::Receiver<WorkerCommand>,
         output: &WorkerOutput,
     ) -> Result<Option<Socket>, ExecutionError> {
+        // Always reset the heartbeat chain so the recovered session starts fresh.
+        self.heartbeat_id = None;
         if drain_commands_during_recovery(commands, output, VENUE_NAME) {
             return Ok(None);
         }
+
+        // Cancel resting orders on this market and poll until all fills, order
+        // states, and on-chain CONDITIONAL balances settle within `limits.settle`.
+        let settle_deadline = Instant::now() + self.limits.settle;
+        let mut cancel_sent = false;
+        let mut last_unsettled: String;
+
+        loop {
+            if drain_commands_during_recovery(commands, output, VENUE_NAME) {
+                return Ok(None);
+            }
+
+            if !cancel_sent || self.tracker.has_open_orders() {
+                match self
+                    .rest
+                    .cancel_market_orders(
+                        &self.info.definition.condition_id,
+                        &self.info.definition.token_id,
+                    )
+                    .await
+                {
+                    Ok(resp) if resp.not_canceled.is_empty() => cancel_sent = true,
+                    Ok(resp) => {
+                        last_unsettled = format!(
+                            "Polymarket reconnect cancel-market-orders left {} order(s) uncanceled",
+                            resp.not_canceled.len()
+                        );
+                        if Instant::now() >= settle_deadline {
+                            return Err(ExecutionError::new(last_unsettled));
+                        }
+                        if live_session::wait_poll_commands(self.limits.poll, commands, output, VENUE_NAME)
+                            .await
+                            .is_err()
+                        {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        last_unsettled = format!("Polymarket reconnect cancel-market-orders: {err}");
+                        if Instant::now() >= settle_deadline {
+                            return Err(ExecutionError::new(last_unsettled));
+                        }
+                        if live_session::wait_poll_commands(self.limits.poll, commands, output, VENUE_NAME)
+                            .await
+                            .is_err()
+                        {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // Reconcile fills from REST trade history since session start.
+            // Filter by condition_id only (asset_id = None) so Mint/Merge maker
+            // fills whose taker was on the complementary outcome token are included.
+            let trades = match self
+                .rest
+                .get_trades(
+                    Some(&self.info.definition.condition_id),
+                    None,
+                    Some(self.session_start_secs),
+                )
+                .await
+            {
+                Ok(t) => t,
+                Err(err) => {
+                    last_unsettled = format!("Polymarket reconnect trades read: {err}");
+                    if Instant::now() >= settle_deadline {
+                        return Err(ExecutionError::new(last_unsettled));
+                    }
+                    if live_session::wait_poll_commands(self.limits.poll, commands, output, VENUE_NAME)
+                        .await
+                        .is_err()
+                    {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+            };
+            for trade in &trades {
+                let events = self.tracker.reconcile_trade(trade)?;
+                output.emit_all(events);
+            }
+
+            // Reconcile every tracked open order from REST.
+            let mut order_read_err = None;
+            for venue_id in self.tracker.open_venue_order_ids() {
+                match self.rest.get_order(&venue_id).await {
+                    Ok(record) => {
+                        let events = self
+                            .tracker
+                            .reconcile_order_status(&venue_id, record.as_ref());
+                        output.emit_all(events);
+                    }
+                    Err(err) => {
+                        order_read_err =
+                            Some(format!("Polymarket reconnect order read ({venue_id}): {err}"));
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = order_read_err {
+                last_unsettled = err;
+                if Instant::now() >= settle_deadline {
+                    return Err(ExecutionError::new(last_unsettled));
+                }
+                if live_session::wait_poll_commands(self.limits.poll, commands, output, VENUE_NAME)
+                    .await
+                    .is_err()
+                {
+                    return Ok(None);
+                }
+                continue;
+            }
+
+            if self.tracker.has_open_orders() {
+                last_unsettled = format!(
+                    "Polymarket reconnect still has {} unsettled open order(s)",
+                    self.tracker.open_venue_order_ids().len()
+                );
+                if Instant::now() >= settle_deadline {
+                    return Err(ExecutionError::new(last_unsettled));
+                }
+                if live_session::wait_poll_commands(self.limits.poll, commands, output, VENUE_NAME)
+                    .await
+                    .is_err()
+                {
+                    return Ok(None);
+                }
+                continue;
+            }
+
+            // If recovering from an ambiguous POST /order, confirm zero live orders
+            // remain on this token before reporting it as NotSent.
+            if self.pending_ambiguous_submit.is_some() {
+                match self
+                    .rest
+                    .get_open_orders(
+                        Some(&self.info.definition.condition_id),
+                        Some(&self.info.definition.token_id),
+                    )
+                    .await
+                {
+                    Ok(open) if open.is_empty() => {}
+                    Ok(open) => {
+                        cancel_sent = false;
+                        last_unsettled = format!(
+                            "Polymarket reconnect still sees {} live venue order(s) after ambiguous submit",
+                            open.len()
+                        );
+                        if Instant::now() >= settle_deadline {
+                            return Err(ExecutionError::new(last_unsettled));
+                        }
+                        if live_session::wait_poll_commands(self.limits.poll, commands, output, VENUE_NAME)
+                            .await
+                            .is_err()
+                        {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        last_unsettled = format!("Polymarket reconnect open-orders read: {err}");
+                        if Instant::now() >= settle_deadline {
+                            return Err(ExecutionError::new(last_unsettled));
+                        }
+                        if live_session::wait_poll_commands(self.limits.poll, commands, output, VENUE_NAME)
+                            .await
+                            .is_err()
+                        {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // Verify share balance matches starting_balance + session_net_fill_qty.
+            let actual_balance = match self
+                .rest
+                .get_balance(
+                    "CONDITIONAL",
+                    Some(&self.info.definition.token_id),
+                    self.signer.signature_type(),
+                )
+                .await
+            {
+                Ok(b) => b,
+                Err(err) => {
+                    last_unsettled = format!("Polymarket reconnect balance read: {err}");
+                    if Instant::now() >= settle_deadline {
+                        return Err(ExecutionError::new(last_unsettled));
+                    }
+                    if live_session::wait_poll_commands(self.limits.poll, commands, output, VENUE_NAME)
+                        .await
+                        .is_err()
+                    {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+            };
+            let expected_balance = self.starting_balance + self.tracker.session_net_fill_qty();
+            if (actual_balance - expected_balance).abs() <= BALANCE_TOLERANCE {
+                if let Some((pending_id, detail)) = self.pending_ambiguous_submit.take() {
+                    output.emit(VenueEvent::local(OrderEvent::Rejected {
+                        timestamp: now_timestamp_ns(),
+                        internal_order_id: pending_id,
+                        reason: RejectReason::NotSent(detail),
+                        transaction_hash: None,
+                    }));
+                }
+                // Advance the trade-reconciliation watermark now that zero open
+                // orders remain and balances match, keeping future reconnects bounded.
+                if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
+                    self.session_start_secs = (d.as_secs() as i64).saturating_sub(60);
+                }
+                break;
+            }
+
+            last_unsettled = format!(
+                "Polymarket balance mismatch after reconnect: expected {expected_balance:.6} shares, account holds {actual_balance:.6}"
+            );
+            if Instant::now() >= settle_deadline {
+                return Err(ExecutionError::new(last_unsettled));
+            }
+            if live_session::wait_poll_commands(self.limits.poll, commands, output, VENUE_NAME)
+                .await
+                .is_err()
+            {
+                return Ok(None);
+            }
+        }
+
+        // Open and subscribe a fresh User WS after REST settlement completes so
+        // the new socket never idles out during slow on-chain settlement.
         let reconnect_deadline = Instant::now() + self.limits.reconnect;
         let ws_url = self.ws_url.clone();
         let creds = self.credentials.clone();
@@ -805,51 +1087,6 @@ impl PolymarketWorker {
             Some(Err(err)) => return Err(ExecutionError::new(err)),
         };
 
-        // Reconcile fills from REST trade history.
-        let trades = self
-            .rest
-            .get_trades(
-                Some(&self.info.definition.condition_id),
-                Some(&self.info.definition.token_id),
-                None,
-            )
-            .await
-            .map_err(|e| ExecutionError::new(format!("Polymarket reconnect trades read: {e}")))?;
-        for trade in &trades {
-            let events = self.tracker.reconcile_trade(trade)?;
-            output.emit_all(events);
-        }
-
-        // Reconcile every open order from REST.
-        for venue_id in self.tracker.open_venue_order_ids() {
-            let record = self
-                .rest
-                .get_order(&venue_id)
-                .await
-                .map_err(|e| ExecutionError::new(format!("Polymarket reconnect order read: {e}")))?;
-            let events = self
-                .tracker
-                .reconcile_order_status(&venue_id, record.as_ref());
-            output.emit_all(events);
-        }
-
-        // Verify share balance matches starting_balance + session_net_fill_qty.
-        let actual_balance = self
-            .rest
-            .get_balance(
-                "CONDITIONAL",
-                Some(&self.info.definition.token_id),
-                self.signer.signature_type(),
-            )
-            .await
-            .map_err(|e| ExecutionError::new(format!("Polymarket reconnect balance read: {e}")))?;
-        let expected_balance = self.starting_balance + self.tracker.session_net_fill_qty();
-        if (actual_balance - expected_balance).abs() > BALANCE_TOLERANCE {
-            return Err(ExecutionError::new(format!(
-                "Polymarket balance mismatch after reconnect: expected {expected_balance:.6} shares, account holds {actual_balance:.6}"
-            )));
-        }
-
         if drain_commands_during_recovery(commands, output, VENUE_NAME) {
             return Ok(None);
         }
@@ -857,8 +1094,11 @@ impl PolymarketWorker {
         Ok(Some(socket))
     }
 
-    async fn cancel_all_on_exit(&self) {
-        if !self.tracker.has_open_orders() {
+    async fn cancel_all_on_exit(&self, force: bool) {
+        if !force
+            && !self.tracker.has_open_orders()
+            && self.pending_ambiguous_submit.is_none()
+        {
             return;
         }
         let _ = self

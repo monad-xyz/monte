@@ -645,10 +645,15 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                     .map_err(|error| CliError::Live(format!("Polymarket: {error}")))?;
                 let api_fp = format!("polymarket:api:{}", strategy_key::api_key_fingerprint(&api_key));
                 by_address.entry(api_fp).or_default().push(venue);
-                if let Some(funder) = pm.funder_address.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    let funder_fp = format!("polymarket:funder:{}", funder.to_ascii_lowercase());
-                    by_address.entry(funder_fp).or_default().push(venue);
-                }
+                let effective_funder = pm
+                    .funder_address
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_else(|| signer_addr.to_ascii_lowercase());
+                let funder_fp = format!("polymarket:funder:{effective_funder}");
+                by_address.entry(funder_fp).or_default().push(venue);
                 signer_addr
             }
             _ if venue.signs_with_key() => strategy_key::from_env_named(venue.private_key_env())
@@ -676,6 +681,9 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                         VenueConfig::Extended(ext) => ext.api_key_env(),
                         VenueConfig::Polymarket(pm) if address.starts_with("polymarket:api:") => {
                             pm.api_key_env()
+                        }
+                        VenueConfig::Polymarket(_) if address.starts_with("polymarket:funder:") => {
+                            "funder_address"
                         }
                         _ => venue.private_key_env(),
                     };

@@ -176,21 +176,50 @@ impl FakeClobServer {
 }
 
 async fn handle_http_connection(stream: &mut tokio::net::TcpStream, state: &Arc<Mutex<FakeClobState>>) {
-    let mut buf = vec![0u8; 65536];
-    let n = match stream.read(&mut buf).await {
-        Ok(n) if n > 0 => n,
-        _ => return,
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+        }
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if raw.len() > 131_072 {
+            return;
+        }
     };
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let mut lines = req.lines();
+    let headers_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let content_length = headers_str
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                val.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    let body_start = header_end + 4;
+    while raw.len() < body_start + content_length {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let mut lines = headers_str.lines();
     let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("/");
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+    let body_end = (body_start + content_length).min(raw.len());
+    let body = String::from_utf8_lossy(&raw[body_start..body_end]);
 
-    let (status, resp_body) = route_http(method, path, query, body, state);
+    let (status, resp_body) = route_http(method, path, query, &body, state);
     let response = format!(
         "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
         resp_body.len()
@@ -659,4 +688,191 @@ fn every_request_is_timed_sent_or_not() {
     assert_eq!(timed[2].internal_order_id.as_str(), "good-1");
     assert!(timed[2].timing.send_start_ts.is_some());
     assert!(timed[2].timing.send_done_ts.is_some());
+
+    // 4. Cancel + CancelAll are also timed.
+    let venue_id = match &events[2] {
+        OrderEvent::Accepted { venue_order_id, .. } => Some(venue_order_id.clone()),
+        _ => None,
+    };
+    venue
+        .cancel(cancel_req("good-1", venue_id, Side::Buy, 4_000))
+        .unwrap();
+    let cancel_ev = wait_for_events(&mut venue, 1);
+    assert!(matches!(&cancel_ev[0], OrderEvent::CancelAccepted { .. }));
+    let cancel_timed = venue.poll_action_lifecycle_timestamps();
+    assert_eq!(cancel_timed.len(), 1);
+    assert!(cancel_timed[0].timing.send_start_ts.is_some());
+    assert!(cancel_timed[0].timing.send_done_ts.is_some());
+
+    venue
+        .submit(submit_req("good-2", Side::Buy, 0.50, 10.0, OrderType::Limit, false))
+        .unwrap();
+    let _ = wait_for_events(&mut venue, 1);
+    let _ = venue.poll_action_lifecycle_timestamps();
+    venue
+        .cancel_all(vec![cancel_req("good-2", None, Side::Buy, 5_000)])
+        .unwrap();
+    let ca_ev = wait_for_events(&mut venue, 1);
+    assert!(matches!(&ca_ev[0], OrderEvent::CancelAccepted { .. }));
+    let ca_timed = venue.poll_action_lifecycle_timestamps();
+    assert_eq!(ca_timed.len(), 1);
+    assert!(ca_timed[0].timing.send_start_ts.is_some());
+    assert!(ca_timed[0].timing.send_done_ts.is_some());
+}
+
+#[test]
+fn graceful_shutdown_cancels_resting_orders_on_drop() {
+    let server = FakeClobServer::start(FakeClobState::default());
+    let (mut venue, _) =
+        connect_polymarket_live_venue_with_limits(server.config(), RecoveryLimits::default())
+            .unwrap();
+
+    venue
+        .submit(submit_req("shut-1", Side::Buy, 0.45, 5.0, OrderType::Limit, false))
+        .unwrap();
+    let evs = wait_for_events(&mut venue, 1);
+    assert!(matches!(&evs[0], OrderEvent::Accepted { .. }));
+    assert_eq!(server.state.lock().unwrap().open_orders.len(), 1);
+
+    // Dropping the venue triggers SessionEnd::Shutdown -> DELETE /cancel-market-orders.
+    drop(venue);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let st = server.state.lock().unwrap();
+        if st.cancel_market_orders_calls >= 1 && st.open_orders.is_empty() {
+            return;
+        }
+        drop(st);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let st = server.state.lock().unwrap();
+    panic!(
+        "expected graceful shutdown to cancel resting order (calls={}, open={})",
+        st.cancel_market_orders_calls,
+        st.open_orders.len()
+    );
+}
+
+#[test]
+fn unmatched_ioc_emits_accepted_and_expired_and_local_rejects_work() {
+    let mut initial = FakeClobState::default();
+    initial.unmatched_next_order = true;
+    let server = FakeClobServer::start(initial);
+    let (mut venue, _) =
+        connect_polymarket_live_venue_with_limits(server.config(), RecoveryLimits::default())
+            .unwrap();
+
+    // 1. Unmatched IOC -> Accepted + Expired.
+    venue
+        .submit(submit_req("ioc-unmatched", Side::Buy, 0.50, 5.0, OrderType::Ioc, false))
+        .unwrap();
+    let evs = wait_for_events(&mut venue, 2);
+    assert!(matches!(&evs[0], OrderEvent::Accepted { .. }));
+    assert!(matches!(&evs[1], OrderEvent::Expired { .. }));
+
+    // 2. post_only + IOC -> local InvalidOrder rejection.
+    venue
+        .submit(submit_req("ioc-po", Side::Buy, 0.50, 5.0, OrderType::Ioc, true))
+        .unwrap();
+    let evs2 = wait_for_events(&mut venue, 1);
+    assert!(matches!(
+        &evs2[0],
+        OrderEvent::Rejected {
+            reason: RejectReason::InvalidOrder(_),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn ambiguous_http_500_submit_triggers_recovery_and_emits_not_sent() {
+    let mut initial = FakeClobState::default();
+    initial.reject_post_order_with = Some((500, "internal server error".to_owned()));
+    let server = FakeClobServer::start(initial);
+    let limits = RecoveryLimits {
+        reconnect: Duration::from_secs(5),
+        settle: Duration::from_secs(5),
+        poll: Duration::from_millis(25),
+    };
+    let (mut venue, _) = connect_polymarket_live_venue_with_limits(server.config(), limits).unwrap();
+
+    venue
+        .submit(submit_req("ambig-1", Side::Buy, 0.50, 5.0, OrderType::Limit, false))
+        .unwrap();
+    let evs = wait_for_events(&mut venue, 1);
+    assert!(matches!(
+        &evs[0],
+        OrderEvent::Rejected {
+            internal_order_id,
+            reason: RejectReason::NotSent(_),
+            ..
+        } if internal_order_id.as_str() == "ambig-1"
+    ));
+    assert!(venue.check_health().is_ok());
+    let st = server.state.lock().unwrap();
+    assert!(st.ws_connections >= 2, "expected recovery reconnect");
+    assert!(
+        st.cancel_market_orders_calls >= 1,
+        "expected recovery cancel-market-orders sweep"
+    );
+}
+
+#[test]
+fn reconnect_balance_mismatch_stops_fatally_and_malformed_ws_triggers_fatal_sweep() {
+    // 1. Persistent balance mismatch on reconnect fails fatally after settle deadline.
+    let mut initial = FakeClobState::default();
+    initial.conditional_balance_atoms = 10_000_000;
+    let server = FakeClobServer::start(initial);
+    let limits = RecoveryLimits {
+        reconnect: Duration::from_secs(5),
+        settle: Duration::from_millis(120),
+        poll: Duration::from_millis(25),
+    };
+    let (mut venue, _) = connect_polymarket_live_venue_with_limits(server.config(), limits).unwrap();
+    server.state.lock().unwrap().conditional_balance_atoms = 99_000_000;
+    let _ = server.drop_ws_tx.send(());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut err = None;
+    while Instant::now() < deadline {
+        let _ = venue.poll();
+        if let Err(e) = venue.check_health() {
+            err = Some(e);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let err = err.expect("expected fatal balance mismatch error");
+    assert!(
+        err.to_string().contains("balance mismatch"),
+        "unexpected fatal error: {err}"
+    );
+
+    // 2. Malformed User WS trade frame triggers fatal stop + unconditional cancel-market-orders sweep.
+    let server2 = FakeClobServer::start(FakeClobState::default());
+    let (mut venue2, _) =
+        connect_polymarket_live_venue_with_limits(server2.config(), RecoveryLimits::default())
+            .unwrap();
+    let _ = server2
+        .ws_tx
+        .send(r#"{"event_type":"trade","id":12345}"#.to_owned());
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    let mut err2 = None;
+    while Instant::now() < deadline2 {
+        let _ = venue2.poll();
+        if let Err(e) = venue2.check_health() {
+            err2 = Some(e);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let err2 = err2.expect("expected fatal decode error on malformed WS trade");
+    assert!(
+        err2.to_string().contains("decode trade event"),
+        "unexpected fatal error: {err2}"
+    );
+    assert!(
+        server2.state.lock().unwrap().cancel_market_orders_calls >= 1,
+        "expected unconditional fatal cancel-market-orders sweep even with 0 tracked orders"
+    );
 }

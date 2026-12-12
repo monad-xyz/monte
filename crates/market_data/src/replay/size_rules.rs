@@ -852,4 +852,26 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn polymarket_rules_read_fixed_size_step_and_min_order_size() {
+        assert_eq!(
+            polymarket_rules(&json!({ "min_order_size": "5" })).unwrap(),
+            RecordedSizeRules {
+                size_units: Some(100.0),
+                min_notional: None,
+                min_quantity: Some(5.0),
+            }
+        );
+        assert_eq!(
+            polymarket_rules(&json!({})).unwrap(),
+            RecordedSizeRules {
+                size_units: Some(100.0),
+                min_notional: None,
+                min_quantity: None,
+            }
+        );
+        assert!(polymarket_rules(&json!({ "min_order_size": "0" })).is_err());
+        assert!(polymarket_rules(&json!({ "min_order_size": "-1" })).is_err());
+    }
 }

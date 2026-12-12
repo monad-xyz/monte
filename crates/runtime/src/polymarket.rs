@@ -81,7 +81,10 @@ pub fn build_polymarket_live_venue(
         .ok_or(RuntimeBuildError::MissingField("venue.instrument"))?;
     let token_id = venue
         .token_id
-        .clone()
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
         .ok_or(RuntimeBuildError::MissingField("venue.token_id"))?;
     let tick_size = venue
         .tick_size
@@ -104,6 +107,7 @@ pub fn build_polymarket_live_venue(
         .to_ascii_lowercase();
     let funder_addr = monte_venues::polymarket::signing::checksum_address(&signer.funder_address())
         .to_ascii_lowercase();
+    crate::wallet_lock::claim(&signer_addr)?;
     crate::wallet_lock::claim_polymarket_key(&strategy_key::api_key_fingerprint(
         &credentials.api_key,
     ))?;

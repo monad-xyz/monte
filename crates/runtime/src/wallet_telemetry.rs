@@ -417,7 +417,10 @@ pub(crate) fn balance_reader(
         VenueConfig::Polymarket(v) => {
             let token_id = v
                 .token_id
-                .clone()
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
                 .ok_or("Missing Polymarket token_id")?;
             let outcome_label = v
                 .instrument

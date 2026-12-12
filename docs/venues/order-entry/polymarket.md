@@ -7,7 +7,7 @@ Live trading on Polymarket CLOB prediction-market outcome tokens using EIP-712 C
 | **Products & IDs** | Binary and categorical prediction-market outcome tokens (`POLYMARKET.<SLUG>_<OUTCOME>_<HASH8>`, `token_id: "<decimal_asset_id>"`) |
 | **Transport** | REST (`POST /order`, `DELETE /order`, `DELETE /cancel-market-orders`) + authenticated User WS (`wss://ws-subscriptions-clob.polymarket.com/ws/user`; `polymarket-oe` worker) |
 | **Auth & gas** | EVM private key (`private_key_env`, EIP-712 order signing) + L2 HMAC-SHA256 API credentials (`api_key_env`, `api_secret_env`, `api_passphrase_env`) · no gas for CLOB orders |
-| **Order types** | Limit `Gtc`, post-only (`postOnly: true`), `Ioc` (`FAK`), `Fok` (`FOK`) (`post_only` not required) |
+| **Order types** | Limit `Gtc`, post-only (`postOnly: true`), `Ioc` (`FAK`) (`post_only` not required) |
 | **Client order IDs** | No (`POST /order` returns CLOB-assigned `orderID`; cancels address `orderID`) |
 | **Native modify** | No (`price_change_mode: modify` refused; repricing uses cancel + submit) |
 | **Fills** | User WS `trade` events (`MATCHED`, deduplicated across `MINED`/`CONFIRMED`) and REST `GET /data/trades` on reconnect recovery |
@@ -16,7 +16,7 @@ Live trading on Polymarket CLOB prediction-market outcome tokens using EIP-712 C
 | **Startup** | Verifies instrument, `token_id`, and `tick_size` against `/book` and `/markets/{condition_id}`; cancels own market via `/cancel-market-orders`; resting orders in another market stop startup |
 | **Shutdown** | `DELETE /cancel-market-orders` scoped to `(condition_id, token_id)` (if resting orders remain); waits `shutdown_grace_secs` (`10` s) |
 | **Dead-man switch** | Optional — `POST /v1/heartbeats` every `5` s when `enable_heartbeats: true` |
-| **Reconnect & recovery** | Rejects submits while reconnecting; reconnects User WS, reconciles missed fills (`GET /data/trades`) and open orders (`GET /data/order/{id}`), verifies `CONDITIONAL` share balance |
+| **Reconnect & recovery** | Rejects submits while reconnecting; reconnects User WS, cancels resting orders on the market, polls `GET /data/trades`, `GET /data/order/{id}`, and `CONDITIONAL` share balance until settled |
 | **Market data** | [Polymarket Market Data](../market-data/polymarket.md) |
 
 ::: warning Watch out
@@ -25,7 +25,7 @@ Live trading on Polymarket CLOB prediction-market outcome tokens using EIP-712 C
 - **Smart wallets (`Proxy`, `GnosisSafe`, `Poly1271`):** For smart-contract or Deposit Wallets, set `signature_type` and `funder_address` explicitly; EOA trading (`signature_type: "eoa"`, default) requires `funder_address` omitted or equal to the signing EOA.
 - **On-chain settlement failures (`FAILED` trade status):** Polymarket matches off-chain and settles on Polygon. If a previously `MATCHED` trade later transitions to `FAILED`, the adapter treats it as fatal and cancels all resting orders.
 - **Dynamic tick sizes:** Polymarket can change a market's tick size live (e.g. `0.01` -> `0.001` near `0.04`/`0.96`). Startup checks `tick_size` against `/book`; if the venue changes tick size mid-run, off-tick submits return `InvalidPrice`.
-- **Live order entry not yet tested against funded credentials:** L1 `ClobAuth` and L2 HMAC-SHA256 signatures are verified byte-for-byte against `Polymarket/rs-clob-client-v2` test vectors, and full lifecycle/recovery paths are tested against an in-process fake HTTP+WS server; live authenticated placement has not yet been run with a funded Polygon wallet.
+- **Live order entry not yet tested against funded credentials:** L1 `ClobAuth` and L2 HMAC-SHA256 signatures are verified byte-for-byte against `Polymarket/rs-clob-client-v2` test vectors and live `clob.polymarket.com` auth/WS endpoints, and full lifecycle/recovery paths are tested against an in-process fake HTTP+WS server; live authenticated placement has not yet been run with a funded Polygon wallet from an unblocked region.
 :::
 
 Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.md) · Comparison: [Order Entry](README.md#comparison).
@@ -35,12 +35,12 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | Aspect | Behavior |
 | --- | --- |
 | **Order IDs** | CLOB-assigned `orderID` returned synchronously by `POST /order`; cancels address `DELETE /order` (`{"orderID": ...}`) |
-| **Order types & TIF** | Limit `Gtc` -> `"GTC"`, `Ioc` -> `"FAK"`, `Fok` -> `"FOK"`; `post_only: true` sets `postOnly: true` on `GTC` (rejected locally on `FAK`/`FOK`) |
+| **Order types & TIF** | Limit `Gtc` -> `"GTC"`, `Ioc` -> `"FAK"`; `post_only: true` sets `postOnly: true` on `GTC` (rejected locally on `FAK`) |
 | **Post-only** | Crossing post-only orders return `"invalid post-only order: crosses book"` (mapped to `PostOnlyWouldCross`) |
-| **IOC / FOK** | Unmatched `FAK`/`FOK` (`status: "unmatched"`) emits `Accepted` followed by `Expired` |
+| **IOC** | Unmatched `FAK` (`status: "unmatched"` or `"canceled"`) emits `Accepted` followed by `Expired` |
 | **Modify** | Unsupported (`ModifySupport::Unsupported`); `Replace` requests are rejected locally with `InvalidOrder` |
 | **Price grid** | Supports Polymarket's six tick sizes (`0.1`, `0.01`, `0.005`, `0.0025`, `0.001`, `0.0001`) with prices strictly in `(0, 1)`; off-tick or out-of-range prices are rejected locally (`InvalidPrice`) |
-| **Size limits** | Quantized to `0.01`-share lots (`100` units/share) and checked against `min_order_size` locally before signing (`InvalidSize`), matching `recorded_size_rules` in simulation |
+| **Size limits** | Must be aligned to `0.01`-share lots (`100` units/share) and `>= min_order_size` locally before signing (`InvalidSize`), matching `recorded_size_rules` in simulation |
 | **Send times** | `send_start_ts` (immediately before HTTP dispatch, after EIP-712 signing) and `send_done_ts` (on HTTP reply) recorded on every submit, cancel, and cancel-all ([Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps)) |
 | **Rate limits** | HTTP `429` and rate-limit responses map to `RejectReason::RateLimited` -> strategy backoff |
 
@@ -48,13 +48,13 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 - **User WebSocket (`wss://ws-subscriptions-clob.polymarket.com/ws/user`):** delivers authenticated `order` (`PLACEMENT`, `UPDATE`, `CANCELLATION`) and `trade` (`MATCHED`, `MINED`, `CONFIRMED`, `RETRYING`, `FAILED`) events for the market's `condition_id` (10 s text `"PING"` / `"PONG"`, 30 s silence timeout).
 - **Fills:** applied once per `(trade_id, venue_order_id)` on `MATCHED` (deduplicated across subsequent `MINED`/`CONFIRMED` updates and REST `GET /data/trades` reconciliation). Both taker legs (`taker_order_id`) and maker legs (`maker_orders[]`) are matched against tracked orders.
-- **Fees:** `fills_report_fees: true` (`maker_fee_bps` and `taker_fee_bps` are refused in live config). Maker fills record `fee_quote = 0.0` (maker rebates are paid out-of-band); taker fills record `quantity * price * (fee_rate_bps / 10_000)` from the trade's reported `fee_rate_bps`.
-- **Simulation default fees:** `default_fee_bps` returns `None` for `POLYMARKET` because Polymarket's fee schedule is market-dependent and nonlinear in price; simulation specs must set `maker_fee_bps` / `taker_fee_bps` explicitly.
+- **Fees:** `fills_report_fees: true` (`maker_fee_bps` and `taker_fee_bps` are refused in live config). Maker fills record `fee_quote = 0.0` (maker rebates are paid out-of-band); taker fills record Polymarket's symmetric CTF Exchange fee `fee_quote = (fee_rate_bps / 10_000) * min(price, 1 - price) * quantity` (with BUY taker fees deducted in outcome shares from net balance reconciliation).
+- **Simulation default fees:** `default_fee_bps` returns `None` for `POLYMARKET` because Polymarket's fee schedule is market-dependent and nonlinear in price; simulation specs must set `fees_bps.<instrument>.maker` / `fees_bps.<instrument>.taker` explicitly.
 
 ## Position and Margin
 
 - **Spot outcome shares:** requires `target_base_quantity` in `runtime.json`. Starting position is the account's `CONDITIONAL` share balance (`GET /balance-allowance?asset_type=CONDITIONAL&token_id=...`) minus `target_base_quantity`.
-- **Wallet balance telemetry:** reports `[instrument ("spot"), "USDC" ("collateral")]` via `GET /balance-allowance`.
+- **Wallet balance telemetry:** reports `[instrument ("deposited"), "USDC" ("deposited")]` via `GET /balance-allowance`.
 - **One account, one strategy:** wallet locks claim the API key fingerprint, EOA signing address, and (when distinct) smart-wallet `funder_address`; `KeyUse::Unshared` prevents sharing keys across venues in a multi-venue strategy.
 
 ## Startup and Shutdown
@@ -149,11 +149,12 @@ Shutdown:
 - **Rounding:** matches `ROUNDING_CONFIG` in `Polymarket/py-clob-client-v2` (0.01-share lot grid, 6-decimal raw atoms for both USDC/pUSD and outcome tokens).
 :::
 
-::: details Checked live (as of 2026-12-11)
+::: details Checked live (as of 2026-12-12)
 **Checked against live Polymarket mainnet:**
 - Public REST market lookup (`GET /book`, `GET /markets/{condition_id}`) and live WebSocket market stream (`book`, `price_change`, `last_trade_price`).
+- Authenticated L1 `ClobAuth` (`POST /auth/api-key`), L2 HMAC-SHA256 reads (`GET /balance-allowance`, `GET /data/orders`, `GET /data/trades`), and authenticated User WebSocket connection (`wss://ws-subscriptions-clob.polymarket.com/ws/user`).
 
-**Verified in unit and fake-server tests (not yet run with funded live credentials):**
-- L1 `ClobAuth` EIP-712 and L2 HMAC-SHA256 signatures (byte-for-byte against `Polymarket/rs-clob-client-v2` vectors).
-- Startup market/tick validation, foreign-market refusal, resting-order cleanup, submit/accept/fill/dedup, local price/size rejects, post-only cross reject, `CancelAll`, reconnect fill/order/balance reconciliation, and request timing (`crates/venues/src/polymarket/order_entry_tests.rs`).
+**Verified in unit and fake-server tests (live `POST /order` not yet run from an unblocked region):**
+- L1 `ClobAuth` EIP-712, L2 HMAC-SHA256, and EIP-712 V2/V3/Poly1271 order signatures (vector and independent raw-Keccak256 digest checks).
+- Startup market/tick validation, foreign-market refusal, resting-order cleanup, submit/accept/fill/dedup, local price/size rejects, post-only cross reject, `CancelAll`, graceful shutdown cancel, reconnect fill/order/balance reconciliation, ambiguous submit recovery, fatal sweeps, and request timing (`crates/venues/src/polymarket/order_entry_tests.rs`).
 :::

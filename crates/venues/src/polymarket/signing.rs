@@ -332,6 +332,7 @@ impl PolymarketSigner {
         let key = EvmLocalSigner::from_private_key_hex(private_key_hex)
             .map_err(|e| format!("invalid Polymarket private key: {e}"))?;
         let key_addr = key.address();
+        let funder = funder.map(str::trim).filter(|s| !s.is_empty());
         let funder_addr = match (funder, signature_type) {
             (None, PolymarketSignatureType::Eoa) => key_addr,
             (Some(raw), PolymarketSignatureType::Eoa) => {
@@ -600,9 +601,62 @@ mod tests {
         let signed_neg = signer.sign_order_v2(&order, true, false).unwrap();
         let signed_v3 = signer.sign_order_v2(&order, false, true).unwrap();
 
-        // Different verifying contracts / versions must produce distinct signatures.
-        assert_eq!(signed_std.signature.len(), 132);
-        assert!(signed_std.signature.starts_with("0x"));
+        // Different verifying contracts / versions must produce distinct signatures,
+        // and each signature must match signing the independently-computed raw
+        // EIP-712 Keccak256 digest byte-for-byte.
+        let raw_key = EvmLocalSigner::from_private_key_hex(TEST_PRIVATE_KEY).unwrap();
+        let expected_signer = signer.signer_address();
+        let sign_raw = |digest: [u8; 32]| -> String {
+            format!("0x{}", hex::encode(raw_key.sign_digest(&digest).unwrap()))
+        };
+        let raw_domain = |ver: &str, contract: [u8; 20]| -> [u8; 32] {
+            let mut buf = Vec::with_capacity(5 * 32);
+            buf.extend_from_slice(&Keccak256::digest(
+                b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)",
+            ));
+            buf.extend_from_slice(&Keccak256::digest(b"Polymarket CTF Exchange"));
+            buf.extend_from_slice(&Keccak256::digest(ver.as_bytes()));
+            buf.extend_from_slice(&uint_word(u128::from(POLYGON_CHAIN_ID)));
+            buf.extend_from_slice(&address_word(&contract));
+            Keccak256::digest(&buf).into()
+        };
+        let raw_order_hash: [u8; 32] = {
+            let mut buf = Vec::with_capacity(12 * 32);
+            buf.extend_from_slice(&Keccak256::digest(ORDER_V2_TYPE.as_bytes()));
+            buf.extend_from_slice(&uint_word(123456789));
+            buf.extend_from_slice(&address_word(&expected_signer));
+            buf.extend_from_slice(&address_word(&expected_signer));
+            buf.extend_from_slice(&decimal_u256_to_word(&order.token_id).unwrap());
+            buf.extend_from_slice(&uint_word(5_000_000));
+            buf.extend_from_slice(&uint_word(10_000_000));
+            buf.extend_from_slice(&uint_word(0)); // BUY
+            buf.extend_from_slice(&uint_word(0)); // EOA
+            buf.extend_from_slice(&uint_word(1_796_977_860_000));
+            buf.extend_from_slice(&[0u8; 32]);
+            buf.extend_from_slice(&[0u8; 32]);
+            Keccak256::digest(&buf).into()
+        };
+        let raw_eip712 = |dom: [u8; 32], st: [u8; 32]| -> [u8; 32] {
+            let mut buf = [0u8; 66];
+            buf[0] = 0x19;
+            buf[1] = 0x01;
+            buf[2..34].copy_from_slice(&dom);
+            buf[34..66].copy_from_slice(&st);
+            Keccak256::digest(buf).into()
+        };
+
+        assert_eq!(
+            signed_std.signature,
+            sign_raw(raw_eip712(raw_domain("2", CTF_EXCHANGE_V2), raw_order_hash))
+        );
+        assert_eq!(
+            signed_neg.signature,
+            sign_raw(raw_eip712(raw_domain("2", NEG_RISK_EXCHANGE_V2), raw_order_hash))
+        );
+        assert_eq!(
+            signed_v3.signature,
+            sign_raw(raw_eip712(raw_domain("3", EXCHANGE_V3), raw_order_hash))
+        );
         assert_ne!(signed_std.signature, signed_neg.signature);
         assert_ne!(signed_std.signature, signed_v3.signature);
         assert_eq!(signed_std.salt, 123456789);
@@ -653,9 +707,39 @@ mod tests {
             expiration: 0,
         };
         let signed = signer.sign_order_v2(&order, false, false).unwrap();
-        // Wrapped ERC-7739 signature is longer than a bare 65-byte ECDSA sig.
-        assert!(signed.signature.len() > 132);
         assert_eq!(signed.signature_type, 3);
+        // Verify exact Solady ERC-7739 binary layout:
+        //   inner_sig(65) || app_domain_sep(32) || contents_hash(32) || ORDER_V2_TYPE || len_u16_be(2)
+        let raw = hex::decode(signed.signature.strip_prefix("0x").unwrap()).unwrap();
+        let type_bytes = ORDER_V2_TYPE.as_bytes();
+        assert_eq!(raw.len(), 65 + 32 + 32 + type_bytes.len() + 2);
+        let embedded_app_dom = &raw[65..97];
+        let embedded_contents = &raw[97..129];
+        assert_eq!(&raw[129..129 + type_bytes.len()], type_bytes);
+        let tail_len = u16::from_be_bytes([raw[raw.len() - 2], raw[raw.len() - 1]]) as usize;
+        assert_eq!(tail_len, type_bytes.len());
+
+        // Independently recompute ERC-7739 TypedDataSign digest and verify inner signature.
+        let mut tds_buf = Vec::with_capacity(7 * 32);
+        tds_buf.extend_from_slice(&Keccak256::digest(SOLADY_TYPE_STRING.as_bytes()));
+        tds_buf.extend_from_slice(embedded_contents);
+        tds_buf.extend_from_slice(&Keccak256::digest(b"DepositWallet"));
+        tds_buf.extend_from_slice(&Keccak256::digest(b"1"));
+        tds_buf.extend_from_slice(&uint_word(u128::from(POLYGON_CHAIN_ID)));
+        tds_buf.extend_from_slice(&address_word(&signer.funder_address()));
+        tds_buf.extend_from_slice(&[0u8; 32]);
+        let tds_hash: [u8; 32] = Keccak256::digest(&tds_buf).into();
+
+        let mut preimage = [0u8; 66];
+        preimage[0] = 0x19;
+        preimage[1] = 0x01;
+        preimage[2..34].copy_from_slice(embedded_app_dom);
+        preimage[34..66].copy_from_slice(&tds_hash);
+        let digest: [u8; 32] = Keccak256::digest(preimage).into();
+
+        let raw_key = EvmLocalSigner::from_private_key_hex(TEST_PRIVATE_KEY).unwrap();
+        let expected_inner = raw_key.sign_digest(&digest).unwrap();
+        assert_eq!(&raw[..65], expected_inner.as_slice());
     }
 
     #[test]

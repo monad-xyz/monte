@@ -2022,6 +2022,26 @@ fn polymarket_venue_validates_fields() {
             format!("{POLYMARKET_VENUE},\n    \"funder_address\": \"not-an-address\""),
             "venue.funder_address: must be a 0x-prefixed 40-hex-char EVM address",
         ),
+        (
+            POLYMARKET_INSTRUMENT,
+            POLYMARKET_VENUE.replace("\"tick_size\": 0.01", "\"tick_size\": 1.0"),
+            "venue.tick_size: must be strictly between 0 and 1",
+        ),
+        (
+            POLYMARKET_INSTRUMENT,
+            POLYMARKET_VENUE.replace("\"tick_size\": 0.01", "\"tick_size\": 0.0"),
+            "venue.tick_size: must be strictly between 0 and 1",
+        ),
+        (
+            POLYMARKET_INSTRUMENT,
+            format!("{POLYMARKET_VENUE},\n    \"shutdown_grace_secs\": 0"),
+            "venue.shutdown_grace_secs: must be positive",
+        ),
+        (
+            POLYMARKET_INSTRUMENT,
+            format!("{POLYMARKET_VENUE},\n    \"api_key_env\": \"\""),
+            "venue.api_key_env",
+        ),
     ] {
         assert_validation_message_contains(
             RuntimeConfig::from_json(&polymarket_runtime_json(instrument, &venue)),
@@ -2032,6 +2052,11 @@ fn polymarket_venue_validates_fields() {
     assert_json_error_contains(
         RuntimeConfig::from_json(&polymarket_runtime_json(POLYMARKET_INSTRUMENT, &venue)),
         "venue.maker_fee_bps: Polymarket fills report their own fee, so it is not configurable",
+    );
+    let venue = format!("{POLYMARKET_VENUE},\n    \"taker_fee_bps\": 0");
+    assert_json_error_contains(
+        RuntimeConfig::from_json(&polymarket_runtime_json(POLYMARKET_INSTRUMENT, &venue)),
+        "venue.taker_fee_bps: Polymarket fills report their own fee, so it is not configurable",
     );
 }
 
