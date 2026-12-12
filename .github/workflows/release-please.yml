@@ -1,0 +1,167 @@
+name: Release Please
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-please
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    name: Manage release PR and tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - name: Run release-please
+        id: release
+        uses: googleapis/release-please-action@v4
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+      - name: Checkout release PR branch
+        if: ${{ steps.release.outputs.pr != '' }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ fromJson(steps.release.outputs.pr).headBranchName }}
+          fetch-depth: 1
+
+      - name: Install Rust toolchain
+        if: ${{ steps.release.outputs.pr != '' }}
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - name: Sync Cargo.lock with workspace version
+        if: ${{ steps.release.outputs.pr != '' }}
+        run: |
+          cargo update --workspace
+          if ! git diff --quiet Cargo.lock; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Cargo.lock
+            git commit -m "chore: sync Cargo.lock with workspace version"
+            git push
+          fi
+
+  build-binaries:
+    name: Build release binaries (${{ matrix.target }})
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            use_mold: true
+          - target: aarch64-apple-darwin
+            os: macos-14
+            use_mold: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
+
+      - uses: dtolnay/rust-toolchain@1.95.0
+
+      - name: Install mold linker (Linux)
+        if: ${{ matrix.use_mold }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: mold
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
+
+      - name: Build and package release binaries
+        env:
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+          TARGET: ${{ matrix.target }}
+          USE_MOLD: ${{ matrix.use_mold }}
+        run: |
+          set -euo pipefail
+
+          if [ "${USE_MOLD}" = "true" ]; then
+            export RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+          fi
+
+          PACKAGES=(
+            -p monte-market-data
+            -p monte-market-data-recorder
+            -p monte-market-data-backfill
+            -p monte-signal-sampling
+            -p monte-runtime
+            -p monte-live-viewer
+          )
+
+          cargo build --release --locked "${PACKAGES[@]}" --bins
+
+          STAGE_NAME="monte-${TAG}-${TARGET}"
+          STAGE_DIR="dist/${STAGE_NAME}"
+          rm -rf dist
+          mkdir -p "${STAGE_DIR}/bin"
+
+          cargo build --release --locked "${PACKAGES[@]}" --bins \
+            --message-format=json-render-diagnostics \
+            | python3 -c '
+          import json, os, shutil, sys
+          dest = sys.argv[1]
+          seen = set()
+          for line in sys.stdin:
+              try:
+                  msg = json.loads(line)
+              except json.JSONDecodeError:
+                  continue
+              if msg.get("reason") != "compiler-artifact":
+                  continue
+              if "bin" not in msg.get("target", {}).get("kind", []):
+                  continue
+              exe = msg.get("executable")
+              if exe and exe not in seen:
+                  seen.add(exe)
+                  shutil.copy2(exe, os.path.join(dest, os.path.basename(exe)))
+          if not seen:
+              sys.exit("cargo reported no binaries to package")
+          print(f"staged {len(seen)} binaries: {sorted(os.path.basename(p) for p in seen)}")
+          ' "${STAGE_DIR}/bin"
+
+          git rev-parse HEAD > "${STAGE_DIR}/COMMIT"
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            SHA256="sha256sum"
+          else
+            SHA256="shasum -a 256"
+          fi
+
+          (cd "${STAGE_DIR}" && LC_ALL=C ${SHA256} bin/* > SHA256SUMS)
+
+          ARCHIVE="${STAGE_NAME}.tar.gz"
+          tar -C dist -czf "dist/${ARCHIVE}" "${STAGE_NAME}"
+          (cd dist && LC_ALL=C ${SHA256} "${ARCHIVE}" > "${ARCHIVE}.sha256")
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          ARCHIVE="monte-${TAG}-${TARGET}.tar.gz"
+          gh release upload "${TAG}" \
+            "dist/${ARCHIVE}" \
+            "dist/${ARCHIVE}.sha256" \
+            --clobber
