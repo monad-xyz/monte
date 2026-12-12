@@ -17,6 +17,12 @@
 // strategies answer: modes change, and orders placed by hand from a ladder
 // (place_order, cancel_order, cancel_manual_orders) rest, fill and cancel.
 //
+//   MOCK_EMBED_TOKEN=1 node apps/monte/mock/backend.mjs
+//
+// does the same with a token of its own (MOCK_CONTROL_TOKEN, or a new one at
+// every start), and puts it in its page for a loopback host, as a viewer on a
+// loopback address with no fixed token does. The console reads it from there.
+//
 //   MOCK_INCIDENTS=1 node apps/monte/mock/backend.mjs
 //
 // also replays an incident on demo-quoter-2 every few minutes: it stops by
@@ -33,7 +39,10 @@ import { simulationDetail, simulationList } from "./simulations.mjs";
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || "127.0.0.1";
 /** The control token this mock wants, as a viewer started with LIVE_VIEWER_CONTROL_TOKEN does; empty for read-only. */
-const CONTROL_TOKEN = (process.env.MOCK_CONTROL_TOKEN || "").trim();
+const EMBED_TOKEN = process.env.MOCK_EMBED_TOKEN === "1";
+const CONTROL_TOKEN = (process.env.MOCK_CONTROL_TOKEN || "").trim() || (EMBED_TOKEN ? crypto.randomBytes(16).toString("hex") : "");
+/** Hosts the token is put in the page for: loopback only, as the viewer does. */
+const LOOPBACK_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/;
 /** The actor manual orders are placed under, and how many may be open per strategy. */
 const MANUAL_ACTOR = "Manual";
 const MANUAL_MAX_OPEN = 10;
@@ -1136,7 +1145,9 @@ const server = http.createServer((req, res) => {
     case "/":
     case "/index.html":
       try {
-        return send(res, 200, "text/html; charset=utf-8", indexHtml());
+        const page = indexHtml();
+        const embed = EMBED_TOKEN && LOOPBACK_HOST.test(req.headers.host ?? "");
+        return send(res, 200, "text/html; charset=utf-8", embed ? page.replace("<head>", `<head><meta name="live-viewer-control-token" content="${CONTROL_TOKEN}">`) : page);
       } catch (error) {
         return send(res, 500, TEXT_TYPE, `${error}\n`);
       }

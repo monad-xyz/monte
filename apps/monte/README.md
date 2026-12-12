@@ -273,7 +273,7 @@ the console passes and one from any other site is still refused. `npm run build`
 | `MONTE_PORT` | `8790` | Port the console is served on |
 | `MONTE_CONTROLS` | off | `1` shows working strategy controls |
 | `MONTE_CLICK_TRADING` | off | `1` (with `MONTE_CONTROLS=1`) builds in click trading; only for a runtime that takes order commands |
-| `MONTE_CONTROL_TOKEN` | empty | The backend's control token, added to controls on their way to it |
+| `MONTE_CONTROL_TOKEN` | empty | A backend's fixed control token; without it, the token in the backend's page is used |
 | `MONTE_BACKEND_URL` | empty | Call the backend directly instead of through the dev server |
 
 Controls are off unless `MONTE_CONTROLS=1`. With them on, every mode
@@ -283,16 +283,25 @@ button down instead (from the keyboard they open the dialog). A backend
 started with `--read-only` still refuses them all. The setting is read
 when the console is built or served.
 
-A backend started with a fixed control token (`LIVE_VIEWER_CONTROL_TOKEN`)
-refuses every control that does not carry it in `X-Control-Token`, and never
-puts it in its page. Set `MONTE_CONTROL_TOKEN` to the same token where the
-console is served: the dev server adds it to the controls the console's own
-page sends, so the browser never holds it, and a request from any other page
-or program goes on without it. It does not reach a backend called directly
-(`MONTE_BACKEND_URL`). A backend started on a loopback address with neither
-a token nor `--read-only` makes a new token at every start and puts it only
-in its own page; the console does not read it, so that backend refuses the
-console's controls.
+Controls carry the backend's control token in `X-Control-Token`, added by
+the dev server (and by the desktop app) only to the controls the console's
+own page sends: the browser never holds it, and a request from any other page
+or program goes on without it.
+
+- **No setting needed** for a backend on a loopback address with neither a
+  fixed token nor `--read-only` (production, reached through the SSH tunnel):
+  it makes a new token at every start and puts it in its own page, and the
+  console reads it from there, as that page does. Whoever can load that page
+  can read the token anyway, so nothing is given away and nothing has to be
+  handed out. When the backend refuses it, it restarted: the token is read
+  again (the desktop app sends that control again at once; the dev server
+  has it for the next one).
+- **A fixed token** (`LIVE_VIEWER_CONTROL_TOKEN`): the backend never puts it in
+  its page. Set `MONTE_CONTROL_TOKEN` to the same token where the console is
+  served; it comes first.
+
+Neither reaches a backend called directly (`MONTE_BACKEND_URL`).
+`MOCK_EMBED_TOKEN=1 npm run mock` behaves like the loopback backend.
 
 ### Click trading
 
@@ -363,9 +372,11 @@ pass the backend's origin check with no change on the server.
   whose Host is not that address, and connection changes posted from any
   other page, are refused.
 - **Controls** follow `MONTE_CONTROLS` at build time, as in the browser.
-  The control token comes from `MONTE_CONTROL_TOKEN` when the app is started
-  from a terminal (`npm run desktop`, `--headless`) and is added the same
-  way, only to controls from the app's own pages. Every request goes to the
+  The control token is read from the backend's page, or comes from
+  `MONTE_CONTROL_TOKEN` when the app is started from a terminal (`npm run
+  desktop`, `--headless`), and is added the same way, only to controls from
+  the app's own pages. A control refused because the backend restarted with
+  a new token is sent once more with it. Every request goes to the
   backend on its own connection, so none is passed on without its head
   being read.
 

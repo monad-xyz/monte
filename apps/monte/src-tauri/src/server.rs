@@ -10,9 +10,9 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -48,6 +48,8 @@ const NATIVE_PATHS: [&str; 7] = [
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_FORM: usize = 4 * 1024;
 const MAX_CALL: usize = 64 * 1024;
+/// The most of an answer read whole: the backend's page, or a control's reply.
+const MAX_ANSWER: u64 = 4 * 1024 * 1024;
 /// Marks the page as running in the app; `src/lib/desktop.ts` looks for it.
 const DESKTOP_META: &str = "<meta name=\"monte-desktop\" content=\"1\">";
 
@@ -152,8 +154,8 @@ pub struct Server {
     pub assets: Assets,
     pub settings_path: PathBuf,
     pub native: Native,
-    /// Added to every control from the app's own pages; see `control_token_from_env`.
-    pub control_token: Option<String>,
+    /// Added to every control from the app's own pages; see `ControlToken`.
+    pub control_token: Arc<ControlToken>,
 }
 
 impl Server {
@@ -198,10 +200,10 @@ impl Server {
             .any(|api| path == *api || path.starts_with(&format!("{api}/")))
         {
             client.set_read_timeout(None)?;
-            let token = (path == CONTROL_PATH && self.own_origin(&request))
-                .then_some(self.control_token.as_deref())
-                .flatten();
-            return self.forward(client, &backend_head(&head, token), &rest);
+            if path == CONTROL_PATH && self.own_origin(&request) {
+                return self.forward_control(client, &request, &head, rest);
+            }
+            return self.forward(client, &backend_head(&head, None), &rest);
         }
         match (request.method.as_str(), path) {
             ("GET", "/__desktop/drawer") => {
@@ -302,6 +304,59 @@ impl Server {
         let _ = backend.shutdown(Shutdown::Both);
         let _ = uploader.join();
         Ok(())
+    }
+
+    /// A control from this app's own pages, with the backend's control token.
+    /// When the token came from the backend's page and the backend refuses
+    /// it, the backend has likely restarted with a new one: it is read again
+    /// and the control sent once more, so a Stop does not fail on a token
+    /// that changed under it. The backend answers a control once per
+    /// request; a refused one changed nothing, so sending it again is safe.
+    fn forward_control(
+        &self,
+        mut client: TcpStream,
+        request: &Request,
+        head: &[u8],
+        rest: Vec<u8>,
+    ) -> io::Result<()> {
+        let Some(body) = self.own_body(&mut client, request, rest, MAX_CALL)? else {
+            return Ok(());
+        };
+        let Some(addr) = self.tunnel.backend() else {
+            return respond(
+                &mut client,
+                "502 Bad Gateway",
+                "text/plain",
+                b"the tunnel to the backend is not open",
+                "",
+            );
+        };
+        let (token, from_page) = match &self.control_token.fixed {
+            Some(fixed) => (Some(fixed.clone()), false),
+            None => (self.control_token.page(addr, false), true),
+        };
+        let mut answer = exchange(addr, &backend_head(head, token.as_deref()), &body);
+        if from_page && answer.as_deref().ok().and_then(status_code) == Some(403) {
+            let fresh = self.control_token.page(addr, true);
+            if fresh.is_some() && fresh != token {
+                answer = exchange(addr, &backend_head(head, fresh.as_deref()), &body);
+            }
+        }
+        match answer {
+            Ok(bytes) => {
+                client.write_all(&bytes)?;
+                client.flush()?;
+                let _ = client.shutdown(Shutdown::Both);
+                Ok(())
+            }
+            Err(_) => respond(
+                &mut client,
+                "502 Bad Gateway",
+                "text/plain",
+                b"the backend did not answer the control",
+                "",
+            ),
+        }
     }
 
     /// The body of a POST from this app's own pages, or `None` once the
@@ -598,11 +653,94 @@ fn backend_head(head: &[u8], token: Option<&str>) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// The token a control from this app's own pages carries to the backend.
+///
+/// A backend on a loopback address with no fixed token makes a new one at
+/// every start and puts it in its own page, for its own page's controls; the
+/// app reads it from there, as that page does. Whoever can load that page
+/// through the tunnel can read the token anyway, so the app holding it gives
+/// nothing away, and nothing has to be handed out or kept. A fixed token
+/// (`MONTE_CONTROL_TOKEN`), for a backend started with one, comes first.
+pub struct ControlToken {
+    fixed: Option<String>,
+    /// The page's token as last read: `None` until read, `Some(None)` when
+    /// the page had none (a fixed-token or read-only backend).
+    page: Mutex<Option<Option<String>>>,
+}
+
+impl ControlToken {
+    pub fn new(fixed: Option<String>) -> Self {
+        Self {
+            fixed,
+            page: Mutex::new(None),
+        }
+    }
+
+    /// The token in the backend's page: as last read, or read now when
+    /// `again` or never read.
+    fn page(&self, addr: SocketAddr, again: bool) -> Option<String> {
+        let mut page = self.page.lock().unwrap();
+        if again || page.is_none() {
+            *page = Some(read_page_token(addr));
+        }
+        page.clone().flatten()
+    }
+}
+
+/// The token the backend at `addr` puts in its page, if any. The page is asked
+/// for as loopback (`Host: 127.0.0.1`): the backend puts its token only in a
+/// page served to a loopback host, which the far end of the tunnel is.
+fn read_page_token(addr: SocketAddr) -> Option<String> {
+    let page = exchange(
+        addr,
+        b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+        b"",
+    )
+    .ok()?;
+    if status_code(&page) != Some(200) {
+        return None;
+    }
+    page_control_token(&String::from_utf8_lossy(&page))
+}
+
+/// The token in a backend page's `<meta name="live-viewer-control-token">`.
+fn page_control_token(html: &str) -> Option<String> {
+    let at = html.find("name=\"live-viewer-control-token\"")?;
+    let start = html[..at].rfind('<')?;
+    let end = at + html[at..].find('>')?;
+    let tag = &html[start..end];
+    let content = tag.find("content=\"")? + "content=\"".len();
+    let token = &tag[content..content + tag[content..].find('"')?];
+    (!token.is_empty() && valid_token(token)).then(|| token.to_string())
+}
+
+/// One request to the backend and its whole answer (it closes after one).
+fn exchange(addr: SocketAddr, head: &[u8], body: &[u8]) -> io::Result<Vec<u8>> {
+    let mut backend = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+    backend.set_read_timeout(Some(Duration::from_secs(15)))?;
+    backend.write_all(head)?;
+    backend.write_all(body)?;
+    let mut answer = Vec::new();
+    backend.take(MAX_ANSWER).read_to_end(&mut answer)?;
+    Ok(answer)
+}
+
+/// The status code of a raw HTTP answer.
+fn status_code(answer: &[u8]) -> Option<u16> {
+    let line = answer.split(|byte| *byte == b'\r').next()?;
+    std::str::from_utf8(line)
+        .ok()?
+        .split(' ')
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
 /// `MONTE_CONTROL_TOKEN`: the token a backend started with a fixed control
 /// token wants on every control. It never puts that token in its page, so the
 /// app adds it here, to controls from its own pages only. `None` when unset,
 /// or when it could not be sent as a header (it is then left out, and the
-/// backend refuses the controls).
+/// token in the backend's page, if any, is used).
 pub fn control_token_from_env() -> Option<String> {
     let value = std::env::var("MONTE_CONTROL_TOKEN").ok()?;
     let token = value.trim();
@@ -739,6 +877,24 @@ mod tests {
         let request = Request::parse(head.as_bytes()).unwrap();
         assert_eq!(request.path(), "/strategy-control");
         assert_eq!(request.header("origin"), Some("http://127.0.0.1:1"));
+    }
+
+    #[test]
+    fn the_token_is_read_from_the_backend_page() {
+        let page = r#"<!doctype html><head><meta charset="utf-8"><meta name="live-viewer-control-token" content="4f2a9c0d"><title>x</title>"#;
+        assert_eq!(page_control_token(page).as_deref(), Some("4f2a9c0d"));
+        assert_eq!(page_control_token("<html><head></head></html>"), None);
+        assert_eq!(
+            page_control_token(r#"<meta name="live-viewer-control-token" content="">"#),
+            None
+        );
+        assert_eq!(
+            page_control_token(r#"<meta name="live-viewer-control-token" content="a&#10;b">"#)
+                .as_deref(),
+            Some("a&#10;b")
+        );
+        assert_eq!(status_code(b"HTTP/1.1 403 Forbidden\r\n\r\n"), Some(403));
+        assert_eq!(status_code(b"garbage"), None);
     }
 
     #[test]
