@@ -36,6 +36,10 @@ pub struct SignalRunnerConfig {
     /// Per-instrument feed settings such as `max_book_depth_bps`.
     #[serde(default)]
     pub feed_settings: BTreeMap<InstrumentId, FeedSettings>,
+    /// Per-instrument stream channel, concrete subject, and staleness age
+    /// overrides.
+    #[serde(default)]
+    pub feed_overrides: BTreeMap<InstrumentId, SignalRunnerFeedOverride>,
     /// Signals forming the `SignalGraph` evaluated by the runner.
     #[serde(default)]
     pub signals: Vec<SignalConfig>,
@@ -60,9 +64,30 @@ pub struct SignalRunnerConfig {
     #[serde(default)]
     pub stale_feed_age_seconds: Option<f64>,
     /// Optional explicit NATS market-data subscription subjects overriding
-    /// automatic derivation from `feeds` and `onchain_blocks`.
+    /// automatic derivation from `feeds`, `feed_overrides`, and `onchain_blocks`.
     #[serde(default)]
     pub subjects: Vec<String>,
+}
+
+/// Per-instrument overrides for stream channel/subject selection and staleness
+/// age threshold.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignalRunnerFeedOverride {
+    /// Non-empty lowercase ASCII channel name (`[a-z0-9_]` with no leading or
+    /// trailing `_`) overriding the default live channel for this instrument.
+    /// Mutually exclusive with `subject`.
+    #[serde(default)]
+    pub channel: Option<String>,
+    /// Non-empty concrete NATS subject (no whitespace, `*`, or `>`) overriding
+    /// automatic subject derivation for this instrument. Mutually exclusive
+    /// with `channel`.
+    #[serde(default)]
+    pub subject: Option<String>,
+    /// Age threshold in seconds after which arriving data marks this feed
+    /// stale, overriding top-level `stale_feed_age_seconds`.
+    #[serde(default)]
+    pub stale_age_seconds: Option<f64>,
 }
 
 /// One named output emitted by `monte_signal_runner`.
@@ -211,6 +236,7 @@ impl SignalRunnerConfig {
                 .collect();
             validate_feed_settings(&self.feed_settings, &inferred, &mut errors);
             validate_max_feed_silence(&self.max_feed_silence_seconds, &inferred, &mut errors);
+            validate_feed_overrides(&self.feed_overrides, &inferred, &mut errors);
         } else {
             let configured: BTreeSet<InstrumentId> =
                 self.configured_feed_instruments().into_iter().collect();
@@ -224,6 +250,7 @@ impl SignalRunnerConfig {
             }
             validate_feed_settings(&self.feed_settings, &self.feeds, &mut errors);
             validate_max_feed_silence(&self.max_feed_silence_seconds, &self.feeds, &mut errors);
+            validate_feed_overrides(&self.feed_overrides, &self.feeds, &mut errors);
         }
 
         if let Some(bps) = self.max_book_depth_bps
@@ -407,6 +434,58 @@ fn validate_sink(sink: &SignalSinkConfig, errors: &mut Vec<ValidationError>) {
     }
 }
 
+fn validate_feed_overrides(
+    feed_overrides: &BTreeMap<InstrumentId, SignalRunnerFeedOverride>,
+    feeds: &[FeedConfig],
+    errors: &mut Vec<ValidationError>,
+) {
+    let subscribed: BTreeSet<&str> = feeds
+        .iter()
+        .filter_map(|feed| feed.params.get("instrument").and_then(Value::as_str))
+        .collect();
+    for (instrument, override_cfg) in feed_overrides {
+        let owner = format!("feed_overrides.{instrument}");
+        if !subscribed.contains(instrument.as_str()) {
+            errors.push(ValidationError::new(
+                owner.clone(),
+                "names an instrument with no feed",
+            ));
+        }
+        if override_cfg.channel.is_some() && override_cfg.subject.is_some() {
+            errors.push(ValidationError::new(
+                owner.clone(),
+                "set channel or subject, not both",
+            ));
+        }
+        if let Some(channel) = &override_cfg.channel
+            && !is_valid_channel_name(channel)
+        {
+            errors.push(ValidationError::new(
+                format!("{owner}.channel"),
+                "must be a non-empty lowercase ASCII channel name using only [a-z0-9_] without leading or trailing '_'",
+            ));
+        }
+        if let Some(subject) = &override_cfg.subject
+            && !is_valid_concrete_subject(subject)
+        {
+            errors.push(ValidationError::new(
+                format!("{owner}.subject"),
+                "must be a non-empty concrete NATS subject without whitespace or wildcards (*, >)",
+            ));
+        }
+        if let Some(seconds) = override_cfg.stale_age_seconds
+            && !(seconds.is_finite() && seconds > 0.0 && seconds <= MAX_STALE_FEED_AGE_SECONDS)
+        {
+            errors.push(ValidationError::new(
+                format!("{owner}.stale_age_seconds"),
+                format!(
+                    "must be a positive number of seconds, at most {MAX_STALE_FEED_AGE_SECONDS}"
+                ),
+            ));
+        }
+    }
+}
+
 fn validate_subject_token(value: &str, path: &str, errors: &mut Vec<ValidationError>) {
     if !is_valid_subject_token(value) {
         errors.push(ValidationError::new(
@@ -423,6 +502,23 @@ pub fn is_valid_subject_token(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+fn is_valid_channel_name(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('_')
+        && !value.ends_with('_')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+fn is_valid_concrete_subject(value: &str) -> bool {
+    !value.is_empty()
+        && !value.chars().any(char::is_whitespace)
+        && !value.contains('*')
+        && !value.contains('>')
+        && value.split('.').all(|token| !token.is_empty())
 }
 
 fn is_valid_subject_prefix(value: &str) -> bool {
@@ -736,5 +832,118 @@ mod tests {
             SignalRunnerConfig::from_json(&value.to_string()).expect("scientific notation");
         assert_eq!(config.outputs[0].min_delta, Some(1e-5));
         assert_eq!(config.stale_feed_age_seconds, Some(15.0));
+    }
+
+    #[test]
+    fn validates_feed_overrides() {
+        // Valid channel + stale_age_seconds override (including with inferred feeds).
+        let mut channel_cfg = valid_config_value();
+        channel_cfg.as_object_mut().unwrap().remove("feeds");
+        channel_cfg["feed_overrides"] = json!({
+            "BINANCE.BTCUSDT": {
+                "channel": "bbo",
+                "stale_age_seconds": 5.0
+            }
+        });
+        let parsed = SignalRunnerConfig::from_json(&channel_cfg.to_string())
+            .expect("valid channel override");
+        let ov = parsed
+            .feed_overrides
+            .get(&InstrumentId::from("BINANCE.BTCUSDT"))
+            .expect("override present");
+        assert_eq!(ov.channel.as_deref(), Some("bbo"));
+        assert_eq!(ov.subject, None);
+        assert_eq!(ov.stale_age_seconds, Some(5.0));
+
+        // Valid concrete subject override.
+        let mut subject_cfg = valid_config_value();
+        subject_cfg["feed_overrides"] = json!({
+            "BINANCE.BTCUSDT": {
+                "subject": "md.binance.btcusdt.bbo"
+            }
+        });
+        SignalRunnerConfig::from_json(&subject_cfg.to_string()).expect("valid subject override");
+
+        // Unknown field inside feed_overrides rejected (deny_unknown_fields).
+        let mut unknown_field = valid_config_value();
+        unknown_field["feed_overrides"] = json!({
+            "BINANCE.BTCUSDT": {"bogus": true}
+        });
+        assert!(SignalRunnerConfig::from_json(&unknown_field.to_string()).is_err());
+
+        // Mutually exclusive channel + subject rejected.
+        let mut both = valid_config_value();
+        both["feed_overrides"] = json!({
+            "BINANCE.BTCUSDT": {
+                "channel": "bbo",
+                "subject": "md.binance.btcusdt.bbo"
+            }
+        });
+        let err = SignalRunnerConfig::from_json(&both.to_string()).unwrap_err();
+        assert!(
+            err.validation_errors()
+                .iter()
+                .any(|e| e.path == "feed_overrides.BINANCE.BTCUSDT"
+                    && e.message.contains("not both")),
+            "{err}"
+        );
+
+        // Uppercase, hyphenated, leading/trailing underscore, or invalid characters in channel rejected.
+        for bad_channel in ["", "BBO", "bbo-1", "_bbo", "bbo_", "bbo.fast", "bbo*"] {
+            let mut bad = valid_config_value();
+            bad["feed_overrides"] = json!({"BINANCE.BTCUSDT": {"channel": bad_channel}});
+            let err = SignalRunnerConfig::from_json(&bad.to_string()).unwrap_err();
+            assert!(
+                err.validation_errors()
+                    .iter()
+                    .any(|e| e.path == "feed_overrides.BINANCE.BTCUSDT.channel"),
+                "channel={bad_channel}: {err}"
+            );
+        }
+
+        // Wildcard, empty, or whitespace subject rejected.
+        for bad_subject in [
+            "",
+            "md.binance.btcusdt.*",
+            "md.binance.>",
+            "md.binance .bbo",
+            "md..bbo",
+        ] {
+            let mut bad = valid_config_value();
+            bad["feed_overrides"] = json!({"BINANCE.BTCUSDT": {"subject": bad_subject}});
+            let err = SignalRunnerConfig::from_json(&bad.to_string()).unwrap_err();
+            assert!(
+                err.validation_errors()
+                    .iter()
+                    .any(|e| e.path == "feed_overrides.BINANCE.BTCUSDT.subject"),
+                "subject={bad_subject}: {err}"
+            );
+        }
+
+        // Invalid stale_age_seconds rejected.
+        for bad_age in [0.0, -1.0, MAX_STALE_FEED_AGE_SECONDS + 1.0] {
+            let mut bad = valid_config_value();
+            bad["feed_overrides"] = json!({"BINANCE.BTCUSDT": {"stale_age_seconds": bad_age}});
+            let err = SignalRunnerConfig::from_json(&bad.to_string()).unwrap_err();
+            assert!(
+                err.validation_errors()
+                    .iter()
+                    .any(|e| e.path == "feed_overrides.BINANCE.BTCUSDT.stale_age_seconds"),
+                "stale_age={bad_age}: {err}"
+            );
+        }
+
+        // Override referencing an unknown feed instrument rejected.
+        let mut unknown_inst = valid_config_value();
+        unknown_inst["feed_overrides"] = json!({
+            "OKX.ETHUSDT": {"channel": "bbo"}
+        });
+        let err = SignalRunnerConfig::from_json(&unknown_inst.to_string()).unwrap_err();
+        assert!(
+            err.validation_errors()
+                .iter()
+                .any(|e| e.path == "feed_overrides.OKX.ETHUSDT" && e.message.contains("no feed")),
+            "{err}"
+        );
     }
 }

@@ -73,6 +73,12 @@ A `SignalRunnerConfig` JSON document rejects unknown fields
   },
   "onchain_blocks": "finalized",
   "max_book_depth_bps": 200.0,
+  "feed_overrides": {
+    "BINANCE.BTCUSDT": {
+      "channel": "bbo",
+      "stale_age_seconds": 5.0
+    }
+  },
   "stale_feed_age_seconds": 30.0,
   "max_feed_silence_seconds": {
     "BINANCE.BTCUSDT": 30.0
@@ -87,14 +93,15 @@ A `SignalRunnerConfig` JSON document rejects unknown fields
 | `group` | string | Yes | Non-empty ASCII subject token (`[A-Za-z0-9_-]+`) naming this runner's output namespace. |
 | `feeds` | array of `{instrument}` | No | Market-data Feeds to construct and subscribe to. When omitted or empty, inferred from the instruments subscribed by `signals`. When provided, must cover every instrument subscribed by `signals`. |
 | `feed_settings` | map keyed by instrument | No | [Per-instrument Feed settings](../concepts/strategies/config.md#feed-settings) control seeding, whether trades lead the book, and depth caps. Per-instrument `max_book_depth_bps` takes precedence over the top-level value. |
+| `feed_overrides` | map `<instrument> -> {channel?, subject?, stale_age_seconds?}` | No | Per-instrument stream and staleness overrides. `channel` (lowercase `[a-z0-9_]` without leading/trailing `_`) and `subject` (concrete NATS subject with no wildcards or whitespace) are mutually exclusive; `stale_age_seconds` (`> 0`, `<= 86400`) overrides top-level `stale_feed_age_seconds` (and default silence limit when `max_feed_silence_seconds` is unset for that Feed). |
 | `signals` | array of `SignalConfig` | No | Signal definitions forming the `SignalGraph`. Validated for known types, dependency existence, and acyclicity. |
 | `outputs` | array of `SignalOutputConfig` | Yes | Non-empty list of named outputs to stream. |
 | `sink` | `SignalSinkConfig` | Yes | Output transport (`nats`, `tcp`, `unix`, or `stdout`). |
-| `onchain_blocks` | `"finalized"` \| `"proposed"` | No | Live stream channel for on-chain venue Feeds (`default` vs `proposed`). Defaults to `"finalized"`. Off-chain Feeds always read `default`. |
+| `onchain_blocks` | `"finalized"` \| `"proposed"` | No | Live stream channel for on-chain venue Feeds (`default` vs `proposed`). Defaults to `"finalized"`. Off-chain Feeds read `default` unless overridden via `feed_overrides` or `subjects`. |
 | `max_book_depth_bps` | number (`>= 0`) | No | Default level-venue book depth cap in basis points (`0` keeps every level; omitted uses Monte's default). |
-| `max_feed_silence_seconds` | map `<instrument> -> number` | No | Per-instrument silence timeout overrides in seconds (`> 0`, `<= 86400`). Defaults to `stale_feed_age_seconds` off-chain and `60 + stale_feed_age_seconds` on-chain. |
-| `stale_feed_age_seconds` | number (`> 0`, `<= 86400`) | No | Arriving-data age limit in seconds before marking a Feed stale. Defaults to `30.0`. |
-| `subjects` | array of string | No | Explicit NATS subscription subjects overriding automatic derivation from `feeds` and `onchain_blocks`. Each Feed must still match exactly one channel and one pattern. |
+| `max_feed_silence_seconds` | map `<instrument> -> number` | No | Per-instrument silence timeout overrides in seconds (`> 0`, `<= 86400`). Defaults to the Feed's effective `stale_age_seconds` off-chain and `60 + stale_age_seconds` on-chain. |
+| `stale_feed_age_seconds` | number (`> 0`, `<= 86400`) | No | Default arriving-data age limit in seconds before marking a Feed stale. Defaults to `30.0`. |
+| `subjects` | array of string | No | Explicit NATS subscription subjects overriding automatic derivation from `feeds`, `feed_overrides`, and `onchain_blocks`. Explicit non-default concrete channels (such as `md.binance.btcusdt.bbo` or `md.binance.*.bbo`) are accepted; wildcards spanning multiple channels (such as `md.binance.btcusdt.*` or `md.>`) and overlapping patterns are rejected. Incoming messages on unexpected subjects for tracked Feeds are ignored. |
 
 ### Output entries (`outputs[]`)
 
@@ -167,9 +174,9 @@ output before exiting.
 
 | `sink.type` | Fields | Wire framing | Backpressure & reconnect |
 | --- | --- | --- | --- |
-| `"nats"` | `subject_prefix` (optional, default `"signal"`) | One UTF-8 JSON envelope published on `<prefix>.<group>.<name>`. | Dedicated background publisher thread with bounded queue; answers server pings, logs permission denials on powers of two, reconnects with backoff, and drops newest envelopes rather than stalling market-data processing. |
-| `"tcp"` | `addr` (`host:port`) | Newline-delimited JSON (`\n`) written with `TCP_NODELAY`. | Dedicated background writer thread with bounded queue and write timeout; reconnects with backoff on peer disconnect without panicking. |
-| `"unix"` | `path` (Unix platforms only) | Newline-delimited JSON (`\n`) over a `UnixStream`. | Same non-blocking background writer and reconnect behavior as `tcp`. |
+| `"nats"` | `subject_prefix` (optional, default `"signal"`) | One UTF-8 JSON envelope published on `<prefix>.<group>.<name>`. | Dedicated background publisher thread with bounded queue; answers server pings, logs permission denials on powers of two, reconnects with backoff even during market silence, and replays the latest envelope per output after reconnect. Synchronous drops do not advance runner publish state, so the next cycle retries. |
+| `"tcp"` | `addr` (`host:port`) | Newline-delimited JSON (`\n`) written with `TCP_NODELAY`. | Dedicated background writer thread with bounded queue, write timeout, and peer-disconnect detection; reconnects with backoff even during silence and replays the latest envelope per output (including `valid: false`) after reconnect. |
+| `"unix"` | `path` (Unix platforms only) | Newline-delimited JSON (`\n`) over a `UnixStream`. | Same non-blocking background writer, reconnect, and current-state replay behavior as `tcp`. |
 | `"stdout"` | *(none)* | Newline-delimited JSON (`\n`) flushed per envelope to `stdout`. | Handles `BrokenPipe` cleanly without panicking; operational logs go to `stderr`. |
 
 ## Output Envelope Format
@@ -179,6 +186,8 @@ Every emitted update is serialized as a JSON object with `schema_version: 1`:
 ```json
 {
   "schema_version": 1,
+  "session_id": "signal_runner-12345-1730000000000000000",
+  "sequence": 1,
   "group": "fair_values",
   "name": "btc_mid",
   "signal_id": "Midpoint:0123456789abcdef",
@@ -190,6 +199,10 @@ Every emitted update is serialized as a JSON object with `schema_version: 1`:
 }
 ```
 
+- `session_id`: unique per-runner session identifier generated at startup so
+  downstream consumers can detect runner restarts.
+- `sequence`: strictly monotonic per-runner sequence number starting at `1`
+  across accepted emissions so consumers can detect in-transit drops.
 - `value`: JSON number (`SignalValue::Number` / `SignalValue::Integer`), JSON
   string (`SignalValue::Text`), or `null` when `valid` is `false`.
 - `valid`: `true` only when the Signal's own `is_valid` is `true`, its numeric
@@ -207,26 +220,34 @@ Every emitted update is serialized as a JSON object with `schema_version: 1`:
 1. **End-of-Packet (EOP) emission:** After every update in a `MarketDataPacket`
    is applied and `on_before_end_of_packet` settles — and **before**
    `on_after_packet` clears impulse Signals — all outputs are evaluated.
-2. **`TimeClock` callbacks:** When a `TimeClock` interval comes due (with no
-   pending NATS message waiting), `on_time_clock` and `on_before_end_of_packet`
-   run, outputs are evaluated, and then `on_time_clock_cleanup` and
-   `on_after_packet` run.
+2. **Health maintenance and `TimeClock` callbacks:** Due Feed health maintenance
+   (expired gap-hold releases, silence checks, and trailing throttled publishes)
+   runs immediately without waiting for queued NATS packets to drain, applying
+   both gap-hold releases and silence holds before evaluating outputs once.
+   `TimeClock` callbacks prefer draining buffered packets first (up to a bounded
+   batch cap so bursts cannot starve clocks), then run `on_time_clock`,
+   `on_before_end_of_packet`, output evaluation, `on_time_clock_cleanup`, and
+   `on_after_packet`.
 3. **Per-output transitive Feed validity:** Each output tracks the exact set of
    Feed instruments subscribed by its Signal and transitive Signal dependencies.
    While any of those Feeds is unseeded, stale (late data or silent), gapped
    (skipped `publisher_sequence`), or crossed, that output is treated as invalid
-   without affecting outputs whose Feeds remain healthy.
+   without affecting outputs whose Feeds remain healthy. Strictly older
+   out-of-order off-chain packets within the same publisher session are dropped
+   so delayed data cannot overwrite a fresh book.
 4. **Immediate validity-transition emission:** Any transition between
    `valid: true` and `valid: false` (whether from Signal logic such as
    `Cond(..., Invalid())` or from Feed staleness, silence, gaps, crossing, or
    recovery) publishes **immediately**, bypassing both `min_publish_interval_ms`
    and `min_delta`. Outputs stay silent at startup until first valid, and do not
    re-emit repeated `valid: false` envelopes while already invalid.
-5. **Deadband and throttle:** While an output remains valid and its value
-   changes (or an impulse Signal marks itself dirty), `min_delta` compares
-   `abs(current - last_published)` against the threshold so gradual drift still
-   publishes once cumulative movement reaches `min_delta`, and
+5. **Deadband and trailing-edge throttle:** While an output remains valid and
+   its value changes (or an impulse Signal marks itself dirty), `min_delta`
+   compares `abs(current - last_published)` against the threshold so gradual
+   drift still publishes once cumulative movement reaches `min_delta`, and
    `min_publish_interval_ms` compares elapsed time since the last emission.
+   Updates suppressed solely by `min_publish_interval_ms` schedule a trailing
+   flush once the interval elapses.
 
 ## Extension Repo Usage
 

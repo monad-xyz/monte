@@ -5,8 +5,11 @@ use monte_core::SignalId;
 use monte_market_data::live_consume::{NatsClient, PermissionDenials};
 use monte_signals::SignalValue;
 use serde::{Serialize, Serializer};
+use std::collections::BTreeMap;
 use std::io::{self, BufWriter, ErrorKind, Write};
 use std::net::TcpStream;
+#[cfg(unix)]
+use std::os::unix::io::{AsRawFd, RawFd};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -36,6 +39,12 @@ const RECONNECT_MAX_DELAY: Duration = Duration::from_millis(100);
 const NATS_ANSWER_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(test)]
 const NATS_ANSWER_INTERVAL: Duration = Duration::from_millis(50);
+#[cfg(not(test))]
+const STREAM_LIVENESS_INTERVAL: Duration = Duration::from_millis(250);
+#[cfg(test)]
+const STREAM_LIVENESS_INTERVAL: Duration = Duration::from_millis(50);
+
+type OutputKey = (String, String);
 
 /// Serialized signal value inside [`SignalEnvelope`].
 #[derive(Clone, Debug, PartialEq)]
@@ -79,6 +88,8 @@ impl Serialize for SignalOutputValue {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SignalEnvelope {
     pub schema_version: u32,
+    pub session_id: String,
+    pub sequence: u64,
     pub group: String,
     pub name: String,
     pub signal_id: SignalId,
@@ -91,7 +102,10 @@ pub struct SignalEnvelope {
 
 /// Destination receiving [`SignalEnvelope`] values from [`super::SignalRunner`].
 pub trait SignalSink {
-    fn emit(&mut self, envelope: &SignalEnvelope);
+    /// Deliver or enqueue `envelope`. Returns `true` if accepted/enqueued, or
+    /// `false` if dropped synchronously so the caller does not advance its
+    /// last-published state.
+    fn emit(&mut self, envelope: &SignalEnvelope) -> bool;
 
     fn flush(&mut self) {}
 
@@ -147,7 +161,7 @@ impl RuntimeSignalSink {
 }
 
 impl SignalSink for RuntimeSignalSink {
-    fn emit(&mut self, envelope: &SignalEnvelope) {
+    fn emit(&mut self, envelope: &SignalEnvelope) -> bool {
         match self {
             Self::Nats(sink) => sink.emit(envelope),
             Self::Stream(sink) => sink.emit(envelope),
@@ -172,8 +186,17 @@ impl SignalSink for RuntimeSignalSink {
     }
 }
 
+struct LatestNatsPayload {
+    subject: String,
+    payload: Vec<u8>,
+}
+
 enum NatsCommand {
-    Publish { subject: String, payload: Vec<u8> },
+    Publish {
+        key: OutputKey,
+        subject: String,
+        payload: Vec<u8>,
+    },
     Flush(SyncSender<()>),
 }
 
@@ -217,9 +240,9 @@ impl NatsSignalSink {
 }
 
 impl SignalSink for NatsSignalSink {
-    fn emit(&mut self, envelope: &SignalEnvelope) {
+    fn emit(&mut self, envelope: &SignalEnvelope) -> bool {
         let Some(sender) = self.sender.as_ref() else {
-            return;
+            return false;
         };
         let payload = match serde_json::to_vec(envelope) {
             Ok(payload) => payload,
@@ -229,17 +252,23 @@ impl SignalSink for NatsSignalSink {
                     envelope.name
                 );
                 record_drop(&self.dropped, "NATS sink");
-                return;
+                return false;
             }
         };
         let subject = format!(
             "{}.{}.{}",
             self.subject_prefix, envelope.group, envelope.name
         );
-        match sender.try_send(NatsCommand::Publish { subject, payload }) {
-            Ok(()) => {}
+        let key = (envelope.group.clone(), envelope.name.clone());
+        match sender.try_send(NatsCommand::Publish {
+            key,
+            subject,
+            payload,
+        }) {
+            Ok(()) => true,
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 record_drop(&self.dropped, "NATS sink");
+                false
             }
         }
     }
@@ -269,12 +298,48 @@ impl Drop for NatsSignalSink {
     }
 }
 
+fn try_reconnect_and_resync_nats(
+    nats_addr: &str,
+    client: &mut Option<NatsClient>,
+    latest_by_output: &BTreeMap<OutputKey, LatestNatsPayload>,
+    needs_resync: &mut bool,
+    reconnect_delay: &mut Duration,
+    next_reconnect: &mut Instant,
+) -> bool {
+    match NatsClient::connect(nats_addr, "monte-signal-runner-pub", &[]) {
+        Ok(mut connected) => {
+            if *needs_resync {
+                for entry in latest_by_output.values() {
+                    if let Err(error) = connected.publish(&entry.subject, &entry.payload) {
+                        eprintln!("signal runner NATS sink resync publish failed: {error:#}");
+                        *next_reconnect = Instant::now() + *reconnect_delay;
+                        *reconnect_delay = (*reconnect_delay * 2).min(RECONNECT_MAX_DELAY);
+                        return false;
+                    }
+                }
+                *needs_resync = false;
+            }
+            *client = Some(connected);
+            *reconnect_delay = RECONNECT_INITIAL_DELAY;
+            true
+        }
+        Err(error) => {
+            eprintln!("signal runner NATS sink reconnect failed: {error:#}");
+            *next_reconnect = Instant::now() + *reconnect_delay;
+            *reconnect_delay = (*reconnect_delay * 2).min(RECONNECT_MAX_DELAY);
+            false
+        }
+    }
+}
+
 fn nats_sink_loop(
     nats_addr: String,
     mut client: Option<NatsClient>,
     rx: Receiver<NatsCommand>,
     dropped: Arc<AtomicU64>,
 ) {
+    let mut latest_by_output: BTreeMap<OutputKey, LatestNatsPayload> = BTreeMap::new();
+    let mut needs_resync = client.is_none();
     let mut answered_at = Instant::now();
     let mut denials = PermissionDenials::default();
     let mut reconnect_delay = RECONNECT_INITIAL_DELAY;
@@ -289,11 +354,35 @@ fn nats_sink_loop(
             {
                 eprintln!("signal runner NATS sink connection lost: {error:#}");
                 client = None;
+                needs_resync = true;
                 next_reconnect = Instant::now();
             }
         }
 
-        let command = match rx.recv_timeout(NATS_ANSWER_INTERVAL) {
+        if client.is_none()
+            && needs_resync
+            && !latest_by_output.is_empty()
+            && Instant::now() >= next_reconnect
+            && try_reconnect_and_resync_nats(
+                &nats_addr,
+                &mut client,
+                &latest_by_output,
+                &mut needs_resync,
+                &mut reconnect_delay,
+                &mut next_reconnect,
+            )
+        {
+            answered_at = Instant::now();
+        }
+
+        let wait = if client.is_none() && needs_resync && !latest_by_output.is_empty() {
+            next_reconnect
+                .saturating_duration_since(Instant::now())
+                .min(NATS_ANSWER_INTERVAL)
+        } else {
+            NATS_ANSWER_INTERVAL
+        };
+        let command = match rx.recv_timeout(wait) {
             Ok(command) => command,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
@@ -301,21 +390,52 @@ fn nats_sink_loop(
 
         match command {
             NatsCommand::Flush(ack) => {
+                if client.is_none()
+                    && needs_resync
+                    && !latest_by_output.is_empty()
+                    && Instant::now() >= next_reconnect
+                    && try_reconnect_and_resync_nats(
+                        &nats_addr,
+                        &mut client,
+                        &latest_by_output,
+                        &mut needs_resync,
+                        &mut reconnect_delay,
+                        &mut next_reconnect,
+                    )
+                {
+                    answered_at = Instant::now();
+                }
                 let _ = ack.try_send(());
             }
-            NatsCommand::Publish { subject, payload } => {
-                if client.is_none() && Instant::now() >= next_reconnect {
-                    match NatsClient::connect(&nats_addr, "monte-signal-runner-pub", &[]) {
-                        Ok(connected) => {
-                            client = Some(connected);
-                            reconnect_delay = RECONNECT_INITIAL_DELAY;
-                        }
-                        Err(error) => {
-                            eprintln!("signal runner NATS sink reconnect failed: {error:#}");
-                            next_reconnect = Instant::now() + reconnect_delay;
-                            reconnect_delay = (reconnect_delay * 2).min(RECONNECT_MAX_DELAY);
-                        }
+            NatsCommand::Publish {
+                key,
+                subject,
+                payload,
+            } => {
+                latest_by_output.insert(
+                    key,
+                    LatestNatsPayload {
+                        subject: subject.clone(),
+                        payload: payload.clone(),
+                    },
+                );
+                if client.is_none() {
+                    needs_resync = true;
+                    if Instant::now() >= next_reconnect
+                        && try_reconnect_and_resync_nats(
+                            &nats_addr,
+                            &mut client,
+                            &latest_by_output,
+                            &mut needs_resync,
+                            &mut reconnect_delay,
+                            &mut next_reconnect,
+                        )
+                    {
+                        answered_at = Instant::now();
+                    } else {
+                        record_drop(&dropped, "NATS sink");
                     }
+                    continue;
                 }
                 let Some(nats) = client.as_mut() else {
                     record_drop(&dropped, "NATS sink");
@@ -324,6 +444,7 @@ fn nats_sink_loop(
                 if let Err(error) = nats.publish(&subject, &payload) {
                     eprintln!("signal runner NATS sink publish failed: {error:#}");
                     client = None;
+                    needs_resync = true;
                     next_reconnect = Instant::now() + reconnect_delay;
                     reconnect_delay = (reconnect_delay * 2).min(RECONNECT_MAX_DELAY);
                     record_drop(&dropped, "NATS sink");
@@ -331,6 +452,62 @@ fn nats_sink_loop(
             }
         }
     }
+}
+
+enum StreamConn {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl StreamConn {
+    fn write_and_flush(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.write_all(bytes).and_then(|()| stream.flush()),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.write_all(bytes).and_then(|()| stream.flush()),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.flush(),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.flush(),
+        }
+    }
+
+    fn peer_closed(&self) -> bool {
+        #[cfg(unix)]
+        {
+            let fd = match self {
+                Self::Tcp(stream) => stream.as_raw_fd(),
+                Self::Unix(stream) => stream.as_raw_fd(),
+            };
+            socket_peer_closed(fd)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self;
+            false
+        }
+    }
+}
+
+#[cfg(unix)]
+fn socket_peer_closed(fd: RawFd) -> bool {
+    let mut buf = [0_u8; 64];
+    // SAFETY: `fd` is a live socket descriptor owned by `StreamConn` and `buf`
+    // is a valid writable byte buffer of length `buf.len()`.
+    let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+    if n == 0 {
+        return true;
+    }
+    if n < 0 {
+        let err = io::Error::last_os_error();
+        return !matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted);
+    }
+    false
 }
 
 #[derive(Clone, Debug)]
@@ -349,32 +526,33 @@ impl StreamEndpoint {
         }
     }
 
-    fn connect(&self) -> io::Result<Box<dyn Write + Send>> {
+    fn connect(&self) -> io::Result<StreamConn> {
         match self {
             Self::Tcp(addr) => {
                 let stream = TcpStream::connect(addr)?;
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT));
-                Ok(Box::new(stream))
+                Ok(StreamConn::Tcp(stream))
             }
             #[cfg(unix)]
             Self::Unix(path) => {
                 let stream = UnixStream::connect(path)?;
                 let _ = stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT));
-                Ok(Box::new(stream))
+                Ok(StreamConn::Unix(stream))
             }
         }
     }
 }
 
 enum StreamCommand {
-    Line(Vec<u8>),
+    Line { key: OutputKey, line: Vec<u8> },
     Flush(SyncSender<()>),
 }
 
 /// Non-blocking newline-delimited JSON sink for TCP and Unix domain sockets.
 /// Reconnects automatically on peer disconnects without blocking or panicking
-/// the market-data loop.
+/// the market-data loop, replaying the latest envelope per output after
+/// reconnect.
 pub struct LineStreamSignalSink {
     label: String,
     sender: Option<SyncSender<StreamCommand>>,
@@ -414,9 +592,9 @@ impl LineStreamSignalSink {
 }
 
 impl SignalSink for LineStreamSignalSink {
-    fn emit(&mut self, envelope: &SignalEnvelope) {
+    fn emit(&mut self, envelope: &SignalEnvelope) -> bool {
         let Some(sender) = self.sender.as_ref() else {
-            return;
+            return false;
         };
         let mut line = match serde_json::to_vec(envelope) {
             Ok(bytes) => bytes,
@@ -426,14 +604,16 @@ impl SignalSink for LineStreamSignalSink {
                     envelope.name
                 );
                 record_drop(&self.dropped, &self.label);
-                return;
+                return false;
             }
         };
         line.push(b'\n');
-        match sender.try_send(StreamCommand::Line(line)) {
-            Ok(()) => {}
+        let key = (envelope.group.clone(), envelope.name.clone());
+        match sender.try_send(StreamCommand::Line { key, line }) {
+            Ok(()) => true,
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 record_drop(&self.dropped, &self.label);
+                false
             }
         }
     }
@@ -463,48 +643,156 @@ impl Drop for LineStreamSignalSink {
     }
 }
 
+fn try_reconnect_and_resync_stream(
+    endpoint: &StreamEndpoint,
+    label: &str,
+    writer: &mut Option<StreamConn>,
+    latest_by_output: &BTreeMap<OutputKey, Vec<u8>>,
+    needs_resync: &mut bool,
+    reconnect_delay: &mut Duration,
+    next_reconnect: &mut Instant,
+) -> bool {
+    match endpoint.connect() {
+        Ok(mut connected) => {
+            if *needs_resync {
+                for line in latest_by_output.values() {
+                    if let Err(error) = connected.write_and_flush(line) {
+                        eprintln!("signal runner {label} resync write failed: {error}");
+                        *next_reconnect = Instant::now() + *reconnect_delay;
+                        *reconnect_delay = (*reconnect_delay * 2).min(RECONNECT_MAX_DELAY);
+                        return false;
+                    }
+                }
+                *needs_resync = false;
+            }
+            *writer = Some(connected);
+            *reconnect_delay = RECONNECT_INITIAL_DELAY;
+            true
+        }
+        Err(error) => {
+            eprintln!("signal runner {label} reconnect failed: {error}");
+            *next_reconnect = Instant::now() + *reconnect_delay;
+            *reconnect_delay = (*reconnect_delay * 2).min(RECONNECT_MAX_DELAY);
+            false
+        }
+    }
+}
+
 fn stream_sink_loop(
     endpoint: StreamEndpoint,
-    mut writer: Option<Box<dyn Write + Send>>,
+    mut writer: Option<StreamConn>,
     rx: Receiver<StreamCommand>,
     dropped: Arc<AtomicU64>,
 ) {
     let label = endpoint.label();
+    let mut latest_by_output: BTreeMap<OutputKey, Vec<u8>> = BTreeMap::new();
+    let mut needs_resync = writer.is_none();
     let mut reconnect_delay = RECONNECT_INITIAL_DELAY;
     let mut next_reconnect = Instant::now();
 
-    while let Ok(command) = rx.recv() {
+    loop {
+        if writer.as_ref().is_some_and(StreamConn::peer_closed) {
+            eprintln!("signal runner {label} peer disconnected");
+            writer = None;
+            needs_resync = true;
+            next_reconnect = Instant::now();
+        }
+
+        if writer.is_none()
+            && needs_resync
+            && !latest_by_output.is_empty()
+            && Instant::now() >= next_reconnect
+        {
+            let _ = try_reconnect_and_resync_stream(
+                &endpoint,
+                &label,
+                &mut writer,
+                &latest_by_output,
+                &mut needs_resync,
+                &mut reconnect_delay,
+                &mut next_reconnect,
+            );
+        }
+
+        let wait = if writer.is_none() && needs_resync && !latest_by_output.is_empty() {
+            next_reconnect.saturating_duration_since(Instant::now())
+        } else {
+            STREAM_LIVENESS_INTERVAL
+        };
+        let command = match rx.recv_timeout(wait) {
+            Ok(command) => command,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+
         match command {
             StreamCommand::Flush(ack) => {
+                if writer.as_ref().is_some_and(StreamConn::peer_closed) {
+                    writer = None;
+                    needs_resync = true;
+                    next_reconnect = Instant::now();
+                }
+                if writer.is_none()
+                    && needs_resync
+                    && !latest_by_output.is_empty()
+                    && Instant::now() >= next_reconnect
+                {
+                    let _ = try_reconnect_and_resync_stream(
+                        &endpoint,
+                        &label,
+                        &mut writer,
+                        &latest_by_output,
+                        &mut needs_resync,
+                        &mut reconnect_delay,
+                        &mut next_reconnect,
+                    );
+                }
                 if let Some(stream) = writer.as_mut()
                     && let Err(error) = stream.flush()
                 {
                     eprintln!("signal runner {label} flush failed: {error}");
                     writer = None;
+                    needs_resync = true;
+                    next_reconnect = Instant::now() + reconnect_delay;
+                    reconnect_delay = (reconnect_delay * 2).min(RECONNECT_MAX_DELAY);
                 }
                 let _ = ack.try_send(());
             }
-            StreamCommand::Line(line) => {
-                if writer.is_none() && Instant::now() >= next_reconnect {
-                    match endpoint.connect() {
-                        Ok(connected) => {
-                            writer = Some(connected);
-                            reconnect_delay = RECONNECT_INITIAL_DELAY;
+            StreamCommand::Line { key, line } => {
+                latest_by_output.insert(key, line.clone());
+                if writer.as_ref().is_some_and(StreamConn::peer_closed) {
+                    eprintln!("signal runner {label} peer disconnected");
+                    writer = None;
+                    needs_resync = true;
+                    next_reconnect = Instant::now();
+                }
+                if writer.is_none() {
+                    needs_resync = true;
+                    if Instant::now() >= next_reconnect {
+                        if !try_reconnect_and_resync_stream(
+                            &endpoint,
+                            &label,
+                            &mut writer,
+                            &latest_by_output,
+                            &mut needs_resync,
+                            &mut reconnect_delay,
+                            &mut next_reconnect,
+                        ) {
+                            record_drop(&dropped, &label);
                         }
-                        Err(error) => {
-                            eprintln!("signal runner {label} reconnect failed: {error}");
-                            next_reconnect = Instant::now() + reconnect_delay;
-                            reconnect_delay = (reconnect_delay * 2).min(RECONNECT_MAX_DELAY);
-                        }
+                    } else {
+                        record_drop(&dropped, &label);
                     }
+                    continue;
                 }
                 let Some(stream) = writer.as_mut() else {
                     record_drop(&dropped, &label);
                     continue;
                 };
-                if let Err(error) = stream.write_all(&line).and_then(|()| stream.flush()) {
+                if let Err(error) = stream.write_and_flush(&line) {
                     eprintln!("signal runner {label} write failed: {error}");
                     writer = None;
+                    needs_resync = true;
                     next_reconnect = Instant::now() + reconnect_delay;
                     reconnect_delay = (reconnect_delay * 2).min(RECONNECT_MAX_DELAY);
                     record_drop(&dropped, &label);
@@ -542,14 +830,14 @@ impl Default for StdoutSignalSink {
 }
 
 impl SignalSink for StdoutSignalSink {
-    fn emit(&mut self, envelope: &SignalEnvelope) {
+    fn emit(&mut self, envelope: &SignalEnvelope) -> bool {
         if self.closed {
             self.dropped = self.dropped.saturating_add(1);
-            return;
+            return false;
         }
         let Ok(mut line) = serde_json::to_vec(envelope) else {
             self.dropped = self.dropped.saturating_add(1);
-            return;
+            return false;
         };
         line.push(b'\n');
         if let Err(error) = self
@@ -564,7 +852,9 @@ impl SignalSink for StdoutSignalSink {
             } else if self.dropped == 1 || self.dropped.is_power_of_two() {
                 eprintln!("signal runner stdout sink write failed: {error}");
             }
+            return false;
         }
+        true
     }
 
     fn flush(&mut self) {

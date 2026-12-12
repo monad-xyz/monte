@@ -22,8 +22,9 @@ struct RecordingSink {
 }
 
 impl SignalSink for RecordingSink {
-    fn emit(&mut self, envelope: &SignalEnvelope) {
+    fn emit(&mut self, envelope: &SignalEnvelope) -> bool {
         self.envelopes.push(envelope.clone());
+        true
     }
 }
 
@@ -31,11 +32,30 @@ fn parse_config(value: Value) -> SignalRunnerConfig {
     SignalRunnerConfig::from_json(&value.to_string()).expect("valid signal runner config")
 }
 
-fn snapshot_envelope(instrument: &str, ts_ns: u64, seq: u64, bid: f64, ask: f64) -> ParsedEnvelope {
+fn make_envelope_meta(instrument: &str, ts_ns: u64, seq: u64, session: &str) -> EnvelopeMeta {
     let exchange = instrument
         .split_once('.')
-        .map_or("UNKNOWN", |(venue, _)| venue)
-        .to_owned();
+        .map_or("UNKNOWN", |(venue, _)| venue);
+    let raw = json!({
+        "exchange": exchange,
+        "instrument": instrument,
+        "channel": "default",
+        "publisher_sequence": seq,
+        "publisher_session_id": session,
+        "event_ts_ns": ts_ns,
+        "received_ts_ns": ts_ns,
+        "normalized_ts_ns": ts_ns,
+        "published_ts_ns": ts_ns,
+        "updates": []
+    })
+    .to_string();
+    parse_market_data_envelope(raw.as_bytes())
+        .expect("parse test envelope meta")
+        .expect("non-heartbeat test envelope")
+        .meta
+}
+
+fn snapshot_envelope(instrument: &str, ts_ns: u64, seq: u64, bid: f64, ask: f64) -> ParsedEnvelope {
     let packet = MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(BookSnapshot::new(
         ts_ns,
         InstrumentId::from(instrument),
@@ -43,40 +63,14 @@ fn snapshot_envelope(instrument: &str, ts_ns: u64, seq: u64, bid: f64, ask: f64)
         vec![FeedBookLevel::aggregate(ask, 10.0)],
     ))]);
     ParsedEnvelope {
-        meta: EnvelopeMeta {
-            feed_id: format!("{instrument}.default"),
-            exchange,
-            instrument: InstrumentId::from(instrument),
-            channel: "default".to_owned(),
-            publisher_sequence: Some(seq),
-            publisher_session_id: Some("sess-1".to_owned()),
-            event_ts_ns: Some(ts_ns),
-            received_ts_ns: Some(ts_ns),
-            normalized_ts_ns: Some(ts_ns),
-            published_ts_ns: Some(ts_ns),
-        },
+        meta: make_envelope_meta(instrument, ts_ns, seq, "sess-1"),
         packet: Some(packet),
     }
 }
 
 fn empty_envelope(instrument: &str, ts_ns: u64, seq: u64) -> ParsedEnvelope {
-    let exchange = instrument
-        .split_once('.')
-        .map_or("UNKNOWN", |(venue, _)| venue)
-        .to_owned();
     ParsedEnvelope {
-        meta: EnvelopeMeta {
-            feed_id: format!("{instrument}.default"),
-            exchange,
-            instrument: InstrumentId::from(instrument),
-            channel: "default".to_owned(),
-            publisher_sequence: Some(seq),
-            publisher_session_id: Some("sess-1".to_owned()),
-            event_ts_ns: Some(ts_ns),
-            received_ts_ns: Some(ts_ns),
-            normalized_ts_ns: Some(ts_ns),
-            published_ts_ns: Some(ts_ns),
-        },
+        meta: make_envelope_meta(instrument, ts_ns, seq, "sess-1"),
         packet: None,
     }
 }
@@ -89,27 +83,12 @@ fn trade_envelope(
     price: f64,
     qty: f64,
 ) -> ParsedEnvelope {
-    let exchange = instrument
-        .split_once('.')
-        .map_or("UNKNOWN", |(venue, _)| venue)
-        .to_owned();
     let packet = MarketDataPacket::new(vec![MarketDataUpdate::trade_update(
         InstrumentId::from(instrument),
         TradeUpdate::new(ts_ns, side, price, qty),
     )]);
     ParsedEnvelope {
-        meta: EnvelopeMeta {
-            feed_id: format!("{instrument}.default"),
-            exchange,
-            instrument: InstrumentId::from(instrument),
-            channel: "default".to_owned(),
-            publisher_sequence: Some(seq),
-            publisher_session_id: Some("sess-1".to_owned()),
-            event_ts_ns: Some(ts_ns),
-            received_ts_ns: Some(ts_ns),
-            normalized_ts_ns: Some(ts_ns),
-            published_ts_ns: Some(ts_ns),
-        },
+        meta: make_envelope_meta(instrument, ts_ns, seq, "sess-1"),
         packet: Some(packet),
     }
 }
@@ -122,27 +101,12 @@ fn level_update_envelope(
     price: f64,
     qty: f64,
 ) -> ParsedEnvelope {
-    let exchange = instrument
-        .split_once('.')
-        .map_or("UNKNOWN", |(venue, _)| venue)
-        .to_owned();
     let packet = MarketDataPacket::new(vec![MarketDataUpdate::book_update(
         InstrumentId::from(instrument),
         BookUpdate::new(ts_ns, side, price, 0.0, qty),
     )]);
     ParsedEnvelope {
-        meta: EnvelopeMeta {
-            feed_id: format!("{instrument}.default"),
-            exchange,
-            instrument: InstrumentId::from(instrument),
-            channel: "default".to_owned(),
-            publisher_sequence: Some(seq),
-            publisher_session_id: Some("sess-1".to_owned()),
-            event_ts_ns: Some(ts_ns),
-            received_ts_ns: Some(ts_ns),
-            normalized_ts_ns: Some(ts_ns),
-            published_ts_ns: Some(ts_ns),
-        },
+        meta: make_envelope_meta(instrument, ts_ns, seq, "sess-1"),
         packet: Some(packet),
     }
 }
@@ -348,6 +312,9 @@ fn min_delta_and_min_publish_interval_suppress_while_validity_flips_bypass() {
     // Verify exact JSON envelope wire schema.
     let serialized: Value = serde_json::to_value(&sink.envelopes[0]).unwrap();
     assert_eq!(serialized["schema_version"], 1);
+    assert_eq!(serialized["session_id"], runner.session_id());
+    assert!(!runner.session_id().is_empty());
+    assert_eq!(serialized["sequence"], 1);
     assert_eq!(serialized["group"], "fv");
     assert_eq!(serialized["name"], "btc_gated");
     assert_eq!(serialized["signal_id"], "Cond:gated");
@@ -1180,8 +1147,10 @@ fn integration_unix_sink_streams_ndjson() {
         "127.0.0.1:4222",
     )
     .expect("open unix sink");
-    sink.emit(&SignalEnvelope {
+    assert!(sink.emit(&SignalEnvelope {
         schema_version: SIGNAL_ENVELOPE_SCHEMA_VERSION,
+        session_id: "test-uds-session".to_owned(),
+        sequence: 1,
         group: "uds_group".to_owned(),
         name: "fv".to_owned(),
         signal_id: SignalId::from("Midpoint:btc"),
@@ -1190,7 +1159,7 @@ fn integration_unix_sink_streams_ndjson() {
         event_ts_ns: now,
         received_ts_ns: now,
         published_ts_ns: now,
-    });
+    }));
     drop(sink);
 
     let lines = reader_handle.join().expect("unix reader");
@@ -1288,8 +1257,10 @@ fn tcp_sink_reconnects_cleanly_after_peer_disconnect() {
     )
     .expect("open tcp sink");
 
-    let make_env = |v: f64| SignalEnvelope {
+    let make_env = |seq: u64, v: f64| SignalEnvelope {
         schema_version: SIGNAL_ENVELOPE_SCHEMA_VERSION,
+        session_id: "test-tcp-session".to_owned(),
+        sequence: seq,
         group: "recon".to_owned(),
         name: "fv".to_owned(),
         signal_id: SignalId::from("Midpoint:btc"),
@@ -1300,13 +1271,13 @@ fn tcp_sink_reconnects_cleanly_after_peer_disconnect() {
         published_ts_ns: 100,
     };
 
-    sink.emit(&make_env(1.0));
+    assert!(sink.emit(&make_env(1, 1.0)));
     sink.flush();
 
     // Emit periodic updates until the peer's second connection receives one
     // after reconnect backoff (20ms in tests).
-    for step in 2..=40 {
-        sink.emit(&make_env(step as f64));
+    for step in 2..=40_u64 {
+        assert!(sink.emit(&make_env(step, step as f64)));
         thread::sleep(Duration::from_millis(15));
     }
     drop(sink);
@@ -1424,4 +1395,757 @@ fn integration_live_loop_fires_time_clock_while_feed_is_idle() {
         .filter_map(|e| e.value.as_ref().and_then(SignalOutputValue::as_f64))
         .fold(0.0_f64, f64::max);
     assert!(max_val >= 1.0, "expected accumulator >= 1.0, got {max_val}");
+}
+
+#[test]
+fn resolve_subjects_supports_explicit_channels_feed_overrides_and_rejects_multi_channel_wildcards()
+{
+    use monte_config::{OnchainBlocks, SignalRunnerFeedOverride};
+    use std::collections::BTreeMap;
+
+    let btc = InstrumentId::from("BINANCE.BTCUSDT");
+    let eth = InstrumentId::from("OKX.ETHUSDT");
+    let empty_overrides = BTreeMap::new();
+
+    // Explicit non-default concrete channels and symbol/venue wildcards with a
+    // concrete channel token are accepted.
+    for (pattern, expected) in [
+        ("md.binance.btcusdt.bbo", "md.binance.btcusdt.bbo"),
+        ("md.binance.*.bbo", "md.binance.btcusdt.bbo"),
+        ("md.*.*.default", "md.binance.btcusdt.default"),
+    ] {
+        let resolved = resolve_subjects(
+            std::slice::from_ref(&btc),
+            OnchainBlocks::Finalized,
+            &empty_overrides,
+            &[pattern.to_owned()],
+        )
+        .unwrap_or_else(|err| panic!("expected {pattern} to be accepted, got: {err}"));
+        assert_eq!(resolved.subscribe, vec![pattern]);
+        assert_eq!(
+            resolved
+                .expected_by_instrument
+                .get(&btc)
+                .map(String::as_str),
+            Some(expected)
+        );
+    }
+
+    // Multi-channel wildcard patterns are rejected with a clear error.
+    for wildcard in ["md.binance.btcusdt.*", "md.binance.>", "md.*.*.*", "md.>"] {
+        let err = resolve_subjects(
+            std::slice::from_ref(&btc),
+            OnchainBlocks::Finalized,
+            &empty_overrides,
+            &[wildcard.to_owned()],
+        )
+        .expect_err(&format!("expected wildcard {wildcard} to be rejected"));
+        assert!(
+            err.contains("more than one channel"),
+            "wildcard={wildcard}: {err}"
+        );
+    }
+
+    // Two distinct channels for the same feed are rejected.
+    let err = resolve_subjects(
+        std::slice::from_ref(&btc),
+        OnchainBlocks::Finalized,
+        &empty_overrides,
+        &[
+            "md.binance.btcusdt.default".to_owned(),
+            "md.binance.btcusdt.bbo".to_owned(),
+        ],
+    )
+    .expect_err("two channels for one feed must be rejected");
+    assert!(err.contains("more than one channel"), "{err}");
+
+    // Overlapping patterns matching the same subject are rejected.
+    let err = resolve_subjects(
+        std::slice::from_ref(&btc),
+        OnchainBlocks::Finalized,
+        &empty_overrides,
+        &[
+            "md.binance.btcusdt.bbo".to_owned(),
+            "md.binance.*.bbo".to_owned(),
+        ],
+    )
+    .expect_err("overlapping patterns must be rejected");
+    assert!(err.contains("more than once"), "{err}");
+
+    // feed_overrides derive per-feed channel and concrete subject when
+    // configured_subjects is empty.
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        btc.clone(),
+        SignalRunnerFeedOverride {
+            channel: Some("bbo".to_owned()),
+            subject: None,
+            stale_age_seconds: Some(2.0),
+        },
+    );
+    overrides.insert(
+        eth.clone(),
+        SignalRunnerFeedOverride {
+            channel: None,
+            subject: Some("custom.okx.eth".to_owned()),
+            stale_age_seconds: None,
+        },
+    );
+    let resolved = resolve_subjects(
+        &[btc.clone(), eth.clone()],
+        OnchainBlocks::Finalized,
+        &overrides,
+        &[],
+    )
+    .expect("feed_overrides resolve subjects");
+    assert_eq!(
+        resolved
+            .expected_by_instrument
+            .get(&btc)
+            .map(String::as_str),
+        Some("md.binance.btcusdt.bbo")
+    );
+    assert_eq!(
+        resolved
+            .expected_by_instrument
+            .get(&eth)
+            .map(String::as_str),
+        Some("custom.okx.eth")
+    );
+    assert_eq!(
+        resolved.subscribe,
+        vec!["custom.okx.eth", "md.binance.btcusdt.bbo"]
+    );
+
+    // Per-feed stale_age_seconds override applies independently of global
+    // stale_feed_age_seconds.
+    let base_ns: u64 = 1_700_000_000_000_000_000;
+    let clock = SimulatedClock::install(base_ns);
+    let config = parse_config(json!({
+        "group": "ov_stale",
+        "signals": [
+            {"id": "Midpoint:btc", "type": "Midpoint", "instrument": "BINANCE.BTCUSDT"},
+            {"id": "Midpoint:eth", "type": "Midpoint", "instrument": "OKX.ETHUSDT"}
+        ],
+        "outputs": [
+            {"name": "btc", "signal_id": "Midpoint:btc"},
+            {"name": "eth", "signal_id": "Midpoint:eth"}
+        ],
+        "sink": {"type": "stdout"},
+        "stale_feed_age_seconds": 30.0,
+        "feed_overrides": {
+            "BINANCE.BTCUSDT": {
+                "channel": "bbo",
+                "stale_age_seconds": 1.0
+            }
+        }
+    }));
+    let mut runner = SignalRunner::new(&config, &SignalRegistry::with_builtins()).unwrap();
+    assert_eq!(
+        runner.expected_subjects().get(&btc).map(String::as_str),
+        Some("md.binance.btcusdt.bbo")
+    );
+    assert!(!runner.accepts_subject(&btc, "md.binance.btcusdt.default"));
+    assert!(runner.accepts_subject(&btc, "md.binance.btcusdt.bbo"));
+
+    let mut sink = RecordingSink::default();
+    runner.on_envelope(
+        snapshot_envelope("BINANCE.BTCUSDT", base_ns, 0, 100.0, 102.0),
+        base_ns,
+        &mut sink,
+    );
+    runner.on_envelope(
+        snapshot_envelope("OKX.ETHUSDT", base_ns, 0, 3000.0, 3002.0),
+        base_ns,
+        &mut sink,
+    );
+    assert_eq!(sink.envelopes.len(), 2);
+
+    // 2s-old packet: BTC (1s override) turns stale, ETH (30s global) stays valid.
+    let t1 = base_ns + 5_000_000_000;
+    clock.advance_to(t1);
+    runner.on_envelope(
+        snapshot_envelope("BINANCE.BTCUSDT", t1 - 2_000_000_000, 1, 101.0, 103.0),
+        t1,
+        &mut sink,
+    );
+    runner.on_envelope(
+        snapshot_envelope("OKX.ETHUSDT", t1 - 2_000_000_000, 1, 3010.0, 3012.0),
+        t1,
+        &mut sink,
+    );
+    let btc_valids: Vec<bool> = sink
+        .envelopes
+        .iter()
+        .filter(|e| e.name == "btc")
+        .map(|e| e.valid)
+        .collect();
+    let eth_valids: Vec<bool> = sink
+        .envelopes
+        .iter()
+        .filter(|e| e.name == "eth")
+        .map(|e| e.valid)
+        .collect();
+    assert_eq!(btc_valids, vec![true, false]);
+    assert_eq!(eth_valids, vec![true, true]);
+
+    // Sub-2s override recovers cleanly when fresh data (< 0.5s old) arrives.
+    let t2 = t1 + 100_000_000;
+    clock.advance_to(t2);
+    runner.on_envelope(
+        snapshot_envelope("BINANCE.BTCUSDT", t2 - 100_000_000, 2, 102.0, 104.0),
+        t2,
+        &mut sink,
+    );
+    let btc_valids: Vec<bool> = sink
+        .envelopes
+        .iter()
+        .filter(|e| e.name == "btc")
+        .map(|e| e.valid)
+        .collect();
+    assert_eq!(btc_valids, vec![true, false, true]);
+}
+
+#[test]
+fn overdue_gap_hold_and_silence_does_not_flap_valid_before_invalid() {
+    let base_ns: u64 = 1_700_000_000_000_000_000;
+    let clock = SimulatedClock::install(base_ns);
+    let config = parse_config(json!({
+        "group": "gap_silence",
+        "signals": [
+            {"id": "Midpoint:btc", "type": "Midpoint", "instrument": "BINANCE.BTCUSDT"}
+        ],
+        "outputs": [
+            {"name": "btc", "signal_id": "Midpoint:btc"}
+        ],
+        "sink": {"type": "stdout"},
+        "max_feed_silence_seconds": {
+            "BINANCE.BTCUSDT": 3.0
+        }
+    }));
+
+    let mut runner = SignalRunner::new(&config, &SignalRegistry::with_builtins()).unwrap();
+    runner.set_gap_hold_ns(2_000_000_000); // 2s gap hold
+    let mut sink = RecordingSink::default();
+
+    // Seed BTC -> emits valid=true.
+    runner.on_envelope(
+        snapshot_envelope("BINANCE.BTCUSDT", base_ns, 0, 100.0, 102.0),
+        base_ns,
+        &mut sink,
+    );
+    // Sequence gap at t=0.5s -> emits valid=false (hold until t=2.5s, silent after t=3.5s).
+    let t_gap = base_ns + 500_000_000;
+    clock.advance_to(t_gap);
+    runner.on_envelope(
+        empty_envelope("BINANCE.BTCUSDT", t_gap, 3),
+        t_gap,
+        &mut sink,
+    );
+
+    // Jump straight past BOTH gap-hold expiry (2.5s) AND silence deadline (3.5s).
+    let t_both_overdue = t_gap + 5_000_000_000;
+    clock.advance_to(t_both_overdue);
+    runner.on_timed_event(t_both_overdue, &mut sink);
+
+    let valids: Vec<bool> = sink.envelopes.iter().map(|e| e.valid).collect();
+    assert_eq!(
+        valids,
+        vec![true, false],
+        "must not emit a false valid=true recovery flap when silence is also overdue"
+    );
+    assert!(
+        runner
+            .market_data()
+            .feed_is_stale(&InstrumentId::from("BINANCE.BTCUSDT"))
+    );
+}
+
+#[test]
+fn queued_eth_packets_do_not_starve_btc_silence_invalidation() {
+    let config = parse_config(json!({
+        "group": "no_starve",
+        "signals": [
+            {"id": "Midpoint:btc", "type": "Midpoint", "instrument": "BINANCE.BTCUSDT"},
+            {"id": "Midpoint:eth", "type": "Midpoint", "instrument": "OKX.ETHUSDT"}
+        ],
+        "outputs": [
+            {"name": "btc", "signal_id": "Midpoint:btc"},
+            {"name": "eth", "signal_id": "Midpoint:eth"}
+        ],
+        "sink": {"type": "stdout"},
+        "max_feed_silence_seconds": {
+            "BINANCE.BTCUSDT": 0.05,
+            "OKX.ETHUSDT": 30.0
+        }
+    }));
+
+    let mut runner = SignalRunner::new(&config, &SignalRegistry::with_builtins()).unwrap();
+    let mut sink = RecordingSink::default();
+
+    // Seed both feeds 120ms in the past so BTC's 50ms silence deadline is
+    // already overdue when drive_live_loop begins.
+    let seed_ts = now_timestamp_ns().saturating_sub(120_000_000);
+    runner.on_envelope(
+        snapshot_envelope("BINANCE.BTCUSDT", seed_ts, 0, 100.0, 102.0),
+        seed_ts,
+        &mut sink,
+    );
+    runner.on_envelope(
+        snapshot_envelope("OKX.ETHUSDT", seed_ts, 0, 3000.0, 3002.0),
+        seed_ts,
+        &mut sink,
+    );
+
+    // Queue 100 ETH packets immediately on the NATS socket so
+    // client.has_pending_data() is true throughout the burst.
+    let now = now_timestamp_ns();
+    let eth_burst: Vec<(String, String)> = (1..=100_u64)
+        .map(|seq| {
+            let bid = 3000.0 + seq as f64;
+            (
+                "md.okx.ethusdt.default".to_owned(),
+                wire_book_snapshot("OKX.ETHUSDT", now + seq * 1_000, seq, bid, bid + 2.0),
+            )
+        })
+        .collect();
+    let server = FakeNatsServer::start(1, eth_burst);
+    let mut client = NatsClient::connect(
+        &server.addr,
+        "test-no-starve",
+        &[
+            "md.binance.btcusdt.default".to_owned(),
+            "md.okx.ethusdt.default".to_owned(),
+        ],
+    )
+    .unwrap();
+    // Give the fake server a moment to flush the burst into our recv buffer.
+    thread::sleep(Duration::from_millis(30));
+
+    let summary = drive_live_loop(
+        &mut runner,
+        &mut client,
+        &mut sink,
+        &LiveLoopOptions {
+            max_packets: Some(100),
+            max_messages: None,
+            status_every_messages: 0,
+            busy_poll: false,
+        },
+    )
+    .expect("live loop finishes");
+    assert!(summary.contains("max_packets"), "{summary}");
+    drop(client);
+    let _ = server.finish();
+
+    let btc_valids: Vec<bool> = sink
+        .envelopes
+        .iter()
+        .filter(|e| e.name == "btc")
+        .map(|e| e.valid)
+        .collect();
+    assert_eq!(
+        btc_valids,
+        vec![true, false],
+        "BTC silence invalidation must not be starved by 100 queued ETH packets"
+    );
+    // And verify the BTC invalidation happened BEFORE the ETH burst was drained!
+    let btc_invalid_idx = sink
+        .envelopes
+        .iter()
+        .position(|e| e.name == "btc" && !e.valid)
+        .expect("btc invalidation emitted");
+    assert_eq!(
+        btc_invalid_idx, 2,
+        "expected BTC invalidation right after initial BTC/ETH seeds"
+    );
+}
+
+#[test]
+fn strictly_older_offchain_packet_is_dropped_and_does_not_overwrite_fresh_book() {
+    let base_ns: u64 = 1_700_000_000_000_000_000;
+    let clock = SimulatedClock::install(base_ns);
+    let config = parse_config(json!({
+        "group": "ooo",
+        "signals": [
+            {"id": "Midpoint:btc", "type": "Midpoint", "instrument": "BINANCE.BTCUSDT"}
+        ],
+        "outputs": [
+            {"name": "btc", "signal_id": "Midpoint:btc"}
+        ],
+        "sink": {"type": "stdout"}
+    }));
+    let mut runner = SignalRunner::new(&config, &SignalRegistry::with_builtins()).unwrap();
+    let mut sink = RecordingSink::default();
+
+    // Fresh BBO 100/102 -> midpoint 101.0.
+    runner.on_envelope(
+        snapshot_envelope("BINANCE.BTCUSDT", base_ns, 0, 100.0, 102.0),
+        base_ns,
+        &mut sink,
+    );
+    assert_eq!(sink.envelopes.len(), 1);
+    assert_eq!(
+        sink.envelopes[0].value,
+        Some(SignalOutputValue::Number(101.0))
+    );
+
+    // Delayed 90s-old BBO 10/12 in the same publisher session -> MUST be dropped!
+    let t_recv = base_ns + 10_000_000;
+    clock.advance_to(t_recv);
+    let emitted = runner.on_envelope(
+        snapshot_envelope("BINANCE.BTCUSDT", base_ns - 90_000_000_000, 1, 10.0, 12.0),
+        t_recv,
+        &mut sink,
+    );
+    assert_eq!(emitted, 0, "strictly older packet must be dropped");
+    assert_eq!(sink.envelopes.len(), 1);
+    let mid_idx = runner
+        .market_data()
+        .signal_index(&SignalId::from("Midpoint:btc"))
+        .unwrap();
+    let snap = runner
+        .market_data()
+        .signal_snapshot_by_index(mid_idx)
+        .unwrap();
+    assert!(snap.is_valid);
+    assert_eq!(snap.value, SignalValue::Number(101.0));
+}
+
+#[test]
+fn failing_sink_does_not_advance_last_published_or_sequence_and_retries() {
+    struct FailingSink {
+        fail_next: usize,
+        envelopes: Vec<SignalEnvelope>,
+    }
+
+    impl SignalSink for FailingSink {
+        fn emit(&mut self, envelope: &SignalEnvelope) -> bool {
+            if self.fail_next > 0 {
+                self.fail_next -= 1;
+                return false;
+            }
+            self.envelopes.push(envelope.clone());
+            true
+        }
+    }
+
+    let base_ns: u64 = 1_700_000_000_000_000_000;
+    let clock = SimulatedClock::install(base_ns);
+    let config = parse_config(json!({
+        "group": "retry",
+        "signals": [
+            {"id": "Midpoint:btc", "type": "Midpoint", "instrument": "BINANCE.BTCUSDT"}
+        ],
+        "outputs": [
+            {"name": "btc", "signal_id": "Midpoint:btc"}
+        ],
+        "sink": {"type": "stdout"}
+    }));
+    let mut runner = SignalRunner::new(&config, &SignalRegistry::with_builtins()).unwrap();
+    let mut sink = FailingSink {
+        fail_next: 0,
+        envelopes: Vec::new(),
+    };
+
+    // Initial valid emission succeeds -> sequence = 1.
+    runner.on_envelope(
+        snapshot_envelope("BINANCE.BTCUSDT", base_ns, 0, 100.0, 102.0),
+        base_ns,
+        &mut sink,
+    );
+    assert_eq!(sink.envelopes.len(), 1);
+    assert!(sink.envelopes[0].valid);
+    assert_eq!(sink.envelopes[0].sequence, 1);
+
+    // Crossed book triggers valid=false, but sink synchronously rejects it!
+    sink.fail_next = 1;
+    let t1 = base_ns + 1_000_000;
+    clock.advance_to(t1);
+    let emitted = runner.on_envelope(
+        snapshot_envelope("BINANCE.BTCUSDT", t1, 1, 105.0, 102.0),
+        t1,
+        &mut sink,
+    );
+    assert_eq!(emitted, 0, "dropped emit must not count as emitted");
+    assert_eq!(sink.envelopes.len(), 1);
+
+    // Next update while still crossed retries the valid=false transition and
+    // succeeds with sequence = 2 (no lost invalidation, no sequence gap).
+    let t2 = base_ns + 2_000_000;
+    clock.advance_to(t2);
+    let emitted = runner.on_envelope(
+        snapshot_envelope("BINANCE.BTCUSDT", t2, 2, 106.0, 102.0),
+        t2,
+        &mut sink,
+    );
+    assert_eq!(emitted, 1);
+    assert_eq!(sink.envelopes.len(), 2);
+    assert!(!sink.envelopes[1].valid);
+    assert_eq!(sink.envelopes[1].value, None);
+    assert_eq!(sink.envelopes[1].sequence, 2);
+}
+
+#[test]
+fn tcp_sink_replays_current_invalid_state_after_reconnect_during_silence() {
+    let listener1 = TcpListener::bind("127.0.0.1:0").expect("bind initial tcp listener");
+    let addr = listener1.local_addr().unwrap();
+    let addr_str = addr.to_string();
+
+    let mut sink = RuntimeSignalSink::open(
+        &monte_config::SignalSinkConfig::Tcp {
+            addr: addr_str.clone(),
+        },
+        "127.0.0.1:4222",
+    )
+    .expect("open tcp sink");
+
+    let env_valid = SignalEnvelope {
+        schema_version: SIGNAL_ENVELOPE_SCHEMA_VERSION,
+        session_id: "sess-resync".to_owned(),
+        sequence: 1,
+        group: "resync".to_owned(),
+        name: "btc".to_owned(),
+        signal_id: SignalId::from("Midpoint:btc"),
+        value: Some(SignalOutputValue::Number(101.0)),
+        valid: true,
+        event_ts_ns: 100,
+        received_ts_ns: 100,
+        published_ts_ns: 100,
+    };
+    let env_invalid = SignalEnvelope {
+        schema_version: SIGNAL_ENVELOPE_SCHEMA_VERSION,
+        session_id: "sess-resync".to_owned(),
+        sequence: 2,
+        group: "resync".to_owned(),
+        name: "btc".to_owned(),
+        signal_id: SignalId::from("Midpoint:btc"),
+        value: None,
+        valid: false,
+        event_ts_ns: 200,
+        received_ts_ns: 200,
+        published_ts_ns: 200,
+    };
+
+    // Connection 1 receives initial valid=true, then both connection and
+    // listener shut down completely (simulating a peer crash/restart).
+    let (first, _) = listener1.accept().expect("accept first connection");
+    let _ = first.set_read_timeout(Some(Duration::from_secs(5)));
+    assert!(sink.emit(&env_valid));
+    sink.flush();
+    let mut line1 = String::new();
+    BufReader::new(first)
+        .read_line(&mut line1)
+        .expect("read valid line");
+    let parsed1: Value = serde_json::from_str(&line1).unwrap();
+    assert_eq!(parsed1["valid"], true);
+    assert_eq!(parsed1["value"], 101.0);
+    drop(listener1);
+
+    // Emit valid=false while the peer is down -> dropped on wire, stored in
+    // latest_by_output with needs_resync=true.
+    thread::sleep(Duration::from_millis(30));
+    assert!(sink.emit(&env_invalid));
+    sink.flush();
+
+    // Bring peer back up during complete silence (ZERO further emit calls!).
+    thread::sleep(Duration::from_millis(40));
+    let listener2 = TcpListener::bind(addr).expect("rebind tcp listener");
+    let reader_handle = thread::spawn(move || {
+        let (second, _) = listener2.accept().expect("accept reconnected sink");
+        let _ = second.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut line2 = String::new();
+        BufReader::new(second)
+            .read_line(&mut line2)
+            .expect("read resynced invalid line");
+        serde_json::from_str::<Value>(&line2).expect("valid resync json")
+    });
+
+    let parsed2 = reader_handle.join().expect("reconnect reader joins");
+    assert_eq!(parsed2["session_id"], "sess-resync");
+    assert_eq!(parsed2["sequence"], 2);
+    assert_eq!(parsed2["valid"], false);
+    assert_eq!(parsed2["value"], Value::Null);
+    drop(sink);
+}
+
+#[test]
+fn min_publish_interval_flushes_trailing_edge_update_when_interval_elapses() {
+    let base_ns: u64 = 1_700_000_000_000_000_000;
+    let clock = SimulatedClock::install(base_ns);
+    let config = parse_config(json!({
+        "group": "trailing",
+        "signals": [
+            {"id": "Midpoint:btc", "type": "Midpoint", "instrument": "BINANCE.BTCUSDT"}
+        ],
+        "outputs": [
+            {
+                "name": "btc",
+                "signal_id": "Midpoint:btc",
+                "min_publish_interval_ms": 100,
+                "min_delta": 1.0
+            }
+        ],
+        "sink": {"type": "stdout"}
+    }));
+
+    let mut runner = SignalRunner::new(&config, &SignalRegistry::with_builtins()).unwrap();
+    let mut sink = RecordingSink::default();
+
+    // t = 0ms: seed 100/102 -> emits 101.0 (seq=1).
+    runner.on_envelope(
+        snapshot_envelope("BINANCE.BTCUSDT", base_ns, 0, 100.0, 102.0),
+        base_ns,
+        &mut sink,
+    );
+    assert_eq!(sink.envelopes.len(), 1);
+    assert_eq!(
+        sink.envelopes[0].value,
+        Some(SignalOutputValue::Number(101.0))
+    );
+
+    // t = 30ms (< 100ms): large move to 105/107 (mid 106.0) -> suppressed by
+    // min_publish_interval_ms, schedules trailing wakeup at t = 100ms.
+    let t1 = base_ns + 30_000_000;
+    clock.advance_to(t1);
+    runner.on_envelope(
+        snapshot_envelope("BINANCE.BTCUSDT", t1, 1, 105.0, 107.0),
+        t1,
+        &mut sink,
+    );
+    assert_eq!(sink.envelopes.len(), 1);
+    let due_ns = runner
+        .next_health_event_ns()
+        .expect("trailing throttle flush scheduled");
+    assert_eq!(due_ns, base_ns + 100_000_000);
+
+    // At t = 100ms with no new packets, health maintenance flushes 106.0!
+    clock.advance_to(due_ns);
+    let emitted = runner.on_health_maintenance(due_ns, &mut sink);
+    assert_eq!(emitted, 1);
+    assert_eq!(sink.envelopes.len(), 2);
+    assert!(sink.envelopes[1].valid);
+    assert_eq!(
+        sink.envelopes[1].value,
+        Some(SignalOutputValue::Number(106.0))
+    );
+    assert_eq!(sink.envelopes[1].event_ts_ns, t1);
+    assert_eq!(sink.envelopes[1].received_ts_ns, due_ns);
+    assert_eq!(sink.envelopes[1].sequence, 2);
+
+    // Calling health maintenance again at due_ns does NOT re-emit.
+    assert_eq!(runner.on_health_maintenance(due_ns, &mut sink), 0);
+    assert_eq!(sink.envelopes.len(), 2);
+}
+
+#[test]
+fn envelope_carries_stable_session_id_and_strictly_monotonic_sequence() {
+    let base_ns: u64 = 1_700_000_000_000_000_000;
+    let clock = SimulatedClock::install(base_ns);
+    let config = parse_config(json!({
+        "group": "meta",
+        "signals": [
+            {"id": "Midpoint:btc", "type": "Midpoint", "instrument": "BINANCE.BTCUSDT"},
+            {"id": "Midpoint:eth", "type": "Midpoint", "instrument": "OKX.ETHUSDT"}
+        ],
+        "outputs": [
+            {"name": "btc", "signal_id": "Midpoint:btc"},
+            {"name": "eth", "signal_id": "Midpoint:eth"}
+        ],
+        "sink": {"type": "stdout"}
+    }));
+    let mut runner = SignalRunner::new(&config, &SignalRegistry::with_builtins()).unwrap();
+    let mut sink = RecordingSink::default();
+
+    runner.on_envelope(
+        snapshot_envelope("BINANCE.BTCUSDT", base_ns, 0, 100.0, 102.0),
+        base_ns,
+        &mut sink,
+    );
+    let t1 = base_ns + 1_000_000;
+    clock.advance_to(t1);
+    runner.on_envelope(
+        snapshot_envelope("OKX.ETHUSDT", t1, 0, 3000.0, 3002.0),
+        t1,
+        &mut sink,
+    );
+    let t2 = base_ns + 2_000_000;
+    clock.advance_to(t2);
+    runner.on_envelope(
+        snapshot_envelope("BINANCE.BTCUSDT", t2, 1, 102.0, 104.0),
+        t2,
+        &mut sink,
+    );
+
+    assert_eq!(sink.envelopes.len(), 3);
+    let expected_session = runner.session_id();
+    assert!(!expected_session.is_empty());
+    let sequences: Vec<u64> = sink.envelopes.iter().map(|e| e.sequence).collect();
+    assert_eq!(sequences, vec![1, 2, 3]);
+    for env in &sink.envelopes {
+        assert_eq!(env.session_id, expected_session);
+    }
+}
+
+#[test]
+fn drive_live_loop_ignores_envelopes_on_unexpected_subject_for_tracked_instrument() {
+    let now = now_timestamp_ns();
+    // Server delivers an envelope for BINANCE.BTCUSDT on `default` (wrong
+    // channel) followed by one on `bbo` (expected channel via feed_overrides).
+    let messages = vec![
+        (
+            "md.binance.btcusdt.default".to_owned(),
+            wire_book_snapshot("BINANCE.BTCUSDT", now, 0, 10.0, 12.0),
+        ),
+        (
+            "md.binance.btcusdt.bbo".to_owned(),
+            wire_book_snapshot("BINANCE.BTCUSDT", now + 10_000_000, 0, 100.0, 102.0),
+        ),
+    ];
+    let server = FakeNatsServer::start(1, messages);
+    let config = parse_config(json!({
+        "group": "subj_filter",
+        "signals": [
+            {"id": "Midpoint:btc", "type": "Midpoint", "instrument": "BINANCE.BTCUSDT"}
+        ],
+        "outputs": [
+            {"name": "btc", "signal_id": "Midpoint:btc"}
+        ],
+        "feed_overrides": {
+            "BINANCE.BTCUSDT": {"channel": "bbo"}
+        },
+        "sink": {"type": "stdout"}
+    }));
+    let mut runner = SignalRunner::new(&config, &SignalRegistry::with_builtins()).unwrap();
+    let mut client = NatsClient::connect(
+        &server.addr,
+        "test-subj-filter",
+        &["md.binance.btcusdt.bbo".to_owned()],
+    )
+    .unwrap();
+    let mut sink = RecordingSink::default();
+
+    let summary = drive_live_loop(
+        &mut runner,
+        &mut client,
+        &mut sink,
+        &LiveLoopOptions {
+            max_packets: Some(1),
+            max_messages: None,
+            status_every_messages: 0,
+            busy_poll: false,
+        },
+    )
+    .expect("live loop finishes");
+    assert!(summary.contains("max_packets"), "{summary}");
+    drop(client);
+    let _ = server.finish();
+
+    // Only the `bbo` envelope (101.0) was applied; the `default` envelope
+    // (11.0) was dropped by defense-in-depth subject filtering.
+    assert_eq!(sink.envelopes.len(), 1);
+    assert_eq!(
+        sink.envelopes[0].value,
+        Some(SignalOutputValue::Number(101.0))
+    );
 }

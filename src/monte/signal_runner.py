@@ -28,7 +28,31 @@ DEFAULT_SIGNAL_NATS_PREFIX = "signal"
 MAX_FEED_TIMEOUT_SECONDS = 86_400.0
 
 _SUBJECT_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_CHANNEL_NAME_RE = re.compile(r"^[a-z0-9_-]+$")
 _ONCHAIN_BLOCKS = frozenset({"finalized", "proposed"})
+
+
+def _validate_channel_name(value: str, field_name: str) -> None:
+    if not isinstance(value, str) or not _CHANNEL_NAME_RE.fullmatch(value):
+        raise ValueError(
+            f"{field_name} must be a non-empty lowercase ASCII channel name using only "
+            f"[a-z0-9_-]; got {value!r}"
+        )
+
+
+def _validate_concrete_subject(value: str, field_name: str) -> None:
+    if (
+        not isinstance(value, str)
+        or not value
+        or any(ch.isspace() for ch in value)
+        or "*" in value
+        or ">" in value
+        or not all(value.split("."))
+    ):
+        raise ValueError(
+            f"{field_name} must be a non-empty concrete NATS subject without whitespace "
+            f"or wildcards (*, >); got {value!r}"
+        )
 
 
 def _validate_subject_token(value: str, field_name: str) -> None:
@@ -221,6 +245,53 @@ class SignalOutput:
 
 
 @dataclass(frozen=True)
+class SignalRunnerFeedOverride:
+    """Per-instrument channel, concrete subject, and staleness age overrides."""
+
+    channel: str | None = None
+    subject: str | None = None
+    stale_age_seconds: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.channel is not None and self.subject is not None:
+            raise ValueError("SignalRunnerFeedOverride cannot set both channel and subject")
+        if self.channel is not None:
+            _validate_channel_name(self.channel, "SignalRunnerFeedOverride.channel")
+        if self.subject is not None:
+            _validate_concrete_subject(self.subject, "SignalRunnerFeedOverride.subject")
+        if self.stale_age_seconds is not None:
+            _validate_positive_finite(
+                self.stale_age_seconds,
+                "SignalRunnerFeedOverride.stale_age_seconds",
+                upper_bound=MAX_FEED_TIMEOUT_SECONDS,
+            )
+
+    def to_json(self) -> JsonObject:
+        payload: JsonObject = {}
+        if self.channel is not None:
+            payload["channel"] = self.channel
+        if self.subject is not None:
+            payload["subject"] = self.subject
+        if self.stale_age_seconds is not None:
+            payload["stale_age_seconds"] = self.stale_age_seconds
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SignalRunnerFeedOverride:
+        if not isinstance(data, Mapping):
+            raise ValueError("SignalRunnerFeedOverride entry must be an object")
+        allowed = {"channel", "subject", "stale_age_seconds"}
+        unknown = set(data.keys()) - allowed
+        if unknown:
+            raise ValueError(f"unknown SignalRunnerFeedOverride field(s): {sorted(unknown)}")
+        return cls(
+            channel=data.get("channel"),
+            subject=data.get("subject"),
+            stale_age_seconds=data.get("stale_age_seconds"),
+        )
+
+
+@dataclass(frozen=True)
 class SignalRunnerConfig:
     """Configuration for the headless `monte_signal_runner` service.
 
@@ -235,6 +306,7 @@ class SignalRunnerConfig:
     signals: Sequence[Signal] = ()
     feeds: Sequence[Mapping[str, Any]] | None = None
     feed_settings: Mapping[str, Mapping[str, Any]] | None = None
+    feed_overrides: Mapping[str, SignalRunnerFeedOverride | Mapping[str, Any]] | None = None
     onchain_blocks: str = "finalized"
     max_book_depth_bps: float | None = None
     max_feed_silence_seconds: Mapping[str, float] | None = None
@@ -295,6 +367,24 @@ class SignalRunnerConfig:
                     f"SignalRunnerConfig.max_feed_silence_seconds[{instrument!r}]",
                     upper_bound=MAX_FEED_TIMEOUT_SECONDS,
                 )
+        if self.feed_overrides is not None:
+            if not isinstance(self.feed_overrides, Mapping):
+                raise TypeError("SignalRunnerConfig.feed_overrides must be a mapping")
+            normalized_overrides: dict[str, SignalRunnerFeedOverride] = {}
+            for instrument, raw_override in self.feed_overrides.items():
+                if isinstance(raw_override, SignalRunnerFeedOverride):
+                    normalized_overrides[str(instrument)] = raw_override
+                elif isinstance(raw_override, Mapping):
+                    normalized_overrides[str(instrument)] = SignalRunnerFeedOverride.from_dict(
+                        raw_override
+                    )
+                else:
+                    raise TypeError(
+                        "SignalRunnerConfig.feed_overrides values must be "
+                        "SignalRunnerFeedOverride or mapping; "
+                        f"got {type(raw_override).__name__}"
+                    )
+            object.__setattr__(self, "feed_overrides", normalized_overrides)
 
         subjects = tuple(self.subjects)
         for subject in subjects:
@@ -351,6 +441,11 @@ class SignalRunnerConfig:
                 canonical_instrument_id(instrument): dict(settings)
                 for instrument, settings in sorted(self.feed_settings.items())
             }
+        if self.feed_overrides:
+            payload["feed_overrides"] = {
+                canonical_instrument_id(instrument): override.to_json()
+                for instrument, override in sorted(self.feed_overrides.items())
+            }
         if self.max_book_depth_bps is not None:
             payload["max_book_depth_bps"] = self.max_book_depth_bps
         if self.max_feed_silence_seconds:
@@ -374,6 +469,7 @@ class SignalRunnerConfig:
             "group",
             "feeds",
             "feed_settings",
+            "feed_overrides",
             "signals",
             "outputs",
             "sink",
@@ -437,6 +533,17 @@ class SignalRunnerConfig:
             if raw_feed_settings is not None
             else None
         )
+        raw_feed_overrides = data.get("feed_overrides")
+        if raw_feed_overrides is not None and not isinstance(raw_feed_overrides, Mapping):
+            raise ValueError("SignalRunnerConfig.feed_overrides must be an object")
+        feed_overrides = (
+            {
+                str(k): SignalRunnerFeedOverride.from_dict(v)
+                for k, v in raw_feed_overrides.items()
+            }
+            if raw_feed_overrides is not None
+            else None
+        )
         raw_silence = data.get("max_feed_silence_seconds")
         max_feed_silence = (
             {str(k): float(v) for k, v in raw_silence.items()}
@@ -450,6 +557,7 @@ class SignalRunnerConfig:
             signals=extra_signals,
             feeds=feeds,
             feed_settings=feed_settings,
+            feed_overrides=feed_overrides,
             onchain_blocks=str(data.get("onchain_blocks", "finalized")),
             max_book_depth_bps=data.get("max_book_depth_bps"),
             max_feed_silence_seconds=max_feed_silence,
@@ -535,6 +643,7 @@ __all__ = [
     "NatsSink",
     "SignalOutput",
     "SignalRunnerConfig",
+    "SignalRunnerFeedOverride",
     "SignalSink",
     "StdoutSink",
     "TcpSink",

@@ -36,7 +36,8 @@ pub use component_config::{
 pub use feed_overrides::{FeedRuntimeOverride, FeedSeedingMode};
 pub use signal_runner::{
     DEFAULT_SIGNAL_NATS_PREFIX, DEFAULT_STALE_FEED_AGE_SECONDS, MAX_STALE_FEED_AGE_SECONDS,
-    SignalOutputConfig, SignalRunnerConfig, SignalSinkConfig, is_valid_subject_token,
+    SignalOutputConfig, SignalRunnerConfig, SignalRunnerFeedOverride, SignalSinkConfig,
+    is_valid_subject_token,
 };
 pub use trading_hours::{TradingHours, TradingHoursError, TradingHoursStatus};
 pub use venues::*;

@@ -9,6 +9,7 @@ from monte.signal_runner import (
     NatsSink,
     SignalOutput,
     SignalRunnerConfig,
+    SignalRunnerFeedOverride,
     StdoutSink,
     TcpSink,
     UnixSink,
@@ -92,6 +93,12 @@ class SignalRunnerConfigTests(unittest.TestCase):
                     sink=sink,
                     onchain_blocks="proposed",
                     feed_settings={"BINANCE.ETHUSDT": {"max_book_depth_bps": 100.0}},
+                    feed_overrides={
+                        "BINANCE.ETHUSDT": SignalRunnerFeedOverride(
+                            channel="bbo",
+                            stale_age_seconds=5.0,
+                        )
+                    },
                     stale_feed_age_seconds=20.0,
                 )
                 encoded = original.to_json()
@@ -99,6 +106,15 @@ class SignalRunnerConfigTests(unittest.TestCase):
                 self.assertEqual(decoded.to_dict(), original.to_dict())
                 self.assertEqual(decoded.sink, sink)
                 self.assertEqual(decoded.outputs[0].signal, shifted)
+                self.assertEqual(
+                    decoded.feed_overrides,
+                    {
+                        "BINANCE.ETHUSDT": SignalRunnerFeedOverride(
+                            channel="bbo",
+                            stale_age_seconds=5.0,
+                        )
+                    },
+                )
 
     def test_python_validation_rejects_invalid_inputs(self) -> None:
         mid = Midpoint("BINANCE.BTCUSDT")
@@ -124,6 +140,16 @@ class SignalRunnerConfigTests(unittest.TestCase):
             TcpSink("127.0.0.1:0")
         with self.assertRaises(ValueError):
             UnixSink("   ")
+        with self.assertRaises(ValueError):
+            SignalRunnerFeedOverride(channel="bbo", subject="md.binance.btcusdt.bbo")
+        with self.assertRaises(ValueError):
+            SignalRunnerFeedOverride(channel="BBO")
+        with self.assertRaises(ValueError):
+            SignalRunnerFeedOverride(subject="md.binance.btcusdt.*")
+        with self.assertRaises(ValueError):
+            SignalRunnerFeedOverride(stale_age_seconds=0.0)
+        with self.assertRaises(ValueError):
+            SignalRunnerFeedOverride.from_dict({"unknown": 1})
 
     def test_generated_json_validates_with_rust_binary(self) -> None:
         btc_mid = Midpoint("BINANCE.BTCUSDT")
@@ -145,6 +171,12 @@ class SignalRunnerConfigTests(unittest.TestCase):
             ],
             sink=NatsSink(subject_prefix="signal"),
             max_book_depth_bps=200.0,
+            feed_overrides={
+                "BINANCE.BTCUSDT": SignalRunnerFeedOverride(
+                    channel="bbo",
+                    stale_age_seconds=5.0,
+                ),
+            },
             max_feed_silence_seconds={"BINANCE.BTCUSDT": 30.0},
             stale_feed_age_seconds=25.0,
         )
@@ -153,6 +185,7 @@ class SignalRunnerConfigTests(unittest.TestCase):
         self.assertIn("valid signal runner config", output)
         self.assertIn("group=fair_values", output)
         self.assertIn("outputs=2", output)
+        self.assertIn("md.binance.btcusdt.bbo", output)
 
         # Rust binary rejects tampered JSON with unknown field / broken signal_id.
         bad_payload = config.to_dict()

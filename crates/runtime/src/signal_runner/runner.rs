@@ -2,7 +2,7 @@
 //! [`VenueEventLoop`], feed-validity tracking, and per-output throttling,
 //! deadband, and validity-transition emission.
 
-use super::feed_health::FeedHealth;
+use super::feed_health::{FeedHealth, resolve_subjects};
 use super::sink::{SIGNAL_ENVELOPE_SCHEMA_VERSION, SignalEnvelope, SignalOutputValue, SignalSink};
 use super::{SignalRunnerError, live_event_due, now_timestamp_ns};
 use monte_config::{FeedSettings, SignalRunnerConfig};
@@ -12,6 +12,7 @@ use monte_engine::{
     MarketDataPacket, VenueEventLoop, max_book_depth_bps_from_settings,
 };
 use monte_market_data::live_consume::ParsedEnvelope;
+use monte_market_data::live_publish::new_publisher_session_id;
 use monte_signals::{SignalGraph, SignalNotification, SignalRegistry};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,11 +24,14 @@ pub struct SignalRunner {
     event_loop: VenueEventLoop,
     feed_health: FeedHealth,
     feed_instruments: Vec<InstrumentId>,
+    expected_subjects: BTreeMap<InstrumentId, String>,
     feeds_seeded_logged: bool,
 }
 
 struct SignalRunnerCore {
     group: String,
+    session_id: String,
+    next_sequence: u64,
     market_data: MarketDataEngine,
     outputs: Vec<OutputBinding>,
     dirty_scratch: Vec<bool>,
@@ -41,6 +45,8 @@ struct OutputBinding {
     min_publish_interval_ns: Option<u64>,
     min_delta: Option<f64>,
     last_published: Option<PublishedOutput>,
+    pending_publish_at_ns: Option<u64>,
+    pending_event_ts_ns: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -115,13 +121,26 @@ impl SignalRunner {
                     .map(|ms| ms.saturating_mul(1_000_000)),
                 min_delta: output.min_delta,
                 last_published: None,
+                pending_publish_at_ns: None,
+                pending_event_ts_ns: None,
             });
         }
+
+        let expected_subjects = resolve_subjects(
+            &feed_instruments,
+            config.onchain_blocks,
+            &config.feed_overrides,
+            &config.subjects,
+        )
+        .map(|resolved| resolved.expected_by_instrument)
+        .unwrap_or_default();
 
         let dirty_scratch = vec![false; outputs.len()];
         Ok(Self {
             core: SignalRunnerCore {
                 group: config.group.clone(),
+                session_id: new_publisher_session_id("signal-runner"),
+                next_sequence: 1,
                 market_data,
                 outputs,
                 dirty_scratch,
@@ -129,6 +148,7 @@ impl SignalRunner {
             event_loop,
             feed_health: FeedHealth::from_config(config),
             feed_instruments,
+            expected_subjects,
             feeds_seeded_logged: false,
         })
     }
@@ -137,8 +157,28 @@ impl SignalRunner {
         &self.core.group
     }
 
+    pub fn session_id(&self) -> &str {
+        &self.core.session_id
+    }
+
     pub fn feed_instruments(&self) -> &[InstrumentId] {
         &self.feed_instruments
+    }
+
+    pub fn expected_subjects(&self) -> &BTreeMap<InstrumentId, String> {
+        &self.expected_subjects
+    }
+
+    pub(super) fn set_expected_subjects(&mut self, expected: BTreeMap<InstrumentId, String>) {
+        self.expected_subjects = expected;
+    }
+
+    /// Defense-in-depth subject filter: returns `false` if `instrument` is
+    /// mapped to a concrete expected subject that differs from `subject`.
+    pub fn accepts_subject(&self, instrument: &InstrumentId, subject: &str) -> bool {
+        self.expected_subjects
+            .get(instrument)
+            .is_none_or(|expected| expected == subject)
     }
 
     pub fn market_data(&self) -> &MarketDataEngine {
@@ -163,14 +203,25 @@ impl SignalRunner {
             .collect()
     }
 
-    /// Earliest timestamp (ns) when a scheduled `TimeClock`, gap-hold release,
-    /// or feed-silence check next comes due.
-    pub fn next_timed_event_ns(&self) -> Option<Timestamp> {
+    /// Earliest timestamp (ns) when feed health maintenance (gap-hold expiry,
+    /// feed silence check, or trailing throttled publish) next comes due.
+    pub fn next_health_event_ns(&self) -> Option<Timestamp> {
         earliest_ns([
-            self.event_loop.next_live_clock_ns(),
             self.feed_health.next_hold_expiry_ns(),
             self.feed_health.next_silence_check_ns(),
+            self.core.next_trailing_publish_ns(),
         ])
+    }
+
+    /// Earliest timestamp (ns) when a scheduled `TimeClock` tick next comes due.
+    pub fn next_clock_event_ns(&self) -> Option<Timestamp> {
+        self.event_loop.next_live_clock_ns()
+    }
+
+    /// Earliest timestamp (ns) when a scheduled `TimeClock`, gap-hold release,
+    /// feed-silence check, or trailing throttled publish next comes due.
+    pub fn next_timed_event_ns(&self) -> Option<Timestamp> {
+        earliest_ns([self.next_health_event_ns(), self.next_clock_event_ns()])
     }
 
     /// Process one live NATS market-data envelope received at `received_ns`.
@@ -275,48 +326,65 @@ impl SignalRunner {
         emitted
     }
 
-    /// Run timed maintenance due by `now_ns`: expired gap-hold releases,
-    /// feed-silence checks, and any due `TimeClock` callbacks.
+    /// Run timed health maintenance due by `now_ns`: expired gap-hold releases,
+    /// feed-silence checks, and any due trailing throttled publishes.
+    /// Both gap-hold releases and silence holds are applied before evaluating
+    /// outputs once so simultaneously overdue holds never flap valid -> invalid.
     /// Returns the number of signal envelopes emitted to `sink`.
-    pub fn on_timed_event(&mut self, now_ns: Timestamp, sink: &mut impl SignalSink) -> usize {
+    pub fn on_health_maintenance(
+        &mut self,
+        now_ns: Timestamp,
+        sink: &mut impl SignalSink,
+    ) -> usize {
         let now = self.core.market_data.set_live_now_ns(now_ns);
-        let mut emitted = 0;
 
         let released = self
             .feed_health
             .release_expired_holds(&mut self.core.market_data, now);
-        if !released.is_empty() {
-            for line in &released {
-                eprintln!("signal_runner {line}");
-            }
-            emitted += self
-                .core
-                .evaluate_outputs(&[], now, now, now_timestamp_ns().max(now), sink);
+        for line in &released {
+            eprintln!("signal_runner {line}");
         }
 
         let silent = self
             .feed_health
             .hold_silent_feeds(&mut self.core.market_data, now);
-        if !silent.is_empty() {
-            for line in &silent {
-                eprintln!("signal_runner {line}");
-            }
-            emitted += self
-                .core
-                .evaluate_outputs(&[], now, now, now_timestamp_ns().max(now), sink);
+        for line in &silent {
+            eprintln!("signal_runner {line}");
         }
 
-        if live_event_due(self.event_loop.next_live_clock_ns(), now) {
-            let mut handler = RunnerLoopHandler {
-                core: &mut self.core,
-                sink,
-                event_ts_ns: now,
-                received_ns: now,
-                emitted: 0,
-            };
-            let _ = self.event_loop.process_live_clock(now, &mut handler);
-            emitted += handler.emitted;
+        if !released.is_empty() || !silent.is_empty() || self.core.has_due_trailing_output(now) {
+            self.core
+                .evaluate_outputs(&[], now, now, now_timestamp_ns().max(now), sink)
+        } else {
+            0
         }
+    }
+
+    /// Run due `TimeClock` callbacks up to `now_ns`.
+    /// Returns the number of signal envelopes emitted to `sink`.
+    pub fn on_clock_event(&mut self, now_ns: Timestamp, sink: &mut impl SignalSink) -> usize {
+        let now = self.core.market_data.set_live_now_ns(now_ns);
+        if !live_event_due(self.event_loop.next_live_clock_ns(), now) {
+            return 0;
+        }
+        let mut handler = RunnerLoopHandler {
+            core: &mut self.core,
+            sink,
+            event_ts_ns: now,
+            received_ns: now,
+            emitted: 0,
+        };
+        let _ = self.event_loop.process_live_clock(now, &mut handler);
+        handler.emitted
+    }
+
+    /// Run timed maintenance due by `now_ns`: expired gap-hold releases,
+    /// feed-silence checks, trailing throttled publishes, and any due
+    /// `TimeClock` callbacks.
+    /// Returns the number of signal envelopes emitted to `sink`.
+    pub fn on_timed_event(&mut self, now_ns: Timestamp, sink: &mut impl SignalSink) -> usize {
+        let mut emitted = self.on_health_maintenance(now_ns, sink);
+        emitted += self.on_clock_event(now_ns, sink);
         emitted
     }
 }
@@ -369,6 +437,21 @@ impl<S: SignalSink> EventLoopHandler for RunnerLoopHandler<'_, S> {
 }
 
 impl SignalRunnerCore {
+    fn next_trailing_publish_ns(&self) -> Option<u64> {
+        self.outputs
+            .iter()
+            .filter_map(|output| output.pending_publish_at_ns)
+            .min()
+    }
+
+    fn has_due_trailing_output(&self, now_ns: u64) -> bool {
+        self.outputs.iter().any(|output| {
+            output
+                .pending_publish_at_ns
+                .is_some_and(|due| due <= now_ns)
+        })
+    }
+
     fn evaluate_outputs(
         &mut self,
         notifications: &[SignalNotification],
@@ -392,6 +475,8 @@ impl SignalRunnerCore {
                 .market_data
                 .signal_snapshot_by_index(output.signal_index)
             else {
+                output.pending_publish_at_ns = None;
+                output.pending_event_ts_ns = None;
                 continue;
             };
             let feeds_valid = output
@@ -403,19 +488,19 @@ impl SignalRunnerCore {
             let effective_value = effective_valid.then_some(converted_value).flatten();
             let signal_dirty = self.dirty_scratch[idx];
 
-            let should_publish = match &output.last_published {
-                None => effective_valid,
+            let (should_publish, throttled_due_ns) = match &output.last_published {
+                None => (effective_valid, None),
                 Some(prev) => {
                     if prev.valid != effective_valid {
                         // Validity flips ALWAYS emit immediately, bypassing
                         // min_publish_interval_ms and min_delta.
-                        true
+                        (true, None)
                     } else if !effective_valid {
-                        false
+                        (false, None)
                     } else {
                         let changed = signal_dirty || prev.value != effective_value;
                         if !changed {
-                            false
+                            (false, None)
                         } else {
                             let passes_delta = match (
                                 output.min_delta,
@@ -427,40 +512,75 @@ impl SignalRunnerCore {
                                 }
                                 _ => true,
                             };
-                            let passes_interval = match output.min_publish_interval_ns {
-                                Some(min_interval_ns) => {
-                                    received_ts_ns.saturating_sub(prev.clock_ns) >= min_interval_ns
+                            if !passes_delta {
+                                (false, None)
+                            } else {
+                                match output.min_publish_interval_ns {
+                                    Some(min_interval_ns)
+                                        if received_ts_ns.saturating_sub(prev.clock_ns)
+                                            < min_interval_ns =>
+                                    {
+                                        (false, Some(prev.clock_ns.saturating_add(min_interval_ns)))
+                                    }
+                                    _ => (true, None),
                                 }
-                                None => true,
-                            };
-                            passes_delta && passes_interval
+                            }
                         }
                     }
                 }
             };
 
             if !should_publish {
+                if let Some(due_ns) = throttled_due_ns {
+                    output.pending_publish_at_ns = Some(due_ns);
+                    if signal_dirty || output.pending_event_ts_ns.is_none() {
+                        output.pending_event_ts_ns = Some(event_ts_ns);
+                    }
+                } else {
+                    output.pending_publish_at_ns = None;
+                    output.pending_event_ts_ns = None;
+                }
                 continue;
             }
 
+            let emitted_event_ts_ns = if !signal_dirty
+                && output
+                    .pending_publish_at_ns
+                    .is_some_and(|due| received_ts_ns >= due)
+                && output
+                    .last_published
+                    .as_ref()
+                    .is_some_and(|prev| prev.valid == effective_valid)
+            {
+                output.pending_event_ts_ns.unwrap_or(event_ts_ns)
+            } else {
+                event_ts_ns
+            };
+
             let envelope = SignalEnvelope {
                 schema_version: SIGNAL_ENVELOPE_SCHEMA_VERSION,
+                session_id: self.session_id.clone(),
+                sequence: self.next_sequence,
                 group: self.group.clone(),
                 name: output.name.clone(),
                 signal_id: output.signal_id.clone(),
                 value: effective_value.clone(),
                 valid: effective_valid,
-                event_ts_ns,
+                event_ts_ns: emitted_event_ts_ns,
                 received_ts_ns,
                 published_ts_ns,
             };
-            sink.emit(&envelope);
-            output.last_published = Some(PublishedOutput {
-                valid: effective_valid,
-                value: effective_value,
-                clock_ns: received_ts_ns,
-            });
-            emitted += 1;
+            output.pending_publish_at_ns = None;
+            output.pending_event_ts_ns = None;
+            if sink.emit(&envelope) {
+                self.next_sequence = self.next_sequence.saturating_add(1);
+                output.last_published = Some(PublishedOutput {
+                    valid: effective_valid,
+                    value: effective_value,
+                    clock_ns: received_ts_ns,
+                });
+                emitted += 1;
+            }
         }
         emitted
     }

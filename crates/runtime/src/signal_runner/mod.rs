@@ -36,6 +36,7 @@ pub use sink::{
 const LIVE_NATS_POLL_TIMEOUT: Duration = Duration::from_millis(100);
 const MIN_LIVE_NATS_POLL_TIMEOUT: Duration = Duration::from_millis(1);
 const MAX_CONSECUTIVE_BAD_ENVELOPES: u64 = 50;
+const MAX_CONSECUTIVE_MESSAGES_BEFORE_CLOCK: u64 = 256;
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 
@@ -170,12 +171,15 @@ fn run_with_registry(
     } else {
         config.subjects.as_slice()
     };
-    let subjects = resolve_subjects(
+    let resolved = resolve_subjects(
         runner.feed_instruments(),
         config.onchain_blocks,
+        &config.feed_overrides,
         configured_subjects,
     )
     .map_err(SignalRunnerError::Usage)?;
+    runner.set_expected_subjects(resolved.expected_by_instrument);
+    let subjects = resolved.subscribe;
 
     if args.validate_only {
         return Ok(CliOutcome::Stdout(format!(
@@ -307,6 +311,8 @@ pub fn drive_live_loop(
 ) -> Result<String, SignalRunnerError> {
     let mut stats = RunnerStats::default();
     let mut consecutive_bad_envelopes: u64 = 0;
+    let mut consecutive_messages_since_clock: u64 = 0;
+    let mut unexpected_subject_drops: u64 = 0;
 
     loop {
         if shutdown_requested() {
@@ -321,15 +327,28 @@ pub fn drive_live_loop(
         }
 
         let now = now_timestamp_ns();
-        let timed_due = live_event_due(runner.next_timed_event_ns(), now)
-            && !client
-                .has_pending_data()
-                .map_err(|error| SignalRunnerError::Live(format!("{error:#}")))?;
-        if timed_due {
-            let emitted = runner.on_timed_event(now, sink);
+        if live_event_due(runner.next_health_event_ns(), now) {
+            let emitted = runner.on_health_maintenance(now, sink);
             stats.clock_events += 1;
             stats.emitted += emitted as u64;
             continue;
+        }
+
+        if live_event_due(runner.next_clock_event_ns(), now) {
+            let run_clock = consecutive_messages_since_clock
+                >= MAX_CONSECUTIVE_MESSAGES_BEFORE_CLOCK
+                || !client
+                    .has_pending_data()
+                    .map_err(|error| SignalRunnerError::Live(format!("{error:#}")))?;
+            if run_clock {
+                let emitted = runner.on_clock_event(now, sink);
+                stats.clock_events += 1;
+                stats.emitted += emitted as u64;
+                consecutive_messages_since_clock = 0;
+                continue;
+            }
+        } else {
+            consecutive_messages_since_clock = 0;
         }
 
         let timeout = live_poll_timeout(runner.next_timed_event_ns(), now);
@@ -350,12 +369,25 @@ pub fn drive_live_loop(
         };
         let received_ns = now_timestamp_ns();
         stats.messages += 1;
+        consecutive_messages_since_clock += 1;
 
         match parse_market_data_envelope(&message.payload) {
             Ok(Some(envelope)) => {
-                stats.packets += u64::from(envelope.packet.is_some());
-                stats.emitted += runner.on_envelope(envelope, received_ns, sink) as u64;
-                consecutive_bad_envelopes = 0;
+                if !runner.accepts_subject(&envelope.meta.instrument, &message.subject) {
+                    unexpected_subject_drops += 1;
+                    if unexpected_subject_drops.is_power_of_two() {
+                        eprintln!(
+                            "signal runner ignored envelope for {} on unexpected subject {} \
+                             ({unexpected_subject_drops} so far)",
+                            envelope.meta.instrument, message.subject,
+                        );
+                    }
+                    consecutive_bad_envelopes = 0;
+                } else {
+                    stats.packets += u64::from(envelope.packet.is_some());
+                    stats.emitted += runner.on_envelope(envelope, received_ns, sink) as u64;
+                    consecutive_bad_envelopes = 0;
+                }
             }
             Ok(None) => {
                 stats.heartbeats += 1;

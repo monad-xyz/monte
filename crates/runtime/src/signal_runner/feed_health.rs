@@ -2,13 +2,16 @@
 //! data, silence timeouts, publisher-sequence gap holds, and recorder snapshot
 //! filtering. Mirrors Monte's `docs/architecture/feed-validity.md` semantics.
 
-use monte_config::{DEFAULT_STALE_FEED_AGE_SECONDS, OnchainBlocks, SignalRunnerConfig};
+use monte_config::{
+    DEFAULT_STALE_FEED_AGE_SECONDS, OnchainBlocks, SignalRunnerConfig, SignalRunnerFeedOverride,
+};
 use monte_core::InstrumentId;
 use monte_engine::{MarketDataEngine, MarketDataPacket, MarketDataUpdate, SourceExchange};
 use monte_market_data::live_consume::{
     DEFAULT_CHANNEL, EnvelopeMeta, ParsedEnvelope, live_channels,
     market_data_subject_for_instrument, subject_matches,
 };
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Standard age threshold after which arriving data marks a feed stale (30 s).
@@ -23,6 +26,15 @@ pub(super) const DEFAULT_FEED_GAP_HOLD_NS: u64 = 10_000_000_000;
 
 /// On-chain recorder minute book snapshot cadence added to the silence limit.
 const ONCHAIN_SNAPSHOT_INTERVAL_NS: u64 = 60_000_000_000;
+
+const CHANNEL_PROBE_A: &str = "monte_channel_probe_a";
+const CHANNEL_PROBE_B: &str = "monte_channel_probe_b";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ResolvedSubjects {
+    pub(super) subscribe: Vec<String>,
+    pub(super) expected_by_instrument: BTreeMap<InstrumentId, String>,
+}
 
 #[derive(Debug, Default)]
 pub(super) struct EnvelopeObservation {
@@ -39,28 +51,50 @@ pub(super) struct PreparedPacket {
 
 #[derive(Debug)]
 pub(super) struct FeedHealth {
-    stale_age_ns: u64,
-    fresh_age_ns: u64,
+    default_stale_age_ns: u64,
+    per_feed_stale_age_ns: BTreeMap<InstrumentId, u64>,
     gap_hold_ns: u64,
     sequences: FeedSequences,
     silence: FeedSilence,
+    out_of_order_drops: BTreeMap<InstrumentId, u64>,
 }
 
 impl FeedHealth {
     pub(super) fn from_config(config: &SignalRunnerConfig) -> Self {
-        let stale_age_ns = config
+        let default_stale_age_ns = config
             .stale_feed_age_seconds
             .map(|seconds| (seconds * 1e9) as u64)
             .unwrap_or(DEFAULT_STALE_FEED_AGE_NS)
             .max(1);
-        let fresh_age_ns = FRESH_FEED_AGE_NS.min(stale_age_ns / 2).max(1);
+        let per_feed_stale_age_ns: BTreeMap<InstrumentId, u64> = config
+            .feed_overrides
+            .iter()
+            .filter_map(|(instrument, override_cfg)| {
+                override_cfg
+                    .stale_age_seconds
+                    .map(|seconds| (instrument.clone(), ((seconds * 1e9) as u64).max(1)))
+            })
+            .collect();
+        let silence =
+            FeedSilence::from_config(config, default_stale_age_ns, &per_feed_stale_age_ns);
         Self {
-            stale_age_ns,
-            fresh_age_ns,
+            default_stale_age_ns,
+            per_feed_stale_age_ns,
             gap_hold_ns: DEFAULT_FEED_GAP_HOLD_NS,
             sequences: FeedSequences::default(),
-            silence: FeedSilence::from_config(config, stale_age_ns),
+            silence,
+            out_of_order_drops: BTreeMap::new(),
         }
+    }
+
+    fn stale_and_fresh_limits_ns(&self, instrument: &InstrumentId) -> (u64, u64) {
+        let stale_ns = self
+            .per_feed_stale_age_ns
+            .get(instrument)
+            .copied()
+            .unwrap_or(self.default_stale_age_ns);
+        let fresh_ns = FRESH_FEED_AGE_NS.min(stale_ns / 2).max(1);
+        (stale_ns, fresh_ns)
     }
 
     #[cfg(test)]
@@ -88,8 +122,9 @@ impl FeedHealth {
         observation
     }
 
-    /// Apply feed-age staleness/recovery checks and drop redundant recorder
-    /// snapshots for already-seeded feeds.
+    /// Apply feed-age staleness/recovery checks, reject strictly older
+    /// out-of-order off-chain packets within the same publisher session, and
+    /// drop redundant recorder snapshots for already-seeded feeds.
     pub(super) fn prepare_packet(
         &mut self,
         market_data: &mut MarketDataEngine,
@@ -98,8 +133,35 @@ impl FeedHealth {
         now_ns: u64,
     ) -> PreparedPacket {
         let mut logs = Vec::new();
-        let skip_age = !self.silence.last_envelope_was_new(packet.instrument())
-            || is_unexpected_snapshot(&packet, market_data);
+        let instrument = packet.instrument().clone();
+        let packet_order = self.silence.last_packet_order(&instrument);
+        if packet_order == PacketTimeOrder::StrictlyOlder
+            && !self.sequences.is_reseeding(&instrument)
+            && !is_solely_recorder_snapshot(&packet)
+        {
+            let count = self
+                .out_of_order_drops
+                .entry(instrument.clone())
+                .or_default();
+            *count += 1;
+            if count.is_power_of_two() {
+                let prev_ts = self.silence.last_packet_ts_ns(&instrument).unwrap_or(0);
+                logs.push(format!(
+                    "feed {instrument} dropped out-of-order packet (ts {} < last {}; {count} so far)",
+                    packet.timestamp(),
+                    prev_ts,
+                ));
+            }
+            return PreparedPacket {
+                packet: None,
+                age_validity_changed: false,
+                logs,
+            };
+        }
+
+        let skip_age =
+            packet_order != PacketTimeOrder::New || is_unexpected_snapshot(&packet, market_data);
+        let (stale_age_ns, fresh_age_ns) = self.stale_and_fresh_limits_ns(&instrument);
         let age_validity_changed = if skip_age {
             false
         } else if let Some(message) = update_feed_age(
@@ -107,8 +169,8 @@ impl FeedHealth {
             &packet,
             envelope,
             now_ns,
-            self.stale_age_ns,
-            self.fresh_age_ns,
+            stale_age_ns,
+            fresh_age_ns,
         ) {
             logs.push(message);
             true
@@ -268,12 +330,23 @@ impl FeedSequences {
         }
         released
     }
+
+    fn is_reseeding(&self, instrument: &InstrumentId) -> bool {
+        self.reseeding.contains(instrument)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PacketTimeOrder {
+    New,
+    RepeatedTimestamp,
+    StrictlyOlder,
 }
 
 #[derive(Debug)]
 struct FeedSilence {
-    offchain_default_ns: u64,
-    onchain_default_ns: u64,
+    default_stale_age_ns: u64,
+    per_feed_stale_age_ns: BTreeMap<InstrumentId, u64>,
     limits_ns: BTreeMap<InstrumentId, u64>,
     feeds: BTreeMap<InstrumentId, HeardFeed>,
 }
@@ -283,16 +356,20 @@ struct HeardFeed {
     last_heard_ns: u64,
     session: Option<String>,
     last_packet_ts_ns: Option<u64>,
-    last_envelope_was_new: bool,
+    last_packet_order: PacketTimeOrder,
     limit_ns: u64,
     silent: bool,
 }
 
 impl FeedSilence {
-    fn from_config(config: &SignalRunnerConfig, stale_age_ns: u64) -> Self {
+    fn from_config(
+        config: &SignalRunnerConfig,
+        default_stale_age_ns: u64,
+        per_feed_stale_age_ns: &BTreeMap<InstrumentId, u64>,
+    ) -> Self {
         Self {
-            offchain_default_ns: stale_age_ns,
-            onchain_default_ns: ONCHAIN_SNAPSHOT_INTERVAL_NS.saturating_add(stale_age_ns),
+            default_stale_age_ns,
+            per_feed_stale_age_ns: per_feed_stale_age_ns.clone(),
             limits_ns: config
                 .max_feed_silence_seconds
                 .iter()
@@ -304,18 +381,29 @@ impl FeedSilence {
 
     fn limit_ns(&self, instrument: &InstrumentId) -> u64 {
         self.limits_ns.get(instrument).copied().unwrap_or_else(|| {
+            let stale_ns = self
+                .per_feed_stale_age_ns
+                .get(instrument)
+                .copied()
+                .unwrap_or(self.default_stale_age_ns);
             if SourceExchange::from_instrument(instrument).is_onchain() {
-                self.onchain_default_ns
+                ONCHAIN_SNAPSHOT_INTERVAL_NS.saturating_add(stale_ns)
             } else {
-                self.offchain_default_ns
+                stale_ns
             }
         })
     }
 
-    fn last_envelope_was_new(&self, instrument: &InstrumentId) -> bool {
+    fn last_packet_order(&self, instrument: &InstrumentId) -> PacketTimeOrder {
         self.feeds
             .get(instrument)
-            .is_none_or(|feed| feed.last_envelope_was_new)
+            .map_or(PacketTimeOrder::New, |feed| feed.last_packet_order)
+    }
+
+    fn last_packet_ts_ns(&self, instrument: &InstrumentId) -> Option<u64> {
+        self.feeds
+            .get(instrument)
+            .and_then(|feed| feed.last_packet_ts_ns)
     }
 
     fn heard_envelope(
@@ -337,13 +425,22 @@ impl FeedSilence {
                 feed.last_packet_ts_ns = None;
             }
             if let Some(ts) = packet_ts_ns {
-                if feed.last_packet_ts_ns.is_some_and(|prev| ts <= prev) {
-                    feed.last_envelope_was_new = false;
-                    return;
+                if let Some(prev) = feed.last_packet_ts_ns {
+                    match ts.cmp(&prev) {
+                        Ordering::Less => {
+                            feed.last_packet_order = PacketTimeOrder::StrictlyOlder;
+                            return;
+                        }
+                        Ordering::Equal => {
+                            feed.last_packet_order = PacketTimeOrder::RepeatedTimestamp;
+                            return;
+                        }
+                        Ordering::Greater => {}
+                    }
                 }
                 feed.last_packet_ts_ns = Some(ts);
             }
-            feed.last_envelope_was_new = true;
+            feed.last_packet_order = PacketTimeOrder::New;
             feed.last_heard_ns = now_ns;
             feed.silent = false;
             return;
@@ -359,7 +456,7 @@ impl FeedSilence {
                 last_heard_ns: initial_heard_ns,
                 session: session.map(str::to_owned),
                 last_packet_ts_ns: packet_ts_ns,
-                last_envelope_was_new: true,
+                last_packet_order: PacketTimeOrder::New,
                 limit_ns,
                 silent: false,
             },
@@ -434,6 +531,14 @@ fn update_feed_age(
     })
 }
 
+fn is_solely_recorder_snapshot(packet: &MarketDataPacket) -> bool {
+    !packet.updates().is_empty()
+        && packet
+            .updates()
+            .iter()
+            .all(MarketDataUpdate::is_recorder_book_snapshot)
+}
+
 fn is_unexpected_snapshot(packet: &MarketDataPacket, market_data: &MarketDataEngine) -> bool {
     let Some(first) = packet.updates().first() else {
         return false;
@@ -491,60 +596,150 @@ fn without_seeded_recorder_snapshots(
     (!kept.is_empty()).then(|| MarketDataPacket::new(kept))
 }
 
-/// Derive NATS subscription subjects from `instruments` and `onchain_blocks`,
-/// or validate explicit `configured_subjects` so every feed matches exactly one
-/// live stream channel and one subject pattern.
+/// Derive NATS subscription subjects from `instruments`, `feed_overrides`, and
+/// `onchain_blocks`, or validate explicit `configured_subjects` so every feed
+/// matches exactly one concrete live stream subject and one pattern.
 pub(super) fn resolve_subjects(
     instruments: &[InstrumentId],
     onchain_blocks: OnchainBlocks,
+    feed_overrides: &BTreeMap<InstrumentId, SignalRunnerFeedOverride>,
     configured_subjects: &[String],
-) -> Result<Vec<String>, String> {
+) -> Result<ResolvedSubjects, String> {
     if !configured_subjects.is_empty() {
-        check_configured_subjects(instruments, configured_subjects)?;
-        return Ok(configured_subjects.to_vec());
+        let expected_by_instrument =
+            check_configured_subjects(instruments, feed_overrides, configured_subjects)?;
+        return Ok(ResolvedSubjects {
+            subscribe: configured_subjects.to_vec(),
+            expected_by_instrument,
+        });
     }
 
-    let mut subjects = Vec::with_capacity(instruments.len());
+    let mut subscribe = Vec::with_capacity(instruments.len());
+    let mut expected_by_instrument = BTreeMap::new();
     for instrument in instruments {
-        let channel = if SourceExchange::from_instrument(instrument).is_onchain() {
-            onchain_blocks.channel()
+        let subject = if let Some(override_cfg) = feed_overrides.get(instrument) {
+            if let Some(subject) = &override_cfg.subject {
+                subject.clone()
+            } else if let Some(channel) = &override_cfg.channel {
+                market_data_subject_for_instrument(instrument, channel)
+            } else {
+                default_subject_for_instrument(instrument, onchain_blocks)
+            }
         } else {
-            DEFAULT_CHANNEL
+            default_subject_for_instrument(instrument, onchain_blocks)
         };
-        subjects.push(market_data_subject_for_instrument(instrument, channel));
+        expected_by_instrument.insert(instrument.clone(), subject.clone());
+        subscribe.push(subject);
     }
-    subjects.sort();
-    subjects.dedup();
-    if subjects.is_empty() {
+    subscribe.sort();
+    subscribe.dedup();
+    if subscribe.is_empty() {
         return Err(
             "signal runner requires at least one feed instrument or explicit NATS subject"
                 .to_owned(),
         );
     }
-    Ok(subjects)
+    Ok(ResolvedSubjects {
+        subscribe,
+        expected_by_instrument,
+    })
+}
+
+fn default_subject_for_instrument(
+    instrument: &InstrumentId,
+    onchain_blocks: OnchainBlocks,
+) -> String {
+    let channel = if SourceExchange::from_instrument(instrument).is_onchain() {
+        onchain_blocks.channel()
+    } else {
+        DEFAULT_CHANNEL
+    };
+    market_data_subject_for_instrument(instrument, channel)
 }
 
 fn check_configured_subjects(
     instruments: &[InstrumentId],
+    feed_overrides: &BTreeMap<InstrumentId, SignalRunnerFeedOverride>,
     configured_subjects: &[String],
-) -> Result<(), String> {
+) -> Result<BTreeMap<InstrumentId, String>, String> {
+    let mut expected_by_instrument = BTreeMap::new();
     for instrument in instruments {
-        let mut subjects = Vec::new();
-        let mut patterns = Vec::new();
+        let default_subject = market_data_subject_for_instrument(instrument, DEFAULT_CHANNEL);
+        let md_prefix = default_subject
+            .strip_suffix(&format!(".{DEFAULT_CHANNEL}"))
+            .expect("default market data subject ends with .default");
+        let probe_a = format!("{md_prefix}.{CHANNEL_PROBE_A}");
+        let probe_b = format!("{md_prefix}.{CHANNEL_PROBE_B}");
+
+        if let Some(wildcard) = configured_subjects.iter().find(|pattern| {
+            subject_matches(pattern, &probe_a) && subject_matches(pattern, &probe_b)
+        }) {
+            return Err(format!(
+                "subjects match feed {instrument} on more than one channel \
+                 (wildcard pattern {wildcard}); a feed reads one, so name its channel"
+            ));
+        }
+
+        if let Some(override_subject) = feed_overrides
+            .get(instrument)
+            .and_then(|ov| ov.subject.as_deref())
+            && let Some(wildcard) = configured_subjects.iter().find(|pattern| {
+                subject_matches(pattern, override_subject)
+                    && matches!(pattern.rsplit('.').next(), Some("*" | ">"))
+            })
+        {
+            return Err(format!(
+                "subjects match feed {instrument} on more than one channel \
+                 (wildcard pattern {wildcard}); a feed reads one, so name its channel"
+            ));
+        }
+
+        let mut candidates = BTreeSet::new();
         for channel in live_channels(instrument) {
-            let subject = market_data_subject_for_instrument(instrument, channel);
-            let matching = configured_subjects
-                .iter()
-                .filter(|pattern| subject_matches(pattern, &subject))
-                .map(String::as_str);
-            let before = patterns.len();
-            patterns.extend(matching);
-            if patterns.len() > before {
-                subjects.push(subject);
+            candidates.insert(market_data_subject_for_instrument(instrument, channel));
+        }
+        if let Some(override_cfg) = feed_overrides.get(instrument) {
+            if let Some(channel) = &override_cfg.channel {
+                candidates.insert(market_data_subject_for_instrument(instrument, channel));
+            }
+            if let Some(subject) = &override_cfg.subject {
+                candidates.insert(subject.clone());
             }
         }
-        match (subjects.len(), patterns.len()) {
-            (1, 1) => {}
+        for pattern in configured_subjects {
+            let mut parts = pattern.split('.');
+            if let (Some(_), Some(_), Some(_), Some(channel_tok), None) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            ) && !channel_tok.is_empty()
+                && channel_tok != "*"
+                && channel_tok != ">"
+            {
+                candidates.insert(format!("{md_prefix}.{channel_tok}"));
+            }
+        }
+
+        let mut matched_subjects = Vec::new();
+        let mut matched_patterns = Vec::new();
+        for subject in &candidates {
+            let before = matched_patterns.len();
+            for pattern in configured_subjects {
+                if subject_matches(pattern, subject) {
+                    matched_patterns.push(pattern.as_str());
+                }
+            }
+            if matched_patterns.len() > before {
+                matched_subjects.push(subject.clone());
+            }
+        }
+
+        match (matched_subjects.len(), matched_patterns.len()) {
+            (1, 1) => {
+                expected_by_instrument.insert(instrument.clone(), matched_subjects.pop().unwrap());
+            }
             (0, _) => {
                 return Err(format!(
                     "subjects match no live stream subject of feed {instrument}"
@@ -554,18 +749,18 @@ fn check_configured_subjects(
                 return Err(format!(
                     "subjects subscribe feed {instrument} to {} more than once ({}); \
                      NATS delivers each message once per subscription, so drop the overlap",
-                    subjects[0],
-                    patterns.join(", ")
+                    matched_subjects[0],
+                    matched_patterns.join(", ")
                 ));
             }
             _ => {
                 return Err(format!(
                     "subjects match feed {instrument} on more than one channel ({}); \
                      a feed reads one, so name its channel",
-                    subjects.join(", ")
+                    matched_subjects.join(", ")
                 ));
             }
         }
     }
-    Ok(())
+    Ok(expected_by_instrument)
 }
