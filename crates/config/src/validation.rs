@@ -101,6 +101,7 @@ impl Default for ValidationRegistry {
             "BookField",
             "PassiveOFIImpulse",
             "BlockchainAttr",
+            "ExternalScalar",
             "TradeAttrImpulse",
             "TradePacketAccumulatorImpulse",
             "MarketDataCounter",

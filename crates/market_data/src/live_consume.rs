@@ -2,7 +2,7 @@ use crate::live_publish::market_data_subject;
 use crate::nats_auth;
 use monte_core::{InstrumentId, Side, Timestamp};
 use monte_engine::{BookSnapshot, MarketDataPacket, MarketDataUpdate, SourceExchange};
-use monte_feed::{BookUpdate, FeedBookLevel, MultiLevelBookUpdate, TradeUpdate};
+use monte_feed::{BookUpdate, FeedBookLevel, MultiLevelBookUpdate, ScalarUpdate, TradeUpdate};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -53,6 +53,7 @@ pub struct EnvelopeMeta {
     pub exchange: String,
     pub instrument: InstrumentId,
     pub channel: String,
+    pub market_type: Option<String>,
     pub publisher_sequence: Option<u64>,
     pub publisher_session_id: Option<String>,
     pub event_ts_ns: Option<u64>,
@@ -637,6 +638,15 @@ pub fn parse_market_data_envelope(payload: &[u8]) -> Result<Option<ParsedEnvelop
     Ok(Some(envelope))
 }
 
+/// Parse a live envelope into normalized updates without applying consumer
+/// quantity scaling. Used by archivers so on-disk archives retain venue units
+/// and replay applies scaling exactly once.
+pub(crate) fn parse_unscaled_market_data_envelope(
+    payload: &[u8],
+) -> Result<Option<ParsedEnvelope>> {
+    parse_venue_envelope(payload)
+}
+
 /// The instrument an envelope is for, read from its header alone, or `None`
 /// for a heartbeat. It builds no packet, so it names the instrument of an
 /// envelope whose updates would not parse or scale.
@@ -717,6 +727,7 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
         exchange,
         instrument: InstrumentId::from(instrument.as_str()),
         channel,
+        market_type: envelope.market_type,
         publisher_sequence: envelope.publisher_sequence,
         publisher_session_id: envelope.publisher_session_id,
         event_ts_ns,
@@ -871,6 +882,19 @@ fn parse_normalized_update(
                 required_f64(value, &["quantity", "qty", "size"])?,
             );
             Ok(vec![MarketDataUpdate::trade_update(instrument, update)])
+        }
+        "scalar" => {
+            let key = required_string(value, &["key"])?;
+            let scalar_value = match value.get("value") {
+                None | Some(JsonValue::Null) => None,
+                Some(_) => optional_f64(value, &["value"])?.filter(|v| v.is_finite()),
+            };
+            Ok(vec![MarketDataUpdate::scalar_update(ScalarUpdate::new(
+                timestamp_ns,
+                instrument,
+                key,
+                scalar_value,
+            ))])
         }
         "status" | "rowboundary" => Ok(Vec::new()),
         other => bail!("unsupported normalized update type {other}"),

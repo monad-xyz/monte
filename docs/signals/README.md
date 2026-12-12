@@ -75,6 +75,7 @@ Feed subscribers that expose trades, chain metadata, or packet/update counts.
 | [`TradeAttrImpulse`](trade-attr-impulse.md) | Per-trade impulse emitting `side`, `price`, `quantity`, or `signed_quantity`. |
 | [`TradePacketAccumulatorImpulse`](trade-packet-accumulator-impulse.md) | Packet-local trade aggregate impulse (`count`, `quantity`, `signed_quantity`, `average_price`, `notional`, `buy_notional`, `sell_notional`, `min_price`, `max_price`). |
 | [`BlockchainAttr`](blockchain-attr.md) | Chain metadata carried by an on-chain feed (`BlockNumber`, `TransactionIndex`, `LogIndex`, `TransactionHash`). |
+| [`ExternalScalar`](external-scalar.md) | Keyed numeric scalar carried on an instrument's feed via `ScalarUpdate` events, with explicit invalidation. |
 | [`MarketDataCounter`](market-data-counter.md) | Cumulative count of subscribed packets or book/trade updates for an instrument. |
 
 ## Time And State Signals
@@ -184,6 +185,7 @@ Signals that read directly from market data explicitly subscribe to a feed:
 - **Trade-update subscribers:** [`TradeAttrImpulse`](trade-attr-impulse.md),
   [`TradePacketAccumulatorImpulse`](trade-packet-accumulator-impulse.md),
   [`MarketDataCounter`](market-data-counter.md).
+- **Scalar-update subscribers:** [`ExternalScalar`](external-scalar.md).
 - **Signal-dependency Signals:** [`Cond`](cond.md),
   [`Accumulator`](accumulator.md), [`Aggregate`](aggregate.md),
   [`Hold`](hold.md), [`PreviousPacket`](previous-packet.md),

@@ -119,6 +119,7 @@ pub(crate) fn scale_update(update: &mut MarketDataUpdate, multiplier: f64) {
             update.notional *= multiplier;
             update.maker_fee_quote *= multiplier;
         }
+        MarketDataUpdatePayload::Scalar(_) => {}
         MarketDataUpdatePayload::OrderLifecycle(update) => match *update {},
     }
 }

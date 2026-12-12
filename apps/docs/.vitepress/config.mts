@@ -323,6 +323,7 @@ const config = withMermaid({
                 link: "/signals/trade-packet-accumulator-impulse",
               },
               { text: "BlockchainAttr", link: "/signals/blockchain-attr" },
+              { text: "ExternalScalar", link: "/signals/external-scalar" },
               { text: "MarketDataCounter", link: "/signals/market-data-counter" },
             ],
           },

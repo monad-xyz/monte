@@ -32,6 +32,8 @@ pub(super) struct WireEnvelope<U> {
     #[serde(default)]
     pub channel: Option<String>,
     #[serde(default)]
+    pub market_type: Option<String>,
+    #[serde(default)]
     pub feed_id: Option<String>,
     #[serde(default, deserialize_with = "loose_u64")]
     pub publisher_sequence: Option<u64>,
@@ -57,6 +59,7 @@ impl<U> WireEnvelope<U> {
             exchange: self.exchange,
             instrument: self.instrument,
             channel: self.channel,
+            market_type: self.market_type,
             feed_id: self.feed_id,
             publisher_sequence: self.publisher_sequence,
             publisher_session_id: self.publisher_session_id,

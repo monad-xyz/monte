@@ -184,6 +184,7 @@ impl<'a> Reader<'a> {
         let mut exchange = None;
         let mut instrument = None;
         let mut channel = None;
+        let mut market_type = None;
         let mut feed_id = None;
         let mut publisher_sequence = None;
         let mut publisher_session_id = None;
@@ -215,6 +216,10 @@ impl<'a> Reader<'a> {
                 b"channel" => {
                     mark_seen(&mut seen, 1 << 4)?;
                     channel = self.opt_ascii_string()?;
+                }
+                b"market_type" => {
+                    mark_seen(&mut seen, 1 << 12)?;
+                    market_type = self.opt_ascii_string()?;
                 }
                 b"feed_id" => {
                     mark_seen(&mut seen, 1 << 5)?;
@@ -258,6 +263,7 @@ impl<'a> Reader<'a> {
             exchange,
             instrument,
             channel,
+            market_type,
             feed_id,
             publisher_sequence,
             publisher_session_id,

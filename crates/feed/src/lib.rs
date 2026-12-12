@@ -11,10 +11,12 @@ use std::sync::Arc;
 mod book_orders;
 mod curve;
 mod level_batch;
+mod scalars;
 mod side_levels;
 mod stale_orders;
 pub use book_orders::BookOrders;
 pub use curve::{BookCurves, CurveRange, CurveTable, LevelCurve};
+pub use scalars::{FeedScalarUpdate, FeedScalars, ScalarUpdate};
 pub use stale_orders::{OrderKeyedBook, remove_orders_crossed_by};
 
 use level_batch::ListedOrder;
@@ -330,6 +332,7 @@ pub struct FeedSubscriptions(Arc<SubscriberLists>);
 struct SubscriberLists {
     book_update_subscribers: Vec<SignalId>,
     trade_update_subscribers: Vec<SignalId>,
+    scalar_update_subscribers: Vec<SignalId>,
 }
 
 impl FeedSubscriptions {
@@ -355,12 +358,25 @@ impl FeedSubscriptions {
         }
     }
 
+    pub fn subscribe_scalar_updates(&mut self, signal_id: impl Into<SignalId>) {
+        let signal_id = signal_id.into();
+        if !self.0.scalar_update_subscribers.contains(&signal_id) {
+            Arc::make_mut(&mut self.0)
+                .scalar_update_subscribers
+                .push(signal_id);
+        }
+    }
+
     pub fn book_update_subscribers(&self) -> &[SignalId] {
         &self.0.book_update_subscribers
     }
 
     pub fn trade_update_subscribers(&self) -> &[SignalId] {
         &self.0.trade_update_subscribers
+    }
+
+    pub fn scalar_update_subscribers(&self) -> &[SignalId] {
+        &self.0.scalar_update_subscribers
     }
 }
 
@@ -369,6 +385,10 @@ impl fmt::Debug for FeedSubscriptions {
         f.debug_struct("FeedSubscriptions")
             .field("book_update_subscribers", &self.0.book_update_subscribers)
             .field("trade_update_subscribers", &self.0.trade_update_subscribers)
+            .field(
+                "scalar_update_subscribers",
+                &self.0.scalar_update_subscribers,
+            )
             .finish()
     }
 }
@@ -379,8 +399,12 @@ pub struct Feed {
     buy_book: BuyBook,
     sell_book: SellBook,
     blockchain_attrs: Option<BlockchainAttrs>,
+    scalars: FeedScalars,
     subscriptions: FeedSubscriptions,
     valid: bool,
+    seen_book_snapshot: bool,
+    stale: bool,
+    gapped: bool,
     level_updates: u32,
     /// Whether `LEVEL_UPDATES_TO_SEED` level updates may seed this feed. False
     /// for a venue that has a whole book coming on its own, which waits for it
@@ -398,8 +422,12 @@ impl Feed {
             buy_book: BuyBook::default(),
             sell_book: SellBook::default(),
             blockchain_attrs: None,
+            scalars: FeedScalars::default(),
             subscriptions: FeedSubscriptions::default(),
             valid: false,
+            seen_book_snapshot: false,
+            stale: false,
+            gapped: false,
             level_updates: 0,
             level_updates_seed: true,
             max_book_depth_bps: None,
@@ -452,12 +480,21 @@ impl Feed {
             buy_book: BuyBook::new(buy_levels),
             sell_book: SellBook::new(sell_levels),
             blockchain_attrs: None,
+            scalars: FeedScalars::default(),
             subscriptions: FeedSubscriptions::default(),
             valid,
+            seen_book_snapshot: true,
+            stale: false,
+            gapped: false,
             level_updates: 0,
             level_updates_seed: true,
             max_book_depth_bps: None,
         }
+    }
+
+    pub fn with_scalars(mut self, scalars: FeedScalars) -> Self {
+        self.scalars = scalars;
+        self
     }
 
     /// Give each side the curve ranges a book snapshot lists for its
@@ -489,6 +526,38 @@ impl Feed {
 
     pub fn blockchain_attrs(&self) -> Option<&BlockchainAttrs> {
         self.blockchain_attrs.as_ref()
+    }
+
+    pub fn scalars(&self) -> &FeedScalars {
+        &self.scalars
+    }
+
+    pub fn scalars_mut(&mut self) -> &mut FeedScalars {
+        &mut self.scalars
+    }
+
+    pub fn scalar(&self, key: &str) -> Option<f64> {
+        self.scalars.get(key)
+    }
+
+    pub fn apply_scalar_update(&mut self, update: &ScalarUpdate) {
+        self.scalars.apply(update);
+    }
+
+    pub fn is_stale(&self) -> bool {
+        self.stale
+    }
+
+    pub fn set_stale(&mut self, stale: bool) {
+        self.stale = stale;
+    }
+
+    pub fn is_gapped(&self) -> bool {
+        self.gapped
+    }
+
+    pub fn set_gapped(&mut self, gapped: bool) {
+        self.gapped = gapped;
     }
 
     pub fn subscriptions(&self) -> &FeedSubscriptions {
@@ -977,6 +1046,10 @@ impl Feed {
     /// one to wait for.
     pub fn is_valid(&self) -> bool {
         self.valid
+            || (!self.seen_book_snapshot
+                && self.level_updates == 0
+                && self.subscriptions.book_update_subscribers().is_empty()
+                && self.scalars.has_updates())
     }
 }
 

@@ -89,6 +89,7 @@ fn arrival(at_ns: u64, packet: MarketDataPacket) -> Arrival {
                 exchange: exchange.to_owned(),
                 instrument,
                 channel: "default".to_owned(),
+                market_type: None,
                 publisher_sequence: None,
                 publisher_session_id: None,
                 event_ts_ns: None,

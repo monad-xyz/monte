@@ -236,6 +236,10 @@ pub enum LiveMarketDataUpdate {
         quantity: f64,
         trade_id: Option<String>,
     },
+    Scalar {
+        key: String,
+        value: Option<f64>,
+    },
     Status {
         message: String,
     },
@@ -572,7 +576,7 @@ mod tests {
     };
     use monte_feed::{
         BlockchainAttrs, BookCurves, BookOrder, BookUpdate, CurveRange, FeedBookLevel, LevelCurve,
-        MultiLevelBookUpdate, OrderBookUpdate, TradeUpdate,
+        MultiLevelBookUpdate, OrderBookUpdate, ScalarUpdate, TradeUpdate,
     };
 
     #[test]
@@ -1178,6 +1182,26 @@ mod tests {
                 update.header.venue_timestamp_ns = Some(T - 5);
                 update
             }),
+            (
+                "ext_model",
+                "MONUSDC",
+                MarketDataUpdate::scalar_update(ScalarUpdate::new(
+                    T,
+                    "EXT_MODEL.MONUSDC",
+                    "fair_value",
+                    Some(0.025125),
+                )),
+            ),
+            (
+                "ext_model",
+                "MONUSDC",
+                MarketDataUpdate::scalar_update(ScalarUpdate::new(
+                    T,
+                    "EXT_MODEL.MONUSDC",
+                    "fair_value",
+                    None,
+                )),
+            ),
         ]);
         let mut failures = Vec::new();
         for (exchange, symbol, update) in cases {

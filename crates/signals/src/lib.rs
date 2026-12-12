@@ -15,7 +15,8 @@
 use monte_config::{SignalConfig, ValidationRegistry};
 use monte_core::{InstrumentId, SignalId};
 use monte_feed::{
-    Feed, FeedBookUpdate, FeedMultiLevelBookUpdate, FeedSubscriptions, FeedTradeUpdate,
+    Feed, FeedBookUpdate, FeedMultiLevelBookUpdate, FeedScalarUpdate, FeedSubscriptions,
+    FeedTradeUpdate,
 };
 use pending::PendingSignals;
 use serde_json::Value;
@@ -46,10 +47,10 @@ pub use signals::time_clock_interval_ns;
 use signals::{
     build_accumulator_signal, build_aggregate_signal, build_blockchain_attr_signal,
     build_bollinger_band_signal, build_book_field_signal, build_cond_signal, build_constant_signal,
-    build_ema_signal, build_expression_signal, build_hold_signal, build_invalid_signal,
-    build_linear_combination_signal, build_market_data_counter_signal, build_microprice_signal,
-    build_midpoint_signal, build_now_signal, build_passive_ofi_impulse_signal,
-    build_previous_packet_signal,
+    build_ema_signal, build_expression_signal, build_external_scalar_signal, build_hold_signal,
+    build_invalid_signal, build_linear_combination_signal, build_market_data_counter_signal,
+    build_microprice_signal, build_midpoint_signal, build_now_signal,
+    build_passive_ofi_impulse_signal, build_previous_packet_signal,
     build_price_for_notional_signal, build_price_for_resting_quantity_signal,
     build_price_for_size_signal, build_time_clock_signal, build_trade_attr_impulse_signal,
     build_trade_packet_accumulator_impulse_signal, build_tree_ensemble_signal,
@@ -72,6 +73,10 @@ pub trait Signal {
     }
 
     fn trade_update_subscriptions(&self) -> &[InstrumentId] {
+        &[]
+    }
+
+    fn scalar_update_subscriptions(&self) -> &[InstrumentId] {
         &[]
     }
 
@@ -126,6 +131,14 @@ pub trait Signal {
     }
 
     fn on_trade_update(&mut self, _ctx: &SignalContext, _event: &FeedTradeUpdate) -> SignalUpdate {
+        SignalUpdate::none()
+    }
+
+    fn on_scalar_update(
+        &mut self,
+        _ctx: &SignalContext,
+        _event: &FeedScalarUpdate,
+    ) -> SignalUpdate {
         SignalUpdate::none()
     }
 
@@ -212,6 +225,7 @@ impl SignalRegistry {
         registry.register("BookField", build_book_field_signal);
         registry.register("PassiveOFIImpulse", build_passive_ofi_impulse_signal);
         registry.register("BlockchainAttr", build_blockchain_attr_signal);
+        registry.register("ExternalScalar", build_external_scalar_signal);
         registry.register("TradeAttrImpulse", build_trade_attr_impulse_signal);
         registry.register(
             "TradePacketAccumulatorImpulse",
@@ -451,6 +465,21 @@ impl SignalGraph {
         #[cfg(feature = "profiling")]
         if let Some(start) = start {
             self.profile.record_trade_update(start.elapsed());
+        }
+        notifications
+    }
+
+    pub fn on_scalar_update(&mut self, event: &FeedScalarUpdate) -> Vec<SignalNotification> {
+        #[cfg(feature = "profiling")]
+        let start = self.profile.enabled().then(Instant::now);
+        let subscribers = event.feed.subscriptions().scalar_update_subscribers();
+        let notifications =
+            self.process_event_for(subscribers, SignalEventKind::Scalar, |signal, ctx| {
+                signal.on_scalar_update(ctx, event)
+            });
+        #[cfg(feature = "profiling")]
+        if let Some(start) = start {
+            self.profile.record_scalar_update(start.elapsed());
         }
         notifications
     }
@@ -1137,6 +1166,12 @@ impl SignalGraph {
                     .entry(instrument.clone())
                     .or_insert_with(FeedSubscriptions::new)
                     .subscribe_trade_updates(id.clone());
+            }
+            for instrument in signal.scalar_update_subscriptions() {
+                subscriptions
+                    .entry(instrument.clone())
+                    .or_insert_with(FeedSubscriptions::new)
+                    .subscribe_scalar_updates(id.clone());
             }
         }
         subscriptions
