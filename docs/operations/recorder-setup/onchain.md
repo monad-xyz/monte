@@ -48,3 +48,14 @@ Each file lists the venue's native IDs, and nothing else:
 `START_BLOCK` and `END_BLOCK` choose between following the chain and a
 bounded backfill: see the
 [supervision checklist](README.md#supervision-checklist).
+
+## Chain event stream
+
+Follow-mode on-chain recorders can opt into a push-based block and log stream
+with `ONCHAIN_EVENT_STREAM_URL` (`tcp://host:port`, bare `host:port`, or
+`unix:///path/to.sock`; empty opts out). When unset, recorders follow
+`monadNewHeads` and query JSON-RPC as before; bounded backfills ignore
+`ONCHAIN_EVENT_STREAM_URL`. See the
+[chain event stream specification](../../reference/market-data-spec/onchain-engine.md#chain-event-stream)
+for the `schema_version: 1` wire format, RPC gap fallback, and fail-fast
+behavior.

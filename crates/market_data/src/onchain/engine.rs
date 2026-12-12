@@ -685,7 +685,10 @@ impl<V: OnchainVenue> Engine<V> {
                 break;
             };
             let logs = blocks.remove(&number).unwrap_or_default();
-            let block = match block_ref_from_logs(number, &logs) {
+            let block = match source
+                .cached_block(number)
+                .or_else(|| block_ref_from_logs(number, &logs))
+            {
                 Some(block) => block,
                 None => source.block(number).await?,
             };

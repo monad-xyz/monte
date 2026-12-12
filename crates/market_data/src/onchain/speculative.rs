@@ -243,6 +243,28 @@ impl<V: OnchainVenue, S: LiveSink> Speculator<V, S> {
         }
     }
 
+    /// Handle an explicit notice that a proposed block was abandoned before
+    /// finalization. Drops it if still pending; if it was already applied to
+    /// the proposed channel's book, resyncs immediately from the engine's
+    /// finalized book on a new publisher session.
+    pub(crate) fn on_abandoned(&mut self, engine: &Engine<V>, number: u64, hash: &str) {
+        if let Some(competing) = self.pending.get_mut(&number) {
+            competing.retain(|seen| !seen.hash.eq_ignore_ascii_case(hash));
+            if competing.is_empty() {
+                self.pending.remove(&number);
+            }
+        }
+        let applied = self.book.as_ref().is_some_and(|book| {
+            book.chain
+                .iter()
+                .any(|entry| entry.number == number && entry.hash.eq_ignore_ascii_case(hash))
+        });
+        if applied {
+            let reason = format!("proposed block {number} ({hash}) was abandoned");
+            self.resync(engine, &reason);
+        }
+    }
+
     /// Apply a proposed block's logs, fetched under `generation`, and publish
     /// what they change. A block that no longer extends the book is dropped.
     pub(crate) fn apply_proposed(
