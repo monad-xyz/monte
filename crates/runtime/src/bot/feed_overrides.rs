@@ -34,10 +34,13 @@ impl FeedStaleAges {
     }
 
     /// Recovery threshold for a stale feed: [`FRESH_FEED_AGE_NS`], capped at
-    /// the feed's own stale limit so a feed configured below 2 s does not flap
-    /// between stale and fresh.
+    /// half the feed's own stale limit (at least 1 ns) so a feed configured
+    /// below 4 s keeps recovery hysteresis and does not flap between stale and
+    /// fresh.
     pub(super) fn fresh_limit_ns(&self, instrument: &InstrumentId) -> u64 {
-        FRESH_FEED_AGE_NS.min(self.stale_limit_ns(instrument))
+        FRESH_FEED_AGE_NS
+            .min(self.stale_limit_ns(instrument) / 2)
+            .max(1)
     }
 }
 
@@ -279,20 +282,22 @@ mod tests {
             .unwrap();
         assert!(runtime.runner.engine.market_data.feed_is_stale(&binance));
 
-        // Still stale at 1.0s (no flapping below FRESH_FEED_AGE_NS = 2s), fresh below 1.0s.
-        runtime
-            .on_market_data_packet(
-                packet("BINANCE.XAUTUSDTP", 1_000_000_000),
-                now,
-                ActionLifecycleTimestamps::default(),
-                None,
-            )
-            .unwrap();
-        assert!(runtime.runner.engine.market_data.feed_is_stale(&binance));
+        // Recovery hysteresis: still stale at 1.0s and 0.5s, fresh below 0.5s.
+        for still_stale_age in [1_000_000_000, 500_000_000] {
+            runtime
+                .on_market_data_packet(
+                    packet("BINANCE.XAUTUSDTP", still_stale_age),
+                    now,
+                    ActionLifecycleTimestamps::default(),
+                    None,
+                )
+                .unwrap();
+            assert!(runtime.runner.engine.market_data.feed_is_stale(&binance));
+        }
 
         runtime
             .on_market_data_packet(
-                packet("BINANCE.XAUTUSDTP", 999_999_999),
+                packet("BINANCE.XAUTUSDTP", 499_999_999),
                 now,
                 ActionLifecycleTimestamps::default(),
                 None,
@@ -382,5 +387,274 @@ mod tests {
             engine.market_data.feeds[&binance].best_ask().unwrap().quantity,
             10.0
         );
+    }
+
+    fn bbo_envelope(
+        instrument: &str,
+        session: &str,
+        seq: u64,
+        packet_ts: u64,
+        bid: f64,
+    ) -> ParsedEnvelope {
+        let (exchange, symbol) = instrument.split_once('.').unwrap();
+        let payload = serde_json::json!({
+            "exchange": exchange,
+            "instrument": symbol,
+            "channel": "bbo",
+            "publisher_session_id": session,
+            "publisher_sequence": seq,
+            "event_ts_ns": packet_ts,
+            "received_ts_ns": packet_ts,
+            "normalized_ts_ns": packet_ts,
+            "published_ts_ns": packet_ts,
+            "updates": [{
+                "type": "BookSnapshot",
+                "bids": [{"price": bid, "quantity": 5.0}],
+                "asks": [{"price": bid + 1.0, "quantity": 5.0}]
+            }]
+        })
+        .to_string();
+        parse_market_data_envelope(payload.as_bytes())
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn live_bot_drops_strictly_older_bbo_in_same_and_restarted_session() {
+        let config = runtime_with_feed_overrides(serde_json::json!({
+            "BINANCE.XAUTUSDTP": { "channel": "bbo" }
+        }));
+        let binance = InstrumentId::from("BINANCE.XAUTUSDTP");
+        let t = 1_000_000_000_000_u64;
+        let old_ts = t - 90_000_000_000;
+
+        let run_scenario = |deliver: &mut dyn FnMut(ParsedEnvelope, u64),
+                            inspect: &dyn Fn() -> (Option<f64>, bool, bool)| {
+            // Fresh quote seeds book at bid=100.
+            deliver(bbo_envelope("BINANCE.XAUTUSDTP", "s1", 0, t, 100.0), t);
+            let (bid, valid, stale) = inspect();
+            assert_eq!(bid, Some(100.0));
+            assert!(valid && !stale);
+
+            // Strictly older 90s-old quote in the same session is dropped without mutating book.
+            deliver(
+                bbo_envelope("BINANCE.XAUTUSDTP", "s1", 1, old_ts, 10.0),
+                t + 10_000_000,
+            );
+            let (bid, valid, stale) = inspect();
+            assert_eq!(bid, Some(100.0));
+            assert!(valid && !stale);
+
+            // Publisher session restart resets watermark; seq=0 and seq=1 advance book.
+            deliver(
+                bbo_envelope("BINANCE.XAUTUSDTP", "s2", 0, t + 1, 101.0),
+                t + 20_000_000,
+            );
+            assert_eq!(inspect().0, Some(101.0));
+
+            deliver(
+                bbo_envelope("BINANCE.XAUTUSDTP", "s2", 1, t + 2, 102.0),
+                t + 30_000_000,
+            );
+            assert_eq!(inspect().0, Some(102.0));
+
+            // Strictly older 90s-old quote in the restarted session is dropped.
+            deliver(
+                bbo_envelope("BINANCE.XAUTUSDTP", "s2", 2, old_ts, 10.0),
+                t + 40_000_000,
+            );
+            let (bid, valid, stale) = inspect();
+            assert_eq!(bid, Some(102.0));
+            assert!(valid && !stale);
+
+            // Distinct update sharing the latest timestamp is still applied.
+            deliver(
+                bbo_envelope("BINANCE.XAUTUSDTP", "s2", 3, t + 2, 103.0),
+                t + 50_000_000,
+            );
+            let (bid, valid, stale) = inspect();
+            assert_eq!(bid, Some(103.0));
+            assert!(valid && !stale);
+        };
+
+        // LiveRuntime path (covers live bot and --live-sim).
+        let (live_dir, live_sink) = dummy_sink();
+        let live_engine =
+            build_strategy_engine_with_prod_strategy_id(&config, &SignalRegistry::with_builtins(), 0)
+                .unwrap();
+        let live_runner = StrategyRunner::new(live_engine, DummyLiveVenue, live_sink);
+        let live_runtime = std::cell::RefCell::new(
+            LiveRuntime::new(live_runner, &config, Duration::from_secs(1)).unwrap(),
+        );
+        run_scenario(
+            &mut |env, recv| {
+                live_runtime.borrow_mut().on_envelope(env, recv).unwrap();
+            },
+            &|| {
+                let rt = live_runtime.borrow();
+                let md = &rt.runner.engine.market_data;
+                (
+                    md.feeds[&binance].best_bid().map(|l| l.price),
+                    md.feed_is_valid(&binance),
+                    md.feed_is_stale(&binance),
+                )
+            },
+        );
+        // Recorder book snapshots are never dropped by should_drop_out_of_order.
+        {
+            let rt = live_runtime.borrow();
+            let mut silence = FeedSilence::from_config(&config);
+            let fresh_env = bbo_envelope("BINANCE.XAUTUSDTP", "s2", 1, t + 2, 102.0);
+            silence.heard_envelope(&rt.runner.engine.market_data, &fresh_env, t + 30_000_000);
+            let older_recorder_snap = MarketDataPacket::single(
+                monte_engine::MarketDataUpdate::recorder_book_snapshot(BookSnapshot::new(
+                    old_ts,
+                    binance.clone(),
+                    vec![FeedBookLevel::aggregate(99.0, 5.0)],
+                    vec![FeedBookLevel::aggregate(100.0, 5.0)],
+                )),
+            );
+            let mut env = bbo_envelope("BINANCE.XAUTUSDTP", "s2", 2, old_ts, 99.0);
+            env.packet = Some(older_recorder_snap.clone());
+            silence.heard_envelope(&rt.runner.engine.market_data, &env, t + 60_000_000);
+            assert!(silence.should_drop_out_of_order(&older_recorder_snap).is_none());
+        }
+        drop(live_runtime);
+        let _ = fs::remove_dir_all(&live_dir);
+
+        // ShadowRuntime path (shadow-live).
+        let (shadow_dir, shadow_sink) = dummy_sink();
+        let shadow_runtime = std::cell::RefCell::new(
+            ShadowRuntime::from_config(&config, shadow_sink, 0).unwrap(),
+        );
+        run_scenario(
+            &mut |env, recv| {
+                shadow_runtime.borrow_mut().on_envelope(env, recv).unwrap();
+            },
+            &|| {
+                let rt = shadow_runtime.borrow();
+                let md = &rt.runner.engine.market_data;
+                (
+                    md.feeds[&binance].best_bid().map(|l| l.price),
+                    md.feed_is_valid(&binance),
+                    md.feed_is_stale(&binance),
+                )
+            },
+        );
+        drop(shadow_runtime);
+        let _ = fs::remove_dir_all(&shadow_dir);
+    }
+
+    #[test]
+    fn stale_age_seconds_override_uses_half_hysteresis_and_default_silence_fallback() {
+        let mut raw: Value = serde_json::from_str(runtime_config_json()).unwrap();
+        raw["feed_overrides"] = serde_json::json!({
+            "BINANCE.XAUTUSDTP": { "stale_age_seconds": 1.0 },
+            "OKX.XAUUSDTP": { "stale_age_seconds": 1.0 },
+            "KURU2.XAUT0USDC": { "stale_age_seconds": 2.0 }
+        });
+        raw["max_feed_silence_seconds"] = serde_json::json!({
+            "OKX.XAUUSDTP": 5.0
+        });
+        let config = RuntimeConfig::from_json(&raw.to_string()).unwrap();
+
+        let binance = InstrumentId::from("BINANCE.XAUTUSDTP");
+        let okx = InstrumentId::from("OKX.XAUUSDTP");
+        let kuru2 = InstrumentId::from("KURU2.XAUT0USDC");
+
+        // Half-hysteresis recovery threshold: 1s stale -> 0.5s recovery; default 30s -> 2s recovery.
+        let stale_ages = FeedStaleAges::from_config(&config);
+        assert_eq!(stale_ages.stale_limit_ns(&binance), 1_000_000_000);
+        assert_eq!(stale_ages.fresh_limit_ns(&binance), 500_000_000);
+        assert_eq!(stale_ages.stale_limit_ns(&kuru2), 2_000_000_000);
+        assert_eq!(stale_ages.fresh_limit_ns(&kuru2), 1_000_000_000);
+        assert_eq!(
+            FeedStaleAges::default().fresh_limit_ns(&binance),
+            FRESH_FEED_AGE_NS
+        );
+
+        // Silence fallback derives from stale_age_seconds when max_feed_silence_seconds is unset;
+        // explicit max_feed_silence_seconds always takes precedence.
+        let silence = FeedSilence::from_config(&config);
+        assert_eq!(silence.limit_ns(&binance), 1_000_000_000);
+        assert_eq!(silence.limit_ns(&okx), 5_000_000_000);
+        assert_eq!(silence.limit_ns(&kuru2), 62_000_000_000);
+
+        let default_config = RuntimeConfig::from_json(runtime_config_json()).unwrap();
+        let default_silence = FeedSilence::from_config(&default_config);
+        assert_eq!(default_silence.limit_ns(&binance), 30_000_000_000);
+        assert_eq!(default_silence.limit_ns(&kuru2), 90_000_000_000);
+
+        // Drive LiveRuntime end-to-end for arriving-data hysteresis and silence fallback.
+        let engine =
+            build_strategy_engine_with_prod_strategy_id(&config, &SignalRegistry::with_builtins(), 0)
+                .unwrap();
+        let (temp_dir, sink) = dummy_sink();
+        let runner = StrategyRunner::new(engine, DummyLiveVenue, sink);
+        let mut runtime = LiveRuntime::new(runner, &config, Duration::from_secs(1)).unwrap();
+
+        let t0 = 1_000_000_000_000_u64;
+        runtime
+            .on_envelope(bbo_envelope("BINANCE.XAUTUSDTP", "s1", 0, t0, 100.0), t0)
+            .unwrap();
+        runtime
+            .on_envelope(bbo_envelope("OKX.XAUUSDTP", "s1", 0, t0, 100.0), t0)
+            .unwrap();
+        assert!(!runtime.runner.engine.market_data.feed_is_stale(&binance));
+        assert!(!runtime.runner.engine.market_data.feed_is_stale(&okx));
+
+        // Arriving packet aged > 1.0s marks Binance stale.
+        let t1 = t0 + 2_000_000_000;
+        runtime
+            .on_envelope(
+                bbo_envelope("BINANCE.XAUTUSDTP", "s1", 1, t1 - 1_000_000_001, 101.0),
+                t1,
+            )
+            .unwrap();
+        assert!(runtime.runner.engine.market_data.feed_is_stale(&binance));
+
+        // Arriving packet aged exactly 0.5s keeps Binance stale (half-hysteresis).
+        let t2 = t1 + 1_000_000_000;
+        runtime
+            .on_envelope(
+                bbo_envelope("BINANCE.XAUTUSDTP", "s1", 2, t2 - 500_000_000, 102.0),
+                t2,
+            )
+            .unwrap();
+        assert!(runtime.runner.engine.market_data.feed_is_stale(&binance));
+
+        // Arriving packet aged < 0.5s recovers Binance; refresh OKX at t3 too so
+        // both start their silence windows together.
+        let t3 = t2 + 1_000_000_000;
+        runtime
+            .on_envelope(
+                bbo_envelope("BINANCE.XAUTUSDTP", "s1", 3, t3 - 499_999_999, 103.0),
+                t3,
+            )
+            .unwrap();
+        runtime
+            .on_envelope(bbo_envelope("OKX.XAUUSDTP", "s1", 1, t3, 103.0), t3)
+            .unwrap();
+        assert!(!runtime.runner.engine.market_data.feed_is_stale(&binance));
+        assert!(!runtime.runner.engine.market_data.feed_is_stale(&okx));
+
+        // Silence fallback: Binance (1.0s) is fresh at +1.0s and stale at +1.0s + 1ns,
+        // while OKX (explicit max_feed_silence_seconds = 5.0s) remains fresh until t3 + 5.0s + 1ns.
+        runtime.on_timed_event(t3 + 1_000_000_000).unwrap();
+        assert!(!runtime.runner.engine.market_data.feed_is_stale(&binance));
+        assert!(!runtime.runner.engine.market_data.feed_is_stale(&okx));
+
+        runtime.on_timed_event(t3 + 1_000_000_001).unwrap();
+        assert!(runtime.runner.engine.market_data.feed_is_stale(&binance));
+        assert!(!runtime.runner.engine.market_data.feed_is_stale(&okx));
+
+        runtime.on_timed_event(t3 + 5_000_000_000).unwrap();
+        assert!(!runtime.runner.engine.market_data.feed_is_stale(&okx));
+
+        runtime.on_timed_event(t3 + 5_000_000_001).unwrap();
+        assert!(runtime.runner.engine.market_data.feed_is_stale(&okx));
+
+        drop(runtime);
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

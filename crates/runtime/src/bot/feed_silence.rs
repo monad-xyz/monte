@@ -24,21 +24,37 @@
 //!
 //! See docs/architecture/feed-validity.md.
 use super::*;
+use monte_engine::MarketDataUpdate;
+
+/// Interval between an on-chain recorder's periodic full-book snapshots.
+const ONCHAIN_MINUTE_SNAPSHOT_INTERVAL_NS: u64 = 60_000_000_000;
 
 /// How long an off-chain venue's feed may go without an envelope.
 const OFFCHAIN_FEED_SILENCE_LIMIT_NS: u64 = STALE_FEED_AGE_NS;
 
 /// How long an on-chain feed may go without an envelope: the minute between
 /// its recorder's book snapshots, plus `STALE_FEED_AGE_NS`.
-const ONCHAIN_FEED_SILENCE_LIMIT_NS: u64 = 60_000_000_000 + STALE_FEED_AGE_NS;
+const ONCHAIN_FEED_SILENCE_LIMIT_NS: u64 = ONCHAIN_MINUTE_SNAPSHOT_INTERVAL_NS + STALE_FEED_AGE_NS;
+
+/// How an off-chain envelope's packet timestamp compared to the highest
+/// timestamp seen so far in the current publisher session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PacketTimeOrder {
+    New,
+    RepeatedTimestamp,
+    StrictlyOlder,
+}
 
 /// When each of the strategy's feeds was last heard from, by this process's
 /// clock.
 #[derive(Debug, Default)]
 pub(super) struct FeedSilence {
-    /// Per-run limits from `max_feed_silence_seconds`, in nanoseconds.
+    /// Per-run limits from `max_feed_silence_seconds` (falling back to
+    /// `feed_overrides.<instrument>.stale_age_seconds` when unset), in
+    /// nanoseconds.
     limits_ns: BTreeMap<InstrumentId, u64>,
     feeds: BTreeMap<InstrumentId, HeardFeed>,
+    out_of_order_drops: BTreeMap<InstrumentId, u64>,
 }
 
 #[derive(Debug)]
@@ -51,9 +67,9 @@ struct HeardFeed {
     /// only), so a synthetic minute book image repeating the last venue book
     /// update's receive time does not reset `last_heard_ns` or clear `silent`.
     last_packet_ts_ns: Option<u64>,
-    /// Whether the most recent envelope for this feed carried new data (false
-    /// for a repeated/older off-chain timestamp in the same session).
-    last_envelope_was_new: bool,
+    /// How the most recent envelope's timestamp compared to `last_packet_ts_ns`
+    /// in the current session.
+    last_packet_order: PacketTimeOrder,
     limit_ns: u64,
     /// Whether the feed has outlasted its limit since it was last heard from,
     /// so it is reported once rather than on every check.
@@ -62,13 +78,27 @@ struct HeardFeed {
 
 impl FeedSilence {
     pub(super) fn from_config(config: &RuntimeConfig) -> Self {
+        let mut limits_ns: BTreeMap<InstrumentId, u64> = config
+            .feed_overrides
+            .iter()
+            .filter_map(|(instrument, override_cfg)| {
+                let seconds = override_cfg.stale_age_seconds?;
+                let stale_ns = ((seconds * 1e9).round() as u64).max(1);
+                let limit_ns = if SourceExchange::from_instrument(instrument).is_onchain() {
+                    ONCHAIN_MINUTE_SNAPSHOT_INTERVAL_NS.saturating_add(stale_ns)
+                } else {
+                    stale_ns
+                };
+                Some((instrument.clone(), limit_ns))
+            })
+            .collect();
+        for (instrument, seconds) in &config.max_feed_silence_seconds {
+            limits_ns.insert(instrument.clone(), (seconds * 1e9) as u64);
+        }
         Self {
-            limits_ns: config
-                .max_feed_silence_seconds
-                .iter()
-                .map(|(instrument, seconds)| (instrument.clone(), (seconds * 1e9) as u64))
-                .collect(),
+            limits_ns,
             feeds: BTreeMap::new(),
+            out_of_order_drops: BTreeMap::new(),
         }
     }
 
@@ -89,7 +119,45 @@ impl FeedSilence {
     pub(super) fn last_envelope_was_new(&self, instrument: &InstrumentId) -> bool {
         self.feeds
             .get(instrument)
-            .is_none_or(|feed| feed.last_envelope_was_new)
+            .is_none_or(|feed| feed.last_packet_order == PacketTimeOrder::New)
+    }
+
+    /// Drop strictly older off-chain non-snapshot packets before they can
+    /// overwrite the book with stale quotes. Returns `Some(maybe_warning)` when
+    /// `packet` must be dropped, with a power-of-two rate-limited warning.
+    pub(super) fn should_drop_out_of_order(
+        &mut self,
+        packet: &MarketDataPacket,
+    ) -> Option<Option<String>> {
+        let instrument = packet.instrument();
+        let prev_ts_ns = {
+            let feed = self.feeds.get(instrument)?;
+            if feed.last_packet_order != PacketTimeOrder::StrictlyOlder {
+                return None;
+            }
+            feed.last_packet_ts_ns.unwrap_or_default()
+        };
+        if packet
+            .updates()
+            .iter()
+            .all(MarketDataUpdate::is_recorder_book_snapshot)
+        {
+            return None;
+        }
+        let count = self
+            .out_of_order_drops
+            .entry(instrument.clone())
+            .or_default();
+        *count += 1;
+        let count = *count;
+        let message = count.is_power_of_two().then(|| {
+            format!(
+                "feed {instrument} dropped out-of-order off-chain packet \
+                 (packet_ts_ns={} < last_packet_ts_ns={prev_ts_ns}, {count} dropped so far)",
+                packet.timestamp(),
+            )
+        });
+        Some(message)
     }
 
     /// An envelope for `instrument` arrived at `now_ns`. For an off-chain
@@ -120,13 +188,17 @@ impl FeedSilence {
                 feed.last_packet_ts_ns = None;
             }
             if let Some(ts) = packet_ts_ns {
-                if feed.last_packet_ts_ns.is_some_and(|prev| ts <= prev) {
-                    feed.last_envelope_was_new = false;
+                if feed.last_packet_ts_ns.is_some_and(|prev| ts < prev) {
+                    feed.last_packet_order = PacketTimeOrder::StrictlyOlder;
+                    return;
+                }
+                if feed.last_packet_ts_ns.is_some_and(|prev| ts == prev) {
+                    feed.last_packet_order = PacketTimeOrder::RepeatedTimestamp;
                     return;
                 }
                 feed.last_packet_ts_ns = Some(ts);
             }
-            feed.last_envelope_was_new = true;
+            feed.last_packet_order = PacketTimeOrder::New;
             feed.last_heard_ns = now_ns;
             feed.silent = false;
             return;
@@ -143,7 +215,7 @@ impl FeedSilence {
                 last_heard_ns: initial_heard_ns,
                 session: session.map(str::to_owned),
                 last_packet_ts_ns: packet_ts_ns,
-                last_envelope_was_new: true,
+                last_packet_order: PacketTimeOrder::New,
                 limit_ns,
                 silent: false,
             },
@@ -167,7 +239,8 @@ impl FeedSilence {
     /// envelope by `now_ns`. Returns a hold for each one this newly made
     /// stale; a feed already stale from late data is left as it is. Nothing
     /// here releases a feed: like one marked stale by late data, it is fresh
-    /// again once data arrives under `FRESH_FEED_AGE_NS` old.
+    /// again once data arrives under its recovery threshold (`FRESH_FEED_AGE_NS`
+    /// by default, or half its `stale_age_seconds` override when tighter).
     pub(super) fn hold_silent(
         &mut self,
         market_data: &mut MarketDataEngine,

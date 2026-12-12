@@ -1059,6 +1059,13 @@ impl ShadowRuntime {
         // The packet's `now_ns`, cycles, feed checks and logs all read this
         // one time, not the recorder's clock the packet carries.
         let now = self.runner.engine.market_data.set_live_now_ns(received_ns);
+        if let Some(log_msg) = self.feed_silence.should_drop_out_of_order(&packet) {
+            if let Some(message) = log_msg {
+                eprintln!("shadow-live {message}");
+                self.strategy_log.warn(now, message);
+            }
+            return Ok(cycles);
+        }
         // Skip age checks on unexpected snapshots or repeated off-chain timestamps (minute images).
         let skip_age = !self.feed_silence.last_envelope_was_new(packet.instrument())
             || is_unexpected_snapshot(&packet, &self.runner.engine.market_data);
@@ -1492,7 +1499,7 @@ impl FeedAgeChange {
 /// behind hands the recorder old blocks, which it receives, and stamps, late.
 /// A recorder that has fallen behind delivers old data and goes stale here,
 /// and stays stale until it has caught up to within `FRESH_FEED_AGE_NS` (or
-/// the feed's own stale limit when tighter); one that sends nothing at all
+/// half the feed's own stale limit when tighter); one that sends nothing at all
 /// goes stale on the wall clock instead (see [`FeedSilence`]) and recovers
 /// here the same way. See docs/architecture/feed-validity.md.
 #[cfg(test)]

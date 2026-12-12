@@ -116,7 +116,7 @@ must not contain `strategy` or `strategy_path`.
 | `seeding_mode` | Override how the feed becomes valid: `default` (venue default), `immediate` (seed on the first book update or non-empty book snapshot), or `wait_for_snapshot` (require a non-empty book snapshot). |
 | `trades_lead_the_book` | Boolean overriding `SourceExchange::trades_lead_the_book` for this instrument. |
 | `caps_book_depth` | Boolean overriding `SourceExchange::caps_book_depth` (whether `max_book_depth_bps` trimming applies to this instrument). |
-| `stale_age_seconds` | Finite positive number of seconds (at most `86400`) overriding the live arriving-data staleness limit (`30` s by default). If lower than the 2 s recovery threshold, recovery uses the same tighter threshold. Silence timeouts remain controlled by `max_feed_silence_seconds`. |
+| `stale_age_seconds` | Finite positive number of seconds (at most `86400`) overriding the live arriving-data staleness limit (`30` s by default). Recovery requires arriving data younger than `min(2 s, stale_age_seconds / 2)`. When `max_feed_silence_seconds` does not explicitly set this instrument, its silence timeout also derives from `stale_age_seconds` (`stale_age_seconds` off-chain, `60 s + stale_age_seconds` on-chain); an explicit `max_feed_silence_seconds` entry takes precedence. |
 
 Every venue type also takes `private_key_env`, the environment variable its
 signing key is read from (default `STRATEGY_PRIVATE_KEY`), except `Okx`,
