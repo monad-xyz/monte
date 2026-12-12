@@ -187,6 +187,7 @@ impl SignalSink for RuntimeSignalSink {
 }
 
 struct LatestNatsPayload {
+    sequence: u64,
     subject: String,
     payload: Vec<u8>,
 }
@@ -194,6 +195,7 @@ struct LatestNatsPayload {
 enum NatsCommand {
     Publish {
         key: OutputKey,
+        sequence: u64,
         subject: String,
         payload: Vec<u8>,
     },
@@ -262,6 +264,7 @@ impl SignalSink for NatsSignalSink {
         let key = (envelope.group.clone(), envelope.name.clone());
         match sender.try_send(NatsCommand::Publish {
             key,
+            sequence: envelope.sequence,
             subject,
             payload,
         }) {
@@ -309,7 +312,9 @@ fn try_reconnect_and_resync_nats(
     match NatsClient::connect(nats_addr, "monte-signal-runner-pub", &[]) {
         Ok(mut connected) => {
             if *needs_resync {
-                for entry in latest_by_output.values() {
+                let mut entries: Vec<&LatestNatsPayload> = latest_by_output.values().collect();
+                entries.sort_by_key(|entry| entry.sequence);
+                for entry in entries {
                     if let Err(error) = connected.publish(&entry.subject, &entry.payload) {
                         eprintln!("signal runner NATS sink resync publish failed: {error:#}");
                         *next_reconnect = Instant::now() + *reconnect_delay;
@@ -409,12 +414,14 @@ fn nats_sink_loop(
             }
             NatsCommand::Publish {
                 key,
+                sequence,
                 subject,
                 payload,
             } => {
                 latest_by_output.insert(
                     key,
                     LatestNatsPayload {
+                        sequence,
                         subject: subject.clone(),
                         payload: payload.clone(),
                     },
@@ -544,15 +551,24 @@ impl StreamEndpoint {
     }
 }
 
+struct LatestStreamLine {
+    sequence: u64,
+    line: Vec<u8>,
+}
+
 enum StreamCommand {
-    Line { key: OutputKey, line: Vec<u8> },
+    Line {
+        key: OutputKey,
+        sequence: u64,
+        line: Vec<u8>,
+    },
     Flush(SyncSender<()>),
 }
 
 /// Non-blocking newline-delimited JSON sink for TCP and Unix domain sockets.
 /// Reconnects automatically on peer disconnects without blocking or panicking
-/// the market-data loop, replaying the latest envelope per output after
-/// reconnect.
+/// the market-data loop, replaying the latest envelope per output in ascending
+/// sequence order after reconnect.
 pub struct LineStreamSignalSink {
     label: String,
     sender: Option<SyncSender<StreamCommand>>,
@@ -609,7 +625,11 @@ impl SignalSink for LineStreamSignalSink {
         };
         line.push(b'\n');
         let key = (envelope.group.clone(), envelope.name.clone());
-        match sender.try_send(StreamCommand::Line { key, line }) {
+        match sender.try_send(StreamCommand::Line {
+            key,
+            sequence: envelope.sequence,
+            line,
+        }) {
             Ok(()) => true,
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 record_drop(&self.dropped, &self.label);
@@ -647,7 +667,7 @@ fn try_reconnect_and_resync_stream(
     endpoint: &StreamEndpoint,
     label: &str,
     writer: &mut Option<StreamConn>,
-    latest_by_output: &BTreeMap<OutputKey, Vec<u8>>,
+    latest_by_output: &BTreeMap<OutputKey, LatestStreamLine>,
     needs_resync: &mut bool,
     reconnect_delay: &mut Duration,
     next_reconnect: &mut Instant,
@@ -655,8 +675,10 @@ fn try_reconnect_and_resync_stream(
     match endpoint.connect() {
         Ok(mut connected) => {
             if *needs_resync {
-                for line in latest_by_output.values() {
-                    if let Err(error) = connected.write_and_flush(line) {
+                let mut entries: Vec<&LatestStreamLine> = latest_by_output.values().collect();
+                entries.sort_by_key(|entry| entry.sequence);
+                for entry in entries {
+                    if let Err(error) = connected.write_and_flush(&entry.line) {
                         eprintln!("signal runner {label} resync write failed: {error}");
                         *next_reconnect = Instant::now() + *reconnect_delay;
                         *reconnect_delay = (*reconnect_delay * 2).min(RECONNECT_MAX_DELAY);
@@ -685,7 +707,7 @@ fn stream_sink_loop(
     dropped: Arc<AtomicU64>,
 ) {
     let label = endpoint.label();
-    let mut latest_by_output: BTreeMap<OutputKey, Vec<u8>> = BTreeMap::new();
+    let mut latest_by_output: BTreeMap<OutputKey, LatestStreamLine> = BTreeMap::new();
     let mut needs_resync = writer.is_none();
     let mut reconnect_delay = RECONNECT_INITIAL_DELAY;
     let mut next_reconnect = Instant::now();
@@ -758,8 +780,18 @@ fn stream_sink_loop(
                 }
                 let _ = ack.try_send(());
             }
-            StreamCommand::Line { key, line } => {
-                latest_by_output.insert(key, line.clone());
+            StreamCommand::Line {
+                key,
+                sequence,
+                line,
+            } => {
+                latest_by_output.insert(
+                    key,
+                    LatestStreamLine {
+                        sequence,
+                        line: line.clone(),
+                    },
+                );
                 if writer.as_ref().is_some_and(StreamConn::peer_closed) {
                     eprintln!("signal runner {label} peer disconnected");
                     writer = None;

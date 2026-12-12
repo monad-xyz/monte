@@ -17,6 +17,7 @@ and [Strategy Simulation](../core-workflow/build-a-strategy.md).
 - [CLI Reference](#cli-reference)
 - [Output Sinks](#output-sinks)
 - [Output Envelope Format](#output-envelope-format)
+  - [Reconnect And Consumer Contract](#reconnect-and-consumer-contract)
 - [Evaluation, Throttling, And Validity Semantics](#evaluation-throttling-and-validity-semantics)
 - [Extension Repo Usage](#extension-repo-usage)
 
@@ -174,9 +175,9 @@ output before exiting.
 
 | `sink.type` | Fields | Wire framing | Backpressure & reconnect |
 | --- | --- | --- | --- |
-| `"nats"` | `subject_prefix` (optional, default `"signal"`) | One UTF-8 JSON envelope published on `<prefix>.<group>.<name>`. | Dedicated background publisher thread with bounded queue; answers server pings, logs permission denials on powers of two, reconnects with backoff even during market silence, and replays the latest envelope per output after reconnect. Synchronous drops do not advance runner publish state, so the next cycle retries. |
-| `"tcp"` | `addr` (`host:port`) | Newline-delimited JSON (`\n`) written with `TCP_NODELAY`. | Dedicated background writer thread with bounded queue, write timeout, and peer-disconnect detection; reconnects with backoff even during silence and replays the latest envelope per output (including `valid: false`) after reconnect. |
-| `"unix"` | `path` (Unix platforms only) | Newline-delimited JSON (`\n`) over a `UnixStream`. | Same non-blocking background writer, reconnect, and current-state replay behavior as `tcp`. |
+| `"nats"` | `subject_prefix` (optional, default `"signal"`) | One UTF-8 JSON envelope published on `<prefix>.<group>.<name>`. | Dedicated background publisher thread with bounded queue; answers server pings, logs permission denials on powers of two, reconnects with backoff even during market silence, and replays the latest envelope per output in strictly ascending `sequence` order after reconnect. Synchronous drops do not advance runner publish state and schedule a bounded retry even during market silence. |
+| `"tcp"` | `addr` (`host:port`) | Newline-delimited JSON (`\n`) written with `TCP_NODELAY`. | Dedicated background writer thread with bounded queue, write timeout, and peer-disconnect detection; reconnects with backoff even during silence and replays the latest envelope per output (including `valid: false`) in strictly ascending `sequence` order after reconnect. |
+| `"unix"` | `path` (Unix platforms only) | Newline-delimited JSON (`\n`) over a `UnixStream`. | Same non-blocking background writer, reconnect, and ascending-sequence current-state replay behavior as `tcp`. |
 | `"stdout"` | *(none)* | Newline-delimited JSON (`\n`) flushed per envelope to `stdout`. | Handles `BrokenPipe` cleanly without panicking; operational logs go to `stderr`. |
 
 ## Output Envelope Format
@@ -201,8 +202,8 @@ Every emitted update is serialized as a JSON object with `schema_version: 1`:
 
 - `session_id`: unique per-runner session identifier generated at startup so
   downstream consumers can detect runner restarts.
-- `sequence`: strictly monotonic per-runner sequence number starting at `1`
-  across accepted emissions so consumers can detect in-transit drops.
+- `sequence`: strictly increasing per `session_id` starting at `1` across
+  emitted envelopes so consumers can order updates and detect in-transit drops.
 - `value`: JSON number (`SignalValue::Number` / `SignalValue::Integer`), JSON
   string (`SignalValue::Text`), or `null` when `valid` is `false`.
 - `valid`: `true` only when the Signal's own `is_valid` is `true`, its numeric
@@ -215,13 +216,24 @@ Every emitted update is serialized as a JSON object with `schema_version: 1`:
 - `published_ts_ns`: local wall timestamp when the output envelope was stamped
   for emission (`>= received_ts_ns`).
 
+### Reconnect And Consumer Contract
+
+- `sequence` is strictly increasing per `session_id` across emitted envelopes.
+- On reconnect, the sink replays the latest known state per output in strictly
+  ascending `sequence` order (including `valid: false` invalidations).
+- Consumers should track high-water marks per `(session_id, group, name)` —
+  ignoring envelopes with `sequence <= last_seen` so stateful snapshots are
+  idempotent and one-shot impulse Signals are not re-triggered on reconnect —
+  and enforce an independent receiver-side staleness TTL.
+
 ## Evaluation, Throttling, And Validity Semantics
 
 1. **End-of-Packet (EOP) emission:** After every update in a `MarketDataPacket`
    is applied and `on_before_end_of_packet` settles — and **before**
    `on_after_packet` clears impulse Signals — all outputs are evaluated.
 2. **Health maintenance and `TimeClock` callbacks:** Due Feed health maintenance
-   (expired gap-hold releases, silence checks, and trailing throttled publishes)
+   (expired gap-hold releases, silence checks, trailing throttled publishes,
+   and bounded retries for synchronously rejected sink emissions)
    runs immediately without waiting for queued NATS packets to drain, applying
    both gap-hold releases and silence holds before evaluating outputs once.
    `TimeClock` callbacks prefer draining buffered packets first (up to a bounded

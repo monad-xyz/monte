@@ -16,6 +16,9 @@ use monte_market_data::live_publish::new_publisher_session_id;
 use monte_signals::{SignalGraph, SignalNotification, SignalRegistry};
 use std::collections::{BTreeMap, BTreeSet};
 
+const REJECTED_EMIT_INITIAL_RETRY_NS: u64 = 50_000_000;
+const REJECTED_EMIT_MAX_RETRY_NS: u64 = 1_000_000_000;
+
 /// Execution-free live signal evaluation engine driving a [`MarketDataEngine`],
 /// [`VenueEventLoop`], feed-validity tracking, and per-output throttling /
 /// deadband / validity-transition emission.
@@ -47,6 +50,8 @@ struct OutputBinding {
     last_published: Option<PublishedOutput>,
     pending_publish_at_ns: Option<u64>,
     pending_event_ts_ns: Option<u64>,
+    pending_valid: Option<bool>,
+    retry_backoff_ns: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -123,6 +128,8 @@ impl SignalRunner {
                 last_published: None,
                 pending_publish_at_ns: None,
                 pending_event_ts_ns: None,
+                pending_valid: None,
+                retry_backoff_ns: 0,
             });
         }
 
@@ -204,7 +211,8 @@ impl SignalRunner {
     }
 
     /// Earliest timestamp (ns) when feed health maintenance (gap-hold expiry,
-    /// feed silence check, or trailing throttled publish) next comes due.
+    /// feed silence check, trailing throttled publish, or rejected-emit retry)
+    /// next comes due.
     pub fn next_health_event_ns(&self) -> Option<Timestamp> {
         earliest_ns([
             self.feed_health.next_hold_expiry_ns(),
@@ -219,7 +227,8 @@ impl SignalRunner {
     }
 
     /// Earliest timestamp (ns) when a scheduled `TimeClock`, gap-hold release,
-    /// feed-silence check, or trailing throttled publish next comes due.
+    /// feed-silence check, trailing throttled publish, or rejected-emit retry
+    /// next comes due.
     pub fn next_timed_event_ns(&self) -> Option<Timestamp> {
         earliest_ns([self.next_health_event_ns(), self.next_clock_event_ns()])
     }
@@ -477,6 +486,8 @@ impl SignalRunnerCore {
             else {
                 output.pending_publish_at_ns = None;
                 output.pending_event_ts_ns = None;
+                output.pending_valid = None;
+                output.retry_backoff_ns = 0;
                 continue;
             };
             let feeds_valid = output
@@ -533,25 +544,30 @@ impl SignalRunnerCore {
             if !should_publish {
                 if let Some(due_ns) = throttled_due_ns {
                     output.pending_publish_at_ns = Some(due_ns);
+                    output.retry_backoff_ns = 0;
+                    output.pending_valid = Some(effective_valid);
                     if signal_dirty || output.pending_event_ts_ns.is_none() {
                         output.pending_event_ts_ns = Some(event_ts_ns);
                     }
                 } else {
                     output.pending_publish_at_ns = None;
                     output.pending_event_ts_ns = None;
+                    output.pending_valid = None;
+                    output.retry_backoff_ns = 0;
                 }
                 continue;
             }
 
-            let emitted_event_ts_ns = if !signal_dirty
-                && output
-                    .pending_publish_at_ns
-                    .is_some_and(|due| received_ts_ns >= due)
-                && output
-                    .last_published
-                    .as_ref()
-                    .is_some_and(|prev| prev.valid == effective_valid)
-            {
+            let preserve_pending_event_ts = !signal_dirty
+                && ((output.retry_backoff_ns > 0 && output.pending_valid == Some(effective_valid))
+                    || (output
+                        .pending_publish_at_ns
+                        .is_some_and(|due| received_ts_ns >= due)
+                        && output
+                            .last_published
+                            .as_ref()
+                            .is_some_and(|prev| prev.valid == effective_valid)));
+            let emitted_event_ts_ns = if preserve_pending_event_ts {
                 output.pending_event_ts_ns.unwrap_or(event_ts_ns)
             } else {
                 event_ts_ns
@@ -570,8 +586,6 @@ impl SignalRunnerCore {
                 received_ts_ns,
                 published_ts_ns,
             };
-            output.pending_publish_at_ns = None;
-            output.pending_event_ts_ns = None;
             if sink.emit(&envelope) {
                 self.next_sequence = self.next_sequence.saturating_add(1);
                 output.last_published = Some(PublishedOutput {
@@ -579,7 +593,24 @@ impl SignalRunnerCore {
                     value: effective_value,
                     clock_ns: received_ts_ns,
                 });
+                output.pending_publish_at_ns = None;
+                output.pending_event_ts_ns = None;
+                output.pending_valid = None;
+                output.retry_backoff_ns = 0;
                 emitted += 1;
+            } else {
+                let delay_ns = if output.retry_backoff_ns == 0 {
+                    REJECTED_EMIT_INITIAL_RETRY_NS
+                } else {
+                    output
+                        .retry_backoff_ns
+                        .saturating_mul(2)
+                        .min(REJECTED_EMIT_MAX_RETRY_NS)
+                };
+                output.retry_backoff_ns = delay_ns;
+                output.pending_publish_at_ns = Some(received_ts_ns.saturating_add(delay_ns));
+                output.pending_event_ts_ns = Some(emitted_event_ts_ns);
+                output.pending_valid = Some(effective_valid);
             }
         }
         emitted

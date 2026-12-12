@@ -55,7 +55,14 @@ fn make_envelope_meta(instrument: &str, ts_ns: u64, seq: u64, session: &str) -> 
         .meta
 }
 
-fn snapshot_envelope(instrument: &str, ts_ns: u64, seq: u64, bid: f64, ask: f64) -> ParsedEnvelope {
+fn snapshot_envelope_in_session(
+    instrument: &str,
+    ts_ns: u64,
+    seq: u64,
+    session: &str,
+    bid: f64,
+    ask: f64,
+) -> ParsedEnvelope {
     let packet = MarketDataPacket::new(vec![MarketDataUpdate::book_snapshot(BookSnapshot::new(
         ts_ns,
         InstrumentId::from(instrument),
@@ -63,9 +70,13 @@ fn snapshot_envelope(instrument: &str, ts_ns: u64, seq: u64, bid: f64, ask: f64)
         vec![FeedBookLevel::aggregate(ask, 10.0)],
     ))]);
     ParsedEnvelope {
-        meta: make_envelope_meta(instrument, ts_ns, seq, "sess-1"),
+        meta: make_envelope_meta(instrument, ts_ns, seq, session),
         packet: Some(packet),
     }
+}
+
+fn snapshot_envelope(instrument: &str, ts_ns: u64, seq: u64, bid: f64, ask: f64) -> ParsedEnvelope {
+    snapshot_envelope_in_session(instrument, ts_ns, seq, "sess-1", bid, ask)
 }
 
 fn empty_envelope(instrument: &str, ts_ns: u64, seq: u64) -> ParsedEnvelope {
@@ -1239,16 +1250,26 @@ fn tcp_sink_reconnects_cleanly_after_peer_disconnect() {
         reader.read_line(&mut line1).expect("read first line");
         drop(reader);
 
-        // Second connection: read reconnected line.
+        // Second connection: read until a post-reconnect live update arrives
+        // (the first line on reconnect may be the resync replay of value 1.0).
         let (second, _) = listener.accept().expect("accept reconnect");
         let _ = second.set_read_timeout(Some(Duration::from_secs(5)));
         let mut reader = BufReader::new(second);
-        let mut line2 = String::new();
-        reader.read_line(&mut line2).expect("read reconnected line");
-        (
-            serde_json::from_str::<Value>(&line1).unwrap(),
-            serde_json::from_str::<Value>(&line2).unwrap(),
-        )
+        let mut received = Vec::new();
+        for _ in 0..45 {
+            let mut line = String::new();
+            let read = reader.read_line(&mut line).expect("read reconnected line");
+            if read == 0 {
+                break;
+            }
+            let parsed = serde_json::from_str::<Value>(&line).unwrap();
+            let done = parsed["value"].as_f64().is_some_and(|v| v >= 2.0);
+            received.push(parsed);
+            if done {
+                break;
+            }
+        }
+        (serde_json::from_str::<Value>(&line1).unwrap(), received)
     });
 
     let mut sink = RuntimeSignalSink::open(
@@ -1282,9 +1303,14 @@ fn tcp_sink_reconnects_cleanly_after_peer_disconnect() {
     }
     drop(sink);
 
-    let (first, second) = server.join().expect("server finishes");
+    let (first, after_reconnect) = server.join().expect("server finishes");
     assert_eq!(first["value"], 1.0);
-    assert!(second["value"].as_f64().unwrap() >= 2.0);
+    assert!(
+        after_reconnect
+            .iter()
+            .any(|msg| msg["value"].as_f64().is_some_and(|v| v >= 2.0)),
+        "expected a post-reconnect update >= 2.0, got {after_reconnect:?}"
+    );
 }
 
 #[test]
@@ -2148,4 +2174,356 @@ fn drive_live_loop_ignores_envelopes_on_unexpected_subject_for_tracked_instrumen
         sink.envelopes[0].value,
         Some(SignalOutputValue::Number(101.0))
     );
+}
+
+#[test]
+fn bbo_does_not_regress_after_publisher_session_change() {
+    let base_ns: u64 = 1_700_000_000_000_000_000;
+    let clock = SimulatedClock::install(base_ns);
+    let config = parse_config(json!({
+        "group": "bbo_restart",
+        "signals": [
+            {"id": "Midpoint:btc", "type": "Midpoint", "instrument": "BINANCE.BTCUSDT"}
+        ],
+        "outputs": [
+            {"name": "btc", "signal_id": "Midpoint:btc"}
+        ],
+        "sink": {"type": "stdout"}
+    }));
+    let mut runner = SignalRunner::new(&config, &SignalRegistry::with_builtins()).unwrap();
+    let mut sink = RecordingSink::default();
+
+    // Session "first", seq 0: 99/101 -> mid 100.0.
+    runner.on_envelope(
+        snapshot_envelope_in_session("BINANCE.BTCUSDT", base_ns, 0, "first", 99.0, 101.0),
+        base_ns,
+        &mut sink,
+    );
+    assert_eq!(sink.envelopes.len(), 1);
+    assert_eq!(
+        sink.envelopes[0].value,
+        Some(SignalOutputValue::Number(100.0))
+    );
+
+    // Session "second", seq 0: 100/102 -> mid 101.0 (publisher restart resets baseline once).
+    let t1 = base_ns + 10_000_000;
+    clock.advance_to(t1);
+    runner.on_envelope(
+        snapshot_envelope_in_session("BINANCE.BTCUSDT", t1, 0, "second", 100.0, 102.0),
+        t1,
+        &mut sink,
+    );
+    assert_eq!(sink.envelopes.len(), 2);
+    assert_eq!(
+        sink.envelopes[1].value,
+        Some(SignalOutputValue::Number(101.0))
+    );
+
+    // Session "second", seq 1: 101/103 -> mid 102.0.
+    let t2 = base_ns + 20_000_000;
+    clock.advance_to(t2);
+    runner.on_envelope(
+        snapshot_envelope_in_session("BINANCE.BTCUSDT", t2, 1, "second", 101.0, 103.0),
+        t2,
+        &mut sink,
+    );
+    assert_eq!(sink.envelopes.len(), 3);
+    assert_eq!(
+        sink.envelopes[2].value,
+        Some(SignalOutputValue::Number(102.0))
+    );
+
+    // Session "second", seq 2: delayed 90s-old BBO 10/12 MUST be dropped even
+    // after a publisher restart (no recorder snapshot arrived in between).
+    let t3 = base_ns + 30_000_000;
+    clock.advance_to(t3);
+    let emitted = runner.on_envelope(
+        snapshot_envelope_in_session(
+            "BINANCE.BTCUSDT",
+            base_ns - 90_000_000_000,
+            2,
+            "second",
+            10.0,
+            12.0,
+        ),
+        t3,
+        &mut sink,
+    );
+    assert_eq!(
+        emitted, 0,
+        "strictly older post-restart BBO must be dropped"
+    );
+    assert_eq!(sink.envelopes.len(), 3);
+
+    // A later periodic recorder snapshot in session "second" is also dropped
+    // because the live level BookSnapshot already reseeded the book.
+    let t4 = base_ns + 40_000_000;
+    clock.advance_to(t4);
+    let recorder_packet = MarketDataPacket::new(vec![MarketDataUpdate::recorder_book_snapshot(
+        BookSnapshot::new(
+            t4,
+            InstrumentId::from("BINANCE.BTCUSDT"),
+            vec![FeedBookLevel::aggregate(50.0, 10.0)],
+            vec![FeedBookLevel::aggregate(52.0, 10.0)],
+        ),
+    )]);
+    let emitted = runner.on_envelope(
+        ParsedEnvelope {
+            meta: make_envelope_meta("BINANCE.BTCUSDT", t4, 3, "second"),
+            packet: Some(recorder_packet),
+        },
+        t4,
+        &mut sink,
+    );
+    assert_eq!(
+        emitted, 0,
+        "periodic recorder snapshot after level reseed must be dropped"
+    );
+
+    let mid_idx = runner
+        .market_data()
+        .signal_index(&SignalId::from("Midpoint:btc"))
+        .unwrap();
+    let snap = runner
+        .market_data()
+        .signal_snapshot_by_index(mid_idx)
+        .unwrap();
+    assert!(snap.is_valid);
+    assert_eq!(snap.value, SignalValue::Number(102.0));
+}
+
+#[test]
+fn rejected_silence_invalidation_schedules_own_retry_without_new_market_data() {
+    struct OneRejection {
+        reject_next_invalid: bool,
+        accepted: Vec<SignalEnvelope>,
+    }
+
+    impl SignalSink for OneRejection {
+        fn emit(&mut self, envelope: &SignalEnvelope) -> bool {
+            if !envelope.valid && self.reject_next_invalid {
+                self.reject_next_invalid = false;
+                return false;
+            }
+            self.accepted.push(envelope.clone());
+            true
+        }
+    }
+
+    let base_ns: u64 = 1_700_000_000_000_000_000;
+    let clock = SimulatedClock::install(base_ns);
+    let config = parse_config(json!({
+        "group": "silence_retry",
+        "signals": [
+            {"id": "Midpoint:btc", "type": "Midpoint", "instrument": "BINANCE.BTCUSDT"}
+        ],
+        "outputs": [
+            {"name": "btc", "signal_id": "Midpoint:btc"}
+        ],
+        "sink": {"type": "stdout"},
+        "max_feed_silence_seconds": {
+            "BINANCE.BTCUSDT": 3.0
+        }
+    }));
+    let mut runner = SignalRunner::new(&config, &SignalRegistry::with_builtins()).unwrap();
+    let mut sink = OneRejection {
+        reject_next_invalid: true,
+        accepted: Vec::new(),
+    };
+
+    // Seed BTC -> emits valid=true (seq=1).
+    runner.on_envelope(
+        snapshot_envelope("BINANCE.BTCUSDT", base_ns, 0, 100.0, 102.0),
+        base_ns,
+        &mut sink,
+    );
+    assert_eq!(sink.accepted.len(), 1);
+    assert!(sink.accepted[0].valid);
+    assert_eq!(sink.accepted[0].sequence, 1);
+
+    // Silence deadline passes -> sink rejects valid=false on first attempt.
+    let t_silent = base_ns + 4_000_000_000;
+    clock.advance_to(t_silent);
+    let emitted = runner.on_timed_event(t_silent, &mut sink);
+    assert_eq!(
+        emitted, 0,
+        "rejected invalidation must not count as emitted"
+    );
+    assert_eq!(sink.accepted.len(), 1);
+
+    // Runner must schedule its own bounded retry wakeup even with zero market data.
+    let retry_at = runner
+        .next_timed_event_ns()
+        .expect("rejected silence invalidation must schedule a retry");
+    assert_eq!(retry_at, t_silent + 50_000_000);
+
+    // Advance to retry deadline with zero additional packets -> delivers valid=false!
+    clock.advance_to(retry_at);
+    let emitted = runner.on_timed_event(retry_at, &mut sink);
+    assert_eq!(emitted, 1);
+
+    let accepted: Vec<bool> = sink.accepted.iter().map(|e| e.valid).collect();
+    assert_eq!(accepted, vec![true, false]);
+    assert_eq!(sink.accepted[1].value, None);
+    assert_eq!(sink.accepted[1].sequence, 2);
+    assert_eq!(sink.accepted[1].event_ts_ns, t_silent);
+    assert_eq!(runner.next_timed_event_ns(), None);
+}
+
+#[test]
+fn reconnect_stream_replays_multiple_outputs_in_ascending_sequence_order() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind tcp listener");
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let server = thread::spawn(move || {
+        // First connection: receive `z` (seq 1) then `a` (seq 2), then close peer.
+        let (first, _) = listener.accept().expect("accept first");
+        let _ = first.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut reader1 = BufReader::new(first);
+        let mut initial = Vec::new();
+        for _ in 0..2 {
+            let mut line = String::new();
+            reader1.read_line(&mut line).expect("read initial line");
+            initial.push(serde_json::from_str::<Value>(&line).expect("valid initial json"));
+        }
+        drop(reader1);
+
+        // Second connection: accept reconnect with zero new emits and read 2 resync lines.
+        let (second, _) = listener.accept().expect("accept reconnect");
+        let _ = second.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut reader2 = BufReader::new(second);
+        let mut replayed = Vec::new();
+        for _ in 0..2 {
+            let mut line = String::new();
+            reader2.read_line(&mut line).expect("read replayed line");
+            replayed.push(serde_json::from_str::<Value>(&line).expect("valid replayed json"));
+        }
+        (initial, replayed)
+    });
+
+    let mut sink = RuntimeSignalSink::open(
+        &monte_config::SignalSinkConfig::Tcp { addr },
+        "127.0.0.1:4222",
+    )
+    .expect("open tcp sink");
+
+    let make_env = |seq: u64, name: &str, value: f64| SignalEnvelope {
+        schema_version: SIGNAL_ENVELOPE_SCHEMA_VERSION,
+        session_id: "sess-order".to_owned(),
+        sequence: seq,
+        group: "order".to_owned(),
+        name: name.to_owned(),
+        signal_id: SignalId::from(format!("Midpoint:{name}")),
+        value: Some(SignalOutputValue::Number(value)),
+        valid: true,
+        event_ts_ns: seq * 100,
+        received_ts_ns: seq * 100,
+        published_ts_ns: seq * 100,
+    };
+
+    assert!(sink.emit(&make_env(1, "z", 10.0)));
+    assert!(sink.emit(&make_env(2, "a", 20.0)));
+    sink.flush();
+
+    let (initial, replayed) = server.join().expect("server thread finishes");
+    drop(sink);
+
+    let initial_seqs: Vec<u64> = initial
+        .iter()
+        .map(|v| v["sequence"].as_u64().unwrap())
+        .collect();
+    assert_eq!(initial_seqs, vec![1, 2]);
+
+    let seqs: Vec<u64> = replayed
+        .iter()
+        .map(|v| v["sequence"].as_u64().unwrap())
+        .collect();
+    assert_eq!(seqs, vec![1, 2]);
+    assert!(seqs[0] < seqs[1]);
+    assert_eq!(replayed[0]["name"], "z");
+    assert_eq!(replayed[1]["name"], "a");
+}
+
+#[test]
+fn reconnect_nats_replays_multiple_outputs_in_ascending_sequence_order() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake nats listener");
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let read_two_pubs = |stream: TcpStream| -> Vec<(String, Value)> {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        writer
+            .write_all(b"INFO {\"server_id\":\"fake\"}\r\n")
+            .unwrap();
+        writer.flush().unwrap();
+        let mut received = Vec::new();
+        while received.len() < 2 {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).expect("read nats client line");
+            assert!(n > 0, "unexpected EOF before 2 PUBs");
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed == "PING" {
+                writer.write_all(b"PONG\r\n").unwrap();
+                writer.flush().unwrap();
+            } else if let Some(rest) = trimmed.strip_prefix("PUB ") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                let subject = parts[0].to_owned();
+                let size: usize = parts.last().unwrap().parse().unwrap();
+                let mut payload = vec![0_u8; size];
+                reader.read_exact(&mut payload).unwrap();
+                let mut crlf = [0_u8; 2];
+                reader.read_exact(&mut crlf).unwrap();
+                let parsed: Value = serde_json::from_slice(&payload).unwrap();
+                received.push((subject, parsed));
+            }
+        }
+        received
+    };
+
+    let server = thread::spawn(move || {
+        let (first, _) = listener.accept().expect("accept first nats conn");
+        let initial = read_two_pubs(first);
+        // Dropping `first` closes the peer; NATS sink detects EOF and resyncs on reconnect.
+        let (second, _) = listener.accept().expect("accept reconnected nats conn");
+        let replayed = read_two_pubs(second);
+        (initial, replayed)
+    });
+
+    let mut sink = NatsSignalSink::connect(addr, "signal".to_owned());
+    let make_env = |seq: u64, name: &str, value: f64| SignalEnvelope {
+        schema_version: SIGNAL_ENVELOPE_SCHEMA_VERSION,
+        session_id: "sess-nats-order".to_owned(),
+        sequence: seq,
+        group: "order".to_owned(),
+        name: name.to_owned(),
+        signal_id: SignalId::from(format!("Midpoint:{name}")),
+        value: Some(SignalOutputValue::Number(value)),
+        valid: true,
+        event_ts_ns: seq * 100,
+        received_ts_ns: seq * 100,
+        published_ts_ns: seq * 100,
+    };
+
+    assert!(sink.emit(&make_env(1, "z", 10.0)));
+    assert!(sink.emit(&make_env(2, "a", 20.0)));
+    sink.flush();
+
+    let (initial, replayed) = server.join().expect("fake nats server finishes");
+    drop(sink);
+
+    let initial_seqs: Vec<u64> = initial
+        .iter()
+        .map(|(_, v)| v["sequence"].as_u64().unwrap())
+        .collect();
+    assert_eq!(initial_seqs, vec![1, 2]);
+
+    let seqs: Vec<u64> = replayed
+        .iter()
+        .map(|(_, v)| v["sequence"].as_u64().unwrap())
+        .collect();
+    assert_eq!(seqs, vec![1, 2]);
+    assert!(seqs[0] < seqs[1]);
+    assert_eq!(replayed[0].0, "signal.order.z");
+    assert_eq!(replayed[1].0, "signal.order.a");
 }

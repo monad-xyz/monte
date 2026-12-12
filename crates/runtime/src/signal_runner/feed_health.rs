@@ -135,10 +135,7 @@ impl FeedHealth {
         let mut logs = Vec::new();
         let instrument = packet.instrument().clone();
         let packet_order = self.silence.last_packet_order(&instrument);
-        if packet_order == PacketTimeOrder::StrictlyOlder
-            && !self.sequences.is_reseeding(&instrument)
-            && !is_solely_recorder_snapshot(&packet)
-        {
+        if packet_order == PacketTimeOrder::StrictlyOlder && !is_solely_recorder_snapshot(&packet) {
             let count = self
                 .out_of_order_drops
                 .entry(instrument.clone())
@@ -329,10 +326,6 @@ impl FeedSequences {
             }
         }
         released
-    }
-
-    fn is_reseeding(&self, instrument: &InstrumentId) -> bool {
-        self.reseeding.contains(instrument)
     }
 }
 
@@ -557,7 +550,9 @@ fn without_seeded_recorder_snapshots(
     let needs_a_look = |update: &MarketDataUpdate| {
         update.is_recorder_book_snapshot()
             || (update.as_book_snapshot().is_some()
-                && SourceExchange::instrument_is_order_by_order(update.instrument()))
+                && (SourceExchange::instrument_is_order_by_order(update.instrument())
+                    || (!sequences.reseeding.is_empty()
+                        && sequences.reseeding.contains(update.instrument()))))
     };
     if !packet.updates().iter().any(needs_a_look) {
         return Some(packet);
@@ -572,21 +567,27 @@ fn without_seeded_recorder_snapshots(
             } else if market_data.feed_is_valid(instrument) {
                 continue;
             }
-        } else if update.as_book_snapshot().is_some()
-            && market_data.feed_is_seeded_order_by_order(update.instrument())
-        {
+        } else if let Some(snapshot) = update.as_book_snapshot() {
             let instrument = update.instrument();
-            let count = sequences
-                .unexpected_snapshots
-                .entry(instrument.clone())
-                .or_default();
-            *count += 1;
-            if count.is_power_of_two() {
-                sequences.errors.push(format!(
-                    "feed {instrument} dropped unexpected venue book snapshot ({count} so far)"
-                ));
+            if market_data.feed_is_seeded_order_by_order(instrument) {
+                let count = sequences
+                    .unexpected_snapshots
+                    .entry(instrument.clone())
+                    .or_default();
+                *count += 1;
+                if count.is_power_of_two() {
+                    sequences.errors.push(format!(
+                        "feed {instrument} dropped unexpected venue book snapshot ({count} so far)"
+                    ));
+                }
+                continue;
             }
-            continue;
+            if !SourceExchange::instrument_is_order_by_order(instrument)
+                && (!snapshot.bids.is_empty() || !snapshot.asks.is_empty())
+                && sequences.reseeding.contains(instrument)
+            {
+                reseeded.push(instrument.clone());
+            }
         }
         kept.push(update);
     }
