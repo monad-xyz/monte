@@ -171,9 +171,10 @@ of subscribing to `monadNewHeads` and calling `eth_getBlockReceipts` /
   backfills ignore `ONCHAIN_EVENT_STREAM_URL` and log a notice when it is set.
 - **Hybrid RPC fallback:** startup seeding, silent catch-up between the resumed
   block and the finalized head, missing-block gap fills between `next_block` and
-  a pushed `FinalizedBlock`, and window-boundary `OnchainVenue::verify` continue
-  to use `RpcLogSource`. Exact-once segment publication and restart recovery are
-  unchanged.
+  a pushed `FinalizedBlock`, incomplete pushed finalized blocks
+  (`"logs_complete": false`), and window-boundary `OnchainVenue::verify`
+  continue to use `RpcLogSource`. Exact-once segment publication and restart
+  recovery are unchanged.
 - **Local filtering and zero-RPC steady state:** pushed `ProposedBlock` frames
   feed directly into the proposed channel (`Speculator`), filtered locally
   against `OnchainVenue::log_filters()` without `eth_getBlockReceipts` polling.
@@ -186,9 +187,10 @@ of subscribing to `monadNewHeads` and calling `eth_getBlockReceipts` /
   new publisher session. Competing `FinalizedBlock` frames without a preceding
   `AbandonedBlock` resync on finalization as usual.
 - **Fail-fast contract:** any transport error, EOF, truncated frame, oversized
-  frame (> 64 MiB), invalid JSON, unsupported `schema_version`, or log/block
-  header mismatch terminates the recorder with an error so the host supervisor
-  restarts it cleanly.
+  frame (> 64 MiB), invalid JSON, unsupported `schema_version`, finalized
+  `parent_hash` ancestry mismatch, duplicate `(transactionIndex, logIndex)`
+  within a block frame, or log/block header mismatch terminates the recorder
+  with an error so the host supervisor restarts it cleanly.
 
 ### Wire Protocol (`schema_version: 1`)
 
@@ -204,8 +206,8 @@ accepted), tagged by `type` and carrying `schema_version: 1`:
 
 | Variant | Required fields | Optional fields |
 | --- | --- | --- |
-| `ProposedBlock` | `schema_version`, `type`, `block_number`, `block_hash`, `parent_hash`, `timestamp_ns` (or `timestamp_sec`), `logs` | `timestamp_sec`, `logs_bloom` |
-| `FinalizedBlock` | `schema_version`, `type`, `block_number`, `block_hash`, `parent_hash`, `timestamp_ns` (or `timestamp_sec`), `logs` | `timestamp_sec` |
+| `ProposedBlock` | `schema_version`, `type`, `block_number`, `block_hash`, `parent_hash`, `timestamp_ns` (or `timestamp_sec`), `logs` | `timestamp_sec`, `logs_bloom`, `logs_complete` |
+| `FinalizedBlock` | `schema_version`, `type`, `block_number`, `block_hash`, `parent_hash`, `timestamp_ns` (or `timestamp_sec`), `logs` | `timestamp_sec`, `logs_complete` |
 | `AbandonedBlock` | `schema_version`, `type`, `block_number`, `block_hash` | — |
 | `Heartbeat` | `schema_version`, `type`, `timestamp_ns` (or `timestamp_sec`) | `timestamp_sec` |
 
@@ -219,9 +221,16 @@ accepted), tagged by `type` and carrying `schema_version: 1`:
 - **Logs (`logs`):** array of standard Ethereum JSON-RPC log objects
   (`address`, `topics`, `data`, `blockNumber`, `transactionIndex`, `logIndex`,
   `transactionHash`, and optional `blockHash`, `blockTimestamp`, `removed`).
-  Every log's `blockNumber` must match the frame's `block_number`; if
+  Every log's `blockNumber` must match the frame's `block_number`,
+  `(transactionIndex, logIndex)` pairs must be unique within the frame, and if
   `blockHash` is present it must match `block_hash` (otherwise the recorder
   populates it from `block_hash`). Logs with `"removed": true` are dropped.
+- **Log completeness (`logs_complete`):** optional boolean on `ProposedBlock`
+  and `FinalizedBlock`, defaulting to `true` when omitted. When `false` on a
+  `FinalizedBlock`, the recorder caches only the block header and fetches
+  authoritative logs for that height from the fallback `RpcLogSource` instead of
+  treating `logs` as empty or complete. When `false` on a `ProposedBlock`,
+  speculative application is skipped for that block.
 
 ## Reorg Handling
 

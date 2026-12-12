@@ -57,5 +57,5 @@ with `ONCHAIN_EVENT_STREAM_URL` (`tcp://host:port`, bare `host:port`, or
 `monadNewHeads` and query JSON-RPC as before; bounded backfills ignore
 `ONCHAIN_EVENT_STREAM_URL`. See the
 [chain event stream specification](../../reference/market-data-spec/onchain-engine.md#chain-event-stream)
-for the `schema_version: 1` wire format, RPC gap fallback, and fail-fast
-behavior.
+for the `schema_version: 1` wire format, RPC fallback (gaps and
+`logs_complete: false`), and fail-fast behavior.

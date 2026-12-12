@@ -484,7 +484,11 @@ fn wire_parsing_handles_all_variants_hex_quantities_and_timestamp_sec() {
     )
     .unwrap();
     match proposed {
-        ChainEvent::ProposedBlock { block, logs } => {
+        ChainEvent::ProposedBlock {
+            block,
+            logs,
+            logs_complete,
+        } => {
             assert_eq!(block.number, 101);
             assert_eq!(block.hash, canonical_hash(101));
             assert_eq!(block.parent_hash, canonical_hash(100));
@@ -494,6 +498,7 @@ fn wire_parsing_handles_all_variants_hex_quantities_and_timestamp_sec() {
                 logs[0].block_hash.as_deref(),
                 Some(canonical_hash(101).as_str())
             );
+            assert!(logs_complete);
         }
         other => panic!("unexpected event: {other:?}"),
     }
@@ -517,12 +522,52 @@ fn wire_parsing_handles_all_variants_hex_quantities_and_timestamp_sec() {
             block,
             parent_hash,
             logs,
+            logs_complete,
         } => {
             assert_eq!(block.number, 102);
             assert_eq!(block.timestamp_ns, 1_700_000_000_400_000_000);
             assert_eq!(parent_hash, canonical_hash(101));
             assert!(logs.is_empty());
+            assert!(logs_complete);
         }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    let incomplete_proposed = parse_wire_frame(
+        &json!({
+            "schema_version": 1,
+            "type": "ProposedBlock",
+            "block_number": 102,
+            "block_hash": canonical_hash(102),
+            "parent_hash": canonical_hash(101),
+            "timestamp_ns": block_ts_ns(102),
+            "logs": [],
+            "logs_complete": false,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    match incomplete_proposed {
+        ChainEvent::ProposedBlock { logs_complete, .. } => assert!(!logs_complete),
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    let incomplete_finalized = parse_wire_frame(
+        &json!({
+            "schema_version": 1,
+            "type": "FinalizedBlock",
+            "block_number": 102,
+            "block_hash": canonical_hash(102),
+            "parent_hash": canonical_hash(101),
+            "timestamp_ns": block_ts_ns(102),
+            "logs": [],
+            "logs_complete": false,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    match incomplete_finalized {
+        ChainEvent::FinalizedBlock { logs_complete, .. } => assert!(!logs_complete),
         other => panic!("unexpected event: {other:?}"),
     }
 
@@ -1484,4 +1529,559 @@ fn run_wires_event_stream_url_end_to_end_with_rpc_catchup() {
     };
     assert_eq!(fields[0].1, AvroValue::Long(101));
     assert_eq!(fields[1].1, AvroValue::Long(1));
+}
+
+#[tokio::test]
+async fn finalized_contiguous_parent_hash_mismatch_rejected_without_recording() {
+    let dir = TempDir::new("contiguous_parent_mismatch");
+    let settings = engine_settings(dir.path());
+    let fallback = CountingLogSource::default();
+    let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
+        .await
+        .unwrap();
+    let mut finalized_sink = RecordingSink::default();
+    engine
+        .record_to(&fallback, &settings, &mut finalized_sink, START)
+        .await
+        .unwrap();
+    fallback.reset_counts();
+
+    let wire = format!(
+        "{}\n",
+        json!({
+            "schema_version": 1,
+            "type": "FinalizedBlock",
+            "block_number": 101,
+            "block_hash": canonical_hash(101),
+            "parent_hash": canonical_hash(999),
+            "timestamp_ns": block_ts_ns(101),
+            "logs": [rpc_log_json(101, None, MARKET_A_ADDR, &[TRADE_TOPIC], 0, 1, None)],
+        })
+    );
+
+    let mut stream = ChainEventStream::from_reader(wire.as_bytes(), "test://bad-parent");
+    let proposed_sink = RecordingSink::default();
+    let err = follow_event_stream(
+        &mut engine,
+        &fallback,
+        &settings,
+        &mut stream,
+        &mut finalized_sink,
+        proposed_sink.clone(),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        format!("{err:#}").contains("parent_hash mismatch"),
+        "expected parent_hash mismatch error, got: {err:#}"
+    );
+    assert_eq!(engine.last_block().number, 100);
+    assert_eq!(engine.last_block().hash, canonical_hash(100));
+    assert_eq!(engine.next_block(), 101);
+    assert!(fallback.logs_calls.borrow().is_empty());
+    assert!(fallback.block_calls.borrow().is_empty());
+    assert!(fallback.prefetch_calls.borrow().is_empty());
+    assert_eq!(
+        finalized_sink.take(),
+        vec!["snapshot MARKET_A count=0", "snapshot MARKET_B count=0"]
+    );
+    assert_eq!(
+        proposed_sink.take(),
+        vec!["snapshot MARKET_A count=0", "snapshot MARKET_B count=0"]
+    );
+}
+
+#[tokio::test]
+async fn finalized_gap_recovers_missing_heights_then_rejects_bad_parent_hash() {
+    let dir = TempDir::new("gap_parent_mismatch");
+    let settings = engine_settings(dir.path());
+    let mut fallback = CountingLogSource::default();
+    fallback.block_logs.insert(
+        101,
+        vec![make_rpc_log(
+            101,
+            Some(&canonical_hash(101)),
+            MARKET_B_ADDR,
+            &[TRADE_TOPIC],
+            0,
+            7,
+            None,
+        )],
+    );
+
+    let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
+        .await
+        .unwrap();
+    let mut finalized_sink = RecordingSink::default();
+    engine
+        .record_to(&fallback, &settings, &mut finalized_sink, START)
+        .await
+        .unwrap();
+    fallback.reset_counts();
+
+    let wire = format!(
+        "{}\n",
+        json!({
+            "schema_version": 1,
+            "type": "FinalizedBlock",
+            "block_number": 102,
+            "block_hash": canonical_hash(102),
+            "parent_hash": canonical_hash(999),
+            "timestamp_ns": block_ts_ns(102),
+            "logs": [rpc_log_json(102, None, MARKET_A_ADDR, &[TRADE_TOPIC], 0, 8, None)],
+        })
+    );
+
+    let mut stream = ChainEventStream::from_reader(wire.as_bytes(), "test://gap-bad-parent");
+    let proposed_sink = RecordingSink::default();
+    let err = follow_event_stream(
+        &mut engine,
+        &fallback,
+        &settings,
+        &mut stream,
+        &mut finalized_sink,
+        proposed_sink.clone(),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        format!("{err:#}").contains("parent_hash mismatch"),
+        "expected parent_hash mismatch error, got: {err:#}"
+    );
+    // Missing block 101 was recovered via fallback RPC, while 102 was rejected before recording.
+    assert_eq!(engine.last_block().number, 101);
+    assert_eq!(engine.last_block().hash, canonical_hash(101));
+    assert_eq!(engine.next_block(), 102);
+    assert_eq!(*fallback.logs_calls.borrow(), vec![(101, 101)]);
+    assert_eq!(*fallback.prefetch_calls.borrow(), vec![(101, 101)]);
+    assert_eq!(
+        finalized_sink.take(),
+        vec![
+            "snapshot MARKET_A count=0",
+            "snapshot MARKET_B count=0",
+            "trade MARKET_B log=7 count=1",
+        ]
+    );
+    assert_eq!(
+        proposed_sink.take(),
+        vec![
+            "snapshot MARKET_A count=0",
+            "snapshot MARKET_B count=0",
+            "trade MARKET_B log=7 count=1",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn duplicate_tx_and_log_index_rejected_in_proposed_and_finalized_frames() {
+    // Identical (transactionIndex, logIndex) in FinalizedBlock.
+    let dup_finalized = json!({
+        "schema_version": 1,
+        "type": "FinalizedBlock",
+        "block_number": 101,
+        "block_hash": canonical_hash(101),
+        "parent_hash": canonical_hash(100),
+        "timestamp_ns": block_ts_ns(101),
+        "logs": [
+            rpc_log_json(101, None, MARKET_A_ADDR, &[TRADE_TOPIC], 1, 2, None),
+            rpc_log_json(101, None, MARKET_A_ADDR, &[TRADE_TOPIC], 1, 2, None),
+        ],
+    })
+    .to_string();
+    let err = parse_wire_frame(&dup_finalized).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("duplicate (transactionIndex, logIndex)"),
+        "expected duplicate log error, got: {err:#}"
+    );
+
+    // Differently formatted hex strings representing the same (transactionIndex, logIndex) in ProposedBlock.
+    let mut padded_dup = rpc_log_json(101, None, MARKET_A_ADDR, &[TRADE_TOPIC], 0, 10, None);
+    padded_dup["transactionIndex"] = json!("0x00");
+    padded_dup["logIndex"] = json!("0x0A");
+    let dup_proposed = json!({
+        "schema_version": 1,
+        "type": "ProposedBlock",
+        "block_number": 101,
+        "block_hash": canonical_hash(101),
+        "parent_hash": canonical_hash(100),
+        "timestamp_ns": block_ts_ns(101),
+        "logs": [
+            rpc_log_json(101, None, MARKET_A_ADDR, &[TRADE_TOPIC], 0, 10, None),
+            padded_dup,
+        ],
+    })
+    .to_string();
+    let err = parse_wire_frame(&dup_proposed).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("duplicate (transactionIndex, logIndex)"),
+        "expected duplicate log error, got: {err:#}"
+    );
+
+    // Distinct (transactionIndex, logIndex) pairs remain accepted.
+    let distinct = json!({
+        "schema_version": 1,
+        "type": "FinalizedBlock",
+        "block_number": 101,
+        "block_hash": canonical_hash(101),
+        "parent_hash": canonical_hash(100),
+        "timestamp_ns": block_ts_ns(101),
+        "logs": [
+            rpc_log_json(101, None, MARKET_A_ADDR, &[TRADE_TOPIC], 0, 1, None),
+            rpc_log_json(101, None, MARKET_A_ADDR, &[TRADE_TOPIC], 0, 2, None),
+            rpc_log_json(101, None, MARKET_B_ADDR, &[TRADE_TOPIC], 1, 1, None),
+        ],
+    })
+    .to_string();
+    assert!(parse_wire_frame(&distinct).is_ok());
+
+    // Stream-level check: duplicate trade log fails fast and never applies or double-applies.
+    let dir = TempDir::new("dup_log_stream");
+    let settings = engine_settings(dir.path());
+    let fallback = CountingLogSource::default();
+    let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
+        .await
+        .unwrap();
+    let mut finalized_sink = RecordingSink::default();
+    engine
+        .record_to(&fallback, &settings, &mut finalized_sink, START)
+        .await
+        .unwrap();
+    fallback.reset_counts();
+
+    let wire = format!("{dup_finalized}\n");
+    let mut stream = ChainEventStream::from_reader(wire.as_bytes(), "test://dup-log");
+    let proposed_sink = RecordingSink::default();
+    let err = follow_event_stream(
+        &mut engine,
+        &fallback,
+        &settings,
+        &mut stream,
+        &mut finalized_sink,
+        proposed_sink.clone(),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        format!("{err:#}").contains("duplicate (transactionIndex, logIndex)"),
+        "expected duplicate log error, got: {err:#}"
+    );
+    assert_eq!(engine.last_block().number, 100);
+    assert_eq!(
+        finalized_sink.take(),
+        vec!["snapshot MARKET_A count=0", "snapshot MARKET_B count=0"]
+    );
+    assert_eq!(
+        proposed_sink.take(),
+        vec!["snapshot MARKET_A count=0", "snapshot MARKET_B count=0"]
+    );
+}
+
+#[tokio::test]
+async fn incomplete_finalized_block_falls_back_to_rpc_logs_while_complete_uses_zero_rpc() {
+    let dir = TempDir::new("incomplete_finalized");
+    let settings = engine_settings(dir.path());
+    let mut fallback = CountingLogSource::default();
+    // Block 101: stream marks logs_complete=false with logs=[]; RPC holds real trade.
+    fallback.block_logs.insert(
+        101,
+        vec![make_rpc_log(
+            101,
+            Some(&canonical_hash(101)),
+            MARKET_A_ADDR,
+            &[TRADE_TOPIC],
+            0,
+            5,
+            None,
+        )],
+    );
+    // Block 102: stream omits logs_complete (default true) with logs=[]; fallback must NOT be called.
+    fallback.block_logs.insert(
+        102,
+        vec![make_rpc_log(
+            102,
+            Some(&canonical_hash(102)),
+            MARKET_B_ADDR,
+            &[TRADE_TOPIC],
+            0,
+            6,
+            None,
+        )],
+    );
+    // Block 103: stream explicitly sets logs_complete=true with pushed log; fallback must NOT be called.
+    fallback.block_logs.insert(
+        103,
+        vec![make_rpc_log(
+            103,
+            Some(&canonical_hash(103)),
+            MARKET_B_ADDR,
+            &[TRADE_TOPIC],
+            0,
+            99,
+            None,
+        )],
+    );
+    // Block 104: stream marks logs_complete=false with partial logs; RPC replaces them cleanly without duplication.
+    fallback.block_logs.insert(
+        104,
+        vec![
+            make_rpc_log(
+                104,
+                Some(&canonical_hash(104)),
+                MARKET_B_ADDR,
+                &[TRADE_TOPIC],
+                0,
+                1,
+                None,
+            ),
+            make_rpc_log(
+                104,
+                Some(&canonical_hash(104)),
+                MARKET_A_ADDR,
+                &[TRADE_TOPIC],
+                0,
+                2,
+                None,
+            ),
+        ],
+    );
+
+    let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
+        .await
+        .unwrap();
+    let mut finalized_sink = RecordingSink::default();
+    engine
+        .record_to(&fallback, &settings, &mut finalized_sink, START)
+        .await
+        .unwrap();
+    fallback.reset_counts();
+
+    let wire = [
+        json!({
+            "schema_version": 1,
+            "type": "FinalizedBlock",
+            "block_number": 101,
+            "block_hash": canonical_hash(101),
+            "parent_hash": canonical_hash(100),
+            "timestamp_ns": block_ts_ns(101),
+            "logs": [],
+            "logs_complete": false,
+        }),
+        json!({
+            "schema_version": 1,
+            "type": "FinalizedBlock",
+            "block_number": 102,
+            "block_hash": canonical_hash(102),
+            "parent_hash": canonical_hash(101),
+            "timestamp_ns": block_ts_ns(102),
+            "logs": [],
+        }),
+        json!({
+            "schema_version": 1,
+            "type": "FinalizedBlock",
+            "block_number": 103,
+            "block_hash": canonical_hash(103),
+            "parent_hash": canonical_hash(102),
+            "timestamp_ns": block_ts_ns(103),
+            "logs": [rpc_log_json(103, None, MARKET_A_ADDR, &[TRADE_TOPIC], 0, 9, None)],
+            "logs_complete": true,
+        }),
+        json!({
+            "schema_version": 1,
+            "type": "FinalizedBlock",
+            "block_number": 104,
+            "block_hash": canonical_hash(104),
+            "parent_hash": canonical_hash(103),
+            "timestamp_ns": block_ts_ns(104),
+            "logs": [rpc_log_json(104, None, MARKET_B_ADDR, &[TRADE_TOPIC], 0, 1, None)],
+            "logs_complete": false,
+        }),
+    ]
+    .iter()
+    .map(|v| format!("{v}\n"))
+    .collect::<String>();
+
+    let mut stream = ChainEventStream::from_reader(wire.as_bytes(), "test://incomplete-finalized");
+    let proposed_sink = RecordingSink::default();
+    let err = follow_event_stream(
+        &mut engine,
+        &fallback,
+        &settings,
+        &mut stream,
+        &mut finalized_sink,
+        proposed_sink.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("EOF"), "{err:#}");
+
+    // Fallback logs() ran ONLY for logs_complete=false blocks 101 and 104;
+    // block headers were remembered from the pushed frames with zero header RPC calls.
+    assert_eq!(*fallback.logs_calls.borrow(), vec![(101, 101), (104, 104)]);
+    assert!(fallback.block_calls.borrow().is_empty());
+    assert!(fallback.prefetch_calls.borrow().is_empty());
+
+    assert_eq!(
+        finalized_sink.take(),
+        vec![
+            "snapshot MARKET_A count=0",
+            "snapshot MARKET_B count=0",
+            "trade MARKET_A log=5 count=1",
+            "trade MARKET_A log=9 count=2",
+            "snapshot MARKET_A count=2",
+            "snapshot MARKET_B count=0",
+            "trade MARKET_A log=2 count=3",
+            "trade MARKET_B log=1 count=1",
+        ]
+    );
+    assert_eq!(
+        proposed_sink.take(),
+        vec![
+            "snapshot MARKET_A count=0",
+            "snapshot MARKET_B count=0",
+            "trade MARKET_A log=5 count=1",
+            "trade MARKET_A log=9 count=2",
+            "trade MARKET_A log=2 count=3",
+            "trade MARKET_B log=1 count=1",
+            "snapshot MARKET_A count=3",
+            "snapshot MARKET_B count=1",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn incomplete_proposed_block_skips_speculative_application() {
+    let dir = TempDir::new("incomplete_proposed");
+    let settings = engine_settings(dir.path());
+    let fallback = CountingLogSource::default();
+    let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
+        .await
+        .unwrap();
+    let mut finalized_sink = RecordingSink::default();
+    engine
+        .record_to(&fallback, &settings, &mut finalized_sink, START)
+        .await
+        .unwrap();
+    fallback.reset_counts();
+
+    // Case 1: only an incomplete ProposedBlock arrives before EOF -> zero speculative trades.
+    let partial_only = format!(
+        "{}\n",
+        json!({
+            "schema_version": 1,
+            "type": "ProposedBlock",
+            "block_number": 101,
+            "block_hash": canonical_hash(101),
+            "parent_hash": canonical_hash(100),
+            "timestamp_ns": block_ts_ns(101),
+            "logs": [rpc_log_json(101, None, MARKET_A_ADDR, &[TRADE_TOPIC], 0, 1, None)],
+            "logs_complete": false,
+        })
+    );
+    let mut stream = ChainEventStream::from_reader(partial_only.as_bytes(), "test://partial-only");
+    let proposed_sink = RecordingSink::default();
+    let err = follow_event_stream(
+        &mut engine,
+        &fallback,
+        &settings,
+        &mut stream,
+        &mut finalized_sink,
+        proposed_sink.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("EOF"), "{err:#}");
+    assert_eq!(
+        proposed_sink.take(),
+        vec!["snapshot MARKET_A count=0", "snapshot MARKET_B count=0"]
+    );
+
+    // Case 2: incomplete ProposedBlock 101 + complete ProposedBlock 102 + complete FinalizedBlock 101.
+    // Partial 101 is skipped (no speculative publish and no resync on finalization);
+    // once 101 finalizes, 101 forwards cleanly and queued complete proposal 102 drains next.
+    let dir2 = TempDir::new("incomplete_proposed_then_finalize");
+    let settings2 = engine_settings(dir2.path());
+    let mut engine2 = Engine::open(FilteredVenue::new(), &fallback, &settings2, START)
+        .await
+        .unwrap();
+    let mut finalized_sink2 = RecordingSink::default();
+    engine2
+        .record_to(&fallback, &settings2, &mut finalized_sink2, START)
+        .await
+        .unwrap();
+    fallback.reset_counts();
+
+    let wire = [
+        json!({
+            "schema_version": 1,
+            "type": "ProposedBlock",
+            "block_number": 101,
+            "block_hash": canonical_hash(101),
+            "parent_hash": canonical_hash(100),
+            "timestamp_ns": block_ts_ns(101),
+            "logs": [rpc_log_json(101, None, MARKET_A_ADDR, &[TRADE_TOPIC], 0, 1, None)],
+            "logs_complete": false,
+        }),
+        json!({
+            "schema_version": 1,
+            "type": "ProposedBlock",
+            "block_number": 102,
+            "block_hash": canonical_hash(102),
+            "parent_hash": canonical_hash(101),
+            "timestamp_ns": block_ts_ns(102),
+            "logs": [rpc_log_json(102, None, MARKET_A_ADDR, &[TRADE_TOPIC], 0, 3, None)],
+            "logs_complete": true,
+        }),
+        json!({
+            "schema_version": 1,
+            "type": "FinalizedBlock",
+            "block_number": 101,
+            "block_hash": canonical_hash(101),
+            "parent_hash": canonical_hash(100),
+            "timestamp_ns": block_ts_ns(101),
+            "logs": [
+                rpc_log_json(101, None, MARKET_A_ADDR, &[TRADE_TOPIC], 0, 1, None),
+                rpc_log_json(101, None, MARKET_B_ADDR, &[TRADE_TOPIC], 0, 2, None),
+            ],
+        }),
+    ]
+    .iter()
+    .map(|v| format!("{v}\n"))
+    .collect::<String>();
+
+    let mut stream2 = ChainEventStream::from_reader(wire.as_bytes(), "test://partial-then-fin");
+    let proposed_sink2 = RecordingSink::default();
+    let err = follow_event_stream(
+        &mut engine2,
+        &fallback,
+        &settings2,
+        &mut stream2,
+        &mut finalized_sink2,
+        proposed_sink2.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("EOF"), "{err:#}");
+    assert!(fallback.logs_calls.borrow().is_empty());
+    assert_eq!(
+        finalized_sink2.take(),
+        vec![
+            "snapshot MARKET_A count=0",
+            "snapshot MARKET_B count=0",
+            "trade MARKET_A log=1 count=1",
+            "trade MARKET_B log=2 count=1",
+        ]
+    );
+    assert_eq!(
+        proposed_sink2.take(),
+        vec![
+            "snapshot MARKET_A count=0",
+            "snapshot MARKET_B count=0",
+            "trade MARKET_A log=1 count=1",
+            "trade MARKET_B log=2 count=1",
+            "trade MARKET_A log=3 count=2",
+        ]
+    );
 }

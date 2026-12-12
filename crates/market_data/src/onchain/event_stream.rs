@@ -6,8 +6,9 @@
 //! (`unix:///path/to.sock`) stream instead of subscribing to `monadNewHeads`
 //! and polling `eth_getBlockReceipts` / `eth_getLogs` on every block.
 //!
-//! Seeding, startup catch-up, missing-block gap fills, and window-boundary
-//! `OnchainVenue::verify` continue to use the underlying [`LogSource`] (usually
+//! Seeding, startup catch-up, missing-block gap fills, incomplete pushed blocks
+//! (`logs_complete: false`), and window-boundary `OnchainVenue::verify`
+//! continue to use the underlying [`LogSource`] (usually
 //! [`super::source::RpcLogSource`]), preserving exact-once segment writing and
 //! restart recovery. Any stream disconnect, EOF, or protocol violation fails
 //! fast with an error so the host supervisor restarts the recorder cleanly.
@@ -23,7 +24,7 @@ use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fmt,
     path::PathBuf,
     pin::Pin,
@@ -131,12 +132,13 @@ pub(crate) enum ChainEvent {
     ProposedBlock {
         block: ProposedBlock,
         logs: Vec<RpcLog>,
+        logs_complete: bool,
     },
     FinalizedBlock {
         block: BlockRef,
-        #[allow(dead_code)]
         parent_hash: String,
         logs: Vec<RpcLog>,
+        logs_complete: bool,
     },
     AbandonedBlock {
         block_number: u64,
@@ -190,6 +192,10 @@ struct SchemaVersionPeek {
     schema_version: Option<u32>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type")]
 enum WireFrame {
@@ -205,6 +211,8 @@ enum WireFrame {
         #[serde(default)]
         logs_bloom: Option<String>,
         logs: Vec<RpcLog>,
+        #[serde(default = "default_true")]
+        logs_complete: bool,
     },
     FinalizedBlock {
         schema_version: u32,
@@ -216,6 +224,8 @@ enum WireFrame {
         #[serde(default)]
         timestamp_sec: Option<U64OrHex>,
         logs: Vec<RpcLog>,
+        #[serde(default = "default_true")]
+        logs_complete: bool,
     },
     AbandonedBlock {
         schema_version: u32,
@@ -268,6 +278,7 @@ fn resolve_timestamp_ns(
 }
 
 fn validate_logs(block_number: u64, block_hash: &str, logs: &mut [RpcLog]) -> Result<()> {
+    let mut seen_positions = HashSet::with_capacity(logs.len());
     for (idx, log) in logs.iter_mut().enumerate() {
         let log_block = parse_hex_u64(&log.block_number).with_context(|| {
             format!("log[{idx}] has invalid blockNumber {:?}", log.block_number)
@@ -276,14 +287,19 @@ fn validate_logs(block_number: u64, block_hash: &str, logs: &mut [RpcLog]) -> Re
             log_block == block_number,
             "log[{idx}] blockNumber {log_block} does not match frame block_number {block_number}"
         );
-        parse_hex_u64(&log.transaction_index).with_context(|| {
+        let tx_idx = parse_hex_u64(&log.transaction_index).with_context(|| {
             format!(
                 "log[{idx}] has invalid transactionIndex {:?}",
                 log.transaction_index
             )
         })?;
-        parse_hex_u64(&log.log_index)
+        let log_idx = parse_hex_u64(&log.log_index)
             .with_context(|| format!("log[{idx}] has invalid logIndex {:?}", log.log_index))?;
+        ensure!(
+            seen_positions.insert((tx_idx, log_idx)),
+            "log[{idx}] has duplicate (transactionIndex, logIndex) ({tx_idx}, {log_idx}) \
+             in block {block_number}"
+        );
         match &log.block_hash {
             Some(hash) => ensure!(
                 hash.eq_ignore_ascii_case(block_hash),
@@ -329,6 +345,7 @@ pub(crate) fn parse_wire_frame(line: &str) -> Result<ChainEvent> {
             timestamp_sec,
             logs_bloom,
             mut logs,
+            logs_complete,
         } => {
             ensure_schema_version(schema_version)?;
             ensure!(
@@ -352,6 +369,7 @@ pub(crate) fn parse_wire_frame(line: &str) -> Result<ChainEvent> {
                     logs_bloom,
                 },
                 logs,
+                logs_complete,
             })
         }
         WireFrame::FinalizedBlock {
@@ -362,6 +380,7 @@ pub(crate) fn parse_wire_frame(line: &str) -> Result<ChainEvent> {
             timestamp_ns,
             timestamp_sec,
             mut logs,
+            logs_complete,
         } => {
             ensure_schema_version(schema_version)?;
             ensure!(
@@ -384,6 +403,7 @@ pub(crate) fn parse_wire_frame(line: &str) -> Result<ChainEvent> {
                 },
                 parent_hash,
                 logs,
+                logs_complete,
             })
         }
         WireFrame::AbandonedBlock {
@@ -728,8 +748,12 @@ where
     let mut proposed_logs: BTreeMap<(u64, String), Vec<RpcLog>> = BTreeMap::new();
     loop {
         match stream.next_event().await? {
-            ChainEvent::ProposedBlock { block, logs } => {
-                if block.number <= speculator.base() {
+            ChainEvent::ProposedBlock {
+                block,
+                logs,
+                logs_complete,
+            } => {
+                if !logs_complete || block.number <= speculator.base() {
                     continue;
                 }
                 let key = (block.number, block.hash.to_ascii_lowercase());
@@ -740,7 +764,12 @@ where
                 }
                 drain_applicable_proposals(engine, &mut speculator, &mut proposed_logs);
             }
-            ChainEvent::FinalizedBlock { block, logs, .. } => {
+            ChainEvent::FinalizedBlock {
+                block,
+                parent_hash,
+                logs,
+                logs_complete,
+            } => {
                 if block.number < engine.next_block() {
                     if let Some(existing) = push_source.cached_block(block.number) {
                         ensure!(
@@ -754,8 +783,35 @@ where
                     }
                     continue;
                 }
+                if block.number > engine.next_block() {
+                    let gap_end = block.number - 1;
+                    let mut tee = Tee::new(sink, speculator.base());
+                    engine
+                        .record_to(&push_source, settings, &mut tee, gap_end)
+                        .await?;
+                    let forwarded = tee.into_forwarded();
+                    speculator
+                        .on_finalized(engine, &push_source, forwarded)
+                        .await?;
+                    push_source.prune_logs_through(engine.last_block().number);
+                }
+                let last = engine.last_block();
+                debug_assert_eq!(last.number + 1, block.number);
+                ensure!(
+                    parent_hash.eq_ignore_ascii_case(&last.hash),
+                    "finalized block {} parent_hash mismatch on chain event stream: \
+                     stream sent parent {}, expected canonical block {} hash {}",
+                    block.number,
+                    parent_hash,
+                    last.number,
+                    last.hash
+                );
                 let finalized_number = block.number;
-                push_source.record_finalized(block, logs);
+                if logs_complete {
+                    push_source.record_finalized(block, logs);
+                } else {
+                    push_source.remember_block(block);
+                }
                 let mut tee = Tee::new(sink, speculator.base());
                 engine
                     .record_to(&push_source, settings, &mut tee, finalized_number)
