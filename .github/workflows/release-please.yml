@@ -3,7 +3,6 @@ name: Release Please
 on:
   push:
     branches: [main]
-  workflow_dispatch:
 
 permissions: {}
 
@@ -16,24 +15,34 @@ jobs:
     name: Manage release PR and tag
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    environment: release
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
+      sha: ${{ steps.release.outputs.sha }}
     steps:
+      - name: Mint release app token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
       - name: Run release-please
         id: release
-        uses: googleapis/release-please-action@v4
+        uses: googleapis/release-please-action@v5
         with:
+          token: ${{ steps.app-token.outputs.token }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
       - name: Checkout release PR branch
         if: ${{ steps.release.outputs.pr != '' }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
+          token: ${{ steps.app-token.outputs.token }}
           ref: ${{ fromJson(steps.release.outputs.pr).headBranchName }}
           fetch-depth: 1
 
@@ -59,22 +68,23 @@ jobs:
     if: ${{ needs.release-please.outputs.release_created == 'true' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    environment: release
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
+            os: ubuntu-24.04
             use_mold: true
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             use_mold: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.release-please.outputs.tag_name }}
+          ref: ${{ needs.release-please.outputs.sha }}
 
       - uses: dtolnay/rust-toolchain@1.95.0
 
@@ -154,9 +164,17 @@ jobs:
           tar -C dist -czf "dist/${ARCHIVE}" "${STAGE_NAME}"
           (cd dist && LC_ALL=C ${SHA256} "${ARCHIVE}" > "${ARCHIVE}.sha256")
 
+      - name: Mint release app token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
       - name: Upload release assets
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.release-please.outputs.tag_name }}
           TARGET: ${{ matrix.target }}
         run: |
@@ -165,3 +183,27 @@ jobs:
             "dist/${ARCHIVE}" \
             "dist/${ARCHIVE}.sha256" \
             --clobber
+
+  publish-release:
+    name: Publish immutable release
+    needs: [release-please, build-binaries]
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Mint release app token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
+      - name: Publish draft release
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: gh release edit "${TAG}" --draft=false
