@@ -522,6 +522,7 @@ pub(super) fn live_runtime(
             | VenueConfig::Bybit(_)
             | VenueConfig::Coinbase(_)
             | VenueConfig::Travix(_)
+            | VenueConfig::Polymarket(_)
             | VenueConfig::Univ3(_)
             | VenueConfig::Univ4(_) => {
                 let (venue, grace, rules) = build_worker_live_venue(venue_config)?;
@@ -635,6 +636,21 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                     strategy_key::api_key_fingerprint(&signer.public_key_hex())
                 )
             }
+            VenueConfig::Polymarket(pm) => {
+                let api_key = strategy_key::from_env_named(pm.api_key_env())
+                    .map_err(|error| CliError::Live(format!("Polymarket: {error}")))?;
+                let priv_key = strategy_key::from_env_named(venue.private_key_env())
+                    .map_err(|error| CliError::Live(format!("Polymarket: {error}")))?;
+                let signer_addr = strategy_key::address(&priv_key)
+                    .map_err(|error| CliError::Live(format!("Polymarket: {error}")))?;
+                let api_fp = format!("polymarket:api:{}", strategy_key::api_key_fingerprint(&api_key));
+                by_address.entry(api_fp).or_default().push(venue);
+                if let Some(funder) = pm.funder_address.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let funder_fp = format!("polymarket:funder:{}", funder.to_ascii_lowercase());
+                    by_address.entry(funder_fp).or_default().push(venue);
+                }
+                signer_addr
+            }
             _ if venue.signs_with_key() => strategy_key::from_env_named(venue.private_key_env())
                 .and_then(|key| strategy_key::address(&key))
                 .map_err(|error| CliError::Live(format!("{}: {error}", venue.venue_type())))?,
@@ -658,6 +674,9 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                             venue.private_key_env()
                         }
                         VenueConfig::Extended(ext) => ext.api_key_env(),
+                        VenueConfig::Polymarket(pm) if address.starts_with("polymarket:api:") => {
+                            pm.api_key_env()
+                        }
                         _ => venue.private_key_env(),
                     };
                     format!("{} ({key_env})", venue.venue_type())

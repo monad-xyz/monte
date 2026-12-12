@@ -143,6 +143,23 @@ pub fn travix_order_rules(
     )
 }
 
+/// Polymarket: 0.01-share lot grid (`SHARE_LOT_UNITS = 100.0`) and `min_order_size`
+/// from the venue's live `/book` / `/markets` response, matching `recorded_size_rules`.
+pub fn polymarket_order_rules(
+    info: &monte_venues::polymarket::PolymarketMarketInfo,
+) -> OrderSizeRules {
+    let min_quantity = if info.min_order_size.is_finite() && info.min_order_size >= 0.0 {
+        info.min_order_size
+    } else {
+        0.0
+    };
+    OrderSizeRules {
+        size_units: Some(monte_venues::polymarket::units::SHARE_LOT_UNITS),
+        min_notional: 0.0,
+        min_quantity,
+    }
+}
+
 fn step_order_rules(
     step_field: &str,
     step_text: &str,

@@ -1203,6 +1203,9 @@ pub(crate) fn validate_venue(venue: &VenueConfig, errors: &mut Vec<ValidationErr
         VenueConfig::Travix(config) => {
             crate::venues::travix::validate_travix_venue(config, errors)
         }
+        VenueConfig::Polymarket(config) => {
+            crate::venues::polymarket::validate_polymarket_venue(config, errors)
+        }
         VenueConfig::Univ3(config) => crate::venues::clmm::validate_univ3_venue(config, errors),
         VenueConfig::Univ4(config) => crate::venues::clmm::validate_univ4_venue(config, errors),
     }

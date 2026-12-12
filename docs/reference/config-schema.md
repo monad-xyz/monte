@@ -97,7 +97,7 @@ must not contain `strategy` or `strategy_path`.
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `strategy_id` | yes | Strategy identifier in `StrategyName:identifier` form. |
-| `venue` | one of `venue`, `venues` | Venue config, tagged by `type`: `Kuru2`, `Crystal`, `Perpl`, `AftermathPerps`, `HelloTrade`, `Hyperliquid`, `Kraken`, `Lighter`, `Extended`, `Okx`, `Binance`, `Bybit`, `Coinbase`, `Travix`, `Univ3`, or `Univ4`. |
+| `venue` | one of `venue`, `venues` | Venue config, tagged by `type`: `Kuru2`, `Crystal`, `Perpl`, `AftermathPerps`, `HelloTrade`, `Hyperliquid`, `Kraken`, `Lighter`, `Extended`, `Okx`, `Binance`, `Bybit`, `Coinbase`, `Travix`, `Polymarket`, `Univ3`, or `Univ4`. |
 | `venues` | one of `venue`, `venues` | A list of venue configs, for a strategy trading several venues: one per instrument its actors trade. Errors name each as `venues[i]`. See [Several Venues](../operations/live-strategies.md#several-venues). |
 | `onchain_blocks` | no | Which blocks on-chain feeds follow: `finalized` (the default) or `proposed`, on the live stream's proposed channel. See [Proposed Channel](market-data-spec/onchain-engine.md#proposed-channel). |
 | `post_trade` | no | Post-trade writer settings: `async_queue_capacity`. Output paths are not config; `monte_bot` writes to `--output-dir` (see [Output Files](../operations/live-strategies.md#output-files)), and `jsonl_path`, `actions_csv_path`, and `responses_csv_path` are rejected. |
@@ -110,8 +110,8 @@ API credentials instead of a wallet key. Venues may share a
 key only where their nonces cannot collide: at most one venue per key sends
 its own transactions (Perpl, Crystal, `Kuru2` with `order_entry` `direct`),
 at most one signs Kuru Relay intents (`Kuru2` through Relay), and an
-AftermathPerps, HelloTrade, Hyperliquid, Kraken, Lighter, Extended, Coinbase, or
-Travix venue shares its key with nothing.
+AftermathPerps, HelloTrade, Hyperliquid, Kraken, Lighter, Extended, Coinbase,
+Travix, or Polymarket venue shares its key with nothing.
 
 `venue` fields by `type`:
 
@@ -159,6 +159,13 @@ Travix venue shares its key with nothing.
   `private_key_env` (default `STRATEGY_PRIVATE_KEY`), `network` (`mainnet` or
   `testnet`), and `shutdown_grace_secs`; see
   [Extended Order Entry](../venues/order-entry/extended.md).
+- `Polymarket`: `instrument`, `token_id` (1–80 decimal digits), `tick_size`,
+  `target_base_quantity` (required live), optional `network` (`mainnet` or
+  `amoy`), `signature_type` (`eoa`, `proxy`, `gnosis_safe`, `poly1271`),
+  `funder_address`, `use_exchange_v3`, `enable_heartbeats`, `api_key_env`,
+  `api_secret_env`, `api_passphrase_env`, `private_key_env`, and
+  `shutdown_grace_secs`; see
+  [Polymarket Order Entry](../venues/order-entry/polymarket.md).
 - `Okx`: `instrument`, `native_id` (`BTC-USDT` or `BTC-USDT-SWAP`),
   `tick_size`, `leverage` (perps only) or `target_base_quantity` (spot only),
   and optionally `network` (`mainnet` or `testnet`), `api_key_env`,
@@ -337,7 +344,7 @@ are split into calls as live KURU2 order entry splits them.
 
 `instrument` must be on an order-by-order venue (Kuru, KURU2, Perpl,
 Crystal, Aftermath Perps) or a level venue (Binance, Bitget, Bybit, Coinbase, Extended, Gate,
-HelloTrade, Hyperliquid, Kraken, Lighter, OKX; see
+HelloTrade, Hyperliquid, Kraken, Lighter, OKX, Polymarket; see
 [Level Venues](../concepts/simulator-fill-model/level-venues.md)); strategy
 simulation rejects any other.
 
