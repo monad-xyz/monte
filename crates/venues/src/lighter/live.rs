@@ -217,6 +217,15 @@ fn start(
         orders.set_position(position);
         eprintln!("Lighter: position {}", orders.position_text(position));
         let token = auth.fresh(&mut orders)?;
+        let startup_ms = now_timestamp_ns() / 1_000_000;
+        let prior_trades = rest
+            .trades_since(
+                orders.units().market_index,
+                startup_ms.saturating_sub(recovery::TRADE_LOOKBACK_MS),
+                &token,
+            )
+            .await?;
+        orders.seed_seen_trades(&prior_trades);
         open_session(
             &config.websocket_url,
             &rest,
