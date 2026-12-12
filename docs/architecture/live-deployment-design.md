@@ -20,7 +20,9 @@
   services run on a host.
 
 Commands: [Deployment](../operations/deployment.md). Recorder settings:
-[Live recording setup](../operations/recorder-setup/README.md).
+[Live recording setup](../operations/recorder-setup/README.md). External
+producers and `envelope_archiver`:
+[External Feeds & Archiving](../operations/external-feeds.md).
 
 ## Contents
 
@@ -38,7 +40,7 @@ Commands: [Deployment](../operations/deployment.md). Recorder settings:
 | Service | Current behavior |
 | --- | --- |
 | Recorder | Reads a venue and writes segments. Can also publish the live stream on NATS. |
-| Envelope archiver | Optional standalone binary (`envelope_archiver`) subscribing to configured NATS subjects and writing canonical `CanonicalMarketEvent` Avro segments under `MARKET_DATA_ROOT/external/`. |
+| Envelope archiver | Optional standalone binary (`envelope_archiver`) subscribing to configured NATS subjects and writing canonical `CanonicalMarketEvent` Avro segments under `MARKET_DATA_ROOT/external/`. See [External Feeds & Archiving](../operations/external-feeds.md). |
 | Live strategy | Reads the live stream and runs signals and actors. Live mode sends real orders; shadow mode does not. |
 | LiveViewer | Reads the live stream and strategy status. Sends operator controls. |
 | Spool ingestion | Registers finalized local segments in the segment index (Postgres). |
@@ -256,7 +258,8 @@ and fetch examples.
   `archive_channel` (lowercase `[a-z0-9_-]`, implying `"external"` and
   disallowed with `"native"`) to select an external archive or specific channel
   even when a native venue archive exists. `monte.market_data.catalog` indexes
-  `external/` partitions while preserving their channel.
+  `external/` partitions while preserving their channel. For step-by-step setup
+  and examples, see [External Feeds & Archiving](../operations/external-feeds.md).
 - `scripts/signal_sampling/historical_research.py` fetches partitions and runs
   signal sampling.
 - `scripts/signal_sampling/historical_dispatch.py` builds SSH plans for

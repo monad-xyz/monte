@@ -1,6 +1,8 @@
 # ExternalScalar
 
 Exposes a keyed numeric scalar published on an instrument's market-data feed.
+For end-to-end publishing, archiving, and replay instructions, see the
+[External Feeds & Archiving Guide](../operations/external-feeds.md).
 
 - **Feed subscription:** scalar updates for `instrument`
 - **Impulse:** no
@@ -47,10 +49,34 @@ gated_fair = Cond(Expression("s0 >= 0.5", [confidence]), fair, Invalid())
 ## Publishing And Archiving
 
 External publishers can publish `Scalar` updates on NATS using the standard
-live envelope format (see [Live deployment design](../architecture/live-deployment-design.md#envelope)),
+live envelope format (see the
+[External Feeds & Archiving Guide](../operations/external-feeds.md) and
+[Live deployment design](../architecture/live-deployment-design.md#envelope)),
 archive them to `MARKET_DATA_ROOT/external/` with `envelope_archiver`, and
 replay them identically in `signal_sampling`, `strategy_simulation`, and
 `feed_replay`.
+
+Example `Scalar` wire envelope published to `md.ext_model.monusdc.default`
+(set `"value": null` or omit `"value"` to explicitly invalidate a key):
+
+```json
+{
+  "schema_version": 1,
+  "feed_id": "EXT_MODEL.MONUSDC.default",
+  "exchange": "EXT_MODEL",
+  "instrument": "MONUSDC",
+  "channel": "default",
+  "publisher_sequence": 0,
+  "publisher_session_id": "alpha-model-01",
+  "packet_type": "Data",
+  "event_ts_ns": 1795467540500000000,
+  "received_ts_ns": 1795467540500120000,
+  "updates": [
+    { "type": "Scalar", "key": "fair_value", "value": 0.02512 },
+    { "type": "Scalar", "key": "confidence", "value": null }
+  ]
+}
+```
 
 When replaying an instrument archived under `MARKET_DATA_ROOT/external/` on a
 built-in venue prefix (for example, `BINANCE.BTCUSDT` on channel `bbo`) or on

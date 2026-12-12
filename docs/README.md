@@ -157,6 +157,9 @@ each piece works underneath is in the internals sections below.
 - **Record market data**
   - [Live Recording Setup](operations/recorder-setup/README.md): recorder
     environment, per-venue settings, supervision, and repair.
+  - [External Feeds & Archiving](operations/external-feeds.md): publish
+    canonical envelopes from external producers, archive them with
+    `envelope_archiver`, and replay them in research and simulation.
   - [Data Backfill](operations/data-backfill/README.md): record a past range,
     build fixtures, and repair history.
   - [Data Dashboard](operations/dashboard.md): coverage and hourly stats.

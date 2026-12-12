@@ -452,6 +452,7 @@ const config = withMermaid({
           { text: "NATS Server", link: "/operations/nats-server" },
           { text: "Users & Permissions", link: "/operations/users-and-permissions" },
           { text: "Live Recording Setup", link: "/operations/recorder-setup/" },
+          { text: "External Feeds & Archiving", link: "/operations/external-feeds" },
           { text: "Data Backfill", link: "/operations/data-backfill/" },
           { text: "Data Dashboard", link: "/operations/dashboard" },
           { text: "Market Stats", link: "/operations/market-stats" },
