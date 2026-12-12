@@ -14,6 +14,7 @@ pub(crate) mod continuation;
 mod databento;
 mod extended;
 mod gate;
+mod generic;
 pub(crate) mod hellotrade;
 pub(crate) mod hyperliquid;
 mod kraken;
@@ -70,6 +71,7 @@ use continuation::ReplayContinuation;
 use databento::DatabentoHistoricalSource;
 use extended::ExtendedHistoricalSource;
 use gate::GateHistoricalSource;
+use generic::GenericHistoricalSource;
 use hellotrade::HelloTradeHistoricalSource;
 use hyperliquid::HyperliquidHistoricalSource;
 use kraken::KrakenHistoricalSource;
@@ -705,6 +707,21 @@ impl HistoricalMarketDataReader {
                     end_ns,
                     require_end_coverage,
                     continuation.as_deref_mut(),
+                )
+            }
+            other
+                if crate::instrument_metadata::is_external_venue(other)
+                    || GenericHistoricalSource::has_archive(&self.market_data_root, instrument) =>
+            {
+                GenericHistoricalSource.load_packets(
+                    &self.market_data_root,
+                    instrument,
+                    start_ns,
+                    end_ns,
+                    require_end_coverage,
+                    continuation.as_deref_mut(),
+                    #[cfg(feature = "profiling")]
+                    profile.as_deref_mut(),
                 )
             }
             other => bail!("unsupported historical market data exchange {other}"),

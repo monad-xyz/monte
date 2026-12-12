@@ -1,8 +1,11 @@
 # Live deployment design
 
-- **The recorder both records and publishes.** It writes segments to disk and,
-  when `MARKET_DATA_NATS_URL` is set, publishes the live stream on NATS. There
-  is no separate archiver.
+- **Built-in venue recorders both record and publish.** Each venue recorder
+  writes segments to disk and, when `MARKET_DATA_NATS_URL` is set, publishes the
+  live stream on NATS. For external or custom feeds that publish canonical live
+  envelopes directly to NATS without a dedicated recorder, the optional
+  standalone `envelope_archiver` binary archives configured NATS subjects to
+  Avro segments under `MARKET_DATA_ROOT/external/`.
 - **The live stream is best-effort, never an archive.** A slow or unavailable
   NATS server can lose the live copy while recording continues, and a
   successful publish does not confirm a durable disk write.
@@ -35,6 +38,7 @@ Commands: [Deployment](../operations/deployment.md). Recorder settings:
 | Service | Current behavior |
 | --- | --- |
 | Recorder | Reads a venue and writes segments. Can also publish the live stream on NATS. |
+| Envelope archiver | Optional standalone binary (`envelope_archiver`) subscribing to configured NATS subjects and writing canonical `CanonicalMarketEvent` Avro segments under `MARKET_DATA_ROOT/external/`. |
 | Live strategy | Reads the live stream and runs signals and actors. Live mode sends real orders; shadow mode does not. |
 | LiveViewer | Reads the live stream and strategy status. Sends operator controls. |
 | Spool ingestion | Registers finalized local segments in the segment index (Postgres). |
@@ -43,8 +47,10 @@ Commands: [Deployment](../operations/deployment.md). Recorder settings:
 | Hourly statistics | Replays segments and loads aggregate statistics into Postgres. |
 | Historical research | Fetches archive partitions and runs signal sampling or simulation jobs. |
 
-- The recorder owns both recording and live stream publication.
-- A separate archiver consuming a durable stream is not implemented.
+- Built-in venue recorders own both recording and live stream publication.
+- External publishers that emit canonical live envelopes on NATS can be
+  archived by `envelope_archiver` using best-effort Core NATS; a durable stream
+  between recording and archiving is not implemented.
 
 ```mermaid
 flowchart LR
@@ -161,12 +167,22 @@ Update types:
   on-chain venue, HelloTrade, Hyperliquid, Pyth Pro, Upbit, and Databento MBO send
   these, so the consumer rebuilds exactly the update replay builds, with no
   per-venue code on either side.
-- `BookSnapshot`, `BookDelta`, `Trade`, and `Status`: legacy hand-written
-  updates still sent by older level-venue recorders (Binance, Bybit, Coinbase,
-  non-MBO Databento, Gate, Kraken, Lighter, OKX). New recorders must use
-  `live_updates_from_market_data_updates`.
+- `BookSnapshot`, `BookDelta`, `Trade`, `Scalar`, and `Status`: normalized
+  typed updates accepted by `live_consume`.
+  - Legacy level-venue recorders still emit `BookSnapshot`, `BookDelta`,
+    `Trade`, and `Status`; new built-in recorders should use
+    `live_updates_from_market_data_updates`.
+  - `Scalar` carries `{ "type": "Scalar", "key": "<key>", "value": <number> }`
+    (omit `value` or set it to `null` to explicitly invalidate `key`), feeding
+    [`ExternalScalar`](../signals/external-scalar.md) signals.
 - `Status` is telemetry and does not become an Engine update.
-- The parser accepts snake-case spellings such as `book_delta`.
+- The parser accepts snake-case spellings such as `book_delta` and `scalar`.
+- External publishers may use the reserved external venue prefixes `EXT`,
+  `EXTERNAL`, or `EXT_<NAME>` (for example, `EXT_MODEL.MONUSDC`). Those venues
+  default to base-unit quantities in
+  [instrument metadata](../reference/instrument-metadata.md) so external feeds
+  do not need entries in the checked-in venue catalog, while unknown built-in
+  venue names remain rejected.
 
 Consumer behavior:
 
@@ -218,6 +234,20 @@ and fetch examples.
 
 - Object storage supplies archive partitions to historical hosts; local
   catalogs and caches support repeated replay.
+- `envelope_archiver` writes canonical Avro segments (schema
+  [canonical_market_event.avsc](../../crates/market_data/schemas/canonical_market_event.avsc))
+  under
+  `MARKET_DATA_ROOT/external/<exchange_lower>/<instrument_lower>/<channel>/YYYY/MM/DD/<segment_start_ns>_<segment_end_ns>.avro`
+  using UTC-aligned windows (`SEGMENT_SECONDS`, default `900`), announces
+  finalized segments to `MARKET_DATA_SEGMENT_SPOOL`, and exits with an error if
+  its NATS connection drops. Configuration uses `MARKET_DATA_ROOT`,
+  `MARKET_DATA_SEGMENT_SPOOL`, `MARKET_DATA_NATS_URL` (or `NATS_URL`),
+  `ARCHIVE_NATS_SUBJECTS`, `SEGMENT_SECONDS`, and `AVRO_CODEC`.
+- `GenericHistoricalSource` replays archived canonical envelopes (book
+  snapshots, book deltas, trades, and scalar updates) directly through
+  `HistoricalMarketDataReader` for `signal_sampling`, `strategy_simulation`,
+  and `feed_replay`, and `monte.market_data.catalog` indexes `external/`
+  partitions while preserving their channel.
 - `scripts/signal_sampling/historical_research.py` fetches partitions and runs
   signal sampling.
 - `scripts/signal_sampling/historical_dispatch.py` builds SSH plans for

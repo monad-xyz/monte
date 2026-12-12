@@ -460,6 +460,97 @@ class MarketDataCatalogTests(unittest.TestCase):
                     f"{exchange}.{symbol}",
                 )
 
+    def test_external_archive_partitions_resolve_and_preserve_channel(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            market_data_root = root / "market_data"
+            catalog_root = root / "catalog"
+            default_segment = self._write_avro(
+                market_data_root
+                / "external"
+                / "ext_synth"
+                / "monusdc"
+                / "default"
+                / "2026"
+                / "11"
+                / "23"
+                / "100_200.avro",
+                _avro_header(
+                    {
+                        "market_definition": json.dumps(
+                            {"instrument": "EXT_SYNTH.MONUSDC", "channel": "default"}
+                        ).encode()
+                    }
+                ),
+            )
+            bbo_segment = self._write_avro(
+                market_data_root
+                / "external"
+                / "ext_quote"
+                / "btcusdc"
+                / "bbo"
+                / "2026"
+                / "11"
+                / "23"
+                / "300_400.avro",
+                _avro_header(
+                    {
+                        "market_definition": json.dumps(
+                            {"instrument": "EXT_QUOTE.BTCUSDC", "channel": "bbo"}
+                        ).encode()
+                    }
+                ),
+            )
+
+            default_key, default_stream = classify_partition(
+                ("external", "ext_synth", "monusdc", "default"),
+                segment_path=default_segment,
+            )
+            self.assertEqual(default_key.instrument_id, "EXT_SYNTH.MONUSDC")
+            self.assertEqual(default_key.channel, "default")
+            self.assertEqual(default_stream, "events")
+
+            bbo_key, bbo_stream = classify_partition(
+                ("external", "ext_quote", "btcusdc", "bbo"),
+                segment_path=bbo_segment,
+            )
+            self.assertEqual(bbo_key.instrument_id, "EXT_QUOTE.BTCUSDC")
+            self.assertEqual(bbo_key.channel, "bbo")
+            self.assertEqual(bbo_stream, "events")
+
+            # Missing header or mismatched exchange must stay unresolved.
+            with self.assertRaises(UnresolvedMarketError):
+                classify_partition(("external", "ext_synth", "monusdc", "default"))
+            mismatched = self._write_avro(
+                root / "mismatch" / "external" / "ext_synth" / "monusdc" / "default"
+                / "2026" / "11" / "23" / "100_200.avro",
+                _avro_header(
+                    {"market_definition": json.dumps({"instrument": "OTHER.MONUSDC"}).encode()}
+                ),
+            )
+            with self.assertRaises(UnresolvedMarketError):
+                classify_partition(
+                    ("external", "ext_synth", "monusdc", "default"),
+                    segment_path=mismatched,
+                )
+
+            summary = build_catalog(
+                market_data_root=market_data_root,
+                catalog_root=catalog_root,
+            )
+            self.assertEqual(summary.scanned_files, 2)
+            self.assertEqual(summary.cataloged_segments, 2)
+            self.assertTrue(
+                (
+                    catalog_root / "EXT_SYNTH" / "MONUSDC" / "default" / "2026-11-23" / "manifest.json"
+                ).exists()
+            )
+            self.assertTrue(
+                (
+                    catalog_root / "EXT_QUOTE" / "BTCUSDC" / "bbo" / "2026-11-23" / "manifest.json"
+                ).exists()
+            )
+
     def test_header_symbol_reads_only_the_market_definition(self) -> None:
         with TemporaryDirectory() as tmp:
             path = self._write_avro(
@@ -502,6 +593,8 @@ class MarketDataCatalogTests(unittest.TestCase):
             "lighter/perp/events/BTC": "LIGHTER.BTCUSDCP",
             "binance/usdm/events/XAUTUSDT": "BINANCE.XAUTUSDTP",
             "perpl/orderbook_snapshots/10": "PERPL.MONAUSDP",
+            "external/ext_synth/monusdc/default": "EXT_SYNTH.MONUSDC",
+            "external/ext_synth/macro/default": "EXT_SYNTH.MACRO",
         }
         fixtures = Path("tests/fixtures/market_data")
         for market_dir, instrument in expected.items():

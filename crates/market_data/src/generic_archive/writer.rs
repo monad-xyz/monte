@@ -1,0 +1,239 @@
+use crate::live_consume::EnvelopeMeta;
+use crate::recorder_common::{AvroCodecChoice, optional_long_value, optional_value};
+use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
+use anyhow::{Context, Result, ensure};
+use apache_avro::{Schema as AvroSchema, types::Value as AvroValue};
+use monte_engine::MarketDataPacket;
+use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::LazyLock,
+    time::Duration,
+};
+
+pub const CANONICAL_MARKET_EVENT_SCHEMA: &str =
+    include_str!("../../schemas/canonical_market_event.avsc");
+
+static SCHEMA: LazyLock<AvroSchema> = LazyLock::new(|| {
+    AvroSchema::parse_str(CANONICAL_MARKET_EVENT_SCHEMA)
+        .expect("canonical_market_event.avsc must be valid Avro schema")
+});
+
+pub(crate) fn canonical_schema() -> &'static AvroSchema {
+    &SCHEMA
+}
+
+/// Sanitize a single directory component for the `external/` archive layout.
+/// Refuses empty strings and dot-traversal components.
+pub(crate) fn sanitize_path_component(raw: &str, label: &str) -> Result<String> {
+    let sanitized: String = raw
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('_')
+        .to_owned();
+    ensure!(
+        !sanitized.is_empty() && sanitized != "." && sanitized != "..",
+        "invalid {label} path component: {raw:?}"
+    );
+    Ok(sanitized)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PartitionId {
+    exchange_dir: String,
+    instrument_dir: String,
+    channel_dir: String,
+}
+
+struct StreamWriter {
+    writer: RotatingAvroWriter,
+    last_row_ts_ns: i64,
+    last_wall_ns: i64,
+}
+
+impl StreamWriter {
+    fn estimated_now_ns(&self, wall_now_ns: i64) -> i64 {
+        self.last_row_ts_ns
+            .saturating_add(wall_now_ns.saturating_sub(self.last_wall_ns).max(0))
+    }
+}
+
+/// Manages one UTC-aligned [`RotatingAvroWriter`] per archived
+/// `(exchange, instrument, channel)` stream under `MARKET_DATA_ROOT/external/`.
+pub(crate) struct EnvelopeArchiveWriters {
+    archive_dir: PathBuf,
+    segment_duration: Option<Duration>,
+    codec: AvroCodecChoice,
+    streams: BTreeMap<PartitionId, StreamWriter>,
+}
+
+impl EnvelopeArchiveWriters {
+    pub(crate) fn new(
+        archive_dir: PathBuf,
+        segment_duration: Option<Duration>,
+        codec: AvroCodecChoice,
+    ) -> Self {
+        Self {
+            archive_dir,
+            segment_duration,
+            codec,
+            streams: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn write_packet(
+        &mut self,
+        meta: &EnvelopeMeta,
+        packet: &MarketDataPacket,
+        wall_now_ns: i64,
+    ) -> Result<()> {
+        let (exchange_upper, symbol_upper) = split_canonical_instrument(meta);
+        let partition = PartitionId {
+            exchange_dir: sanitize_path_component(&exchange_upper, "exchange")?,
+            instrument_dir: sanitize_path_component(&symbol_upper, "instrument")?,
+            channel_dir: sanitize_path_component(&meta.channel, "channel")?,
+        };
+        let received_timestamp_ns = i64::try_from(
+            meta.received_ts_ns.unwrap_or_else(|| packet.timestamp()),
+        )
+        .context("receivedTimestampNs exceeds i64")?;
+        let event_timestamp_ns =
+            i64::try_from(meta.event_ts_ns.unwrap_or_else(|| packet.timestamp()))
+                .context("eventTimestampNs exceeds i64")?;
+        let normalized_timestamp_ns = meta
+            .normalized_ts_ns
+            .map(i64::try_from)
+            .transpose()
+            .context("normalizedTimestampNs exceeds i64")?;
+        let publisher_sequence = meta
+            .publisher_sequence
+            .map(i64::try_from)
+            .transpose()
+            .context("publisherSequence exceeds i64")?;
+        let updates_json = serde_json::to_string(packet.updates())
+            .context("failed to serialize MarketDataUpdate array")?;
+
+        let row = AvroValue::Record(vec![
+            (
+                "receivedTimestampNs".to_owned(),
+                AvroValue::Long(received_timestamp_ns),
+            ),
+            (
+                "eventTimestampNs".to_owned(),
+                AvroValue::Long(event_timestamp_ns),
+            ),
+            (
+                "normalizedTimestampNs".to_owned(),
+                optional_long_value(normalized_timestamp_ns),
+            ),
+            (
+                "exchange".to_owned(),
+                AvroValue::String(exchange_upper.clone()),
+            ),
+            (
+                "instrument".to_owned(),
+                AvroValue::String(meta.instrument.to_string()),
+            ),
+            (
+                "channel".to_owned(),
+                AvroValue::String(partition.channel_dir.clone()),
+            ),
+            (
+                "marketType".to_owned(),
+                optional_value(meta.market_type.clone().map(AvroValue::String)),
+            ),
+            (
+                "publisherSequence".to_owned(),
+                optional_long_value(publisher_sequence),
+            ),
+            ("updatesJson".to_owned(), AvroValue::String(updates_json)),
+        ]);
+
+        let stream = self.streams.entry(partition.clone()).or_insert_with(|| {
+            let dataset_dir = self
+                .archive_dir
+                .join(&partition.exchange_dir)
+                .join(&partition.instrument_dir);
+            let market_definition = json!({
+                "schema_version": 1,
+                "instrument": meta.instrument.as_str(),
+                "exchange": exchange_upper,
+                "channel": partition.channel_dir,
+            })
+            .to_string();
+            let metadata = vec![
+                ("dataset_kind".to_owned(), "events".to_owned()),
+                ("exchange".to_owned(), partition.exchange_dir.clone()),
+                ("instrument".to_owned(), meta.instrument.to_string()),
+                ("channel".to_owned(), partition.channel_dir.clone()),
+                ("schema_version".to_owned(), "v1".to_owned()),
+                ("market_definition".to_owned(), market_definition),
+            ];
+            let writer = RotatingAvroWriter::new(RotatingWriterSpec {
+                schema: canonical_schema(),
+                codec: self.codec.codec(),
+                dataset_dir,
+                market_dir: partition.channel_dir.clone(),
+                metadata,
+                recording_start_ns: received_timestamp_ns,
+                segment_duration: self.segment_duration,
+                label: "EnvelopeArchiver",
+            });
+            StreamWriter {
+                writer,
+                last_row_ts_ns: received_timestamp_ns,
+                last_wall_ns: wall_now_ns,
+            }
+        });
+
+        stream.writer.append(received_timestamp_ns, row)?;
+        stream.last_row_ts_ns = stream.last_row_ts_ns.max(received_timestamp_ns);
+        stream.last_wall_ns = wall_now_ns;
+        Ok(())
+    }
+
+    pub(crate) fn close_expired(&mut self, wall_now_ns: i64) -> Result<()> {
+        for stream in self.streams.values_mut() {
+            let estimated_now = stream.estimated_now_ns(wall_now_ns);
+            stream.writer.close_expired(estimated_now)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn close_all(&mut self, wall_now_ns: i64) -> Result<()> {
+        let mut first_error = None;
+        for stream in self.streams.values_mut() {
+            let estimated_now = stream.estimated_now_ns(wall_now_ns);
+            if let Err(error) = stream.writer.close_at(estimated_now)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+fn split_canonical_instrument(meta: &EnvelopeMeta) -> (String, String) {
+    match meta.instrument.as_str().split_once('.') {
+        Some((exchange, symbol)) if !exchange.is_empty() && !symbol.is_empty() => {
+            (exchange.to_ascii_uppercase(), symbol.to_ascii_uppercase())
+        }
+        _ => (
+            meta.exchange.to_ascii_uppercase(),
+            meta.instrument.as_str().to_ascii_uppercase(),
+        ),
+    }
+}
