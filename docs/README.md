@@ -178,6 +178,9 @@ each piece works underneath is in the internals sections below.
 - **Trade live**
   - [Running Live Strategies](operations/live-strategies.md): shadow mode,
     live mode, and pre-trade checks.
+  - [Headless Signal Runner](operations/signal-runner.md): stream live
+    `SignalGraph` outputs to external consumers over NATS, TCP, Unix sockets,
+    or stdout without trading.
   - [Using Testnets](operations/testnets.md): running order entry and recorders
     against testnet/staging deployments instead of mainnet.
   - [Order Entry](venues/order-entry/README.md): how each venue's order

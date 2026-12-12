@@ -21,7 +21,7 @@ use monte_feed::{
 use pending::PendingSignals;
 use rustc_hash::FxHashMap;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -550,6 +550,43 @@ impl SignalGraph {
             .get(instrument)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// All instruments subscribed to book or trade updates by at least one
+    /// signal in the graph, in sorted instrument ID order.
+    pub fn subscribed_instruments(&self) -> Vec<InstrumentId> {
+        self.feed_subscriptions.keys().cloned().collect()
+    }
+
+    /// Instruments that `id` or any of its transitive signal dependencies
+    /// subscribe to for book or trade updates.
+    pub fn required_instruments_for(&self, id: &SignalId) -> BTreeSet<InstrumentId> {
+        let mut instruments = BTreeSet::new();
+        let Some(root_index) = self.signal_indices.get(id).copied() else {
+            return instruments;
+        };
+        let mut visited = vec![false; self.signals.len()];
+        let mut stack = vec![root_index];
+        visited[root_index] = true;
+        while let Some(index) = stack.pop() {
+            let signal = &self.signals[index];
+            for instrument in signal
+                .book_update_subscriptions()
+                .iter()
+                .chain(signal.trade_update_subscriptions())
+            {
+                instruments.insert(instrument.clone());
+            }
+            for dependency in signal.dependencies() {
+                if let Some(&dep_index) = self.signal_indices.get(dependency)
+                    && !visited[dep_index]
+                {
+                    visited[dep_index] = true;
+                    stack.push(dep_index);
+                }
+            }
+        }
+        instruments
     }
 
     pub fn apply_feed_subscriptions(&self, feed: &mut Feed) {

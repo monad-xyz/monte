@@ -12,6 +12,7 @@ mod component_config;
 mod feed_overrides;
 mod iteration_validation;
 mod price_collar;
+mod signal_runner;
 mod trading_hours;
 mod validation;
 mod venues;
@@ -33,6 +34,10 @@ pub use component_config::{
     SignalConfig,
 };
 pub use feed_overrides::{FeedRuntimeOverride, FeedSeedingMode};
+pub use signal_runner::{
+    DEFAULT_SIGNAL_NATS_PREFIX, DEFAULT_STALE_FEED_AGE_SECONDS, MAX_STALE_FEED_AGE_SECONDS,
+    SignalOutputConfig, SignalRunnerConfig, SignalSinkConfig, is_valid_subject_token,
+};
 pub use trading_hours::{TradingHours, TradingHoursError, TradingHoursStatus};
 pub use venues::*;
 

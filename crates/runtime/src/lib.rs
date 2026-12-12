@@ -38,6 +38,7 @@ pub mod output_access;
 pub mod polymarket;
 pub mod qfex;
 pub mod secrets_env;
+pub mod signal_runner;
 pub mod strategy_simulation;
 pub mod travix;
 pub mod univ3;
