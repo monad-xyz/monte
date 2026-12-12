@@ -409,8 +409,11 @@ pub struct Feed {
     subscriptions: FeedSubscriptions,
     valid: bool,
     seen_book_snapshot: bool,
-    stale: bool,
-    gapped: bool,
+    seen_finite_scalar: bool,
+    /// Whether a finite scalar update may seed this feed when no book updates
+    /// have arrived. Off by default; enabled only for scalar-only feeds with
+    /// no book/trade subscribers or actors reading their book.
+    seed_on_scalar: bool,
     level_updates: u32,
     /// Whether `LEVEL_UPDATES_TO_SEED` level updates may seed this feed. False
     /// for a venue that has a whole book coming on its own, which waits for it
@@ -432,8 +435,8 @@ impl Feed {
             subscriptions: FeedSubscriptions::default(),
             valid: false,
             seen_book_snapshot: false,
-            stale: false,
-            gapped: false,
+            seen_finite_scalar: false,
+            seed_on_scalar: false,
             level_updates: 0,
             level_updates_seed: true,
             max_book_depth_bps: None,
@@ -450,6 +453,21 @@ impl Feed {
 
     pub fn level_updates_seed(&self) -> bool {
         self.level_updates_seed
+    }
+
+    /// Whether a finite scalar update may seed this feed before any book data
+    /// arrives. Carried across a snapshot, which rebuilds the feed.
+    pub fn with_seed_on_scalar(mut self, seed_on_scalar: bool) -> Self {
+        self.seed_on_scalar = seed_on_scalar;
+        self
+    }
+
+    pub fn seed_on_scalar(&self) -> bool {
+        self.seed_on_scalar
+    }
+
+    pub fn set_seed_on_scalar(&mut self, seed_on_scalar: bool) {
+        self.seed_on_scalar = seed_on_scalar;
     }
 
     /// How far from the midpoint this feed keeps levels. `None` keeps every
@@ -490,8 +508,8 @@ impl Feed {
             subscriptions: FeedSubscriptions::default(),
             valid,
             seen_book_snapshot: true,
-            stale: false,
-            gapped: false,
+            seen_finite_scalar: false,
+            seed_on_scalar: false,
             level_updates: 0,
             level_updates_seed: true,
             max_book_depth_bps: None,
@@ -1013,12 +1031,15 @@ impl Feed {
     /// order rather than by level and go through `apply_order_book_update`.
     /// Those venues publish an internal snapshot every minute, so they have
     /// one to wait for.
+    /// Scalar-only feeds (with `seed_on_scalar` enabled and no book updates
+    /// seen) seed once at least one finite scalar update has arrived; a leading
+    /// `None` invalidation never seeds the feed.
     pub fn is_valid(&self) -> bool {
         self.valid
-            || (!self.seen_book_snapshot
+            || (self.seed_on_scalar
+                && !self.seen_book_snapshot
                 && self.level_updates == 0
-                && self.subscriptions.book_update_subscribers().is_empty()
-                && self.scalars.has_updates())
+                && self.seen_finite_scalar)
     }
 }
 

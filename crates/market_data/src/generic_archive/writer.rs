@@ -54,6 +54,58 @@ struct PartitionId {
     channel_dir: String,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct SequenceTracker {
+    last_session_id: Option<String>,
+    last_publisher_sequence: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SequenceGap {
+    pub(crate) expected: u64,
+    pub(crate) actual: u64,
+    pub(crate) missed: u64,
+}
+
+impl SequenceTracker {
+    /// Track per-session `publisher_sequence` continuity. Resets cleanly when
+    /// `publisher_session_id` changes and reports a gap whenever `sequence`
+    /// jumps past `last + 1` within the same session.
+    pub(crate) fn observe(
+        &mut self,
+        session_id: Option<&str>,
+        sequence: Option<u64>,
+    ) -> Option<SequenceGap> {
+        if self.last_session_id.as_deref() != session_id {
+            self.last_session_id = session_id.map(str::to_owned);
+            self.last_publisher_sequence = sequence;
+            return None;
+        }
+        let seq = sequence?;
+        match self.last_publisher_sequence {
+            Some(prev) if seq > prev.saturating_add(1) => {
+                let expected = prev.saturating_add(1);
+                let missed = seq - expected;
+                self.last_publisher_sequence = Some(seq);
+                Some(SequenceGap {
+                    expected,
+                    actual: seq,
+                    missed,
+                })
+            }
+            Some(prev) if seq > prev => {
+                self.last_publisher_sequence = Some(seq);
+                None
+            }
+            Some(_) => None,
+            None => {
+                self.last_publisher_sequence = Some(seq);
+                None
+            }
+        }
+    }
+}
+
 struct StreamWriter {
     writer: RotatingAvroWriter,
     last_row_ts_ns: i64,
@@ -74,6 +126,8 @@ pub(crate) struct EnvelopeArchiveWriters {
     segment_duration: Option<Duration>,
     codec: AvroCodecChoice,
     streams: BTreeMap<PartitionId, StreamWriter>,
+    sequences: BTreeMap<PartitionId, SequenceTracker>,
+    sequence_gaps_detected: u64,
 }
 
 impl EnvelopeArchiveWriters {
@@ -87,6 +141,40 @@ impl EnvelopeArchiveWriters {
             segment_duration,
             codec,
             streams: BTreeMap::new(),
+            sequences: BTreeMap::new(),
+            sequence_gaps_detected: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sequence_gaps_detected(&self) -> u64 {
+        self.sequence_gaps_detected
+    }
+
+    /// Observe an empty-updates `Data` envelope so `publisher_sequence`
+    /// tracking stays continuous without creating an empty Avro segment.
+    pub(crate) fn observe_empty_envelope(&mut self, meta: &EnvelopeMeta) {
+        if let Ok((_, _, partition)) = partition_for_meta(meta) {
+            self.check_sequence(&partition, meta);
+        }
+    }
+
+    fn check_sequence(&mut self, partition: &PartitionId, meta: &EnvelopeMeta) {
+        let tracker = self.sequences.entry(partition.clone()).or_default();
+        if let Some(gap) = tracker.observe(
+            meta.publisher_session_id.as_deref(),
+            meta.publisher_sequence,
+        ) {
+            self.sequence_gaps_detected = self.sequence_gaps_detected.saturating_add(1);
+            eprintln!(
+                "envelope_archiver: sequence gap on {}/{} (session={}): expected {}, got {} (missed {})",
+                meta.instrument,
+                partition.channel_dir,
+                meta.publisher_session_id.as_deref().unwrap_or("<none>"),
+                gap.expected,
+                gap.actual,
+                gap.missed
+            );
         }
     }
 
@@ -96,12 +184,8 @@ impl EnvelopeArchiveWriters {
         packet: &MarketDataPacket,
         wall_now_ns: i64,
     ) -> Result<()> {
-        let (exchange_upper, symbol_upper) = split_canonical_instrument(meta);
-        let partition = PartitionId {
-            exchange_dir: sanitize_path_component(&exchange_upper, "exchange")?,
-            instrument_dir: sanitize_path_component(&symbol_upper, "instrument")?,
-            channel_dir: sanitize_path_component(&meta.channel, "channel")?,
-        };
+        let (exchange_upper, _, partition) = partition_for_meta(meta)?;
+        self.check_sequence(&partition, meta);
         let received_timestamp_ns = i64::try_from(
             meta.received_ts_ns.unwrap_or_else(|| packet.timestamp()),
         )
@@ -119,8 +203,11 @@ impl EnvelopeArchiveWriters {
             .map(i64::try_from)
             .transpose()
             .context("publisherSequence exceeds i64")?;
-        let updates_json = serde_json::to_string(packet.updates())
-            .context("failed to serialize MarketDataUpdate array")?;
+        let wire_updates = crate::live_publish::flat_live_updates_from_market_data_updates(
+            packet.updates().to_vec(),
+        );
+        let updates_json = crate::live_publish::encode_live_updates(&wire_updates)
+            .context("failed to serialize canonical LiveMarketDataUpdate array")?;
 
         let row = AvroValue::Record(vec![
             (
@@ -228,6 +315,16 @@ impl EnvelopeArchiveWriters {
             None => Ok(()),
         }
     }
+}
+
+fn partition_for_meta(meta: &EnvelopeMeta) -> Result<(String, String, PartitionId)> {
+    let (exchange_upper, symbol_upper) = split_canonical_instrument(meta);
+    let partition = PartitionId {
+        exchange_dir: sanitize_path_component(&exchange_upper, "exchange")?,
+        instrument_dir: sanitize_path_component(&symbol_upper, "instrument")?,
+        channel_dir: sanitize_path_component(&meta.channel, "channel")?,
+    };
+    Ok((exchange_upper, symbol_upper, partition))
 }
 
 fn split_canonical_instrument(meta: &EnvelopeMeta) -> (String, String) {

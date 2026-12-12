@@ -125,109 +125,58 @@ def _write_avro_ocf(
     path.write_bytes(bytes(header) + bytes(block))
 
 
-def _header(ts_ns: int, instrument: str, event_type: str) -> dict[str, Any]:
-    exchange = instrument.split(".", 1)[0]
-    return {
-        "timestamp_ns": ts_ns,
-        "instrument": instrument,
-        "source_exchange": {"Other": exchange},
-        "source_event_type": {"Generic": event_type},
-    }
-
-
 def _book_snapshot(
-    ts_ns: int,
-    instrument: str,
     bids: list[tuple[float, float]],
     asks: list[tuple[float, float]],
 ) -> dict[str, Any]:
     return {
-        "header": _header(ts_ns, instrument, "BookSnapshot"),
-        "payload": {
-            "Snapshot": {
-                "BookSnapshot": {
-                    "timestamp": ts_ns,
-                    "instrument": instrument,
-                    "bids": [
-                        {"price": price, "orders": [{"quantity": qty}]}
-                        for price, qty in bids
-                    ],
-                    "asks": [
-                        {"price": price, "orders": [{"quantity": qty}]}
-                        for price, qty in asks
-                    ],
-                }
-            }
-        },
+        "asks": [{"price": price, "quantity": qty} for price, qty in asks],
+        "bids": [{"price": price, "quantity": qty} for price, qty in bids],
+        "type": "BookSnapshot",
     }
 
 
-def _level_deltas(
-    ts_ns: int,
-    instrument: str,
+def _book_deltas(
     deltas: list[tuple[str, float, float, float]],
-) -> dict[str, Any]:
-    return {
-        "header": _header(ts_ns, instrument, "LevelUpdate"),
-        "payload": {
-            "Level": {
-                "MultiLevelBookUpdate": {
-                    "timestamp": ts_ns,
-                    "updates": [
-                        {
-                            "timestamp": ts_ns,
-                            "side": side,
-                            "price": price,
-                            "qty_before": qty_before,
-                            "qty_after": qty_after,
-                        }
-                        for side, price, qty_before, qty_after in deltas
-                    ],
-                }
-            }
-        },
-    }
+) -> list[dict[str, Any]]:
+    updates: list[dict[str, Any]] = []
+    for side, price, qty_before, qty_after in deltas:
+        entry: dict[str, Any] = {
+            "price": price,
+            "qty_after": qty_after,
+            "side": side,
+            "type": "BookDelta",
+        }
+        if qty_before != 0.0:
+            entry["qty_before"] = qty_before
+        updates.append(entry)
+    return updates
 
 
 def _trade_update(
-    ts_ns: int,
-    instrument: str,
     side: str,
     price: float,
     size: float,
 ) -> dict[str, Any]:
     return {
-        "header": _header(ts_ns, instrument, "PublicTrade"),
-        "payload": {
-            "PublicTrade": {
-                "TradeUpdate": {
-                    "timestamp": ts_ns,
-                    "side": side,
-                    "price": price,
-                    "size": size,
-                }
-            }
-        },
+        "price": price,
+        "quantity": size,
+        "side": side,
+        "type": "Trade",
     }
 
 
 def _scalar_update(
-    ts_ns: int,
-    instrument: str,
     key: str,
     value: float | None,
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "timestamp": ts_ns,
-        "instrument": instrument,
+    update: dict[str, Any] = {
         "key": key,
+        "type": "Scalar",
     }
     if value is not None:
-        payload["value"] = value
-    return {
-        "header": _header(ts_ns, instrument, "Scalar"),
-        "payload": {"Scalar": payload},
-    }
+        update["value"] = value
+    return update
 
 
 def _canonical_row(
@@ -248,7 +197,7 @@ def _canonical_row(
         "marketType": "external",
         "publisherSequence": seq,
         "publisherSessionId": "synthetic-session-1",
-        "updatesJson": json.dumps(updates, separators=(",", ":")),
+        "updatesJson": json.dumps(updates, separators=(",", ":"), sort_keys=True),
     }
 
 
@@ -289,8 +238,6 @@ def _build_combined_feed() -> list[dict[str, Any]]:
         if idx == 0 or idx % 40 == 0:
             updates.append(
                 _book_snapshot(
-                    ts_ns,
-                    instrument,
                     sorted(new_bids.items(), reverse=True),
                     sorted(new_asks.items()),
                 )
@@ -308,7 +255,7 @@ def _build_combined_feed() -> list[dict[str, Any]]:
                 if before != after:
                     deltas.append(("sell", price, before, after))
             if deltas:
-                updates.append(_level_deltas(ts_ns, instrument, deltas))
+                updates.extend(_book_deltas(deltas))
         bids_book = new_bids
         asks_book = new_asks
 
@@ -316,9 +263,7 @@ def _build_combined_feed() -> list[dict[str, Any]]:
             trade_side = "buy" if (idx // 3) % 2 == 0 else "sell"
             trade_price = ask0 if trade_side == "buy" else bid0
             trade_size = round(rng.uniform(25.0, 250.0), 2)
-            updates.append(
-                _trade_update(ts_ns, instrument, trade_side, trade_price, trade_size)
-            )
+            updates.append(_trade_update(trade_side, trade_price, trade_size))
 
         # Scalar lifecycle:
         # - ticks 0..9: absent (ExternalScalar must remain invalid)
@@ -326,24 +271,18 @@ def _build_combined_feed() -> list[dict[str, Any]]:
         # - tick 150: explicit None invalidation; stays invalid through tick 174
         # - tick 175..299: recovers and stays valid across the 21:00 UTC boundary
         if idx == 150:
-            updates.append(_scalar_update(ts_ns, instrument, "fair_value", None))
-            updates.append(_scalar_update(ts_ns, instrument, "confidence", None))
+            updates.append(_scalar_update("fair_value", None))
+            updates.append(_scalar_update("confidence", None))
         elif idx >= 10 and not (150 <= idx < 175):
             if idx == 10 or idx == 175 or idx % 2 == 0:
                 lead = math.sin(idx / 12.0) * 0.00004
                 fair_value = round(0.5 * (bid0 + ask0) + lead, 6)
-                updates.append(
-                    _scalar_update(ts_ns, instrument, "fair_value", fair_value)
-                )
+                updates.append(_scalar_update("fair_value", fair_value))
             if idx == 10 or idx == 175 or idx % 5 == 0:
                 confidence = round(0.65 + 0.25 * (0.5 + 0.5 * math.cos(idx / 15.0)), 4)
-                updates.append(
-                    _scalar_update(ts_ns, instrument, "confidence", confidence)
-                )
+                updates.append(_scalar_update("confidence", confidence))
         if idx % 10 == 3:
-            updates.append(
-                _scalar_update(ts_ns, instrument, "aux_score", round(idx * 0.01, 4))
-            )
+            updates.append(_scalar_update("aux_score", round(idx * 0.01, 4)))
 
         rows.append(_canonical_row(ts_ns, exchange, instrument, channel, seq, updates))
         seq += 1
@@ -361,7 +300,7 @@ def _build_combined_feed() -> list[dict[str, Any]]:
                     instrument,
                     channel,
                     seq,
-                    [_scalar_update(between_ts, instrument, "fair_value", fair_between)],
+                    [_scalar_update("fair_value", fair_between)],
                 )
             )
             seq += 1
@@ -393,7 +332,7 @@ def _build_scalar_only_feed() -> list[dict[str, Any]]:
                 instrument,
                 channel,
                 seq,
-                [_scalar_update(ts_ns, instrument, "regime_bias", value)],
+                [_scalar_update("regime_bias", value)],
             )
         )
         seq += 1

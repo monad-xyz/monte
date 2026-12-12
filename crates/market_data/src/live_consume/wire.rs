@@ -104,10 +104,11 @@ pub(super) enum WireUpdate {
 /// strings, `null`s, a repeated key) goes to it instead, rebuilt from the same
 /// bytes, so both paths always agree.
 ///
-/// [`FlatUpdate::Status`] is the exception: only the hand-written reader in
-/// `canonical` gives it. Here a status always goes to the field-by-field
-/// parser, which also turns it into no update and ends the run of deltas, so
-/// the two paths still agree.
+/// [`FlatUpdate::Status`] and [`FlatUpdate::Scalar`] are exceptions: only the
+/// hand-written reader in `canonical` produces them. On the serde path they go
+/// to the field-by-field parser, which produces the same normalized updates and
+/// ends any pending run of deltas without flagging non-canonical external
+/// spellings as unexpected fallbacks.
 pub(super) enum FlatUpdate {
     BookDelta {
         side: Side,
@@ -124,6 +125,11 @@ pub(super) enum FlatUpdate {
     BookSnapshot {
         bids: Vec<FlatLevel>,
         asks: Vec<FlatLevel>,
+    },
+    /// `{"key", "type": "Scalar"}` with optional `"value"` (finite number or `null`).
+    Scalar {
+        key: String,
+        value: Option<f64>,
     },
     /// `{"message", "type": "Status"}`. Gives no `MarketDataUpdate` itself,
     /// but ends any pending run of `BookDelta`s.

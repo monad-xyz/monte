@@ -711,8 +711,6 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
     // ordering in production and another in research: the recorder's receive
     // time, for an on-chain venue too, whose recorder also archives it on each
     // row (see `replay::receive_time`). Block time is the fallback.
-    let onchain =
-        SourceExchange::from_instrument(&InstrumentId::from(instrument.as_str())).is_onchain();
     let timestamp_ns = received_ts_ns
         .or(normalized_ts_ns)
         .or(event_ts_ns)
@@ -740,6 +738,41 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
         return Ok(Some(ParsedEnvelope { meta, packet: None }));
     }
 
+    let parsed_updates = decode_wire_update_list(updates, &meta.instrument, timestamp_ns)?;
+    let packet = if parsed_updates.is_empty() {
+        None
+    } else {
+        Some(MarketDataPacket::new(parsed_updates))
+    };
+    Ok(Some(ParsedEnvelope { meta, packet }))
+}
+
+/// Decode a canonical `schema_version: 1` wire `updates` JSON array into
+/// unscaled domain updates using the exact same parser and delta-batching rules
+/// as live NATS consumption. Used by `GenericHistoricalSource` on replay.
+pub(crate) fn decode_wire_updates(
+    updates_json: &str,
+    instrument: &InstrumentId,
+    timestamp_ns: Timestamp,
+) -> Result<Vec<MarketDataUpdate>> {
+    let updates = if let Some(updates) = canonical::parse_updates(updates_json.as_bytes()) {
+        updates
+    } else {
+        match serde_json::from_str::<Vec<OnePassUpdate>>(updates_json) {
+            Ok(updates) => updates.into_iter().map(|update| update.0).collect(),
+            Err(_) => serde_json::from_str::<Vec<WireUpdate>>(updates_json)
+                .context("invalid canonical wire updates JSON")?,
+        }
+    };
+    decode_wire_update_list(updates, instrument, timestamp_ns)
+}
+
+fn decode_wire_update_list(
+    updates: Vec<WireUpdate>,
+    instrument: &InstrumentId,
+    timestamp_ns: Timestamp,
+) -> Result<Vec<MarketDataUpdate>> {
+    let onchain = SourceExchange::from_instrument(instrument).is_onchain();
     let mut parsed_updates = Vec::with_capacity(updates.len());
     let mut pending_book_updates = Vec::new();
     for update in updates {
@@ -770,15 +803,23 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
                 price,
                 quantity,
             }) => vec![MarketDataUpdate::trade_update(
-                meta.instrument.clone(),
+                instrument.clone(),
                 TradeUpdate::new(timestamp_ns, side, price, quantity),
             )],
             WireUpdate::Flat(FlatUpdate::BookSnapshot { bids, asks }) => {
                 vec![MarketDataUpdate::book_snapshot(BookSnapshot::new(
                     timestamp_ns,
-                    meta.instrument.clone(),
+                    instrument.clone(),
                     flat_levels(bids),
                     flat_levels(asks),
+                ))]
+            }
+            WireUpdate::Flat(FlatUpdate::Scalar { key, value }) => {
+                vec![MarketDataUpdate::scalar_update(ScalarUpdate::new(
+                    timestamp_ns,
+                    instrument.clone(),
+                    key,
+                    value,
                 ))]
             }
             WireUpdate::Flat(FlatUpdate::Status | FlatUpdate::RowBoundary) => Vec::new(),
@@ -787,13 +828,13 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
                     pending_book_updates.push(book_update_from_value(&value, timestamp_ns)?);
                     continue;
                 }
-                parse_normalized_update(&value, meta.instrument.clone(), timestamp_ns)?
+                parse_normalized_update(&value, instrument.clone(), timestamp_ns)?
             }
         };
         flush_pending_book_updates(
             &mut parsed_updates,
             &mut pending_book_updates,
-            meta.instrument.clone(),
+            instrument.clone(),
             timestamp_ns,
         );
         if onchain {
@@ -808,16 +849,10 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
     flush_pending_book_updates(
         &mut parsed_updates,
         &mut pending_book_updates,
-        meta.instrument.clone(),
+        instrument.clone(),
         timestamp_ns,
     );
-
-    let packet = if parsed_updates.is_empty() {
-        None
-    } else {
-        Some(MarketDataPacket::new(parsed_updates))
-    };
-    Ok(Some(ParsedEnvelope { meta, packet }))
+    Ok(parsed_updates)
 }
 
 fn flat_levels(levels: Vec<FlatLevel>) -> Vec<FeedBookLevel> {

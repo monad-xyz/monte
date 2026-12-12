@@ -62,11 +62,6 @@ impl FeedScalars {
             .filter(|value| value.is_finite())
     }
 
-    /// Whether at least one scalar update has been applied to this feed.
-    pub fn has_updates(&self) -> bool {
-        !self.values.is_empty()
-    }
-
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
@@ -79,40 +74,24 @@ impl FeedScalars {
 }
 
 /// A scalar update as signals see it, with the feed borrowed as for
-/// [`crate::FeedBookUpdate`].
+/// [`crate::FeedTradeUpdate`].
 #[derive(Clone, Debug)]
 pub struct FeedScalarUpdate<'a> {
     pub feed: &'a Feed,
-    /// Source scalar update when the feed emitted one. Synthetic callbacks
-    /// (for example, live feed stale/gapped health transitions) use `None`.
-    pub update: Option<ScalarUpdate>,
-    pub is_synthetic: bool,
-    pub timestamp: Timestamp,
+    pub update: ScalarUpdate,
 }
 
 impl<'a> FeedScalarUpdate<'a> {
     pub fn new(feed: &'a Feed, update: ScalarUpdate) -> Self {
-        let timestamp = update.timestamp;
-        Self {
-            feed,
-            update: Some(update),
-            is_synthetic: false,
-            timestamp,
-        }
-    }
-
-    pub fn synthetic(feed: &'a Feed, timestamp: Timestamp) -> Self {
-        Self {
-            feed,
-            update: None,
-            is_synthetic: true,
-            timestamp,
-        }
+        Self { feed, update }
     }
 }
 
 impl Feed {
     pub fn with_scalars(mut self, scalars: FeedScalars) -> Self {
+        self.seen_finite_scalar = scalars
+            .iter()
+            .any(|(_, value)| value.is_some_and(f64::is_finite));
         self.scalars = scalars;
         self
     }
@@ -130,23 +109,10 @@ impl Feed {
     }
 
     pub fn apply_scalar_update(&mut self, update: &ScalarUpdate) {
+        if update.finite_value().is_some() {
+            self.seen_finite_scalar = true;
+        }
         self.scalars.apply(update);
-    }
-
-    pub fn is_stale(&self) -> bool {
-        self.stale
-    }
-
-    pub fn set_stale(&mut self, stale: bool) {
-        self.stale = stale;
-    }
-
-    pub fn is_gapped(&self) -> bool {
-        self.gapped
-    }
-
-    pub fn set_gapped(&mut self, gapped: bool) {
-        self.gapped = gapped;
     }
 }
 
@@ -170,38 +136,52 @@ mod tests {
         };
         assert_eq!(raw_nan.finite_value(), None);
 
-        let mut feed = Feed::new("EXT.SIG");
+        let mut feed = Feed::new("EXT.SIG").with_seed_on_scalar(true);
         feed.apply_scalar_update(&ScalarUpdate::new(10, "EXT.SIG", "alpha", Some(1.25)));
         assert_eq!(feed.scalar("alpha"), Some(1.25));
         assert!(feed.is_valid());
 
         feed.apply_scalar_update(&raw_nan);
         assert_eq!(feed.scalar("alpha"), None);
-        assert!(feed.is_valid());
+        assert!(
+            feed.is_valid(),
+            "once seeded by a finite scalar, invalidating one key must not unseed the feed"
+        );
 
         feed.apply_scalar_update(&ScalarUpdate::new(12, "EXT.SIG", "alpha", Some(-0.5)));
         assert_eq!(feed.scalar("alpha"), Some(-0.5));
     }
 
     #[test]
-    fn scalar_only_feed_seeds_without_a_book_but_book_subscribed_feed_waits_for_book() {
-        let mut scalar_only = Feed::new("EXT.SIG");
+    fn leading_none_does_not_seed_and_seed_on_scalar_must_be_explicit() {
+        // Default feed has seed_on_scalar == false and never seeds from scalars.
+        let mut default_feed = Feed::new("EXT.MIX");
+        assert!(!default_feed.seed_on_scalar());
+        default_feed.apply_scalar_update(&ScalarUpdate::new(1, "EXT.MIX", "alpha", Some(1.0)));
+        assert!(
+            !default_feed.is_valid(),
+            "without seed_on_scalar, scalar updates must not mark a feed valid"
+        );
+
+        // With seed_on_scalar enabled, a leading None or NaN must NOT seed the feed.
+        let mut scalar_only = Feed::new("EXT.SIG").with_seed_on_scalar(true);
         assert!(!scalar_only.is_valid());
-        scalar_only.apply_scalar_update(&ScalarUpdate::new(1, "EXT.SIG", "alpha", Some(1.0)));
+        scalar_only.apply_scalar_update(&ScalarUpdate::new(1, "EXT.SIG", "alpha", None));
+        assert!(
+            !scalar_only.is_valid(),
+            "leading None invalidation must not seed a scalar-only feed"
+        );
+        scalar_only.apply_scalar_update(&ScalarUpdate::new(2, "EXT.SIG", "alpha", Some(f64::NAN)));
+        assert!(!scalar_only.is_valid());
+
+        // First finite scalar seeds the feed.
+        scalar_only.apply_scalar_update(&ScalarUpdate::new(3, "EXT.SIG", "alpha", Some(1.0)));
         assert!(scalar_only.is_valid());
 
-        let mut book_and_scalar = Feed::new("EXT.MIX");
-        book_and_scalar
-            .subscriptions_mut()
-            .subscribe_book_updates("Midpoint:mix");
-        book_and_scalar
-            .subscriptions_mut()
-            .subscribe_scalar_updates("ExternalScalar:mix");
-        book_and_scalar.apply_scalar_update(&ScalarUpdate::new(1, "EXT.MIX", "alpha", Some(1.0)));
-        assert!(
-            !book_and_scalar.is_valid(),
-            "a feed with book subscribers must still wait for its book to seed"
-        );
+        // Subsequent None invalidation on one key does not unseed the feed.
+        scalar_only.apply_scalar_update(&ScalarUpdate::new(4, "EXT.SIG", "alpha", None));
+        assert_eq!(scalar_only.scalar("alpha"), None);
+        assert!(scalar_only.is_valid());
     }
 
     #[test]

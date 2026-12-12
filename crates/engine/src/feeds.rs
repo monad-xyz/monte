@@ -129,21 +129,13 @@ impl Feeds {
     /// Whether the mark changed.
     pub(crate) fn set_stale_at(&mut self, index: FeedIndex, stale: bool) -> bool {
         let slot = &mut self.slots[index.get()];
-        let changed = std::mem::replace(&mut slot.stale, stale) != stale;
-        if changed {
-            slot.feed.set_stale(stale);
-        }
-        changed
+        std::mem::replace(&mut slot.stale, stale) != stale
     }
 
     /// Whether the mark changed.
     pub(crate) fn set_gapped_at(&mut self, index: FeedIndex, gapped: bool) -> bool {
         let slot = &mut self.slots[index.get()];
-        let changed = std::mem::replace(&mut slot.gapped, gapped) != gapped;
-        if changed {
-            slot.feed.set_gapped(gapped);
-        }
-        changed
+        std::mem::replace(&mut slot.gapped, gapped) != gapped
     }
 
     pub(crate) fn at_mut(&mut self, index: FeedIndex) -> &mut Feed {

@@ -105,13 +105,11 @@ impl From<FeedTradeUpdate<'_>> for TradeCycleUpdate {
 }
 
 /// The scalar update a cycle applied, without the feed it left, as for
-/// [`BookCycleUpdate`].
+/// [`TradeCycleUpdate`].
 #[derive(Clone, Debug)]
 pub struct ScalarCycleUpdate {
     pub instrument: InstrumentId,
-    pub update: Option<ScalarUpdate>,
-    pub is_synthetic: bool,
-    pub timestamp: Timestamp,
+    pub update: ScalarUpdate,
 }
 
 impl From<FeedScalarUpdate<'_>> for ScalarCycleUpdate {
@@ -119,8 +117,6 @@ impl From<FeedScalarUpdate<'_>> for ScalarCycleUpdate {
         Self {
             instrument: update.feed.instrument().clone(),
             update: update.update,
-            is_synthetic: update.is_synthetic,
-            timestamp: update.timestamp,
         }
     }
 }
@@ -225,7 +221,7 @@ impl MarketDataEngineCycle {
             Self::Book { update, .. } => update.timestamp,
             Self::MultiLevelBook { update, .. } => update.timestamp,
             Self::Trade { update, .. } => update.update.timestamp,
-            Self::Scalar { update, .. } => update.timestamp,
+            Self::Scalar { update, .. } => update.update.timestamp,
         }
     }
 
@@ -409,7 +405,21 @@ impl MarketDataEngine {
             .with_max_book_depth_bps(self.max_book_depth_bps_for(&instrument))
             .with_level_updates_seed(level_updates_seed(&instrument));
         self.signal_graph.apply_feed_subscriptions(&mut feed);
+        let subs = feed.subscriptions();
+        let scalar_only = !subs.scalar_update_subscribers().is_empty()
+            && subs.book_update_subscribers().is_empty()
+            && subs.trade_update_subscribers().is_empty();
+        feed.set_seed_on_scalar(scalar_only);
         self.feeds.push(feed);
+    }
+
+    /// Override whether `instrument`'s feed may seed from a finite scalar
+    /// update when no book updates have arrived. Strategies disable this on
+    /// instruments whose order book an actor reads directly.
+    pub fn set_feed_seed_on_scalar(&mut self, instrument: &InstrumentId, seed_on_scalar: bool) {
+        if let Some(index) = self.feeds.index_of(instrument) {
+            self.feeds.at_mut(index).set_seed_on_scalar(seed_on_scalar);
+        }
     }
 
     /// Tells this engine apart from every other in the process.
@@ -785,14 +795,13 @@ impl MarketDataEngine {
         let instrument = snapshot.instrument.clone();
         #[cfg(feature = "profiling")]
         let mutate_start = self.profile.enabled().then(Instant::now);
-        // A snapshot replaces the book, so the feed's own settings, scalars,
-        // and live health flags have to be carried over rather than reset.
-        let (scalars, stale, gapped) = {
+        // A snapshot replaces the book, so the feed's own settings and scalars
+        // have to be carried over rather than reset.
+        let (scalars, seed_on_scalar) = {
             let existing = self.feeds.at_mut(index);
             (
                 std::mem::take(existing.scalars_mut()),
-                existing.is_stale(),
-                existing.is_gapped(),
+                existing.seed_on_scalar(),
             )
         };
         let max_book_depth_bps = self.max_book_depth_bps_for(&instrument);
@@ -800,9 +809,8 @@ impl MarketDataEngine {
             .with_curves(snapshot.curves.as_deref())
             .with_scalars(scalars)
             .with_max_book_depth_bps(max_book_depth_bps)
-            .with_level_updates_seed(level_updates_seed(&instrument));
-        feed.set_stale(stale);
-        feed.set_gapped(gapped);
+            .with_level_updates_seed(level_updates_seed(&instrument))
+            .with_seed_on_scalar(seed_on_scalar);
         self.signal_graph.apply_feed_subscriptions(&mut feed);
         #[cfg(feature = "profiling")]
         if let Some(mutate_start) = mutate_start {
@@ -1314,14 +1322,9 @@ impl MarketDataEngine {
     /// Mark `instrument`'s feed stale or fresh. Returns whether that changed
     /// anything; an instrument with no feed is never marked.
     pub fn set_feed_stale(&mut self, instrument: &InstrumentId, stale: bool) -> bool {
-        let Some(index) = self.feeds.index_of(instrument) else {
-            return false;
-        };
-        if !self.feeds.set_stale_at(index, stale) {
-            return false;
-        }
-        self.refresh_scalars_for_feed_health(index);
-        true
+        self.feeds
+            .index_of(instrument)
+            .is_some_and(|index| self.feeds.set_stale_at(index, stale))
     }
 
     /// Whether `instrument`'s feed is held invalid for messages lost on the
@@ -1336,23 +1339,9 @@ impl MarketDataEngine {
     /// Returns whether that changed anything; an instrument with no feed is
     /// never marked.
     pub fn set_feed_gapped(&mut self, instrument: &InstrumentId, gapped: bool) -> bool {
-        let Some(index) = self.feeds.index_of(instrument) else {
-            return false;
-        };
-        if !self.feeds.set_gapped_at(index, gapped) {
-            return false;
-        }
-        self.refresh_scalars_for_feed_health(index);
-        true
-    }
-
-    fn refresh_scalars_for_feed_health(&mut self, index: FeedIndex) {
-        let feed = self.feeds.at(index);
-        if feed.subscriptions().scalar_update_subscribers().is_empty() {
-            return;
-        }
-        let event = FeedScalarUpdate::synthetic(feed, self.signal_graph.now_ns());
-        let _ = self.signal_graph.on_scalar_update(&event);
+        self.feeds
+            .index_of(instrument)
+            .is_some_and(|index| self.feeds.set_gapped_at(index, gapped))
     }
 
     /// Keep every stale order removal from now on, for
@@ -1920,7 +1909,7 @@ mod scalar_feed_tests {
     use serde_json::json;
 
     #[test]
-    fn scalar_only_feed_seeds_and_respects_stale_and_gapped_health() {
+    fn scalar_only_feed_seeds_on_finite_value_and_feed_health_gates_feed_is_valid() {
         let instrument = InstrumentId::from("EXT_MODEL.MONUSDC");
         let signal_id = SignalId::from("ExternalScalar:fair");
         let configs: Vec<SignalConfig> = vec![
@@ -1939,9 +1928,21 @@ mod scalar_feed_tests {
         )
         .unwrap();
 
+        assert!(engine.feeds[&instrument].seed_on_scalar());
         assert!(!engine.feed_is_valid(&instrument));
         assert!(!engine.signal_snapshot(&signal_id).unwrap().is_valid);
 
+        // Leading None invalidation must NOT seed the feed.
+        engine.on_packet(MarketDataPacket::scalar_update(ScalarUpdate::new(
+            900,
+            instrument.clone(),
+            "fair",
+            None,
+        )));
+        assert!(!engine.feed_is_valid(&instrument));
+        assert!(!engine.signal_snapshot(&signal_id).unwrap().is_valid);
+
+        // First finite scalar seeds both the feed and ExternalScalar.
         let cycles = engine.on_packet(MarketDataPacket::scalar_update(ScalarUpdate::new(
             1_000,
             instrument.clone(),
@@ -1955,21 +1956,89 @@ mod scalar_feed_tests {
         assert!(snap.is_valid);
         assert_eq!(snap.value, SignalValue::Number(0.025));
 
+        // Feed-level stale/gapped marks gate `feed_is_valid` uniformly (without
+        // mutating signal validity directly), matching book and trade signals.
         assert!(engine.set_feed_stale(&instrument, true));
         assert!(!engine.feed_is_valid(&instrument));
-        assert!(!engine.signal_snapshot(&signal_id).unwrap().is_valid);
+        assert!(engine.signal_snapshot(&signal_id).unwrap().is_valid);
 
         assert!(engine.set_feed_stale(&instrument, false));
         assert!(engine.feed_is_valid(&instrument));
-        assert!(engine.signal_snapshot(&signal_id).unwrap().is_valid);
 
         assert!(engine.set_feed_gapped(&instrument, true));
         assert!(!engine.feed_is_valid(&instrument));
-        assert!(!engine.signal_snapshot(&signal_id).unwrap().is_valid);
+        assert!(engine.signal_snapshot(&signal_id).unwrap().is_valid);
 
         assert!(engine.set_feed_gapped(&instrument, false));
         assert!(engine.feed_is_valid(&instrument));
-        assert!(engine.signal_snapshot(&signal_id).unwrap().is_valid);
+
+        // Explicit None invalidates the ExternalScalar key while keeping the
+        // feed seeded for other keys.
+        engine.on_packet(MarketDataPacket::scalar_update(ScalarUpdate::new(
+            1_100,
+            instrument.clone(),
+            "fair",
+            None,
+        )));
+        assert!(engine.feed_is_valid(&instrument));
+        assert!(!engine.signal_snapshot(&signal_id).unwrap().is_valid);
+    }
+
+    #[test]
+    fn trade_subscribed_or_explicitly_disabled_feed_does_not_seed_on_scalar() {
+        let trade_inst = InstrumentId::from("EXT_TRADE.MONUSDC");
+        let scalar_inst = InstrumentId::from("EXT_ACTOR.MONUSDC");
+        let configs: Vec<SignalConfig> = vec![
+            serde_json::from_value(json!({
+                "id": "ExternalScalar:t",
+                "type": "ExternalScalar",
+                "instrument": "EXT_TRADE.MONUSDC",
+                "key": "fair"
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "id": "TradeAttrImpulse:t",
+                "type": "TradeAttrImpulse",
+                "instrument": "EXT_TRADE.MONUSDC",
+                "attr": "price"
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "id": "ExternalScalar:a",
+                "type": "ExternalScalar",
+                "instrument": "EXT_ACTOR.MONUSDC",
+                "key": "fair"
+            }))
+            .unwrap(),
+        ];
+        let mut engine = MarketDataEngine::from_signal_configs(
+            &configs,
+            vec![trade_inst.clone(), scalar_inst.clone()],
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+
+        assert!(!engine.feeds[&trade_inst].seed_on_scalar());
+        assert!(engine.feeds[&scalar_inst].seed_on_scalar());
+
+        // Simulates StrategyEngine disabling scalar-seeding for an actor-traded instrument.
+        engine.set_feed_seed_on_scalar(&scalar_inst, false);
+        assert!(!engine.feeds[&scalar_inst].seed_on_scalar());
+
+        engine.on_packet(MarketDataPacket::scalar_update(ScalarUpdate::new(
+            1_000,
+            trade_inst.clone(),
+            "fair",
+            Some(1.0),
+        )));
+        engine.on_packet(MarketDataPacket::scalar_update(ScalarUpdate::new(
+            1_000,
+            scalar_inst.clone(),
+            "fair",
+            Some(1.0),
+        )));
+        assert!(!engine.feed_is_valid(&trade_inst));
+        assert!(!engine.feed_is_valid(&scalar_inst));
     }
 
     #[test]

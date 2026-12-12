@@ -25,10 +25,19 @@ For end-to-end publishing, archiving, and replay instructions, see the
   on feeds that publish book updates, trades, and scalar updates together.
 - Starts invalid until the first valid `ScalarUpdate` for `key` arrives.
 - **Invalid when:**
-  - no valid update for `key` has arrived yet;
+  - no finite update for `key` has arrived yet; or
   - a `ScalarUpdate` for `key` carries no value (`null` / omitted `value`) or a
-    non-finite floating-point value; or
-  - the underlying feed is marked stale or gapped in live mode.
+    non-finite floating-point value.
+- **Feed health and seeding:**
+  - Feed-level staleness and sequence-gap holds in live mode are enforced
+    uniformly through `MarketDataEngine::feed_is_valid` (matching [`Midpoint`](midpoint.md)
+    and other book/trade Signals), holding Actors and cancelling open orders
+    while any configured feed is invalid.
+  - A scalar-only feed (with only scalar subscribers and no Actor reading its
+    order book) seeds only once at least one finite `ScalarUpdate` arrives; a
+    leading `null` invalidation does not seed the feed. Feeds with book or
+    trade subscribers, or traded by an Actor, still wait for their order book
+    to seed.
 - Standard downstream Signals ([`Expression`](expression.md), [`EMA`](ema.md),
   [`LinearCombination`](linear-combination.md), [`Cond`](cond.md)) observe its
   validity automatically.

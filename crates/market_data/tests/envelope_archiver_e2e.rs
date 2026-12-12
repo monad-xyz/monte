@@ -303,6 +303,7 @@ fn envelope_archiver_writes_segments_spool_events_and_replays_with_exact_parity(
         "expected two rotated finalized segments, got {avro_files:?}"
     );
     let mut session_ids = Vec::new();
+    let mut archived_update_types = Vec::new();
     for path in &avro_files {
         let stem = path.file_stem().unwrap().to_str().unwrap();
         assert!(
@@ -315,17 +316,52 @@ fn envelope_archiver_writes_segments_spool_events_and_replays_with_exact_parity(
             let AvroValue::Record(fields) = record.unwrap() else {
                 panic!("expected Avro record");
             };
-            let session = fields
-                .into_iter()
-                .find(|(name, _)| name == "publisherSessionId")
-                .map(|(_, value)| value)
-                .expect("publisherSessionId field must exist in archived rows");
-            session_ids.push(session);
+            let mut session = None;
+            let mut updates_json = None;
+            for (name, value) in fields {
+                if name == "publisherSessionId" {
+                    session = Some(value);
+                } else if name == "updatesJson" {
+                    let AvroValue::String(text) = value else {
+                        panic!("updatesJson must be string");
+                    };
+                    updates_json = Some(text);
+                }
+            }
+            session_ids.push(session.expect("publisherSessionId field must exist"));
+            let updates_json = updates_json.expect("updatesJson field must exist");
+            let parsed_updates: Vec<serde_json::Value> =
+                serde_json::from_str(&updates_json).unwrap();
+            let types: Vec<String> = parsed_updates
+                .iter()
+                .map(|entry| {
+                    // Must be canonical wire objects (type-tagged), never internal Rust MarketDataUpdate JSON.
+                    assert!(
+                        entry.get("header").is_none() && entry.get("payload").is_none(),
+                        "updatesJson must store canonical wire updates, not raw MarketDataUpdate: {updates_json}"
+                    );
+                    entry["type"]
+                        .as_str()
+                        .expect("canonical wire update must carry string type")
+                        .to_owned()
+                })
+                .collect();
+            archived_update_types.push(types);
         }
     }
     assert_eq!(
         session_ids,
         vec![AvroValue::Union(1, Box::new(AvroValue::String("sess-1".to_owned()))); 5]
+    );
+    assert_eq!(
+        archived_update_types,
+        vec![
+            vec!["BookSnapshot", "Scalar"],
+            vec!["BookDelta", "Trade"],
+            vec!["Scalar"],
+            vec!["BookSnapshot", "Scalar"],
+            vec!["Scalar", "Scalar"],
+        ]
     );
 
     // Verify spool received one announcement per finalized segment.
@@ -903,6 +939,138 @@ fn run_archiver_loop_rejects_overlapping_subjects_before_connecting() {
         !config.archive_dir.exists(),
         "no archive directory or duplicate records should be written"
     );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn canonical_wire_archive_preserves_unscaled_quantities_delta_batches_and_scales_once_on_replay() {
+    let root = temp_dir("wire-scale-and-deltas");
+    // GATE.ADAUSDTP has quantity_multiplier = 10 in instrument-metadata.json.
+    let instrument = InstrumentId::from("GATE.ADAUSDTP");
+    let subject = market_data_subject("gate", "adausdtp", "bbo");
+
+    const T0: u64 = 1_795_467_590_000_000_000;
+    const T1: u64 = 1_795_467_591_000_000_000;
+    const END: u64 = 1_795_467_595_000_000_000;
+
+    let mut meta0 = LiveEnvelopeMeta::new("GATE", "ADAUSDTP", 0, "sess-gate", T0 as i64, T0 as i64);
+    meta0.channel = "bbo".to_owned();
+    let mut meta1 = LiveEnvelopeMeta::new("GATE", "ADAUSDTP", 1, "sess-gate", T1 as i64, T1 as i64);
+    meta1.channel = "bbo".to_owned();
+
+    let envelopes = vec![
+        encode_envelope_payload(
+            &meta0,
+            &[LiveMarketDataUpdate::BookSnapshot {
+                bids: vec![LiveBookLevel::new(0.50, 3.0)],
+                asks: vec![LiveBookLevel::new(0.51, 4.0)],
+            }],
+            T0,
+        )
+        .unwrap(),
+        // Two consecutive BookDeltas, a RowBoundary, another BookDelta, a Trade, and a Scalar.
+        encode_envelope_payload(
+            &meta1,
+            &[
+                LiveMarketDataUpdate::BookDelta {
+                    side: LiveSide::Buy,
+                    price: 0.50,
+                    qty_before: Some(3.0),
+                    qty_after: 5.0,
+                    level: None,
+                },
+                LiveMarketDataUpdate::BookDelta {
+                    side: LiveSide::Sell,
+                    price: 0.51,
+                    qty_before: None,
+                    qty_after: 2.0,
+                    level: None,
+                },
+                LiveMarketDataUpdate::RowBoundary,
+                LiveMarketDataUpdate::BookDelta {
+                    side: LiveSide::Buy,
+                    price: 0.49,
+                    qty_before: None,
+                    qty_after: 7.0,
+                    level: None,
+                },
+                LiveMarketDataUpdate::Trade {
+                    side: LiveSide::Buy,
+                    price: 0.51,
+                    quantity: 2.0,
+                    trade_id: Some("t-42".to_owned()),
+                },
+                LiveMarketDataUpdate::Scalar {
+                    key: "skew_bps".to_owned(),
+                    value: Some(-1.5),
+                },
+            ],
+            T1,
+        )
+        .unwrap(),
+    ];
+
+    // Live consumer scales each contract quantity by 10x once.
+    let expected_packets: Vec<MarketDataPacket> = envelopes
+        .iter()
+        .map(|payload| parse_market_data_envelope(payload).unwrap().unwrap().packet.unwrap())
+        .collect();
+    assert_eq!(expected_packets[0].updates()[0].as_book_snapshot().unwrap().bids[0].quantity(), 30.0);
+    assert_eq!(expected_packets[1].updates().len(), 4); // MultiLevel(2), MultiLevel(1), Trade, Scalar
+
+    let messages: Vec<(String, Vec<u8>)> = envelopes
+        .into_iter()
+        .map(|payload| (subject.clone(), payload))
+        .collect();
+    let done = Arc::new(AtomicBool::new(false));
+    let (addr, server_handle) = spawn_fake_nats(messages, true, Arc::clone(&done));
+    let config = ArchiverConfig {
+        market_data_root: root.clone(),
+        archive_dir: root.join(EXTERNAL_ARCHIVE_DIR),
+        nats_addr: addr,
+        subjects: vec!["md.gate.*.bbo".to_owned()],
+        segment_duration: Some(Duration::from_secs(60)),
+        codec: AvroCodecChoice::Null,
+        run_seconds: None,
+    };
+    let stop = AtomicBool::new(false);
+    let _ = with_spool_env(None, || run_archiver_loop(&config, &stop));
+    server_handle.join().unwrap();
+
+    // Verify archived Avro rows retain UNSCALED wire quantities (3.0 contracts, not 30.0).
+    let avro_files = collect_files(&root.join("external/gate/adausdtp/bbo"), "avro");
+    assert_eq!(avro_files.len(), 1);
+    let mut archived_rows = Vec::new();
+    for record in AvroReader::new(fs::File::open(&avro_files[0]).unwrap()).unwrap() {
+        let AvroValue::Record(fields) = record.unwrap() else {
+            panic!("expected Avro record");
+        };
+        let updates_json = fields
+            .into_iter()
+            .find_map(|(name, value)| match (name.as_str(), value) {
+                ("updatesJson", AvroValue::String(text)) => Some(text),
+                _ => None,
+            })
+            .unwrap();
+        archived_rows.push(serde_json::from_str::<serde_json::Value>(&updates_json).unwrap());
+    }
+    assert_eq!(archived_rows.len(), 2);
+    assert_eq!(archived_rows[0][0]["type"], "BookSnapshot");
+    assert_eq!(archived_rows[0][0]["bids"][0]["quantity"], 3.0);
+    assert_eq!(archived_rows[1][2]["type"], "RowBoundary");
+    assert_eq!(archived_rows[1][4]["quantity"], 2.0);
+    assert_eq!(archived_rows[1][5]["value"], -1.5);
+
+    // Replay scales ONCE via quantity_scaling and matches live packets identically!
+    let reader = HistoricalMarketDataReader::new(Some(root.clone()))
+        .unwrap()
+        .with_feed_source(
+            instrument.clone(),
+            HistoricalFeedSource::external(Some("bbo".to_owned())),
+        );
+    let replayed = reader.load_packets(&instrument, T0, END).unwrap();
+    assert_eq!(replayed, expected_packets);
 
     let _ = fs::remove_dir_all(&root);
 }

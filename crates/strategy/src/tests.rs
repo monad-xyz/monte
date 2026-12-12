@@ -6851,3 +6851,112 @@ fn runner_records_a_fill_while_the_quoted_book_is_empty() {
         }
     }
 }
+
+#[test]
+fn actor_instrument_with_only_scalar_signal_waits_for_book_while_scalar_only_ref_seeds() {
+    let config = StrategyConfig::from_json(
+        r#"
+        {
+          "actors": [
+            {
+              "id": "Quoter:ext",
+              "type": "Quoter",
+              "valuation": "Expression:fair",
+              "instrument": "EXT_MIX.MONUSDC",
+              "quantity": 1000,
+              "iterations_widen": 50,
+              "iterations_max": 100,
+              "baseline_edge_bps": 2,
+              "prop_skew_entry": 0.5,
+              "prop_skew_exit": 0.25,
+              "prop_maintain": 0.3
+            }
+          ],
+          "signals": [
+            {
+              "id": "ExternalScalar:local",
+              "type": "ExternalScalar",
+              "instrument": "EXT_MIX.MONUSDC",
+              "key": "fair"
+            },
+            {
+              "id": "ExternalScalar:macro",
+              "type": "ExternalScalar",
+              "instrument": "EXT_MACRO.BIAS",
+              "key": "bias"
+            },
+            {
+              "id": "Expression:fair",
+              "type": "Expression",
+              "expression": "s0 + s1",
+              "signals": ["ExternalScalar:local", "ExternalScalar:macro"]
+            }
+          ],
+          "feeds": [
+            { "instrument": "EXT_MIX.MONUSDC" },
+            { "instrument": "EXT_MACRO.BIAS" }
+          ],
+          "pnl_monitor_params": {
+            "drawdown_reduce": 500,
+            "drawdown_shutdown": 1500,
+            "pnl_mark_resume_delay_seconds": 0
+          }
+        }
+        "#,
+    )
+    .unwrap();
+    let mut engine = StrategyEngine::from_config(
+        &config,
+        &RuntimeBuildOptions::new(0.01),
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+
+    let actor_inst = InstrumentId::from("EXT_MIX.MONUSDC");
+    let macro_inst = InstrumentId::from("EXT_MACRO.BIAS");
+
+    assert!(!engine.market_data.feeds[&actor_inst].seed_on_scalar());
+    assert!(engine.market_data.feeds[&macro_inst].seed_on_scalar());
+
+    // Leading None on scalar-only reference feed must not seed it.
+    engine
+        .on_market_data_packet(MarketDataPacket::scalar_update(
+            monte_feed::ScalarUpdate::new(1, macro_inst.clone(), "bias", None),
+        ))
+        .unwrap();
+    assert!(!engine.market_data.feed_is_valid(&macro_inst));
+
+    // Finite scalar on the scalar-only reference feed seeds it.
+    engine
+        .on_market_data_packet(MarketDataPacket::scalar_update(
+            monte_feed::ScalarUpdate::new(2, macro_inst.clone(), "bias", Some(0.5)),
+        ))
+        .unwrap();
+    assert!(engine.market_data.feed_is_valid(&macro_inst));
+
+    // Finite scalar on the actor's instrument must NOT seed it before a book
+    // snapshot arrives, even though no book-subscribed signal watches it.
+    let cycle = engine
+        .on_market_data_packet(MarketDataPacket::scalar_update(
+            monte_feed::ScalarUpdate::new(3, actor_inst.clone(), "fair", Some(100.0)),
+        ))
+        .unwrap();
+    assert!(!engine.market_data.feed_is_valid(&actor_inst));
+    assert!(!engine.feeds_valid());
+    assert!(cycle.order_intents.is_empty());
+
+    // Once the actor's book snapshot arrives, all feeds become valid and quoting starts.
+    let seeded = engine
+        .on_market_data_packet(MarketDataPacket::new(vec![
+            monte_engine::MarketDataUpdate::book_snapshot(BookSnapshot::new(
+                4,
+                actor_inst.clone(),
+                vec![FeedBookLevel::aggregate(99.5, 10_000.0)],
+                vec![FeedBookLevel::aggregate(101.5, 10_000.0)],
+            )),
+        ]))
+        .unwrap();
+    assert!(engine.market_data.feed_is_valid(&actor_inst));
+    assert!(engine.feeds_valid());
+    assert_eq!(seeded.order_intents.len(), 2);
+}

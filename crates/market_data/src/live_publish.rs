@@ -289,27 +289,41 @@ fn header_is_plain(
         && header.source_message_id.is_none()
 }
 
+fn flat_book_delta(book: monte_feed::BookUpdate) -> LiveMarketDataUpdate {
+    LiveMarketDataUpdate::BookDelta {
+        side: LiveSide::from(book.side),
+        price: book.price,
+        qty_before: (book.qty_before.is_finite() && book.qty_before != 0.0)
+            .then_some(book.qty_before),
+        qty_after: book.qty_after,
+        level: book.level.map(|level| level as u64),
+    }
+}
+
 /// Convert normalized updates into the flat wire variants where lossless, so
-/// publishers use the hand-written serializer and consumers stay on the fast
-/// canonical parser instead of falling back to `serde_json`.
+/// publishers and archivers use the hand-written serializer and consumers stay
+/// on the fast canonical parser instead of falling back to `serde_json`.
 pub fn flat_live_updates_from_market_data_updates(
     updates: Vec<MarketDataUpdate>,
 ) -> Vec<LiveMarketDataUpdate> {
     use monte_engine::{
-        GenericSourceEventType, MarketDataUpdatePayload, PublicTradeUpdate, SnapshotUpdate,
-        SourceEventType,
+        GenericSourceEventType, LevelUpdate, MarketDataUpdatePayload, PublicTradeUpdate,
+        SnapshotUpdate, SourceEventType,
     };
-    updates
-        .into_iter()
-        .map(|update| match update.payload {
+    let mut out = Vec::with_capacity(updates.len());
+    for update in updates {
+        match update.payload {
             MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(snapshot))
                 if header_is_plain(
                     &update.header,
                     SourceEventType::Generic(GenericSourceEventType::BookSnapshot),
-                ) && snapshot.bids.iter().all(|l| l.orders().is_empty())
+                ) && snapshot.instrument == update.header.instrument
+                    && snapshot.timestamp == update.header.timestamp_ns
+                    && snapshot.curves.is_none()
+                    && snapshot.bids.iter().all(|l| l.orders().is_empty())
                     && snapshot.asks.iter().all(|l| l.orders().is_empty()) =>
             {
-                LiveMarketDataUpdate::BookSnapshot {
+                out.push(LiveMarketDataUpdate::BookSnapshot {
                     bids: snapshot
                         .bids
                         .into_iter()
@@ -326,27 +340,69 @@ pub fn flat_live_updates_from_market_data_updates(
                                 .with_order_count(level.order_count)
                         })
                         .collect(),
+                });
+            }
+            MarketDataUpdatePayload::Level(LevelUpdate::BookUpdate(book))
+                if header_is_plain(
+                    &update.header,
+                    SourceEventType::Generic(GenericSourceEventType::LevelUpdate),
+                ) && book.timestamp == update.header.timestamp_ns
+                    && book.blockchain_attrs.is_none()
+                    && book.curve.is_none() =>
+            {
+                if matches!(out.last(), Some(LiveMarketDataUpdate::BookDelta { .. })) {
+                    out.push(LiveMarketDataUpdate::RowBoundary);
                 }
+                out.push(flat_book_delta(book));
+            }
+            MarketDataUpdatePayload::Level(LevelUpdate::MultiLevelBookUpdate(multi))
+                if header_is_plain(
+                    &update.header,
+                    SourceEventType::Generic(GenericSourceEventType::LevelUpdate),
+                ) && multi.timestamp == update.header.timestamp_ns
+                    && !multi.updates.is_empty()
+                    && multi
+                        .updates
+                        .iter()
+                        .all(|book| book.blockchain_attrs.is_none() && book.curve.is_none()) =>
+            {
+                if matches!(out.last(), Some(LiveMarketDataUpdate::BookDelta { .. })) {
+                    out.push(LiveMarketDataUpdate::RowBoundary);
+                }
+                out.extend(multi.updates.into_iter().map(flat_book_delta));
             }
             MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(trade))
                 if header_is_plain(
                     &update.header,
                     SourceEventType::Generic(GenericSourceEventType::PublicTrade),
-                ) =>
+                ) && trade.timestamp == update.header.timestamp_ns =>
             {
-                LiveMarketDataUpdate::Trade {
+                out.push(LiveMarketDataUpdate::Trade {
                     side: LiveSide::from(trade.side),
                     price: trade.price,
                     quantity: trade.size,
                     trade_id: None,
-                }
+                });
             }
-            payload => LiveMarketDataUpdate::Update(Box::new(MarketDataUpdate::new(
-                update.header,
-                payload,
+            MarketDataUpdatePayload::Scalar(scalar)
+                if header_is_plain(
+                    &update.header,
+                    SourceEventType::Generic(GenericSourceEventType::Scalar),
+                ) && scalar.instrument == update.header.instrument
+                    && scalar.timestamp == update.header.timestamp_ns =>
+            {
+                let value = scalar.finite_value();
+                out.push(LiveMarketDataUpdate::Scalar {
+                    key: scalar.key,
+                    value,
+                });
+            }
+            payload => out.push(LiveMarketDataUpdate::Update(Box::new(
+                MarketDataUpdate::new(update.header, payload),
             ))),
-        })
-        .collect()
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -478,6 +534,14 @@ pub fn encode_envelope_payload(
         updates,
     )?;
     Ok(body.stamped(published_ts_ns))
+}
+
+/// Serialize canonical `schema_version: 1` wire updates into a compact JSON
+/// array using the same wire encoder as live NATS publishing.
+pub fn encode_live_updates(updates: &[LiveMarketDataUpdate]) -> serde_json::Result<String> {
+    let mut bytes = Vec::with_capacity(ENVELOPE_CAPACITY);
+    wire::write_updates(&mut bytes, updates)?;
+    Ok(String::from_utf8(bytes).expect("canonical wire updates are valid UTF-8"))
 }
 
 /// Room for a typical envelope, so encoding one rarely grows its buffer.
@@ -1410,14 +1474,72 @@ mod tests {
             instrument.clone(),
             TradeUpdate::new(100, Side::Buy, 100.5, 0.5),
         );
-        let flattened = flat_live_updates_from_market_data_updates(vec![plain_book, plain_trade]);
-        assert!(matches!(
-            flattened.as_slice(),
-            [
-                LiveMarketDataUpdate::BookSnapshot { .. },
-                LiveMarketDataUpdate::Trade { .. }
-            ]
+        let plain_level = MarketDataUpdate::book_update(
+            instrument.clone(),
+            BookUpdate::new(100, Side::Buy, 100.0, 0.0, 1.5),
+        );
+        let plain_multi = MarketDataUpdate::multi_level_book_update(
+            instrument.clone(),
+            MultiLevelBookUpdate::new(
+                100,
+                vec![
+                    BookUpdate::new(100, Side::Buy, 99.5, 2.0, 3.0).with_level(1),
+                    BookUpdate::new(100, Side::Sell, 101.5, 0.0, 4.0),
+                ],
+            ),
+        );
+        let plain_scalar_finite = MarketDataUpdate::scalar_update(ScalarUpdate::new(
+            100,
+            instrument.clone(),
+            "alpha",
+            Some(-0.25),
         ));
+        let plain_scalar_none = MarketDataUpdate::scalar_update(ScalarUpdate::new(
+            100,
+            instrument.clone(),
+            "beta",
+            None,
+        ));
+        let flattened = flat_live_updates_from_market_data_updates(vec![
+            plain_book,
+            plain_trade,
+            plain_level,
+            plain_multi,
+            plain_scalar_finite,
+            plain_scalar_none,
+        ]);
+        assert!(
+            matches!(
+                flattened.as_slice(),
+                [
+                    LiveMarketDataUpdate::BookSnapshot { .. },
+                    LiveMarketDataUpdate::Trade { .. },
+                    LiveMarketDataUpdate::BookDelta {
+                        side: LiveSide::Buy,
+                        price,
+                        qty_before: None,
+                        qty_after,
+                        level: None,
+                    },
+                    LiveMarketDataUpdate::RowBoundary,
+                    LiveMarketDataUpdate::BookDelta {
+                        side: LiveSide::Buy,
+                        qty_before: Some(2.0),
+                        level: Some(1),
+                        ..
+                    },
+                    LiveMarketDataUpdate::BookDelta {
+                        side: LiveSide::Sell,
+                        qty_before: None,
+                        level: None,
+                        ..
+                    },
+                    LiveMarketDataUpdate::Scalar { key: k1, value: Some(v1) },
+                    LiveMarketDataUpdate::Scalar { key: k2, value: None },
+                ] if *price == 100.0 && *qty_after == 1.5 && k1 == "alpha" && *v1 == -0.25 && k2 == "beta"
+            ),
+            "unexpected flattened updates: {flattened:?}"
+        );
 
         let mut venue_timed_book = MarketDataUpdate::book_snapshot(BookSnapshot::new(
             100,
@@ -1432,16 +1554,54 @@ mod tests {
         );
         venue_timed_trade.header.venue_timestamp_ns = Some(99);
         let mut custom_event_trade = MarketDataUpdate::trade_update(
-            instrument,
+            instrument.clone(),
             TradeUpdate::new(100, Side::Buy, 100.0, 1.0),
         );
         custom_event_trade.header.source_event_type =
             monte_engine::SourceEventType::Generic(monte_engine::GenericSourceEventType::LevelUpdate);
+        let curved_level = MarketDataUpdate::book_update(
+            instrument.clone(),
+            BookUpdate::new(100, Side::Buy, 100.0, 0.0, 1.0)
+                .with_curve(Some(CurveRange::new(100.0, 99.0))),
+        );
+        let onchain_level = MarketDataUpdate::book_update(
+            instrument.clone(),
+            BookUpdate::new(100, Side::Buy, 100.0, 0.0, 1.0).with_blockchain_attrs(
+                BlockchainAttrs {
+                    block_number: 1,
+                    transaction_index: Some(0),
+                    log_index: 0,
+                    transaction_hash: None,
+                },
+            ),
+        );
+        let curved_snapshot = MarketDataUpdate::book_snapshot(
+            BookSnapshot::new(
+                100,
+                instrument.clone(),
+                vec![FeedBookLevel::aggregate(100.0, 1.0)],
+                Vec::<FeedBookLevel>::new(),
+            )
+            .with_curves(BookCurves {
+                bids: vec![LevelCurve {
+                    price: 100.0,
+                    curve: CurveRange::new(100.0, 99.0),
+                }],
+                asks: Vec::new(),
+            }),
+        );
+        let mut venue_timed_scalar =
+            MarketDataUpdate::scalar_update(ScalarUpdate::new(100, instrument, "s", Some(1.0)));
+        venue_timed_scalar.header.venue_timestamp_ns = Some(99);
 
         let kept = flat_live_updates_from_market_data_updates(vec![
             venue_timed_book,
             venue_timed_trade,
             custom_event_trade,
+            curved_level,
+            onchain_level,
+            curved_snapshot,
+            venue_timed_scalar,
         ]);
         assert!(kept
             .iter()

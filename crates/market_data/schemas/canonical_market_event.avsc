@@ -56,7 +56,7 @@
     {
       "name": "updatesJson",
       "type": "string",
-      "doc": "JSON array of serialized monte_engine::MarketDataUpdate values."
+      "doc": "Canonical schema_version 1 JSON array of LiveMarketDataUpdate wire objects (BookSnapshot, BookDelta, Trade, Scalar, RowBoundary, Status, or lossless MarketDataUpdate fallback) in unscaled venue units."
     }
   ]
 }

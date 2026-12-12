@@ -1,8 +1,14 @@
 use super::config::{
     ArchiverConfig, parse_subjects, subjects_overlap, validate_non_overlapping_subjects,
 };
-use super::writer::sanitize_path_component;
+use super::writer::{
+    EnvelopeArchiveWriters, SequenceGap, SequenceTracker, sanitize_path_component,
+};
+use crate::live_consume::EnvelopeMeta;
 use crate::recorder_common::AvroCodecChoice;
+use monte_core::InstrumentId;
+use monte_engine::MarketDataPacket;
+use monte_feed::ScalarUpdate;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -191,5 +197,112 @@ fn env_config_requires_spool_nats_url_and_subjects() {
             assert!(format!("{err:#}").contains("overlapping"));
         },
     );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sequence_tracker_detects_gaps_ignores_reorders_and_resets_on_session_change() {
+    let mut tracker = SequenceTracker::default();
+    assert_eq!(tracker.observe(Some("sess-1"), Some(0)), None);
+    assert_eq!(tracker.observe(Some("sess-1"), Some(1)), None);
+    // Out-of-order / duplicate does not report a gap or rewind the high-water mark.
+    assert_eq!(tracker.observe(Some("sess-1"), Some(1)), None);
+    assert_eq!(tracker.observe(Some("sess-1"), Some(0)), None);
+    assert_eq!(tracker.observe(Some("sess-1"), Some(2)), None);
+    // Jumping from 2 to 5 reports 2 missed envelopes (3 and 4) and advances to 5.
+    assert_eq!(
+        tracker.observe(Some("sess-1"), Some(5)),
+        Some(SequenceGap {
+            expected: 3,
+            actual: 5,
+            missed: 2,
+        })
+    );
+    assert_eq!(tracker.observe(Some("sess-1"), Some(6)), None);
+
+    // Session change resets cleanly even if the new session restarts at 0 or higher.
+    assert_eq!(tracker.observe(Some("sess-2"), Some(0)), None);
+    assert_eq!(tracker.observe(Some("sess-2"), Some(1)), None);
+    assert_eq!(tracker.observe(Some("sess-3"), Some(10)), None);
+    assert_eq!(
+        tracker.observe(Some("sess-3"), Some(13)),
+        Some(SequenceGap {
+            expected: 11,
+            actual: 13,
+            missed: 2,
+        })
+    );
+}
+
+#[test]
+fn envelope_archive_writers_tracks_sequence_gaps_and_resets_across_sessions() {
+    let root = temp_dir("sequence-gaps");
+    let make_meta = |session: &str, seq: u64, ts: u64| EnvelopeMeta {
+        feed_id: "EXT_MODEL.MONUSDC.default".to_owned(),
+        exchange: "EXT_MODEL".to_owned(),
+        instrument: InstrumentId::from("EXT_MODEL.MONUSDC"),
+        channel: "default".to_owned(),
+        market_type: None,
+        publisher_sequence: Some(seq),
+        publisher_session_id: Some(session.to_owned()),
+        event_ts_ns: Some(ts),
+        received_ts_ns: Some(ts),
+        normalized_ts_ns: Some(ts),
+        published_ts_ns: Some(ts),
+    };
+    let make_packet = |ts: u64, val: f64| {
+        MarketDataPacket::scalar_update(ScalarUpdate::new(ts, "EXT_MODEL.MONUSDC", "alpha", Some(val)))
+    };
+
+    const T0: u64 = 1_795_467_590_000_000_000;
+    crate::test_env::with_env(&[("MARKET_DATA_SEGMENT_SPOOL", Some("none"))], || {
+        let mut writers = EnvelopeArchiveWriters::new(
+            root.join("external"),
+            Some(Duration::from_secs(60)),
+            AvroCodecChoice::Null,
+        );
+        writers
+            .write_packet(&make_meta("sess-1", 0, T0), &make_packet(T0, 1.0), T0 as i64)
+            .unwrap();
+        // Empty-updates envelope consumes sequence 1 cleanly.
+        writers.observe_empty_envelope(&make_meta("sess-1", 1, T0 + 1));
+        writers
+            .write_packet(
+                &make_meta("sess-1", 2, T0 + 2),
+                &make_packet(T0 + 2, 2.0),
+                (T0 + 2) as i64,
+            )
+            .unwrap();
+        assert_eq!(writers.sequence_gaps_detected(), 0);
+
+        // Skipping sequence 3 and 4 triggers one gap warning.
+        writers
+            .write_packet(
+                &make_meta("sess-1", 5, T0 + 5),
+                &make_packet(T0 + 5, 3.0),
+                (T0 + 5) as i64,
+            )
+            .unwrap();
+        assert_eq!(writers.sequence_gaps_detected(), 1);
+
+        // Session change resets tracking cleanly without incrementing gap count.
+        writers
+            .write_packet(
+                &make_meta("sess-2", 0, T0 + 6),
+                &make_packet(T0 + 6, 4.0),
+                (T0 + 6) as i64,
+            )
+            .unwrap();
+        writers
+            .write_packet(
+                &make_meta("sess-2", 1, T0 + 7),
+                &make_packet(T0 + 7, 5.0),
+                (T0 + 7) as i64,
+            )
+            .unwrap();
+        assert_eq!(writers.sequence_gaps_detected(), 1);
+
+        writers.close_all((T0 + 10) as i64).unwrap();
+    });
     let _ = fs::remove_dir_all(&root);
 }

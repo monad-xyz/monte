@@ -241,17 +241,16 @@ fn run_multi_simulation(
     // what the cases' feed configs ask it to keep.
     market_data.set_max_book_depth_bps(combined_max_book_depth_bps(&spec.strategy_cases));
     #[cfg(feature = "profiling")]
-    let market_data = {
-        let mut market_data = market_data;
-        market_data.set_profiling_enabled(profile.enabled());
-        market_data
-    };
+    market_data.set_profiling_enabled(profile.enabled());
 
     let mut cases = Vec::with_capacity(spec.strategy_cases.len());
     for case in &spec.strategy_cases {
         let options = runtime_options(spec, case);
         let engine = StrategyEngine::from_config(&case.strategy, &options, registry)
             .with_context(|| format!("failed to build strategy case {}", case.name))?;
+        for instrument in engine.strategy.traded_instruments() {
+            market_data.set_feed_seed_on_scalar(&instrument, false);
+        }
         #[cfg(feature = "profiling")]
         let engine = {
             let mut engine = engine;

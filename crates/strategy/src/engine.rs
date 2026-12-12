@@ -191,6 +191,9 @@ impl StrategyEngine {
         )?;
         market_data.set_max_book_depth_bps(max_book_depth_bps_from_settings(&config.feed_settings));
         let strategy = StrategyRuntime::from_config(config, options)?;
+        for instrument in strategy.traded_instruments() {
+            market_data.set_feed_seed_on_scalar(&instrument, false);
+        }
         let pnl_mark_signals = pnl_mark_signals_for_config(config, options)?;
         if pnl_mark_signals.is_empty() {
             return Err(StrategyEngineBuildError::MissingPnlMarkSignal);

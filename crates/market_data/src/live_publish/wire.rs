@@ -152,7 +152,10 @@ impl Serialize for Source {
 /// serializing them key by key cost about twice as much. The bytes are
 /// `serde_json`'s: the same keys in the same order, numbers as it writes them
 /// (see [`write_f64`]), and strings and `MarketDataUpdate`s through it.
-fn write_updates(out: &mut Vec<u8>, updates: &[LiveMarketDataUpdate]) -> serde_json::Result<()> {
+pub(super) fn write_updates(
+    out: &mut Vec<u8>,
+    updates: &[LiveMarketDataUpdate],
+) -> serde_json::Result<()> {
     out.push(b'[');
     for (index, update) in updates.iter().enumerate() {
         if index > 0 {

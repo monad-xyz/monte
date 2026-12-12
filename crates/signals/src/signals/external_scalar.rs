@@ -8,9 +8,10 @@
 //! - Subscribes to scalar updates for `instrument`.
 //! - Starts invalid until a finite value arrives for `key`.
 //! - Emits `SignalValue::Number(value)` when the latest value for `key` is
-//!   finite and the feed is neither stale nor gapped.
+//!   finite.
 //! - Becomes invalid when `value: None` (or a non-finite float) arrives for
-//!   `key`, or when the live runtime marks the feed stale or gapped.
+//!   `key`. Feed-level staleness and sequence gaps are enforced uniformly at
+//!   `MarketDataEngine::feed_is_valid`, matching book and trade signals.
 
 use monte_config::SignalConfig;
 use monte_core::{InstrumentId, SignalId};
@@ -45,14 +46,10 @@ impl Signal for ExternalScalarSignal {
     }
 
     fn on_scalar_update(&mut self, _ctx: &SignalContext, event: &FeedScalarUpdate) -> SignalUpdate {
-        if event.feed.is_stale() || event.feed.is_gapped() {
-            return self.set_number_and_validity(None);
+        if event.update.key != self.key {
+            return SignalUpdate::none();
         }
-        let next = match &event.update {
-            Some(update) if update.key == self.key => update.finite_value(),
-            _ => event.feed.scalar(&self.key),
-        };
-        self.set_number_and_validity(next)
+        self.set_number_and_validity(event.update.finite_value())
     }
 
     fn value(&self) -> SignalValue {
@@ -132,7 +129,7 @@ mod tests {
     }
 
     #[test]
-    fn external_scalar_tracks_validity_invalidation_nan_and_feed_health() {
+    fn external_scalar_tracks_validity_invalidation_and_nan() {
         let mut runtime = SignalGraph::from_configs(
             &[signal_config(
                 "ExternalScalar:alpha",
@@ -163,54 +160,34 @@ mod tests {
         assert!(runtime.is_valid(&id));
         assert_signal_number_close(&runtime, "ExternalScalar:alpha", 1.5);
 
+        // Unrelated key leaves valid signal unchanged and emits no notification.
+        let notes = apply_scalar(&mut runtime, &mut feed, 3, "beta", None);
+        assert!(notes.is_empty());
+        assert!(runtime.is_valid(&id));
+        assert_signal_number_close(&runtime, "ExternalScalar:alpha", 1.5);
+
         // Repeating the same value emits no dirty notification.
-        let notes = apply_scalar(&mut runtime, &mut feed, 3, "alpha", Some(1.5));
+        let notes = apply_scalar(&mut runtime, &mut feed, 4, "alpha", Some(1.5));
         assert!(notes.is_empty());
 
         // Explicit None invalidates while retaining previous value slot.
-        let notes = apply_scalar(&mut runtime, &mut feed, 4, "alpha", None);
+        let notes = apply_scalar(&mut runtime, &mut feed, 5, "alpha", None);
         assert_notification(&notes, "ExternalScalar:alpha", false, true);
         assert!(!runtime.is_valid(&id));
 
         // Non-finite (NaN / Inf) stays invalid.
-        let notes = apply_scalar(&mut runtime, &mut feed, 5, "alpha", Some(f64::NAN));
+        let notes = apply_scalar(&mut runtime, &mut feed, 6, "alpha", Some(f64::NAN));
+        assert!(notes.is_empty());
+        assert!(!runtime.is_valid(&id));
+        let notes = apply_scalar(&mut runtime, &mut feed, 7, "alpha", Some(f64::INFINITY));
         assert!(notes.is_empty());
         assert!(!runtime.is_valid(&id));
 
         // Recovery with a new value marks both value and validity changed.
-        let notes = apply_scalar(&mut runtime, &mut feed, 6, "alpha", Some(2.25));
+        let notes = apply_scalar(&mut runtime, &mut feed, 8, "alpha", Some(2.25));
         assert_notification(&notes, "ExternalScalar:alpha", true, true);
         assert!(runtime.is_valid(&id));
         assert_signal_number_close(&runtime, "ExternalScalar:alpha", 2.25);
-
-        // Live stale state invalidates the signal; recovery restores it.
-        feed.set_stale(true);
-        let notes = runtime.on_scalar_update(&FeedScalarUpdate::synthetic(&feed, 7));
-        assert_notification(&notes, "ExternalScalar:alpha", false, true);
-        assert!(!runtime.is_valid(&id));
-
-        // Stale updates still update underlying feed storage without marking signal valid.
-        let notes = apply_scalar(&mut runtime, &mut feed, 8, "alpha", Some(3.0));
-        assert!(notes.is_empty());
-        assert!(!runtime.is_valid(&id));
-
-        feed.set_stale(false);
-        let notes = runtime.on_scalar_update(&FeedScalarUpdate::synthetic(&feed, 9));
-        assert_notification(&notes, "ExternalScalar:alpha", true, true);
-        assert!(runtime.is_valid(&id));
-        assert_signal_number_close(&runtime, "ExternalScalar:alpha", 3.0);
-
-        // Live gapped state also invalidates the signal.
-        feed.set_gapped(true);
-        let notes = runtime.on_scalar_update(&FeedScalarUpdate::synthetic(&feed, 10));
-        assert_notification(&notes, "ExternalScalar:alpha", false, true);
-        assert!(!runtime.is_valid(&id));
-
-        feed.set_gapped(false);
-        let notes = runtime.on_scalar_update(&FeedScalarUpdate::synthetic(&feed, 11));
-        assert_notification(&notes, "ExternalScalar:alpha", false, true);
-        assert!(runtime.is_valid(&id));
-        assert_signal_number_close(&runtime, "ExternalScalar:alpha", 3.0);
     }
 
     #[test]

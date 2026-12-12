@@ -96,16 +96,19 @@ pub fn run_archiver_loop(config: &ArchiverConfig, stop: &AtomicBool) -> Result<(
                 let wall_now_ns = now_timestamp_ns()?;
                 match parse_unscaled_market_data_envelope(&message.payload) {
                     Ok(Some(parsed)) => {
-                        if let Some(packet) = &parsed.packet
-                            && let Err(error) =
+                        if let Some(packet) = &parsed.packet {
+                            if let Err(error) =
                                 writers.write_packet(&parsed.meta, packet, wall_now_ns)
-                        {
-                            break Err(error).with_context(|| {
-                                format!(
-                                    "envelope_archiver failed to archive message on {}",
-                                    message.subject
-                                )
-                            });
+                            {
+                                break Err(error).with_context(|| {
+                                    format!(
+                                        "envelope_archiver failed to archive message on {}",
+                                        message.subject
+                                    )
+                                });
+                            }
+                        } else {
+                            writers.observe_empty_envelope(&parsed.meta);
                         }
                     }
                     Ok(None) => {

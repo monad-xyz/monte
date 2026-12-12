@@ -504,9 +504,17 @@ tokens, whitespace, and non-final `>` wildcards are also rejected).
   (`CanonicalMarketEvent`). Every row records `receivedTimestampNs`,
   `eventTimestampNs`, `normalizedTimestampNs`, `exchange`, `instrument`,
   `channel`, `marketType`, `publisherSequence`, `publisherSessionId`, and
-  `updatesJson`. Envelopes are stored unscaled (decoded venue units), and each
-  file header carries `market_definition` JSON so replay and catalog discovery
-  need no external market config.
+  `updatesJson`. `updatesJson` stores the canonical `schema_version: 1`
+  `LiveMarketDataUpdate` JSON array (`BookSnapshot`, `BookDelta`, `Trade`,
+  `Scalar`, `RowBoundary`, `Status`, or a lossless `MarketDataUpdate` fallback)
+  in unscaled venue units, so internal domain refactors do not break historical
+  replay and each file header carries `market_definition` JSON so replay and
+  catalog discovery need no external market config.
+- **Sequence-gap warnings:** `envelope_archiver` tracks `publisher_sequence`
+  per `(instrument, channel, publisher_session_id)`. When `publisher_session_id`
+  changes, tracking resets cleanly; if a sequence skips within a session,
+  `envelope_archiver` logs a warning to `stderr` naming the stream, session,
+  expected/actual sequence, and count of missed envelopes.
 - **Idle-partition rotation during steady traffic:** every 200 ms — both when
   NATS is idle and while other subjects are actively streaming —
   `envelope_archiver` checks all open stream writers and rotates any partition
@@ -640,4 +648,4 @@ the same instrument must configure the same `archive_source` and
 | `multiple external channels (...) without a default channel` | More than one non-`default` channel exists under `external/<exchange>/<instrument>/` and `archive_channel` was omitted. | Specify `"archive_channel": "<channel>"` in `feed_settings` for that instrument. |
 | `venue <NAME> of <NAME>.<SYMBOL> is in neither BASE_UNIT_VENUES nor CONTRACT_SIZED_VENUES in instrument_metadata.rs` | Non-built-in venue prefix does not use `EXT`, `EXTERNAL`, or `EXT_<NAME>`. Arbitrary unknown prefixes are rejected to catch typos. | Rename the custom feed's venue to `EXT`, `EXTERNAL`, or `EXT_<NAME>` (for example, `EXT_MODEL.BTCUSDT`), which defaults to base units with no catalog edits. |
 | `MARKET_DATA_SEGMENT_SPOOL is required` on `envelope_archiver` startup | `MARKET_DATA_SEGMENT_SPOOL` is unset or blank; archivers refuse to silently write unannounced segments. | Point `MARKET_DATA_SEGMENT_SPOOL` at the host's spool directory in production, or set `MARKET_DATA_SEGMENT_SPOOL=none` for local/smoke runs. |
-| `ExternalScalar` stays invalid (blank in sample CSV or downstream Signals invalid) | No finite `Scalar` update arrived for `(instrument, key)`, the publisher sent `"value": null` / omitted `"value"` / non-finite float, `key` mismatches, or in live mode the feed is stale (>30 s old / silent) or gapped (skipped `publisher_sequence`). | Inspect the archived window with `feed_replay --type all`, verify `key` spelling and finite numeric `value`, confirm `received_ts_ns` is current UTC nanoseconds, and check `publisher_sequence` continuity and `publisher_session_id` rotation. |
+| `ExternalScalar` stays invalid (blank in sample CSV or downstream Signals invalid) | No finite `Scalar` update arrived for `(instrument, key)`, the publisher sent `"value": null` / omitted `"value"` / non-finite float, or `key` mismatches. (In live mode, stale or gapped feeds mark the feed invalid uniformly at `MarketDataEngine::feed_is_valid`, holding Actors and cancelling open orders rather than mutating `ExternalScalar`'s own validity.) | Inspect the archived window with `feed_replay --type all`, verify `key` spelling and finite numeric `value`, confirm `received_ts_ns` is current UTC nanoseconds, and check `publisher_sequence` continuity and `publisher_session_id` rotation. |

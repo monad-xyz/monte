@@ -172,9 +172,20 @@ impl GenericHistoricalSource {
 }
 
 fn decode_row(row: ArchivedCanonicalEvent) -> Result<DecodedRow> {
-    let updates: Vec<MarketDataUpdate> = serde_json::from_str(&row.updates_json).with_context(
-        || format!("invalid updatesJson for external instrument {}", row.instrument),
-    )?;
+    let timestamp_ns = Timestamp::try_from(row.received_timestamp_ns).with_context(|| {
+        format!(
+            "negative receivedTimestampNs ({}) for external instrument {}",
+            row.received_timestamp_ns, row.instrument
+        )
+    })?;
+    let canonical_instrument =
+        crate::live_consume::canonical_instrument(&row.exchange, &row.instrument);
+    let instrument = InstrumentId::from(canonical_instrument.as_str());
+    let updates =
+        crate::live_consume::decode_wire_updates(&row.updates_json, &instrument, timestamp_ns)
+            .with_context(|| {
+                format!("invalid updatesJson for external instrument {}", row.instrument)
+            })?;
     let packet_timestamp_ns = if let Some(first) = updates.first() {
         let first_ts = first.timestamp();
         ensure!(
@@ -189,7 +200,7 @@ fn decode_row(row: ArchivedCanonicalEvent) -> Result<DecodedRow> {
     Ok(DecodedRow {
         received_timestamp_ns: row.received_timestamp_ns,
         packet_timestamp_ns,
-        instrument: row.instrument,
+        instrument: canonical_instrument,
         updates,
     })
 }
