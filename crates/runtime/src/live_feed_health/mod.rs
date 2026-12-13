@@ -467,6 +467,16 @@ impl FeedSilence {
         now_ns: u64,
     ) {
         let instrument = &envelope.meta.instrument;
+        if envelope
+            .packet
+            .as_ref()
+            .is_some_and(|packet| is_unexpected_snapshot(packet, market_data))
+        {
+            if let Some(feed) = self.feeds.get_mut(instrument) {
+                feed.last_packet_order = PacketTimeOrder::New;
+            }
+            return;
+        }
         let session = envelope.meta.publisher_session_id.as_deref();
         let packet_ts_ns = envelope
             .packet

@@ -143,6 +143,19 @@ pub(crate) fn check_configured_subjects(
     configured_subjects: &[String],
     policy: SubjectCheckPolicy,
 ) -> Result<BTreeMap<InstrumentId, String>, String> {
+    for pattern in configured_subjects {
+        if pattern.is_empty()
+            || pattern
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_ascii_control())
+            || pattern.split('.').any(str::is_empty)
+        {
+            return Err(format!(
+                "{} contains invalid NATS subject {pattern:?}: must be non-empty without whitespace or empty tokens",
+                policy.subject_arg_label
+            ));
+        }
+    }
     let label = policy.subject_arg_label;
     let mut expected_by_instrument = BTreeMap::new();
     for instrument in instruments {

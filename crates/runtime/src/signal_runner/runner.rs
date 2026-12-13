@@ -68,6 +68,14 @@ impl SignalRunner {
         config: &SignalRunnerConfig,
         registry: &SignalRegistry,
     ) -> Result<Self, SignalRunnerError> {
+        Self::new_with_subjects(config, registry, &config.subjects)
+    }
+
+    pub(super) fn new_with_subjects(
+        config: &SignalRunnerConfig,
+        registry: &SignalRegistry,
+        configured_subjects: &[String],
+    ) -> Result<Self, SignalRunnerError> {
         let validation = registry.validation_registry();
         config.validate_with_registry(&validation)?;
 
@@ -133,14 +141,18 @@ impl SignalRunner {
             });
         }
 
-        let expected_subjects = resolve_subjects(
-            &feed_instruments,
-            config.onchain_blocks,
-            &config.feed_overrides,
-            &config.subjects,
-        )
-        .map(|resolved| resolved.expected_by_instrument)
-        .unwrap_or_default();
+        let expected_subjects = if feed_instruments.is_empty() {
+            BTreeMap::new()
+        } else {
+            resolve_subjects(
+                &feed_instruments,
+                config.onchain_blocks,
+                &config.feed_overrides,
+                configured_subjects,
+            )
+            .map_err(SignalRunnerError::Usage)?
+            .expected_by_instrument
+        };
 
         let dirty_scratch = vec![false; outputs.len()];
         Ok(Self {
@@ -172,12 +184,12 @@ impl SignalRunner {
         &self.feed_instruments
     }
 
-    pub fn expected_subjects(&self) -> &BTreeMap<InstrumentId, String> {
-        &self.expected_subjects
+    pub fn has_feed(&self, instrument: &InstrumentId) -> bool {
+        self.core.market_data.feeds.contains_key(instrument)
     }
 
-    pub(super) fn set_expected_subjects(&mut self, expected: BTreeMap<InstrumentId, String>) {
-        self.expected_subjects = expected;
+    pub fn expected_subjects(&self) -> &BTreeMap<InstrumentId, String> {
+        &self.expected_subjects
     }
 
     /// Defense-in-depth subject filter: returns `false` if `instrument` is
@@ -555,6 +567,18 @@ impl SignalRunnerCore {
                     output.pending_valid = None;
                     output.retry_backoff_ns = 0;
                 }
+                continue;
+            }
+
+            if output.retry_backoff_ns > 0
+                && output
+                    .pending_publish_at_ns
+                    .is_some_and(|due| received_ts_ns < due)
+            {
+                if signal_dirty || output.pending_valid != Some(effective_valid) {
+                    output.pending_event_ts_ns = Some(event_ts_ns);
+                }
+                output.pending_valid = Some(effective_valid);
                 continue;
             }
 

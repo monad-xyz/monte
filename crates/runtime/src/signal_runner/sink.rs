@@ -209,12 +209,19 @@ pub struct NatsSignalSink {
     subject_prefix: String,
     sender: Option<SyncSender<NatsCommand>>,
     dropped: Arc<AtomicU64>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl NatsSignalSink {
     pub fn connect(nats_addr: String, subject_prefix: String) -> Self {
-        let initial_client = match NatsClient::connect(&nats_addr, "monte-signal-runner-pub", &[]) {
+        let initial_client = match NatsClient::connect_with_timeouts(
+            &nats_addr,
+            "monte-signal-runner-pub",
+            &[],
+            STREAM_CONNECT_TIMEOUT,
+            STREAM_WRITE_TIMEOUT,
+        ) {
             Ok(client) => Some(client),
             Err(error) => {
                 eprintln!(
@@ -226,17 +233,26 @@ impl NatsSignalSink {
         };
         let (sender, receiver) = mpsc::sync_channel(SINK_QUEUE_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_dropped = Arc::clone(&dropped);
+        let worker_shutdown = Arc::clone(&shutdown);
         let worker = thread::Builder::new()
             .name("signal-runner-nats-sink".to_owned())
             .spawn(move || {
-                nats_sink_loop(nats_addr, initial_client, receiver, worker_dropped);
+                nats_sink_loop(
+                    nats_addr,
+                    initial_client,
+                    receiver,
+                    worker_dropped,
+                    worker_shutdown,
+                );
             })
             .expect("signal runner NATS sink thread must spawn");
         Self {
             subject_prefix,
             sender: Some(sender),
             dropped,
+            shutdown,
             worker: Some(worker),
         }
     }
@@ -247,6 +263,20 @@ impl SignalSink for NatsSignalSink {
         let Some(sender) = self.sender.as_ref() else {
             return false;
         };
+        let subject = format!(
+            "{}.{}.{}",
+            self.subject_prefix, envelope.group, envelope.name
+        );
+        if subject.is_empty()
+            || subject
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_ascii_control())
+            || subject.split('.').any(str::is_empty)
+        {
+            eprintln!("signal runner NATS sink rejected invalid publish subject {subject:?}");
+            record_drop(&self.dropped, "NATS sink");
+            return false;
+        }
         let payload = match serde_json::to_vec(envelope) {
             Ok(payload) => payload,
             Err(error) => {
@@ -258,10 +288,6 @@ impl SignalSink for NatsSignalSink {
                 return false;
             }
         };
-        let subject = format!(
-            "{}.{}.{}",
-            self.subject_prefix, envelope.group, envelope.name
-        );
         let key = (envelope.group.clone(), envelope.name.clone());
         match sender.try_send(NatsCommand::Publish {
             key,
@@ -282,7 +308,7 @@ impl SignalSink for NatsSignalSink {
             return;
         };
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if sender.send(NatsCommand::Flush(ack_tx)).is_ok() {
+        if sender.try_send(NatsCommand::Flush(ack_tx)).is_ok() {
             let _ = ack_rx.recv_timeout(FLUSH_WAIT_TIMEOUT);
         }
     }
@@ -295,6 +321,7 @@ impl SignalSink for NatsSignalSink {
 impl Drop for NatsSignalSink {
     fn drop(&mut self) {
         self.flush();
+        self.shutdown.store(true, Ordering::Release);
         self.sender.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -310,7 +337,13 @@ fn try_reconnect_and_resync_nats(
     reconnect_delay: &mut Duration,
     next_reconnect: &mut Instant,
 ) -> bool {
-    match NatsClient::connect(nats_addr, "monte-signal-runner-pub", &[]) {
+    match NatsClient::connect_with_timeouts(
+        nats_addr,
+        "monte-signal-runner-pub",
+        &[],
+        STREAM_CONNECT_TIMEOUT,
+        STREAM_WRITE_TIMEOUT,
+    ) {
         Ok(mut connected) => {
             if *needs_resync {
                 let mut entries: Vec<&LatestNatsPayload> = latest_by_output.values().collect();
@@ -343,6 +376,7 @@ fn nats_sink_loop(
     mut client: Option<NatsClient>,
     rx: Receiver<NatsCommand>,
     dropped: Arc<AtomicU64>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let mut latest_by_output: BTreeMap<OutputKey, LatestNatsPayload> = BTreeMap::new();
     let mut needs_resync = client.is_none();
@@ -352,6 +386,9 @@ fn nats_sink_loop(
     let mut next_reconnect = Instant::now();
 
     loop {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
         if answered_at.elapsed() >= NATS_ANSWER_INTERVAL {
             answered_at = Instant::now();
             if let Some(nats) = client.as_mut()
@@ -607,6 +644,7 @@ pub struct LineStreamSignalSink {
     label: String,
     sender: Option<SyncSender<StreamCommand>>,
     dropped: Arc<AtomicU64>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -625,17 +663,26 @@ impl LineStreamSignalSink {
         };
         let (sender, receiver) = mpsc::sync_channel(SINK_QUEUE_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_dropped = Arc::clone(&dropped);
+        let worker_shutdown = Arc::clone(&shutdown);
         let worker = thread::Builder::new()
             .name("signal-runner-stream-sink".to_owned())
             .spawn(move || {
-                stream_sink_loop(endpoint, initial_writer, receiver, worker_dropped);
+                stream_sink_loop(
+                    endpoint,
+                    initial_writer,
+                    receiver,
+                    worker_dropped,
+                    worker_shutdown,
+                );
             })
             .expect("signal runner stream sink thread must spawn");
         Self {
             label,
             sender: Some(sender),
             dropped,
+            shutdown,
             worker: Some(worker),
         }
     }
@@ -677,7 +724,7 @@ impl SignalSink for LineStreamSignalSink {
             return;
         };
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if sender.send(StreamCommand::Flush(ack_tx)).is_ok() {
+        if sender.try_send(StreamCommand::Flush(ack_tx)).is_ok() {
             let _ = ack_rx.recv_timeout(FLUSH_WAIT_TIMEOUT);
         }
     }
@@ -690,6 +737,7 @@ impl SignalSink for LineStreamSignalSink {
 impl Drop for LineStreamSignalSink {
     fn drop(&mut self) {
         self.flush();
+        self.shutdown.store(true, Ordering::Release);
         self.sender.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -739,6 +787,7 @@ fn stream_sink_loop(
     mut writer: Option<StreamConn>,
     rx: Receiver<StreamCommand>,
     dropped: Arc<AtomicU64>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let label = endpoint.label();
     let mut latest_by_output: BTreeMap<OutputKey, LatestStreamLine> = BTreeMap::new();
@@ -747,6 +796,9 @@ fn stream_sink_loop(
     let mut next_reconnect = Instant::now();
 
     loop {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
         if writer.as_ref().is_some_and(StreamConn::peer_closed) {
             eprintln!("signal runner {label} peer disconnected");
             writer = None;

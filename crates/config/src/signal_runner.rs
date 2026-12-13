@@ -289,10 +289,15 @@ impl SignalRunnerConfig {
         }
 
         for (index, subject) in self.subjects.iter().enumerate() {
-            if subject.is_empty() || subject.chars().any(char::is_whitespace) {
+            if subject.is_empty()
+                || subject
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_ascii_control())
+                || subject.split('.').any(str::is_empty)
+            {
                 errors.push(ValidationError::new(
                     format!("subjects[{index}]"),
-                    "must be a non-empty NATS subject without whitespace",
+                    "must be a non-empty NATS subject without whitespace or empty tokens",
                 ));
             }
         }

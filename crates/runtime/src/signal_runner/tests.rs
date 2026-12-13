@@ -1898,9 +1898,9 @@ fn failing_sink_does_not_advance_last_published_or_sequence_and_retries() {
     assert_eq!(emitted, 0, "dropped emit must not count as emitted");
     assert_eq!(sink.envelopes.len(), 1);
 
-    // Next update while still crossed retries the valid=false transition and
-    // succeeds with sequence = 2 (no lost invalidation, no sequence gap).
-    let t2 = base_ns + 2_000_000;
+    // Next update once the 50ms retry backoff elapses retries the valid=false
+    // transition and succeeds with sequence = 2 (no lost invalidation, no sequence gap).
+    let t2 = t1 + 50_000_000;
     clock.advance_to(t2);
     let emitted = runner.on_envelope(
         snapshot_envelope("BINANCE.BTCUSDT", t2, 2, 106.0, 102.0),
@@ -1980,7 +1980,7 @@ fn tcp_sink_replays_current_invalid_state_after_reconnect_during_silence() {
     thread::sleep(Duration::from_millis(40));
     let listener2 = TcpListener::bind(addr).expect("rebind tcp listener");
     let reader_handle = thread::spawn(move || {
-        let (second, _) = listener2.accept().expect("accept reconnected sink");
+        let second = accept_tcp_with_timeout(&listener2, Duration::from_secs(5));
         let _ = second.set_read_timeout(Some(Duration::from_secs(5)));
         let mut line2 = String::new();
         BufReader::new(second)
@@ -2628,4 +2628,119 @@ fn feed_override_max_feed_silence_seconds_controls_silence_deadline() {
             .market_data()
             .feed_is_valid(&InstrumentId::from("OKX.ETHUSDT"))
     );
+}
+
+fn accept_tcp_with_timeout(listener: &TcpListener, timeout: Duration) -> std::net::TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                return stream;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out after {timeout:?} waiting for TCP reconnect"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => panic!("unexpected accept error: {err}"),
+        }
+    }
+}
+
+#[test]
+fn rejected_emit_backoff_is_honored_across_intermediate_packets() {
+    #[derive(Default)]
+    struct RejectingSink {
+        attempts: usize,
+        accept: bool,
+        emitted: Vec<SignalEnvelope>,
+    }
+    impl SignalSink for RejectingSink {
+        fn emit(&mut self, envelope: &SignalEnvelope) -> bool {
+            self.attempts += 1;
+            if self.accept {
+                self.emitted.push(envelope.clone());
+                true
+            } else {
+                false
+            }
+        }
+        fn flush(&mut self) {}
+        fn dropped_count(&self) -> u64 {
+            0
+        }
+    }
+
+    let base_ns: u64 = 1_700_000_000_000_000_000;
+    let _clock = SimulatedClock::install(base_ns);
+    let config = parse_config(json!({
+        "group": "retry_test",
+        "signals": [
+            {"id": "Midpoint:btc", "type": "Midpoint", "instrument": "BINANCE.BTCUSDT"}
+        ],
+        "outputs": [
+            {"name": "btc", "signal_id": "Midpoint:btc"}
+        ],
+        "sink": {"type": "stdout"}
+    }));
+    let mut runner = SignalRunner::new(&config, &SignalRegistry::with_builtins()).unwrap();
+    let mut sink = RejectingSink::default();
+
+    // First packet triggers emit attempt #1 -> rejected; backoff schedules retry at +50ms.
+    runner.on_envelope(
+        snapshot_envelope("BINANCE.BTCUSDT", base_ns, 0, 100.0, 102.0),
+        base_ns,
+        &mut sink,
+    );
+    assert_eq!(sink.attempts, 1);
+
+    // Intermediate packets before +50ms must NOT hammer sink.emit().
+    for step in 1..=5 {
+        let ts = base_ns + step * 5_000_000; // +5ms..+25ms
+        runner.on_envelope(
+            snapshot_envelope("BINANCE.BTCUSDT", ts, step, 100.0 + step as f64, 102.0 + step as f64),
+            ts,
+            &mut sink,
+        );
+    }
+    assert_eq!(sink.attempts, 1, "backoff must suppress retries before due time");
+
+    // Once due (+50ms), retry fires and succeeds with latest state.
+    sink.accept = true;
+    let due_ns = base_ns + 50_000_000;
+    let emitted = runner.on_health_maintenance(due_ns, &mut sink);
+    assert_eq!(emitted, 1);
+    assert_eq!(sink.attempts, 2);
+    assert_eq!(sink.emitted.len(), 1);
+    assert_eq!(sink.emitted[0].value, Some(SignalOutputValue::Number(106.0)));
+}
+
+#[test]
+fn configured_subjects_reject_crlf_injection_and_empty_tokens() {
+    let instruments = vec![InstrumentId::from("BINANCE.BTCUSDT")];
+    let overrides = std::collections::BTreeMap::new();
+    let err = resolve_subjects(
+        &instruments,
+        monte_config::OnchainBlocks::Finalized,
+        &overrides,
+        &[
+            "md.binance.btcusdt.default".to_owned(),
+            "x 99\r\nPUB evil 4\r\nhack".to_owned(),
+        ],
+    )
+    .unwrap_err();
+    assert!(err.contains("invalid NATS subject"), "{err}");
+
+    let empty_tok = resolve_subjects(
+        &instruments,
+        monte_config::OnchainBlocks::Finalized,
+        &overrides,
+        &["md..default".to_owned()],
+    )
+    .unwrap_err();
+    assert!(empty_tok.contains("invalid NATS subject"), "{empty_tok}");
 }

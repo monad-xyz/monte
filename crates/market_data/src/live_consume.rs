@@ -78,6 +78,18 @@ pub struct NatsClient {
     current_read_timeout: Option<Option<Duration>>,
 }
 
+fn validate_nats_subject(subject: &str, label: &str) -> Result<()> {
+    anyhow::ensure!(
+        !subject.is_empty()
+            && !subject
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_ascii_control())
+            && subject.split('.').all(|token| !token.is_empty()),
+        "invalid NATS {label}: {subject:?}"
+    );
+    Ok(())
+}
+
 impl NatsClient {
     /// Connect to `addr`, `host:port` or `user:pass@host:port` /
     /// `token@host:port` as [`crate::live_publish::nats_addr_from_url`]
@@ -86,9 +98,67 @@ impl NatsClient {
     /// this waits for the server to accept the client, so a rejected identity
     /// fails here rather than on the first read.
     pub fn connect(addr: &str, client_name: &str, subjects: &[String]) -> Result<Self> {
+        Self::connect_inner(addr, client_name, subjects, None, None)
+    }
+
+    /// Like [`Self::connect`], but bounds TCP connect, initial `INFO` handshake
+    /// read, and subsequent socket writes with explicit timeouts.
+    pub fn connect_with_timeouts(
+        addr: &str,
+        client_name: &str,
+        subjects: &[String],
+        connect_timeout: Duration,
+        io_timeout: Duration,
+    ) -> Result<Self> {
+        Self::connect_inner(
+            addr,
+            client_name,
+            subjects,
+            Some(connect_timeout),
+            Some(io_timeout),
+        )
+    }
+
+    fn connect_inner(
+        addr: &str,
+        client_name: &str,
+        subjects: &[String],
+        connect_timeout: Option<Duration>,
+        io_timeout: Option<Duration>,
+    ) -> Result<Self> {
+        for subject in subjects {
+            validate_nats_subject(subject, "subject")?;
+        }
         let (auth, host) = nats_auth::split_nats_addr(addr).map_err(|error| anyhow!(error))?;
-        let stream =
-            TcpStream::connect(host).with_context(|| format!("failed to connect {host}"))?;
+        let stream = match connect_timeout {
+            Some(timeout) => {
+                use std::net::ToSocketAddrs;
+                let mut last_err = None;
+                let mut connected = None;
+                for sock_addr in host
+                    .to_socket_addrs()
+                    .with_context(|| format!("failed to resolve {host}"))?
+                {
+                    match TcpStream::connect_timeout(&sock_addr, timeout) {
+                        Ok(stream) => {
+                            connected = Some(stream);
+                            break;
+                        }
+                        Err(err) => last_err = Some(err),
+                    }
+                }
+                match connected {
+                    Some(stream) => stream,
+                    None => {
+                        return Err(last_err
+                            .map(anyhow::Error::from)
+                            .unwrap_or_else(|| anyhow!("resolved no socket addresses for {host}")))
+                        .with_context(|| format!("failed to connect {host}"));
+                    }
+                }
+            }
+            None => TcpStream::connect(host).with_context(|| format!("failed to connect {host}"))?,
+        };
         stream
             .set_nodelay(true)
             .context("failed to set TCP_NODELAY")?;
@@ -96,6 +166,11 @@ impl NatsClient {
         let writer = stream
             .try_clone()
             .context("failed to clone NATS TCP stream")?;
+        if let Some(timeout) = io_timeout {
+            writer
+                .set_write_timeout(Some(timeout))
+                .context("failed to set NATS write timeout")?;
+        }
         let mut client = Self {
             reader: BufReader::new(stream),
             writer,
@@ -103,11 +178,17 @@ impl NatsClient {
             payload_read_timeout: DEFAULT_PAYLOAD_READ_TIMEOUT,
             current_read_timeout: None,
         };
+        if let Some(timeout) = io_timeout {
+            client.set_read_timeout(Some(timeout))?;
+        }
         let info = client.read_info_line()?;
         let server = nats_auth::read_server_info(&info).map_err(|error| anyhow!(error))?;
         client.write_line(&nats_auth::connect_line(client_name, auth.as_ref()))?;
         if auth.is_some() || server.auth_required {
             client.await_connect_accepted()?;
+        }
+        if io_timeout.is_some() {
+            client.set_read_timeout(None)?;
         }
         for (index, subject) in subjects.iter().enumerate() {
             client.write_line(&format!("SUB {subject} {}", index + 1))?;
@@ -130,10 +211,7 @@ impl NatsClient {
 
     /// Add or remove a subscription without interrupting other instruments.
     pub fn subscribe(&mut self, subject: &str, sid: u64) -> Result<()> {
-        anyhow::ensure!(
-            !subject.is_empty() && !subject.chars().any(char::is_whitespace),
-            "invalid NATS subject"
-        );
+        validate_nats_subject(subject, "subject")?;
         self.write_line(&format!("SUB {subject} {sid}"))?;
         self.flush()
     }
@@ -329,6 +407,10 @@ impl NatsClient {
         reply: Option<&str>,
         payload: &[u8],
     ) -> Result<()> {
+        validate_nats_subject(subject, "subject")?;
+        if let Some(reply) = reply {
+            validate_nats_subject(reply, "reply subject")?;
+        }
         match reply {
             Some(reply) => self.write_line(&format!("PUB {subject} {reply} {}", payload.len()))?,
             None => self.write_line(&format!("PUB {subject} {}", payload.len()))?,

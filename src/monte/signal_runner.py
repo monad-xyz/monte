@@ -28,7 +28,7 @@ DEFAULT_SIGNAL_NATS_PREFIX = "signal"
 MAX_FEED_TIMEOUT_SECONDS = 86_400.0
 
 _SUBJECT_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-_CHANNEL_NAME_RE = re.compile(r"^[a-z0-9_-]+$")
+_CHANNEL_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_]*[a-z0-9])?$")
 _ONCHAIN_BLOCKS = frozenset({"finalized", "proposed"})
 
 
@@ -36,7 +36,7 @@ def _validate_channel_name(value: str, field_name: str) -> None:
     if not isinstance(value, str) or not _CHANNEL_NAME_RE.fullmatch(value):
         raise ValueError(
             f"{field_name} must be a non-empty lowercase ASCII channel name using only "
-            f"[a-z0-9_-]; got {value!r}"
+            f"[a-z0-9_] without leading or trailing '_'; got {value!r}"
         )
 
 
@@ -187,16 +187,16 @@ def _sink_from_dict(data: Mapping[str, Any]) -> SignalSink:
         unknown = extra_keys - {"addr"}
         if unknown:
             raise ValueError(f"unknown TcpSink field(s): {sorted(unknown)}")
-        if "addr" not in data:
-            raise ValueError("TcpSink requires 'addr'")
-        return TcpSink(addr=str(data["addr"]))
+        if "addr" not in data or not isinstance(data["addr"], str):
+            raise ValueError("TcpSink requires a string 'addr'")
+        return TcpSink(addr=data["addr"])
     if sink_type == "unix":
         unknown = extra_keys - {"path"}
         if unknown:
             raise ValueError(f"unknown UnixSink field(s): {sorted(unknown)}")
-        if "path" not in data:
-            raise ValueError("UnixSink requires 'path'")
-        return UnixSink(path=str(data["path"]))
+        if "path" not in data or not isinstance(data["path"], str):
+            raise ValueError("UnixSink requires a string 'path'")
+        return UnixSink(path=data["path"])
     if sink_type == "stdout":
         if extra_keys:
             raise ValueError(f"unknown StdoutSink field(s): {sorted(extra_keys)}")
@@ -412,12 +412,29 @@ class SignalRunnerConfig:
                         "set it in one place only"
                     )
 
+        if self.feeds is not None:
+            if not isinstance(self.feeds, Sequence) or isinstance(self.feeds, str | bytes):
+                raise ValueError("SignalRunnerConfig.feeds must be a sequence of feed objects")
+            feeds_list: list[JsonObject] = []
+            for feed in self.feeds:
+                if not isinstance(feed, Mapping):
+                    raise ValueError("each SignalRunnerConfig.feeds entry must be a mapping")
+                feeds_list.append(dict(feed))
+            object.__setattr__(self, "feeds", feeds_list)
+
+        if not isinstance(self.subjects, Sequence) or isinstance(self.subjects, str | bytes):
+            raise ValueError("SignalRunnerConfig.subjects must be a sequence of NATS subjects")
         subjects = tuple(self.subjects)
         for subject in subjects:
-            if not isinstance(subject, str) or not subject or any(ch.isspace() for ch in subject):
+            if (
+                not isinstance(subject, str)
+                or not subject
+                or any(ch.isspace() for ch in subject)
+                or not all(subject.split("."))
+            ):
                 raise ValueError(
                     "SignalRunnerConfig.subjects entries must be non-empty NATS subjects "
-                    f"without whitespace; got {subject!r}"
+                    f"without whitespace or empty tokens; got {subject!r}"
                 )
         object.__setattr__(self, "subjects", subjects)
 
@@ -528,14 +545,19 @@ class SignalRunnerConfig:
             }
             if extra:
                 raise ValueError(f"unknown SignalOutput field(s): {sorted(extra)}")
-            signal_id = str(entry["signal_id"])
+            signal_id = entry.get("signal_id")
+            if not isinstance(signal_id, str):
+                raise ValueError(f"output signal_id must be a string; got {signal_id!r}")
             if signal_id not in signals_by_id:
                 raise ValueError(f"unknown output signal_id {signal_id!r}")
+            name = entry.get("name")
+            if not isinstance(name, str):
+                raise ValueError(f"output name must be a string; got {name!r}")
             signal = signals_by_id[signal_id]
             output_signal_ids.update(dep.id for dep in signal.closure())
             outputs.append(
                 SignalOutput(
-                    name=str(entry["name"]),
+                    name=name,
                     signal=signal,
                     min_publish_interval_ms=entry.get("min_publish_interval_ms"),
                     min_delta=entry.get("min_delta"),
@@ -552,43 +574,75 @@ class SignalRunnerConfig:
             raise ValueError("SignalRunnerConfig.sink must be an object")
 
         raw_feeds = data.get("feeds")
-        feeds = [dict(feed) for feed in raw_feeds] if raw_feeds is not None else None
+        if raw_feeds is not None:
+            if not isinstance(raw_feeds, Sequence) or isinstance(raw_feeds, str | bytes):
+                raise ValueError("SignalRunnerConfig.feeds must be a sequence")
+            feeds = []
+            for feed in raw_feeds:
+                if not isinstance(feed, Mapping):
+                    raise ValueError("each SignalRunnerConfig.feeds entry must be an object")
+                feeds.append(dict(feed))
+        else:
+            feeds = None
+
         raw_feed_settings = data.get("feed_settings")
-        feed_settings = (
-            {str(k): dict(v) for k, v in raw_feed_settings.items()}
-            if raw_feed_settings is not None
-            else None
-        )
+        if raw_feed_settings is not None:
+            if not isinstance(raw_feed_settings, Mapping):
+                raise ValueError("SignalRunnerConfig.feed_settings must be an object")
+            feed_settings = {}
+            for k, v in raw_feed_settings.items():
+                if not isinstance(k, str) or not isinstance(v, Mapping):
+                    raise ValueError(
+                        "SignalRunnerConfig.feed_settings must map instrument strings to objects"
+                    )
+                feed_settings[k] = dict(v)
+        else:
+            feed_settings = None
+
         raw_feed_overrides = data.get("feed_overrides")
         if raw_feed_overrides is not None and not isinstance(raw_feed_overrides, Mapping):
             raise ValueError("SignalRunnerConfig.feed_overrides must be an object")
         feed_overrides = (
             {
-                str(k): SignalRunnerFeedOverride.from_dict(v)
+                k: SignalRunnerFeedOverride.from_dict(v)
                 for k, v in raw_feed_overrides.items()
             }
             if raw_feed_overrides is not None
             else None
         )
         raw_silence = data.get("max_feed_silence_seconds")
-        max_feed_silence = (
-            {str(k): float(v) for k, v in raw_silence.items()}
-            if raw_silence is not None
-            else None
-        )
+        if raw_silence is not None:
+            if not isinstance(raw_silence, Mapping):
+                raise ValueError("SignalRunnerConfig.max_feed_silence_seconds must be an object")
+            max_feed_silence = dict(raw_silence)
+        else:
+            max_feed_silence = None
+
+        group = data.get("group")
+        if not isinstance(group, str):
+            raise ValueError(f"SignalRunnerConfig.group must be a string; got {group!r}")
+        onchain_blocks = data.get("onchain_blocks", "finalized")
+        if not isinstance(onchain_blocks, str):
+            raise ValueError(
+                f"SignalRunnerConfig.onchain_blocks must be a string; got {onchain_blocks!r}"
+            )
+        raw_subjects = data.get("subjects", ())
+        if not isinstance(raw_subjects, Sequence) or isinstance(raw_subjects, str | bytes):
+            raise ValueError("SignalRunnerConfig.subjects must be a sequence of strings")
+
         return cls(
-            group=str(data["group"]),
+            group=group,
             outputs=outputs,
             sink=_sink_from_dict(raw_sink),
             signals=extra_signals,
             feeds=feeds,
             feed_settings=feed_settings,
             feed_overrides=feed_overrides,
-            onchain_blocks=str(data.get("onchain_blocks", "finalized")),
+            onchain_blocks=onchain_blocks,
             max_book_depth_bps=data.get("max_book_depth_bps"),
             max_feed_silence_seconds=max_feed_silence,
             stale_feed_age_seconds=data.get("stale_feed_age_seconds"),
-            subjects=tuple(data.get("subjects", ())),
+            subjects=tuple(raw_subjects),
         )
 
     @classmethod

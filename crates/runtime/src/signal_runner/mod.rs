@@ -165,12 +165,12 @@ fn run_with_registry(
     }
 
     let config = read_config(&args.config_path, registry)?;
-    let mut runner = SignalRunner::new(&config, registry)?;
     let configured_subjects = if !args.subjects.is_empty() {
         args.subjects.as_slice()
     } else {
         config.subjects.as_slice()
     };
+    let mut runner = SignalRunner::new_with_subjects(&config, registry, configured_subjects)?;
     let resolved = resolve_subjects(
         runner.feed_instruments(),
         config.onchain_blocks,
@@ -178,7 +178,6 @@ fn run_with_registry(
         configured_subjects,
     )
     .map_err(SignalRunnerError::Usage)?;
-    runner.set_expected_subjects(resolved.expected_by_instrument);
     let subjects = resolved.subscribe;
 
     if args.validate_only {
@@ -383,9 +382,11 @@ pub fn drive_live_loop(
                         );
                     }
                     consecutive_bad_envelopes = 0;
-                } else {
+                } else if runner.has_feed(&envelope.meta.instrument) {
                     stats.packets += u64::from(envelope.packet.is_some());
                     stats.emitted += runner.on_envelope(envelope, received_ns, sink) as u64;
+                    consecutive_bad_envelopes = 0;
+                } else {
                     consecutive_bad_envelopes = 0;
                 }
             }

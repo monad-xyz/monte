@@ -237,6 +237,53 @@ class SignalRunnerConfigTests(unittest.TestCase):
         self.assertNotEqual(completed.returncode, 0)
         self.assertIn("unknown output signal", completed.stderr)
 
+    def test_python_validation_matches_rust_and_rejects_coercion(self) -> None:
+        btc_mid = Midpoint(instrument="BINANCE.BTCUSDT")
+        out = [SignalOutput(name="btc_mid", signal=btc_mid)]
+
+        # Channel name must match Rust [a-z0-9_] without hyphens or leading/trailing '_'.
+        for bad_channel in ("bbo-1", "_bbo", "bbo_", "BBO"):
+            with self.assertRaises(ValueError):
+                SignalRunnerFeedOverride(channel=bad_channel)
+
+        # Bare string subjects/feeds and empty subject tokens must raise ValueError.
+        with self.assertRaises(ValueError):
+            SignalRunnerConfig(
+                group="g",
+                outputs=out,
+                sink=StdoutSink(),
+                subjects="md.binance.btcusdt.default",  # type: ignore[arg-type]
+            )
+        with self.assertRaises(ValueError):
+            SignalRunnerConfig(
+                group="g",
+                outputs=out,
+                sink=StdoutSink(),
+                subjects=["md..default"],
+            )
+        with self.assertRaises(ValueError):
+            SignalRunnerConfig(
+                group="g",
+                outputs=out,
+                sink=StdoutSink(),
+                feeds="BINANCE.BTCUSDT",  # type: ignore[arg-type]
+            )
+
+        # from_dict must reject booleans/strings in numeric/string fields without coercing.
+        base = SignalRunnerConfig(group="g", outputs=out, sink=StdoutSink()).to_dict()
+
+        bad_silence = dict(base, max_feed_silence_seconds={"BINANCE.BTCUSDT": True})
+        with self.assertRaises(ValueError):
+            SignalRunnerConfig.from_dict(bad_silence)
+
+        bad_group = dict(base, group=123)
+        with self.assertRaises(ValueError):
+            SignalRunnerConfig.from_dict(bad_group)
+
+        bad_sink = dict(base, sink={"type": "unix", "path": None})
+        with self.assertRaises(ValueError):
+            SignalRunnerConfig.from_dict(bad_sink)
+
 
 if __name__ == "__main__":
     unittest.main()
