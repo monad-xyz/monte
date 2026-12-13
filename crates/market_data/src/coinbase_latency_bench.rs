@@ -20,7 +20,7 @@ fn level(bid: bool, time: &str, tick: i64, quantity: f64) -> JsonValue {
     })
 }
 
-fn stream(seed: u64) -> Vec<Vec<JsonValue>> {
+fn stream(seed: u64) -> (Vec<Vec<JsonValue>>, Vec<Vec<JsonValue>>) {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut book = TrueBook::new(&mut rng);
     let mut sequence = 0;
@@ -39,11 +39,13 @@ fn stream(seed: u64) -> Vec<Vec<JsonValue>> {
                 .map(|(tick, quantity)| level(false, &time, *tick, *quantity)),
         )
         .collect();
-    let mut steps = vec![vec![next(
+    let mut l2_steps = vec![vec![next(
         "l2_data",
         &time,
         json!([{"type": "snapshot", "product_id": "BTC-USD", "updates": levels}]),
     )]];
+    let mut trade_steps = vec![Vec::new()];
+    let mut trade_sequence = 0i64;
     for _ in 0..STEPS {
         let time = now();
         let changes = book.step(&mut rng);
@@ -51,49 +53,57 @@ fn stream(seed: u64) -> Vec<Vec<JsonValue>> {
             .iter()
             .map(|change| level(change.bid, &time, change.tick, change.size))
             .collect();
-        let mut step = vec![next(
+        l2_steps.push(vec![next(
             "l2_data",
             &time,
             json!([{"type": "update", "product_id": "BTC-USD", "updates": updates}]),
-        )];
+        )]);
         if rng.random_bool(0.2) {
             let (bid, ask) = book.touch();
             let buy = rng.random_bool(0.5);
-            step.push(next(
-                "market_trades",
-                &time,
-                json!([{"type": "update", "trades": [{
-                    "trade_id": rng.random::<u32>().to_string(),
-                    "product_id": "BTC-USD",
-                    "price": price(if buy { ask } else { bid }),
-                    "size": size(rng.random_range(0.001..1.0)),
-                    "side": if buy { "SELL" } else { "BUY" },
-                    "time": time,
-                }]}]),
-            ));
+            trade_sequence += 1;
+            trade_steps.push(vec![json!({
+                "type": "match",
+                "trade_id": rng.random::<u32>(),
+                "maker_order_id": "11111111-1111-1111-1111-111111111111",
+                "taker_order_id": "22222222-2222-2222-2222-222222222222",
+                "side": if buy { "sell" } else { "buy" },
+                "size": size(rng.random_range(0.001..1.0)),
+                "price": price(if buy { ask } else { bid }),
+                "product_id": "BTC-USD",
+                "sequence": trade_sequence,
+                "time": time,
+            })]);
+        } else {
+            trade_steps.push(Vec::new());
         }
-        steps.push(step);
     }
-    steps
+    (l2_steps, trade_steps)
 }
 
 #[test]
 #[ignore = "benchmark"]
 fn coinbase_recorder_latency() {
-    let steps = stream(7);
-    let sent: usize = steps.iter().map(Vec::len).sum();
+    let (l2_steps, trade_steps) = stream(7);
+    let sent: usize = l2_steps.iter().map(Vec::len).sum::<usize>()
+        + trade_steps.iter().map(Vec::len).sum::<usize>();
     let runtime = crate::latency_bench::bench_runtime();
     let (nats_url, latencies) = fake_nats();
-    // Three subscribes: level2, market_trades, heartbeats.
-    let (socket, sends) = runtime.block_on(paced_socket(3, steps));
+    // Two subscribes on Advanced Trade: level2, heartbeats.
+    let (l2_socket, sends) = runtime.block_on(paced_socket(2, l2_steps));
+    // One subscribe on Exchange: matches + heartbeat.
+    let (exchange_socket, _) = runtime.block_on(paced_socket(1, trade_steps));
     with_recorder_env(
         &runtime,
         "coinbase_latency_bench",
         &["BTC-USD"],
-        &[("COINBASE_WS_URL", Some(socket.as_str()))]
-            .into_iter()
-            .chain(bench_vars(&nats_url))
-            .collect::<Vec<_>>(),
+        &[
+            ("COINBASE_WS_URL", Some(l2_socket.as_str())),
+            ("COINBASE_EXCHANGE_WS_URL", Some(exchange_socket.as_str())),
+        ]
+        .into_iter()
+        .chain(bench_vars(&nats_url))
+        .collect::<Vec<_>>(),
         |_| {
             // The socket closes once the stream is sent, which ends the
             // recorder with an error.
