@@ -406,7 +406,43 @@ fn write_packet_classifies_invalid_messages_and_guards_finalized_windows() {
                 next_ts as i64,
             )
             .unwrap();
-        writers.close_all((next_ts + 1_000) as i64).unwrap();
+        // A late packet arriving while the newer segment is open is also rejected
+        // as InvalidMessage instead of inverting the open segment filename.
+        let mut poison_seq_meta = make_meta("EXT_MODEL", "EXT_MODEL.MONUSDC", "default", T0 + 2_000);
+        poison_seq_meta.publisher_sequence = Some(u64::MAX);
+        assert!(matches!(
+            writers.write_packet(&poison_seq_meta, &packet, (next_ts + 1_000) as i64),
+            Err(WritePacketError::InvalidMessage(_))
+        ));
+        assert_eq!(writers.sequence_gaps_detected(), 0);
+        // Mixed-timestamp NATS envelope returns Err rather than panicking.
+        let mixed_payload = serde_json::json!({
+            "schema_version": 1,
+            "feed_id": "EXT_MODEL.MONUSDC.default",
+            "exchange": "EXT_MODEL",
+            "instrument": "EXT_MODEL.MONUSDC",
+            "channel": "default",
+            "publisher_sequence": 1,
+            "publisher_session_id": "sess-1",
+            "packet_type": "Data",
+            "event_ts_ns": next_ts,
+            "received_ts_ns": next_ts,
+            "updates": [
+                {"type": "Scalar", "key": "alpha", "value": 1.0},
+                {
+                    "type": "MarketDataUpdate",
+                    "update": monte_engine::MarketDataUpdate::scalar_update(
+                        ScalarUpdate::new(next_ts + 100, "EXT_MODEL.MONUSDC", "beta", Some(2.0))
+                    )
+                }
+            ]
+        });
+        let mixed_err = crate::live_consume::parse_unscaled_market_data_envelope(
+            mixed_payload.to_string().as_bytes(),
+        )
+        .unwrap_err();
+        assert!(format!("{mixed_err:#}").contains("mixes update timestamps"));
+        writers.close_all((next_ts + 2_000) as i64).unwrap();
     });
     let _ = fs::remove_dir_all(&root);
 }

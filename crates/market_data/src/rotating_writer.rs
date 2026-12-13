@@ -74,12 +74,19 @@ impl RotatingAvroWriter {
         }
     }
 
-    pub(crate) fn has_open_segment(&self) -> bool {
-        self.current.is_some()
-    }
-
-    pub(crate) fn last_finalized_end_ns(&self) -> Option<i64> {
-        self.last_finalized_end_ns
+    /// Lower bound on timestamps that can be appended without reopening an
+    /// already-finalized segment or closing the open segment with an inverted
+    /// `(start > stop)` filename.
+    pub(crate) fn monotonic_cutoff_ns(&self) -> Option<i64> {
+        match (
+            self.last_finalized_end_ns,
+            self.current.as_ref().map(|c| c.segment_start_ns),
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// Run the writer on its own thread, so appends never block the feed.

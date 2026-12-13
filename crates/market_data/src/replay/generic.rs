@@ -83,7 +83,6 @@ struct ArchivedCanonicalEvent {
 
 #[derive(Clone)]
 struct DecodedRow {
-    received_timestamp_ns: i64,
     packet_timestamp_ns: i64,
     instrument: String,
     updates: Vec<MarketDataUpdate>,
@@ -131,7 +130,7 @@ impl GenericHistoricalSource {
         for path in &paths {
             let rows = segments.rows_as(path, decode_row)?;
             for row in rows {
-                if row.received_timestamp_ns < start_ns || row.received_timestamp_ns >= end_ns {
+                if row.packet_timestamp_ns < start_ns || row.packet_timestamp_ns >= end_ns {
                     continue;
                 }
                 ensure!(
@@ -155,9 +154,6 @@ impl GenericHistoricalSource {
         let normalize_start = replay_profile_start(profile.as_deref());
         let mut packets = Vec::with_capacity(events.len());
         for row in events {
-            if row.packet_timestamp_ns < start_ns || row.packet_timestamp_ns >= end_ns {
-                continue;
-            }
             packets.push(MarketDataPacket::new(row.updates));
         }
         #[cfg(feature = "profiling")]
@@ -195,7 +191,6 @@ fn decode_row(row: ArchivedCanonicalEvent) -> Result<DecodedRow> {
         row.received_timestamp_ns
     };
     Ok(DecodedRow {
-        received_timestamp_ns: row.received_timestamp_ns,
         packet_timestamp_ns,
         instrument: canonical_instrument,
         updates,

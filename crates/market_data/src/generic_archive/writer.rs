@@ -222,7 +222,6 @@ impl EnvelopeArchiveWriters {
     ) -> std::result::Result<(), WritePacketError> {
         let (exchange_upper, _, partition) =
             partition_for_meta(meta).map_err(WritePacketError::InvalidMessage)?;
-        self.check_sequence(&partition, meta);
         let received_timestamp_ns = i64::try_from(
             meta.received_ts_ns.unwrap_or_else(|| packet.timestamp()),
         )
@@ -245,18 +244,15 @@ impl EnvelopeArchiveWriters {
             .context("publisherSequence exceeds i64")
             .map_err(WritePacketError::InvalidMessage)?;
         if let Some(existing) = self.streams.get(&partition)
-            && !existing.writer.has_open_segment()
-            && existing
-                .writer
-                .last_finalized_end_ns()
-                .is_some_and(|closed_end| received_timestamp_ns < closed_end)
+            && let Some(cutoff_ns) = existing.writer.monotonic_cutoff_ns()
+            && received_timestamp_ns < cutoff_ns
         {
             return Err(WritePacketError::InvalidMessage(anyhow!(
-                "late packet for {}/{} has receivedTimestampNs {} before finalized segment cutoff {}",
+                "late packet for {}/{} has receivedTimestampNs {} before segment cutoff {}",
                 meta.instrument,
                 partition.channel_dir,
                 received_timestamp_ns,
-                existing.writer.last_finalized_end_ns().unwrap_or_default()
+                cutoff_ns
             )));
         }
         let wire_updates = crate::live_publish::flat_live_updates_for_timestamp(
@@ -266,6 +262,7 @@ impl EnvelopeArchiveWriters {
         let updates_json = crate::live_publish::encode_live_updates(&wire_updates)
             .context("failed to serialize canonical LiveMarketDataUpdate array")
             .map_err(WritePacketError::InvalidMessage)?;
+        self.check_sequence(&partition, meta);
 
         let row = AvroValue::Record(vec![
             (

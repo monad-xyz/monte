@@ -739,10 +739,16 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
     }
 
     let parsed_updates = decode_wire_update_list(updates, &meta.instrument, timestamp_ns)?;
-    let packet = if parsed_updates.is_empty() {
-        None
-    } else {
+    let packet = if let Some(first) = parsed_updates.first() {
+        let first_ts = first.timestamp();
+        anyhow::ensure!(
+            parsed_updates.iter().all(|update| update.timestamp() == first_ts),
+            "market data envelope for {} mixes update timestamps",
+            meta.instrument
+        );
         Some(MarketDataPacket::new(parsed_updates))
+    } else {
+        None
     };
     Ok(Some(ParsedEnvelope { meta, packet }))
 }
