@@ -1,4 +1,4 @@
-use super::binance_book::BinanceBookState;
+use super::binance_book::{BinanceBookState, deltas_replay_direct, snapshot_replay_direct};
 use super::continuation::ReplayContinuation;
 use super::level_archive::ArchivedTradeType;
 use super::recorded_markets::find_market_dir;
@@ -27,11 +27,16 @@ pub(crate) fn replay_archive_file(
     path: &Path,
     instrument: &InstrumentId,
 ) -> Result<Vec<MarketDataUpdate>> {
+    let records = crate::avro_decode::read_all::<ArchivedRecord>(path)?;
+    let needs_book_state = records.iter().any(is_overlay_record);
     let mut book_state = BinanceBookState::default();
     let mut updates = Vec::new();
-    for record in crate::avro_decode::read_all::<ArchivedRecord>(path)? {
-        let event = to_event(&record);
-        updates.extend(event.into_updates(&mut book_state, instrument.clone())?);
+    for record in &records {
+        let event = to_event(record);
+        updates.extend(event.into_updates(
+            needs_book_state.then_some(&mut book_state),
+            instrument.clone(),
+        )?);
     }
     Ok(updates)
 }
@@ -99,17 +104,33 @@ impl BinanceHistoricalSource {
         segments.retain(&paths);
 
         let mut events = Vec::new();
+        let mut has_overlay_events = false;
         for path in &paths {
-            read_events(segments.rows(path)?, start_ns, end_ns, &mut events);
+            read_events(
+                segments.rows(path)?,
+                start_ns,
+                end_ns,
+                &mut events,
+                &mut has_overlay_events,
+            );
         }
         #[cfg(feature = "profiling")]
         record_replay_avro_read(profile.as_deref_mut(), avro_start, events.len());
 
+        // Only maintain `BinanceBookState`'s `LocalBook` when the archive
+        // actually carries `@bookTicker` (`Bbo`) or `@depth@0ms` (`fast_depth`)
+        // overlays, or an earlier window left an active overlay in flight.
+        let needs_book_state = has_overlay_events || book_state.has_active_overlay();
         collect_packets(
             events,
             |event| event.timestamp_ns,
             end_ns,
-            |event| event.into_updates(book_state, instrument.clone()),
+            |event| {
+                event.into_updates(
+                    needs_book_state.then_some(&mut *book_state),
+                    instrument.clone(),
+                )
+            },
             #[cfg(feature = "profiling")]
             profile.as_deref_mut(),
         )
@@ -177,21 +198,19 @@ enum BinanceReplayEventKind {
 impl BinanceReplayEvent {
     fn into_updates(
         self,
-        book_state: &mut BinanceBookState,
+        book_state: Option<&mut BinanceBookState>,
         instrument: InstrumentId,
     ) -> Result<Vec<MarketDataUpdate>> {
         let timestamp =
             Timestamp::try_from(self.timestamp_ns).context("market-data timestamp is negative")?;
         let venue_timestamp_ns = self.venue_timestamp_ns;
-        let mut updates = match self.kind {
-            BinanceReplayEventKind::Snapshot { bids, asks } => book_state.apply_snapshot_replay(
-                timestamp,
-                instrument,
-                self.source_sequence,
-                &bids,
-                &asks,
-            ),
-            BinanceReplayEventKind::L2Update { changes } => {
+        let mut updates = match (self.kind, book_state) {
+            (BinanceReplayEventKind::Snapshot { bids, asks }, Some(book_state)) => book_state
+                .apply_snapshot_replay(timestamp, instrument, self.source_sequence, &bids, &asks),
+            (BinanceReplayEventKind::Snapshot { bids, asks }, None) => {
+                snapshot_replay_direct(timestamp, instrument, &bids, &asks)
+            }
+            (BinanceReplayEventKind::L2Update { changes }, Some(book_state)) => {
                 if self.fast_depth {
                     if let Some(u) = self.source_sequence {
                         book_state.apply_fast_l2_update_replay(timestamp, instrument, u, &changes)
@@ -207,12 +226,18 @@ impl BinanceReplayEvent {
                     )
                 }
             }
-            BinanceReplayEventKind::Bbo {
-                bid_price,
-                bid_size,
-                ask_price,
-                ask_size,
-            } => book_state.apply_bbo_replay(
+            (BinanceReplayEventKind::L2Update { changes }, None) => {
+                deltas_replay_direct(timestamp, instrument, &changes)
+            }
+            (
+                BinanceReplayEventKind::Bbo {
+                    bid_price,
+                    bid_size,
+                    ask_price,
+                    ask_size,
+                },
+                Some(book_state),
+            ) => book_state.apply_bbo_replay(
                 timestamp,
                 instrument,
                 self.source_sequence,
@@ -221,15 +246,22 @@ impl BinanceReplayEvent {
                 ask_price,
                 ask_size,
             ),
-            BinanceReplayEventKind::Trade {
-                price,
-                size,
-                book_trade,
-                ..
-            } if !is_print(price, size) || !book_trade => Vec::new(),
-            BinanceReplayEventKind::Trade {
-                side, price, size, ..
-            } => vec![MarketDataUpdate::trade_update(
+            (BinanceReplayEventKind::Bbo { .. }, None) => Vec::new(),
+            (
+                BinanceReplayEventKind::Trade {
+                    price,
+                    size,
+                    book_trade,
+                    ..
+                },
+                _,
+            ) if !is_print(price, size) || !book_trade => Vec::new(),
+            (
+                BinanceReplayEventKind::Trade {
+                    side, price, size, ..
+                },
+                _,
+            ) => vec![MarketDataUpdate::trade_update(
                 instrument,
                 TradeUpdate::new(timestamp, side, price, size),
             )],
@@ -295,13 +327,22 @@ struct ArchivedLevelChange {
     size: f64,
 }
 
+#[inline]
+fn is_overlay_record(record: &ArchivedRecord) -> bool {
+    record.fast_depth == Some(true) || matches!(record.payload, ArchivedPayload::Bbo { .. })
+}
+
 fn read_events(
     records: &[ArchivedRecord],
     start_ns: i64,
     end_ns: i64,
     events: &mut Vec<BinanceReplayEvent>,
+    has_overlay_events: &mut bool,
 ) {
     for record in records {
+        if !*has_overlay_events && is_overlay_record(record) {
+            *has_overlay_events = true;
+        }
         let timestamp_ns = record.received_timestamp_ns;
         if timestamp_ns < start_ns || timestamp_ns >= end_ns {
             continue;

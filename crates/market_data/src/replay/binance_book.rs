@@ -19,6 +19,24 @@ use crate::local_book::LocalBook;
 use monte_core::{InstrumentId, Side, Timestamp};
 use monte_engine::{BookSnapshot, MarketDataUpdate};
 use monte_feed::{BookUpdate, FeedBookLevel, MultiLevelBookUpdate};
+use std::collections::BTreeMap;
+
+/// Map key for a `(side, price)` pair: `false` for `Buy`, `true` for `Sell`,
+/// paired with IEEE 754 price bits (positive finite prices order identically).
+type PriceKey = (bool, u64);
+
+#[inline]
+fn price_key(side: Side, price: f64) -> PriceKey {
+    (matches!(side, Side::Sell), price.to_bits())
+}
+
+#[inline]
+fn key_to_side_price((is_sell, bits): PriceKey) -> (Side, f64) {
+    (
+        if is_sell { Side::Sell } else { Side::Buy },
+        f64::from_bits(bits),
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SavedBbo {
@@ -27,23 +45,6 @@ struct SavedBbo {
     bid_size: f64,
     ask_price: f64,
     ask_size: f64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct OverlaidPrice {
-    side: Side,
-    price: f64,
-    consumer_size: f64,
-}
-
-/// Records the consumer size a price held immediately before the active `Bbo`
-/// overlay touched it, so a fast `@depth@0ms` diff catching up to `Bbo` can
-/// immediately remove transient/phantom BBO levels without waiting for `@depth@100ms`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct BboTouchedPrice {
-    side: Side,
-    price: f64,
-    pre_bbo_size: f64,
 }
 
 /// One Binance market's book state shared between live publishing and replay.
@@ -63,10 +64,10 @@ pub(crate) struct BinanceBookState {
     /// Prices where the consumer's overlaid view may differ from `raw_book`
     /// (due to either `@bookTicker` BBO or `@depth@0ms` fast depth).
     /// Cleared and reconciled whenever canonical depth catches up.
-    overlaid: Vec<OverlaidPrice>,
+    overlaid: BTreeMap<PriceKey, f64>,
     /// Prices modified by the active `Bbo` overlay since the last depth update
-    /// that cleared `last_bbo`.
-    bbo_touched: Vec<BboTouchedPrice>,
+    /// that cleared `last_bbo`, mapped to their pre-BBO consumer size.
+    bbo_touched: BTreeMap<PriceKey, f64>,
 }
 
 impl BinanceBookState {
@@ -89,9 +90,10 @@ impl BinanceBookState {
 
     /// Whether any fast overlay (`@bookTicker` or `@depth@0ms`) is currently
     /// ahead of the canonical depth book.
-    #[cfg(test)]
     pub(crate) fn has_active_overlay(&self) -> bool {
-        self.last_bbo.is_some() || self.last_fast_depth_update_id.is_some()
+        self.last_bbo.is_some()
+            || self.last_fast_depth_update_id.is_some()
+            || !self.overlaid.is_empty()
     }
 
     /// Whether a `@bookTicker` overlay is currently ahead of depth.
@@ -249,25 +251,24 @@ impl BinanceBookState {
         }
         self.last_bbo = None;
         self.bbo_touched.clear();
-        let overlaid = std::mem::take(&mut self.overlaid);
+        let mut overlaid = std::mem::take(&mut self.overlaid);
         let mut out = if caught_up_exact_fast {
             Vec::new()
         } else {
+            for change in changes {
+                overlaid.remove(&price_key(change.side, change.price));
+            }
             changes.to_vec()
         };
-        for entry in overlaid {
-            if !out
-                .iter()
-                .any(|c| c.side == entry.side && c.price.to_bits() == entry.price.to_bits())
-            {
-                let true_sz = self.raw_book.size_at(entry.side, entry.price);
-                if true_sz != entry.consumer_size {
-                    out.push(LevelChange {
-                        side: entry.side,
-                        price: entry.price,
-                        size: true_sz,
-                    });
-                }
+        for (key, consumer_size) in overlaid {
+            let (side, price) = key_to_side_price(key);
+            let true_sz = self.raw_book.size_at(side, price);
+            if true_sz != consumer_size {
+                out.push(LevelChange {
+                    side,
+                    price,
+                    size: true_sz,
+                });
             }
         }
         out
@@ -319,26 +320,24 @@ impl BinanceBookState {
         // reconcile any transient BBO-only price not present in `changes` back
         // to its pre-BBO size so no phantom/crossed level lingers.
         self.last_bbo = None;
-        let bbo_touched = std::mem::take(&mut self.bbo_touched);
+        let mut bbo_touched = std::mem::take(&mut self.bbo_touched);
         let mut out = Vec::with_capacity(changes.len() + bbo_touched.len());
         for change in changes {
+            bbo_touched.remove(&price_key(change.side, change.price));
             if self.consumer_size(change.side, change.price) != change.size {
                 out.push(change.clone());
                 self.set_overlaid(change.side, change.price, change.size);
             }
         }
-        for entry in bbo_touched {
-            if !changes
-                .iter()
-                .any(|c| c.side == entry.side && c.price.to_bits() == entry.price.to_bits())
-                && self.consumer_size(entry.side, entry.price) != entry.pre_bbo_size
-            {
+        for (key, pre_bbo_size) in bbo_touched {
+            let (side, price) = key_to_side_price(key);
+            if self.consumer_size(side, price) != pre_bbo_size {
                 out.push(LevelChange {
-                    side: entry.side,
-                    price: entry.price,
-                    size: entry.pre_bbo_size,
+                    side,
+                    price,
+                    size: pre_bbo_size,
                 });
-                self.set_overlaid(entry.side, entry.price, entry.pre_bbo_size);
+                self.set_overlaid(side, price, pre_bbo_size);
             }
         }
         out
@@ -435,13 +434,40 @@ impl BinanceBookState {
         bids: &[Level],
         asks: &[Level],
     ) -> Vec<MarketDataUpdate> {
+        if bids.is_empty() && asks.is_empty() {
+            self.raw_book.clear();
+            self.seeded = false;
+            self.last_depth_update_id = None;
+            self.last_fast_depth_update_id = None;
+            self.last_bbo = None;
+            self.overlaid.clear();
+            self.bbo_touched.clear();
+            return snapshot_replay_direct(timestamp, instrument, &[], &[]);
+        }
+
+        let preserves_fast = self.seeded
+            && matches!(
+                (source_sequence, self.last_fast_depth_update_id),
+                (Some(snap_u), Some(fast_u)) if snap_u < fast_u
+            );
+        let preserves_bbo = matches!(
+            (source_sequence, self.last_bbo),
+            (Some(snap_u), Some(saved)) if snap_u < saved.update_id
+        );
+
+        if !preserves_fast && !preserves_bbo {
+            self.raw_book.reset(bids, asks);
+            self.seeded = true;
+            self.last_depth_update_id = source_sequence;
+            self.last_fast_depth_update_id = None;
+            self.last_bbo = None;
+            self.overlaid.clear();
+            self.bbo_touched.clear();
+            return snapshot_replay_direct(timestamp, instrument, bids, asks);
+        }
+
         let (bids, asks) = self.apply_snapshot(source_sequence, bids, asks);
-        vec![MarketDataUpdate::book_snapshot(BookSnapshot::new(
-            timestamp,
-            instrument,
-            feed_levels(bids),
-            feed_levels(asks),
-        ))]
+        snapshot_replay_direct(timestamp, instrument, &bids, &asks)
     }
 
     /// Replay canonical `L2Update` normalization.
@@ -452,8 +478,19 @@ impl BinanceBookState {
         source_sequence: Option<i64>,
         changes: &[LevelChange],
     ) -> Vec<MarketDataUpdate> {
+        if self.last_bbo.is_none()
+            && self.last_fast_depth_update_id.is_none()
+            && self.overlaid.is_empty()
+        {
+            self.raw_book.apply(changes);
+            if let Some(u) = source_sequence {
+                self.last_depth_update_id =
+                    Some(self.last_depth_update_id.map_or(u, |last| last.max(u)));
+            }
+            return deltas_replay_direct(timestamp, instrument, changes);
+        }
         let changes = self.apply_l2_update(source_sequence, changes);
-        replay_deltas(timestamp, instrument, changes)
+        deltas_replay_direct(timestamp, instrument, &changes)
     }
 
     /// Replay fast-depth (`@depth@0ms`) `L2Update` normalization.
@@ -465,7 +502,7 @@ impl BinanceBookState {
         changes: &[LevelChange],
     ) -> Vec<MarketDataUpdate> {
         let changes = self.apply_fast_l2_update(source_sequence, changes);
-        replay_deltas(timestamp, instrument, changes)
+        deltas_replay_direct(timestamp, instrument, &changes)
     }
 
     /// Replay `Bbo` normalization.
@@ -480,7 +517,7 @@ impl BinanceBookState {
         ask_size: f64,
     ) -> Vec<MarketDataUpdate> {
         let deltas = self.apply_bbo(source_sequence, bid_price, bid_size, ask_price, ask_size);
-        replay_deltas(timestamp, instrument, deltas)
+        deltas_replay_direct(timestamp, instrument, &deltas)
     }
 
     /// Build the current consumer book image (`raw_book` merged with `overlaid`)
@@ -490,24 +527,25 @@ impl BinanceBookState {
         if self.overlaid.is_empty() {
             return (bids, asks);
         }
-        for entry in &self.overlaid {
-            let side_vec = match entry.side {
+        for (&key, &consumer_size) in &self.overlaid {
+            let (side, price) = key_to_side_price(key);
+            let side_vec = match side {
                 Side::Buy => &mut bids,
                 Side::Sell => &mut asks,
             };
             if let Some(pos) = side_vec
                 .iter()
-                .position(|l| l.price.to_bits() == entry.price.to_bits())
+                .position(|l| l.price.to_bits() == price.to_bits())
             {
-                if entry.consumer_size > 0.0 {
-                    side_vec[pos].size = entry.consumer_size;
+                if consumer_size > 0.0 {
+                    side_vec[pos].size = consumer_size;
                 } else {
                     side_vec.remove(pos);
                 }
-            } else if entry.consumer_size > 0.0 {
+            } else if consumer_size > 0.0 {
                 side_vec.push(Level {
-                    price: entry.price,
-                    size: entry.consumer_size,
+                    price,
+                    size: consumer_size,
                 });
             }
         }
@@ -569,14 +607,20 @@ impl BinanceBookState {
         size: f64,
         deltas: &mut Vec<LevelChange>,
     ) {
+        use std::ops::Bound;
         let mut better = self.raw_book.levels_better_than(side, price);
-        for entry in &self.overlaid {
-            if entry.side == side
-                && entry.consumer_size > 0.0
-                && is_strictly_better(side, entry.price, price)
-                && !better.iter().any(|p| p.to_bits() == entry.price.to_bits())
-            {
-                better.push(entry.price);
+        let bits = price.to_bits();
+        let overlaid_range = match side {
+            Side::Buy => self
+                .overlaid
+                .range((Bound::Excluded((false, bits)), Bound::Excluded((true, 0)))),
+            Side::Sell => self
+                .overlaid
+                .range((Bound::Included((true, 0)), Bound::Excluded((true, bits)))),
+        };
+        for (&(_, entry_bits), &consumer_size) in overlaid_range {
+            if consumer_size > 0.0 && !better.iter().any(|p| p.to_bits() == entry_bits) {
+                better.push(f64::from_bits(entry_bits));
             }
         }
         for p in better {
@@ -600,80 +644,32 @@ impl BinanceBookState {
     }
 
     fn record_bbo_touched(&mut self, side: Side, price: f64, pre_bbo_size: f64) {
-        if !self
-            .bbo_touched
-            .iter()
-            .any(|e| e.side == side && e.price.to_bits() == price.to_bits())
-        {
-            self.bbo_touched.push(BboTouchedPrice {
-                side,
-                price,
-                pre_bbo_size,
-            });
-        }
+        self.bbo_touched
+            .entry(price_key(side, price))
+            .or_insert(pre_bbo_size);
     }
 
     fn upsert_bbo_touched(&mut self, side: Side, price: f64, depth_size: f64) {
-        if let Some(entry) = self
-            .bbo_touched
-            .iter_mut()
-            .find(|e| e.side == side && e.price.to_bits() == price.to_bits())
-        {
-            entry.pre_bbo_size = depth_size;
-        } else {
-            self.bbo_touched.push(BboTouchedPrice {
-                side,
-                price,
-                pre_bbo_size: depth_size,
-            });
-        }
+        self.bbo_touched.insert(price_key(side, price), depth_size);
     }
 
     fn remove_bbo_touched(&mut self, side: Side, price: f64) {
-        if let Some(idx) = self
-            .bbo_touched
-            .iter()
-            .position(|e| e.side == side && e.price.to_bits() == price.to_bits())
-        {
-            self.bbo_touched.swap_remove(idx);
-        }
+        self.bbo_touched.remove(&price_key(side, price));
     }
 
     fn consumer_size(&self, side: Side, price: f64) -> f64 {
-        if let Some(entry) = self
-            .overlaid
-            .iter()
-            .find(|e| e.side == side && e.price.to_bits() == price.to_bits())
-        {
-            return entry.consumer_size;
+        if let Some(&consumer_size) = self.overlaid.get(&price_key(side, price)) {
+            return consumer_size;
         }
         self.raw_book.size_at(side, price)
     }
 
     fn set_overlaid(&mut self, side: Side, price: f64, consumer_size: f64) {
-        if let Some(entry) = self
-            .overlaid
-            .iter_mut()
-            .find(|e| e.side == side && e.price.to_bits() == price.to_bits())
-        {
-            entry.consumer_size = consumer_size;
-        } else {
-            self.overlaid.push(OverlaidPrice {
-                side,
-                price,
-                consumer_size,
-            });
-        }
+        self.overlaid.insert(price_key(side, price), consumer_size);
     }
 
     fn remove_overlaid(&mut self, side: Side, price: f64) {
-        if let Some(idx) = self
-            .overlaid
-            .iter()
-            .position(|e| e.side == side && e.price.to_bits() == price.to_bits())
-        {
-            self.overlaid.swap_remove(idx);
-        }
+        self.overlaid.remove(&price_key(side, price));
     }
 }
 
@@ -687,13 +683,6 @@ pub(crate) fn is_valid_bbo(bid_price: f64, bid_size: f64, ask_price: f64, ask_si
         && ask_size.is_finite()
         && ask_size > 0.0
         && bid_price <= ask_price
-}
-
-fn is_strictly_better(side: Side, candidate: f64, reference: f64) -> bool {
-    match side {
-        Side::Buy => candidate > reference,
-        Side::Sell => candidate < reference,
-    }
 }
 
 fn live_levels(levels: &[Level]) -> Vec<LiveBookLevel> {
@@ -716,29 +705,47 @@ fn live_deltas(changes: &[LevelChange]) -> Vec<LiveMarketDataUpdate> {
         .collect()
 }
 
-fn feed_levels(levels: Vec<Level>) -> Vec<FeedBookLevel> {
-    levels
-        .into_iter()
-        .map(|level| FeedBookLevel::aggregate(level.price, level.size))
-        .collect()
-}
-
-fn replay_deltas(
+/// Emit a replay `BookSnapshot` directly from level slices without touching
+/// `LocalBook` (used when no `@bookTicker` or `@depth@0ms` overlay is active).
+pub(crate) fn snapshot_replay_direct(
     timestamp: Timestamp,
     instrument: InstrumentId,
-    changes: Vec<LevelChange>,
+    bids: &[Level],
+    asks: &[Level],
+) -> Vec<MarketDataUpdate> {
+    vec![MarketDataUpdate::book_snapshot(BookSnapshot::new(
+        timestamp,
+        instrument,
+        feed_levels_slice(bids),
+        feed_levels_slice(asks),
+    ))]
+}
+
+/// Emit a replay `MultiLevelBookUpdate` directly from level-change slices
+/// without touching `LocalBook`.
+pub(crate) fn deltas_replay_direct(
+    timestamp: Timestamp,
+    instrument: InstrumentId,
+    changes: &[LevelChange],
 ) -> Vec<MarketDataUpdate> {
     if changes.is_empty() {
         return Vec::new();
     }
     let updates = changes
-        .into_iter()
+        .iter()
         .map(|change| BookUpdate::new(timestamp, change.side, change.price, 0.0, change.size))
         .collect();
     vec![MarketDataUpdate::multi_level_book_update(
         instrument,
         MultiLevelBookUpdate::new(timestamp, updates),
     )]
+}
+
+fn feed_levels_slice(levels: &[Level]) -> Vec<FeedBookLevel> {
+    levels
+        .iter()
+        .map(|level| FeedBookLevel::aggregate(level.price, level.size))
+        .collect()
 }
 
 #[cfg(test)]
