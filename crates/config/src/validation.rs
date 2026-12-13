@@ -103,6 +103,7 @@ impl Default for ValidationRegistry {
             "BlockchainAttr",
             "TradeAttrImpulse",
             "TradePacketAccumulatorImpulse",
+            "AggressorTradeImpulse",
             "MarketDataCounter",
             "Now",
             "TreeEnsemble",

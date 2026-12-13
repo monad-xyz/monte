@@ -74,6 +74,7 @@ Feed subscribers that expose trades, chain metadata, or packet/update counts.
 | --- | --- |
 | [`TradeAttrImpulse`](trade-attr-impulse.md) | Per-trade impulse emitting `side`, `price`, `quantity`, or `signed_quantity`. |
 | [`TradePacketAccumulatorImpulse`](trade-packet-accumulator-impulse.md) | Packet-local trade aggregate impulse (`count`, `quantity`, `signed_quantity`, `average_price`, `notional`, `buy_notional`, `sell_notional`, `min_price`, `max_price`). |
+| [`AggressorTradeImpulse`](aggressor-trade-impulse.md) | Running-mode aggressor trade impulse combining multi-fill sweeps by venue aggressor key (`count`, `quantity`, `signed_quantity`, `average_price`, `notional`, `buy_notional`, `sell_notional`, `min_price`, `max_price`, `side`, `aggressor_key`). |
 | [`BlockchainAttr`](blockchain-attr.md) | Chain metadata carried by an on-chain feed (`BlockNumber`, `TransactionIndex`, `LogIndex`, `TransactionHash`). |
 | [`MarketDataCounter`](market-data-counter.md) | Cumulative count of subscribed packets or book/trade updates for an instrument. |
 

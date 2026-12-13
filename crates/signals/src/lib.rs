@@ -47,7 +47,8 @@ pub use profile::{
 };
 pub use signals::time_clock_interval_ns;
 use signals::{
-    build_accumulator_signal, build_aggregate_signal, build_blockchain_attr_signal,
+    build_accumulator_signal, build_aggregate_signal, build_aggressor_trade_impulse_signal,
+    build_blockchain_attr_signal,
     build_bollinger_band_signal, build_book_field_signal, build_cond_signal, build_constant_signal,
     build_ema_signal, build_expression_signal, build_hold_signal, build_invalid_signal,
     build_linear_combination_signal, build_market_data_counter_signal, build_microprice_signal,
@@ -235,6 +236,10 @@ impl SignalRegistry {
         registry.register(
             "TradePacketAccumulatorImpulse",
             build_trade_packet_accumulator_impulse_signal,
+        );
+        registry.register(
+            "AggressorTradeImpulse",
+            build_aggressor_trade_impulse_signal,
         );
         registry.register("MarketDataCounter", build_market_data_counter_signal);
         registry.register("Now", build_now_signal);
