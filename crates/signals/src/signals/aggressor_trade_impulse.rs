@@ -77,6 +77,7 @@ struct AggressorTradeImpulseSignal {
     max_price: f64,
     value: SignalValue,
     is_valid: bool,
+    published_in_packet: bool,
     dependencies: Vec<SignalId>,
 }
 
@@ -93,7 +94,15 @@ impl Signal for AggressorTradeImpulseSignal {
         &self.subscriptions
     }
 
+    fn market_data_update_filter(&self) -> crate::MarketDataUpdateFilter {
+        crate::MarketDataUpdateFilter::TRADES
+    }
+
     fn after_packet_subscribed(&self) -> bool {
+        true
+    }
+
+    fn after_packet_only_when_updated(&self) -> bool {
         true
     }
 
@@ -147,26 +156,45 @@ impl Signal for AggressorTradeImpulseSignal {
 
         let was_valid = self.is_valid;
         self.is_valid = true;
-        self.value = match self.attr {
-            AggressorTradeAttr::Count => SignalValue::Number(self.fill_count as f64),
-            AggressorTradeAttr::Quantity => SignalValue::Number(self.total_quantity),
-            AggressorTradeAttr::SignedQuantity => SignalValue::Number(self.signed_quantity),
+        self.published_in_packet = true;
+        match self.attr {
+            AggressorTradeAttr::Count => self.value = SignalValue::Number(self.fill_count as f64),
+            AggressorTradeAttr::Quantity => self.value = SignalValue::Number(self.total_quantity),
+            AggressorTradeAttr::SignedQuantity => {
+                self.value = SignalValue::Number(self.signed_quantity)
+            }
             AggressorTradeAttr::AveragePrice => {
                 let avg = if self.total_quantity == 0.0 {
                     trade.price
                 } else {
                     self.total_notional / self.total_quantity
                 };
-                SignalValue::Number(avg)
+                self.value = SignalValue::Number(avg);
             }
-            AggressorTradeAttr::Notional => SignalValue::Number(self.total_notional),
-            AggressorTradeAttr::BuyNotional => SignalValue::Number(self.buy_notional),
-            AggressorTradeAttr::SellNotional => SignalValue::Number(self.sell_notional),
-            AggressorTradeAttr::MinPrice => SignalValue::Number(self.min_price),
-            AggressorTradeAttr::MaxPrice => SignalValue::Number(self.max_price),
-            AggressorTradeAttr::Side => SignalValue::Number(side_sign(trade.side)),
-            AggressorTradeAttr::AggressorKey => SignalValue::Text(format!("{key:016x}")),
-        };
+            AggressorTradeAttr::Notional => self.value = SignalValue::Number(self.total_notional),
+            AggressorTradeAttr::BuyNotional => self.value = SignalValue::Number(self.buy_notional),
+            AggressorTradeAttr::SellNotional => {
+                self.value = SignalValue::Number(self.sell_notional)
+            }
+            AggressorTradeAttr::MinPrice => self.value = SignalValue::Number(self.min_price),
+            AggressorTradeAttr::MaxPrice => self.value = SignalValue::Number(self.max_price),
+            AggressorTradeAttr::Side => self.value = SignalValue::Number(side_sign(trade.side)),
+            AggressorTradeAttr::AggressorKey => {
+                let hex = format_u64_hex(key);
+                let hex_str = std::str::from_utf8(&hex).expect("ascii hex");
+                match &mut self.value {
+                    SignalValue::Text(buf) => {
+                        buf.clear();
+                        buf.push_str(hex_str);
+                    }
+                    other => {
+                        let mut buf = String::with_capacity(16);
+                        buf.push_str(hex_str);
+                        *other = SignalValue::Text(buf);
+                    }
+                }
+            }
+        }
 
         SignalUpdate {
             value_dirty: true,
@@ -175,6 +203,10 @@ impl Signal for AggressorTradeImpulseSignal {
     }
 
     fn on_after_packet(&mut self, _ctx: &SignalContext) -> SignalUpdate {
+        if !self.published_in_packet {
+            return SignalUpdate::none();
+        }
+        self.published_in_packet = false;
         // Reset only the published output so non-trade packets never see a
         // stale impulse, while preserving the internal running aggressor state
         // across packets for multi-packet sweeps.
@@ -183,7 +215,11 @@ impl Signal for AggressorTradeImpulseSignal {
         } else if self.attr == AggressorTradeAttr::AggressorKey {
             let validity_changed = self.is_valid;
             self.is_valid = false;
-            self.value = SignalValue::Text(String::new());
+            if let SignalValue::Text(buf) = &mut self.value {
+                buf.clear();
+            } else {
+                self.value = SignalValue::Text(String::new());
+            }
             SignalUpdate {
                 value_dirty: false,
                 validity_changed,
@@ -200,6 +236,17 @@ impl Signal for AggressorTradeImpulseSignal {
     fn is_valid(&self) -> bool {
         self.is_valid
     }
+}
+
+#[inline]
+fn format_u64_hex(mut v: u64) -> [u8; 16] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 16];
+    for slot in out.iter_mut().rev() {
+        *slot = HEX[(v & 0xf) as usize];
+        v >>= 4;
+    }
+    out
 }
 
 impl MutableSignalState for AggressorTradeImpulseSignal {
@@ -258,6 +305,7 @@ pub(crate) fn build_aggressor_trade_impulse_signal(
         max_price: f64::NEG_INFINITY,
         value: initial_value,
         is_valid: attr.valid_without_trades(),
+        published_in_packet: false,
         dependencies: Vec::new(),
     }))
 }
@@ -705,5 +753,47 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err}").contains("attr"));
+    }
+
+    #[test]
+    fn trades_filter_skips_book_updates_and_merges_with_previous_packet() {
+        let inst = "BINANCE.MONUSDTP";
+        let mut prev_params = serde_json::Map::new();
+        prev_params.insert("input_signal".to_owned(), serde_json::json!("qty"));
+        let configs = vec![
+            cfg("qty", inst, "quantity"),
+            SignalConfig {
+                id: Some(SignalId::from("prev_qty")),
+                signal_type: Some("PreviousPacket".to_owned()),
+                params: prev_params,
+            },
+        ];
+        let mut graph = SignalGraph::from_configs(&configs, &SignalRegistry::with_builtins())
+            .expect("graph");
+
+        let book = MarketDataUpdate::book_update(inst, BookUpdate::new(100, Side::Buy, 0.02, 0.0, 50.0));
+        let trade = MarketDataUpdate::public_trade_update(
+            inst,
+            PublicTradeUpdate::Binance(BinanceTradeUpdate {
+                trade_update: TradeUpdate::new(200, Side::Buy, 0.02, 12.0),
+                buyer_is_maker: Some(false),
+            }),
+        );
+        assert!(!graph.has_market_data_update_subscribers_for(&book));
+        assert!(graph.has_market_data_update_subscribers_for(&trade));
+
+        // Packet 1: trade arrives -> before_end_of_packet captures 12.0, on_after_packet resets qty to 0.0 and exposes 12.0 on prev_qty.
+        graph.on_market_data_update(&trade);
+        graph.on_before_end_of_packet();
+        graph.on_after_packet();
+        assert_eq!(graph.signal_value(&SignalId::from("qty")), Some(SignalValue::Number(0.0)));
+        assert_eq!(graph.signal_value(&SignalId::from("prev_qty")), Some(SignalValue::Number(12.0)));
+
+        // Packet 2: quiet book-only packet -> qty stays 0.0, prev_qty transitions to 0.0.
+        assert!(graph.on_market_data_update(&book).is_empty());
+        graph.on_before_end_of_packet();
+        graph.on_after_packet();
+        assert_eq!(graph.signal_value(&SignalId::from("qty")), Some(SignalValue::Number(0.0)));
+        assert_eq!(graph.signal_value(&SignalId::from("prev_qty")), Some(SignalValue::Number(0.0)));
     }
 }

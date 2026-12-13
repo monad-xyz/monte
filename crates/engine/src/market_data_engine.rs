@@ -789,7 +789,7 @@ impl MarketDataEngine {
         let md_start = (self.profile.enabled()
             && self
                 .signal_graph
-                .has_market_data_update_subscribers(&update.header.instrument))
+                .has_market_data_update_subscribers_for(&update))
         .then(Instant::now);
         let mut market_data_notifications = self.signal_graph.on_market_data_update(&update);
         #[cfg(feature = "profiling")]

@@ -67,6 +67,48 @@ enum ContextRefreshPhase {
     DependencyValid,
 }
 
+/// Bitmask of [`monte_feed::MarketDataUpdatePayload`] kinds a signal wants
+/// delivered via [`Signal::on_market_data_update`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarketDataUpdateFilter(u8);
+
+impl MarketDataUpdateFilter {
+    pub const SNAPSHOT: Self = Self(1 << 0);
+    pub const LEVEL: Self = Self(1 << 1);
+    pub const ORDER: Self = Self(1 << 2);
+    pub const TRADE_ORDER: Self = Self(1 << 3);
+    pub const PUBLIC_TRADE: Self = Self(1 << 4);
+    pub const ACCOUNT_TRADE: Self = Self(1 << 5);
+    pub const ORDER_LIFECYCLE: Self = Self(1 << 6);
+    pub const TRADES: Self = Self(Self::PUBLIC_TRADE.0 | Self::TRADE_ORDER.0);
+    pub const ALL: Self = Self(0x7f);
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub(crate) fn payload_kind_index(payload: &monte_feed::MarketDataUpdatePayload) -> usize {
+        use monte_feed::MarketDataUpdatePayload as P;
+        match payload {
+            P::Snapshot(_) => 0,
+            P::Level(_) => 1,
+            P::Order(_) => 2,
+            P::TradeOrder(_) => 3,
+            P::PublicTrade(_) => 4,
+            P::AccountTrade(_) => 5,
+            P::OrderLifecycle(_) => 6,
+        }
+    }
+
+    pub(crate) const fn contains_kind_index(self, kind_index: usize) -> bool {
+        (self.0 & (1u8 << kind_index)) != 0
+    }
+}
+
 pub trait Signal {
     fn id(&self) -> &SignalId;
     fn dependencies(&self) -> &[SignalId];
@@ -85,7 +127,21 @@ pub trait Signal {
         &[]
     }
 
+    /// Payload kinds delivered to [`Self::on_market_data_update`]. Defaults to
+    /// [`MarketDataUpdateFilter::ALL`].
+    fn market_data_update_filter(&self) -> MarketDataUpdateFilter {
+        MarketDataUpdateFilter::ALL
+    }
+
     fn after_packet_subscribed(&self) -> bool {
+        false
+    }
+
+    /// When `true` (and [`Self::after_packet_subscribed`] is `true`), the graph
+    /// only invokes [`Self::on_after_packet`] for packets in which this signal
+    /// reported a value or validity change. Suitable for impulse signals whose
+    /// `on_after_packet` only resets what they published during the packet.
+    fn after_packet_only_when_updated(&self) -> bool {
         false
     }
 
@@ -276,21 +332,41 @@ pub struct SignalNotification {
     pub update: SignalUpdate,
 }
 
+/// Per-instrument direct [`MarketDataUpdate`] subscribers partitioned by
+/// [`monte_feed::MarketDataUpdatePayload`] kind index (`0..7`), storing
+/// pre-resolved topological signal indices.
+#[derive(Clone, Debug, Default)]
+struct MarketDataInstrumentSubscribers {
+    mask: u8,
+    by_kind: [Arc<[usize]>; 7],
+}
+
 pub struct SignalGraph {
     signals: Vec<Box<dyn Signal>>,
     context: SignalContext,
     order: Vec<SignalId>,
     signal_indices: SignalIndices,
     dependents_by_index: Vec<Vec<usize>>,
-    after_packet_subscribers: Vec<usize>,
+    /// Signals that run `on_after_packet` on every packet (e.g. `PreviousPacket`).
+    always_after_packet_subscribers: Vec<usize>,
+    /// Indexed by signal index: true when a signal is `after_packet_subscribed()`
+    /// and opted into `after_packet_only_when_updated()`.
+    after_packet_on_update: Vec<bool>,
+    /// Signals with `after_packet_on_update[index] == true` that reported a
+    /// value or validity change during the current packet.
+    dirty_after_packet: PendingSignals,
     before_end_of_packet_subscribers: Vec<usize>,
     time_clock_subscribers: Vec<usize>,
     now_subscribers: Vec<usize>,
     own_resting_order_subscribers: Vec<usize>,
     feed_subscriptions: BTreeMap<InstrumentId, FeedSubscriptions>,
+    /// Union of [`MarketDataUpdateFilter`] bits across all subscribers in the
+    /// graph, enabling an O(1) bitmask skip before any map lookup.
+    market_data_update_mask: u8,
     /// Pre-sorted (topological order) per-instrument subscribers for direct
-    /// [`MarketDataUpdate`] callbacks, built once at startup.
-    market_data_update_subscribers: FxHashMap<InstrumentId, Arc<[SignalId]>>,
+    /// [`MarketDataUpdate`] callbacks, partitioned by payload kind, built once
+    /// at startup.
+    market_data_update_subscribers: FxHashMap<InstrumentId, MarketDataInstrumentSubscribers>,
     /// The sets every propagation schedules into, kept between events so it
     /// does not allocate them again; see `take_pending`.
     value_pending: PendingSignals,
@@ -343,7 +419,8 @@ impl SignalGraph {
         let signal_indices = Self::build_signal_indices(&order);
         let dependents_by_index =
             Self::build_dependents_by_index(&dependencies, &signal_indices, order.len());
-        let after_packet_subscribers = Self::build_after_packet_subscribers(&signals, &order);
+        let (always_after_packet_subscribers, after_packet_on_update) =
+            Self::build_after_packet_subscribers(&signals, &order);
         let before_end_of_packet_subscribers =
             Self::build_before_end_of_packet_subscribers(&signals, &order);
         let time_clock_subscribers = Self::build_time_clock_subscribers(&signals, &order);
@@ -351,7 +428,7 @@ impl SignalGraph {
         let own_resting_order_subscribers =
             Self::build_own_resting_order_subscribers(&signals, &order);
         let feed_subscriptions = Self::build_feed_subscriptions(&signals, &order);
-        let market_data_update_subscribers =
+        let (market_data_update_mask, market_data_update_subscribers) =
             Self::build_market_data_update_subscribers(&signals, &order);
         let context = Self::build_context(&signals, &order, &signal_indices);
         let mut signals = Self::build_ordered_signals(signals, &order);
@@ -364,12 +441,15 @@ impl SignalGraph {
             order,
             signal_indices,
             dependents_by_index,
-            after_packet_subscribers,
+            always_after_packet_subscribers,
+            after_packet_on_update,
+            dirty_after_packet: PendingSignals::default(),
             before_end_of_packet_subscribers,
             time_clock_subscribers,
             now_subscribers,
             own_resting_order_subscribers,
             feed_subscriptions,
+            market_data_update_mask,
             market_data_update_subscribers,
             value_pending: PendingSignals::default(),
             validity_pending: PendingSignals::default(),
@@ -486,27 +566,41 @@ impl SignalGraph {
     }
 
     pub fn has_market_data_update_subscribers(&self, instrument: &InstrumentId) -> bool {
-        !self.market_data_update_subscribers.is_empty()
+        self.market_data_update_mask != 0
             && self.market_data_update_subscribers.contains_key(instrument)
+    }
+
+    pub fn has_market_data_update_subscribers_for(&self, event: &MarketDataUpdate) -> bool {
+        let kind = MarketDataUpdateFilter::payload_kind_index(&event.payload);
+        if (self.market_data_update_mask & (1u8 << kind)) == 0 {
+            return false;
+        }
+        self.market_data_update_subscribers
+            .get(&event.header.instrument)
+            .is_some_and(|subs| (subs.mask & (1u8 << kind)) != 0)
     }
 
     pub fn on_market_data_update(
         &mut self,
         event: &MarketDataUpdate,
     ) -> Vec<SignalNotification> {
-        if self.market_data_update_subscribers.is_empty() {
+        let kind = MarketDataUpdateFilter::payload_kind_index(&event.payload);
+        if (self.market_data_update_mask & (1u8 << kind)) == 0 {
             return Vec::new();
         }
         let Some(subscribers) = self
             .market_data_update_subscribers
             .get(&event.header.instrument)
-            .cloned()
+            .and_then(|subs| {
+                let slice = &subs.by_kind[kind];
+                (!slice.is_empty()).then(|| Arc::clone(slice))
+            })
         else {
             return Vec::new();
         };
         #[cfg(feature = "profiling")]
         let start = self.profile.enabled().then(Instant::now);
-        let notifications = self.process_event_for(
+        let notifications = self.process_event_for_indices(
             &subscribers,
             SignalEventKind::MarketDataUpdate,
             |signal, ctx| signal.on_market_data_update(ctx, event),
@@ -519,14 +613,41 @@ impl SignalGraph {
     }
 
     pub fn on_after_packet(&mut self) -> Vec<SignalNotification> {
+        if self.always_after_packet_subscribers.is_empty() && self.dirty_after_packet.is_empty() {
+            return Vec::new();
+        }
         #[cfg(feature = "profiling")]
         let start = self.profile.enabled().then(Instant::now);
         let (mut value_pending, mut validity_pending) = self.take_pending();
+        let mut dirty_after_packet = std::mem::take(&mut self.dirty_after_packet);
         let mut notifications = Vec::new();
 
-        for subscriber_index in 0..self.after_packet_subscribers.len() {
-            let index = self.after_packet_subscribers[subscriber_index];
-            let id = self.order[index].clone();
+        let mut always_pos = 0usize;
+        let always_len = self.always_after_packet_subscribers.len();
+        loop {
+            let next_always = (always_pos < always_len)
+                .then(|| self.always_after_packet_subscribers[always_pos]);
+            let next_dirty = dirty_after_packet.first();
+            let index = match (next_always, next_dirty) {
+                (Some(a), Some(d)) if a < d => {
+                    always_pos += 1;
+                    a
+                }
+                (Some(a), Some(d)) if a == d => {
+                    always_pos += 1;
+                    dirty_after_packet.remove(d);
+                    a
+                }
+                (_, Some(d)) => {
+                    dirty_after_packet.remove(d);
+                    d
+                }
+                (Some(a), None) => {
+                    always_pos += 1;
+                    a
+                }
+                (None, None) => break,
+            };
             #[cfg(feature = "profiling")]
             let callback_start = self.profile.enabled().then(Instant::now);
             let update = {
@@ -536,23 +657,28 @@ impl SignalGraph {
             #[cfg(feature = "profiling")]
             if let Some(callback_start) = callback_start {
                 self.profile
-                    .record_after_packet_callback(&id, callback_start.elapsed());
+                    .record_after_packet_callback(&self.order[index], callback_start.elapsed());
             }
-            self.refresh_context_snapshot_for_update(index, update, None, None);
-            Self::record_update(&mut notifications, &id, update);
-            self.schedule_dependents_for_update(
-                index,
-                update,
+            if update.value_dirty || update.validity_changed {
+                self.refresh_context_snapshot_for_update(index, update, None, None);
+                Self::record_update(&mut notifications, &self.order[index], update);
+                self.schedule_dependents_for_update(
+                    index,
+                    update,
+                    &mut value_pending,
+                    &mut validity_pending,
+                );
+            }
+        }
+        self.dirty_after_packet = dirty_after_packet;
+
+        if !value_pending.is_empty() || !validity_pending.is_empty() {
+            self.process_after_packet_signal_changes(
                 &mut value_pending,
                 &mut validity_pending,
+                &mut notifications,
             );
         }
-
-        self.process_after_packet_signal_changes(
-            &mut value_pending,
-            &mut validity_pending,
-            &mut notifications,
-        );
         self.restore_pending(value_pending, validity_pending);
         #[cfg(feature = "profiling")]
         if let Some(start) = start {
@@ -757,6 +883,90 @@ impl SignalGraph {
         notifications
     }
 
+    #[inline]
+    fn mark_after_packet_dirty(&mut self, index: usize) {
+        if self.after_packet_on_update[index] {
+            self.dirty_after_packet.insert(index);
+        }
+    }
+
+    fn process_event_for_indices(
+        &mut self,
+        subscribers: &[usize],
+        event_kind: SignalEventKind,
+        mut callback: impl FnMut(&mut dyn Signal, &SignalContext) -> SignalUpdate,
+    ) -> Vec<SignalNotification> {
+        if subscribers.is_empty() {
+            return Vec::new();
+        }
+        let (mut value_pending, mut validity_pending) = self.take_pending();
+        let mut notifications = Vec::new();
+
+        for &index in subscribers {
+            #[cfg(feature = "profiling")]
+            let callback_start = self.profile.enabled().then(Instant::now);
+            let update = {
+                let signal = self.signals[index].as_mut();
+                callback(signal, &self.context)
+            };
+            #[cfg(feature = "profiling")]
+            if let Some(callback_start) = callback_start {
+                let elapsed = callback_start.elapsed();
+                self.profile.record_feed_callback(&self.order[index], elapsed);
+                self.profile
+                    .event_profile_mut(event_kind)
+                    .feed_callback
+                    .record(elapsed);
+            }
+            if update.value_dirty || update.validity_changed {
+                self.mark_after_packet_dirty(index);
+                self.refresh_context_snapshot_for_update(
+                    index,
+                    update,
+                    Some(event_kind),
+                    Some(ContextRefreshPhase::Feed),
+                );
+                #[cfg(feature = "profiling")]
+                let phase_start = self.profile.enabled().then(Instant::now);
+                Self::record_update(&mut notifications, &self.order[index], update);
+                self.schedule_dependents_for_update(
+                    index,
+                    update,
+                    &mut value_pending,
+                    &mut validity_pending,
+                );
+                #[cfg(feature = "profiling")]
+                if let Some(phase_start) = phase_start {
+                    self.profile
+                        .event_profile_mut(event_kind)
+                        .feed_record_update
+                        .record(phase_start.elapsed());
+                }
+            }
+        }
+
+        if !value_pending.is_empty() || !validity_pending.is_empty() {
+            #[cfg(feature = "profiling")]
+            let phase_start = self.profile.enabled().then(Instant::now);
+            self.process_signal_dependency_changes(
+                &mut value_pending,
+                &mut validity_pending,
+                &mut notifications,
+                Some(event_kind),
+            );
+            #[cfg(feature = "profiling")]
+            if let Some(phase_start) = phase_start {
+                self.profile
+                    .event_profile_mut(event_kind)
+                    .dependency_total
+                    .record(phase_start.elapsed());
+            }
+        }
+        self.restore_pending(value_pending, validity_pending);
+
+        notifications
+    }
+
     fn process_event_for(
         &mut self,
         subscribers: &[SignalId],
@@ -789,46 +999,51 @@ impl SignalGraph {
                     .feed_callback
                     .record(elapsed);
             }
-            self.refresh_context_snapshot_for_update(
-                index,
-                update,
-                Some(event_kind),
-                Some(ContextRefreshPhase::Feed),
-            );
+            if update.value_dirty || update.validity_changed {
+                self.mark_after_packet_dirty(index);
+                self.refresh_context_snapshot_for_update(
+                    index,
+                    update,
+                    Some(event_kind),
+                    Some(ContextRefreshPhase::Feed),
+                );
+                #[cfg(feature = "profiling")]
+                let phase_start = self.profile.enabled().then(Instant::now);
+                Self::record_update(&mut notifications, id, update);
+                self.schedule_dependents_for_update(
+                    index,
+                    update,
+                    &mut value_pending,
+                    &mut validity_pending,
+                );
+                #[cfg(feature = "profiling")]
+                if let Some(phase_start) = phase_start {
+                    self.profile
+                        .event_profile_mut(event_kind)
+                        .feed_record_update
+                        .record(phase_start.elapsed());
+                }
+            }
+        }
+
+        if !value_pending.is_empty() || !validity_pending.is_empty() {
             #[cfg(feature = "profiling")]
             let phase_start = self.profile.enabled().then(Instant::now);
-            Self::record_update(&mut notifications, id, update);
-            self.schedule_dependents_for_update(
-                index,
-                update,
+            self.process_signal_dependency_changes(
                 &mut value_pending,
                 &mut validity_pending,
+                &mut notifications,
+                Some(event_kind),
             );
             #[cfg(feature = "profiling")]
             if let Some(phase_start) = phase_start {
                 self.profile
                     .event_profile_mut(event_kind)
-                    .feed_record_update
+                    .dependency_total
                     .record(phase_start.elapsed());
             }
         }
-
-        #[cfg(feature = "profiling")]
-        let phase_start = self.profile.enabled().then(Instant::now);
-        self.process_signal_dependency_changes(
-            &mut value_pending,
-            &mut validity_pending,
-            &mut notifications,
-            Some(event_kind),
-        );
         self.restore_pending(value_pending, validity_pending);
-        #[cfg(feature = "profiling")]
-        if let Some(phase_start) = phase_start {
-            self.profile
-                .event_profile_mut(event_kind)
-                .dependency_total
-                .record(phase_start.elapsed());
-        }
 
         notifications
     }
@@ -1044,17 +1259,21 @@ impl SignalGraph {
     fn build_after_packet_subscribers(
         signals: &BTreeMap<SignalId, Box<dyn Signal>>,
         order: &[SignalId],
-    ) -> Vec<usize> {
-        order
-            .iter()
-            .enumerate()
-            .filter_map(|(index, id)| {
-                signals
-                    .get(id)
-                    .is_some_and(|signal| signal.after_packet_subscribed())
-                    .then_some(index)
-            })
-            .collect()
+    ) -> (Vec<usize>, Vec<bool>) {
+        let mut always = Vec::new();
+        let mut on_update = vec![false; order.len()];
+        for (index, id) in order.iter().enumerate() {
+            if let Some(signal) = signals.get(id)
+                && signal.after_packet_subscribed()
+            {
+                if signal.after_packet_only_when_updated() {
+                    on_update[index] = true;
+                } else {
+                    always.push(index);
+                }
+            }
+        }
+        (always, on_update)
     }
 
     fn build_before_end_of_packet_subscribers(
@@ -1208,21 +1427,40 @@ impl SignalGraph {
     fn build_market_data_update_subscribers(
         signals: &BTreeMap<SignalId, Box<dyn Signal>>,
         order: &[SignalId],
-    ) -> FxHashMap<InstrumentId, Arc<[SignalId]>> {
-        let mut grouped: FxHashMap<InstrumentId, Vec<SignalId>> = FxHashMap::default();
-        for id in order {
+    ) -> (u8, FxHashMap<InstrumentId, MarketDataInstrumentSubscribers>) {
+        let mut global_mask = 0u8;
+        let mut grouped: FxHashMap<InstrumentId, (u8, [Vec<usize>; 7])> = FxHashMap::default();
+        for (index, id) in order.iter().enumerate() {
             let signal = signals.get(id).expect("topological id exists");
-            for instrument in signal.market_data_update_subscriptions() {
-                let entry = grouped.entry(instrument.clone()).or_default();
-                if !entry.contains(id) {
-                    entry.push(id.clone());
+            let subs = signal.market_data_update_subscriptions();
+            if subs.is_empty() {
+                continue;
+            }
+            let filter = signal.market_data_update_filter();
+            if filter.bits() == 0 {
+                continue;
+            }
+            global_mask |= filter.bits();
+            for instrument in subs {
+                let (inst_mask, by_kind) = grouped
+                    .entry(instrument.clone())
+                    .or_insert_with(|| (0, std::array::from_fn(|_| Vec::new())));
+                *inst_mask |= filter.bits();
+                for (kind, list) in by_kind.iter_mut().enumerate() {
+                    if filter.contains_kind_index(kind) && !list.contains(&index) {
+                        list.push(index);
+                    }
                 }
             }
         }
-        grouped
+        let map = grouped
             .into_iter()
-            .map(|(instrument, ids)| (instrument, Arc::<[SignalId]>::from(ids)))
-            .collect()
+            .map(|(instrument, (mask, by_kind))| {
+                let by_kind = by_kind.map(Arc::<[usize]>::from);
+                (instrument, MarketDataInstrumentSubscribers { mask, by_kind })
+            })
+            .collect();
+        (global_mask, map)
     }
 
     fn record_update(
