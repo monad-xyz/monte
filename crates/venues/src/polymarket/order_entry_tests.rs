@@ -45,6 +45,7 @@ struct FakeClobState {
     unmatched_next_order: bool,
     cancel_market_orders_calls: usize,
     ws_connections: usize,
+    submitted_orders: Vec<Value>,
 }
 
 struct FakeClobServer {
@@ -169,6 +170,7 @@ impl FakeClobServer {
             .unwrap(),
             use_exchange_v3: false,
             enable_heartbeats: false,
+            builder_code: None,
             rest_url_override: Some(self.rest_url.clone()),
             ws_url_override: Some(self.ws_url.clone()),
         }
@@ -311,6 +313,8 @@ fn route_http(
             if let Some((code, msg)) = st.reject_post_order_with.take() {
                 return (code, json!({ "errorMsg": msg }).to_string());
             }
+            st.submitted_orders
+                .push(serde_json::from_str::<Value>(body).unwrap_or(Value::Null));
             st.next_order_seq += 1;
             let oid = format!("0xorder{:04}", st.next_order_seq);
             let status = if st.unmatched_next_order {
@@ -874,5 +878,57 @@ fn reconnect_balance_mismatch_stops_fatally_and_malformed_ws_triggers_fatal_swee
     assert!(
         server2.state.lock().unwrap().cancel_market_orders_calls >= 1,
         "expected unconditional fatal cancel-market-orders sweep even with 0 tracked orders"
+    );
+}
+
+#[test]
+fn default_order_uses_zero_builder_and_opt_in_builder_code_is_wired() {
+    let server_default = FakeClobServer::start(FakeClobState::default());
+    let (mut venue_default, _) = connect_polymarket_live_venue_with_limits(
+        server_default.config(),
+        RecoveryLimits::default(),
+    )
+    .unwrap();
+    venue_default
+        .submit(submit_req("b-default", Side::Buy, 0.50, 5.0, OrderType::Limit, false))
+        .unwrap();
+    let _ = wait_for_events(&mut venue_default, 1);
+    let default_orders = server_default.state.lock().unwrap().submitted_orders.clone();
+    assert_eq!(default_orders.len(), 1);
+    assert_eq!(
+        default_orders[0]["order"]["builder"],
+        "0x0000000000000000000000000000000000000000000000000000000000000000"
+    );
+
+    let server_attr = FakeClobServer::start(FakeClobState::default());
+    let mut cfg = server_attr.config();
+    cfg.builder_code =
+        Some("0x0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef".to_owned());
+    let (mut venue_attr, _) =
+        connect_polymarket_live_venue_with_limits(cfg, RecoveryLimits::default()).unwrap();
+    venue_attr
+        .submit(submit_req("b-attr", Side::Buy, 0.50, 5.0, OrderType::Limit, false))
+        .unwrap();
+    let _ = wait_for_events(&mut venue_attr, 1);
+    let attr_orders = server_attr.state.lock().unwrap().submitted_orders.clone();
+    assert_eq!(attr_orders.len(), 1);
+    assert_eq!(
+        attr_orders[0]["order"]["builder"],
+        "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    );
+}
+
+#[test]
+fn rejects_invalid_builder_code_at_startup() {
+    let server = FakeClobServer::start(FakeClobState::default());
+    let mut cfg = server.config();
+    cfg.builder_code = Some("0x1234".to_owned());
+    let err = match connect_polymarket_live_venue_with_limits(cfg, RecoveryLimits::default()) {
+        Ok(_) => panic!("expected invalid builder_code error"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("builder_code"),
+        "unexpected error: {err}"
     );
 }

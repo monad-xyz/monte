@@ -223,6 +223,20 @@ pub fn parse_address(raw: &str) -> Result<[u8; 20], String> {
         .map_err(|_| format!("address {raw:?} must be 20 bytes"))
 }
 
+/// Parse a `0x`-prefixed 32-byte (`bytes32`) Polymarket builder attribution code.
+pub fn parse_builder_code(raw: &str) -> Result<Word, String> {
+    let trimmed = raw.trim();
+    let hex_str = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .ok_or_else(|| format!("builder_code {raw:?} must start with 0x"))?;
+    let bytes =
+        hex::decode(hex_str).map_err(|e| format!("invalid hex builder_code {raw:?}: {e}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("builder_code {raw:?} must be 32 bytes"))
+}
+
 /// Parse a decimal `uint256` string (such as a Polymarket `token_id`) into a
 /// big-endian 32-byte ABI word.
 pub fn decimal_u256_to_word(raw: &str) -> Result<Word, String> {
@@ -784,5 +798,107 @@ mod tests {
         let dbg = format!("{creds:?}");
         assert!(!dbg.contains("AAAA"));
         assert!(!dbg.contains("super-secret-passphrase"));
+    }
+
+    #[test]
+    fn parse_builder_code_accepts_valid_hex_and_rejects_malformed() {
+        let lower = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let upper_ws = "  0X0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF \n";
+        let expected: Word = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+            0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67,
+            0x89, 0xab, 0xcd, 0xef,
+        ];
+        assert_eq!(parse_builder_code(lower).unwrap(), expected);
+        assert_eq!(parse_builder_code(upper_ws).unwrap(), expected);
+        assert_eq!(parse_builder_code(&format!("0x{}", "00".repeat(32))).unwrap(), [0u8; 32]);
+
+        for bad in [
+            "",
+            "   ",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "0x1111111111111111111111111111111111111111",
+            &format!("0x{}", "aa".repeat(31)),
+            &format!("0x{}", "aa".repeat(33)),
+            &format!("0x{}zz", "aa".repeat(31)),
+        ] {
+            assert!(parse_builder_code(bad).is_err(), "expected err for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn signs_v2_order_with_non_zero_builder_code() {
+        let builder_hex = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let builder_word = parse_builder_code(builder_hex).unwrap();
+        let signer = PolymarketSigner::new(
+            TEST_PRIVATE_KEY,
+            None,
+            PolymarketSignatureType::Eoa,
+            POLYGON_CHAIN_ID,
+        )
+        .unwrap();
+        let token_id =
+            "680365523289402212777539161929193033256950430613224179496882687630311948288"
+                .to_owned();
+        let zero_order = UnsignedOrderV2 {
+            salt: 123456789,
+            maker: signer.funder_address(),
+            signer: signer.order_signer_address(),
+            token_id: token_id.clone(),
+            maker_amount: 5_000_000,
+            taker_amount: 10_000_000,
+            side: OrderSide::Buy,
+            signature_type: PolymarketSignatureType::Eoa,
+            timestamp_ms: 1_796_977_860_000,
+            metadata: [0u8; 32],
+            builder: [0u8; 32],
+            expiration: 0,
+        };
+        let mut attributed_order = zero_order.clone();
+        attributed_order.builder = builder_word;
+
+        let signed_zero = signer.sign_order_v2(&zero_order, false, false).unwrap();
+        let signed_attr = signer
+            .sign_order_v2(&attributed_order, false, false)
+            .unwrap();
+
+        assert_eq!(signed_attr.builder, builder_hex);
+        assert_ne!(signed_attr.signature, signed_zero.signature);
+
+        let expected_signer = signer.signer_address();
+        let mut buf = Vec::with_capacity(12 * 32);
+        buf.extend_from_slice(&Keccak256::digest(ORDER_V2_TYPE.as_bytes()));
+        buf.extend_from_slice(&uint_word(123456789));
+        buf.extend_from_slice(&address_word(&expected_signer));
+        buf.extend_from_slice(&address_word(&expected_signer));
+        buf.extend_from_slice(&decimal_u256_to_word(&token_id).unwrap());
+        buf.extend_from_slice(&uint_word(5_000_000));
+        buf.extend_from_slice(&uint_word(10_000_000));
+        buf.extend_from_slice(&uint_word(0));
+        buf.extend_from_slice(&uint_word(0));
+        buf.extend_from_slice(&uint_word(1_796_977_860_000));
+        buf.extend_from_slice(&[0u8; 32]);
+        buf.extend_from_slice(&builder_word);
+        let raw_order_hash: [u8; 32] = Keccak256::digest(&buf).into();
+
+        let mut dom_buf = Vec::with_capacity(5 * 32);
+        dom_buf.extend_from_slice(&Keccak256::digest(
+            b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)",
+        ));
+        dom_buf.extend_from_slice(&Keccak256::digest(b"Polymarket CTF Exchange"));
+        dom_buf.extend_from_slice(&Keccak256::digest(b"2"));
+        dom_buf.extend_from_slice(&uint_word(u128::from(POLYGON_CHAIN_ID)));
+        dom_buf.extend_from_slice(&address_word(&CTF_EXCHANGE_V2));
+        let dom_sep: [u8; 32] = Keccak256::digest(&dom_buf).into();
+
+        let mut preimage = [0u8; 66];
+        preimage[0] = 0x19;
+        preimage[1] = 0x01;
+        preimage[2..34].copy_from_slice(&dom_sep);
+        preimage[34..66].copy_from_slice(&raw_order_hash);
+        let digest: [u8; 32] = Keccak256::digest(preimage).into();
+        let raw_key = EvmLocalSigner::from_private_key_hex(TEST_PRIVATE_KEY).unwrap();
+        let expected_sig = format!("0x{}", hex::encode(raw_key.sign_digest(&digest).unwrap()));
+        assert_eq!(signed_attr.signature, expected_sig);
     }
 }

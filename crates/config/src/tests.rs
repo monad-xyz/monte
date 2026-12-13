@@ -2041,10 +2041,12 @@ fn parses_polymarket_venue() {
     let venue = config.venues[0].as_polymarket().unwrap();
     assert_eq!(venue.network, None);
     assert_eq!(venue.signature_type, None);
+    assert_eq!(venue.builder_code, None);
     assert_eq!(venue.api_key_env(), DEFAULT_POLYMARKET_API_KEY_ENV);
 
+    let builder_code = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let smart_wallet = format!(
-        "{POLYMARKET_VENUE},\n    \"network\": \"amoy\",\n    \"signature_type\": \"poly1271\",\n    \"funder_address\": \"0x1111111111111111111111111111111111111111\",\n    \"use_exchange_v3\": true,\n    \"enable_heartbeats\": true"
+        "{POLYMARKET_VENUE},\n    \"network\": \"amoy\",\n    \"signature_type\": \"poly1271\",\n    \"funder_address\": \"0x1111111111111111111111111111111111111111\",\n    \"builder_code\": \"{builder_code}\",\n    \"use_exchange_v3\": true,\n    \"enable_heartbeats\": true"
     );
     let config = RuntimeConfig::from_json(&polymarket_runtime_json(
         POLYMARKET_INSTRUMENT,
@@ -2057,6 +2059,7 @@ fn parses_polymarket_venue() {
         venue.signature_type,
         Some(PolymarketSignatureTypeConfig::Poly1271)
     );
+    assert_eq!(venue.builder_code.as_deref(), Some(builder_code));
     assert_eq!(venue.use_exchange_v3, Some(true));
     assert_eq!(venue.enable_heartbeats, Some(true));
 }
@@ -2094,6 +2097,18 @@ fn polymarket_venue_validates_fields() {
             POLYMARKET_INSTRUMENT,
             format!("{POLYMARKET_VENUE},\n    \"funder_address\": \"not-an-address\""),
             "venue.funder_address: must be a 0x-prefixed 40-hex-char EVM address",
+        ),
+        (
+            POLYMARKET_INSTRUMENT,
+            format!("{POLYMARKET_VENUE},\n    \"builder_code\": \"not-a-builder-code\""),
+            "venue.builder_code: must be a 0x-prefixed 64-hex-char bytes32 builder code",
+        ),
+        (
+            POLYMARKET_INSTRUMENT,
+            format!(
+                "{POLYMARKET_VENUE},\n    \"builder_code\": \"0x1111111111111111111111111111111111111111\""
+            ),
+            "venue.builder_code: must be a 0x-prefixed 64-hex-char bytes32 builder code",
         ),
         (
             POLYMARKET_INSTRUMENT,
