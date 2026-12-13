@@ -21,8 +21,11 @@ use super::segments::Segments;
 use crate::avro_files::{discover_avro_files, ensure_partition_covers_end};
 use crate::level_events::{ArchivedTradeSide, Level, LevelChange, is_print};
 use monte_core::{InstrumentId, Side, Timestamp};
-use monte_engine::{BookSnapshot, MarketDataPacket, MarketDataUpdate};
-use monte_feed::{BookUpdate, FeedBookLevel, MultiLevelBookUpdate, TradeUpdate};
+use monte_engine::{BookSnapshot, MarketDataPacket, MarketDataUpdate, SourceExchange};
+use monte_feed::{
+    BookUpdate, BybitTradeUpdate, CoinbaseTradeUpdate, FeedBookLevel, LighterTradeUpdate,
+    MultiLevelBookUpdate, OkxTradeUpdate, PublicTradeUpdate, TradeUpdate,
+};
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 use std::path::Path;
@@ -182,6 +185,21 @@ pub(crate) struct LevelEvent {
     pub(crate) kind: LevelEventKind,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LevelTradeExtra {
+    pub(crate) taker_order_id: Option<u128>,
+    pub(crate) maker_order_id: Option<u128>,
+    pub(crate) block_trade: Option<bool>,
+    pub(crate) rpi: Option<bool>,
+    pub(crate) count: Option<u32>,
+    pub(crate) tx_hash: Option<[u8; 32]>,
+    pub(crate) is_maker_ask: Option<bool>,
+    pub(crate) ask_account_id: Option<u64>,
+    pub(crate) bid_account_id: Option<u64>,
+    pub(crate) ask_order_id: Option<u64>,
+    pub(crate) bid_order_id: Option<u64>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum LevelEventKind {
     Snapshot {
@@ -199,6 +217,7 @@ pub(crate) enum LevelEventKind {
         /// Whether the venue's archived trade type says the trade printed on
         /// the order book. True for an archive that carries no trade type.
         book_trade: bool,
+        extra: LevelTradeExtra,
     },
 }
 
@@ -245,11 +264,44 @@ impl LevelEvent {
                 ..
             } if !is_print(price, size) || !book_trade => Ok(Vec::new()),
             LevelEventKind::Trade {
-                side, price, size, ..
-            } => Ok(vec![MarketDataUpdate::trade_update(
-                instrument,
-                TradeUpdate::new(timestamp, side, price, size),
-            )]),
+                side,
+                price,
+                size,
+                extra,
+                ..
+            } => {
+                let trade_update = TradeUpdate::new(timestamp, side, price, size);
+                let public_trade = match SourceExchange::from_instrument(&instrument) {
+                    SourceExchange::Coinbase => PublicTradeUpdate::Coinbase(CoinbaseTradeUpdate {
+                        trade_update,
+                        taker_order_id: extra.taker_order_id,
+                        maker_order_id: extra.maker_order_id,
+                    }),
+                    SourceExchange::Bybit => PublicTradeUpdate::Bybit(BybitTradeUpdate {
+                        trade_update,
+                        block_trade: extra.block_trade,
+                        rpi: extra.rpi,
+                    }),
+                    SourceExchange::Okx => PublicTradeUpdate::Okx(OkxTradeUpdate {
+                        trade_update,
+                        count: extra.count,
+                    }),
+                    SourceExchange::Lighter => PublicTradeUpdate::Lighter(LighterTradeUpdate {
+                        trade_update,
+                        tx_hash: extra.tx_hash,
+                        is_maker_ask: extra.is_maker_ask,
+                        ask_account_id: extra.ask_account_id,
+                        bid_account_id: extra.bid_account_id,
+                        ask_order_id: extra.ask_order_id,
+                        bid_order_id: extra.bid_order_id,
+                    }),
+                    _ => PublicTradeUpdate::TradeUpdate(trade_update),
+                };
+                Ok(vec![MarketDataUpdate::public_trade_update(
+                    instrument,
+                    public_trade,
+                )])
+            }
         }
     }
 }
@@ -289,6 +341,28 @@ enum ArchivedPayload {
         /// [`LevelArchive::book_trade_type`] gives a meaning.
         #[serde(rename = "tradeType", default)]
         trade_type: Option<ArchivedTradeType>,
+        #[serde(rename = "takerOrderId", default)]
+        taker_order_id: Option<String>,
+        #[serde(rename = "makerOrderId", default)]
+        maker_order_id: Option<String>,
+        #[serde(rename = "blockTrade", default)]
+        block_trade: Option<bool>,
+        #[serde(default)]
+        rpi: Option<bool>,
+        #[serde(default)]
+        count: Option<i64>,
+        #[serde(rename = "txHash", default)]
+        tx_hash: Option<String>,
+        #[serde(rename = "isMakerAsk", default)]
+        is_maker_ask: Option<bool>,
+        #[serde(rename = "askAccountId", default)]
+        ask_account_id: Option<i64>,
+        #[serde(rename = "bidAccountId", default)]
+        bid_account_id: Option<i64>,
+        #[serde(rename = "askOrderId", default)]
+        ask_order_id: Option<i64>,
+        #[serde(rename = "bidOrderId", default)]
+        bid_order_id: Option<i64>,
     },
 }
 
@@ -391,6 +465,17 @@ fn event_kind(archive: &LevelArchive, payload: &ArchivedPayload) -> LevelEventKi
             price,
             size,
             trade_type,
+            taker_order_id,
+            maker_order_id,
+            block_trade,
+            rpi,
+            count,
+            tx_hash,
+            is_maker_ask,
+            ask_account_id,
+            bid_account_id,
+            ask_order_id,
+            bid_order_id,
         } => LevelEventKind::Trade {
             side: archive.trade_side.aggressor_side((*side).into()),
             price: *price,
@@ -398,6 +483,19 @@ fn event_kind(archive: &LevelArchive, payload: &ArchivedPayload) -> LevelEventKi
             book_trade: match archive.book_trade_type {
                 Some(expected) => trade_type.is_none_or(|kind| kind.matches(expected)),
                 None => true,
+            },
+            extra: LevelTradeExtra {
+                taker_order_id: taker_order_id.as_deref().and_then(super::parse_uuid_u128),
+                maker_order_id: maker_order_id.as_deref().and_then(super::parse_uuid_u128),
+                block_trade: *block_trade,
+                rpi: *rpi,
+                count: count.and_then(|c| u32::try_from(c).ok()),
+                tx_hash: tx_hash.as_deref().and_then(super::parse_hex_bytes::<32>),
+                is_maker_ask: *is_maker_ask,
+                ask_account_id: ask_account_id.and_then(|v| u64::try_from(v).ok()),
+                bid_account_id: bid_account_id.and_then(|v| u64::try_from(v).ok()),
+                ask_order_id: ask_order_id.and_then(|v| u64::try_from(v).ok()),
+                bid_order_id: bid_order_id.and_then(|v| u64::try_from(v).ok()),
             },
         },
     }

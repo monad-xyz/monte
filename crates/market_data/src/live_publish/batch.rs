@@ -44,6 +44,13 @@ impl LiveBatcher {
         }
     }
 
+    pub(crate) fn instrument_id(&self) -> monte_core::InstrumentId {
+        monte_core::InstrumentId::from(super::envelope_instrument_id(
+            &self.header.market.exchange,
+            &self.header.market.instrument,
+        ))
+    }
+
     /// Adds one event's updates to the envelope of its receive time, first
     /// publishing the pending envelope if it holds another receive time.
     /// Returns the envelope's publisher sequence, which the event's archive

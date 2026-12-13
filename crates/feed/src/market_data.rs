@@ -238,6 +238,113 @@ pub enum TradeOrderUpdate {
 pub enum PublicTradeUpdate {
     TradeUpdate(TradeUpdate),
     AftermathPerps(AftermathPerpsUnheldOrderFillUpdate),
+    Binance(BinanceTradeUpdate),
+    Bybit(BybitTradeUpdate),
+    Okx(OkxTradeUpdate),
+    Coinbase(CoinbaseTradeUpdate),
+    Hyperliquid(HyperliquidTradeUpdate),
+    Lighter(LighterTradeUpdate),
+}
+
+impl PublicTradeUpdate {
+    pub fn trade_update(&self) -> &TradeUpdate {
+        match self {
+            Self::TradeUpdate(update) => update,
+            Self::AftermathPerps(update) => &update.trade_update,
+            Self::Binance(update) => &update.trade_update,
+            Self::Bybit(update) => &update.trade_update,
+            Self::Okx(update) => &update.trade_update,
+            Self::Coinbase(update) => &update.trade_update,
+            Self::Hyperliquid(update) => &update.trade_update,
+            Self::Lighter(update) => &update.trade_update,
+        }
+    }
+
+    pub fn trade_update_mut(&mut self) -> &mut TradeUpdate {
+        match self {
+            Self::TradeUpdate(update) => update,
+            Self::AftermathPerps(update) => &mut update.trade_update,
+            Self::Binance(update) => &mut update.trade_update,
+            Self::Bybit(update) => &mut update.trade_update,
+            Self::Okx(update) => &mut update.trade_update,
+            Self::Coinbase(update) => &mut update.trade_update,
+            Self::Hyperliquid(update) => &mut update.trade_update,
+            Self::Lighter(update) => &mut update.trade_update,
+        }
+    }
+
+    pub fn into_trade_update(self) -> TradeUpdate {
+        match self {
+            Self::TradeUpdate(update) => update,
+            Self::AftermathPerps(update) => update.trade_update,
+            Self::Binance(update) => update.trade_update,
+            Self::Bybit(update) => update.trade_update,
+            Self::Okx(update) => update.trade_update,
+            Self::Coinbase(update) => update.trade_update,
+            Self::Hyperliquid(update) => update.trade_update,
+            Self::Lighter(update) => update.trade_update,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BinanceTradeUpdate {
+    pub trade_update: TradeUpdate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buyer_is_maker: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BybitTradeUpdate {
+    pub trade_update: TradeUpdate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_trade: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpi: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OkxTradeUpdate {
+    pub trade_update: TradeUpdate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CoinbaseTradeUpdate {
+    pub trade_update: TradeUpdate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taker_order_id: Option<u128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_order_id: Option<u128>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HyperliquidTradeUpdate {
+    pub trade_update: TradeUpdate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_hash: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buyer: Option<[u8; 20]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seller: Option<[u8; 20]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LighterTradeUpdate {
+    pub trade_update: TradeUpdate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_hash: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_maker_ask: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_account_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bid_account_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_order_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bid_order_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -458,16 +565,20 @@ impl MarketDataUpdate {
     }
 
     pub fn trade_update(instrument: impl Into<InstrumentId>, update: TradeUpdate) -> Self {
+        Self::public_trade_update(instrument, PublicTradeUpdate::TradeUpdate(update))
+    }
+
+    pub fn public_trade_update(
+        instrument: impl Into<InstrumentId>,
+        update: PublicTradeUpdate,
+    ) -> Self {
         let instrument = instrument.into();
         let header = MarketUpdateHeader::new(
-            update.timestamp,
+            update.trade_update().timestamp,
             instrument,
             SourceEventType::Generic(GenericSourceEventType::PublicTrade),
         );
-        Self::new(
-            header,
-            MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(update)),
-        )
+        Self::new(header, MarketDataUpdatePayload::PublicTrade(update))
     }
 
     pub fn order_added(instrument: impl Into<InstrumentId>, update: OrderBookUpdate) -> Self {
@@ -804,12 +915,11 @@ impl MarketDataUpdate {
                 order(&mut update.order_book_update);
                 update.trade_update.timestamp = timestamp_ns;
             }
-            MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(update))
-            | MarketDataUpdatePayload::AccountTrade(AccountTradeUpdate::TradeUpdate(update)) => {
-                update.timestamp = timestamp_ns;
+            MarketDataUpdatePayload::PublicTrade(trade) => {
+                trade.trade_update_mut().timestamp = timestamp_ns;
             }
-            MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::AftermathPerps(update)) => {
-                update.trade_update.timestamp = timestamp_ns;
+            MarketDataUpdatePayload::AccountTrade(AccountTradeUpdate::TradeUpdate(update)) => {
+                update.timestamp = timestamp_ns;
             }
             MarketDataUpdatePayload::OrderLifecycle(update) => match *update {},
         }
@@ -965,12 +1075,7 @@ impl MarketDataUpdate {
 
     pub fn as_trade_update(&self) -> Option<&TradeUpdate> {
         match &self.payload {
-            MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(update)) => {
-                Some(update)
-            }
-            MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::AftermathPerps(update)) => {
-                Some(&update.trade_update)
-            }
+            MarketDataUpdatePayload::PublicTrade(trade) => Some(trade.trade_update()),
             MarketDataUpdatePayload::AccountTrade(AccountTradeUpdate::TradeUpdate(update)) => {
                 Some(update)
             }

@@ -361,7 +361,12 @@ fn live_packets_are_the_packets_replay_builds() {
                 .map(|packet| {
                     let mut updates = packet.into_updates();
                     for update in &mut updates {
-                        update.header.venue_timestamp_ns = None;
+                        if !matches!(
+                            update.payload,
+                            monte_engine::MarketDataUpdatePayload::PublicTrade(_)
+                        ) {
+                            update.header.venue_timestamp_ns = None;
+                        }
                     }
                     monte_engine::MarketDataPacket::new(updates)
                 })

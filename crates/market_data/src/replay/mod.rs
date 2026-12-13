@@ -985,6 +985,44 @@ pub(crate) fn mark_venue_time(updates: &mut [MarketDataUpdate], venue_timestamp_
     }
 }
 
+pub(crate) fn parse_uuid_u128(raw: &str) -> Option<u128> {
+    let mut value = 0u128;
+    let mut digits = 0usize;
+    for b in raw.bytes() {
+        if b == b'-' {
+            continue;
+        }
+        let nibble = hex_nibble(b)?;
+        value = (value << 4) | u128::from(nibble);
+        digits += 1;
+    }
+    (digits == 32).then_some(value)
+}
+
+pub(crate) fn parse_hex_bytes<const N: usize>(raw: &str) -> Option<[u8; N]> {
+    let hex = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")).unwrap_or(raw);
+    let bytes = hex.as_bytes();
+    if bytes.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (slot, chunk) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Note on `updates` when the recorder received the block they came from, for
 /// [`receive_time`] to restamp them with. `None` leaves them on block time.
 pub(crate) fn mark_received(updates: &mut [MarketDataUpdate], received_timestamp_ns: Option<i64>) {

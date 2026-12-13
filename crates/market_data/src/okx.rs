@@ -973,7 +973,13 @@ impl MarketRuntime {
     /// Adds `event` to the live envelope of its socket read and returns the
     /// envelope's sequence number, which its archive row records.
     fn publish_live_event(&mut self, event: &OkxEvent) -> i64 {
-        let updates = event.payload.live_updates(ArchivedTradeSide::Aggressor);
+        let venue_ts = crate::replay::venue_time(event.timestamp_ns, event.received_timestamp_ns);
+        let updates = event.payload.live_updates_for(
+            ArchivedTradeSide::Aggressor,
+            &self.live.instrument_id(),
+            event.received_timestamp_ns,
+            venue_ts,
+        );
         self.live.add(
             event.timestamp_ns,
             event.received_timestamp_ns,
@@ -1253,6 +1259,18 @@ struct OkxTradeExtra {
 impl TradeExtra for OkxTradeExtra {
     fn avro_fields(self) -> Vec<(String, Value)> {
         vec![("count".to_string(), optional_long_value(self.count))]
+    }
+
+    fn live_public_trade(
+        &self,
+        trade: monte_feed::TradeUpdate,
+    ) -> Option<monte_feed::PublicTradeUpdate> {
+        Some(monte_feed::PublicTradeUpdate::Okx(
+            monte_feed::OkxTradeUpdate {
+                trade_update: trade,
+                count: self.count.and_then(|c| u32::try_from(c).ok()),
+            },
+        ))
     }
 }
 

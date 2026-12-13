@@ -1057,8 +1057,8 @@ fn trades_record_account_and_order_ids_and_replay() {
                 .flat_map(|packet| packet.updates())
                 .filter_map(|update| match &update.payload {
                     monte_engine::MarketDataUpdatePayload::PublicTrade(
-                        monte_engine::PublicTradeUpdate::TradeUpdate(trade),
-                    ) => Some(trade.price),
+                        monte_engine::PublicTradeUpdate::Lighter(trade),
+                    ) => Some(trade.trade_update.price),
                     _ => None,
                 })
                 .collect();
@@ -1176,8 +1176,8 @@ fn old_schema_trade_segments_decode_against_updated_schema_and_replay() {
         .flat_map(|packet| packet.updates())
         .filter_map(|update| match &update.payload {
             monte_engine::MarketDataUpdatePayload::PublicTrade(
-                monte_engine::PublicTradeUpdate::TradeUpdate(trade),
-            ) => Some(trade.price),
+                monte_engine::PublicTradeUpdate::Lighter(trade),
+            ) => Some(trade.trade_update.price),
             _ => None,
         })
         .collect();

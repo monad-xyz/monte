@@ -514,6 +514,7 @@ impl MarketRuntime {
                     price: *price,
                     size: *size,
                     book_trade: true,
+                    extra: Default::default(),
                 },
             },
         };

@@ -186,6 +186,7 @@ enum BinanceReplayEventKind {
         price: f64,
         size: f64,
         book_trade: bool,
+        buyer_is_maker: Option<bool>,
     },
     Bbo {
         bid_price: f64,
@@ -258,12 +259,19 @@ impl BinanceReplayEvent {
             ) if !is_print(price, size) || !book_trade => Vec::new(),
             (
                 BinanceReplayEventKind::Trade {
-                    side, price, size, ..
+                    side,
+                    price,
+                    size,
+                    buyer_is_maker,
+                    ..
                 },
                 _,
-            ) => vec![MarketDataUpdate::trade_update(
+            ) => vec![MarketDataUpdate::public_trade_update(
                 instrument,
-                TradeUpdate::new(timestamp, side, price, size),
+                monte_feed::PublicTradeUpdate::Binance(monte_feed::BinanceTradeUpdate {
+                    trade_update: TradeUpdate::new(timestamp, side, price, size),
+                    buyer_is_maker,
+                }),
             )],
         };
         super::mark_venue_time(&mut updates, venue_timestamp_ns);
@@ -299,6 +307,8 @@ enum ArchivedPayload {
         side: ArchivedSide,
         price: f64,
         size: f64,
+        #[serde(rename = "buyerIsMaker", default)]
+        buyer_is_maker: Option<bool>,
         #[serde(rename = "tradeType", default)]
         trade_type: Option<ArchivedTradeType>,
     },
@@ -384,12 +394,14 @@ fn to_event(record: &ArchivedRecord) -> BinanceReplayEvent {
             side,
             price,
             size,
+            buyer_is_maker,
             trade_type,
         } => BinanceReplayEventKind::Trade {
             side: (*side).into(),
             price: *price,
             size: *size,
             book_trade: trade_type.is_none_or(|kind| kind.matches(BOOK_TRADE_TYPE)),
+            buyer_is_maker: *buyer_is_maker,
         },
         ArchivedPayload::Bbo {
             bid_price,

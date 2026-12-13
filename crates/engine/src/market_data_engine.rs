@@ -852,11 +852,8 @@ impl MarketDataEngine {
                 self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
                 self.apply_trade_update(instrument, update.trade_update, NO_EVIDENCE, out);
             }
-            MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(update)) => {
-                self.apply_trade_update(instrument, update, evidence, out);
-            }
-            MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::AftermathPerps(update)) => {
-                self.apply_trade_update(instrument, update.trade_update, evidence, out);
+            MarketDataUpdatePayload::PublicTrade(update) => {
+                self.apply_trade_update(instrument, update.into_trade_update(), evidence, out);
             }
             MarketDataUpdatePayload::AccountTrade(AccountTradeUpdate::TradeUpdate(update)) => {
                 self.apply_trade_update(instrument, update, evidence, out);
