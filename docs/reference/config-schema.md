@@ -111,7 +111,7 @@ must not contain `strategy` or `strategy_path`.
 
 | Field | Meaning |
 | --- | --- |
-| `channel` | Override the channel token in `md.<venue>.<symbol>.<channel>` (for example `"bbo"`, `"proposed"`, or `"default"`). Must be a non-empty ASCII NATS token without `.`, whitespace, or wildcards (`*`, `>`). Mutually exclusive with `subject`. |
+| `channel` | Override the channel token in `md.<venue>.<symbol>.<channel>` (for example `"bbo"`, `"proposed"`, or `"default"`). Must be a non-empty lowercase ASCII token matching `[a-z0-9_]` without leading or trailing `_`. Mutually exclusive with `subject`. |
 | `subject` | Explicit full NATS subject override (non-empty dot-separated ASCII tokens without whitespace or wildcards). Mutually exclusive with `channel`. |
 | `seeding_mode` | Override how the feed becomes valid: `default` (venue default), `immediate` (seed on the first book update or non-empty book snapshot), or `wait_for_snapshot` (require a non-empty book snapshot). |
 | `trades_lead_the_book` | Boolean overriding `SourceExchange::trades_lead_the_book` for this instrument. |

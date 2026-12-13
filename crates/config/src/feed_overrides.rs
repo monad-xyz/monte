@@ -48,6 +48,19 @@ pub struct FeedRuntimeOverride {
     pub stale_age_seconds: Option<f64>,
 }
 
+/// Whether `channel` is a literal lowercase channel token matching
+/// `subject_token` verbatim (`[a-z0-9_]+` with no leading or trailing `_`).
+/// Rejects uppercase, hyphens, or special characters explicitly rather than
+/// letting subject builders silently rewrite them.
+pub(crate) fn is_valid_channel_token(channel: &str) -> bool {
+    !channel.is_empty()
+        && !channel.starts_with('_')
+        && !channel.ends_with('_')
+        && channel
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
 /// Whether `token` is a single literal ASCII NATS subject token (non-empty,
 /// printable ASCII without `.`, whitespace, or wildcards `*` / `>`).
 pub(crate) fn is_valid_nats_token(token: &str) -> bool {
@@ -89,11 +102,11 @@ pub(crate) fn validate_feed_overrides(
             ));
         }
         if let Some(channel) = &override_cfg.channel
-            && !is_valid_nats_token(channel)
+            && !is_valid_channel_token(channel)
         {
             errors.push(ValidationError::new(
                 format!("{owner}.channel"),
-                "must be a non-empty ASCII NATS token without '.', whitespace, or wildcards",
+                "must be a non-empty lowercase ASCII token matching [a-z0-9_] without leading or trailing '_'",
             ));
         }
         if let Some(subject) = &override_cfg.subject
@@ -256,8 +269,40 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_channel_and_subject_tokens() {
-        for bad_channel in ["", "a.b", "bbo ", " bbo", "*", ">", "bbo*", "café", "a\tb"] {
+    fn accepts_literal_lowercase_channel_tokens_and_rejects_invalid_ones() {
+        for good_channel in ["bbo", "fast_bbo", "bbo_1"] {
+            let json = runtime_with_overrides(&format!(
+                r#"{{"BINANCE.BTCUSDT": {{"channel": {}}}}}"#,
+                serde_json::to_string(good_channel).unwrap()
+            ));
+            let config = RuntimeConfig::from_json(&json)
+                .unwrap_or_else(|err| panic!("{good_channel:?} should be accepted: {err}"));
+            assert_eq!(
+                config.feed_overrides[&InstrumentId::from("BINANCE.BTCUSDT")]
+                    .channel
+                    .as_deref(),
+                Some(good_channel)
+            );
+        }
+
+        for bad_channel in [
+            "",
+            "Fast-BBO",
+            "BBO",
+            "bbo-1",
+            "_bbo",
+            "bbo_",
+            "bbo.extra",
+            "a.b",
+            "bbo ",
+            " bbo",
+            "*",
+            ">",
+            "bbo*",
+            "bbo/1",
+            "café",
+            "a\tb",
+        ] {
             let json = runtime_with_overrides(&format!(
                 r#"{{"BINANCE.BTCUSDT": {{"channel": {}}}}}"#,
                 serde_json::to_string(bad_channel).unwrap()

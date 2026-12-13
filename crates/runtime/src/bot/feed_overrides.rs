@@ -176,6 +176,43 @@ mod tests {
             "md.kuru2.xaut0usdc.proposed".to_owned(),
         ];
         assert_eq!(shadow_subjects(&config, &explicit).unwrap(), explicit);
+
+        // Wildcard matching both `default` and `bbo` on Binance is rejected.
+        let wildcard_binance = vec![
+            "md.binance.*.*".to_owned(),
+            "custom.okx.xau.bbo".to_owned(),
+            "md.kuru2.xaut0usdc.proposed".to_owned(),
+        ];
+        let err = shadow_subjects(&config, &wildcard_binance)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(
+                "feed BINANCE.XAUTUSDTP on more than one channel \
+                 (md.binance.xautusdtp.default, md.binance.xautusdtp.bbo)"
+            ),
+            "{err}"
+        );
+
+        // Wildcard matching both `default` and a custom overridden channel on OKX is rejected.
+        let custom_okx = runtime_with_feed_overrides(serde_json::json!({
+            "OKX.XAUUSDTP": { "channel": "fast_bbo" }
+        }));
+        let wildcard_okx = vec![
+            "md.binance.*.default".to_owned(),
+            "md.okx.>".to_owned(),
+            "md.kuru2.xaut0usdc.default".to_owned(),
+        ];
+        let err = shadow_subjects(&custom_okx, &wildcard_okx)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(
+                "feed OKX.XAUUSDTP on more than one channel \
+                 (md.okx.xauusdtp.default, md.okx.xauusdtp.fast_bbo)"
+            ),
+            "{err}"
+        );
     }
 
     #[test]
