@@ -913,10 +913,10 @@ where
                 let key = (block.number, block.hash.to_ascii_lowercase());
                 speculator.on_proposed(block);
                 proposed_logs.entry(key).or_insert(logs);
-                while proposed_logs.len() > PROPOSED_LOG_CACHE_LIMIT {
-                    proposed_logs.pop_first();
-                }
                 drain_applicable_proposals(engine, &mut speculator, &mut proposed_logs);
+                while proposed_logs.len() > PROPOSED_LOG_CACHE_LIMIT {
+                    proposed_logs.pop_last();
+                }
             }
             ChainEvent::FinalizedBlock {
                 block,

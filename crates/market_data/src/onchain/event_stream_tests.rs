@@ -1669,7 +1669,7 @@ async fn finalized_contiguous_parent_hash_mismatch_rejected_without_recording() 
 }
 
 #[tokio::test]
-async fn finalized_gap_recovers_missing_heights_then_rejects_bad_parent_hash() {
+async fn finalized_gap_rejects_bad_parent_hash_before_recovering_missing_heights() {
     let dir = TempDir::new("gap_parent_mismatch");
     let settings = engine_settings(dir.path());
     let mut fallback = CountingLogSource::default();
@@ -2602,4 +2602,71 @@ async fn event_stream_read_timeout_fails_fast_on_silent_stream() {
         "expected silent timeout on stalled partial frame, got: {msg}"
     );
     drop(partial_writer);
+}
+
+#[tokio::test]
+async fn proposed_log_cache_full_of_future_proposals_still_applies_base_plus_one() {
+    let dir = TempDir::new("proposed_cache_eviction");
+    let settings = engine_settings(dir.path());
+    let fallback = CountingLogSource::default();
+    let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
+        .await
+        .unwrap();
+    let mut finalized_sink = RecordingSink::default();
+    engine
+        .record_to(&fallback, &settings, &mut finalized_sink, START)
+        .await
+        .unwrap();
+    fallback.reset_counts();
+
+    let mut wire = String::new();
+    // Fill proposed_logs to capacity with future proposals at heights > START + 1.
+    for i in 0..PROPOSED_LOG_CACHE_LIMIT {
+        let h = START + 2 + (i as u64);
+        wire.push_str(&format!(
+            "{}\n",
+            json!({
+                "schema_version": 1,
+                "type": "ProposedBlock",
+                "block_number": h,
+                "block_hash": canonical_hash(h),
+                "parent_hash": canonical_hash(h - 1),
+                "timestamp_ns": block_ts_ns(h),
+                "logs": [rpc_log_json(h, None, MARKET_A_ADDR, &[TRADE_TOPIC], 0, 1, None)],
+            })
+        ));
+    }
+    // Now deliver the missing START + 1 proposal; it must be drained/applied rather than evicted.
+    wire.push_str(&format!(
+        "{}\n",
+        json!({
+            "schema_version": 1,
+            "type": "ProposedBlock",
+            "block_number": START + 1,
+            "block_hash": canonical_hash(START + 1),
+            "parent_hash": canonical_hash(START),
+            "timestamp_ns": block_ts_ns(START + 1),
+            "logs": [rpc_log_json(START + 1, None, MARKET_A_ADDR, &[TRADE_TOPIC], 0, 1, None)],
+        })
+    ));
+
+    let mut stream = ChainEventStream::from_reader(wire.as_bytes(), "test://cache-eviction");
+    let proposed_sink = RecordingSink::default();
+    let err = follow_event_stream(
+        &mut engine,
+        &fallback,
+        &settings,
+        &mut stream,
+        &mut finalized_sink,
+        proposed_sink.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("EOF"), "{err:#}");
+
+    let events = proposed_sink.take();
+    assert!(
+        events.iter().any(|e| e == "trade MARKET_A log=1 count=1"),
+        "expected START+1 proposal to be applied rather than evicted, got: {events:?}"
+    );
 }

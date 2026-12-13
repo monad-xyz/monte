@@ -43,6 +43,9 @@ use std::collections::BTreeMap;
 /// a backlog while finalized blocks stop arriving.
 const PENDING_HEIGHTS: usize = 64;
 
+/// Maximum distinct competing proposals retained at a single block height.
+const MAX_PENDING_PER_HEIGHT: usize = 16;
+
 /// One packet the finalized path published for a block, kept for the
 /// proposed channel to check its own against, or to forward if it never
 /// applied that block.
@@ -216,10 +219,13 @@ impl<V: OnchainVenue, S: LiveSink> Speculator<V, S> {
             .iter()
             .any(|seen| seen.hash.eq_ignore_ascii_case(&block.hash))
         {
+            if competing.len() >= MAX_PENDING_PER_HEIGHT {
+                competing.remove(0);
+            }
             competing.push(block);
         }
         while self.pending.len() > PENDING_HEIGHTS {
-            self.pending.pop_first();
+            self.pending.pop_last();
         }
     }
 
