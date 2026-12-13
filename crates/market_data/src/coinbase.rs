@@ -8,8 +8,8 @@ use crate::recorded_instruments::{RECORDED_INSTRUMENTS_ENV, load_recorded};
 use crate::recorder_common::{
     AvroCodecChoice, ShutdownSignal, WsStr, env_var_any, initial_lookback_env,
     market_data_root_env, now_timestamp_ns, optional_long_value, optional_string_value,
-    parse_decimal_f64, parse_segment_duration_env, raw_field, raw_str, rest_client,
-    run_seconds_env,
+    parse_buy_sell_side, parse_decimal_f64, parse_segment_duration_env, raw_field, raw_str,
+    rest_client, run_seconds_env,
 };
 use crate::recorder_websocket::{
     DEFAULT_SILENCE_LIMIT, ReceiveClock, RecorderWebSocket, connect_websocket, drain_ready_frames,
@@ -28,14 +28,17 @@ use serde_json::Value as JsonValue;
 use serde_json::{json, value::RawValue};
 use std::{collections::HashMap, fmt, path::PathBuf};
 use tokio::task::JoinHandle;
-use tokio::time::{Duration, Instant, sleep_until};
-use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio::time::{Duration, Instant, sleep_until, timeout};
+use tokio_tungstenite::tungstenite::{
+    Error as WsError, Message, client::IntoClientRequest,
+};
 
 /// The venue as error messages name it.
 const VENUE: &str = "Coinbase";
 const COINBASE_DATA_DIR_NAME: &str = "coinbase";
 const DEFAULT_WS_URL: &str = "wss://advanced-trade-ws.coinbase.com";
 const DEFAULT_EXCHANGE_WS_URL: &str = "wss://ws-feed.exchange.coinbase.com";
+const EXCHANGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 const EXCHANGE_RECONNECT_INITIAL_DELAY: Duration =
     Duration::from_millis(if cfg!(test) { 50 } else { 250 });
 const EXCHANGE_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(10);
@@ -115,6 +118,12 @@ impl ExchangeState {
         if let Self::Connecting { task, .. } = self {
             task.abort();
         }
+    }
+}
+
+impl Drop for ExchangeState {
+    fn drop(&mut self) {
+        self.abort_connecting();
     }
 }
 
@@ -204,16 +213,15 @@ impl App {
         .await
         .context("failed to subscribe Coinbase heartbeats")?;
 
-        let (exchange_ws, exchange_clock) = connect_and_subscribe_exchange(
-            self.config.exchange_ws_url.clone(),
-            product_ids,
-        )
-        .await?;
-        let mut exchange = ExchangeState::Connected(ExchangeConnection::new(
-            exchange_ws,
-            exchange_clock,
-            EXCHANGE_RECONNECT_INITIAL_DELAY,
-        ));
+        validate_ws_url(&self.config.exchange_ws_url)?;
+        let mut exchange = ExchangeState::Connecting {
+            task: tokio::spawn(connect_and_subscribe_exchange(
+                self.config.exchange_ws_url.clone(),
+                product_ids.clone(),
+            )),
+            subscribed_products: product_ids,
+            backoff: EXCHANGE_RECONNECT_INITIAL_DELAY,
+        };
 
         let stop_at = self
             .config
@@ -320,7 +328,7 @@ impl App {
                         }
                         ExchangeEvent::Connected(connect_result) => {
                             let ExchangeState::Connecting {
-                                subscribed_products,
+                                ref subscribed_products,
                                 backoff,
                                 ..
                             } = std::mem::replace(
@@ -379,7 +387,6 @@ impl App {
             }
         };
 
-        exchange.abort_connecting();
         loop_result
     }
 
@@ -611,7 +618,7 @@ impl App {
                 // Coinbase Exchange `matches.side` is the maker/resting side,
                 // matching Advanced Trade `market_trades.side`. Replay and the
                 // live stream invert it to the aggressor side.
-                side: side_from_coinbase_code(&trade.side)?,
+                side: parse_buy_sell_side(VENUE, &trade.side)?,
                 price: parse_decimal_f64(VENUE, &trade.price, "exchange match price")?,
                 size: parse_decimal_f64(VENUE, &trade.size, "exchange match size")?,
                 trade_id: trade.trade_id,
@@ -643,15 +650,40 @@ impl ExchangeState {
     }
 }
 
+fn validate_ws_url(url: &str) -> Result<()> {
+    let request = url
+        .into_client_request()
+        .with_context(|| format!("invalid Coinbase Exchange websocket URL {url}"))?;
+    let uri = request.uri();
+    ensure!(
+        uri.host().is_some(),
+        "Coinbase Exchange websocket URL {url} has no host"
+    );
+    ensure!(
+        matches!(uri.scheme_str(), Some("ws" | "wss")),
+        "Coinbase Exchange websocket URL {url} must use ws:// or wss://"
+    );
+    Ok(())
+}
+
 async fn connect_and_subscribe_exchange(
     url: String,
     product_ids: Vec<String>,
 ) -> Result<(RecorderWebSocket, ReceiveClock)> {
-    let (mut ws, receive_clock) = connect_websocket(&url)
-        .await
-        .with_context(|| format!("failed to connect {url}"))?;
-    subscribe_exchange_product_ids(&mut ws, &product_ids).await?;
-    Ok((ws, receive_clock))
+    timeout(EXCHANGE_CONNECT_TIMEOUT, async {
+        let (mut ws, receive_clock) = connect_websocket(&url)
+            .await
+            .with_context(|| format!("failed to connect {url}"))?;
+        subscribe_exchange_product_ids(&mut ws, &product_ids).await?;
+        Ok((ws, receive_clock))
+    })
+    .await
+    .map_err(|_| {
+        anyhow!(
+            "timed out connecting Coinbase Exchange websocket {url} after {}s",
+            EXCHANGE_CONNECT_TIMEOUT.as_secs()
+        )
+    })?
 }
 
 async fn subscribe_l2_product_ids<S>(ws: &mut S, product_ids: &[String]) -> Result<()>
@@ -929,14 +961,19 @@ struct WsL2LevelUpdate<'a> {
 }
 
 #[derive(Deserialize)]
-struct WsExchangeMatch {
+struct WsExchangeMatch<'a> {
     #[serde(deserialize_with = "deserialize_trade_id")]
     trade_id: String,
-    product_id: String,
-    price: String,
-    size: String,
-    side: String,
-    time: String,
+    #[serde(borrow)]
+    product_id: WsStr<'a>,
+    #[serde(borrow)]
+    price: WsStr<'a>,
+    #[serde(borrow)]
+    size: WsStr<'a>,
+    #[serde(borrow)]
+    side: WsStr<'a>,
+    #[serde(borrow)]
+    time: WsStr<'a>,
     #[serde(default)]
     sequence: Option<i64>,
     #[serde(default)]
@@ -1023,14 +1060,6 @@ fn new_background(
             label: "Coinbase",
         },
     )
-}
-
-fn side_from_coinbase_code(value: &str) -> Result<Side> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "buy" => Ok(Side::Buy),
-        "sell" => Ok(Side::Sell),
-        other => bail!("unsupported Coinbase side {other}"),
-    }
 }
 
 fn side_from_coinbase_l2_code(value: &str) -> Result<Side> {

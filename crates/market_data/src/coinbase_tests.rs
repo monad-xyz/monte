@@ -354,6 +354,19 @@ fn book_messages_older_than_lookback_are_not_dropped() {
         });
         url
     });
+    let now_time = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let fresh_trade = json!({
+        "type": "match",
+        "trade_id": 2,
+        "maker_order_id": "33333333-3333-3333-3333-333333333333",
+        "taker_order_id": "44444444-4444-4444-4444-444444444444",
+        "side": "sell",
+        "size": "0.25",
+        "price": "101.7",
+        "product_id": "AAVE-USD",
+        "sequence": 4,
+        "time": now_time
+    });
     let exchange_url = runtime.block_on(async move {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -364,7 +377,10 @@ fn book_messages_older_than_lookback_are_not_dropped() {
             ws.send(Message::Text(stale_trade.to_string().into()))
                 .await
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            ws.send(Message::Text(fresh_trade.to_string().into()))
+                .await
+                .unwrap();
+            ping_barrier(&mut ws).await;
             let _ = done_tx.send(());
         });
         url
@@ -383,7 +399,7 @@ fn book_messages_older_than_lookback_are_not_dropped() {
             assert_eq!(files.len(), 1, "{files:?}");
             let reader =
                 apache_avro::Reader::new(std::fs::File::open(&files[0]).unwrap()).unwrap();
-            let event_types: Vec<String> = reader
+            let mut event_types: Vec<String> = reader
                 .map(|row| match row.unwrap() {
                     apache_avro::types::Value::Record(fields) => fields
                         .into_iter()
@@ -396,13 +412,39 @@ fn book_messages_older_than_lookback_are_not_dropped() {
                     other => panic!("expected record, got {other:?}"),
                 })
                 .collect();
+            event_types.sort();
             assert_eq!(
                 event_types,
-                vec!["Snapshot".to_string(), "L2Update".to_string()],
-                "book snapshot and update must be kept even when older than the lookback, while stale trade is dropped"
+                vec![
+                    "L2Update".to_string(),
+                    "Snapshot".to_string(),
+                    "Trade".to_string(),
+                ],
+                "book snapshot and update must be kept even when older than the lookback, while only stale trade is dropped"
             );
+            let trades = read_trade_rows(&files[0], None);
+            assert_eq!(trades.len(), 1);
+            assert_eq!(trades[0].trade_id, "2");
         },
     );
+}
+
+/// Synchronize a mock WebSocket server with the recorder: `drain_ready_frames`
+/// processes frames in FIFO order and answers `Ping` with `Pong`, so receiving
+/// `Pong` proves every preceding frame has been handled.
+async fn ping_barrier<S>(ws: &mut S)
+where
+    S: Sink<Message, Error = WsError> + futures_util::Stream<Item = std::result::Result<Message, WsError>> + Unpin,
+{
+    ws.send(Message::Ping(b"sync".to_vec().into()))
+        .await
+        .unwrap();
+    while let Some(frame) = ws.next().await {
+        if matches!(frame.unwrap(), Message::Pong(_)) {
+            return;
+        }
+    }
+    panic!("websocket closed before Pong barrier");
 }
 
 #[derive(Debug, PartialEq)]
@@ -622,7 +664,7 @@ fn exchange_matches_record_order_ids_and_skip_last_match() {
                     .await
                     .unwrap();
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            ping_barrier(&mut ws).await;
             let _ = done_tx.send(());
         });
         url
@@ -786,7 +828,7 @@ fn exchange_websocket_reconnects_in_place_without_restarting_l2() {
             ))
             .await
             .unwrap();
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            ping_barrier(&mut ws2).await;
             let _ = done_tx.send(());
         });
         url
@@ -1176,7 +1218,7 @@ fn exchange_backoff_escalates_on_immediate_post_connect_errors() {
                     ))
                     .await
                     .unwrap();
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    ping_barrier(&mut ws).await;
                 }
             }
             let gaps = accepted_at
@@ -1211,6 +1253,158 @@ fn exchange_backoff_escalates_on_immediate_post_connect_errors() {
                 gaps[1] >= Duration::from_millis(85),
                 "second retry did not back off after post-connect error: {gaps:?}"
             );
+        },
+    );
+}
+
+/// If the Exchange endpoint is unreachable at startup, L2 still records without
+/// crashing; a malformed Exchange URL still fails fast at startup.
+#[test]
+fn startup_exchange_unreachable_still_records_l2_and_bad_url_fails_fast() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let l2_socket = runtime.block_on(scripted_socket(2, vec![snapshot("AAVE-USD")]));
+    // Bind and immediately drop a listener to get an unused local port.
+    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let unreachable_exchange = format!("ws://127.0.0.1:{closed_port}");
+    with_recorder_env(
+        &runtime,
+        "coinbase_exchange_startup_unreachable",
+        &["AAVE-USD"],
+        &[
+            ("COINBASE_WS_URL", Some(l2_socket.url.as_str())),
+            (
+                "COINBASE_EXCHANGE_WS_URL",
+                Some(unreachable_exchange.as_str()),
+            ),
+        ],
+        |root| {
+            record_one_snapshot(&runtime, root);
+            let files = segment_files(&root.join("market_data/coinbase/events/AAVE-USD"));
+            assert_eq!(files.len(), 1, "{files:?}");
+            assert_eq!(segment_rows(&files[0]), 1);
+        },
+    );
+
+    let l2_socket_bad = runtime.block_on(scripted_socket(2, vec![snapshot("AAVE-USD")]));
+    with_recorder_env(
+        &runtime,
+        "coinbase_exchange_bad_url",
+        &["AAVE-USD"],
+        &[
+            ("COINBASE_WS_URL", Some(l2_socket_bad.url.as_str())),
+            ("COINBASE_EXCHANGE_WS_URL", Some("http://127.0.0.1:1")),
+        ],
+        |_root| {
+            let err = runtime.block_on(run_from_env()).unwrap_err();
+            assert!(
+                err.to_string().contains("must use ws:// or wss://"),
+                "{err:#}"
+            );
+        },
+    );
+}
+
+/// Hot-reloading when the Exchange socket subscribe fails transitions Exchange
+/// to `Reconnecting` without failing L2, and hot-reloading while `Reconnecting`
+/// or `Connecting` still adds the market cleanly.
+#[test]
+fn refresh_config_handles_exchange_subscribe_failure_and_reconnecting_states() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    with_recorder_env(
+        &runtime,
+        "coinbase_hot_reload_exchange_states",
+        &["AAVE-USD"],
+        &[],
+        |_root| {
+            let schema = Box::leak(Box::new(
+                Schema::parse_str(include_str!("../schemas/coinbase_market_event.avsc")).unwrap(),
+            ));
+            let initial_config = runtime.block_on(Config::from_env()).unwrap();
+            let mut app = App::new(initial_config.clone(), schema).unwrap();
+
+            let l2_ws_url = runtime.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("ws://{}", listener.local_addr().unwrap());
+                tokio::spawn(async move {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    while ws.next().await.is_some() {}
+                });
+                url
+            });
+            let ex_ws_url = runtime.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("ws://{}", listener.local_addr().unwrap());
+                tokio::spawn(async move {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    let _ = ws.send(Message::Close(None)).await;
+                });
+                url
+            });
+
+            let (mut l2_ws, _) = runtime.block_on(connect_websocket(&l2_ws_url)).unwrap();
+            let (mut ex_ws, ex_clock) = runtime.block_on(connect_websocket(&ex_ws_url)).unwrap();
+            // Close the client side so the next `ws.send` fails deterministically.
+            runtime.block_on(ex_ws.close(None)).unwrap();
+            let mut exchange = ExchangeState::Connected(ExchangeConnection::new(
+                ex_ws,
+                ex_clock,
+                EXCHANGE_RECONNECT_INITIAL_DELAY,
+            ));
+
+            let mut updated_config = initial_config.clone();
+            updated_config.markets.push(
+                MarketConfig::new(MarketDefinition {
+                    schema_version: 1,
+                    instrument: "COINBASE.BTCUSD".to_string(),
+                    product_id: "BTC-USD".to_string(),
+                    kind: "spot".to_string(),
+                    base: "BTC".to_string(),
+                    quote: "USD".to_string(),
+                    quote_increment: "0.01".to_string(),
+                    base_increment: "0.00000001".to_string(),
+                    base_min_size: None,
+                    quote_min_size: None,
+                })
+                .unwrap(),
+            );
+
+            runtime
+                .block_on(app.refresh_config(&mut l2_ws, &mut exchange, updated_config.clone()))
+                .unwrap();
+            assert!(
+                matches!(exchange, ExchangeState::Reconnecting { .. }),
+                "failed Exchange subscribe must transition to Reconnecting"
+            );
+            assert!(app.markets.contains_key("BTC-USD"));
+
+            // Adding another market while already Reconnecting succeeds without error.
+            updated_config.markets.push(
+                MarketConfig::new(MarketDefinition {
+                    schema_version: 1,
+                    instrument: "COINBASE.MONUSD".to_string(),
+                    product_id: "MON-USD".to_string(),
+                    kind: "spot".to_string(),
+                    base: "MON".to_string(),
+                    quote: "USD".to_string(),
+                    quote_increment: "0.000001".to_string(),
+                    base_increment: "1".to_string(),
+                    base_min_size: None,
+                    quote_min_size: None,
+                })
+                .unwrap(),
+            );
+            runtime
+                .block_on(app.refresh_config(&mut l2_ws, &mut exchange, updated_config))
+                .unwrap();
+            assert!(app.markets.contains_key("MON-USD"));
+
+            app.close_writers().unwrap();
         },
     );
 }

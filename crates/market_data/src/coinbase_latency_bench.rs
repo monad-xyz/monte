@@ -6,7 +6,7 @@
 use super::tests::with_recorder_env;
 use super::*;
 use crate::latency_bench::{
-    STEPS, TrueBook, bench_vars, fake_nats, paced_socket, price, report, size,
+    STEPS, SendTimes, TrueBook, bench_vars, fake_nats, price, report, size,
 };
 use crate::test_env::run_until_done;
 use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -81,6 +81,78 @@ fn stream(seed: u64) -> (Vec<Vec<JsonValue>>, Vec<Vec<JsonValue>>) {
     (l2_steps, trade_steps)
 }
 
+/// Drive the Advanced Trade L2 socket and Exchange matches socket from one
+/// pacing thread so sends are staggered (never colliding in `report`'s
+/// `partition_point` lookup) and Exchange stays open until L2 closes.
+fn coordinated_paced_sockets(
+    l2_reads: usize,
+    l2_steps: Vec<Vec<JsonValue>>,
+    exchange_reads: usize,
+    trade_steps: Vec<Vec<JsonValue>>,
+) -> (String, String, SendTimes) {
+    let l2_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l2_listener.set_nonblocking(true).unwrap();
+    let l2_url = format!("ws://{}", l2_listener.local_addr().unwrap());
+
+    let ex_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    ex_listener.set_nonblocking(true).unwrap();
+    let ex_url = format!("ws://{}", ex_listener.local_addr().unwrap());
+
+    let sends = SendTimes::default();
+    let kept = sends.clone();
+    let venue = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    std::thread::spawn(move || {
+        venue.block_on(async move {
+            let l2_listener = tokio::net::TcpListener::from_std(l2_listener).unwrap();
+            let ex_listener = tokio::net::TcpListener::from_std(ex_listener).unwrap();
+
+            let accept_and_read = |listener: tokio::net::TcpListener, reads: usize| async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                for _ in 0..reads {
+                    socket.next().await;
+                }
+                socket
+            };
+            let (mut l2_ws, mut ex_ws) = tokio::join!(
+                accept_and_read(l2_listener, l2_reads),
+                accept_and_read(ex_listener, exchange_reads),
+            );
+
+            let mut tick = tokio::time::interval(Duration::from_millis(1));
+            for (l2_frames, trade_frames) in l2_steps.into_iter().zip(trade_steps) {
+                tick.tick().await;
+                for message in l2_frames {
+                    let text = message.to_string();
+                    kept.lock()
+                        .unwrap()
+                        .push(chrono::Utc::now().timestamp_nanos_opt().unwrap());
+                    l2_ws.send(Message::Text(text.into())).await.unwrap();
+                }
+                if !trade_frames.is_empty() {
+                    tokio::time::sleep(Duration::from_micros(500)).await;
+                    for message in trade_frames {
+                        let text = message.to_string();
+                        kept.lock()
+                            .unwrap()
+                            .push(chrono::Utc::now().timestamp_nanos_opt().unwrap());
+                        ex_ws.send(Message::Text(text.into())).await.unwrap();
+                    }
+                }
+            }
+            // Close L2 first so the recorder exits cleanly without triggering
+            // Exchange reconnect attempts during the tail of the benchmark.
+            let _ = l2_ws.send(Message::Close(None)).await;
+            while l2_ws.next().await.is_some() {}
+            let _ = ex_ws.send(Message::Close(None)).await;
+        });
+    });
+    (l2_url, ex_url, sends)
+}
+
 #[test]
 #[ignore = "benchmark"]
 fn coinbase_recorder_latency() {
@@ -89,10 +161,9 @@ fn coinbase_recorder_latency() {
         + trade_steps.iter().map(Vec::len).sum::<usize>();
     let runtime = crate::latency_bench::bench_runtime();
     let (nats_url, latencies) = fake_nats();
-    // Two subscribes on Advanced Trade: level2, heartbeats.
-    let (l2_socket, l2_sends) = runtime.block_on(paced_socket(2, l2_steps));
-    // One subscribe on Exchange: matches + heartbeat.
-    let (exchange_socket, exchange_sends) = runtime.block_on(paced_socket(1, trade_steps));
+    // Two subscribes on Advanced Trade (level2, heartbeats) and one on Exchange (matches, heartbeat).
+    let (l2_socket, exchange_socket, sends) =
+        coordinated_paced_sockets(2, l2_steps, 1, trade_steps);
     with_recorder_env(
         &runtime,
         "coinbase_latency_bench",
@@ -105,14 +176,10 @@ fn coinbase_recorder_latency() {
         .chain(bench_vars(&nats_url))
         .collect::<Vec<_>>(),
         |_| {
-            // The socket closes once the stream is sent, which ends the
+            // The L2 socket closes once the stream is sent, which ends the
             // recorder with an error.
             let _ = run_until_done(&runtime, run_from_env);
         },
     );
-    let mut merged_sends = l2_sends.lock().unwrap().clone();
-    merged_sends.extend(exchange_sends.lock().unwrap().iter().copied());
-    merged_sends.sort_unstable();
-    let sends = std::sync::Arc::new(std::sync::Mutex::new(merged_sends));
     report(sent, &latencies, Some(&sends));
 }
