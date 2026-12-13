@@ -48,6 +48,7 @@ SHARED_DROPINS: tuple[tuple[str, str], ...] = (
 # `crates/market_data/src/feed_thread.rs`.
 BUSY_POLL_RECORDERS = frozenset(
     {
+        "atlas_recorder",
         "binance_recorder",
         "bitget_recorder",
         "bybit_recorder",
@@ -62,6 +63,7 @@ BUSY_POLL_RECORDERS = frozenset(
         "lighter_recorder",
         "okx_recorder",
         "polymarket_recorder",
+        "qfex_recorder",
         "travix_recorder",
         "upbit_recorder",
     }

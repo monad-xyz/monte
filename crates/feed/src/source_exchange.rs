@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourceExchange {
     AftermathPerps,
+    /// ATLAS: absolute level changes from its `order_book` stream after a
+    /// snapshot on subscribe, and trades.
+    Atlas,
     Binance,
     Bitget,
     Bybit,
@@ -23,6 +26,7 @@ pub enum SourceExchange {
     Okx,
     Perpl,
     Polymarket,
+    Qfex,
     Crystal,
     HelloTrade,
     Travix,
@@ -60,6 +64,7 @@ impl SourceExchange {
     pub fn from_instrument(instrument: &InstrumentId) -> Self {
         match instrument.as_str().split_once('.') {
             Some(("AFPERPS", _)) => Self::AftermathPerps,
+            Some(("ATLAS", _)) => Self::Atlas,
             Some(("BINANCE", _)) => Self::Binance,
             Some(("BITGET", _)) => Self::Bitget,
             Some(("BYBIT", _)) => Self::Bybit,
@@ -76,6 +81,7 @@ impl SourceExchange {
             Some(("OKX", _)) => Self::Okx,
             Some(("PERPL", _)) => Self::Perpl,
             Some(("POLYMARKET", _)) => Self::Polymarket,
+            Some(("QFEX", _)) => Self::Qfex,
             Some(("CRYSTAL", _)) => Self::Crystal,
             Some(("HELLOTRADE", _)) => Self::HelloTrade,
             Some(("TRAVIX", _)) => Self::Travix,
@@ -103,7 +109,8 @@ impl SourceExchange {
             | Self::Crystal
             | Self::Univ3
             | Self::Univ4 => true,
-            Self::Binance
+            Self::Atlas
+            | Self::Binance
             | Self::Bitget
             | Self::Bybit
             | Self::Cdc
@@ -116,6 +123,7 @@ impl SourceExchange {
             | Self::Lighter
             | Self::Okx
             | Self::Polymarket
+            | Self::Qfex
             | Self::HelloTrade
             | Self::Travix
             | Self::Upbit
@@ -136,7 +144,8 @@ impl SourceExchange {
             | Self::Perpl
             | Self::Crystal
             | Self::DatabentoMbo(_) => true,
-            Self::Binance
+            Self::Atlas
+            | Self::Binance
             | Self::Bitget
             | Self::Bybit
             | Self::Cdc
@@ -149,6 +158,7 @@ impl SourceExchange {
             | Self::Lighter
             | Self::Okx
             | Self::Polymarket
+            | Self::Qfex
             | Self::HelloTrade
             | Self::Travix
             | Self::Univ3
@@ -170,7 +180,8 @@ impl SourceExchange {
     /// but `MIN_RETAINED_LEVELS` never cuts it, so it does nothing there.
     pub fn caps_book_depth(&self) -> bool {
         match self {
-            Self::Binance
+            Self::Atlas
+            | Self::Binance
             | Self::Bitget
             | Self::Bybit
             | Self::Cdc
@@ -190,6 +201,7 @@ impl SourceExchange {
             | Self::Kuru2
             | Self::Perpl
             | Self::Polymarket
+            | Self::Qfex
             | Self::Crystal
             | Self::HelloTrade
             | Self::Upbit
@@ -209,7 +221,7 @@ impl SourceExchange {
     /// comes.
     ///
     /// This asks what the feed can count on arriving, not who sends it or how
-    /// it is tagged: Hyperliquid, HelloTrade, and Upbit send a whole book as
+    /// it is tagged: Hyperliquid, HelloTrade, QFEX, and Upbit send a whole book as
     /// every book message, Binance's diff-depth recorder, Bitget's recorder,
     /// CDC's book recorder, Extended's recorder (1-minute merged-book snapshots),
     /// Gate's OBU recorder, KuCoin's OBU recorder, the Kraken recorder,
@@ -223,7 +235,7 @@ impl SourceExchange {
     ///
     /// Only Binance, Bitget, CDC, Extended, Gate, KuCoin, Kraken, Polymarket,
     /// and Travix are held back by this. Every other venue answering true
-    /// publishes no level update for the seeding count to reach: the three
+    /// publishes no level update for the seeding count to reach: the four
     /// above send whole books alone, and an order-keyed venue's updates go
     /// through `Feed::apply_order_book_update`, which never counted. Non-MBO
     /// Databento subscriptions send a whole book as every message, so `Other`
@@ -247,14 +259,17 @@ impl SourceExchange {
             | Self::Kuru2
             | Self::Perpl
             | Self::Polymarket
+            | Self::Qfex
             | Self::Crystal
             | Self::Travix
             | Self::Univ3
             | Self::Univ4
             | Self::Upbit
             | Self::DatabentoMbo(_) => true,
+            // ATLAS, like Lighter, snapshots only on subscribe.
+            Self::Atlas | Self::Bybit | Self::Coinbase | Self::Lighter | Self::Okx => false,
             // An unknown venue keeps the seeding it had before it was named.
-            Self::Bybit | Self::Coinbase | Self::Lighter | Self::Okx | Self::Other(_) => false,
+            Self::Other(_) => false,
         }
     }
 
@@ -273,8 +288,11 @@ impl SourceExchange {
             | Self::HelloTrade
             | Self::Kraken
             | Self::Lighter
-            | Self::Okx => true,
+            | Self::Okx
+            | Self::Qfex => true,
+            // Not measured yet for ATLAS.
             Self::AftermathPerps
+            | Self::Atlas
             | Self::Coinbase
             | Self::Extended
             | Self::Gate

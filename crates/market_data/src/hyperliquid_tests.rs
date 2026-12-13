@@ -369,7 +369,12 @@ fn live_updates_are_what_replay_builds_from_the_recording() {
         // Replay notes each update's venue time for a simulator on venue time;
         // the live stream, which only strategies read, does not carry it.
         for update in &mut replayed {
-            update.header.venue_timestamp_ns = None;
+            if !matches!(
+                update.payload,
+                monte_engine::MarketDataUpdatePayload::PublicTrade(_)
+            ) {
+                update.header.venue_timestamp_ns = None;
+            }
         }
         assert_eq!(live.concat(), replayed);
     });

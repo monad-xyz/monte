@@ -10,8 +10,8 @@
 //! A venue with no fee confirmed has no default, so a simulation must give one.
 
 use crate::{
-    binance, bitget, bybit, cdc, coinbase, crystal, extended, gate, hellotrade, hyperliquid,
-    kraken, kucoin, kuru, kuru2, lighter, okx, perpl, polymarket, travix, univ3, univ4,
+    atlas, binance, bitget, bybit, cdc, coinbase, crystal, extended, gate, hellotrade, hyperliquid,
+    kraken, kucoin, kuru, kuru2, lighter, okx, perpl, polymarket, qfex, travix, univ3, univ4,
 };
 use monte_execution::FeeBps;
 
@@ -70,6 +70,11 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // Kraken Pro tier 1, from 2026-07-09
         // (blog.kraken.com/product/pro/new-kraken-pro-fee-tiers).
         kraken::VENUE => bps(40.0, 80.0),
+        // Perp tier 0 (under 2.5M USD over 14 days) and spot tier 0, before
+        // any ZRO staking discount or market discount
+        // (docs.atlas.layerzero.network, Fees: Trading fees), 2026-12.
+        atlas::VENUE if perp => bps(1.5, 4.5),
+        atlas::VENUE => bps(4.0, 7.0),
         hyperliquid::VENUE => hyperliquid_fees(symbol, perp),
         // Default to Premium (no LIT staked); Standard and Plus are selected
         // via simulator `account_type` (see LIGHTER_*_FEE_BPS above).
@@ -107,6 +112,11 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // maker rebates on fee-enabled markets, docs.polymarket.com, 2026-12),
         // so there is no single flat bps default.
         polymarket::VENUE => None,
+        // QFEX Tier 5 (< $2M 30-day effective volume; docs.qfex.com/qfex/fees,
+        // 2026-12): single stocks (the common case across ~340 listed symbols)
+        // pay 5.0 bps maker / 10.0 bps taker; commodities and equity indices
+        // pay 2.0 bps maker / 5.0 bps taker (specify in simulation spec).
+        qfex::VENUE => bps(5.0, 10.0),
         _ => None,
     }
 }
@@ -148,6 +158,8 @@ mod tests {
     #[test]
     fn spot_and_perps_pay_their_own_venue_s_fees() {
         for (instrument, expected) in [
+            ("ATLAS.BTCUSDTP", (1.5, 4.5)),
+            ("ATLAS.ZROUSDT", (4.0, 7.0)),
             ("BINANCE.BTCUSDT", (10.0, 10.0)),
             ("BINANCE.BTCUSDTP", (2.0, 5.0)),
             ("BINANCE.BTCGBP", (10.0, 10.0)),
@@ -177,6 +189,7 @@ mod tests {
             ("AFPERPS.BTCUSDCP", (-0.5, 4.5)),
             ("PERPL.MONAUSDP", (0.45, 3.45)),
             ("HELLOTRADE.BTCUSDCP", (0.0, 2.0)),
+            ("QFEX.AAPLUSDP", (5.0, 10.0)),
             ("UNIV3.143.MONUSDC_3000", (-30.0, 30.0)),
             ("UNIV4.143.MONUSDC_500", (-5.0, 5.0)),
         ] {

@@ -826,10 +826,10 @@ fn spot_sbe_binary_streams_authenticate_record_and_replay() {
                         book.apply(&changes);
                     }
                     monte_engine::MarketDataUpdatePayload::PublicTrade(
-                        monte_engine::PublicTradeUpdate::TradeUpdate(update),
+                        monte_engine::PublicTradeUpdate::Binance(update),
                     ) => {
-                        assert_eq!(update.price, 101.0);
-                        assert_eq!(update.size, 1.25);
+                        assert_eq!(update.trade_update.price, 101.0);
+                        assert_eq!(update.trade_update.size, 1.25);
                         saw_trade = true;
                     }
                     _ => {}

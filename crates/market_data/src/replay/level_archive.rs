@@ -1,6 +1,6 @@
 //! Replay for venues that archive absolute level changes: Binance, Bitget,
-//! Bybit, CDC, Coinbase, Gate, Kraken, KuCoin, Lighter, OKX, Polymarket, and
-//! Upbit.
+//! Bybit, CDC, Coinbase, Extended, Gate, Kraken, KuCoin, Lighter, OKX,
+//! Polymarket, QFEX, and Upbit.
 //!
 //! Their event streams share one payload union (snapshot, level changes,
 //! trade), so one reader serves them all. Each event replays as the live
@@ -21,8 +21,11 @@ use super::segments::Segments;
 use crate::avro_files::{discover_avro_files, ensure_partition_covers_end};
 use crate::level_events::{ArchivedTradeSide, Level, LevelChange, is_print};
 use monte_core::{InstrumentId, Side, Timestamp};
-use monte_engine::{BookSnapshot, MarketDataPacket, MarketDataUpdate};
-use monte_feed::{BookUpdate, FeedBookLevel, MultiLevelBookUpdate, TradeUpdate};
+use monte_engine::{BookSnapshot, MarketDataPacket, MarketDataUpdate, SourceExchange};
+use monte_feed::{
+    BookUpdate, BybitTradeUpdate, CoinbaseTradeUpdate, FeedBookLevel, LighterTradeUpdate,
+    MultiLevelBookUpdate, OkxTradeUpdate, PublicTradeUpdate, TradeUpdate,
+};
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 use std::path::Path;
@@ -123,7 +126,12 @@ pub(super) fn load_level_packets(
     segments.retain(&paths);
     let mut events = Vec::new();
     for path in &paths {
-        read_events(archive, segments.rows(path)?, start_ns, end_ns, &mut events);
+        let rows = segments.rows_with(
+            path,
+            super::level_avro_fast::LevelArchivePlan::compile,
+            super::level_avro_fast::LevelArchivePlan::decode,
+        )?;
+        read_events(archive, rows, start_ns, end_ns, &mut events);
     }
     #[cfg(feature = "profiling")]
     record_replay_avro_read(profile.as_deref_mut(), avro_start, events.len());
@@ -159,7 +167,11 @@ fn newest_snapshot_ns(
         .rev()
     {
         let newest = segments
-            .rows::<ArchivedRecord>(path)?
+            .rows_with::<ArchivedRecord, _>(
+                path,
+                super::level_avro_fast::LevelArchivePlan::compile,
+                super::level_avro_fast::LevelArchivePlan::decode,
+            )?
             .iter()
             .filter(|record| {
                 matches!(record.payload, ArchivedPayload::Snapshot { .. })
@@ -182,6 +194,21 @@ pub(crate) struct LevelEvent {
     pub(crate) kind: LevelEventKind,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LevelTradeExtra {
+    pub(crate) taker_order_id: Option<u128>,
+    pub(crate) maker_order_id: Option<u128>,
+    pub(crate) block_trade: Option<bool>,
+    pub(crate) rpi: Option<bool>,
+    pub(crate) count: Option<u32>,
+    pub(crate) tx_hash: Option<[u8; 40]>,
+    pub(crate) is_maker_ask: Option<bool>,
+    pub(crate) ask_account_id: Option<u64>,
+    pub(crate) bid_account_id: Option<u64>,
+    pub(crate) ask_order_id: Option<u64>,
+    pub(crate) bid_order_id: Option<u64>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum LevelEventKind {
     Snapshot {
@@ -199,6 +226,7 @@ pub(crate) enum LevelEventKind {
         /// Whether the venue's archived trade type says the trade printed on
         /// the order book. True for an archive that carries no trade type.
         book_trade: bool,
+        extra: LevelTradeExtra,
     },
 }
 
@@ -245,11 +273,44 @@ impl LevelEvent {
                 ..
             } if !is_print(price, size) || !book_trade => Ok(Vec::new()),
             LevelEventKind::Trade {
-                side, price, size, ..
-            } => Ok(vec![MarketDataUpdate::trade_update(
-                instrument,
-                TradeUpdate::new(timestamp, side, price, size),
-            )]),
+                side,
+                price,
+                size,
+                extra,
+                ..
+            } => {
+                let trade_update = TradeUpdate::new(timestamp, side, price, size);
+                let public_trade = match SourceExchange::from_instrument(&instrument) {
+                    SourceExchange::Coinbase => PublicTradeUpdate::Coinbase(CoinbaseTradeUpdate {
+                        trade_update,
+                        taker_order_id: extra.taker_order_id,
+                        maker_order_id: extra.maker_order_id,
+                    }),
+                    SourceExchange::Bybit => PublicTradeUpdate::Bybit(BybitTradeUpdate {
+                        trade_update,
+                        block_trade: extra.block_trade,
+                        rpi: extra.rpi,
+                    }),
+                    SourceExchange::Okx => PublicTradeUpdate::Okx(OkxTradeUpdate {
+                        trade_update,
+                        count: extra.count,
+                    }),
+                    SourceExchange::Lighter => PublicTradeUpdate::Lighter(LighterTradeUpdate {
+                        trade_update,
+                        tx_hash: extra.tx_hash,
+                        is_maker_ask: extra.is_maker_ask,
+                        ask_account_id: extra.ask_account_id,
+                        bid_account_id: extra.bid_account_id,
+                        ask_order_id: extra.ask_order_id,
+                        bid_order_id: extra.bid_order_id,
+                    }),
+                    _ => PublicTradeUpdate::TradeUpdate(trade_update),
+                };
+                Ok(vec![MarketDataUpdate::public_trade_update(
+                    instrument,
+                    public_trade,
+                )])
+            }
         }
     }
 }
@@ -264,16 +325,16 @@ fn feed_levels(levels: Vec<Level>) -> Vec<FeedBookLevel> {
 /// An archived record, as far as replay reads it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ArchivedRecord {
-    received_timestamp_ns: i64,
+pub(super) struct ArchivedRecord {
+    pub(super) received_timestamp_ns: i64,
     /// The venue's time for the event; see [`super::venue_time`].
-    timestamp_ns: i64,
-    payload: ArchivedPayload,
+    pub(super) timestamp_ns: i64,
+    pub(super) payload: ArchivedPayload,
 }
 
 /// The payload union, read by branch index: snapshot, level changes, trade.
 #[derive(Deserialize)]
-enum ArchivedPayload {
+pub(super) enum ArchivedPayload {
     Snapshot {
         bids: Vec<ArchivedLevel>,
         asks: Vec<ArchivedLevel>,
@@ -289,6 +350,28 @@ enum ArchivedPayload {
         /// [`LevelArchive::book_trade_type`] gives a meaning.
         #[serde(rename = "tradeType", default)]
         trade_type: Option<ArchivedTradeType>,
+        #[serde(rename = "takerOrderId", default)]
+        taker_order_id: Option<ArchivedUuidU128>,
+        #[serde(rename = "makerOrderId", default)]
+        maker_order_id: Option<ArchivedUuidU128>,
+        #[serde(rename = "blockTrade", default)]
+        block_trade: Option<bool>,
+        #[serde(default)]
+        rpi: Option<bool>,
+        #[serde(default)]
+        count: Option<i64>,
+        #[serde(rename = "txHash", default)]
+        tx_hash: Option<ArchivedHex40>,
+        #[serde(rename = "isMakerAsk", default)]
+        is_maker_ask: Option<bool>,
+        #[serde(rename = "askAccountId", default)]
+        ask_account_id: Option<i64>,
+        #[serde(rename = "bidAccountId", default)]
+        bid_account_id: Option<i64>,
+        #[serde(rename = "askOrderId", default)]
+        ask_order_id: Option<i64>,
+        #[serde(rename = "bidOrderId", default)]
+        bid_order_id: Option<i64>,
     },
 }
 
@@ -306,6 +389,17 @@ pub(super) struct ArchivedTradeType {
 }
 
 impl ArchivedTradeType {
+    #[inline]
+    pub(super) fn from_str_inline(value: &str) -> Self {
+        let mut bytes = [0; TRADE_TYPE_BYTES];
+        let kept = value.len().min(TRADE_TYPE_BYTES);
+        bytes[..kept].copy_from_slice(&value.as_bytes()[..kept]);
+        Self {
+            len: value.len(),
+            bytes,
+        }
+    }
+
     pub(super) fn matches(&self, expected: &str) -> bool {
         self.len == expected.len()
             && self.len <= TRADE_TYPE_BYTES
@@ -322,30 +416,80 @@ impl<'de> Deserialize<'de> for ArchivedTradeType {
                 f.write_str("an archived trade type")
             }
             fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                let mut bytes = [0; TRADE_TYPE_BYTES];
-                let kept = value.len().min(TRADE_TYPE_BYTES);
-                bytes[..kept].copy_from_slice(&value.as_bytes()[..kept]);
-                Ok(ArchivedTradeType {
-                    len: value.len(),
-                    bytes,
-                })
+                Ok(ArchivedTradeType::from_str_inline(value))
             }
         }
         deserializer.deserialize_str(TradeTypeVisitor)
     }
 }
 
-#[derive(Deserialize)]
-struct ArchivedLevel {
-    price: f64,
-    size: f64,
+/// An archived UUID string (e.g. Coinbase order ID), parsed inline without
+/// allocating a `String`.
+#[derive(Clone, Copy)]
+pub(super) struct ArchivedUuidU128(pub(super) Option<u128>);
+
+impl ArchivedUuidU128 {
+    #[inline]
+    pub(super) fn from_str_inline(value: &str) -> Self {
+        Self(super::parse_uuid_u128(value))
+    }
+}
+
+impl<'de> Deserialize<'de> for ArchivedUuidU128 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UuidVisitor;
+        impl serde::de::Visitor<'_> for UuidVisitor {
+            type Value = ArchivedUuidU128;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an archived UUID string")
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(ArchivedUuidU128::from_str_inline(value))
+            }
+        }
+        deserializer.deserialize_str(UuidVisitor)
+    }
+}
+
+/// An archived 40-byte hex string (e.g. Lighter `txHash`), parsed inline
+/// without allocating a `String`.
+#[derive(Clone, Copy)]
+pub(super) struct ArchivedHex40(pub(super) Option<[u8; 40]>);
+
+impl ArchivedHex40 {
+    #[inline]
+    pub(super) fn from_str_inline(value: &str) -> Self {
+        Self(super::parse_hex_bytes::<40>(value))
+    }
+}
+
+impl<'de> Deserialize<'de> for ArchivedHex40 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Hex40Visitor;
+        impl serde::de::Visitor<'_> for Hex40Visitor {
+            type Value = ArchivedHex40;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an archived 40-byte hex string")
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(ArchivedHex40::from_str_inline(value))
+            }
+        }
+        deserializer.deserialize_str(Hex40Visitor)
+    }
 }
 
 #[derive(Deserialize)]
-struct ArchivedLevelChange {
-    side: ArchivedSide,
-    price: f64,
-    size: f64,
+pub(super) struct ArchivedLevel {
+    pub(super) price: f64,
+    pub(super) size: f64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ArchivedLevelChange {
+    pub(super) side: ArchivedSide,
+    pub(super) price: f64,
+    pub(super) size: f64,
 }
 
 fn read_events(
@@ -391,6 +535,17 @@ fn event_kind(archive: &LevelArchive, payload: &ArchivedPayload) -> LevelEventKi
             price,
             size,
             trade_type,
+            taker_order_id,
+            maker_order_id,
+            block_trade,
+            rpi,
+            count,
+            tx_hash,
+            is_maker_ask,
+            ask_account_id,
+            bid_account_id,
+            ask_order_id,
+            bid_order_id,
         } => LevelEventKind::Trade {
             side: archive.trade_side.aggressor_side((*side).into()),
             price: *price,
@@ -398,6 +553,19 @@ fn event_kind(archive: &LevelArchive, payload: &ArchivedPayload) -> LevelEventKi
             book_trade: match archive.book_trade_type {
                 Some(expected) => trade_type.is_none_or(|kind| kind.matches(expected)),
                 None => true,
+            },
+            extra: LevelTradeExtra {
+                taker_order_id: taker_order_id.and_then(|v| v.0),
+                maker_order_id: maker_order_id.and_then(|v| v.0),
+                block_trade: *block_trade,
+                rpi: *rpi,
+                count: count.and_then(|c| u32::try_from(c).ok()),
+                tx_hash: tx_hash.and_then(|v| v.0),
+                is_maker_ask: *is_maker_ask,
+                ask_account_id: ask_account_id.and_then(|v| u64::try_from(v).ok()),
+                bid_account_id: bid_account_id.and_then(|v| u64::try_from(v).ok()),
+                ask_order_id: ask_order_id.and_then(|v| u64::try_from(v).ok()),
+                bid_order_id: bid_order_id.and_then(|v| u64::try_from(v).ok()),
             },
         },
     }

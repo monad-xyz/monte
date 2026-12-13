@@ -4,7 +4,7 @@ use crate::market_data::{
     SourceEventType, TradeOrderUpdate,
 };
 use monte_core::{InstrumentId, Side};
-use monte_feed::{BlockchainAttrs, OrderBookUpdate, TradeUpdate};
+use crate::{BlockchainAttrs, OrderBookUpdate, TradeUpdate};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -134,11 +134,14 @@ nanoseconds:
 | **KuCoin** — trades (`trade`) | `receivedTimestampNs` | `d.M` (ns matching-engine time) | `P` (ns publish time) |
 | **Lighter** — book (`order_book`) | `receivedTimestampNs` | `last_updated_at` (μs) | — (not archived separately) |
 | **Lighter** — trades (`trade`) | `receivedTimestampNs` | `transaction_time` (μs) | — (not archived separately) |
+| **ATLAS** — book (`order_book`) | `receivedTimestampNs` | Message `timestamp` (ms) | — (not archived separately) |
+| **ATLAS** — trades (`trades`) | `receivedTimestampNs` | Trade `timestamp` (ms) | — (not archived separately) |
 | **Extended** — book (`full`, `bbo`) | `receivedTimestampNs` | Envelope `ts` (ms; minute images use write time) | — (null) |
 | **Extended** — trades (`trades`) | `receivedTimestampNs` | Trade `T` (ms) | Envelope `ts` (ms) |
 | **OKX** — book & trades | `receivedTimestampNs` | `ts` (ms) | — (not archived separately) |
 | **Polymarket** — book (`book`, `price_change`) | `receivedTimestampNs` | `timestamp` (ms; minute images use write time) | — (not archived separately) |
 | **Polymarket** — trades (`last_trade_price`) | `receivedTimestampNs` | `timestamp` (ms) | — (not archived separately) |
+| **QFEX** — book (`level2`) & trades (`trade`) | `receivedTimestampNs` | `time` (RFC3339 ns) | — (not archived separately) |
 | **Travix** — book (`v1_orderbook`) | `receivedTimestampNs` | — (no venue timestamp on book frames; `timestampNs` stores receive/image time) | — (not archived separately) |
 | **Travix** — trades (`v1_trades`) | `receivedTimestampNs` | `timestamp` (ms; falls back to receive time if absent) | — (not archived separately) |
 | **Upbit** — book (`orderbook`) | `receivedTimestampNs` | `timestamp` (`tms`, ms) | `timestamp` (`tms`, ms) |

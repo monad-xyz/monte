@@ -4,7 +4,7 @@ use crate::level_events::{
     Level, LevelChange, LevelPayload, TradeExtra, is_book_trade_type, levels_from_string_pairs,
 };
 use crate::live_publish::{
-    BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, LiveMarketDataUpdate, LiveSide,
+    BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, LiveMarketDataUpdate,
     new_publisher_session_id,
 };
 use crate::recorded_instruments::RECORDED_INSTRUMENTS_ENV;
@@ -915,16 +915,26 @@ impl MarketRuntime {
                 side,
                 price,
                 size,
-                trade_id,
                 extra,
+                ..
             } => {
                 if crate::level_events::is_print(*price, *size) && extra.is_book_trade() {
-                    vec![LiveMarketDataUpdate::Trade {
-                        side: LiveSide::from(*side),
-                        price: *price,
-                        quantity: *size,
-                        trade_id: Some(trade_id.clone()),
-                    }]
+                    let ts =
+                        monte_core::Timestamp::try_from(event.received_timestamp_ns).unwrap_or(0);
+                    let venue_ts =
+                        crate::replay::venue_time(event.timestamp_ns, event.received_timestamp_ns);
+                    let mut updates = vec![monte_engine::MarketDataUpdate::public_trade_update(
+                        self.live.instrument_id().clone(),
+                        monte_feed::PublicTradeUpdate::Binance(monte_feed::BinanceTradeUpdate {
+                            trade_update: monte_feed::TradeUpdate::new(ts, *side, *price, *size),
+                            buyer_is_maker: Some(extra.buyer_is_maker),
+                        }),
+                    )];
+                    crate::replay::mark_venue_time(&mut updates, venue_ts);
+                    updates
+                        .into_iter()
+                        .map(|u| LiveMarketDataUpdate::Update(Box::new(u)))
+                        .collect()
                 } else {
                     Vec::new()
                 }

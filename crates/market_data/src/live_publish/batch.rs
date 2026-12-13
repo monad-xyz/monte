@@ -22,6 +22,7 @@ use super::{
 pub(crate) struct LiveBatcher {
     publisher: BestEffortNatsPublisher,
     header: LiveEnvelopeHeader,
+    instrument_id: monte_core::InstrumentId,
     next_sequence: i64,
     pending: Option<PendingEnvelope>,
 }
@@ -36,12 +37,21 @@ struct PendingEnvelope {
 
 impl LiveBatcher {
     pub(crate) fn new(publisher: BestEffortNatsPublisher, header: LiveEnvelopeHeader) -> Self {
+        let instrument_id = monte_core::InstrumentId::from(super::envelope_instrument_id(
+            &header.market.exchange,
+            &header.market.instrument,
+        ));
         Self {
             publisher,
             header,
+            instrument_id,
             next_sequence: 0,
             pending: None,
         }
+    }
+
+    pub(crate) fn instrument_id(&self) -> &monte_core::InstrumentId {
+        &self.instrument_id
     }
 
     /// Adds one event's updates to the envelope of its receive time, first

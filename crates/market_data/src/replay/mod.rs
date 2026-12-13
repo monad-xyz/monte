@@ -4,6 +4,7 @@
 //! Signal sampling and historical strategy simulations should use this shared path
 //! so exchange parsing and book reconstruction stay consistent.
 
+mod atlas;
 mod binance;
 pub(crate) mod binance_book;
 mod bitget;
@@ -21,6 +22,7 @@ mod kraken;
 mod kucoin;
 mod kuru;
 pub(crate) mod level_archive;
+mod level_avro_fast;
 mod lighter;
 mod okx;
 pub(crate) mod onchain;
@@ -28,6 +30,7 @@ mod polymarket;
 #[cfg(feature = "profiling")]
 mod profile;
 mod pyth;
+mod qfex;
 mod receive_time;
 pub(crate) mod recorded_markets;
 pub(crate) mod segments;
@@ -63,6 +66,7 @@ use monte_core::{InstrumentId, Side, Timestamp};
 use monte_engine::{MarketDataPacket, MarketDataUpdate, SourceExchange};
 use monte_feed::BlockchainAttrs;
 use anyhow::{Result, anyhow, bail};
+use atlas::AtlasHistoricalSource;
 use binance::BinanceHistoricalSource;
 use bitget::BitgetHistoricalSource;
 use bybit::BybitHistoricalSource;
@@ -84,6 +88,7 @@ use num_traits::ToPrimitive;
 use okx::OkxHistoricalSource;
 use polymarket::PolymarketHistoricalSource;
 use pyth::PythHistoricalSource;
+use qfex::QfexHistoricalSource;
 use receive_time::ReceiveClock;
 use travix::TravixHistoricalSource;
 use upbit::UpbitHistoricalSource;
@@ -561,8 +566,10 @@ impl HistoricalMarketDataReader {
             None => match exchange {
             "KURU1" => load!(KuruHistoricalSource),
             "EXTENDED" => load!(ExtendedHistoricalSource),
+            "ATLAS" => load!(AtlasHistoricalSource),
             "LIGHTER" => load!(LighterHistoricalSource),
             "HELLOTRADE" => load!(HelloTradeHistoricalSource),
+            "QFEX" => load!(QfexHistoricalSource),
             "TRAVIX" => TravixHistoricalSource.load_packets(
                 &self.market_data_root,
                 instrument,
@@ -1062,6 +1069,44 @@ pub(crate) fn mark_venue_time(updates: &mut [MarketDataUpdate], venue_timestamp_
     }
 }
 
+pub(crate) fn parse_uuid_u128(raw: &str) -> Option<u128> {
+    let mut value = 0u128;
+    let mut digits = 0usize;
+    for b in raw.bytes() {
+        if b == b'-' {
+            continue;
+        }
+        let nibble = hex_nibble(b)?;
+        value = (value << 4) | u128::from(nibble);
+        digits += 1;
+    }
+    (digits == 32).then_some(value)
+}
+
+pub(crate) fn parse_hex_bytes<const N: usize>(raw: &str) -> Option<[u8; N]> {
+    let hex = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")).unwrap_or(raw);
+    let bytes = hex.as_bytes();
+    if bytes.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (slot, chunk) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Note on `updates` when the recorder received the block they came from, for
 /// [`receive_time`] to restamp them with. `None` leaves them on block time.
 pub(crate) fn mark_received(updates: &mut [MarketDataUpdate], received_timestamp_ns: Option<i64>) {
@@ -1348,5 +1393,42 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![10, 10, 30, 5]
         );
+    }
+
+    #[test]
+    fn parse_uuid_u128_handles_hyphenated_compact_and_invalid_inputs() {
+        let expected = 0x550e_8400_e29b_41d4_a716_4466_5544_0000u128;
+        assert_eq!(
+            parse_uuid_u128("550e8400-e29b-41d4-a716-446655440000"),
+            Some(expected)
+        );
+        assert_eq!(
+            parse_uuid_u128("550E8400E29B41D4A716446655440000"),
+            Some(expected)
+        );
+        assert_eq!(parse_uuid_u128("550e8400-e29b-41d4-a716-44665544000"), None);
+        assert_eq!(parse_uuid_u128("550e8400-e29b-41d4-a716-4466554400000"), None);
+        assert_eq!(parse_uuid_u128("550e8400-e29b-41d4-a716-44665544000z"), None);
+    }
+
+    #[test]
+    fn parse_hex_bytes_handles_32_and_40_byte_hashes() {
+        let hex32 = format!("{}{}", "ab", "00".repeat(31));
+        let mut expected32 = [0u8; 32];
+        expected32[0] = 0xab;
+        assert_eq!(parse_hex_bytes::<32>(&hex32), Some(expected32));
+        assert_eq!(parse_hex_bytes::<32>(&format!("0x{hex32}")), Some(expected32));
+        assert_eq!(parse_hex_bytes::<32>(&format!("0X{hex32}")), Some(expected32));
+        assert_eq!(parse_hex_bytes::<32>(&hex32[..62]), None);
+        assert_eq!(parse_hex_bytes::<32>(&format!("{hex32}00")), None);
+        assert_eq!(parse_hex_bytes::<32>(&format!("zz{}", "00".repeat(31))), None);
+
+        let hex40 = format!("de{}ad", "00".repeat(38));
+        let mut expected40 = [0u8; 40];
+        expected40[0] = 0xde;
+        expected40[39] = 0xad;
+        assert_eq!(parse_hex_bytes::<40>(&hex40), Some(expected40));
+        assert_eq!(parse_hex_bytes::<40>(&format!("0x{hex40}")), Some(expected40));
+        assert_eq!(parse_hex_bytes::<40>(&hex32), None);
     }
 }

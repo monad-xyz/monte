@@ -139,6 +139,10 @@ pub(crate) enum HyperliquidRawEventKind {
         side: Side,
         price: f64,
         size: f64,
+        #[serde(default)]
+        hash: Option<String>,
+        #[serde(default)]
+        users: Option<Vec<String>>,
     },
 }
 
@@ -252,16 +256,6 @@ impl HyperliquidBookState {
                 level: None,
             })
             .collect()
-    }
-
-    /// Build a flat [`LiveMarketDataUpdate::Trade`] directly for the live stream.
-    pub(crate) fn apply_trade_live(side: Side, price: f64, size: f64) -> LiveMarketDataUpdate {
-        LiveMarketDataUpdate::Trade {
-            side: LiveSide::from(side),
-            price,
-            quantity: size,
-            trade_id: None,
-        }
     }
 
     fn finish_l2_book(&mut self, venue_timestamp_ns: Option<i64>, instrument: &str) {
@@ -401,10 +395,30 @@ impl HyperliquidBookState {
                     MultiLevelBookUpdate::new(timestamp, updates),
                 )])
             }
-            HyperliquidRawEventKind::Trade { side, price, size } => {
-                Ok(vec![MarketDataUpdate::trade_update(
+            HyperliquidRawEventKind::Trade {
+                side,
+                price,
+                size,
+                hash,
+                users,
+            } => {
+                let tx_hash = hash.as_deref().and_then(super::parse_hex_bytes::<32>);
+                let buyer = users
+                    .as_ref()
+                    .and_then(|u| u.first())
+                    .and_then(|s| super::parse_hex_bytes::<20>(s));
+                let seller = users
+                    .as_ref()
+                    .and_then(|u| u.get(1))
+                    .and_then(|s| super::parse_hex_bytes::<20>(s));
+                Ok(vec![MarketDataUpdate::public_trade_update(
                     instrument,
-                    TradeUpdate::new(timestamp, side, price, size),
+                    monte_feed::PublicTradeUpdate::Hyperliquid(monte_feed::HyperliquidTradeUpdate {
+                        trade_update: TradeUpdate::new(timestamp, side, price, size),
+                        tx_hash,
+                        buyer,
+                        seller,
+                    }),
                 )])
             }
         }

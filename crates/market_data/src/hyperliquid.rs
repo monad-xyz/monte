@@ -562,12 +562,36 @@ impl MarketRuntime {
                 self.instrument.as_str(),
             ),
             HyperliquidPayload::Trade {
-                side, price, size, ..
-            } => vec![HyperliquidBookState::apply_trade_live(
-                side.core(),
-                *price,
-                *size,
-            )],
+                side,
+                price,
+                size,
+                hash,
+                users,
+                ..
+            } => {
+                let ts = monte_core::Timestamp::try_from(event.received_timestamp_ns).unwrap_or(0);
+                let tx_hash = crate::replay::parse_hex_bytes::<32>(hash);
+                let buyer = users
+                    .first()
+                    .and_then(|s| crate::replay::parse_hex_bytes::<20>(s));
+                let seller = users
+                    .get(1)
+                    .and_then(|s| crate::replay::parse_hex_bytes::<20>(s));
+                let mut updates = vec![monte_engine::MarketDataUpdate::public_trade_update(
+                    self.instrument.clone(),
+                    monte_feed::PublicTradeUpdate::Hyperliquid(monte_feed::HyperliquidTradeUpdate {
+                        trade_update: monte_feed::TradeUpdate::new(ts, side.core(), *price, *size),
+                        tx_hash,
+                        buyer,
+                        seller,
+                    }),
+                )];
+                crate::replay::mark_venue_time(&mut updates, venue_timestamp_ns);
+                updates
+                    .into_iter()
+                    .map(|u| LiveMarketDataUpdate::Update(Box::new(u)))
+                    .collect()
+            }
         }
     }
 }

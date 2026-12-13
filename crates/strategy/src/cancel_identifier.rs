@@ -12,6 +12,7 @@ use monte_execution::CancelOrderIdentifier;
 pub fn cancel_identifier_for_exchange(exchange: &SourceExchange) -> CancelOrderIdentifier {
     let venue = match exchange {
         SourceExchange::AftermathPerps => "AFPERPS",
+        SourceExchange::Atlas => "ATLAS",
         SourceExchange::Binance => "BINANCE",
         SourceExchange::Bitget => "BITGET",
         SourceExchange::Bybit => "BYBIT",
@@ -28,6 +29,7 @@ pub fn cancel_identifier_for_exchange(exchange: &SourceExchange) -> CancelOrderI
         SourceExchange::Okx => "OKX",
         SourceExchange::Perpl => "PERPL",
         SourceExchange::Polymarket => "POLYMARKET",
+        SourceExchange::Qfex => "QFEX",
         SourceExchange::Travix => "TRAVIX",
         SourceExchange::Crystal => "CRYSTAL",
         SourceExchange::HelloTrade => "HELLOTRADE",
@@ -75,6 +77,7 @@ mod tests {
             );
         }
         for instrument in [
+            "ATLAS.BTCUSDTP",
             "CRYSTAL.MONUSDC",
             "HELLOTRADE.BTCUSD",
             "HYPERLIQUID.MONUSDCP",

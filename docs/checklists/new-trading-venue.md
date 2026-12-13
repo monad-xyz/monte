@@ -72,6 +72,32 @@
   vs. relayed/forwarded submission), benchmark them to see which is faster
   and document the measurements and chosen path on the venue's page under
   `docs/venues/order-entry/`.
+- Keep the order-entry hot path allocation-lean and profile it before opening
+  a PR:
+  - **Local prepare/encode/sign (`action_enqueue_ts -> send_start_ts`):**
+    measure wall-clock (`us/op`) and callgrind (`Ir`) on submit, cancel, and
+    modify encoding and signing (e.g. against the fake venue or a small release
+    benchmark) and remediate clear hotspots — such as recomputing static
+    EIP-712 domain separators or key derivations per order, building
+    `serde_json::Value` / `json!()` trees instead of typed `Serialize` structs,
+    re-parsing config/hex/decimals per request, or making synchronous RPC/REST
+    lookups (nonce, gas, metadata) on the hot path instead of caching or
+    incrementing locally.
+  - **Private response/fill parsing (`answer_observed_ts -> response_apply_ts`)
+    and transport reuse:** parse private websocket order-update and fill
+    streams with typed `Deserialize` structs rather than `serde_json::Value`
+    DOM trees, and keep HTTP/TLS clients and websocket connections persistent
+    (never creating a client or handshake per request).
+  - **Live/testnet hop breakdown:** during the live/testnet check, inspect and
+    report p50/p99 hop latencies from `actions.csv` and `responses.csv`
+    (`action_enqueue_ts -> send_start_ts`, `send_start_ts -> send_done_ts`, and
+    `send_done_ts -> answer_observed_ts`; see
+    `docs/checklists/performance-optimization.md#live-tick-to-trade`) to catch
+    head-of-line blocking or slow local signing/serialization.
+  - **Offline simulation:** if the venue adds custom simulator or fill-model
+    code rather than reusing the shared `Levels` / `OrderByOrder` models, also
+    profile `strategy_simulation` with callgrind and `--profile` (see
+    `docs/core-workflow/profiling.md`).
 - Map every venue refusal to a specific `RejectReason`. Local checks
   (tick, size, minimum value) must be classified as such, so a strategy
   repeating them stops quickly. `VenueError` is for refusals nothing else

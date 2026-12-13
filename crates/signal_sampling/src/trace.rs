@@ -631,6 +631,7 @@ pub(crate) fn packet_instruments(packet: &MarketDataPacket) -> Vec<String> {
 fn trace_source_exchange(exchange: &SourceExchange) -> String {
     match exchange {
         SourceExchange::AftermathPerps => "AFPERPS".to_owned(),
+        SourceExchange::Atlas => "ATLAS".to_owned(),
         SourceExchange::Binance => "BINANCE".to_owned(),
         SourceExchange::Bitget => "BITGET".to_owned(),
         SourceExchange::Bybit => "BYBIT".to_owned(),
@@ -647,6 +648,7 @@ fn trace_source_exchange(exchange: &SourceExchange) -> String {
         SourceExchange::Okx => "OKX".to_owned(),
         SourceExchange::Perpl => "PERPL".to_owned(),
         SourceExchange::Polymarket => "POLYMARKET".to_owned(),
+        SourceExchange::Qfex => "QFEX".to_owned(),
         SourceExchange::Travix => "TRAVIX".to_owned(),
         SourceExchange::Crystal => "CRYSTAL".to_owned(),
         SourceExchange::HelloTrade => "HELLOTRADE".to_owned(),

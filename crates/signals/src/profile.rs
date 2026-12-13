@@ -103,6 +103,7 @@ pub(crate) enum SignalEventKind {
     Book,
     Trade,
     Scalar,
+    MarketDataUpdate,
 }
 
 #[cfg(feature = "profiling")]
@@ -137,6 +138,7 @@ pub struct SignalGraphProfile {
     pub book_updates: TimedCounter,
     pub trade_updates: TimedCounter,
     pub scalar_updates: TimedCounter,
+    pub market_data_updates: TimedCounter,
     pub after_packets: TimedCounter,
     pub feed_callbacks: TimedCounter,
     pub signal_updates: TimedCounter,
@@ -148,6 +150,7 @@ pub struct SignalGraphProfile {
     pub book_event: SignalEventPhaseProfile,
     pub trade_event: SignalEventPhaseProfile,
     pub scalar_event: SignalEventPhaseProfile,
+    pub market_data_event: SignalEventPhaseProfile,
     pub signals: BTreeMap<SignalId, SignalProfile>,
 }
 
@@ -171,6 +174,10 @@ impl SignalGraphProfile {
 
     pub(crate) fn record_scalar_update(&mut self, elapsed: Duration) {
         self.scalar_updates.record(elapsed);
+    }
+
+    pub(crate) fn record_market_data_update(&mut self, elapsed: Duration) {
+        self.market_data_updates.record(elapsed);
     }
 
     pub(crate) fn record_after_packet(&mut self, elapsed: Duration) {
@@ -214,6 +221,7 @@ impl SignalGraphProfile {
             SignalEventKind::Book => &mut self.book_event,
             SignalEventKind::Trade => &mut self.trade_event,
             SignalEventKind::Scalar => &mut self.scalar_event,
+            SignalEventKind::MarketDataUpdate => &mut self.market_data_event,
         }
     }
 

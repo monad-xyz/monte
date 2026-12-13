@@ -142,8 +142,8 @@ fn a_category_recorder_connects_and_claims_only_its_category() {
             run_until_done(&runtime, run_from_env).expect_err("closed");
             assert_eq!(
                 socket.connections.load(Ordering::SeqCst),
-                1,
-                "spot is another unit's"
+                2,
+                "fast + deep for swap only; spot is another unit's"
             );
             let venue = root.join("market_data").join("okx");
             assert!(venue.join("swap").join(".writer.lock").exists());
@@ -510,11 +510,55 @@ async fn interactive_okx_socket(
     url
 }
 
+/// Interactive fake OKX WS server for split fast/deep connections (`books`
+/// default mode): accepts both lanes, routes each by its initial subscribe
+/// frame (`books` -> deep, `bbo-tbt`/`trades` -> fast), and hands both sockets
+/// and their subscribe frames to `handler`.
+async fn interactive_okx_split_socket(
+    handler: impl FnOnce(
+            tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            JsonValue,
+            tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            JsonValue,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + 'static,
+) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut fast = None;
+        let mut deep = None;
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let sub = recv_client_json(&mut ws).await;
+            let is_deep = sub["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|arg| arg["channel"].as_str() == Some("books"));
+            if is_deep {
+                deep = Some((ws, sub));
+            } else {
+                fast = Some((ws, sub));
+            }
+        }
+        let (fast_ws, fast_sub) = fast.expect("fast lane connected");
+        let (deep_ws, deep_sub) = deep.expect("deep lane connected");
+        handler(fast_ws, fast_sub, deep_ws, deep_sub).await;
+    });
+    url
+}
+
 async fn recv_client_json(
     ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
 ) -> JsonValue {
     while let Some(frame) = ws.next().await {
         if let Message::Text(text) = frame.unwrap() {
+            if text.as_str() == "ping" {
+                continue;
+            }
             return serde_json::from_str(&text).unwrap();
         }
     }
@@ -524,68 +568,95 @@ async fn recv_client_json(
 #[test]
 fn public_books_subscribes_to_bbo_tbt_and_arbitrates_touch_over_books() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let captured_subscribe = std::sync::Arc::new(std::sync::Mutex::new(None::<JsonValue>));
-    let sub_slot = captured_subscribe.clone();
+    let captured_fast_sub = std::sync::Arc::new(std::sync::Mutex::new(None::<JsonValue>));
+    let captured_deep_sub = std::sync::Arc::new(std::sync::Mutex::new(None::<JsonValue>));
+    let fast_slot = captured_fast_sub.clone();
+    let deep_slot = captured_deep_sub.clone();
     let now_ms = chrono::Utc::now().timestamp_millis();
 
-    let ws_url = runtime.block_on(interactive_okx_socket(move |mut ws| {
-        Box::pin(async move {
-            let sub = recv_client_json(&mut ws).await;
-            *sub_slot.lock().unwrap() = Some(sub);
+    let ws_url = runtime.block_on(interactive_okx_split_socket(
+        move |mut fast_ws, fast_sub, mut deep_ws, deep_sub| {
+            Box::pin(async move {
+                *fast_slot.lock().unwrap() = Some(fast_sub);
+                *deep_slot.lock().unwrap() = Some(deep_sub);
 
-            let messages = vec![
-                // Initial 100 ms `books` snapshot at seqId=100
-                json!({
-                    "arg": {"channel": "books", "instId": "BTC-USDT"},
-                    "action": "snapshot",
-                    "data": [{
-                        "bids": [["100.0", "2.0", "0", "1"], ["99.0", "5.0", "0", "1"]],
-                        "asks": [["101.0", "3.0", "0", "1"], ["102.0", "4.0", "0", "1"]],
-                        "ts": now_ms.to_string(),
-                        "seqId": 100,
-                        "prevSeqId": -1
-                    }]
-                }),
-                // 10 ms `bbo-tbt` at seqId=105: bid drops to 99.0 (4.0), ask improves to 100.5 (1.5)
-                json!({
-                    "arg": {"channel": "bbo-tbt", "instId": "BTC-USDT"},
-                    "data": [{
-                        "bids": [["99.0", "4.0", "0", "1"]],
-                        "asks": [["100.5", "1.5", "0", "1"]],
-                        "ts": (now_ms + 10).to_string(),
-                        "seqId": 105
-                    }]
-                }),
-                // Stale `bbo-tbt` at seqId=104 must be ignored
-                json!({
-                    "arg": {"channel": "bbo-tbt", "instId": "BTC-USDT"},
-                    "data": [{
-                        "bids": [["100.0", "9.0", "0", "1"]],
-                        "asks": [["101.0", "9.0", "0", "1"]],
-                        "ts": (now_ms + 15).to_string(),
-                        "seqId": 104
-                    }]
-                }),
-                // 100 ms `books` update at seqId=110 reconciles: 100.0 removed, 99.0=4.0, 100.5 gone
-                json!({
-                    "arg": {"channel": "books", "instId": "BTC-USDT"},
-                    "action": "update",
-                    "data": [{
-                        "bids": [["100.0", "0", "0", "0"], ["99.0", "4.0", "0", "1"]],
-                        "asks": [],
-                        "ts": (now_ms + 100).to_string(),
-                        "seqId": 110,
-                        "prevSeqId": 100
-                    }]
-                }),
-            ];
-            for msg in messages {
-                ws.send(Message::Text(msg.to_string().into())).await.unwrap();
-            }
-            ws.send(Message::Close(None)).await.unwrap();
-            while ws.next().await.is_some() {}
-        })
-    }));
+                // Initial 100 ms `books` snapshot at seqId=100 on deep lane
+                deep_ws
+                    .send(Message::Text(
+                        json!({
+                            "arg": {"channel": "books", "instId": "BTC-USDT"},
+                            "action": "snapshot",
+                            "data": [{
+                                "bids": [["100.0", "2.0", "0", "1"], ["99.0", "5.0", "0", "1"]],
+                                "asks": [["101.0", "3.0", "0", "1"], ["102.0", "4.0", "0", "1"]],
+                                "ts": now_ms.to_string(),
+                                "seqId": 100,
+                                "prevSeqId": -1
+                            }]
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+
+                // 10 ms `bbo-tbt` at seqId=105 + stale `bbo-tbt` at seqId=104 on fast lane
+                for msg in [
+                    json!({
+                        "arg": {"channel": "bbo-tbt", "instId": "BTC-USDT"},
+                        "data": [{
+                            "bids": [["99.0", "4.0", "0", "1"]],
+                            "asks": [["100.5", "1.5", "0", "1"]],
+                            "ts": (now_ms + 10).to_string(),
+                            "seqId": 105
+                        }]
+                    }),
+                    json!({
+                        "arg": {"channel": "bbo-tbt", "instId": "BTC-USDT"},
+                        "data": [{
+                            "bids": [["100.0", "9.0", "0", "1"]],
+                            "asks": [["101.0", "9.0", "0", "1"]],
+                            "ts": (now_ms + 15).to_string(),
+                            "seqId": 104
+                        }]
+                    }),
+                ] {
+                    fast_ws
+                        .send(Message::Text(msg.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+
+                // 100 ms `books` update at seqId=110 on deep lane reconciles:
+                // 100.0 removed, 99.0=4.0, 100.5 gone.
+                deep_ws
+                    .send(Message::Text(
+                        json!({
+                            "arg": {"channel": "books", "instId": "BTC-USDT"},
+                            "action": "update",
+                            "data": [{
+                                "bids": [["100.0", "0", "0", "0"], ["99.0", "4.0", "0", "1"]],
+                                "asks": [],
+                                "ts": (now_ms + 100).to_string(),
+                                "seqId": 110,
+                                "prevSeqId": 100
+                            }]
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+
+                deep_ws.send(Message::Close(None)).await.unwrap();
+                while deep_ws.next().await.is_some() {}
+                let _ = fast_ws.send(Message::Close(None)).await;
+            })
+        },
+    ));
 
     with_okx(
         &runtime,
@@ -596,16 +667,34 @@ fn public_books_subscribes_to_bbo_tbt_and_arbitrates_touch_over_books() {
         |root| {
             run_until_done(&runtime, run_from_env).expect_err("closed");
 
-            // Confirm subscribe included books, bbo-tbt, and trades.
-            let sub = captured_subscribe.lock().unwrap().clone().expect("subscribe");
-            assert_eq!(sub["op"], "subscribe");
-            let channels: Vec<&str> = sub["args"]
+            // Confirm fast lane subscribed to bbo-tbt + trades, and deep lane to books only.
+            let fast_sub = captured_fast_sub
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("fast subscribe");
+            assert_eq!(fast_sub["op"], "subscribe");
+            let fast_channels: Vec<&str> = fast_sub["args"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .map(|a| a["channel"].as_str().unwrap())
                 .collect();
-            assert_eq!(channels, vec!["books", "bbo-tbt", "trades"]);
+            assert_eq!(fast_channels, vec!["bbo-tbt", "trades"]);
+
+            let deep_sub = captured_deep_sub
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("deep subscribe");
+            assert_eq!(deep_sub["op"], "subscribe");
+            let deep_channels: Vec<&str> = deep_sub["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a["channel"].as_str().unwrap())
+                .collect();
+            assert_eq!(deep_channels, vec!["books"]);
 
             let files = segment_files(&root.join("market_data/okx/spot/events/BTC-USDT"));
             assert_eq!(files.len(), 1, "{files:?}");
@@ -646,7 +735,7 @@ fn public_books_subscribes_to_bbo_tbt_and_arbitrates_touch_over_books() {
 
 #[test]
 fn live_and_replay_parity_for_merged_books_and_bbo_tbt_swap() {
-    use crate::test_env::{batched_socket, capturing_nats};
+    use crate::test_env::capturing_nats;
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let now_ms = chrono::Utc::now().timestamp_millis();
 
@@ -682,9 +771,30 @@ fn live_and_replay_parity_for_merged_books_and_bbo_tbt_swap() {
         }]
     });
 
-    let ws_url = runtime.block_on(batched_socket(
-        1,
-        vec![vec![snapshot], vec![bbo], vec![books_reconcile]],
+    let ws_url = runtime.block_on(interactive_okx_split_socket(
+        move |mut fast_ws, _fast_sub, mut deep_ws, _deep_sub| {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                deep_ws
+                    .send(Message::Text(snapshot.to_string().into()))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                fast_ws
+                    .send(Message::Text(bbo.to_string().into()))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                deep_ws
+                    .send(Message::Text(books_reconcile.to_string().into()))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                deep_ws.send(Message::Close(None)).await.unwrap();
+                while deep_ws.next().await.is_some() {}
+                let _ = fast_ws.send(Message::Close(None)).await;
+            })
+        },
     ));
     let (nats_url, payloads) = capturing_nats();
 
@@ -757,97 +867,168 @@ fn live_and_replay_parity_for_merged_books_and_bbo_tbt_swap() {
 #[test]
 fn books_sequence_gap_emits_unseed_marker_and_resubscribes_books() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let ops = std::sync::Arc::new(std::sync::Mutex::new(Vec::<JsonValue>::new()));
-    let ops_slot = ops.clone();
+    let deep_ops = std::sync::Arc::new(std::sync::Mutex::new(Vec::<JsonValue>::new()));
+    let fast_extra_ops = std::sync::Arc::new(std::sync::Mutex::new(Vec::<JsonValue>::new()));
+    let deep_ops_slot = deep_ops.clone();
+    let fast_extra_slot = fast_extra_ops.clone();
     let now_ms = chrono::Utc::now().timestamp_millis();
 
-    let ws_url = runtime.block_on(interactive_okx_socket(move |mut ws| {
-        Box::pin(async move {
-            let sub = recv_client_json(&mut ws).await;
-            ops_slot.lock().unwrap().push(sub);
+    let ws_url = runtime.block_on(interactive_okx_split_socket(
+        move |mut fast_ws, _fast_sub, mut deep_ws, deep_sub| {
+            Box::pin(async move {
+                deep_ops_slot.lock().unwrap().push(deep_sub);
 
-            // Initial snapshot at seqId=100, bbo-tbt at 102, then gap (prevSeqId=105 != 100),
-            // then a bbo-tbt during the unseeded window (must be dropped).
-            for msg in [
-                json!({
-                    "arg": {"channel": "books", "instId": "BTC-USDT"},
-                    "action": "snapshot",
-                    "data": [{
-                        "bids": [["100.0", "2.0", "0", "1"]],
-                        "asks": [["101.0", "3.0", "0", "1"]],
-                        "ts": now_ms.to_string(),
-                        "seqId": 100,
-                        "prevSeqId": -1
-                    }]
-                }),
-                json!({
-                    "arg": {"channel": "bbo-tbt", "instId": "BTC-USDT"},
-                    "data": [{
-                        "bids": [["100.0", "2.5", "0", "1"]],
-                        "asks": [["101.0", "3.0", "0", "1"]],
-                        "ts": (now_ms + 10).to_string(),
-                        "seqId": 102
-                    }]
-                }),
-                json!({
-                    "arg": {"channel": "books", "instId": "BTC-USDT"},
-                    "action": "update",
-                    "data": [{
-                        "bids": [["100.0", "4.0", "0", "1"]],
-                        "asks": [],
-                        "ts": (now_ms + 100).to_string(),
-                        "seqId": 120,
-                        "prevSeqId": 105
-                    }]
-                }),
-                json!({
-                    "arg": {"channel": "bbo-tbt", "instId": "BTC-USDT"},
-                    "data": [{
-                        "bids": [["100.0", "9.0", "0", "1"]],
-                        "asks": [["101.0", "9.0", "0", "1"]],
-                        "ts": (now_ms + 110).to_string(),
-                        "seqId": 121
-                    }]
-                }),
-            ] {
-                ws.send(Message::Text(msg.to_string().into())).await.unwrap();
-            }
+                // Initial snapshot at seqId=100 on deep lane
+                deep_ws
+                    .send(Message::Text(
+                        json!({
+                            "arg": {"channel": "books", "instId": "BTC-USDT"},
+                            "action": "snapshot",
+                            "data": [{
+                                "bids": [["100.0", "2.0", "0", "1"]],
+                                "asks": [["101.0", "3.0", "0", "1"]],
+                                "ts": now_ms.to_string(),
+                                "seqId": 100,
+                                "prevSeqId": -1
+                            }]
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
 
-            // Expect unsubscribe + subscribe for `books`
-            let unsub = recv_client_json(&mut ws).await;
-            let resub = recv_client_json(&mut ws).await;
-            ops_slot.lock().unwrap().push(unsub);
-            ops_slot.lock().unwrap().push(resub);
+                // bbo-tbt at seqId=102 on fast lane
+                fast_ws
+                    .send(Message::Text(
+                        json!({
+                            "arg": {"channel": "bbo-tbt", "instId": "BTC-USDT"},
+                            "data": [{
+                                "bids": [["100.0", "2.5", "0", "1"]],
+                                "asks": [["101.0", "3.0", "0", "1"]],
+                                "ts": (now_ms + 10).to_string(),
+                                "seqId": 102
+                            }]
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
 
-            // Send fresh snapshot at seqId=125 and a post-recovery bbo-tbt at 126
-            for msg in [
-                json!({
-                    "arg": {"channel": "books", "instId": "BTC-USDT"},
-                    "action": "snapshot",
-                    "data": [{
-                        "bids": [["100.5", "1.0", "0", "1"]],
-                        "asks": [["101.5", "2.0", "0", "1"]],
-                        "ts": (now_ms + 200).to_string(),
-                        "seqId": 125,
-                        "prevSeqId": -1
-                    }]
-                }),
-                json!({
-                    "arg": {"channel": "bbo-tbt", "instId": "BTC-USDT"},
-                    "data": [{
-                        "bids": [["100.5", "1.5", "0", "1"]],
-                        "asks": [["101.5", "2.0", "0", "1"]],
-                        "ts": (now_ms + 210).to_string(),
-                        "seqId": 126
-                    }]
-                }),
-            ] {
-                ws.send(Message::Text(msg.to_string().into())).await.unwrap();
-            }
-            ws.send(Message::Close(None)).await.unwrap();
-            while ws.next().await.is_some() {}
-        })
-    }));
+                // Gap on deep lane (prevSeqId=105 != 100)
+                deep_ws
+                    .send(Message::Text(
+                        json!({
+                            "arg": {"channel": "books", "instId": "BTC-USDT"},
+                            "action": "update",
+                            "data": [{
+                                "bids": [["100.0", "4.0", "0", "1"]],
+                                "asks": [],
+                                "ts": (now_ms + 100).to_string(),
+                                "seqId": 120,
+                                "prevSeqId": 105
+                            }]
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+
+                // Expect unsubscribe + subscribe for `books` on deep lane ONLY
+                let unsub = recv_client_json(&mut deep_ws).await;
+                let resub = recv_client_json(&mut deep_ws).await;
+                deep_ops_slot.lock().unwrap().push(unsub);
+                deep_ops_slot.lock().unwrap().push(resub);
+
+                // A bbo-tbt during the unseeded window (must be dropped) + a trade on fast lane
+                // (must still be recorded without interruption).
+                for msg in [
+                    json!({
+                        "arg": {"channel": "bbo-tbt", "instId": "BTC-USDT"},
+                        "data": [{
+                            "bids": [["100.0", "9.0", "0", "1"]],
+                            "asks": [["101.0", "9.0", "0", "1"]],
+                            "ts": (now_ms + 110).to_string(),
+                            "seqId": 121
+                        }]
+                    }),
+                    json!({
+                        "arg": {"channel": "trades", "instId": "BTC-USDT"},
+                        "data": [{
+                            "instId": "BTC-USDT",
+                            "tradeId": "gap-trade-1",
+                            "px": "100.25",
+                            "sz": "0.5",
+                            "side": "buy",
+                            "ts": (now_ms + 115).to_string()
+                        }]
+                    }),
+                ] {
+                    fast_ws
+                        .send(Message::Text(msg.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+
+                // Send fresh snapshot at seqId=125 on deep lane
+                deep_ws
+                    .send(Message::Text(
+                        json!({
+                            "arg": {"channel": "books", "instId": "BTC-USDT"},
+                            "action": "snapshot",
+                            "data": [{
+                                "bids": [["100.5", "1.0", "0", "1"]],
+                                "asks": [["101.5", "2.0", "0", "1"]],
+                                "ts": (now_ms + 200).to_string(),
+                                "seqId": 125,
+                                "prevSeqId": -1
+                            }]
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+
+                // Post-recovery bbo-tbt at seqId=126 on fast lane
+                fast_ws
+                    .send(Message::Text(
+                        json!({
+                            "arg": {"channel": "bbo-tbt", "instId": "BTC-USDT"},
+                            "data": [{
+                                "bids": [["100.5", "1.5", "0", "1"]],
+                                "asks": [["101.5", "2.0", "0", "1"]],
+                                "ts": (now_ms + 210).to_string(),
+                                "seqId": 126
+                            }]
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+
+                deep_ws.send(Message::Close(None)).await.unwrap();
+                // Drain any unexpected control frames on fast_ws until it closes.
+                while let Some(Ok(frame)) = fast_ws.next().await {
+                    if let Message::Text(text) = frame
+                        && text.as_str() != "ping"
+                        && let Ok(val) = serde_json::from_str::<JsonValue>(&text)
+                    {
+                        fast_extra_slot.lock().unwrap().push(val);
+                    }
+                }
+                while deep_ws.next().await.is_some() {}
+            })
+        },
+    ));
 
     with_okx(
         &runtime,
@@ -858,7 +1039,13 @@ fn books_sequence_gap_emits_unseed_marker_and_resubscribes_books() {
         |root| {
             run_until_done(&runtime, run_from_env).expect_err("closed");
 
-            let ops = ops.lock().unwrap();
+            assert!(
+                fast_extra_ops.lock().unwrap().is_empty(),
+                "fast lane must not receive books gap unsubscribe/subscribe: {:?}",
+                fast_extra_ops.lock().unwrap()
+            );
+
+            let ops = deep_ops.lock().unwrap();
             assert_eq!(ops.len(), 3, "{ops:?}");
             assert_eq!(ops[1]["op"], "unsubscribe");
             assert_eq!(
@@ -898,6 +1085,13 @@ fn books_sequence_gap_emits_unseed_marker_and_resubscribes_books() {
                         changes: vec![],
                     },
                     ArchivedBookRow {
+                        event_type: "Trade".to_string(),
+                        source_sequence: None,
+                        bids: vec![],
+                        asks: vec![],
+                        changes: vec![],
+                    },
+                    ArchivedBookRow {
                         event_type: "Snapshot".to_string(),
                         source_sequence: Some(125),
                         bids: vec![(100.5, 1.0)],
@@ -922,71 +1116,76 @@ fn three_consecutive_sequence_gaps_exit_the_recorder() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let now_ms = chrono::Utc::now().timestamp_millis();
 
-    let ws_url = runtime.block_on(interactive_okx_socket(move |mut ws| {
-        Box::pin(async move {
-            let _sub = recv_client_json(&mut ws).await;
-            for i in 0..3_i64 {
-                let base = 100 * (i + 1);
-                ws.send(Message::Text(
-                    json!({
-                        "arg": {"channel": "books", "instId": "BTC-USDT"},
-                        "action": "snapshot",
-                        "data": [{
-                            "bids": [["100.0", "2.0", "0", "1"]],
-                            "asks": [["101.0", "3.0", "0", "1"]],
-                            "ts": (now_ms + i * 100).to_string(),
-                            "seqId": base,
-                            "prevSeqId": -1
-                        }]
-                    })
-                    .to_string()
-                    .into(),
-                ))
-                .await
-                .unwrap();
-                ws.send(Message::Text(
-                    json!({
-                        "arg": {"channel": "books", "instId": "BTC-USDT"},
-                        "action": "update",
-                        "data": [{
-                            "bids": [["100.0", "3.0", "0", "1"]],
-                            "asks": [],
-                            "ts": (now_ms + i * 100 + 50).to_string(),
-                            "seqId": base + 10,
-                            "prevSeqId": base + 5
-                        }]
-                    })
-                    .to_string()
-                    .into(),
-                ))
-                .await
-                .unwrap();
-                if i < 2 {
-                    // Stray in-flight books update while unseeded must not reset consecutive_gaps.
-                    ws.send(Message::Text(
-                        json!({
-                            "arg": {"channel": "books", "instId": "BTC-USDT"},
-                            "action": "update",
-                            "data": [{
-                                "bids": [["100.0", "4.0", "0", "1"]],
-                                "asks": [],
-                                "ts": (now_ms + i * 100 + 60).to_string(),
-                                "seqId": base + 11,
-                                "prevSeqId": base + 10
-                            }]
-                        })
-                        .to_string()
-                        .into(),
-                    ))
-                    .await
-                    .unwrap();
-                    let _unsub = recv_client_json(&mut ws).await;
-                    let _resub = recv_client_json(&mut ws).await;
+    let ws_url = runtime.block_on(interactive_okx_split_socket(
+        move |mut fast_ws, _fast_sub, mut deep_ws, _deep_sub| {
+            Box::pin(async move {
+                for i in 0..3_i64 {
+                    let base = 100 * (i + 1);
+                    deep_ws
+                        .send(Message::Text(
+                            json!({
+                                "arg": {"channel": "books", "instId": "BTC-USDT"},
+                                "action": "snapshot",
+                                "data": [{
+                                    "bids": [["100.0", "2.0", "0", "1"]],
+                                    "asks": [["101.0", "3.0", "0", "1"]],
+                                    "ts": (now_ms + i * 100).to_string(),
+                                    "seqId": base,
+                                    "prevSeqId": -1
+                                }]
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    deep_ws
+                        .send(Message::Text(
+                            json!({
+                                "arg": {"channel": "books", "instId": "BTC-USDT"},
+                                "action": "update",
+                                "data": [{
+                                    "bids": [["100.0", "3.0", "0", "1"]],
+                                    "asks": [],
+                                    "ts": (now_ms + i * 100 + 50).to_string(),
+                                    "seqId": base + 10,
+                                    "prevSeqId": base + 5
+                                }]
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    if i < 2 {
+                        // Stray in-flight books update while unseeded must not reset consecutive_gaps.
+                        deep_ws
+                            .send(Message::Text(
+                                json!({
+                                    "arg": {"channel": "books", "instId": "BTC-USDT"},
+                                    "action": "update",
+                                    "data": [{
+                                        "bids": [["100.0", "4.0", "0", "1"]],
+                                        "asks": [],
+                                        "ts": (now_ms + i * 100 + 60).to_string(),
+                                        "seqId": base + 11,
+                                        "prevSeqId": base + 10
+                                    }]
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        let _unsub = recv_client_json(&mut deep_ws).await;
+                        let _resub = recv_client_json(&mut deep_ws).await;
+                    }
                 }
-            }
-            while ws.next().await.is_some() {}
-        })
-    }));
+                while deep_ws.next().await.is_some() {}
+                while fast_ws.next().await.is_some() {}
+            })
+        },
+    ));
 
     with_okx(
         &runtime,
@@ -1383,6 +1582,206 @@ fn vip_incremental_channel_sequence_gap_unseeds_and_resubscribes() {
                     },
                 ]
             );
+        },
+    );
+}
+
+#[test]
+fn non_deep_book_channels_open_single_connection() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for channel in ["books5", "bbo-tbt"] {
+        let socket = runtime.block_on(scripted_socket(1, Vec::new()));
+        with_okx_vars(
+            &runtime,
+            "okx_single_lane",
+            &["BTC-USDT"],
+            &socket.url,
+            Some("spot"),
+            &[("OKX_BOOK_CHANNEL", Some(channel))],
+            |_| {
+                run_until_done(&runtime, run_from_env).expect_err("closed");
+                assert_eq!(
+                    socket.connections.load(Ordering::SeqCst),
+                    1,
+                    "{channel} must not open a deep connection"
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn closing_either_fast_or_deep_lane_ends_the_recorder_with_monotonic_timestamps() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    for close_fast in [true, false] {
+        let ws_url = runtime.block_on(interactive_okx_split_socket(
+            move |mut fast_ws, _fast_sub, mut deep_ws, _deep_sub| {
+                Box::pin(async move {
+                    deep_ws
+                        .send(Message::Text(
+                            json!({
+                                "arg": {"channel": "books", "instId": "BTC-USDT"},
+                                "action": "snapshot",
+                                "data": [{
+                                    "bids": [["100.0", "2.0", "0", "1"]],
+                                    "asks": [["101.0", "3.0", "0", "1"]],
+                                    "ts": now_ms.to_string(),
+                                    "seqId": 100,
+                                    "prevSeqId": -1
+                                }]
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    fast_ws
+                        .send(Message::Text(
+                            json!({
+                                "arg": {"channel": "trades", "instId": "BTC-USDT"},
+                                "data": [{
+                                    "instId": "BTC-USDT",
+                                    "tradeId": "1",
+                                    "px": "100.5",
+                                    "sz": "1.0",
+                                    "side": "buy",
+                                    "ts": (now_ms + 5).to_string()
+                                }]
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    if close_fast {
+                        fast_ws.send(Message::Close(None)).await.unwrap();
+                        while fast_ws.next().await.is_some() {}
+                    } else {
+                        deep_ws.send(Message::Close(None)).await.unwrap();
+                        while deep_ws.next().await.is_some() {}
+                    }
+                })
+            },
+        ));
+
+        with_okx(
+            &runtime,
+            if close_fast {
+                "okx_close_fast"
+            } else {
+                "okx_close_deep"
+            },
+            &["BTC-USDT"],
+            &ws_url,
+            Some("spot"),
+            |root| {
+                let err = run_until_done(&runtime, run_from_env).expect_err("closed");
+                let expected_lane = if close_fast { "(fast)" } else { "(deep)" };
+                assert!(
+                    format!("{err:#}").contains(expected_lane),
+                    "expected lane label {expected_lane} in error: {err:#}"
+                );
+                let files = segment_files(&root.join("market_data/okx/spot/events/BTC-USDT"));
+                assert_eq!(files.len(), 1, "{files:?}");
+                let reader = apache_avro::Reader::new(fs_file(&files[0])).unwrap();
+                let timestamps: Vec<i64> = reader
+                    .map(|row| match row.unwrap() {
+                        apache_avro::types::Value::Record(fields) => fields
+                            .into_iter()
+                            .find(|(n, _)| n == "receivedTimestampNs")
+                            .and_then(|(_, v)| match v {
+                                apache_avro::types::Value::Long(ts) => Some(ts),
+                                _ => None,
+                            })
+                            .unwrap(),
+                        other => panic!("expected record, got {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(timestamps.len(), 2, "snapshot + trade");
+                assert!(
+                    timestamps[0] <= timestamps[1],
+                    "receivedTimestampNs must be monotonic across lanes: {timestamps:?}"
+                );
+            },
+        );
+    }
+}
+
+#[test]
+fn hot_reload_subscribes_new_market_on_both_fast_and_deep_lanes() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    #[derive(Default)]
+    struct VecSink(Vec<JsonValue>);
+
+    impl Sink<Message> for VecSink {
+        type Error = WsError;
+        fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+            Poll::Ready(Ok(()))
+        }
+        fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), WsError> {
+            if let Message::Text(text) = item {
+                self.0.push(serde_json::from_str(&text).unwrap());
+            }
+            Ok(())
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    with_okx(
+        &runtime,
+        "okx_hot_reload_split",
+        &["BTC-USDT"],
+        "ws://unused",
+        Some("spot"),
+        |root| {
+            let schema = Box::leak(Box::new(
+                Schema::parse_str(include_str!("../schemas/okx_market_event.avsc")).unwrap(),
+            ));
+            let initial = runtime.block_on(Config::from_env()).unwrap();
+            let mut apps = CategoryApp::from_config(initial, schema).unwrap();
+            assert_eq!(apps.len(), 1);
+            let mut app = apps.pop().unwrap();
+
+            // Add DOGE-USDT to recorded instruments and hot-reload.
+            crate::test_env::write_recorded_instruments(
+                root,
+                &entries(&["BTC-USDT", "DOGE-USDT"]),
+            );
+            let updated = runtime.block_on(Config::from_env()).unwrap();
+            let mut fast_sink = VecSink::default();
+            let mut deep_sink = VecSink::default();
+            runtime
+                .block_on(app.refresh_config(&mut fast_sink, Some(&mut deep_sink), updated))
+                .unwrap();
+
+            assert!(app.markets.contains_key("DOGE-USDT"));
+            assert_eq!(fast_sink.0.len(), 1, "{:?}", fast_sink.0);
+            assert_eq!(fast_sink.0[0]["op"], "subscribe");
+            assert_eq!(
+                fast_sink.0[0]["args"],
+                json!([
+                    {"channel": "bbo-tbt", "instId": "DOGE-USDT"},
+                    {"channel": "trades", "instId": "DOGE-USDT"}
+                ])
+            );
+            assert_eq!(deep_sink.0.len(), 1, "{:?}", deep_sink.0);
+            assert_eq!(deep_sink.0[0]["op"], "subscribe");
+            assert_eq!(
+                deep_sink.0[0]["args"],
+                json!([{"channel": "books", "instId": "DOGE-USDT"}])
+            );
+            app.close_writers().unwrap();
         },
     );
 }

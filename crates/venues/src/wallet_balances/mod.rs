@@ -7,6 +7,7 @@ mod hyperliquid;
 mod lighter;
 mod okx;
 
+use crate::atlas::balances::{check_atlas_owner, read_atlas_balances};
 use crate::evm::{
     EvmError,
     hex::parse_address,
@@ -56,6 +57,12 @@ pub enum BalanceSource {
         base: String,
         quote: String,
         creds: crate::kraken::KrakenCredentials,
+    },
+    /// The owner is the account address.
+    Atlas {
+        api_url: String,
+        market_id: u64,
+        instrument: String,
     },
     /// The owner is the account index.
     Lighter {
@@ -107,6 +114,8 @@ pub enum BalanceSource {
     },
     /// Polymarket CLOB account (authenticated via L2 HMAC-SHA256).
     Polymarket(crate::polymarket::PolymarketBalanceParams),
+    /// QFEX perpetual account (authenticated via HMAC-SHA256 headers).
+    Qfex(crate::qfex::QfexBalanceParams),
 }
 
 /// Reads use a separate client and a bounded timeout.
@@ -136,11 +145,13 @@ impl BalanceReader {
                     return Err(EvmError::new("OKX account label empty"));
                 }
             }
+            BalanceSource::Atlas { .. } => check_atlas_owner(&owner)?,
             BalanceSource::Binance { .. } | BalanceSource::Bybit { .. } => {}
             BalanceSource::Extended(_)
             | BalanceSource::Coinbase { .. }
-            | BalanceSource::Travix { .. }
-            | BalanceSource::Polymarket(_) => {
+            | BalanceSource::Polymarket(_)
+            | BalanceSource::Qfex(_)
+            | BalanceSource::Travix { .. } => {
                 if owner.trim().is_empty() {
                     return Err(EvmError::new("account identifier is empty"));
                 }
@@ -165,6 +176,9 @@ impl BalanceReader {
             }
             BalanceSource::Polymarket(params) => {
                 crate::polymarket::read_polymarket_wallet_balances(params).map_err(EvmError::new)
+            }
+            BalanceSource::Qfex(params) => {
+                crate::qfex::rest::read_wallet_balances_blocking(params)
             }
             BalanceSource::HelloTrade { api_url, native_id } => {
                 hellotrade::read_hellotrade_balances(api_url, &self.owner, native_id)
@@ -205,6 +219,11 @@ impl BalanceReader {
                 instrument,
                 private_key_hex,
             ),
+            BalanceSource::Atlas {
+                api_url,
+                market_id,
+                instrument,
+            } => read_atlas_balances(api_url, &self.owner, *market_id, instrument),
             BalanceSource::Lighter {
                 rest_url,
                 market_index,

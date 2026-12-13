@@ -37,7 +37,11 @@ from .serde import (
     unregister_signal_type,
 )
 from .signal import JsonObject, Signal
-from .trade import TradeAttrImpulse, TradePacketAccumulatorImpulse
+from .trade import (
+    AggressorTradeImpulse,
+    TradeAttrImpulse,
+    TradePacketAccumulatorImpulse,
+)
 
 __all__ = [
     "Accumulator",
@@ -66,6 +70,7 @@ __all__ = [
     "SIGNAL_MODULES_ENV",
     "Signal",
     "TimeClock",
+    "AggressorTradeImpulse",
     "TradeAttrImpulse",
     "TradePacketAccumulatorImpulse",
     "TreeEnsemble",

@@ -69,12 +69,12 @@ pub(crate) fn apply_packet_to_sampling(
 ) {
     #[cfg(feature = "profiling")]
     let packet_start = signal_sampling.profile.enabled().then(Instant::now);
-    let mut cycles = Vec::with_capacity(2);
+    let mut cycles = std::mem::take(&mut signal_sampling.cycles_buf);
     // The BBO each cycle left, read as the cycle is made: a later step of the
     // same update can change the book again.
-    let mut cycle_bbos = Vec::with_capacity(2);
+    let mut cycle_bbos = std::mem::take(&mut signal_sampling.cycle_bbos_buf);
     for update in packet.into_updates() {
-        cycles.clear();
+        market_data.recycle_cycles(&mut cycles);
         cycle_bbos.clear();
         #[cfg(feature = "profiling")]
         let market_data_start = signal_sampling.profile.enabled().then(Instant::now);
@@ -102,6 +102,10 @@ pub(crate) fn apply_packet_to_sampling(
                 .record(sampling_start.elapsed());
         }
     }
+    market_data.recycle_cycles(&mut cycles);
+    cycle_bbos.clear();
+    signal_sampling.cycles_buf = cycles;
+    signal_sampling.cycle_bbos_buf = cycle_bbos;
     #[cfg(feature = "profiling")]
     if let Some(packet_start) = packet_start {
         signal_sampling
@@ -136,9 +140,11 @@ pub(crate) fn run_before_end_of_packet_sampling(
     market_data: &mut MarketDataEngine,
     signal_sampling: &mut SignalSamplingProcess,
 ) {
+    let mut notifications = std::mem::take(&mut signal_sampling.notifications_buf);
+    notifications.clear();
     #[cfg(feature = "profiling")]
     let before_start = signal_sampling.profile.enabled().then(Instant::now);
-    let notifications = market_data.on_before_end_of_packet();
+    market_data.on_before_end_of_packet_into(&mut notifications);
     #[cfg(feature = "profiling")]
     if let Some(before_start) = before_start {
         signal_sampling
@@ -157,15 +163,19 @@ pub(crate) fn run_before_end_of_packet_sampling(
             .sampling_before_end_packet
             .record(sampling_before_start.elapsed());
     }
+    notifications.clear();
+    signal_sampling.notifications_buf = notifications;
 }
 
 pub(crate) fn run_after_packet_sampling(
     market_data: &mut MarketDataEngine,
     signal_sampling: &mut SignalSamplingProcess,
 ) {
+    let mut notifications = std::mem::take(&mut signal_sampling.notifications_buf);
+    notifications.clear();
     #[cfg(feature = "profiling")]
     let after_start = signal_sampling.profile.enabled().then(Instant::now);
-    let notifications = market_data.on_after_packet();
+    market_data.on_after_packet_into(&mut notifications);
     #[cfg(feature = "profiling")]
     if let Some(after_start) = after_start {
         signal_sampling
@@ -184,6 +194,8 @@ pub(crate) fn run_after_packet_sampling(
             .sampling_after_packet
             .record(sampling_after_start.elapsed());
     }
+    notifications.clear();
+    signal_sampling.notifications_buf = notifications;
 }
 
 pub(crate) fn run_after_packet_sampling_with_notifications(
@@ -193,7 +205,7 @@ pub(crate) fn run_after_packet_sampling_with_notifications(
 ) {
     #[cfg(feature = "profiling")]
     let after_start = signal_sampling.profile.enabled().then(Instant::now);
-    notifications.extend(market_data.on_after_packet());
+    market_data.on_after_packet_into(&mut notifications);
     #[cfg(feature = "profiling")]
     if let Some(after_start) = after_start {
         signal_sampling
@@ -252,6 +264,10 @@ pub(crate) struct SignalSamplingProcess {
     // Lookahead instances use absolute row indices even after the queue drains.
     first_row_index: usize,
     csv_header_written: bool,
+    cycles_buf: Vec<MarketDataEngineCycle>,
+    cycle_bbos_buf: Vec<SampleBbo>,
+    notifications_buf: Vec<SignalNotification>,
+    sampler_fired_buf: Vec<bool>,
     #[cfg(feature = "profiling")]
     pub(crate) profile: SignalSamplingProfile,
 }
@@ -417,6 +433,7 @@ impl SignalSamplingProcess {
         }
         columns.extend(lookaheads.iter().map(|lookahead| lookahead.id.clone()));
 
+        let sampler_count = samplers.len();
         Ok(Self {
             start_ns,
             end_ns,
@@ -448,6 +465,10 @@ impl SignalSamplingProcess {
             rows: VecDeque::new(),
             first_row_index: 0,
             csv_header_written: false,
+            cycles_buf: Vec::with_capacity(2),
+            cycle_bbos_buf: Vec::with_capacity(2),
+            notifications_buf: Vec::new(),
+            sampler_fired_buf: vec![false; sampler_count],
             #[cfg(feature = "profiling")]
             profile: SignalSamplingProfile::default(),
         })
@@ -526,31 +547,38 @@ impl SignalSamplingProcess {
             return;
         }
 
-        let mut sampler_fired = vec![false; self.samplers.len()];
+        self.sampler_fired_buf.fill(false);
+        let mut any_fired = false;
         #[cfg(feature = "profiling")]
         let sampler_start = self.profile.enabled().then(Instant::now);
         for (cycle, bbo) in cycles.iter().zip(cycle_bbos) {
-            for (fired, sampler) in sampler_fired.iter_mut().zip(&mut self.samplers) {
-                *fired |= sampler.on_market_data_cycle(cycle, bbo);
+            for (fired, sampler) in self.sampler_fired_buf.iter_mut().zip(&mut self.samplers) {
+                let did_fire = sampler.on_market_data_cycle(cycle, bbo);
+                *fired |= did_fire;
+                any_fired |= did_fire;
             }
         }
         #[cfg(feature = "profiling")]
         if let Some(sampler_start) = sampler_start {
             self.profile.sampler_cycle.record(sampler_start.elapsed());
         }
-        if sampler_fired.iter().any(|fired| *fired) {
+        if any_fired {
+            let sampler_fired = self.sampler_fired_buf.clone();
             self.append_row(timestamp_ns, sampler_fired, engine);
         }
     }
 
     pub(crate) fn on_end_of_packet(&mut self, timestamp_ns: Timestamp, engine: &MarketDataEngine) {
-        let mut sampler_fired = vec![false; self.samplers.len()];
+        let mut sampler_fired = std::mem::take(&mut self.sampler_fired_buf);
+        sampler_fired.fill(false);
         self.update_end_of_packet_samplers(&mut sampler_fired, engine);
-        if timestamp_ns < self.start_ns || timestamp_ns >= self.end_ns {
-            return;
-        }
-        if sampler_fired.iter().any(|fired| *fired) {
-            self.append_row(timestamp_ns, sampler_fired, engine);
+        let should_append = timestamp_ns >= self.start_ns
+            && timestamp_ns < self.end_ns
+            && sampler_fired.iter().any(|fired| *fired);
+        let row_fired = should_append.then(|| sampler_fired.clone());
+        self.sampler_fired_buf = sampler_fired;
+        if let Some(row_fired) = row_fired {
+            self.append_row(timestamp_ns, row_fired, engine);
         }
     }
 

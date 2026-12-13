@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 /// their recent recordings show a steady delay that grows in bursts.
 ///
 /// Not the others:
+/// - **ATLAS:** stamps frames with its own time, not yet checked against
+///   multi-hour recordings.
 /// - **Binance spot:** its 20-level partial book carries no venue time.
 /// - **CDC:** deferred until multi-hour recordings characterize clock stability.
 /// - **Coinbase:** its book's venue time is a steady delay before receipt,
@@ -41,6 +43,10 @@ use std::collections::BTreeMap;
 /// - **Pyth Pro:** a price feed, not a venue to trade on; its venue time is
 ///   when publishers last moved the price, which lags its tick time by the
 ///   whole carry-forward while a market is closed.
+/// - **QFEX:** `level2` snapshots are pulsed every 500 ms with ~45 ms higher
+///   publish latency than real-time `trade` prints, so trades can arrive before
+///   an L2 snapshot carrying an earlier venue timestamp; deferred until
+///   multi-hour recordings characterize clock stability.
 /// - **Travix:** `v1_orderbook` snapshots and deltas carry no venue timestamp
 ///   (only `v1_trades` carries a `timestamp`), so receive time is the only
 ///   common clock across book and trades.
@@ -56,7 +62,10 @@ pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
             .as_str()
             .split_once('.')
             .is_some_and(|(_, symbol)| is_perp_symbol(symbol)),
+        // ATLAS stamps frames with its own time, not yet checked against
+        // recorded fills.
         SourceExchange::AftermathPerps
+        | SourceExchange::Atlas
         | SourceExchange::Cdc
         | SourceExchange::Coinbase
         | SourceExchange::Extended
@@ -68,6 +77,7 @@ pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
         | SourceExchange::Kuru2
         | SourceExchange::Perpl
         | SourceExchange::Polymarket
+        | SourceExchange::Qfex
         | SourceExchange::Crystal
         | SourceExchange::Univ3
         | SourceExchange::Univ4

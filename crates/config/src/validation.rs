@@ -105,6 +105,7 @@ impl Default for ValidationRegistry {
             "ExternalScalar",
             "TradeAttrImpulse",
             "TradePacketAccumulatorImpulse",
+            "AggressorTradeImpulse",
             "MarketDataCounter",
             "Now",
             "TreeEnsemble",
@@ -1072,7 +1073,7 @@ fn validate_separate_signing_keys(
             format!(
                 "{} all sign with {name}, and their nonces would collide; give each venue \
                  that sends its own transactions (Perpl, Crystal, Kuru2 direct, Univ3, Univ4) or trades \
-                 HelloTrade, Hyperliquid, Kraken, Lighter, Extended, Coinbase, Travix, or Polymarket its own key. A Kuru2 venue through Relay may share \
+                 HelloTrade, Hyperliquid, Kraken, Lighter, Atlas, Extended, Coinbase, Travix, or Polymarket its own key. A Kuru2 venue through Relay may share \
                  one",
                 paths.join(", ")
             ),
@@ -1170,9 +1171,10 @@ fn validate_separate_signing_keys(
         },
         errors,
     );
+    crate::venues::qfex::validate_qfex_multi_venue(venues, listed_venues, errors);
 }
 
-fn validate_distinct_api_key_envs<'a>(
+pub(crate) fn validate_distinct_api_key_envs<'a>(
     venues: &'a [VenueConfig],
     listed_venues: bool,
     field: &str,
@@ -1222,6 +1224,7 @@ pub(crate) fn validate_venue(venue: &VenueConfig, errors: &mut Vec<ValidationErr
             crate::venues::hyperliquid::validate_hyperliquid_venue(config, errors)
         }
         VenueConfig::Kraken(config) => crate::venues::kraken::validate_kraken_venue(config, errors),
+        VenueConfig::Atlas(config) => crate::atlas::validate_atlas_venue(config, errors),
         VenueConfig::Extended(config) => {
             crate::venues::extended::validate_extended_venue(config, errors)
         }
@@ -1237,6 +1240,7 @@ pub(crate) fn validate_venue(venue: &VenueConfig, errors: &mut Vec<ValidationErr
             crate::venues::binance::validate_binance_venue(config, errors)
         }
         VenueConfig::Bybit(config) => crate::venues::bybit::validate_bybit_venue(config, errors),
+        VenueConfig::Qfex(config) => crate::venues::qfex::validate_qfex_venue(config, errors),
         VenueConfig::Travix(config) => {
             crate::venues::travix::validate_travix_venue(config, errors)
         }

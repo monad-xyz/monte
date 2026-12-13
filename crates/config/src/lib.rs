@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 pub mod aftermath_perps;
 mod actor_config;
+mod atlas;
 mod component_config;
 mod iteration_validation;
 mod price_collar;
@@ -20,6 +21,7 @@ pub use aftermath_perps::{
 pub use actor_config::{
     ActorConfig, ActorFields, AggressorConfig, IterationConfig, PriceChangeMode, QuoterConfig,
 };
+pub use atlas::AtlasVenueConfig;
 pub use component_config::{
     FeedConfig, GlobalPositionProjectorConfig, LookaheadConfig, PnlMonitorParams, SamplerConfig,
     SignalConfig,
@@ -202,6 +204,8 @@ pub use key_use::KeyUse;
 #[derive(Clone, Debug, PartialEq)]
 pub enum VenueConfig {
     AftermathPerps(AftermathPerpsVenueConfig),
+    /// An ATLAS perp, traded with an instruction key bound to the account.
+    Atlas(AtlasVenueConfig),
     /// Kuru's second-generation spot protocol. Besides the market, it takes
     /// `order_entry` (`relay`, the default, or `direct`) and `account_id`, the
     /// AccountCore account to trade: required for `relay`; for `direct` it
@@ -218,6 +222,7 @@ pub enum VenueConfig {
     Perpl(PerplVenueConfig),
     Binance(BinanceVenueConfig),
     Bybit(BybitVenueConfig),
+    Qfex(QfexVenueConfig),
     Travix(TravixVenueConfig),
     Polymarket(PolymarketVenueConfig),
     Univ3(Univ3VenueConfig),
@@ -243,6 +248,7 @@ impl<'de> Deserialize<'de> for VenueConfig {
         let body = Value::Object(object.clone());
         match venue_type {
             "AftermathPerps" => serde_json::from_value(body).map(Self::AftermathPerps),
+            "Atlas" => serde_json::from_value(body).map(Self::Atlas),
             "Kuru2" => serde_json::from_value(body).map(Self::Kuru2),
             "Crystal" => serde_json::from_value(body).map(Self::Crystal),
             "Extended" => serde_json::from_value(body).map(Self::Extended),
@@ -255,6 +261,7 @@ impl<'de> Deserialize<'de> for VenueConfig {
             "Perpl" => serde_json::from_value(body).map(Self::Perpl),
             "Binance" => serde_json::from_value(body).map(Self::Binance),
             "Bybit" => serde_json::from_value(body).map(Self::Bybit),
+            "Qfex" => serde_json::from_value(body).map(Self::Qfex),
             "Travix" => serde_json::from_value(body).map(Self::Travix),
             "Polymarket" => serde_json::from_value(body).map(Self::Polymarket),
             "Univ3" => serde_json::from_value(body).map(Self::Univ3),
@@ -306,6 +313,7 @@ impl VenueConfig {
     pub fn venue_type(&self) -> &'static str {
         match self {
             Self::AftermathPerps(_) => "AftermathPerps",
+            Self::Atlas(_) => "Atlas",
             Self::Kuru2(_) => "Kuru2",
             Self::Crystal(_) => "Crystal",
             Self::Extended(_) => "Extended",
@@ -318,6 +326,7 @@ impl VenueConfig {
             Self::Perpl(_) => "Perpl",
             Self::Binance(_) => "Binance",
             Self::Bybit(_) => "Bybit",
+            Self::Qfex(_) => "Qfex",
             Self::Travix(_) => "Travix",
             Self::Polymarket(_) => "Polymarket",
             Self::Univ3(_) => "Univ3",
@@ -328,6 +337,7 @@ impl VenueConfig {
     pub fn instrument(&self) -> Option<&InstrumentId> {
         match self {
             Self::AftermathPerps(config) => config.instrument.as_ref(),
+            Self::Atlas(config) => config.instrument.as_ref(),
             Self::Kuru2(config) => config.instrument.as_ref(),
             Self::Crystal(config) => config.instrument.as_ref(),
             Self::Extended(config) => config.instrument.as_ref(),
@@ -340,6 +350,7 @@ impl VenueConfig {
             Self::Perpl(config) => config.instrument.as_ref(),
             Self::Binance(config) => config.instrument.as_ref(),
             Self::Bybit(config) => config.instrument.as_ref(),
+            Self::Qfex(config) => config.instrument.as_ref(),
             Self::Travix(config) => config.instrument.as_ref(),
             Self::Polymarket(config) => config.instrument.as_ref(),
             Self::Univ3(config) => config.instrument.as_ref(),
@@ -366,11 +377,13 @@ impl VenueConfig {
             Self::Univ3(venue) => venue.target_base_quantity,
             Self::Univ4(venue) => venue.target_base_quantity,
             Self::AftermathPerps(_)
+            | Self::Atlas(_)
             | Self::Bybit(_)
             | Self::HelloTrade(_)
             | Self::Hyperliquid(_)
             | Self::Lighter(_)
             | Self::Perpl(_)
+            | Self::Qfex(_)
             | Self::Travix(_) => None,
         }
     }
@@ -385,11 +398,13 @@ impl VenueConfig {
     }
 
     /// Whether the venue signs with `private_key_env` (`STRATEGY_PRIVATE_KEY`):
-    /// a Perpl venue whose orders are forwarded, or an OKX, Binance, or Bybit
-    /// venue (which sign with API keys and secrets), holds none.
+    /// a Perpl venue whose orders are forwarded, or an OKX, Binance, Bybit, or
+    /// QFEX venue (which sign with API keys and secrets), holds none.
     pub fn signs_with_key(&self) -> bool {
-        !matches!(self, Self::Okx(_) | Self::Binance(_) | Self::Bybit(_))
-            && !matches!(self, Self::Perpl(config) if config.forwarded())
+        !matches!(
+            self,
+            Self::Okx(_) | Self::Binance(_) | Self::Bybit(_) | Self::Qfex(_)
+        ) && !matches!(self, Self::Perpl(config) if config.forwarded())
     }
 
     /// How the venue uses its signing key; see [`KeyUse`].
@@ -403,6 +418,7 @@ impl VenueConfig {
                 KeyUse::AccountNonce
             }
             Self::AftermathPerps(_)
+            | Self::Atlas(_)
             | Self::Extended(_)
             | Self::HelloTrade(_)
             | Self::Hyperliquid(_)
@@ -412,8 +428,9 @@ impl VenueConfig {
             | Self::Binance(_)
             | Self::Bybit(_)
             | Self::Coinbase(_)
-            | Self::Travix(_)
-            | Self::Polymarket(_) => KeyUse::Unshared,
+            | Self::Polymarket(_)
+            | Self::Qfex(_)
+            | Self::Travix(_) => KeyUse::Unshared,
         }
     }
 
@@ -421,6 +438,7 @@ impl VenueConfig {
     pub fn configured_private_key_env(&self) -> Option<&str> {
         match self {
             Self::AftermathPerps(config) => config.private_key_env.as_deref(),
+            Self::Atlas(config) => config.private_key_env.as_deref(),
             Self::Kuru2(config) => config.private_key_env.as_deref(),
             Self::Crystal(config) => config.private_key_env.as_deref(),
             Self::Extended(config) => config.private_key_env.as_deref(),
@@ -428,7 +446,7 @@ impl VenueConfig {
             Self::Hyperliquid(config) => config.private_key_env.as_deref(),
             Self::Kraken(config) => config.private_key_env.as_deref(),
             Self::Lighter(config) => config.private_key_env.as_deref(),
-            Self::Okx(_) | Self::Binance(_) | Self::Bybit(_) => None,
+            Self::Okx(_) | Self::Binance(_) | Self::Bybit(_) | Self::Qfex(_) => None,
             Self::Coinbase(config) => config.private_key_env.as_deref(),
             Self::Perpl(config) => config.private_key_env.as_deref(),
             Self::Travix(config) => config.private_key_env.as_deref(),
@@ -441,6 +459,7 @@ impl VenueConfig {
     pub fn tick_size(&self) -> Option<f64> {
         match self {
             Self::AftermathPerps(config) => config.tick_size,
+            Self::Atlas(config) => config.tick_size,
             Self::Kuru2(config) => config.tick_size,
             Self::Crystal(config) => config.tick_size,
             Self::Extended(config) => config.tick_size,
@@ -453,6 +472,7 @@ impl VenueConfig {
             Self::Perpl(config) => config.tick_size,
             Self::Binance(config) => config.tick_size,
             Self::Bybit(config) => config.tick_size,
+            Self::Qfex(config) => config.tick_size,
             Self::Travix(config) => config.tick_size,
             Self::Polymarket(config) => config.tick_size,
             Self::Univ3(config) => config.tick_size,
@@ -463,6 +483,13 @@ impl VenueConfig {
     pub fn as_kuru2(&self) -> Option<&KuruVenueConfig> {
         match self {
             Self::Kuru2(config) => Some(config),
+            _ => None,
+        }
+    }
+
+    pub fn as_atlas(&self) -> Option<&AtlasVenueConfig> {
+        match self {
+            Self::Atlas(config) => Some(config),
             _ => None,
         }
     }
@@ -547,6 +574,13 @@ impl VenueConfig {
     pub fn as_bybit(&self) -> Option<&BybitVenueConfig> {
         match self {
             Self::Bybit(config) => Some(config),
+            _ => None,
+        }
+    }
+
+    pub fn as_qfex(&self) -> Option<&QfexVenueConfig> {
+        match self {
+            Self::Qfex(config) => Some(config),
             _ => None,
         }
     }
