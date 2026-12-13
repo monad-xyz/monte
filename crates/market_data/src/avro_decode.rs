@@ -134,7 +134,9 @@ pub(crate) fn read_all<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
 /// and the 16-byte sync marker so empty or half-written segments return `Err`,
 /// matching `apache_avro::Reader::new`'s readability check.
 pub(crate) fn read_header_metadata(path: &Path, target_key: &str) -> Result<Option<Vec<u8>>> {
-    use std::io::{BufReader, Read};
+    use std::io::{BufRead, BufReader, Read};
+
+    const MAX_HEADER_BYTES: u64 = 16 * 1024 * 1024;
 
     fn read_varint<R: Read>(reader: &mut R) -> Result<i64> {
         let mut raw = 0u64;
@@ -157,19 +159,34 @@ pub(crate) fn read_header_metadata(path: &Path, target_key: &str) -> Result<Opti
         usize::try_from(n).map_err(|_| anyhow!("negative Avro length {n}"))
     }
 
-    fn skip_exact<R: Read>(reader: &mut R, mut remaining: usize) -> Result<()> {
-        let mut scratch = [0u8; 1024];
+    fn skip_exact<R: BufRead>(reader: &mut R, mut remaining: usize) -> Result<()> {
         while remaining > 0 {
-            let chunk = remaining.min(scratch.len());
-            reader.read_exact(&mut scratch[..chunk])?;
-            remaining -= chunk;
+            let buf = reader.fill_buf()?;
+            ensure!(!buf.is_empty(), "unexpected EOF in Avro header");
+            let n = remaining.min(buf.len());
+            reader.consume(n);
+            remaining -= n;
         }
         Ok(())
     }
 
+    fn read_exact_vec<R: BufRead>(reader: &mut R, len: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(len.min(8 * 1024));
+        let mut remaining = len;
+        while remaining > 0 {
+            let buf = reader.fill_buf()?;
+            ensure!(!buf.is_empty(), "unexpected EOF in Avro header");
+            let n = remaining.min(buf.len());
+            out.extend_from_slice(&buf[..n]);
+            reader.consume(n);
+            remaining -= n;
+        }
+        Ok(out)
+    }
+
     let file =
         std::fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    let mut reader = BufReader::with_capacity(8 * 1024, file);
+    let mut reader = BufReader::with_capacity(8 * 1024, file.take(MAX_HEADER_BYTES));
     let mut magic = [0u8; 4];
     reader.read_exact(&mut magic)?;
     ensure!(&magic == MAGIC, "not an Avro object container file");
@@ -195,6 +212,12 @@ pub(crate) fn read_header_metadata(path: &Path, target_key: &str) -> Result<Opti
         };
         for _ in 0..count {
             let key_len = read_len(&mut reader)?;
+            if key_len != b"avro.schema".len() && key_len != target.len() {
+                skip_exact(&mut reader, key_len)?;
+                let val_len = read_len(&mut reader)?;
+                skip_exact(&mut reader, val_len)?;
+                continue;
+            }
             key_buf.resize(key_len, 0);
             reader.read_exact(&mut key_buf)?;
             let val_len = read_len(&mut reader)?;
@@ -202,9 +225,7 @@ pub(crate) fn read_header_metadata(path: &Path, target_key: &str) -> Result<Opti
                 has_schema = true;
             }
             if key_buf.as_slice() == target {
-                let mut val = vec![0u8; val_len];
-                reader.read_exact(&mut val)?;
-                found = Some(val);
+                found = Some(read_exact_vec(&mut reader, val_len)?);
             } else {
                 skip_exact(&mut reader, val_len)?;
             }

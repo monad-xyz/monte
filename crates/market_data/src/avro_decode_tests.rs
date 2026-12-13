@@ -489,8 +489,38 @@ fn read_header_metadata_reads_key_and_rejects_incomplete_headers() {
     fs::write(&bad_magic, b"not an avro file at all").unwrap();
     assert!(read_header_metadata(&bad_magic, "market_definition").is_err());
 
-    // Truncated header (missing sync marker).
+    // Truncated header (mid-map and missing last byte of sync marker).
     let truncated = temp_path("header_meta_truncated");
     fs::write(&truncated, &full_bytes[..20]).unwrap();
     assert!(read_header_metadata(&truncated, "market_definition").is_err());
+
+    let mut header_only_writer = Writer::with_codec(&schema, Vec::new(), Codec::Null);
+    header_only_writer
+        .add_user_metadata("market_definition".to_owned(), r#"{"instrument":"TEST"}"#)
+        .unwrap();
+    let header_only = header_only_writer.into_inner().unwrap();
+    let truncated_sync = temp_path("header_meta_truncated_sync");
+    fs::write(&truncated_sync, &header_only[..header_only.len() - 1]).unwrap();
+    assert!(read_header_metadata(&truncated_sync, "market_definition").is_err());
+
+    // Corrupt varint declaring i64::MAX key length (must return Err, not OOM).
+    // Zigzag(i64::MAX) = u64::MAX - 1 = 0xff..fe -> varint [0xfe, 0xff x 8, 0x01].
+    let huge_varint: [u8; 10] = [0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+    let corrupt_key_len = temp_path("header_meta_corrupt_key_len");
+    let mut bytes = Vec::from(*b"Obj\x01");
+    bytes.push(0x02); // zigzag(1) = 2 (1 map entry)
+    bytes.extend_from_slice(&huge_varint);
+    fs::write(&corrupt_key_len, &bytes).unwrap();
+    assert!(read_header_metadata(&corrupt_key_len, "market_definition").is_err());
+
+    // Corrupt varint declaring i64::MAX value length for matching key (must return Err, not OOM).
+    let corrupt_val_len = temp_path("header_meta_corrupt_val_len");
+    let mut bytes = Vec::from(*b"Obj\x01");
+    bytes.push(0x02); // 1 map entry
+    let key = b"market_definition";
+    bytes.push((key.len() << 1) as u8);
+    bytes.extend_from_slice(key);
+    bytes.extend_from_slice(&huge_varint);
+    fs::write(&corrupt_val_len, &bytes).unwrap();
+    assert!(read_header_metadata(&corrupt_val_len, "market_definition").is_err());
 }
