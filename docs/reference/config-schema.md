@@ -118,6 +118,66 @@ must not contain `strategy` or `strategy_path`.
 | `caps_book_depth` | Boolean overriding `SourceExchange::caps_book_depth` (whether `max_book_depth_bps` trimming applies to this instrument). |
 | `stale_age_seconds` | Finite positive number of seconds (at most `86400`) overriding the live arriving-data staleness limit (`30` s by default). Recovery requires arriving data younger than `min(2 s, stale_age_seconds / 2)`. When `max_feed_silence_seconds` does not explicitly set this instrument, its silence timeout also derives from `stale_age_seconds` (`stale_age_seconds` off-chain, `60 s + stale_age_seconds` on-chain); an explicit `max_feed_silence_seconds` entry takes precedence. |
 
+Example `runtime.json` combining three common `feed_overrides` patterns:
+
+```json
+{
+  "strategy_id": "Strategy:btc_example",
+  "venue": {
+    "type": "Binance",
+    "instrument": "BINANCE.BTCUSDTP",
+    "tick_size": 0.1,
+    "symbol": "BTCUSDT",
+    "leverage": 5
+  },
+  "max_feed_silence_seconds": {
+    "OKX.BTCUSDTP": 10.0
+  },
+  "feed_overrides": {
+    "BINANCE.BTCUSDTP": {
+      "channel": "bbo",
+      "seeding_mode": "immediate",
+      "trades_lead_the_book": false,
+      "caps_book_depth": false,
+      "stale_age_seconds": 2.0
+    },
+    "BINANCE.BTCUSDT": {
+      "subject": "custom.gateway.btcusdt.bbo",
+      "seeding_mode": "immediate",
+      "stale_age_seconds": 1.0
+    },
+    "OKX.BTCUSDTP": {
+      "stale_age_seconds": 1.0
+    }
+  }
+}
+```
+
+- **Custom channel override (`BINANCE.BTCUSDTP`):** subscribes to an
+  external publisher on `md.binance.btcusdtp.bbo`, seeds immediately on the
+  first book update or non-empty book snapshot, disables trade-to-book
+  adjustment and book-depth capping, and marks arriving data stale after `2.0` s
+  (recovering under `1.0` s; silence timeout also derives to `2.0` s). Monte's
+  native Binance recorder already arbitrates `@bookTicker` / Spot SBE
+  `@bestBidAsk` onto the `.default` channel; see
+  [Binance Market Data](../venues/market-data/binance.md).
+- **External gateway on a custom subject (`BINANCE.BTCUSDT`):** subscribes
+  directly to `custom.gateway.btcusdt.bbo`, seeds immediately, and tightens
+  arriving-data staleness and derived silence limits to `1.0` s (recovering
+  under `0.5` s).
+- **Decoupled staleness and silence (`OKX.BTCUSDTP`):** enforces a `1.0` s
+  arriving-data staleness limit (`stale_age_seconds`) while allowing up to
+  `10.0` s between envelopes via an explicit `max_feed_silence_seconds` entry.
+
+**Out-of-order off-chain packet guard:** within a publisher session on an
+off-chain feed, `monte_bot` drops packets whose timestamp is strictly older than
+the highest packet timestamp already seen in that session before mutating the
+book (logging a power-of-two rate-limited warning). Synthetic 1-minute recorder
+book images and distinct updates sharing the latest timestamp remain preserved,
+and a new `publisher_session_id` resets the session watermark. See
+[Per-Feed Overrides And Custom Feeds](../operations/live-strategies.md#per-feed-overrides-and-custom-feeds)
+for subject-resolution rules and validation commands.
+
 Every venue type also takes `private_key_env`, the environment variable its
 signing key is read from (default `STRATEGY_PRIVATE_KEY`), except `Okx`,
 `Based`, `Binance`, `Bybit`, and `Qfex`,
