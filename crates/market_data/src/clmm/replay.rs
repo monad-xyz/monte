@@ -197,5 +197,7 @@ pub(crate) fn load_pool_packets<P: ClmmProtocol>(
         end_ns,
         require_end_coverage,
         continuation,
+        #[cfg(feature = "profiling")]
+        None,
     )
 }

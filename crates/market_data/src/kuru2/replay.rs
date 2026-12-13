@@ -131,7 +131,7 @@ impl Kuru2HistoricalSource {
         end_ns: Timestamp,
         require_end_coverage: bool,
         continuation: Option<&mut ReplayContinuation>,
-        #[cfg(feature = "profiling")] _profile: Option<&mut HistoricalReplayProfile>,
+        #[cfg(feature = "profiling")] profile: Option<&mut HistoricalReplayProfile>,
     ) -> Result<Vec<MarketDataPacket>> {
         let market = self.market(root, instrument)?;
         let venue = Kuru2Replay {
@@ -146,6 +146,8 @@ impl Kuru2HistoricalSource {
             end_ns,
             require_end_coverage,
             continuation,
+            #[cfg(feature = "profiling")]
+            profile,
         )
     }
 }
