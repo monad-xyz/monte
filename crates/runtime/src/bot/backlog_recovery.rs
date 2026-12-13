@@ -181,6 +181,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
             .collect();
         for instrument in incremental_ready {
             self.feed_sequences.feeds.remove(&instrument);
+            self.feed_silence.reset_packet_watermark(&instrument);
             self.runner
                 .engine
                 .market_data

@@ -812,6 +812,13 @@ fn combined_feed_policy_overrides(
                     .iter()
                     .map(|actor| actor.instrument().clone()),
             );
+            case_instruments.extend(case.strategy.signals.iter().filter_map(|signal| {
+                signal
+                    .params
+                    .get("instrument")
+                    .and_then(serde_json::Value::as_str)
+                    .map(InstrumentId::from)
+            }));
             case_instruments.extend(case.strategy.feed_settings.keys().cloned());
         }
         let overrides = feed_policy_overrides_from_settings(&case.strategy.feed_settings);
@@ -1085,12 +1092,26 @@ mod tests {
         );
 
         // Conflicting policies on a shared instrument are rejected clearly.
-        let err = combined_feed_policy_overrides(&[c1, default_omitted], &instruments)
+        let err = combined_feed_policy_overrides(&[c1.clone(), default_omitted], &instruments)
             .unwrap_err()
             .to_string();
         assert!(err.contains("BINANCE.BTCUSDT"), "{err}");
         assert!(err.contains("case_a"), "{err}");
         assert!(err.contains("omitted"), "{err}");
+
+        // A case referencing BINANCE.BTCUSDT only through strategy.signals also conflicts.
+        let mut signal_only = make_case("signal_only", &["KURU2.MONUSDC"], json!({}));
+        signal_only.strategy.signals.push(monte_config::SignalConfig {
+            id: Some("Midpoint:btc_mid".into()),
+            signal_type: Some("Midpoint".to_owned()),
+            params: serde_json::from_value(json!({"instrument": "BINANCE.BTCUSDT"})).unwrap(),
+        });
+        let err = combined_feed_policy_overrides(&[c1, signal_only], &instruments)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("BINANCE.BTCUSDT"), "{err}");
+        assert!(err.contains("case_a"), "{err}");
+        assert!(err.contains("signal_only"), "{err}");
     }
 
     #[test]

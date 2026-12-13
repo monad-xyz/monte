@@ -794,6 +794,11 @@ impl Feed {
     }
 
     fn apply_book_update_untrimmed(&mut self, update: &BookUpdate) {
+        self.apply_book_update_untrimmed_no_seed(update);
+        self.maybe_seed_after_level_updates();
+    }
+
+    fn apply_book_update_untrimmed_no_seed(&mut self, update: &BookUpdate) {
         self.record_level_update(update);
         match update.side {
             Side::Buy => {
@@ -805,7 +810,6 @@ impl Feed {
                     .set_level(update.price, update.qty_after, update.curve);
             }
         }
-        self.maybe_seed_after_level_updates();
     }
 
     /// What a level update does to the feed besides changing its level.
@@ -849,7 +853,7 @@ impl Feed {
         let listed = level_batch::listed_orders(&update.updates);
         for level_update in &update.updates {
             match listed[level_batch::side_index(level_update.side)] {
-                ListedOrder::Unordered => self.apply_book_update_untrimmed(level_update),
+                ListedOrder::Unordered => self.apply_book_update_untrimmed_no_seed(level_update),
                 _ => self.record_level_update(level_update),
             }
         }
@@ -2644,6 +2648,24 @@ mod tests {
         assert!(!feed.is_valid());
         feed.apply_book_update(&BookUpdate::new(1, Side::Buy, 100.0, 0.0, 1.0));
         assert!(feed.is_valid());
+    }
+
+    #[test]
+    fn immediate_seeding_unordered_batch_netting_to_empty_stays_invalid() {
+        let mut feed = Feed::new("BINANCE.BTCUSDT")
+            .with_level_updates_seed(true)
+            .with_level_updates_to_seed(1);
+        let batch = MultiLevelBookUpdate::new(
+            1,
+            vec![
+                BookUpdate::new(1, Side::Buy, 100.0, 0.0, 5.0),
+                BookUpdate::new(1, Side::Buy, 102.0, 0.0, 0.0),
+                BookUpdate::new(1, Side::Buy, 100.0, 5.0, 0.0),
+            ],
+        );
+        feed.apply_multi_level_book_update(&batch);
+        assert!(!feed.has_book_data());
+        assert!(!feed.is_valid());
     }
 
     #[test]
