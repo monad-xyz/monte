@@ -159,9 +159,6 @@ impl OnchainReplay for AftermathPerpsReplay {
     }
 }
 
-/// Only the fields replay and [`PerpsBook`]/[`normalize`] read; all other
-/// archived columns are skipped directly by the Avro decoder without
-/// allocating.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ArchivedOrderEvent {
@@ -174,11 +171,25 @@ struct ArchivedOrderEvent {
     order_id: u128,
     account_id: i64,
     taker_account_id: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_str")]
+    client_order_id: Option<u64>,
     size_raw: i64,
     remaining_size_raw: Option<i64>,
     canceled_size_raw: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_opt_ifixed")]
     maker_fees: Option<IFixed>,
+    #[serde(default, deserialize_with = "deserialize_opt_ifixed")]
+    pnl: Option<IFixed>,
+    #[serde(default, deserialize_with = "deserialize_opt_ifixed")]
+    mark_price: Option<IFixed>,
+    #[serde(default, deserialize_with = "deserialize_opt_ifixed")]
+    integrator_fee_paid_usd: Option<IFixed>,
+    cancelation_reason: Option<i32>,
+    reduce_only: Option<bool>,
+    expiration_timestamp_ms: Option<i64>,
+    integrator_id: Option<i64>,
+    integrator_fee_rate: Option<i64>,
+    book_price_raw: Option<i64>,
     checkpoint: i64,
     event_index: i64,
     event_sub_index: i64,
@@ -219,6 +230,45 @@ fn deserialize_u128_str<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_str(U128StrVisitor)
 }
 
+fn deserialize_opt_u64_str<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error> {
+    struct OptU64StrVisitor;
+    struct U64StrVisitor;
+
+    impl Visitor<'_> for U64StrVisitor {
+        type Value = u64;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a decimal u64 string")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            v.parse::<u64>()
+                .map_err(|_| E::custom(format!("invalid clientOrderId {v:?}")))
+        }
+    }
+
+    impl<'de> Visitor<'de> for OptU64StrVisitor {
+        type Value = Option<u64>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("optional decimal u64 string")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> std::result::Result<Self::Value, D2::Error> {
+            deserializer.deserialize_str(U64StrVisitor).map(Some)
+        }
+    }
+
+    deserializer.deserialize_option(OptU64StrVisitor)
+}
+
 fn deserialize_opt_ifixed<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<IFixed>, D::Error> {
@@ -236,7 +286,7 @@ fn deserialize_opt_ifixed<'de, D: serde::Deserializer<'de>>(
         ) -> std::result::Result<Self::Value, E> {
             let arr: [u8; 32] = v
                 .try_into()
-                .map_err(|_| E::custom(format!("makerFees expected 32 bytes, got {}", v.len())))?;
+                .map_err(|_| E::custom(format!("IFixed expected 32 bytes, got {}", v.len())))?;
             Ok(IFixed(arr))
         }
     }
@@ -298,29 +348,48 @@ fn to_replay_event(row: ArchivedOrderEvent, config: &MarketConfig) -> Result<Rep
     let timestamp_u64 = non_negative_u64(row.timestamp_ns, "timestampNs")?;
     let account_id = non_negative_u64(row.account_id, "accountId")?;
     let size_raw = non_negative_u64(row.size_raw, "sizeRaw")?;
+    let book_price = row
+        .book_price_raw
+        .map(|v| non_negative_u64(v, "bookPriceRaw"))
+        .transpose()?;
+    let integrator_id = row
+        .integrator_id
+        .map(|v| u32::try_from(v).with_context(|| format!("invalid integratorId {v}")))
+        .transpose()?;
 
     let payload = match row.event_type {
         ArchivedEventType::Posted => ReplayPayload::Posted(PostedOrder {
             market: config.market_id,
             account_id,
             order_id: row.order_id,
-            client_order_id: None,
+            client_order_id: row.client_order_id,
             order_size: size_raw,
-            reduce_only: false,
-            expiration_timestamp_ms: None,
-            integrator_id: None,
-            integrator_fee_rate: 0,
-            mark_price: IFixed([0u8; 32]),
-            book_price: None,
+            reduce_only: row.reduce_only.unwrap_or(false),
+            expiration_timestamp_ms: row
+                .expiration_timestamp_ms
+                .map(|v| non_negative_u64(v, "expirationTimestampMs"))
+                .transpose()?,
+            integrator_id,
+            integrator_fee_rate: row
+                .integrator_fee_rate
+                .map(|v| u32::try_from(v).with_context(|| format!("invalid integratorFeeRate {v}")))
+                .transpose()?
+                .unwrap_or(0),
+            mark_price: row.mark_price.unwrap_or(IFixed([0u8; 32])),
+            book_price,
         }),
         ArchivedEventType::Canceled => ReplayPayload::Canceled(CanceledOrder {
             market: config.market_id,
             account_id,
             size: size_raw,
             order_id: row.order_id,
-            client_order_id: None,
-            cancelation_reason: 0,
-            book_price: None,
+            client_order_id: row.client_order_id,
+            cancelation_reason: row
+                .cancelation_reason
+                .map(|v| u8::try_from(v).with_context(|| format!("invalid cancelationReason {v}")))
+                .transpose()?
+                .unwrap_or(0),
+            book_price,
         }),
         ArchivedEventType::FilledMaker => {
             let taker_account_id = non_negative_u64(
@@ -338,21 +407,25 @@ fn to_replay_event(row: ArchivedOrderEvent, config: &MarketConfig) -> Result<Rep
                     .context("FilledMakerOrder row missing canceledSizeRaw")?,
                 "canceledSizeRaw",
             )?;
+            let cancelation_reason = row
+                .cancelation_reason
+                .map(|v| u8::try_from(v).with_context(|| format!("invalid cancelationReason {v}")))
+                .transpose()?;
             ReplayPayload::FilledMaker(FilledMakerOrder {
                 market: config.market_id,
                 maker_account_id: account_id,
                 taker_account_id,
                 order_id: row.order_id,
-                client_order_id: None,
+                client_order_id: row.client_order_id,
                 filled_size: size_raw,
                 remaining_size,
                 canceled_size,
-                cancelation_reason: None,
-                pnl: IFixed([0u8; 32]),
+                cancelation_reason,
+                pnl: row.pnl.unwrap_or(IFixed([0u8; 32])),
                 maker_fees: row.maker_fees.unwrap_or(IFixed([0u8; 32])),
-                mark_price: IFixed([0u8; 32]),
-                integrator_id: None,
-                integrator_fee_paid_usd: IFixed([0u8; 32]),
+                mark_price: row.mark_price.unwrap_or(IFixed([0u8; 32])),
+                integrator_id,
+                integrator_fee_paid_usd: row.integrator_fee_paid_usd.unwrap_or(IFixed([0u8; 32])),
             })
         }
     };
