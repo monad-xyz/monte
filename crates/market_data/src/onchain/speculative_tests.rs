@@ -632,3 +632,19 @@ async fn an_explicit_abandonment_resyncs_an_applied_proposal_and_drops_pending_o
         "winning proposal applied once and confirmed on finalize"
     );
 }
+
+#[tokio::test]
+async fn on_proposed_and_give_up_compare_hashes_case_insensitively() {
+    let mut harness = Harness::new("case_insensitive_pending", chain(&[(101, 1)])).await;
+    let lower = "0x0000000000000000000000000000000000000000000000000000000000000abc";
+    let upper = "0x0000000000000000000000000000000000000000000000000000000000000ABC";
+    harness.propose(101, lower, &canonical_hash(100));
+    harness.propose(101, upper, &canonical_hash(100));
+    let mut next = harness.speculator.next_fetch().expect("pending proposal");
+    next.hash = upper.to_owned();
+    harness.speculator.give_up(&next);
+    assert!(
+        harness.speculator.next_fetch().is_none(),
+        "duplicate mixed-case proposal must be deduplicated and removed by give_up"
+    );
+}

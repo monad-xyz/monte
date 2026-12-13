@@ -283,6 +283,18 @@ fn resolve_timestamp_ns(
     Ok(ns)
 }
 
+fn validate_hex_bytes(value: &str, bytes: usize, label: &str) -> Result<()> {
+    let hex = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .ok_or_else(|| anyhow!("{label} must be 0x-prefixed hex, got {value:?}"))?;
+    ensure!(
+        hex.len() == bytes * 2 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{label} must be a {bytes}-byte 0x-prefixed hex string, got {value:?}"
+    );
+    Ok(())
+}
+
 fn validate_logs(block_number: u64, block_hash: &str, logs: &mut [RpcLog]) -> Result<()> {
     let mut seen_positions = HashSet::with_capacity(logs.len());
     for (idx, log) in logs.iter_mut().enumerate() {
@@ -301,11 +313,18 @@ fn validate_logs(block_number: u64, block_hash: &str, logs: &mut [RpcLog]) -> Re
         })?;
         let log_idx = parse_hex_u64(&log.log_index)
             .with_context(|| format!("log[{idx}] has invalid logIndex {:?}", log.log_index))?;
-        ensure!(
-            seen_positions.insert((tx_idx, log_idx)),
-            "log[{idx}] has duplicate (transactionIndex, logIndex) ({tx_idx}, {log_idx}) \
-             in block {block_number}"
-        );
+        if log.removed != Some(true) {
+            ensure!(
+                seen_positions.insert((tx_idx, log_idx)),
+                "log[{idx}] has duplicate (transactionIndex, logIndex) ({tx_idx}, {log_idx}) in block {block_number}"
+            );
+        }
+        if let Some(addr) = log.address.as_deref() {
+            validate_hex_bytes(addr, 20, &format!("log[{idx}].address"))?;
+        }
+        for (t_idx, topic) in log.topics.iter().enumerate() {
+            validate_hex_bytes(topic, 32, &format!("log[{idx}].topics[{t_idx}]"))?;
+        }
         match &log.block_hash {
             Some(hash) => ensure!(
                 hash.eq_ignore_ascii_case(block_hash),
@@ -334,8 +353,7 @@ pub(crate) fn parse_wire_frame(line: &str) -> Result<ChainEvent> {
                 && version != SCHEMA_VERSION
             {
                 bail!(
-                    "unsupported chain event stream schema_version {version} \
-                     (expected {SCHEMA_VERSION})"
+                    "unsupported chain event stream schema_version {version} (expected {SCHEMA_VERSION})"
                 );
             }
             return Err(error).context("invalid chain event stream JSON frame");
@@ -354,14 +372,8 @@ pub(crate) fn parse_wire_frame(line: &str) -> Result<ChainEvent> {
             logs_complete,
         } => {
             ensure_schema_version(schema_version)?;
-            ensure!(
-                !block_hash.trim().is_empty(),
-                "ProposedBlock block_hash must not be empty"
-            );
-            ensure!(
-                !parent_hash.trim().is_empty(),
-                "ProposedBlock parent_hash must not be empty"
-            );
+            validate_hex_bytes(&block_hash, 32, "ProposedBlock block_hash")?;
+            validate_hex_bytes(&parent_hash, 32, "ProposedBlock parent_hash")?;
             let timestamp_ns = resolve_timestamp_ns(timestamp_ns, timestamp_sec, true)
                 .context("invalid ProposedBlock timestamp")?;
             validate_logs(block_number.0, &block_hash, &mut logs)
@@ -389,14 +401,8 @@ pub(crate) fn parse_wire_frame(line: &str) -> Result<ChainEvent> {
             logs_complete,
         } => {
             ensure_schema_version(schema_version)?;
-            ensure!(
-                !block_hash.trim().is_empty(),
-                "FinalizedBlock block_hash must not be empty"
-            );
-            ensure!(
-                !parent_hash.trim().is_empty(),
-                "FinalizedBlock parent_hash must not be empty"
-            );
+            validate_hex_bytes(&block_hash, 32, "FinalizedBlock block_hash")?;
+            validate_hex_bytes(&parent_hash, 32, "FinalizedBlock parent_hash")?;
             let timestamp_ns = resolve_timestamp_ns(timestamp_ns, timestamp_sec, true)
                 .context("invalid FinalizedBlock timestamp")?;
             validate_logs(block_number.0, &block_hash, &mut logs)
@@ -418,10 +424,7 @@ pub(crate) fn parse_wire_frame(line: &str) -> Result<ChainEvent> {
             block_hash,
         } => {
             ensure_schema_version(schema_version)?;
-            ensure!(
-                !block_hash.trim().is_empty(),
-                "AbandonedBlock block_hash must not be empty"
-            );
+            validate_hex_bytes(&block_hash, 32, "AbandonedBlock block_hash")?;
             Ok(ChainEvent::AbandonedBlock {
                 block_number: block_number.0,
                 block_hash,
@@ -495,22 +498,40 @@ pub(crate) struct ChainEventStream<R = Transport> {
     read_timeout: Duration,
 }
 
+const DEFAULT_EVENT_STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl ChainEventStream<Transport> {
-    /// Connect to a TCP or Unix socket chain event producer.
+    /// Connect to a TCP or Unix socket chain event producer with the default
+    /// connect timeout.
     pub(crate) async fn connect(endpoint: &EventStreamEndpoint) -> Result<Self> {
+        Self::connect_with_timeout(endpoint, DEFAULT_EVENT_STREAM_CONNECT_TIMEOUT).await
+    }
+
+    pub(crate) async fn connect_with_timeout(
+        endpoint: &EventStreamEndpoint,
+        timeout: Duration,
+    ) -> Result<Self> {
         let label = endpoint.to_string();
         let transport = match endpoint {
             EventStreamEndpoint::Tcp(addr) => {
-                let stream = TcpStream::connect(addr).await.with_context(|| {
-                    format!("failed to connect to chain event stream at {label}")
-                })?;
+                let stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
+                    .await
+                    .map_err(|_| {
+                        anyhow!("timed out after {timeout:?} connecting to chain event stream at {label}")
+                    })?
+                    .with_context(|| {
+                        format!("failed to connect to chain event stream at {label}")
+                    })?;
                 let _ = stream.set_nodelay(true);
                 Transport::Tcp(stream)
             }
             #[cfg(unix)]
             EventStreamEndpoint::Unix(path) => {
-                let stream = tokio::net::UnixStream::connect(path)
+                let stream = tokio::time::timeout(timeout, tokio::net::UnixStream::connect(path))
                     .await
+                    .map_err(|_| {
+                        anyhow!("timed out after {timeout:?} connecting to chain event stream at {label}")
+                    })?
                     .with_context(|| {
                         format!("failed to connect to chain event stream at {label}")
                     })?;
@@ -918,6 +939,20 @@ where
                 }
                 if block.number > engine.next_block() {
                     let gap_end = block.number - 1;
+                    let parent = fallback.block(gap_end).await.with_context(|| {
+                        format!(
+                            "failed to verify parent block {gap_end} before gap-fill for finalized block {}",
+                            block.number
+                        )
+                    })?;
+                    ensure!(
+                        parent_hash.eq_ignore_ascii_case(&parent.hash),
+                        "finalized block {} parent_hash mismatch on chain event stream: stream sent parent {}, expected canonical block {} hash {}",
+                        block.number,
+                        parent_hash,
+                        parent.number,
+                        parent.hash
+                    );
                     let mut tee = Tee::new(sink, speculator.base());
                     engine
                         .record_to(&push_source, settings, &mut tee, gap_end)
@@ -932,8 +967,7 @@ where
                 debug_assert_eq!(last.number + 1, block.number);
                 ensure!(
                     parent_hash.eq_ignore_ascii_case(&last.hash),
-                    "finalized block {} parent_hash mismatch on chain event stream: \
-                     stream sent parent {}, expected canonical block {} hash {}",
+                    "finalized block {} parent_hash mismatch on chain event stream: stream sent parent {}, expected canonical block {} hash {}",
                     block.number,
                     parent_hash,
                     last.number,

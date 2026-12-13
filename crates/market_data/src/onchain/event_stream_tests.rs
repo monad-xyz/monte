@@ -581,12 +581,13 @@ fn wire_parsing_handles_all_variants_hex_quantities_and_timestamp_sec() {
         other => panic!("unexpected event: {other:?}"),
     }
 
+    let abandoned_hash = canonical_hash(0xab);
     let abandoned = parse_wire_frame(
         &json!({
             "schema_version": 1,
             "type": "AbandonedBlock",
             "block_number": 103,
-            "block_hash": "0xabandoned",
+            "block_hash": abandoned_hash,
         })
         .to_string(),
     )
@@ -597,7 +598,7 @@ fn wire_parsing_handles_all_variants_hex_quantities_and_timestamp_sec() {
             block_hash,
         } => {
             assert_eq!(block_number, 103);
-            assert_eq!(block_hash, "0xabandoned");
+            assert_eq!(block_hash, abandoned_hash);
         }
         other => panic!("unexpected event: {other:?}"),
     }
@@ -617,47 +618,102 @@ fn wire_parsing_handles_all_variants_hex_quantities_and_timestamp_sec() {
         }
         other => panic!("unexpected event: {other:?}"),
     }
+
+    // A removed: true log sharing (transactionIndex, logIndex) with a live log is accepted
+    // by validate_logs and dropped by filter_logs.
+    let with_removed_dup = parse_wire_frame(
+        &json!({
+            "schema_version": 1,
+            "type": "FinalizedBlock",
+            "block_number": 101,
+            "block_hash": canonical_hash(101),
+            "parent_hash": canonical_hash(100),
+            "timestamp_ns": block_ts_ns(101),
+            "logs": [
+                rpc_log_json(101, None, MARKET_A_ADDR, &[TRADE_TOPIC], 0, 1, Some(true)),
+                rpc_log_json(101, None, MARKET_A_ADDR, &[TRADE_TOPIC], 0, 1, Some(false)),
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    match with_removed_dup {
+        ChainEvent::FinalizedBlock { logs, .. } => assert_eq!(logs.len(), 2),
+        other => panic!("unexpected event: {other:?}"),
+    }
 }
 
 #[test]
 fn wire_parsing_rejects_bad_schema_versions_timestamps_and_inconsistent_logs() {
-    let cases: &[(&str, &str)] = &[
-        ("", "empty"),
-        ("{not json", "invalid chain event stream JSON"),
+    let h1 = canonical_hash(1);
+    let h0 = canonical_hash(0);
+    let cases: Vec<(String, &str)> = vec![
+        ("".to_owned(), "empty"),
+        ("{not json".to_owned(), "invalid chain event stream JSON"),
         (
-            r#"{"schema_version":2,"type":"Heartbeat","timestamp_ns":1}"#,
+            r#"{"schema_version":2,"type":"Heartbeat","timestamp_ns":1}"#.to_owned(),
             "schema_version 2",
         ),
         (
-            r#"{"schema_version":99,"type":"FutureVariant","timestamp_ns":1}"#,
+            r#"{"schema_version":99,"type":"FutureVariant","timestamp_ns":1}"#.to_owned(),
             "schema_version 99",
         ),
         (
-            r#"{"schema_version":1,"type":"FinalizedBlock","block_number":10,"block_hash":"0x1","parent_hash":"0x0","logs":[]}"#,
+            format!(r#"{{"schema_version":1,"type":"FinalizedBlock","block_number":10,"block_hash":"{h1}","parent_hash":"{h0}","logs":[]}}"#),
             "missing timestamp_ns",
         ),
         (
-            r#"{"schema_version":1,"type":"FinalizedBlock","block_number":10,"block_hash":"0x1","parent_hash":"0x0","timestamp_ns":0,"logs":[]}"#,
+            format!(r#"{{"schema_version":1,"type":"FinalizedBlock","block_number":10,"block_hash":"{h1}","parent_hash":"{h0}","timestamp_ns":0,"logs":[]}}"#),
             "must be positive",
         ),
         (
-            r#"{"schema_version":1,"type":"FinalizedBlock","block_number":10,"block_hash":"0x1","parent_hash":"0x0","timestamp_ns":1700000001000000000,"timestamp_sec":1700000000,"logs":[]}"#,
+            format!(r#"{{"schema_version":1,"type":"FinalizedBlock","block_number":10,"block_hash":"{h1}","parent_hash":"{h0}","timestamp_ns":1700000001000000000,"timestamp_sec":1700000000,"logs":[]}}"#),
             "disagrees with timestamp_sec",
         ),
         (
-            r#"{"schema_version":1,"type":"ProposedBlock","block_number":10,"block_hash":"","parent_hash":"0x0","timestamp_ns":1,"logs":[]}"#,
-            "block_hash must not be empty",
+            format!(r#"{{"schema_version":1,"type":"ProposedBlock","block_number":10,"block_hash":"","parent_hash":"{h0}","timestamp_ns":1,"logs":[]}}"#),
+            "block_hash must be 0x-prefixed hex",
         ),
         (
-            r#"{"schema_version":1,"type":"ProposedBlock","block_number":10,"block_hash":"0x1","parent_hash":"","timestamp_ns":1,"logs":[]}"#,
-            "parent_hash must not be empty",
+            format!(r#"{{"schema_version":1,"type":"ProposedBlock","block_number":10,"block_hash":"{h1}","parent_hash":"","timestamp_ns":1,"logs":[]}}"#),
+            "parent_hash must be 0x-prefixed hex",
         ),
         (
-            r#"{"schema_version":1,"type":"FinalizedBlock","block_number":10,"block_hash":"0x1","parent_hash":"0x0","timestamp_ns":1}"#,
+            format!(r#"{{"schema_version":1,"type":"ProposedBlock","block_number":10,"block_hash":"0x1234","parent_hash":"{h0}","timestamp_ns":1,"logs":[]}}"#),
+            "32-byte 0x-prefixed hex",
+        ),
+        (
+            format!(r#"{{"schema_version":1,"type":"FinalizedBlock","block_number":10,"block_hash":"{h1}","parent_hash":"{h0}","timestamp_ns":1}}"#),
             "invalid chain event stream JSON",
         ),
+        (
+            json!({
+                "schema_version": 1,
+                "type": "FinalizedBlock",
+                "block_number": 101,
+                "block_hash": canonical_hash(101),
+                "parent_hash": canonical_hash(100),
+                "timestamp_ns": block_ts_ns(101),
+                "logs": [rpc_log_json(101, None, &MARKET_A_ADDR[2..], &[TRADE_TOPIC], 0, 1, None)],
+            })
+            .to_string(),
+            "log[0].address must be 0x-prefixed hex",
+        ),
+        (
+            json!({
+                "schema_version": 1,
+                "type": "FinalizedBlock",
+                "block_number": 101,
+                "block_hash": canonical_hash(101),
+                "parent_hash": canonical_hash(100),
+                "timestamp_ns": block_ts_ns(101),
+                "logs": [rpc_log_json(101, None, MARKET_A_ADDR, &["0x1234"], 0, 1, None)],
+            })
+            .to_string(),
+            "log[0].topics[0] must be a 32-byte 0x-prefixed hex",
+        ),
     ];
-    for (input, expected) in cases {
+    for (input, expected) in &cases {
         let error = parse_wire_frame(input).unwrap_err();
         let message = format!("{error:#}");
         assert!(
@@ -1068,6 +1124,12 @@ async fn tcp_end_to_end_push_stream_skips_rpc_handles_abandoned_reorg_and_fills_
         vec![(103, 103)],
         "only the skipped gap block should hit fallback logs()"
     );
+    assert!(
+        !fallback.block_calls.borrow().is_empty()
+            && fallback.block_calls.borrow().iter().all(|&h| h == 103),
+        "only gap block 103 should hit fallback block(), got {:?}",
+        *fallback.block_calls.borrow()
+    );
     assert_eq!(
         *fallback.prefetch_calls.borrow(),
         vec![(103, 103)],
@@ -1201,7 +1263,7 @@ async fn competing_finalized_block_without_abandoned_frame_resyncs_proposed_chan
             "schema_version": 1,
             "type": "ProposedBlock",
             "block_number": 101,
-            "block_hash": "0xreorged000000000000000000000000000000000000000000000000000000101",
+            "block_hash": "0xdeed000000000000000000000000000000000000000000000000000000000101",
             "parent_hash": canonical_hash(100),
             "timestamp_ns": block_ts_ns(101),
             "logs": [rpc_log_json(101, None, MARKET_B_ADDR, &[TRADE_TOPIC], 0, 1, None)],
@@ -1402,7 +1464,7 @@ async fn out_of_order_proposals_apply_in_order_and_finalized_hash_mismatch_fails
             "schema_version": 1,
             "type": "FinalizedBlock",
             "block_number": 101,
-            "block_hash": "0xconflict00000000000000000000000000000000000000000000000000000101",
+            "block_hash": "0xdead000000000000000000000000000000000000000000000000000000000101",
             "parent_hash": canonical_hash(100),
             "timestamp_ns": block_ts_ns(101),
             "logs": [],
@@ -1528,7 +1590,10 @@ fn run_wires_event_stream_url_end_to_end_with_rpc_catchup() {
             run_result = runtime.block_on(run(FilteredVenue::new(), rpc, &config, "test-writer"));
         },
     );
-    runtime.block_on(server).unwrap();
+    runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), server).await })
+        .expect("event stream test server timed out")
+        .unwrap();
 
     let err = run_result.unwrap_err();
     assert!(format!("{err:#}").contains("EOF"), "{err:#}");
@@ -1661,18 +1726,19 @@ async fn finalized_gap_recovers_missing_heights_then_rejects_bad_parent_hash() {
         format!("{err:#}").contains("parent_hash mismatch"),
         "expected parent_hash mismatch error, got: {err:#}"
     );
-    // Missing block 101 was recovered via fallback RPC, while 102 was rejected before recording.
-    assert_eq!(engine.last_block().number, 101);
-    assert_eq!(engine.last_block().hash, canonical_hash(101));
-    assert_eq!(engine.next_block(), 102);
-    assert_eq!(*fallback.logs_calls.borrow(), vec![(101, 101)]);
-    assert_eq!(*fallback.prefetch_calls.borrow(), vec![(101, 101)]);
+    // Pre-validating parent_hash against block 101 fails fast BEFORE recording gap block 101
+    // or publishing any live updates.
+    assert_eq!(engine.last_block().number, START);
+    assert_eq!(engine.last_block().hash, canonical_hash(START));
+    assert_eq!(engine.next_block(), 101);
+    assert_eq!(*fallback.block_calls.borrow(), vec![101]);
+    assert!(fallback.logs_calls.borrow().is_empty());
+    assert!(fallback.prefetch_calls.borrow().is_empty());
     assert_eq!(
         finalized_sink.take(),
         vec![
             "snapshot MARKET_A count=0",
             "snapshot MARKET_B count=0",
-            "trade MARKET_B log=7 count=1",
         ]
     );
     assert_eq!(
@@ -1680,7 +1746,6 @@ async fn finalized_gap_recovers_missing_heights_then_rejects_bad_parent_hash() {
         vec![
             "snapshot MARKET_A count=0",
             "snapshot MARKET_B count=0",
-            "trade MARKET_B log=7 count=1",
         ]
     );
 }

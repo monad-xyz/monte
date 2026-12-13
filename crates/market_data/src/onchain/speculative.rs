@@ -212,7 +212,10 @@ impl<V: OnchainVenue, S: LiveSink> Speculator<V, S> {
             return;
         }
         let competing = self.pending.entry(block.number).or_default();
-        if !competing.iter().any(|seen| seen.hash == block.hash) {
+        if !competing
+            .iter()
+            .any(|seen| seen.hash.eq_ignore_ascii_case(&block.hash))
+        {
             competing.push(block);
         }
         while self.pending.len() > PENDING_HEIGHTS {
@@ -239,7 +242,10 @@ impl<V: OnchainVenue, S: LiveSink> Speculator<V, S> {
     /// Its receipts never arrived in time: the finalized path supplies it.
     pub(crate) fn give_up(&mut self, block: &ProposedBlock) {
         if let Some(competing) = self.pending.get_mut(&block.number) {
-            competing.retain(|seen| seen.hash != block.hash);
+            competing.retain(|seen| !seen.hash.eq_ignore_ascii_case(&block.hash));
+            if competing.is_empty() {
+                self.pending.remove(&block.number);
+            }
         }
     }
 
