@@ -592,7 +592,7 @@ pub struct MarketDataEngine {
     /// What each level venue's feed keeps, from the strategy's feed configs.
     /// An instrument absent here takes `DEFAULT_MAX_BOOK_DEPTH_BPS`.
     max_book_depth_bps: BTreeMap<InstrumentId, Option<f64>>,
-    /// Per-instrument feed policy overrides from `runtime.json`.
+    /// Per-instrument feed policy overrides from `feed_settings` and/or `runtime.json`.
     pub(crate) feed_policy_overrides: BTreeMap<InstrumentId, FeedPolicyOverride>,
     /// This process's clock for the live event being applied: when it
     /// received the packet, or when it fired the clock tick. `now_ns` reads it
@@ -1927,7 +1927,7 @@ mod depth_cap_tests {
                 InstrumentId::from(instrument),
                 FeedSettings {
                     max_book_depth_bps: Some(bps),
-                    ..Default::default()
+                    ..FeedSettings::default()
                 },
             )])));
         }

@@ -10,7 +10,6 @@ use monte_actors::{ActorOrderEvent, ActorOrderEventKind, OrderIntent, StrategyMo
 use monte_config::{PnlMarkSignalConfig, StrategyConfig};
 use monte_core::venue_capabilities::venue_capabilities_for_instrument;
 use monte_core::{ActorId, BookEvent, InstrumentId, SignalId, Timestamp};
-use monte_engine::max_book_depth_bps_from_settings;
 use monte_execution::{
     LiveOrder, OrderEvent, OrderManager, OrderManagerError, OrderRequest, actor_order_status,
 };
@@ -190,7 +189,7 @@ impl StrategyEngine {
             &config.feeds,
             signal_registry,
         )?;
-        market_data.set_max_book_depth_bps(max_book_depth_bps_from_settings(&config.feed_settings));
+        market_data.apply_feed_settings(&config.feed_settings);
         let strategy = StrategyRuntime::from_config(config, options)?;
         for instrument in strategy.traded_instruments() {
             market_data.set_feed_seed_on_scalar(&instrument, false);

@@ -4,9 +4,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The longest `stale_age_seconds` a feed override may set: one day. Keeps
-/// nanosecond conversions finite and far from overflowing `u64`.
+/// The longest `stale_age_seconds` or `max_feed_silence_seconds` a feed
+/// override may set: one day. Keeps nanosecond conversions finite and far from
+/// overflowing `u64`.
 const MAX_STALE_AGE_SECONDS: f64 = 86_400.0;
+const MAX_FEED_SILENCE_SECONDS: f64 = 86_400.0;
 
 /// How a feed transitions from unseeded to valid.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -46,6 +48,12 @@ pub struct FeedRuntimeOverride {
     /// Override the live arriving-data staleness age limit in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_age_seconds: Option<f64>,
+    /// Override how many seconds this feed may go without an envelope before
+    /// the live runtime marks it stale. Equivalent to top-level
+    /// `max_feed_silence_seconds.<instrument>` and mutually exclusive with it
+    /// for the same instrument.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_feed_silence_seconds: Option<f64>,
 }
 
 /// Whether `channel` is a literal lowercase channel token matching
@@ -80,6 +88,7 @@ pub(crate) fn is_valid_nats_subject(subject: &str) -> bool {
 /// strategy's feeds and carries valid, mutually consistent override values.
 pub(crate) fn validate_feed_overrides(
     feed_overrides: &BTreeMap<InstrumentId, FeedRuntimeOverride>,
+    max_feed_silence_seconds: &BTreeMap<InstrumentId, f64>,
     feeds: &[FeedConfig],
     errors: &mut Vec<ValidationError>,
 ) {
@@ -126,6 +135,24 @@ pub(crate) fn validate_feed_overrides(
                     "must be a finite positive number of seconds, at most {MAX_STALE_AGE_SECONDS}"
                 ),
             ));
+        }
+        if let Some(seconds) = override_cfg.max_feed_silence_seconds {
+            if !(seconds.is_finite() && seconds > 0.0 && seconds <= MAX_FEED_SILENCE_SECONDS) {
+                errors.push(ValidationError::new(
+                    format!("{owner}.max_feed_silence_seconds"),
+                    format!(
+                        "must be a finite positive number of seconds, at most {MAX_FEED_SILENCE_SECONDS}"
+                    ),
+                ));
+            }
+            if max_feed_silence_seconds.contains_key(instrument) {
+                errors.push(ValidationError::new(
+                    format!("{owner}.max_feed_silence_seconds"),
+                    format!(
+                        "already set in top-level max_feed_silence_seconds.{instrument}; set it in one place"
+                    ),
+                ));
+            }
         }
     }
 }
@@ -365,5 +392,158 @@ mod tests {
                 "{non_finite}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn parses_and_validates_feed_override_max_feed_silence_seconds() {
+        let json = runtime_with_overrides(
+            r#"{
+              "BINANCE.BTCUSDT": {
+                "stale_age_seconds": 1.0,
+                "max_feed_silence_seconds": 15.5
+              },
+              "KURU2.MONUSDC": {
+                "max_feed_silence_seconds": 86400
+              }
+            }"#,
+        );
+        let config = RuntimeConfig::from_json(&json).unwrap();
+        assert_eq!(
+            config.feed_overrides[&InstrumentId::from("BINANCE.BTCUSDT")].max_feed_silence_seconds,
+            Some(15.5)
+        );
+        assert_eq!(
+            config.feed_overrides[&InstrumentId::from("KURU2.MONUSDC")].max_feed_silence_seconds,
+            Some(86_400.0)
+        );
+
+        for bad in ["0", "-1", "-0.001", "86400.1", "1e12"] {
+            let json = runtime_with_overrides(&format!(
+                r#"{{"BINANCE.BTCUSDT": {{"max_feed_silence_seconds": {bad}}}}}"#
+            ));
+            let err = RuntimeConfig::from_json(&json).unwrap_err().to_string();
+            assert!(
+                err.contains("feed_overrides.BINANCE.BTCUSDT.max_feed_silence_seconds"),
+                "{bad}: {err}"
+            );
+        }
+
+        let mut config = RuntimeConfig::from_json(&runtime_with_overrides("{}")).unwrap();
+        for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            config.feed_overrides.insert(
+                InstrumentId::from("BINANCE.BTCUSDT"),
+                FeedRuntimeOverride {
+                    max_feed_silence_seconds: Some(non_finite),
+                    ..FeedRuntimeOverride::default()
+                },
+            );
+            let err = config.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("feed_overrides.BINANCE.BTCUSDT.max_feed_silence_seconds"),
+                "{non_finite}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_max_feed_silence_seconds_for_same_instrument_only() {
+        // Same instrument in both top-level max_feed_silence_seconds and feed_overrides -> rejected.
+        let mut raw: Value = serde_json::from_str(&runtime_with_overrides(
+            r#"{"BINANCE.BTCUSDT": {"max_feed_silence_seconds": 10.0}}"#,
+        ))
+        .unwrap();
+        raw["max_feed_silence_seconds"] = serde_json::json!({"BINANCE.BTCUSDT": 10.0});
+        let err = RuntimeConfig::from_json(&raw.to_string())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("feed_overrides.BINANCE.BTCUSDT.max_feed_silence_seconds"),
+            "{err}"
+        );
+        assert!(
+            err.contains("already set in top-level max_feed_silence_seconds.BINANCE.BTCUSDT"),
+            "{err}"
+        );
+
+        // Different instruments (and same instrument with top-level silence + override stale_age_seconds) -> allowed.
+        let mut mixed: Value = serde_json::from_str(&runtime_with_overrides(
+            r#"{
+              "BINANCE.BTCUSDT": {"stale_age_seconds": 1.0},
+              "KURU2.MONUSDC": {"max_feed_silence_seconds": 45.0}
+            }"#,
+        ))
+        .unwrap();
+        mixed["max_feed_silence_seconds"] = serde_json::json!({"BINANCE.BTCUSDT": 10.0});
+        let config = RuntimeConfig::from_json(&mixed.to_string()).unwrap();
+        assert_eq!(
+            config.max_feed_silence_seconds[&InstrumentId::from("BINANCE.BTCUSDT")],
+            10.0
+        );
+        assert_eq!(
+            config.feed_overrides[&InstrumentId::from("KURU2.MONUSDC")].max_feed_silence_seconds,
+            Some(45.0)
+        );
+    }
+
+    #[test]
+    fn feed_settings_parses_policy_fields_on_strategy_and_signal_sampling() {
+        use crate::{SignalSamplingConfig, StrategyConfig};
+
+        let mut runtime_json: Value = serde_json::from_str(&runtime_with_overrides("{}")).unwrap();
+        runtime_json["strategy"]["feed_settings"] = serde_json::json!({
+            "BINANCE.BTCUSDT": {
+                "max_book_depth_bps": 500,
+                "seeding_mode": "immediate",
+                "trades_lead_the_book": false,
+                "caps_book_depth": false
+            },
+            "KURU2.MONUSDC": {
+                "seeding_mode": "wait_for_snapshot",
+                "trades_lead_the_book": true,
+                "caps_book_depth": true
+            }
+        });
+        let strategy =
+            StrategyConfig::from_json(&runtime_json["strategy"].to_string()).unwrap();
+        let binance = &strategy.feed_settings[&InstrumentId::from("BINANCE.BTCUSDT")];
+        assert_eq!(binance.max_book_depth_bps, Some(500.0));
+        assert_eq!(binance.seeding_mode, Some(FeedSeedingMode::Immediate));
+        assert_eq!(binance.trades_lead_the_book, Some(false));
+        assert_eq!(binance.caps_book_depth, Some(false));
+
+        let sampling_json = serde_json::json!({
+            "signals": [
+                {"id": "Midpoint:btc", "type": "Midpoint", "instrument": "BINANCE.BTCUSDT"}
+            ],
+            "output_signals": ["Midpoint:btc"],
+            "samplers": [
+                {"id": "ClockSampler:1s", "type": "ClockSampler", "interval_ms": 1000}
+            ],
+            "feeds": [{"instrument": "BINANCE.BTCUSDT"}],
+            "feed_settings": {
+                "BINANCE.BTCUSDT": {
+                    "seeding_mode": "immediate",
+                    "trades_lead_the_book": false,
+                    "caps_book_depth": false
+                }
+            }
+        });
+        let sampling = SignalSamplingConfig::from_json(&sampling_json.to_string()).unwrap();
+        let sampling_btc = &sampling.feed_settings[&InstrumentId::from("BINANCE.BTCUSDT")];
+        assert_eq!(sampling_btc.seeding_mode, Some(FeedSeedingMode::Immediate));
+        assert_eq!(sampling_btc.trades_lead_the_book, Some(false));
+        assert_eq!(sampling_btc.caps_book_depth, Some(false));
+
+        // Unknown fields and invalid seeding_mode are rejected on FeedSettings.
+        let mut bad_field = sampling_json.clone();
+        bad_field["feed_settings"]["BINANCE.BTCUSDT"]["channel"] = serde_json::json!("bbo");
+        let err = SignalSamplingConfig::from_json(&bad_field.to_string())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("channel"), "{err}");
+
+        let mut bad_mode = sampling_json;
+        bad_mode["feed_settings"]["BINANCE.BTCUSDT"]["seeding_mode"] = serde_json::json!("fast");
+        assert!(SignalSamplingConfig::from_json(&bad_mode.to_string()).is_err());
     }
 }

@@ -175,6 +175,7 @@ impl RuntimeConfig {
         );
         feed_overrides::validate_feed_overrides(
             &self.feed_overrides,
+            &self.max_feed_silence_seconds,
             &self.strategy.feeds,
             &mut errors,
         );
@@ -703,6 +704,15 @@ pub struct FeedSettings {
     /// level whatever this says.
     #[serde(default)]
     pub max_book_depth_bps: Option<f64>,
+    /// Override how the feed transitions from unseeded to valid.
+    #[serde(default)]
+    pub seeding_mode: Option<FeedSeedingMode>,
+    /// Override `SourceExchange::trades_lead_the_book` for this instrument.
+    #[serde(default)]
+    pub trades_lead_the_book: Option<bool>,
+    /// Override `SourceExchange::caps_book_depth` for this instrument.
+    #[serde(default)]
+    pub caps_book_depth: Option<bool>,
     /// Historical archive source (`native` or `external`).
     #[serde(default)]
     pub archive_source: Option<ArchiveSource>,

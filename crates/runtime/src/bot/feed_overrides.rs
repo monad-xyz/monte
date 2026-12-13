@@ -172,30 +172,87 @@ mod tests {
             ]
         );
 
-        // Explicit `--subject` accepts the overridden channel and subject.
-        let explicit = vec![
-            "md.binance.xautusdtp.bbo".to_owned(),
-            "custom.okx.xau.bbo".to_owned(),
-            "md.kuru2.xaut0usdc.proposed".to_owned(),
-        ];
-        assert_eq!(shadow_subjects(&config, &explicit).unwrap(), explicit);
+        // Explicit `--subject` accepts single-channel patterns for `default` or `bbo`.
+        for allowed in [
+            vec![
+                "md.binance.xautusdtp.bbo".to_owned(),
+                "custom.okx.xau.bbo".to_owned(),
+                "md.kuru2.xaut0usdc.proposed".to_owned(),
+            ],
+            vec![
+                "md.binance.*.bbo".to_owned(),
+                "custom.okx.xau.bbo".to_owned(),
+                "md.kuru2.xaut0usdc.proposed".to_owned(),
+            ],
+            vec![
+                "md.binance.*.default".to_owned(),
+                "custom.okx.xau.bbo".to_owned(),
+                "md.kuru2.xaut0usdc.proposed".to_owned(),
+            ],
+        ] {
+            assert_eq!(shadow_subjects(&config, &allowed).unwrap(), allowed);
+        }
 
-        // Wildcard matching both `default` and `bbo` on Binance is rejected.
-        let wildcard_binance = vec![
-            "md.binance.*.*".to_owned(),
-            "custom.okx.xau.bbo".to_owned(),
-            "md.kuru2.xaut0usdc.proposed".to_owned(),
-        ];
-        let err = shadow_subjects(&config, &wildcard_binance)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains(
-                "feed BINANCE.XAUTUSDTP on more than one channel \
-                 (md.binance.xautusdtp.default, md.binance.xautusdtp.bbo)"
-            ),
-            "{err}"
-        );
+        // Wildcards or pairs matching both `default` and `bbo` on Binance are rejected,
+        // whether configured via `channel: "bbo"` or concrete `subject`.
+        let concrete_bbo = runtime_with_feed_overrides(serde_json::json!({
+            "BINANCE.XAUTUSDTP": { "subject": "md.binance.xautusdtp.bbo" },
+            "OKX.XAUUSDTP": { "subject": "custom.okx.xau.bbo" }
+        }));
+        for cfg in [&config, &concrete_bbo] {
+            for bad in [
+                vec![
+                    "md.binance.*.*".to_owned(),
+                    "custom.okx.xau.bbo".to_owned(),
+                    "md.kuru2.xaut0usdc.proposed".to_owned(),
+                ],
+                vec![
+                    "md.binance.xautusdtp.*".to_owned(),
+                    "custom.okx.xau.bbo".to_owned(),
+                    "md.kuru2.xaut0usdc.proposed".to_owned(),
+                ],
+                vec![
+                    "md.binance.>".to_owned(),
+                    "custom.okx.xau.bbo".to_owned(),
+                    "md.kuru2.xaut0usdc.proposed".to_owned(),
+                ],
+                vec![
+                    "md.binance.xautusdtp.default".to_owned(),
+                    "md.binance.xautusdtp.bbo".to_owned(),
+                    "custom.okx.xau.bbo".to_owned(),
+                    "md.kuru2.xaut0usdc.proposed".to_owned(),
+                ],
+            ] {
+                let err = shadow_subjects(cfg, &bad).unwrap_err().to_string();
+                assert!(
+                    err.contains(
+                        "feed BINANCE.XAUTUSDTP on more than one channel \
+                         (md.binance.xautusdtp.default, md.binance.xautusdtp.bbo)"
+                    ),
+                    "{bad:?}: {err}"
+                );
+            }
+            let err = shadow_subjects(cfg, &["md.>".to_owned()])
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("on more than one channel"), "{err}");
+        }
+
+        // Single-channel wildcard patterns are also accepted for the concrete subject override.
+        for allowed in [
+            vec![
+                "md.binance.*.default".to_owned(),
+                "custom.okx.xau.bbo".to_owned(),
+                "md.kuru2.xaut0usdc.default".to_owned(),
+            ],
+            vec![
+                "md.binance.*.bbo".to_owned(),
+                "custom.okx.xau.bbo".to_owned(),
+                "md.kuru2.xaut0usdc.default".to_owned(),
+            ],
+        ] {
+            assert_eq!(shadow_subjects(&concrete_bbo, &allowed).unwrap(), allowed);
+        }
 
         // Wildcard matching both `default` and a custom overridden channel on OKX is rejected.
         let custom_okx = runtime_with_feed_overrides(serde_json::json!({
@@ -656,5 +713,142 @@ mod tests {
 
         drop(runtime);
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn feed_override_max_feed_silence_seconds_matches_top_level_and_overrides_stale_age() {
+        let mut raw: Value = serde_json::from_str(runtime_config_json()).unwrap();
+        raw["feed_overrides"] = serde_json::json!({
+            "BINANCE.XAUTUSDTP": {
+                "stale_age_seconds": 1.0,
+                "max_feed_silence_seconds": 5.0
+            },
+            "KURU2.XAUT0USDC": {
+                "stale_age_seconds": 2.0,
+                "max_feed_silence_seconds": 12.0
+            }
+        });
+        let config = RuntimeConfig::from_json(&raw.to_string()).unwrap();
+
+        let binance = InstrumentId::from("BINANCE.XAUTUSDTP");
+        let okx = InstrumentId::from("OKX.XAUUSDTP");
+        let kuru2 = InstrumentId::from("KURU2.XAUT0USDC");
+
+        // Explicit feed_overrides.<inst>.max_feed_silence_seconds takes precedence
+        // over stale_age_seconds derivation on both off-chain and on-chain feeds.
+        let silence = FeedSilence::from_config(&config);
+        assert_eq!(silence.limit_ns(&binance), 5_000_000_000);
+        assert_eq!(silence.limit_ns(&kuru2), 12_000_000_000);
+        assert_eq!(silence.limit_ns(&okx), 30_000_000_000);
+
+        let engine =
+            build_strategy_engine_with_prod_strategy_id(&config, &SignalRegistry::with_builtins(), 0)
+                .unwrap();
+        let (temp_dir, sink) = dummy_sink();
+        let runner = StrategyRunner::new(engine, DummyLiveVenue, sink);
+        let mut runtime = LiveRuntime::new(runner, &config, Duration::from_secs(1)).unwrap();
+
+        let t0 = 1_000_000_000_000_u64;
+        runtime
+            .on_envelope(bbo_envelope("BINANCE.XAUTUSDTP", "s1", 0, t0, 100.0), t0)
+            .unwrap();
+        assert!(!runtime.runner.engine.market_data.feed_is_stale(&binance));
+
+        // Still fresh past stale_age_seconds (1s) and right at max_feed_silence_seconds (5s).
+        runtime.on_timed_event(t0 + 2_000_000_000).unwrap();
+        assert!(!runtime.runner.engine.market_data.feed_is_stale(&binance));
+        runtime.on_timed_event(t0 + 5_000_000_000).unwrap();
+        assert!(!runtime.runner.engine.market_data.feed_is_stale(&binance));
+
+        // Marks stale at max_feed_silence_seconds + 1ns.
+        runtime.on_timed_event(t0 + 5_000_000_001).unwrap();
+        assert!(runtime.runner.engine.market_data.feed_is_stale(&binance));
+
+        drop(runtime);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn strategy_feed_settings_apply_in_live_and_merge_field_by_field_with_feed_overrides() {
+        let mut raw: Value = serde_json::from_str(runtime_config_json()).unwrap();
+        raw["strategy"]["feed_settings"] = serde_json::json!({
+            "BINANCE.XAUTUSDTP": {
+                "seeding_mode": "immediate",
+                "trades_lead_the_book": false,
+                "caps_book_depth": false
+            },
+            "OKX.XAUUSDTP": {
+                "seeding_mode": "immediate",
+                "trades_lead_the_book": true,
+                "caps_book_depth": false
+            }
+        });
+        // Runtime overrides only a subset of fields on BINANCE and leaves OKX untouched.
+        raw["feed_overrides"] = serde_json::json!({
+            "BINANCE.XAUTUSDTP": {
+                "channel": "bbo",
+                "caps_book_depth": true
+            }
+        });
+        let config = RuntimeConfig::from_json(&raw.to_string()).unwrap();
+
+        let mut engine = build_strategy_engine_with_prod_strategy_id(
+            &config,
+            &SignalRegistry::with_builtins(),
+            0,
+        )
+        .unwrap();
+
+        let binance = InstrumentId::from("BINANCE.XAUTUSDTP");
+        let okx = InstrumentId::from("OKX.XAUUSDTP");
+
+        // Both instruments keep seeding_mode: "immediate" from strategy.feed_settings.
+        engine.market_data.on_book_update(
+            binance.clone(),
+            BookUpdate::new(100, Side::Buy, 100.0, 0.0, 5.0),
+        );
+        engine.market_data.on_book_update(
+            okx.clone(),
+            BookUpdate::new(100, Side::Buy, 100.0, 0.0, 5.0),
+        );
+        assert!(engine.market_data.feed_is_valid(&binance));
+        assert!(engine.market_data.feed_is_valid(&okx));
+
+        // Build 30 deep levels (> 200 bps): BINANCE was overridden to caps_book_depth=true
+        // by runtime.feed_overrides (trimmed to 20), while OKX keeps caps_book_depth=false (30).
+        let deep = |instr: &str| {
+            let bids: Vec<FeedBookLevel> = (0..30)
+                .map(|i| FeedBookLevel::aggregate(99.9 - i as f64 * 0.5, 10.0))
+                .collect();
+            let asks: Vec<FeedBookLevel> = (0..30)
+                .map(|i| FeedBookLevel::aggregate(100.1 + i as f64 * 0.5, 10.0))
+                .collect();
+            BookSnapshot::new(200, instr, bids, asks)
+        };
+        engine
+            .market_data
+            .on_book_snapshot(deep("BINANCE.XAUTUSDTP"));
+        engine.market_data.on_book_snapshot(deep("OKX.XAUUSDTP"));
+        assert_eq!(engine.market_data.feeds[&binance].buy_book().levels().len(), 20);
+        assert_eq!(engine.market_data.feeds[&okx].buy_book().levels().len(), 30);
+
+        // BINANCE keeps trades_lead_the_book=false from strategy.feed_settings (runtime omitted it),
+        // while OKX keeps trades_lead_the_book=true from strategy.feed_settings.
+        engine.market_data.on_trade_update(
+            binance.clone(),
+            TradeUpdate::new(300, Side::Buy, 100.1, 4.0),
+        );
+        engine.market_data.on_trade_update(
+            okx.clone(),
+            TradeUpdate::new(300, Side::Buy, 100.1, 4.0),
+        );
+        assert_eq!(
+            engine.market_data.feeds[&binance].best_ask().unwrap().quantity,
+            10.0
+        );
+        assert_eq!(
+            engine.market_data.feeds[&okx].best_ask().unwrap().quantity,
+            6.0
+        );
     }
 }

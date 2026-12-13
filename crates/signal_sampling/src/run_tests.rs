@@ -208,6 +208,62 @@ fn custom_signal_runs_through_signal_sampling_with_custom_registry() {
 }
 
 #[test]
+fn signal_sampling_applies_feed_settings_policy_overrides() {
+    use monte_core::{InstrumentId, Side};
+    use monte_engine::BookSnapshot;
+    use monte_feed::{BookUpdate, FeedBookLevel, TradeUpdate};
+
+    let json = json!({
+        "samplers": [{"id": "ClockSampler:1s", "type": "ClockSampler", "interval_ms": 1000}],
+        "signals": [
+            {"id": "Midpoint:btc", "type": "Midpoint", "instrument": "BINANCE.BTCUSDT"}
+        ],
+        "output_signals": ["Midpoint:btc"],
+        "feeds": [{"instrument": "BINANCE.BTCUSDT"}],
+        "feed_settings": {
+            "BINANCE.BTCUSDT": {
+                "seeding_mode": "immediate",
+                "trades_lead_the_book": false,
+                "caps_book_depth": false
+            }
+        },
+        "init_ts": 0,
+        "start_ts": 1_000_000_000_u64,
+        "end_ts": 2_000_000_000_u64
+    })
+    .to_string();
+
+    let cfg = SignalSamplingConfig::from_json(&json).unwrap();
+    let mut run = HistoricalSignalSamplingRun::new(cfg, Some(fixture_root())).unwrap();
+    let btc = InstrumentId::from("BINANCE.BTCUSDT");
+
+    // seeding_mode: "immediate" seeds Binance on the first book update.
+    run.market_data.on_book_update(
+        btc.clone(),
+        BookUpdate::new(100, Side::Buy, 100.0, 0.0, 5.0),
+    );
+    assert!(run.market_data.feed_is_valid(&btc));
+
+    // caps_book_depth: false retains all 30 deep levels (> 200 bps).
+    let bids: Vec<FeedBookLevel> = (0..30)
+        .map(|i| FeedBookLevel::aggregate(99.9 - i as f64 * 0.5, 10.0))
+        .collect();
+    let asks: Vec<FeedBookLevel> = (0..30)
+        .map(|i| FeedBookLevel::aggregate(100.1 + i as f64 * 0.5, 10.0))
+        .collect();
+    run.market_data
+        .on_book_snapshot(BookSnapshot::new(200, "BINANCE.BTCUSDT", bids, asks));
+    assert_eq!(run.market_data.feeds[&btc].buy_book().levels().len(), 30);
+
+    // trades_lead_the_book: false leaves best ask untouched on a buy trade.
+    run.market_data.on_trade_update(
+        btc.clone(),
+        TradeUpdate::new(300, Side::Buy, 100.1, 4.0),
+    );
+    assert_eq!(run.market_data.feeds[&btc].best_ask().unwrap().quantity, 10.0);
+}
+
+#[test]
 fn feed_sources_from_settings_maps_archive_source_and_channel() {
     use crate::util::feed_sources_from_settings;
     use monte_config::{ArchiveSource, FeedSettings};
@@ -222,6 +278,7 @@ fn feed_sources_from_settings_maps_archive_source_and_channel() {
                 max_book_depth_bps: None,
                 archive_source: Some(ArchiveSource::External),
                 archive_channel: Some("bbo".to_owned()),
+                ..FeedSettings::default()
             },
         ),
         (
@@ -230,6 +287,7 @@ fn feed_sources_from_settings_maps_archive_source_and_channel() {
                 max_book_depth_bps: None,
                 archive_source: None,
                 archive_channel: Some("custom".to_owned()),
+                ..FeedSettings::default()
             },
         ),
         (
@@ -238,6 +296,7 @@ fn feed_sources_from_settings_maps_archive_source_and_channel() {
                 max_book_depth_bps: Some(200.0),
                 archive_source: Some(ArchiveSource::Native),
                 archive_channel: None,
+                ..FeedSettings::default()
             },
         ),
         (
@@ -246,6 +305,7 @@ fn feed_sources_from_settings_maps_archive_source_and_channel() {
                 max_book_depth_bps: Some(100.0),
                 archive_source: None,
                 archive_channel: None,
+                ..FeedSettings::default()
             },
         ),
     ]);

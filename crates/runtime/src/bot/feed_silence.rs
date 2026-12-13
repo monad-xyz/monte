@@ -49,7 +49,8 @@ enum PacketTimeOrder {
 /// clock.
 #[derive(Debug, Default)]
 pub(super) struct FeedSilence {
-    /// Per-run limits from `max_feed_silence_seconds` (falling back to
+    /// Per-run limits from `feed_overrides.<instrument>.max_feed_silence_seconds`
+    /// or top-level `max_feed_silence_seconds` (falling back to
     /// `feed_overrides.<instrument>.stale_age_seconds` when unset), in
     /// nanoseconds.
     limits_ns: BTreeMap<InstrumentId, u64>,
@@ -82,6 +83,10 @@ impl FeedSilence {
             .feed_overrides
             .iter()
             .filter_map(|(instrument, override_cfg)| {
+                if let Some(seconds) = override_cfg.max_feed_silence_seconds {
+                    let limit_ns = ((seconds * 1e9).round() as u64).max(1);
+                    return Some((instrument.clone(), limit_ns));
+                }
                 let seconds = override_cfg.stale_age_seconds?;
                 let stale_ns = ((seconds * 1e9).round() as u64).max(1);
                 let limit_ns = if SourceExchange::from_instrument(instrument).is_onchain() {
@@ -93,7 +98,8 @@ impl FeedSilence {
             })
             .collect();
         for (instrument, seconds) in &config.max_feed_silence_seconds {
-            limits_ns.insert(instrument.clone(), (seconds * 1e9) as u64);
+            let limit_ns = ((seconds * 1e9).round() as u64).max(1);
+            limits_ns.insert(instrument.clone(), limit_ns);
         }
         Self {
             limits_ns,

@@ -187,8 +187,9 @@ impl HistoricalSignalTraceRun {
             end_ns,
             EventLoopClockConfig::from_signal_configs(&config.signals)?,
         )?;
-        let market_data =
+        let mut market_data =
             MarketDataEngine::from_signal_configs(&config.signals, instruments.clone(), registry)?;
+        market_data.apply_feed_settings(&config.feed_settings);
         let replay = HistoricalReplayRun::new(
             HistoricalMarketDataReader::new(market_data_root)?
                 .with_feed_sources(feed_sources_from_settings(&config.feed_settings)),

@@ -2,7 +2,8 @@ use monte_config::{ConfigError, KuruVenueConfig, RuntimeConfig, VenueConfig};
 use monte_core::{InstrumentId, InternalOrderId, VenueOrderId};
 use monte_engine::{
     EventLoopConfigError, MarketDataPacket, MarketDataUpdatePayload, SourceExchange,
-    TradeOrderUpdate, feed_policy_overrides_from_runtime,
+    TradeOrderUpdate, feed_policy_overrides_from_runtime, feed_policy_overrides_from_settings,
+    merge_feed_policy_overrides,
 };
 use monte_execution::{
     CancelOrderIdentifier, ExecutionVenue, FillLiquidity, LiveOrder, OrderEvent, OrderStatus,
@@ -600,9 +601,11 @@ fn build_strategy_engine_inner(
         signal_registry,
     )?;
     if !config.feed_overrides.is_empty() {
-        engine
-            .market_data
-            .set_feed_policy_overrides(feed_policy_overrides_from_runtime(&config.feed_overrides));
+        let merged = merge_feed_policy_overrides(
+            feed_policy_overrides_from_settings(&config.strategy.feed_settings),
+            feed_policy_overrides_from_runtime(&config.feed_overrides),
+        );
+        engine.market_data.set_feed_policy_overrides(merged);
     }
     Ok(engine)
 }

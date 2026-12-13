@@ -535,9 +535,25 @@ restart:
 ### Per-Feed Overrides And Custom Feeds
 
 `RuntimeConfig.feed_overrides` configures per-instrument live NATS routing,
-Engine feed policy, and arriving-data staleness thresholds in `runtime.json`
-(see [Config Schema](../reference/config-schema.md#runtime-config) for the full
-field reference and JSON recipes).
+Engine feed policy, arriving-data staleness thresholds, and silence timeouts in
+`runtime.json` (see [Config Schema](../reference/config-schema.md#runtime-config)
+for the full field reference and JSON recipes).
+
+**`strategy.json` `feed_settings` vs `runtime.json` `feed_overrides`:**
+
+- **Put policy overrides in `strategy.json` `feed_settings`** (`seeding_mode`,
+  `trades_lead_the_book`, `caps_book_depth`, alongside `max_book_depth_bps`)
+  when you want identical Engine feed semantics across offline
+  `signal_sampling`, `strategy_simulation`, and live `monte_bot` runs.
+- **Put live-only overrides in `runtime.json` `feed_overrides`** for NATS
+  routing (`channel`, `subject`), live timing (`stale_age_seconds`,
+  `max_feed_silence_seconds`), or live-specific policy adjustments (for example,
+  switching one live deployment to an external custom channel such as `.bbo`).
+- **Field-by-field precedence:** in `--live`, `--shadow-live`, and `--live-sim`,
+  `runtime.json` `feed_overrides.<instrument>` overrides `strategy.json`
+  `feed_settings.<instrument>` field-by-field, which overrides `SourceExchange`
+  defaults. Setting `"seeding_mode": "default"` in `runtime.json` explicitly
+  reverts a strategy-level `seeding_mode` back to the venue default.
 
 **`feed_overrides` vs `--subject`:**
 
@@ -545,14 +561,16 @@ field reference and JSON recipes).
   wiring: switching an instrument to an alternate channel (`"channel": "bbo"` or
   `"proposed"`), pointing it at a user-owned external gateway
   (`"subject": "custom.gateway.btcusdt.bbo"`), or overriding Engine and
-  staleness policy (`seeding_mode`, `trades_lead_the_book`, `caps_book_depth`,
-  `stale_age_seconds`). `feed_overrides.<instrument>.channel` supersedes
-  `onchain_blocks` for that instrument, and overrides apply uniformly across
-  `--shadow-live`, `--live-sim`, and `--live`.
+  staleness/silence policy (`seeding_mode`, `trades_lead_the_book`,
+  `caps_book_depth`, `stale_age_seconds`, `max_feed_silence_seconds`).
+  `feed_overrides.<instrument>.channel` supersedes `onchain_blocks` for that
+  instrument, and overrides apply uniformly across `--shadow-live`,
+  `--live-sim`, and `--live`.
 - **Use `--subject`** only for ad-hoc CLI subscription overrides (such as a
   one-off shadow run or wildcard subscription). Passing `--subject` replaces all
   derived subjects for the run without changing `seeding_mode`,
-  `trades_lead_the_book`, `caps_book_depth`, or `stale_age_seconds`.
+  `trades_lead_the_book`, `caps_book_depth`, `stale_age_seconds`, or
+  `max_feed_silence_seconds`.
 
 **Multi-channel wildcard rule:**
 
@@ -585,21 +603,23 @@ when no other `--subject` pattern overlaps.
   more keep the standard `2` s recovery threshold; tighter limits (such as
   `1.0` s) recover under half the limit (`0.5` s) so the feed does not flap
   between stale and fresh.
-- **Derived silence timeout:** when `max_feed_silence_seconds` omits an
-  instrument that sets `stale_age_seconds`, the silent-feed timeout derives from
-  `stale_age_seconds`: `stale_age_seconds` on off-chain feeds and
-  `60 s + stale_age_seconds` on on-chain feeds (matching the 1-minute on-chain
-  book snapshot cadence). Add an explicit entry under `max_feed_silence_seconds`
-  whenever you want to decouple arriving-data staleness from quiet-market
-  silence tolerance; explicit `max_feed_silence_seconds` entries always take
-  precedence.
+- **Explicit and derived silence timeout:** set
+  `feed_overrides.<instrument>.max_feed_silence_seconds` (or the
+  backwards-compatible top-level `max_feed_silence_seconds` map — never both for
+  the same instrument) whenever you want to decouple arriving-data staleness
+  from quiet-market silence tolerance; explicit silence limits always take
+  precedence. When neither sets an instrument that overrides
+  `stale_age_seconds`, the silent-feed timeout derives from `stale_age_seconds`:
+  `stale_age_seconds` on off-chain feeds and `60 s + stale_age_seconds` on
+  on-chain feeds (matching the 1-minute on-chain book snapshot cadence).
 
 **Validation workflow before trading live:**
 
 1. **Offline schema and policy check (`--dry-run`):** validates `runtime.json`
    and `strategy.json` (`deny_unknown_fields`, feed membership,
    `channel`/`subject` mutual exclusion and token syntax, `stale_age_seconds`
-   bounds) and wires `feed_overrides` policies into `StrategyEngine` without
+   and `max_feed_silence_seconds` bounds and duplicate checks) and merges
+   `feed_overrides` over `feed_settings` into `StrategyEngine` without
    writing files or contacting NATS or venues:
 
    ```sh

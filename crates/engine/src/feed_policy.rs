@@ -2,11 +2,21 @@
 
 use crate::feeds::FeedIndex;
 use crate::market_data::SourceExchange;
-use crate::market_data_engine::MarketDataEngine;
-use monte_config::{FeedRuntimeOverride, FeedSeedingMode};
+use crate::market_data_engine::{MarketDataEngine, max_book_depth_bps_from_settings};
+use monte_config::{FeedRuntimeOverride, FeedSeedingMode, FeedSettings};
 use monte_core::InstrumentId;
 use monte_feed::LEVEL_UPDATES_TO_SEED;
 use std::collections::BTreeMap;
+
+/// Effective per-instrument feed policy after resolving overrides against
+/// [`SourceExchange`] defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedFeedPolicy {
+    pub level_updates_seed: bool,
+    pub level_updates_to_seed: u32,
+    pub trades_lead_the_book: bool,
+    pub caps_book_depth: bool,
+}
 
 /// Optional per-instrument overrides applied when building or updating a feed
 /// slot in [`MarketDataEngine`]. Omitted fields fall back to the instrument's
@@ -19,6 +29,14 @@ pub struct FeedPolicyOverride {
 }
 
 impl FeedPolicyOverride {
+    pub fn from_feed_settings(settings: &FeedSettings) -> Self {
+        Self {
+            seeding_mode: settings.seeding_mode,
+            trades_lead_the_book: settings.trades_lead_the_book,
+            caps_book_depth: settings.caps_book_depth,
+        }
+    }
+
     pub fn from_runtime_override(override_cfg: &FeedRuntimeOverride) -> Self {
         Self {
             seeding_mode: override_cfg.seeding_mode,
@@ -27,11 +45,57 @@ impl FeedPolicyOverride {
         }
     }
 
+    /// Merge `self` (lower precedence) with `higher` (higher precedence)
+    /// field by field: any `Some` field in `higher` overrides `self`.
+    pub fn merge_with(self, higher: Self) -> Self {
+        Self {
+            seeding_mode: higher.seeding_mode.or(self.seeding_mode),
+            trades_lead_the_book: higher.trades_lead_the_book.or(self.trades_lead_the_book),
+            caps_book_depth: higher.caps_book_depth.or(self.caps_book_depth),
+        }
+    }
+
+    /// Resolve this override against `instrument`'s [`SourceExchange`] defaults.
+    pub fn resolve_for(&self, instrument: &InstrumentId) -> ResolvedFeedPolicy {
+        let exchange = SourceExchange::from_instrument(instrument);
+        let (level_updates_seed, level_updates_to_seed) =
+            match self.seeding_mode.unwrap_or(FeedSeedingMode::Default) {
+                FeedSeedingMode::Default => {
+                    (!exchange.feed_waits_for_a_snapshot(), LEVEL_UPDATES_TO_SEED)
+                }
+                FeedSeedingMode::Immediate => (true, 1),
+                FeedSeedingMode::WaitForSnapshot => (false, LEVEL_UPDATES_TO_SEED),
+            };
+        ResolvedFeedPolicy {
+            level_updates_seed,
+            level_updates_to_seed,
+            trades_lead_the_book: self
+                .trades_lead_the_book
+                .unwrap_or_else(|| exchange.trades_lead_the_book()),
+            caps_book_depth: self
+                .caps_book_depth
+                .unwrap_or_else(|| exchange.caps_book_depth()),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.seeding_mode.is_none()
             && self.trades_lead_the_book.is_none()
             && self.caps_book_depth.is_none()
     }
+}
+
+/// Extract engine-level feed policy overrides from `feed_settings`.
+pub fn feed_policy_overrides_from_settings(
+    feed_settings: &BTreeMap<InstrumentId, FeedSettings>,
+) -> BTreeMap<InstrumentId, FeedPolicyOverride> {
+    feed_settings
+        .iter()
+        .filter_map(|(instrument, settings)| {
+            let policy = FeedPolicyOverride::from_feed_settings(settings);
+            (!policy.is_empty()).then_some((instrument.clone(), policy))
+        })
+        .collect()
 }
 
 /// Extract engine-level feed policy overrides from `RuntimeConfig.feed_overrides`.
@@ -47,7 +111,28 @@ pub fn feed_policy_overrides_from_runtime(
         .collect()
 }
 
+/// Merge two per-instrument policy maps field by field, with `higher` taking
+/// precedence over `base` for every field it sets.
+pub fn merge_feed_policy_overrides(
+    mut base: BTreeMap<InstrumentId, FeedPolicyOverride>,
+    higher: BTreeMap<InstrumentId, FeedPolicyOverride>,
+) -> BTreeMap<InstrumentId, FeedPolicyOverride> {
+    for (instrument, override_policy) in higher {
+        base.entry(instrument)
+            .and_modify(|existing| *existing = existing.merge_with(override_policy))
+            .or_insert(override_policy);
+    }
+    base
+}
+
 impl MarketDataEngine {
+    /// Apply both `max_book_depth_bps` and feed policy overrides from
+    /// `feed_settings` (`StrategyConfig` or `SignalSamplingConfig`).
+    pub fn apply_feed_settings(&mut self, feed_settings: &BTreeMap<InstrumentId, FeedSettings>) {
+        self.set_max_book_depth_bps(max_book_depth_bps_from_settings(feed_settings));
+        self.set_feed_policy_overrides(feed_policy_overrides_from_settings(feed_settings));
+    }
+
     /// Builder variant of [`Self::set_feed_policy_overrides`].
     pub fn with_feed_policy_overrides(
         mut self,
@@ -79,34 +164,25 @@ impl MarketDataEngine {
         }
     }
 
-    pub(crate) fn caps_book_depth_for(&self, instrument: &InstrumentId) -> bool {
+    fn resolved_policy_for(&self, instrument: &InstrumentId) -> ResolvedFeedPolicy {
         self.feed_policy_overrides
             .get(instrument)
-            .and_then(|policy| policy.caps_book_depth)
-            .unwrap_or_else(|| SourceExchange::from_instrument(instrument).caps_book_depth())
+            .copied()
+            .unwrap_or_default()
+            .resolve_for(instrument)
+    }
+
+    pub(crate) fn caps_book_depth_for(&self, instrument: &InstrumentId) -> bool {
+        self.resolved_policy_for(instrument).caps_book_depth
     }
 
     pub(crate) fn trades_lead_the_book_for(&self, instrument: &InstrumentId) -> bool {
-        self.feed_policy_overrides
-            .get(instrument)
-            .and_then(|policy| policy.trades_lead_the_book)
-            .unwrap_or_else(|| SourceExchange::from_instrument(instrument).trades_lead_the_book())
+        self.resolved_policy_for(instrument).trades_lead_the_book
     }
 
     pub(crate) fn seeding_for(&self, instrument: &InstrumentId) -> (bool, u32) {
-        match self
-            .feed_policy_overrides
-            .get(instrument)
-            .and_then(|policy| policy.seeding_mode)
-            .unwrap_or(FeedSeedingMode::Default)
-        {
-            FeedSeedingMode::Default => (
-                !SourceExchange::from_instrument(instrument).feed_waits_for_a_snapshot(),
-                LEVEL_UPDATES_TO_SEED,
-            ),
-            FeedSeedingMode::Immediate => (true, 1),
-            FeedSeedingMode::WaitForSnapshot => (false, LEVEL_UPDATES_TO_SEED),
-        }
+        let resolved = self.resolved_policy_for(instrument);
+        (resolved.level_updates_seed, resolved.level_updates_to_seed)
     }
 }
 
@@ -321,5 +397,82 @@ mod tests {
         assert_eq!(engine.feeds[&binance_default].buy_book().levels().len(), 20);
         assert_eq!(engine.feeds[&hl_capped].buy_book().levels().len(), 20);
         assert_eq!(engine.feeds[&hl_default].buy_book().levels().len(), 30);
+    }
+
+    #[test]
+    fn apply_feed_settings_and_merge_precedence_with_runtime_overrides() {
+        let btc = InstrumentId::from("BINANCE.BTCUSDT");
+        let eth = InstrumentId::from("BINANCE.ETHUSDT");
+        let coinbase = InstrumentId::from("COINBASE.MONUSD");
+
+        let feed_settings = BTreeMap::from([
+            (
+                btc.clone(),
+                FeedSettings {
+                    max_book_depth_bps: Some(500.0),
+                    seeding_mode: Some(FeedSeedingMode::Immediate),
+                    trades_lead_the_book: Some(false),
+                    caps_book_depth: Some(false),
+                    ..FeedSettings::default()
+                },
+            ),
+            (
+                eth.clone(),
+                FeedSettings {
+                    seeding_mode: Some(FeedSeedingMode::Immediate),
+                    trades_lead_the_book: Some(false),
+                    ..FeedSettings::default()
+                },
+            ),
+        ]);
+
+        let mut engine = engine_for(&["BINANCE.BTCUSDT", "BINANCE.ETHUSDT", "COINBASE.MONUSD"]);
+        engine.apply_feed_settings(&feed_settings);
+        assert_eq!(engine.seeding_for(&btc), (true, 1));
+        assert!(!engine.trades_lead_the_book_for(&btc));
+        assert!(!engine.caps_book_depth_for(&btc));
+        assert_eq!(engine.max_book_depth_bps_for(&btc), None);
+
+        // Runtime overrides merge field-by-field on top of feed_settings.
+        let runtime_overrides = BTreeMap::from([
+            (
+                btc.clone(),
+                FeedRuntimeOverride {
+                    // Explicitly reverting seeding_mode to Default overrides Immediate.
+                    seeding_mode: Some(FeedSeedingMode::Default),
+                    // Re-enabling caps_book_depth restores feed_settings.max_book_depth_bps (500).
+                    caps_book_depth: Some(true),
+                    // Leaving trades_lead_the_book None preserves feed_settings (false).
+                    ..FeedRuntimeOverride::default()
+                },
+            ),
+            (
+                coinbase.clone(),
+                FeedRuntimeOverride {
+                    trades_lead_the_book: Some(true),
+                    ..FeedRuntimeOverride::default()
+                },
+            ),
+        ]);
+
+        let merged = merge_feed_policy_overrides(
+            feed_policy_overrides_from_settings(&feed_settings),
+            feed_policy_overrides_from_runtime(&runtime_overrides),
+        );
+        engine.set_feed_policy_overrides(merged);
+
+        // BTC: seeding reverted to Binance default (wait for snapshot), trades_lead stayed false,
+        // caps_book_depth became true -> uses feed_settings.max_book_depth_bps (500).
+        assert_eq!(engine.seeding_for(&btc), (false, LEVEL_UPDATES_TO_SEED));
+        assert!(!engine.trades_lead_the_book_for(&btc));
+        assert!(engine.caps_book_depth_for(&btc));
+        assert_eq!(engine.max_book_depth_bps_for(&btc), Some(500.0));
+
+        // ETH: untouched by runtime_overrides, keeps feed_settings.
+        assert_eq!(engine.seeding_for(&eth), (true, 1));
+        assert!(!engine.trades_lead_the_book_for(&eth));
+
+        // Coinbase: added by runtime_overrides.
+        assert!(engine.trades_lead_the_book_for(&coinbase));
     }
 }
