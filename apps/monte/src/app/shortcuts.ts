@@ -47,17 +47,6 @@ function press(selector: string): boolean {
   return true;
 }
 
-/** Moves a set of segmented options on by one, wrapping, as a click on the next would. */
-function stepSegmented(label: string, step: number): boolean {
-  const group = page()?.querySelector<HTMLElement>(`.ds-segmented[aria-label="${label}"]`);
-  if (!group) return false;
-  const options = [...group.querySelectorAll<HTMLButtonElement>(".ds-segmented__option")].filter(o => !o.disabled);
-  if (!options.length) return false;
-  const at = options.findIndex(o => o.getAttribute("aria-pressed") === "true");
-  options[(at + step + options.length) % options.length].click();
-  return true;
-}
-
 function cycle<T>(list: readonly T[], value: T, step: number): T {
   const at = list.indexOf(value);
   return list[((at < 0 ? 0 : at) + step + list.length) % list.length];
@@ -311,7 +300,13 @@ export function buildShortcuts(deps: ShortcutDeps): Shortcut[] {
     },
     { id: "st-ack", keys: "e", label: "Acknowledge this strategy's non-critical alerts", group: "Strategy", scope: "strategy", run: () => acknowledge(onStrategy(), deps), command: { icon: "check" } },
     { id: "st-ack-all", keys: "shift+e", label: "Acknowledge all this strategy's alerts, critical too", group: "Strategy", scope: "strategy", run: () => acknowledge(onStrategy(), deps, true) },
-    { id: "st-window", keys: "w", label: "Next price chart window", group: "Strategy", scope: "strategy", run: () => { if (!stepSegmented("Window", 1)) return false; } },
+    {
+      id: "st-window", keys: "w", label: "Next price chart window", group: "Strategy", scope: "strategy",
+      run: () => {
+        const windows = MARKET_WINDOWS.map(w => w.value);
+        setPref("marketWindow", cycle(windows, state.prefs.marketWindow as (typeof windows)[number], 1));
+      },
+    },
     { id: "st-more", keys: "+", also: ["="], label: "More book levels", group: "Strategy", scope: "strategy", run: () => stepLevels("bookLevels", 1) },
     { id: "st-fewer", keys: "-", label: "Fewer book levels", group: "Strategy", scope: "strategy", run: () => stepLevels("bookLevels", -1) },
     {

@@ -37,7 +37,6 @@ try {
 }
 const LOG_LIMIT = 2000; // as many as the backend keeps per strategy
 const SAMPLE_LIMIT = 300; // one per second: five minutes of trend
-const MID_LIMIT = 1800; // one per second: thirty minutes of price
 
 /**
  * On a narrow window the side panel floats over the books, so it starts
@@ -62,8 +61,6 @@ export interface Sample {
   /** MON spent on gas this run, for the rate it is being spent at. */
   gas: number | null;
 }
-
-export interface MidSample { t: number; mid: number; fv: number | null }
 
 /** One actor's fair value against its book's midpoint, averaged. */
 export interface MidOffset { actor: string; instrument: string; value: number; t: number }
@@ -120,8 +117,6 @@ export const state = {
   logs: new Map<string, LogLine[]>(),
   unreadErrors: new Map<string, number>(),
   errorTimes: new Map<string, number[]>(),
-  /** Mid price and first fair value per market, one sample a second. */
-  mids: new Map<string, MidSample[]>(),
   /** Touch, fair values, order lifetimes and fills per market, for the ladder charts. */
   market: new MarketHistory(),
   /** Our fills per strategy, newest last, kept beyond the backend's short window. */
@@ -259,6 +254,8 @@ export function notConnected(): boolean {
 /** Moves the connection to `next`, remembering when it stopped or started being live. */
 function setConnection(next: ConnectionState, message: string, changes: Partial<typeof state.connection> = {}) {
   const wasLive = state.connection.state === "live";
+  // Prices stop where the data did; they are not drawn on as if still true.
+  if (wasLive && next !== "live") state.market.pause(now());
   const sinceMs = wasLive !== (next === "live") ? Date.now() : state.connection.sinceMs;
   state.connection = { ...state.connection, ...changes, state: next, message, sinceMs };
 }
@@ -286,7 +283,7 @@ export function onLayoutChange(hook: ((change: LayoutChange) => void) | null) {
 }
 
 /** Preferences that rearrange cards: the cards travel to their new places. */
-const LAYOUT_PREFS = new Set<keyof Prefs>(["workspace", "levels", "bookLevels", "layouts", "marketView", "expanded"]);
+const LAYOUT_PREFS = new Set<keyof Prefs>(["workspace", "levels", "bookLevels", "layouts", "marketView", "expanded", "strategyBooks"]);
 
 export function setPref<K extends keyof Prefs>(key: K, value: Prefs[K]) {
   if (LAYOUT_PREFS.has(key) && value !== state.prefs[key]) beforeLayout?.({ kind: "cards", exits: key === "workspace" });
@@ -379,7 +376,8 @@ function recordMarkets() {
     strategy,
     online: telemetry(strategy, t).state === "online",
   }));
-  state.market.record(t, state.books, contributors, (strategy, ns) => botTimeMs(strategy, ns));
+  // Books from a backend that lost its own feed are not the market's: their lines stop.
+  state.market.record(t, dataLive() ? state.books : new Map(), contributors, (strategy, ns) => botTimeMs(strategy, ns));
 }
 
 /**
@@ -505,8 +503,13 @@ export function applyLog(update: { strategy_id: string; lines?: LogLine[] }) {
   const lastId = existing.length ? existing[existing.length - 1].id ?? -Infinity : -Infinity;
   const fresh = lines.filter(line => line.id == null || line.id > lastId);
   state.logs.set(id, existing.concat(fresh).slice(-LOG_LIMIT));
+  countLines(id, fresh);
+}
+
+/** Mode changes (from `modes`, in order) and errors in lines new to the console. */
+function countLines(id: string, fresh: LogLine[], modes = fresh) {
   let modeChanged = false;
-  for (const line of fresh) {
+  for (const line of modes) {
     const change = parseModeChange(line.text);
     if (change) {
       state.modeChanges.set(id, change);
@@ -530,11 +533,27 @@ export function applyLog(update: { strategy_id: string; lines?: LogLine[] }) {
   invalidate("log");
 }
 
+/**
+ * Merges the stored log, as fetched, with what the stream brought. Lines are
+ * matched by id, so those that went by while the stream was down fill their
+ * gap instead of being dropped; their mode changes and errors count as if
+ * they had been streamed.
+ */
 export function replaceLog(strategyId: string, lines: LogLine[]) {
   const streamed = state.logs.get(strategyId) ?? [];
   const firstStreamed = streamed.length ? streamed[0].id ?? Infinity : Infinity;
   const older = lines.filter(line => line.id == null || line.id < firstStreamed);
-  state.logs.set(strategyId, older.concat(streamed).slice(-LOG_LIMIT));
+  const known = new Set(streamed.map(line => line.id));
+  const missed = lines.filter(line => line.id != null && line.id > firstStreamed && !known.has(line.id));
+  const merged = missed.length
+    ? older.concat(streamed, missed).sort((a, b) => (a.id ?? -Infinity) - (b.id ?? -Infinity))
+    : older.concat(streamed);
+  state.logs.set(strategyId, merged.slice(-LOG_LIMIT));
+  if (missed.length) {
+    // A missed mode change counts only if nothing streamed since says otherwise.
+    const lastChange = streamed.reduce((at, line) => (parseModeChange(line.text) ? Math.max(at, line.id ?? -Infinity) : at), -Infinity);
+    countLines(strategyId, missed, missed.filter(line => line.id! > lastChange));
+  }
   // The stored log may hold a mode change from before the console opened.
   if (!state.modeChanges.has(strategyId)) {
     let change: ModeChange | null = null;
@@ -647,14 +666,6 @@ export function sample() {
     });
     if (series.length > SAMPLE_LIMIT) series.splice(0, series.length - SAMPLE_LIMIT);
     state.samples.set(id, series);
-  }
-  for (const [instrument, book] of state.books) {
-    const mid = Number(book.mid);
-    if (!Number.isFinite(mid) || book.valid === false) continue;
-    const series = state.mids.get(instrument) ?? [];
-    series.push({ t, mid, fv: fairValuesFor(instrument)[0]?.value ?? null });
-    if (series.length > MID_LIMIT) series.splice(0, series.length - MID_LIMIT);
-    state.mids.set(instrument, series);
   }
   recomputeAlerts();
   recordHealth(Date.now(), [
@@ -887,15 +898,56 @@ export function strategyInstruments(strategy: Strategy | null | undefined): stri
 }
 
 /**
- * Instruments the stream must carry books for: the workspace, the strategy
- * on screen and, with `everyTraded`, every market a strategy trades (for the
- * fair value against midpoint column).
+ * The strategy's books on screen: its traded ones unless taken off, then the
+ * references added to them, in the order the strategy lists them.
  */
-export function wantedInstruments(focusedStrategy: string | null, everyTraded = false): Set<string> {
-  const wanted = new Set(state.prefs.workspace.map(panel => panel.instrument));
-  const strategy = focusedStrategy ? state.strategies.get(focusedStrategy) : null;
-  for (const instrument of strategyInstruments(strategy)) wanted.add(instrument);
-  if (everyTraded) {
+export function shownBooks(strategy: Strategy | null | undefined): string[] {
+  if (!strategy) return [];
+  const choice = state.prefs.strategyBooks[strategy.strategy_id];
+  const traded = new Set(tradedInstruments(strategy));
+  return strategyInstruments(strategy).filter(instrument => (traded.has(instrument)
+    ? !choice?.hidden.includes(instrument)
+    : !!choice?.shown.includes(instrument)));
+}
+
+/** Shows or takes off one of a strategy's books. */
+export function setBookShown(strategy: Strategy, instrument: string, on: boolean) {
+  const id = strategy.strategy_id;
+  const choice = state.prefs.strategyBooks[id] ?? { hidden: [], shown: [] };
+  const traded = tradedInstruments(strategy).includes(instrument);
+  const without = (list: string[]) => list.filter(item => item !== instrument);
+  const next = traded
+    ? { ...choice, hidden: on ? without(choice.hidden) : [...without(choice.hidden), instrument] }
+    : { ...choice, shown: on ? [...without(choice.shown), instrument] : without(choice.shown) };
+  const all = { ...state.prefs.strategyBooks };
+  if (next.hidden.length || next.shown.length) all[id] = next;
+  else delete all[id];
+  setPref("strategyBooks", all);
+}
+
+/** What is on screen that needs live books. */
+export interface BookNeeds {
+  /** The strategy whose chosen books are shown (its page, or the overview's books). */
+  strategy: string | null;
+  /** Its traded markets too, shown or not: its price chart is drawn from them. */
+  traded?: boolean;
+  /** The Instruments page: the workspace's markets. */
+  workspace?: boolean;
+  /** Every market a strategy trades, for the fair value against midpoint column. */
+  everyTraded?: boolean;
+}
+
+/**
+ * Instruments the stream must carry books for: only what is on screen. The
+ * backend sends every client the books any of them asks for, so a book asked
+ * for and not shown costs every page watching this backend, not just this one.
+ */
+export function wantedInstruments(needs: BookNeeds): Set<string> {
+  const wanted = new Set(needs.workspace ? state.prefs.workspace.map(panel => panel.instrument) : []);
+  const strategy = needs.strategy ? state.strategies.get(needs.strategy) : null;
+  for (const instrument of shownBooks(strategy)) wanted.add(instrument);
+  if (needs.traded) for (const instrument of tradedInstruments(strategy)) wanted.add(instrument);
+  if (needs.everyTraded) {
     for (const other of state.strategies.values()) for (const instrument of tradedInstruments(other)) wanted.add(instrument);
   }
   return wanted;

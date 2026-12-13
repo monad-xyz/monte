@@ -122,7 +122,10 @@ function draw(canvas: HTMLCanvasElement, width: number, height: number, o: DrawO
   const fills = (entry?.fills ?? []).filter(fill => wanted(fill.strategy) && fill.t >= t0 && fill.t <= t1);
   const fvKeys = new Set<string>();
   for (let i = from; i < samples.length; i++) for (const key of Object.keys(samples[i].fvs)) if (wanted(key)) fvKeys.add(key);
-  const fvColor = new Map(Array.from(fvKeys).sort().map((key, i) => [key, color(FV_COLORS[i % FV_COLORS.length], "#a78bfa")]));
+  // One fair value is grey: the palette's first colours sit too near bid blue and ask orange.
+  const fvColor = new Map(Array.from(fvKeys).sort().map((key, i, all) => [key, all.length === 1
+    ? color("--chart-neutral", "#9ca3af")
+    : color(FV_COLORS[i % FV_COLORS.length], "#a78bfa")]));
 
   let yOf: (price: number) => number;
   if (o.layout.kind === "aligned") {
@@ -282,6 +285,8 @@ function draw(canvas: HTMLCanvasElement, width: number, height: number, o: DrawO
     for (let i = from; i < samples.length; i++) {
       const v = value(samples[i]);
       if (v == null || !Number.isFinite(v)) {
+        // The value held until this moment, then nothing is known.
+        if (started) ctx.lineTo(xOf(samples[i].t), lastY);
         started = false;
         continue;
       }
@@ -332,7 +337,8 @@ function draw(canvas: HTMLCanvasElement, width: number, height: number, o: DrawO
   ctx.globalAlpha = 1;
   step(s => s.bid, colors.bid, 1.25);
   step(s => s.ask, colors.ask, 1.25);
-  for (const [key, stroke] of fvColor) step(s => s.fvs[key], stroke, 1.5);
+  // Dashed, so a fair value is never read as a quote whatever its colour.
+  for (const [key, stroke] of fvColor) step(s => s.fvs[key], stroke, 1.5, [4, 3]);
 
   // Fills: up for buys, down for sells; hollow while the order was only partly filled.
   const r = aligned ? 5 : 4.5;
@@ -379,7 +385,9 @@ function draw(canvas: HTMLCanvasElement, width: number, height: number, o: DrawO
     // The state at that moment is the last sample at or before it.
     let at: MarketSample | null = null;
     for (let i = from; i < samples.length && samples[i].t <= t; i++) at = samples[i];
-    if (at) {
+    if (at?.gap) {
+      tip = [`${f.clock(t)} UTC`, "No data: this book was not being received"];
+    } else if (at) {
       tip = [`${f.clock(t)} UTC`];
       if (at.ask != null) tip.push(`Ask ${o.format(at.ask)}`);
       if (at.bid != null) {

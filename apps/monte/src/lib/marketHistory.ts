@@ -9,15 +9,20 @@ import type { Book, Order, Strategy } from "./types.ts";
 import { lowerBound } from "./search.ts";
 
 export const MARKET_HISTORY_MS = 30 * 60_000;
-/** Snapshots closer together than this update the last sample instead of adding one. */
-const SAMPLE_EVERY_MS = 250;
 
+/**
+ * What a market showed from `t` until the next sample: a value holds from the
+ * moment it was seen until it is replaced, so a sample is only added when
+ * something changed, at the time of the snapshot that first carried it.
+ */
 export interface MarketSample {
   t: number;
   bid: number | null;
   ask: number | null;
   /** Fair value per strategy; null while the strategy reports it invalid. */
   fvs: Record<string, number | null>;
+  /** Nothing is known from here on: the book stopped arriving, or the data froze. */
+  gap?: true;
 }
 
 /** One stretch of an order resting at one price. A price change ends it and starts another. */
@@ -92,6 +97,18 @@ export function inferTick(previous: number | null, book: Pick<Book, "bids" | "as
   return Number.isFinite(tick) ? tick : null;
 }
 
+function sameQuote(sample: MarketSample, bid: number | null, ask: number | null, fvs: Record<string, number | null>) {
+  if (sample.bid !== bid || sample.ask !== ask) return false;
+  const keys = Object.keys(fvs);
+  return keys.length === Object.keys(sample.fvs).length && keys.every(key => key in sample.fvs && sample.fvs[key] === fvs[key]);
+}
+
+/** Drops what fell out of the window in one splice, keeping the sample in force at its start. */
+function trim(entry: InstrumentHistory, cutoff: number) {
+  const stale = lowerBound(entry.samples, cutoff) - 1;
+  if (stale > 0) entry.samples.splice(0, stale);
+}
+
 interface Tracking {
   /** Open spans by order id. */
   open: Map<string, OrderSpan>;
@@ -108,6 +125,19 @@ export class MarketHistory {
 
   get(instrument: string): InstrumentHistory | undefined {
     return this.byInstrument.get(instrument);
+  }
+
+  /**
+   * The data stopped at `t` (the stream was lost): every line stops there, and
+   * the next snapshot starts them again even if nothing moved meanwhile.
+   */
+  pause(t: number) {
+    for (const entry of this.byInstrument.values()) this.stop(entry, t);
+  }
+
+  private stop(entry: InstrumentHistory, t: number) {
+    const last = entry.samples[entry.samples.length - 1];
+    if (last && !last.gap) entry.samples.push({ t: Math.max(t, last.t), bid: null, ask: null, fvs: {}, gap: true });
   }
 
   private ensure(instrument: string): InstrumentHistory {
@@ -143,13 +173,15 @@ export class MarketHistory {
           if (!(strategy.strategy_id in fvs) || (fvs[strategy.strategy_id] == null && value != null)) fvs[strategy.strategy_id] = value;
         }
       }
-      const sample = { t, bid, ask, fvs };
       const last = entry.samples[entry.samples.length - 1];
-      if (last && t - last.t < SAMPLE_EVERY_MS && t >= last.t) entry.samples[entry.samples.length - 1] = { ...sample, t: last.t };
-      else entry.samples.push(sample);
-      // One splice for everything past the window, not a shift per sample.
-      const stale = lowerBound(entry.samples, cutoff);
-      if (stale) entry.samples.splice(0, stale);
+      // The same as before still holds: no new point, or a flat line would be drawn as news.
+      if (!last || last.gap || !sameQuote(last, bid, ask, fvs)) entry.samples.push({ t: last ? Math.max(t, last.t) : t, bid, ask, fvs });
+    }
+    // A book no longer sent (no one asks for it, or its feed went away): what
+    // it showed is not known past now, so its line stops here.
+    for (const [instrument, entry] of this.byInstrument) {
+      if (!books.has(instrument)) this.stop(entry, t);
+      trim(entry, cutoff);
     }
 
     for (const { strategy, online } of contributors) {

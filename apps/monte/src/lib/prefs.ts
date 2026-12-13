@@ -54,6 +54,11 @@ export interface Prefs {
   marketOrders: boolean;
   /** Ladders shown with their chart, by instrument, outside the "both" view. */
   expanded: string[];
+  /**
+   * Each strategy's books, by strategy id, as changed from the default (its
+   * traded books, no references): traded books taken off, references added.
+   */
+  strategyBooks: Record<string, BookChoice>;
   /** Desktop notifications for new critical alerts while the tab is in the background. */
   notify: boolean;
   /** Shortcuts of a single character ("j", "g o"); off for speech input and the like. */
@@ -62,6 +67,11 @@ export interface Prefs {
   overviewBooks: boolean;
   /** Soft sounds when buttons, tabs and switches are pressed. */
   sounds: boolean;
+}
+
+export interface BookChoice {
+  hidden: string[];
+  shown: string[];
 }
 
 export type MarketView = "ladders" | "price" | "both";
@@ -102,6 +112,7 @@ export const DEFAULT_PREFS: Prefs = {
   marketWindow: 5 * 60_000,
   marketOrders: true,
   expanded: [],
+  strategyBooks: {},
   // The desktop app notifies from the start; macOS asks for permission once.
   notify: isDesktop,
   characterKeys: true,
@@ -135,6 +146,11 @@ export function validPrefs(prefs: Prefs): Prefs {
   if (!MARKET_WINDOWS.some(w => w.value === out.marketWindow)) out.marketWindow = DEFAULT_PREFS.marketWindow;
   out.marketOrders = out.marketOrders !== false;
   if (!Array.isArray(out.expanded)) out.expanded = [];
+  const strings = (list: unknown) => (Array.isArray(list) ? list.filter((item): item is string => typeof item === "string") : []);
+  const books = out.strategyBooks && typeof out.strategyBooks === "object" && !Array.isArray(out.strategyBooks) ? out.strategyBooks : {};
+  out.strategyBooks = Object.fromEntries(Object.entries(books)
+    .map(([id, choice]) => [id, { hidden: strings(choice?.hidden), shown: strings(choice?.shown) }] as const)
+    .filter(([, choice]) => choice.hidden.length || choice.shown.length));
   out.workspace = out.workspace.filter(panel => panel && typeof panel.instrument === "string");
   for (const key of ["levels", "bookLevels"] as const) {
     const value = Math.round(Number(out[key]));

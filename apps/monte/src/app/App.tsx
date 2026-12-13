@@ -50,15 +50,20 @@ function useBackend(route: Route) {
   const focused = route.page === "strategy" ? route.id : route.page === "drawer" || route.page === "watch" ? null : state.prefs.selected;
   const focusedRef = useRef(focused);
   focusedRef.current = focused;
-  // The risk columns compare each strategy's fair value with its book, so they need every traded book.
-  const everyTraded = route.page === "overview" && state.prefs.tableView === "risk";
-  const everyTradedRef = useRef(everyTraded);
-  everyTradedRef.current = everyTraded;
+  // Only the books this page shows. The drawer and the watch window show none.
+  const needs: store.BookNeeds = route.page === "strategy" ? { strategy: route.id, traded: true }
+    : route.page === "overview" ? {
+      strategy: state.prefs.overviewBooks ? state.prefs.selected : null,
+      // The risk columns compare each strategy's fair value with its book, so they need every traded book.
+      everyTraded: state.prefs.tableView === "risk",
+    }
+      : route.page === "markets" ? { strategy: null, workspace: true }
+        : { strategy: null };
+  const needsRef = useRef(needs);
+  needsRef.current = needs;
 
-  // The drawer and the watch window show no books: their stream carries none.
-  const bookless = route.page === "drawer" || route.page === "watch";
   const stream = useMemo(() => {
-    const sync = () => stream.open(bookless ? new Set<string>() : store.wantedInstruments(focusedRef.current, everyTradedRef.current));
+    const sync = () => stream.open(store.wantedInstruments(needsRef.current));
     const stream = Object.assign(
       api.createStream({
         snapshot: data => {
@@ -68,7 +73,12 @@ function useBackend(route: Route) {
         },
         log: store.applyLog,
         instruments: store.applyInstruments,
-        open: () => focusedRef.current && load(focusedRef.current),
+        open: ({ resumed }) => {
+          // Log lines broadcast while the stream was down were missed: read the logs again.
+          if (resumed) logRead.clear();
+          // Also what failed before the backend could be reached; what was read is not read twice.
+          if (focusedRef.current) load(focusedRef.current);
+        },
         alive: store.backendAlive,
         error: ({ retryAt, silent }) => store.setDisconnected(
           retryAt == null ? "Lost the event stream; reconnecting…" : silent ? "No updates from the backend" : "Cannot reach the backend",
@@ -105,17 +115,15 @@ function useBackend(route: Route) {
       : route.page === "simulations" ? simulationPageName(route.id) : null);
   }, [route]);
 
-  // A new focus or workspace changes which books the stream must carry.
+  // A new page, focus or choice of books changes which books the stream must
+  // carry; the stream compares and reopens only when they differ.
   useTopics("prefs");
-  const workspaceKey = state.prefs.workspace.map(panel => panel.instrument).join("|");
   useEffect(() => {
     stream.sync();
+  });
+  useEffect(() => {
     if (focused) load(focused);
-  }, [stream, focused, workspaceKey]);
-
-  useEffect(() => {
-    stream.sync();
-  }, [stream, everyTraded]);
+  }, [focused]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -142,17 +150,26 @@ async function loadHistory(id: string) {
   }
 }
 
+/**
+ * Strategies whose stored log was read since the stream last dropped. Lines
+ * after that arrive on the stream, so the log (up to 2,000 lines) is not
+ * fetched again on every visit, only after the stream was down.
+ */
+const logRead = new Set<string>();
 async function loadLog(id: string) {
+  if (logRead.has(id)) return;
+  logRead.add(id);
   try {
     store.replaceLog(id, (await api.fetchLog(id)).lines ?? []);
   } catch (error) {
+    logRead.delete(id);
     console.warn(error);
   }
 }
 
 function load(id: string) {
   loadHistory(id);
-  loadLog(id);
+  void loadLog(id);
 }
 
 /**

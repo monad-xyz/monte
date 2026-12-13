@@ -112,3 +112,10 @@ a.log__hash { text-decoration: none; }
 /* The arrows that move a whole section up or down the page. */
 .section-move { display: inline-flex; align-items: center; gap: var(--space-0-5); flex: none; }
 .strategy__tabs-bar .section-move { padding-right: var(--space-1); }
+
+/* ---- Which books are shown ---- */
+.book-chooser { width: min(300px, calc(100vw - 32px)); max-height: 360px; overflow: auto; display: flex; flex-direction: column; gap: var(--space-3); }
+.book-chooser__option { display: flex; align-items: center; gap: var(--space-2); min-width: 0; padding: var(--space-0-5) 0; cursor: pointer; }
+.book-chooser__option input { accent-color: var(--color-accent); }
+.book-chooser__venue { margin-left: auto; color: var(--color-text-muted); font-size: var(--text-sm); white-space: nowrap; }
+.market-chart .market-canvas--chart { height: 220px; }
