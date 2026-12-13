@@ -291,6 +291,79 @@ fn typed_ws_parsers_handle_fast_path_reordered_keys_and_numeric_variants() {
         Side::Sell
     );
     assert_eq!(trades[0].trade_id.unwrap().get(), "98765");
-    assert_eq!(trades[0].liquidation.unwrap_or(false), false);
+    assert!(trades[0].liquidation.is_none());
 }
 
+#[test]
+fn handle_text_routes_fallback_frames_and_rejects_malformed_or_mismatched_streams() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ns = now_ms * 1_000_000;
+    with_recorder_env(&runtime, "atlas_handle_text_fallback", &[4294967297], &[], |root| {
+        let config = runtime.block_on(Config::from_env()).unwrap();
+        let schema: &'static Schema = Box::leak(Box::new(
+            Schema::parse_str(include_str!("../schemas/atlas_market_event.avsc")).unwrap(),
+        ));
+        let mut app = App::from_config(config, schema).unwrap();
+        app.pending.insert(1, (4294967297, Stream::OrderBook));
+        app.pending.insert(2, (4294967297, Stream::Trades));
+
+        assert!(
+            app.handle_text(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"subscriptionId":"b1"}}"#,
+                now_ns,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            app.handle_text(
+                r#"{"jsonrpc":"2.0","id":2,"result":{"subscriptionId":"t1"}}"#,
+                now_ns,
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Reordered keys force the WsRoute fallback for stream.order_book.
+        let reordered_snapshot = format!(
+            r#"{{"params":{{"subscriptionId":"b1","seq":1,"snapshot":true,"data":{{"updateId":100,"timestamp":"{now_ms}","bids":[["70200","0.3"]],"asks":[["70300","1.2"]]}}}},"method":"stream.order_book","jsonrpc":"2.0"}}"#
+        );
+        assert!(app.handle_text(&reordered_snapshot, now_ns).unwrap().is_none());
+
+        // Leading whitespace forces the WsRoute fallback for stream.order_book delta with null bids.
+        let spaced_delta = r#" { "jsonrpc":"2.0","method":"stream.order_book","params":{"subscriptionId":"b1","seq":"2","snapshot":null,"data":{"updateId":"105","prevUpdateId":100,"timestamp":null,"bids":null,"asks":[["70300","0"]]}}}"#;
+        assert!(app.handle_text(spaced_delta, now_ns).unwrap().is_none());
+
+        // Reordered keys force the WsRoute fallback for stream.trades with numeric tradeId and null liquidation.
+        let reordered_trade = format!(
+            r#"{{"params":{{"subscriptionId":"t1","seq":"1","snapshot":false,"data":[{{"price":"70280","size":"0.1","side":"sell","timestamp":{now_ms},"tradeId":98765,"liquidation":null}}]}},"method":"stream.trades","jsonrpc":"2.0"}}"#
+        );
+        assert!(app.handle_text(&reordered_trade, now_ns).unwrap().is_none());
+
+        // Fast-path prefix with malformed params must fall through to WsRoute and return an error.
+        let bad_fast_path = r#"{"jsonrpc":"2.0","method":"stream.order_book","params":{"subscriptionId":"b1","seq":3,"snapshot":false,"data":{"updateId":106,"prevUpdateId":105,"timestamp":"not-a-ts","bids":[],"asks":[]}}}"#;
+        let err = app.handle_text(bad_fast_path, now_ns).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("bad ATLAS order_book params"),
+            "{err:#}"
+        );
+
+        // Mismatched stream method for a subscription must error (not silently mis-dispatch in release).
+        let mismatched = format!(
+            r#"{{"jsonrpc":"2.0","method":"stream.order_book","params":{{"subscriptionId":"t1","seq":2,"snapshot":false,"data":{{"updateId":107,"prevUpdateId":105,"timestamp":{now_ms},"bids":[],"asks":[]}}}}}}"#
+        );
+        let err = app.handle_text(&mismatched, now_ns).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("ATLAS order_book frame arrived for trades subscription"),
+            "{err:#}"
+        );
+
+        app.flush_live().unwrap();
+        app.close_writers().unwrap();
+
+        let files = segment_files(&root.join("market_data/atlas/perp/events/BTCUSDTP"));
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(segment_rows(&files[0]), 3, "snapshot, delta, and trade");
+    });
+}

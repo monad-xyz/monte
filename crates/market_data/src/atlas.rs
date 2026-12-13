@@ -377,29 +377,32 @@ impl App {
         (owned, market_id, stream)
     }
 
-    /// Check subscription existence and monotonic `seq`. Returns
-    /// `Ok(Some((market_id, seq)))` when the frame should be processed,
-    /// `Ok(None)` when the subscription is unknown, or `Err(lost)` when `seq`
-    /// skipped/repeated and the subscription was dropped for resubscribe.
+    /// Check subscription existence and monotonic `seq`.
     fn check_subscription_seq(
         &mut self,
         subscription_id: &str,
         seq: Option<u64>,
-    ) -> Result<Result<Option<(u64, Stream, u64)>, (String, u64, Stream)>> {
+    ) -> Result<SeqCheck> {
         let Some(subscription) = self.subscriptions.get(subscription_id) else {
-            return Ok(Ok(None));
+            return Ok(SeqCheck::Unknown);
         };
         let market_id = subscription.market_id;
         let stream = subscription.stream;
         let expected_seq = subscription.seq.map_or(1, |last| last + 1);
         let seq = seq.context("ATLAS frame without seq")?;
         if seq != expected_seq {
-            return Ok(Err(self.drop_lost(subscription_id, market_id, stream)));
+            return Ok(SeqCheck::Lost(
+                self.drop_lost(subscription_id, market_id, stream),
+            ));
         }
         if let Some(subscription) = self.subscriptions.get_mut(subscription_id) {
             subscription.seq = Some(seq);
         }
-        Ok(Ok(Some((market_id, stream, seq))))
+        Ok(SeqCheck::Ready {
+            market_id,
+            stream,
+            seq,
+        })
     }
 
     fn on_book_params(
@@ -408,12 +411,21 @@ impl App {
         received_ns: i64,
     ) -> Result<Option<(String, u64, Stream)>> {
         let subscription_id = params.subscription_id.as_deref().unwrap_or_default();
-        let (market_id, stream, seq) = match self.check_subscription_seq(subscription_id, params.seq)? {
-            Ok(Some(checked)) => checked,
-            Ok(None) => return Ok(None),
-            Err(lost) => return Ok(Some(lost)),
+        let (market_id, stream, seq) = match self.check_subscription_seq(subscription_id, params.seq)?
+        {
+            SeqCheck::Ready {
+                market_id,
+                stream,
+                seq,
+            } => (market_id, stream, seq),
+            SeqCheck::Unknown => return Ok(None),
+            SeqCheck::Lost(lost) => return Ok(Some(lost)),
         };
-        debug_assert_eq!(stream, Stream::OrderBook);
+        ensure!(
+            stream == Stream::OrderBook,
+            "ATLAS order_book frame arrived for {} subscription {subscription_id:?}",
+            stream.name()
+        );
         let Some(market) = self.markets.get_mut(&market_id) else {
             return Ok(None);
         };
@@ -435,12 +447,21 @@ impl App {
         received_ns: i64,
     ) -> Result<Option<(String, u64, Stream)>> {
         let subscription_id = params.subscription_id.as_deref().unwrap_or_default();
-        let (market_id, stream, seq) = match self.check_subscription_seq(subscription_id, params.seq)? {
-            Ok(Some(checked)) => checked,
-            Ok(None) => return Ok(None),
-            Err(lost) => return Ok(Some(lost)),
+        let (market_id, stream, seq) = match self.check_subscription_seq(subscription_id, params.seq)?
+        {
+            SeqCheck::Ready {
+                market_id,
+                stream,
+                seq,
+            } => (market_id, stream, seq),
+            SeqCheck::Unknown => return Ok(None),
+            SeqCheck::Lost(lost) => return Ok(Some(lost)),
         };
-        debug_assert_eq!(stream, Stream::Trades);
+        ensure!(
+            stream == Stream::Trades,
+            "ATLAS trades frame arrived for {} subscription {subscription_id:?}",
+            stream.name()
+        );
         let Some(market) = self.markets.get_mut(&market_id) else {
             return Ok(None);
         };
@@ -472,6 +493,16 @@ impl App {
         }
         Ok(())
     }
+}
+
+enum SeqCheck {
+    Ready {
+        market_id: u64,
+        stream: Stream,
+        seq: u64,
+    },
+    Unknown,
+    Lost((String, u64, Stream)),
 }
 
 #[derive(Deserialize)]
