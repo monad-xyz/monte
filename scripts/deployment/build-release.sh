@@ -20,6 +20,9 @@
 # It refuses a checkout with uncommitted changes, since those binaries would
 # match no commit the other host could check out.
 #
+# --check runs `cargo check --locked` on the release packages without building
+# release binaries (cannot be combined with --stage).
+#
 # Everything runs inside main so that a pull which changes this file cannot
 # change the script mid-run: sh has read all of it before main starts.
 set -eu
@@ -29,8 +32,32 @@ PACKAGES="-p monte-market-data -p monte-market-data-recorder
     -p monte-runtime -p monte-live-viewer"
 
 usage() {
-    echo "usage: build-release.sh [--pull] [--extension-manifest PATH] [--stage DIR]" >&2
+    echo "usage: build-release.sh [--pull] [--extension-manifest PATH] [--stage DIR] [--check]" >&2
     exit 2
+}
+
+resolve_cargo() {
+    if [ -x "$HOME/.cargo/bin/cargo" ]; then
+        printf '%s\n' "$HOME/.cargo/bin/cargo"
+    elif [ -n "${CARGO_HOME:-}" ] && [ -x "$CARGO_HOME/bin/cargo" ]; then
+        printf '%s\n' "$CARGO_HOME/bin/cargo"
+    elif command -v cargo >/dev/null 2>&1; then
+        command -v cargo
+    else
+        echo "build-release.sh: cargo not found in \$HOME/.cargo/bin, \$CARGO_HOME/bin, or PATH" >&2
+        exit 1
+    fi
+}
+
+sha256_files() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        LC_ALL=C sha256sum "$@"
+    elif command -v shasum >/dev/null 2>&1; then
+        LC_ALL=C shasum -a 256 "$@"
+    else
+        echo "build-release.sh: neither sha256sum nor shasum found" >&2
+        exit 1
+    fi
 }
 
 main() {
@@ -39,20 +66,35 @@ main() {
         exit 1
     fi
     pull=false
+    check_only=false
     stage=
     extension_manifest=${MONTE_CARGO_MANIFEST_PATH:-}
     while [ $# -gt 0 ]; do
         case "$1" in
             --pull) pull=true ;;
+            --check) check_only=true ;;
             --extension-manifest) [ $# -ge 2 ] || usage; extension_manifest=$2; shift ;;
             --stage) [ $# -ge 2 ] || usage; stage=$2; shift ;;
             *) usage ;;
         esac
         shift
     done
+    if $check_only && [ -n "$stage" ]; then
+        echo "build-release.sh: --check cannot be combined with --stage" >&2
+        exit 2
+    fi
     cd "$(dirname "$0")/../.."
     if $pull; then
         git pull --ff-only
+    fi
+    CARGO=$(resolve_cargo)
+    if $check_only; then
+        # shellcheck disable=SC2086 # PACKAGES is a list of arguments.
+        "$CARGO" check --locked $PACKAGES --bins
+        if [ -n "$extension_manifest" ]; then
+            "$CARGO" check --manifest-path "$extension_manifest" --bins
+        fi
+        exit 0
     fi
     # Untracked files count only where the binaries are built from, the same
     # paths crates/build_git_commit.rs stamps -dirty for: cargo builds an
@@ -79,7 +121,7 @@ main() {
         fi
     fi
     # shellcheck disable=SC2086 # PACKAGES is a list of arguments.
-    "$HOME/.cargo/bin/cargo" build --release --locked $PACKAGES --bins
+    "$CARGO" build --release --locked $PACKAGES --bins
     if [ -n "$extension_manifest" ]; then
         build_extension_binaries "$extension_manifest"
     fi
@@ -96,13 +138,13 @@ main() {
 # so systemd units and local tools pick them up.
 build_extension_binaries() {
     manifest=$1
-    "$HOME/.cargo/bin/cargo" build --release --manifest-path "$manifest" --bins
+    "$CARGO" build --release --manifest-path "$manifest" --bins
     mkdir -p target/release
     ext_list=$(mktemp)
     trap 'rm -f "$ext_list"' EXIT
-    "$HOME/.cargo/bin/cargo" build --release --manifest-path "$manifest" --bins \
+    "$CARGO" build --release --manifest-path "$manifest" --bins \
         --message-format=json-render-diagnostics \
-        | grep -o '"executable":"[^"]*"' | cut -d'"' -f4 >"$ext_list"
+        | grep -o '"executable":"[^"]*"' | cut -d'"' -f4 | sort -u >"$ext_list"
     if [ ! -s "$ext_list" ]; then
         echo "build-release.sh: extension manifest $manifest produced no binaries" >&2
         exit 1
@@ -127,9 +169,9 @@ stage_binaries() {
     rm -rf "$stage_dir"
     mkdir -p "$stage_dir/bin"
     # shellcheck disable=SC2086
-    "$HOME/.cargo/bin/cargo" build --release --locked $PACKAGES --bins \
+    "$CARGO" build --release --locked $PACKAGES --bins \
         --message-format=json-render-diagnostics \
-        | grep -o '"executable":"[^"]*"' | cut -d'"' -f4 >"$stage_dir/executables"
+        | grep -o '"executable":"[^"]*"' | cut -d'"' -f4 | sort -u >"$stage_dir/executables"
     if [ ! -s "$stage_dir/executables" ]; then
         echo "build-release.sh: cargo reported no binaries to stage" >&2
         exit 1
@@ -138,9 +180,9 @@ stage_binaries() {
         cp -p "$exe" "$stage_dir/bin/"
     done <"$stage_dir/executables"
     if [ -n "$manifest" ]; then
-        "$HOME/.cargo/bin/cargo" build --release --manifest-path "$manifest" --bins \
+        "$CARGO" build --release --manifest-path "$manifest" --bins \
             --message-format=json-render-diagnostics \
-            | grep -o '"executable":"[^"]*"' | cut -d'"' -f4 >"$stage_dir/extension_executables"
+            | grep -o '"executable":"[^"]*"' | cut -d'"' -f4 | sort -u >"$stage_dir/extension_executables"
         while IFS= read -r exe; do
             cp -p "$exe" "$stage_dir/bin/"
         done <"$stage_dir/extension_executables"
@@ -151,8 +193,8 @@ stage_binaries() {
     if [ -n "$stage_ext_root" ]; then
         git -C "$stage_ext_root" rev-parse HEAD >"$stage_dir/EXTENSION_COMMIT"
     fi
-    (cd "$stage_dir" && LC_ALL=C sha256sum bin/* >SHA256SUMS)
-    echo "staged $(ls "$stage_dir/bin" | wc -l) binaries in $stage_dir"
+    (cd "$stage_dir" && sha256_files bin/* >SHA256SUMS)
+    echo "staged $(ls "$stage_dir/bin" | wc -l | tr -d ' ') binaries in $stage_dir"
 }
 
 main "$@"
