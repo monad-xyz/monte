@@ -12,6 +12,7 @@ pub mod aftermath_perps;
 mod book_orders;
 mod curve;
 mod decimal_string;
+mod hex_bytes;
 mod level_batch;
 pub mod market_data;
 mod side_levels;

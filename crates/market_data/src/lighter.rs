@@ -957,7 +957,7 @@ impl TradeExtra for LighterTradeExtra {
         Some(monte_feed::PublicTradeUpdate::Lighter(
             monte_feed::LighterTradeUpdate {
                 trade_update: trade,
-                tx_hash: crate::replay::parse_hex_bytes::<32>(&self.tx_hash),
+                tx_hash: crate::replay::parse_hex_bytes::<40>(&self.tx_hash),
                 is_maker_ask: Some(self.is_maker_ask),
                 ask_account_id: self.ask_account_id.and_then(|v| u64::try_from(v).ok()),
                 bid_account_id: self.bid_account_id.and_then(|v| u64::try_from(v).ok()),

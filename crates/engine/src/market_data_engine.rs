@@ -284,6 +284,7 @@ pub struct MarketDataEngineProfile {
     pub feed_mutate: TimedCounter,
     pub signal_graph_book: TimedCounter,
     pub signal_graph_trade: TimedCounter,
+    pub signal_graph_market_data: TimedCounter,
     pub signal_graph_after_packet: TimedCounter,
 }
 
@@ -319,12 +320,22 @@ impl MarketDataEngineProfile {
         write_counter_line(&mut output, "signal_graph_trade", &self.signal_graph_trade);
         write_counter_line(
             &mut output,
+            "signal_graph_market_data",
+            &self.signal_graph_market_data,
+        );
+        write_counter_line(
+            &mut output,
             "signal_graph_after_packet",
             &self.signal_graph_after_packet,
         );
         writeln!(&mut output, "signal_graph:").expect("write to string");
         write_counter_line(&mut output, "book_updates", &signal_graph.book_updates);
         write_counter_line(&mut output, "trade_updates", &signal_graph.trade_updates);
+        write_counter_line(
+            &mut output,
+            "market_data_updates",
+            &signal_graph.market_data_updates,
+        );
         write_counter_line(&mut output, "after_packets", &signal_graph.after_packets);
         write_counter_line(&mut output, "feed_callbacks", &signal_graph.feed_callbacks);
         write_counter_line(&mut output, "signal_updates", &signal_graph.signal_updates);
@@ -769,14 +780,15 @@ impl MarketDataEngine {
         // this process received its packet.
         let now_ns = self.live_now_ns.unwrap_or_else(|| update.timestamp());
         let mut now_notifications = self.signal_graph.set_now_ns(now_ns);
-        let mut market_data_notifications = if self
-            .signal_graph
-            .has_market_data_update_subscribers(&update.header.instrument)
-        {
-            self.signal_graph.on_market_data_update(&update)
-        } else {
-            Vec::new()
-        };
+        #[cfg(feature = "profiling")]
+        let md_start = self.profile.enabled().then(Instant::now);
+        let mut market_data_notifications = self.signal_graph.on_market_data_update(&update);
+        #[cfg(feature = "profiling")]
+        if let Some(md_start) = md_start {
+            self.profile
+                .signal_graph_market_data
+                .record(md_start.elapsed());
+        }
         // The `now_ns` change and direct `on_market_data_update` callbacks lead
         // the normalized `Feed` callbacks.
         if let CycleSink::Notifications(all) = out {
@@ -867,7 +879,7 @@ impl MarketDataEngine {
                 CycleSink::Cycles { cycles, .. } => &mut cycles[first_cycle],
                 CycleSink::Notifications(_) => unreachable!("already led the notifications"),
             };
-            now_notifications.extend(market_data_notifications);
+            append_notifications(&mut now_notifications, market_data_notifications);
             first
                 .signal_notifications_mut()
                 .splice(0..0, now_notifications);
@@ -2234,6 +2246,18 @@ mod market_data_update_dispatch_tests {
             .flat_map(|c| c.signal_notifications().iter().map(|n| n.id.as_str()))
             .collect();
         assert_eq!(notif_ids, vec!["raw_a", "raw_b", "feed_trade"]);
+
+        // Verify on_packet vs on_packet_signal_notifications parity.
+        let graph2 = SignalGraph::from_configs(&configs, &registry).expect("graph");
+        let mut direct_engine = MarketDataEngine::new(graph2, [InstrumentId::from(INST)]);
+        let direct_notifs = direct_engine.on_packet_signal_notifications(MarketDataPacket::new(
+            vec![MarketDataUpdate::trade_update(
+                InstrumentId::from(INST),
+                TradeUpdate::new(1_000, Side::Buy, 0.01, 5.0),
+            )],
+        ));
+        let direct_ids: Vec<&str> = direct_notifs.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(direct_ids, notif_ids);
     }
 }
 

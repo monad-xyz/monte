@@ -34,6 +34,8 @@ END_TS = "2026-06-23T09:05:00Z"
 
 context = [
     BookField(INSTRUMENT, "bid", "price", 0),
+    BookField(INSTRUMENT, "bid", "quantity", 0),
+    BookField(INSTRUMENT, "ask", "quantity", 0),
     BookField(INSTRUMENT, "ask", "price", 0),
     TradeAttrImpulse(INSTRUMENT, "price"),
     TradeAttrImpulse(INSTRUMENT, "signed_quantity"),
@@ -49,6 +51,8 @@ agg_attrs = (
     "buy_notional",
     "sell_notional",
     "average_price",
+    "min_price",
+    "max_price",
 )
 agg = {attr: AggressorTradeImpulse(INSTRUMENT, attr) for attr in agg_attrs}
 sampler = ImpulseSampler(agg["notional"])

@@ -494,6 +494,9 @@ impl SignalGraph {
         &mut self,
         event: &MarketDataUpdate,
     ) -> Vec<SignalNotification> {
+        if self.market_data_update_subscribers.is_empty() {
+            return Vec::new();
+        }
         let Some(subscribers) = self
             .market_data_update_subscribers
             .get(&event.header.instrument)
@@ -503,13 +506,14 @@ impl SignalGraph {
         };
         #[cfg(feature = "profiling")]
         let start = self.profile.enabled().then(Instant::now);
-        let notifications =
-            self.process_event_for(&subscribers, SignalEventKind::Trade, |signal, ctx| {
-                signal.on_market_data_update(ctx, event)
-            });
+        let notifications = self.process_event_for(
+            &subscribers,
+            SignalEventKind::MarketDataUpdate,
+            |signal, ctx| signal.on_market_data_update(ctx, event),
+        );
         #[cfg(feature = "profiling")]
         if let Some(start) = start {
-            self.profile.record_trade_update(start.elapsed());
+            self.profile.record_market_data_update(start.elapsed());
         }
         notifications
     }

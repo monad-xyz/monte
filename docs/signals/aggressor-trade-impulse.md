@@ -6,8 +6,9 @@ multi-fill aggressor trades by subscribing directly to raw
 
 - **Subscription:** direct `MarketDataUpdate` events for `instrument` (runs
   before `Feed` applies the update)
-- **Impulse:** running mode (accumulates fills while the aggressor key matches,
-  resets immediately when a new aggressor arrives)
+- **Impulse:** yes (published output resets during after-packet cleanup while
+  the internal open-aggressor accumulator persists across packets for
+  multi-packet sweeps)
 
 ## Parameters
 
@@ -19,18 +20,29 @@ multi-fill aggressor trades by subscribing directly to raw
 ## Aggressor Grouping Key By Venue
 
 - **Coinbase**: `(taker_order_id, side)` (fallback: `(venue_timestamp_ns, side)`)
-- **Hyperliquid**: `(tx_hash, taker_user, side)` (fallback: `(venue_timestamp_ns, side)`)
-- **Lighter**: `(taker_order_id, side)` (fallback: `(tx_hash, side)`, then `(venue_timestamp_ns, side)`)
-- **Binance, Bybit, OKX, Gate, Bitget, Upbit, and other venues**: `(venue_timestamp_ns, side)`
+- **Hyperliquid**: `(tx_hash, taker_user, side)` when `tx_hash` is non-zero
+  (fallback: `(venue_timestamp_ns, side)`)
+- **Lighter**: `(taker_order_id, side)` (fallback: `(tx_hash, side)` using the
+  40-byte Poseidon2 hash, then `(venue_timestamp_ns, side)`)
+- **On-chain `TradeOrder` venues (Kuru, Kuru2, Perpl, Crystal, AftermathPerps)**:
+  `(transaction_hash, taker, side)` or `(block_number, transaction_index, taker, side)`
+- **Binance, Bybit, OKX, Gate, Bitget, Upbit, and other venues**:
+  `(venue_timestamp_ns, side)` (falling back to packet/receive `timestamp_ns`
+  when `venue_timestamp_ns` is not populated)
 
 ## Behavior And Validity
 
-- Starts **invalid** before the first trade for `instrument`.
-- On each trade fill:
+- `count`, `quantity`, `signed_quantity`, `notional`, `buy_notional`, and
+  `sell_notional` start valid at `0.0` and reset their published value to `0.0`
+  in `on_after_packet`.
+- `average_price`, `min_price`, `max_price`, `side`, and `aggressor_key` start
+  invalid and reset to invalid in `on_after_packet`.
+- `aggressor_key` is emitted as a 16-character lowercase hex string
+  (`SignalValue::Text`) so CSV and DataFrame consumers avoid 64-bit integer
+  overflow or float64 precision loss.
+- On each finite trade fill:
   - If `(aggressor_key, side)` matches the open aggressor, accumulates the fill
-    into the running totals (`count`, `quantity`, `signed_quantity`,
-    `notional`, `buy_notional`, `sell_notional`, `average_price`, `min_price`,
-    `max_price`).
+    into the running totals (including across packet boundaries).
   - Otherwise, resets the running totals to the new fill.
 - Marks the Signal dirty on every trade fill so `ImpulseSampler` captures every
   step. When sampling multiple sibling `AggressorTradeImpulse` attributes

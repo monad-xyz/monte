@@ -313,28 +313,52 @@ pub struct OkxTradeUpdate {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CoinbaseTradeUpdate {
     pub trade_update: TradeUpdate,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::decimal_string::option"
+    )]
     pub taker_order_id: Option<u128>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::decimal_string::option"
+    )]
     pub maker_order_id: Option<u128>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HyperliquidTradeUpdate {
     pub trade_update: TradeUpdate,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::hex_bytes::option"
+    )]
     pub tx_hash: Option<[u8; 32]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::hex_bytes::option"
+    )]
     pub buyer: Option<[u8; 20]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::hex_bytes::option"
+    )]
     pub seller: Option<[u8; 20]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterTradeUpdate {
     pub trade_update: TradeUpdate,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tx_hash: Option<[u8; 32]>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::hex_bytes::option"
+    )]
+    pub tx_hash: Option<[u8; 40]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_maker_ask: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1409,5 +1433,83 @@ mod tests {
         assert!(!pm.caps_book_depth());
         assert!(pm.feed_waits_for_a_snapshot());
         assert!(!pm.trades_lead_the_book());
+    }
+
+    #[test]
+    fn venue_trade_updates_round_trip_through_serde_json_value() {
+        let base_trade = TradeUpdate::new(1_000, Side::Buy, 0.04, 250.0);
+
+        // Coinbase u128 order IDs exceed u64::MAX and must encode as decimal strings.
+        let taker_id = (u128::from(u64::MAX) << 64) | 0x0123_4567_89ab_cdef;
+        let maker_id = 42u128;
+        let coinbase = MarketDataUpdate::public_trade_update(
+            "COINBASE.MONUSD",
+            PublicTradeUpdate::Coinbase(CoinbaseTradeUpdate {
+                trade_update: base_trade.clone(),
+                taker_order_id: Some(taker_id),
+                maker_order_id: Some(maker_id),
+            }),
+        );
+        let cb_val = serde_json::to_value(&coinbase).expect("coinbase to_value");
+        assert_eq!(
+            cb_val["payload"]["PublicTrade"]["Coinbase"]["taker_order_id"],
+            serde_json::Value::String(taker_id.to_string())
+        );
+        assert_eq!(
+            cb_val["payload"]["PublicTrade"]["Coinbase"]["maker_order_id"],
+            serde_json::Value::String(maker_id.to_string())
+        );
+        let cb_roundtrip: MarketDataUpdate =
+            serde_json::from_value(cb_val).expect("coinbase from_value");
+        assert_eq!(cb_roundtrip, coinbase);
+
+        // Hyperliquid 32-byte tx_hash and 20-byte addresses encode as 0x-prefixed hex.
+        let mut hl_hash = [0u8; 32];
+        hl_hash[0] = 0xab;
+        hl_hash[31] = 0xcd;
+        let buyer = [0x11u8; 20];
+        let seller = [0x22u8; 20];
+        let hyperliquid = MarketDataUpdate::public_trade_update(
+            "HYPERLIQUID.MONUSDCP",
+            PublicTradeUpdate::Hyperliquid(HyperliquidTradeUpdate {
+                trade_update: base_trade.clone(),
+                tx_hash: Some(hl_hash),
+                buyer: Some(buyer),
+                seller: Some(seller),
+            }),
+        );
+        let hl_val = serde_json::to_value(&hyperliquid).expect("hyperliquid to_value");
+        let hl_hash_str = hl_val["payload"]["PublicTrade"]["Hyperliquid"]["tx_hash"]
+            .as_str()
+            .expect("hl tx_hash string");
+        assert!(hl_hash_str.starts_with("0x") && hl_hash_str.len() == 66);
+        let hl_roundtrip: MarketDataUpdate =
+            serde_json::from_value(hl_val).expect("hyperliquid from_value");
+        assert_eq!(hl_roundtrip, hyperliquid);
+
+        // Lighter 40-byte tx_hash encodes as 0x + 80 hex chars.
+        let mut lighter_hash = [0u8; 40];
+        lighter_hash[0] = 0xde;
+        lighter_hash[39] = 0xad;
+        let lighter = MarketDataUpdate::public_trade_update(
+            "LIGHTER.MONUSDCP",
+            PublicTradeUpdate::Lighter(LighterTradeUpdate {
+                trade_update: base_trade,
+                tx_hash: Some(lighter_hash),
+                is_maker_ask: Some(true),
+                ask_account_id: Some(10),
+                bid_account_id: Some(20),
+                ask_order_id: Some(100),
+                bid_order_id: Some(200),
+            }),
+        );
+        let lt_val = serde_json::to_value(&lighter).expect("lighter to_value");
+        let lt_hash_str = lt_val["payload"]["PublicTrade"]["Lighter"]["tx_hash"]
+            .as_str()
+            .expect("lighter tx_hash string");
+        assert!(lt_hash_str.starts_with("0x") && lt_hash_str.len() == 82);
+        let lt_roundtrip: MarketDataUpdate =
+            serde_json::from_value(lt_val).expect("lighter from_value");
+        assert_eq!(lt_roundtrip, lighter);
     }
 }

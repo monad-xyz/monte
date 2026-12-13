@@ -1310,4 +1310,41 @@ mod tests {
             vec![10, 10, 30, 5]
         );
     }
+
+    #[test]
+    fn parse_uuid_u128_handles_hyphenated_compact_and_invalid_inputs() {
+        let expected = 0x550e_8400_e29b_41d4_a716_4466_5544_0000u128;
+        assert_eq!(
+            parse_uuid_u128("550e8400-e29b-41d4-a716-446655440000"),
+            Some(expected)
+        );
+        assert_eq!(
+            parse_uuid_u128("550E8400E29B41D4A716446655440000"),
+            Some(expected)
+        );
+        assert_eq!(parse_uuid_u128("550e8400-e29b-41d4-a716-44665544000"), None);
+        assert_eq!(parse_uuid_u128("550e8400-e29b-41d4-a716-4466554400000"), None);
+        assert_eq!(parse_uuid_u128("550e8400-e29b-41d4-a716-44665544000z"), None);
+    }
+
+    #[test]
+    fn parse_hex_bytes_handles_32_and_40_byte_hashes() {
+        let hex32 = format!("{}{}", "ab", "00".repeat(31));
+        let mut expected32 = [0u8; 32];
+        expected32[0] = 0xab;
+        assert_eq!(parse_hex_bytes::<32>(&hex32), Some(expected32));
+        assert_eq!(parse_hex_bytes::<32>(&format!("0x{hex32}")), Some(expected32));
+        assert_eq!(parse_hex_bytes::<32>(&format!("0X{hex32}")), Some(expected32));
+        assert_eq!(parse_hex_bytes::<32>(&hex32[..62]), None);
+        assert_eq!(parse_hex_bytes::<32>(&format!("{hex32}00")), None);
+        assert_eq!(parse_hex_bytes::<32>(&format!("zz{}", "00".repeat(31))), None);
+
+        let hex40 = format!("de{}ad", "00".repeat(38));
+        let mut expected40 = [0u8; 40];
+        expected40[0] = 0xde;
+        expected40[39] = 0xad;
+        assert_eq!(parse_hex_bytes::<40>(&hex40), Some(expected40));
+        assert_eq!(parse_hex_bytes::<40>(&format!("0x{hex40}")), Some(expected40));
+        assert_eq!(parse_hex_bytes::<40>(&hex32), None);
+    }
 }
