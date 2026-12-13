@@ -232,13 +232,17 @@ accepted), tagged by `type` and carrying `schema_version: 1`:
   positive on `ProposedBlock` and `FinalizedBlock`. `timestamp_sec` (whole epoch
   seconds) is accepted as a fallback when `timestamp_ns` is omitted; if both are
   supplied, `timestamp_ns / 1_000_000_000` must equal `timestamp_sec`.
+- **Hashes, addresses, and topics:** `block_hash`, `parent_hash`, and every
+  `logs[].topics[]` entry must be 32-byte `0x`-prefixed hex strings;
+  `logs[].address` (when present) must be a 20-byte `0x`-prefixed hex string.
 - **Logs (`logs`):** array of standard Ethereum JSON-RPC log objects
   (`address`, `topics`, `data`, `blockNumber`, `transactionIndex`, `logIndex`,
   `transactionHash`, and optional `blockHash`, `blockTimestamp`, `removed`).
   Every log's `blockNumber` must match the frame's `block_number`,
-  `(transactionIndex, logIndex)` pairs must be unique within the frame, and if
-  `blockHash` is present it must match `block_hash` (otherwise the recorder
-  populates it from `block_hash`). Logs with `"removed": true` are dropped.
+  `(transactionIndex, logIndex)` pairs must be unique among non-removed logs in
+  the frame, and if `blockHash` is present it must match `block_hash`
+  (otherwise the recorder populates it from `block_hash`). Logs with
+  `"removed": true` are dropped.
 - **Log completeness (`logs_complete`):** optional boolean on `ProposedBlock`
   and `FinalizedBlock`, defaulting to `true` when omitted. When `false` on a
   `FinalizedBlock`, the recorder caches only the block header and fetches

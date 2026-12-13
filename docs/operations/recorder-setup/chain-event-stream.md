@@ -355,26 +355,26 @@ field names). Unlike top-level frame numbers, numeric fields inside an `RpcLog`
 
 | Field | Required | Type / format | Validation & handling |
 | --- | --- | --- | --- |
-| `address` | Optional *(required to match venue address filters)* | `0x` hex string | Matched case-insensitively against `OnchainVenue::log_filters()`. |
-| `topics` | Yes | Array of `0x` hex strings | Matched positionally and case-insensitively against `log_filters()`. |
+| `address` | Optional *(required to match venue address filters)* | 20-byte `0x` hex string (42 chars) | Validated as 20-byte `0x`-prefixed hex and matched case-insensitively against `OnchainVenue::log_filters()`. |
+| `topics` | Yes | Array of 32-byte `0x` hex strings (66 chars) | Each topic is validated as 32-byte `0x`-prefixed hex and matched positionally and case-insensitively against `log_filters()`. |
 | `data` | Yes | `0x` hex string (`"0x"` if empty) | Passed to the venue event decoder. |
 | `blockNumber` | Yes | `0x` hex quantity string | Must equal the enclosing frame's `block_number`. |
-| `transactionIndex` | Yes | `0x` hex quantity string | `(transactionIndex, logIndex)` must be unique within the frame. |
+| `transactionIndex` | Yes | `0x` hex quantity string | `(transactionIndex, logIndex)` must be unique among non-removed logs in the frame. |
 | `logIndex` | Yes | `0x` hex quantity string | Used with `blockNumber` and `transactionIndex` to sort into canonical chain order. |
 | `transactionHash` | Yes | `0x` hex string | Passed to the venue event decoder. |
-| `blockHash` | Optional | `0x` hex string | If present, must match the frame's `block_hash` (case-insensitive); if omitted, populated from `block_hash`. |
+| `blockHash` | Optional | 32-byte `0x` hex string | If present, must match the frame's `block_hash` (case-insensitive); if omitted, populated from `block_hash`. |
 | `blockTimestamp` | Optional | `0x` hex quantity string | If present, validated as a `0x`-prefixed hex `u64`. |
-| `removed` | Optional | Boolean | Logs with `"removed": true` are dropped during local filtering. |
+| `removed` | Optional | Boolean | Logs with `"removed": true` are skipped during duplicate-position checks and dropped during local filtering. |
 
 ## Producer Contract And Safety Guarantees
 
 - **Client/server connection direction:** your listener binds and listens on
   the Unix socket or TCP port; each recorder connects outbound (`TCP_NODELAY`
-  enabled on TCP) after finishing startup seeding and initial silent RPC
-  catch-up. Use bounded per-client queues or non-blocking writes in your
-  listener so one stalled recorder cannot block writes to other recorders —
-  closing a lagging client's socket causes it to restart cleanly and catch up
-  from RPC.
+  enabled on TCP, with a 10 s connect timeout) after finishing startup seeding
+  and initial silent RPC catch-up. Use bounded per-client queues or
+  non-blocking writes in your listener so one stalled recorder cannot block
+  writes to other recorders — closing a lagging client's socket causes it to
+  restart cleanly and catch up from RPC.
 - **Heartbeats vs. `ONCHAIN_EVENT_STREAM_READ_TIMEOUT_SECS`:** every
   `next_event()` read is bounded by `ONCHAIN_EVENT_STREAM_READ_TIMEOUT_SECS`
   (default `60` s) so a silent or half-open stream fails fast instead of
@@ -397,17 +397,22 @@ for any block whose logs are partial.
 :::
 
 - **Finalized ancestry & duplicate log enforcement:**
+  - `block_hash` and `parent_hash` on block frames must be 32-byte `0x`-prefixed
+    hex strings.
   - Before applying a pushed `FinalizedBlock` at `next_block`, the recorder
     verifies `parent_hash == last_block.hash` (case-insensitive).
   - Already-recorded heights (`block_number < next_block`) are skipped only if
     `block_hash` matches any cached header at that height; a hash conflict fails
     fast.
-  - Missing heights (`block_number > next_block`) are backfilled via fallback
-    RPC through `block_number - 1`, and then `parent_hash` of `block_number` is
-    checked against block `block_number - 1`'s canonical hash.
-  - Duplicate `(transactionIndex, logIndex)` positions or mismatched
-    `blockNumber` / `blockHash` fields inside any `ProposedBlock` or
-    `FinalizedBlock` frame fail fast.
+  - For missing heights (`block_number > next_block`), the recorder first
+    pre-verifies `parent_hash` against fallback RPC's canonical header for
+    `block_number - 1` before backfilling the gap (failing fast without
+    mutating engine state or publishing live updates on a wrong-chain frame),
+    then backfills through `block_number - 1` and re-checks `parent_hash`
+    against `last_block.hash`.
+  - Duplicate `(transactionIndex, logIndex)` positions (among non-removed logs)
+    or mismatched `blockNumber` / `blockHash` fields inside any `ProposedBlock`
+    or `FinalizedBlock` frame fail fast.
 - **Fallback RPC block-hash & log verification:** whenever fallback RPC serves
   a missing range or a `logs_complete: false` finalized block whose header is
   cached, the recorder first queries `eth_getBlockByNumber` on the fallback RPC
