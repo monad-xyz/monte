@@ -203,11 +203,42 @@ enum NatsCommand {
     Flush(SyncSender<()>),
 }
 
+pub(super) fn flush_sync_sender<T>(
+    sender: &SyncSender<T>,
+    make_cmd: impl Fn(SyncSender<()>) -> T,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+    let mut cmd = make_cmd(ack_tx);
+    loop {
+        match sender.try_send(cmd) {
+            Ok(()) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    let _ = ack_rx.recv_timeout(remaining);
+                }
+                return;
+            }
+            Err(TrySendError::Full(returned)) => {
+                cmd = returned;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return;
+                }
+                thread::sleep(remaining.min(Duration::from_millis(5)));
+            }
+            Err(TrySendError::Disconnected(_)) => return,
+        }
+    }
+}
+
 /// Best-effort Core NATS signal publisher running on a dedicated background
 /// thread so slow or disconnected consumers never stall the market-data loop.
 pub struct NatsSignalSink {
     subject_prefix: String,
     sender: Option<SyncSender<NatsCommand>>,
+    needs_flush: bool,
     dropped: Arc<AtomicU64>,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -251,6 +282,7 @@ impl NatsSignalSink {
         Self {
             subject_prefix,
             sender: Some(sender),
+            needs_flush: false,
             dropped,
             shutdown,
             worker: Some(worker),
@@ -297,7 +329,10 @@ impl SignalSink for NatsSignalSink {
             subject,
             payload,
         }) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.needs_flush = true;
+                true
+            }
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 record_drop(&self.dropped, "NATS sink");
                 false
@@ -306,13 +341,11 @@ impl SignalSink for NatsSignalSink {
     }
 
     fn flush(&mut self) {
+        self.needs_flush = false;
         let Some(sender) = self.sender.as_ref() else {
             return;
         };
-        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if sender.try_send(NatsCommand::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv_timeout(FLUSH_WAIT_TIMEOUT);
-        }
+        flush_sync_sender(sender, NatsCommand::Flush, FLUSH_WAIT_TIMEOUT);
     }
 
     fn dropped_count(&self) -> u64 {
@@ -322,7 +355,9 @@ impl SignalSink for NatsSignalSink {
 
 impl Drop for NatsSignalSink {
     fn drop(&mut self) {
-        self.flush();
+        if self.needs_flush {
+            self.flush();
+        }
         self.shutdown.store(true, Ordering::Release);
         self.sender.take();
         if let Some(worker) = self.worker.take() {
@@ -645,6 +680,7 @@ enum StreamCommand {
 pub struct LineStreamSignalSink {
     label: String,
     sender: Option<SyncSender<StreamCommand>>,
+    needs_flush: bool,
     dropped: Arc<AtomicU64>,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -683,6 +719,7 @@ impl LineStreamSignalSink {
         Self {
             label,
             sender: Some(sender),
+            needs_flush: false,
             dropped,
             shutdown,
             worker: Some(worker),
@@ -713,7 +750,10 @@ impl SignalSink for LineStreamSignalSink {
             sequence: envelope.sequence,
             line,
         }) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.needs_flush = true;
+                true
+            }
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 record_drop(&self.dropped, &self.label);
                 false
@@ -722,13 +762,11 @@ impl SignalSink for LineStreamSignalSink {
     }
 
     fn flush(&mut self) {
+        self.needs_flush = false;
         let Some(sender) = self.sender.as_ref() else {
             return;
         };
-        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if sender.try_send(StreamCommand::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv_timeout(FLUSH_WAIT_TIMEOUT);
-        }
+        flush_sync_sender(sender, StreamCommand::Flush, FLUSH_WAIT_TIMEOUT);
     }
 
     fn dropped_count(&self) -> u64 {
@@ -738,7 +776,9 @@ impl SignalSink for LineStreamSignalSink {
 
 impl Drop for LineStreamSignalSink {
     fn drop(&mut self) {
-        self.flush();
+        if self.needs_flush {
+            self.flush();
+        }
         self.shutdown.store(true, Ordering::Release);
         self.sender.take();
         if let Some(worker) = self.worker.take() {

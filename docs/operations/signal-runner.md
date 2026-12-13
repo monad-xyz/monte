@@ -248,12 +248,12 @@ target/release/monte_signal_runner \
 | --- | --- |
 | `--config <PATH>` | Required path to `SignalRunnerConfig` JSON. |
 | `--validate-only` | Validate config schema, `SignalGraph`, `TimeClock` configuration, and NATS subject mapping, then exit without connecting to NATS or opening the sink. |
-| `--secrets-env <PATH>` | Load environment variables (such as `NATS_URL`) from a dotenv file before resolving NATS credentials. |
+| `--secrets-env <PATH>` | Load environment variables (such as `NATS_URL`) from a dotenv file before resolving NATS credentials (also accepts `--env-file`). |
 | `--nats-url <URL>` | NATS server URL (also accepts `--nats-addr`). Falls back to `NATS_URL`, then `NATS_ADDR`, then `nats://127.0.0.1:4222`. |
 | `--allow-unauthenticated-nats` | Allow connecting to NATS without user/password or token credentials in `NATS_URL`. Required for local unauthenticated NATS servers, matching `monte_bot`. |
 | `--subject <SUBJECT>` | Repeatable explicit market-data subscription subject overriding `config.subjects` and automatic derivation. |
 | `--max-packets <N>` | Stop cleanly after processing `N` market-data packets. `--max-packets 0` assembles the engine and exits without connecting to NATS. |
-| `--max-messages <N>` | Stop cleanly after receiving `N` NATS messages (including heartbeats and empty envelopes). |
+| `--max-messages <N>` | Stop cleanly after receiving `N` NATS messages (including heartbeats and empty envelopes). `--max-messages 0` assembles the engine and exits without connecting to NATS. |
 | `--status-every-messages <N>` | Print a status line to `stderr` every `N` NATS messages (`0` disables; default `1000`). |
 | `--busy-poll` | Spin on the NATS socket instead of sleeping in the kernel (dedicates a CPU core for lower tail latency). |
 | `--pin-cpu <CPU>` | Pin the main event-loop thread to a CPU core (Linux only). |

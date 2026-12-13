@@ -360,10 +360,8 @@ impl NatsClient {
         idle_timeout: Option<Duration>,
     ) -> Result<Option<NatsMessage>> {
         loop {
-            if let Some(timeout) = idle_timeout
-                && !self.reader.buffer().contains(&b'\n')
-            {
-                self.set_read_timeout(Some(timeout))?;
+            if !self.reader.buffer().contains(&b'\n') {
+                self.set_read_timeout(idle_timeout)?;
             }
             let bytes = match self.reader.read_line(&mut self.pending_line) {
                 Ok(bytes) => bytes,
@@ -1995,6 +1993,52 @@ mod tests {
         let dup_after_null = br#"{"exchange":"BINANCE","instrument":null,"instrument":"BTCUSDT","channel":"default","publisher_sequence":1,"publisher_session_id":"s","event_ts_ns":10,"received_ts_ns":10,"normalized_ts_ns":10,"published_ts_ns":10,"updates":[{"type":"RowBoundary"}]}"#;
         assert!(canonical::parse_envelope(dup_after_null).is_none());
         assert!(parse_market_data_envelope(dup_after_null).is_err());
+    }
+
+    #[test]
+    fn connect_with_timeouts_allows_blocking_next_message_past_io_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .write_all(b"INFO {\"server_id\":\"test\"}\r\n")
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            // Read CONNECT, SUB, PING and reply PONG.
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap();
+                if n == 0 {
+                    return;
+                }
+                if line.starts_with("PING") {
+                    stream.write_all(b"PONG\r\n").unwrap();
+                    stream.flush().unwrap();
+                    break;
+                }
+            }
+            // Wait longer than client's 50ms io_timeout before sending a message.
+            std::thread::sleep(Duration::from_millis(120));
+            stream
+                .write_all(b"MSG md.test 1 2\r\nok\r\n")
+                .unwrap();
+            stream.flush().unwrap();
+        });
+
+        let mut client = NatsClient::connect_with_timeouts(
+            &format!("nats://{addr}"),
+            "test-client",
+            &["md.test".to_owned()],
+            Duration::from_secs(2),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        let msg = client.next_message().unwrap();
+        assert_eq!(msg.subject, "md.test");
+        assert_eq!(msg.payload, b"ok");
+        server.join().unwrap();
     }
 
     #[test]

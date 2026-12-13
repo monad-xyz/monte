@@ -2744,3 +2744,41 @@ fn configured_subjects_reject_crlf_injection_and_empty_tokens() {
     .unwrap_err();
     assert!(empty_tok.contains("invalid NATS subject"), "{empty_tok}");
 }
+
+#[test]
+fn flush_waits_for_full_sink_queue_to_drain() {
+    use std::sync::mpsc;
+    enum Cmd {
+        Item,
+        Flush(mpsc::SyncSender<()>),
+    }
+
+    let (tx, rx) = mpsc::sync_channel::<Cmd>(2);
+    tx.try_send(Cmd::Item).unwrap();
+    tx.try_send(Cmd::Item).unwrap();
+
+    let drained = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let worker_drained = std::sync::Arc::clone(&drained);
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        for cmd in rx {
+            match cmd {
+                Cmd::Item => {
+                    worker_drained.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                Cmd::Flush(ack) => {
+                    let _ = ack.try_send(());
+                    break;
+                }
+            }
+        }
+    });
+
+    sink::flush_sync_sender(&tx, Cmd::Flush, Duration::from_secs(1));
+    assert_eq!(
+        drained.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "flush must retry when queue is full and wait for queued items to drain"
+    );
+    worker.join().unwrap();
+}
