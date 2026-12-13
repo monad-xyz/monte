@@ -99,13 +99,13 @@ AGGRESSOR_TRADE_ATTRS = (
 
 @dataclass(frozen=True)
 class AggressorTradeImpulse(Signal):
-    """Running-mode impulse signal that combines multi-fill aggressor trades.
+    """Running-mode impulse signal that combines multi-print aggressor trades.
 
-    Subscribes directly to venue-specific ``MarketDataUpdate`` events and
-    accumulates fills sharing the same aggressor key (e.g. ``taker_order_id``
-    on Coinbase/Lighter, ``(tx_hash, taker_user)`` on Hyperliquid, or
-    ``(venue_timestamp_ns, side)`` on timestamp-keyed venues). Use
-    ``attr="aggressor_key"`` alongside numeric attributes to tie multiple
+    Subscribes directly to venue-specific ``MarketDataUpdate``s and
+    accumulates trade prints sharing the same aggressor key (e.g.
+    ``taker_order_id`` on Coinbase/Lighter, ``(tx_hash, taker_user)`` on
+    Hyperliquid, or ``(venue_timestamp_ns, side)`` on timestamp-keyed venues).
+    Use ``attr="aggressor_key"`` alongside numeric attributes to tie multiple
     running rows from the same aggressor together.
     """
 

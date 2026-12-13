@@ -4,7 +4,7 @@
   `MarketDataUpdate`s for one instrument and timestamp, each a common header
   plus a typed payload (snapshot, level, order, combined trade and order, or
   public trade). The Rust type in
-  [market_data.rs](../../crates/engine/src/market_data.rs) and the venue Avro
+  [market_data.rs](../../crates/feed/src/market_data.rs) and the venue Avro
   schema are the reference.
 - **A trade's side is the aggressor's:** a buy consumes asks, a sell consumes
   bids. Coinbase archives keep the maker side, and replay and the live

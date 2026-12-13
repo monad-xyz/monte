@@ -700,3 +700,143 @@ fn validation_registry_includes_custom_signal_types() {
         Some(SignalValue::Number(42.0))
     );
 }
+
+#[test]
+fn after_packet_only_when_updated_runs_when_dirtied_by_dependency_propagation() {
+    struct DepResetImpulse {
+        id: SignalId,
+        deps: Vec<SignalId>,
+        value: f64,
+        after_packet_calls: usize,
+    }
+
+    impl Signal for DepResetImpulse {
+        fn id(&self) -> &SignalId {
+            &self.id
+        }
+        fn dependencies(&self) -> &[SignalId] {
+            &self.deps
+        }
+        fn after_packet_subscribed(&self) -> bool {
+            true
+        }
+        fn after_packet_only_when_updated(&self) -> bool {
+            true
+        }
+        fn on_signal_update(&mut self, ctx: &SignalContext) -> SignalUpdate {
+            if let Some(SignalValue::Number(v)) = ctx.snapshot(&self.deps[0]).map(|s| &s.value) {
+                self.value = *v;
+                return SignalUpdate {
+                    value_dirty: true,
+                    validity_changed: false,
+                };
+            }
+            SignalUpdate::none()
+        }
+        fn on_after_packet(&mut self, _ctx: &SignalContext) -> SignalUpdate {
+            self.after_packet_calls += 1;
+            self.value = 0.0;
+            SignalUpdate {
+                value_dirty: true,
+                validity_changed: false,
+            }
+        }
+        fn value(&self) -> SignalValue {
+            SignalValue::Number(self.value)
+        }
+        fn is_valid(&self) -> bool {
+            true
+        }
+    }
+
+    let mut registry = SignalRegistry::with_builtins();
+    registry.register("DepResetImpulse", |config| {
+        Ok(Box::new(DepResetImpulse {
+            id: required_id(config)?,
+            deps: required_signal_id_array_param(config, "signals")?,
+            value: 0.0,
+            after_packet_calls: 0,
+        }))
+    });
+
+    let mut mid_params = serde_json::Map::new();
+    mid_params.insert("instrument".to_owned(), serde_json::json!("EX.A"));
+    let mut dep_params = serde_json::Map::new();
+    dep_params.insert("signals".to_owned(), serde_json::json!(["mid"]));
+    let configs = vec![
+        SignalConfig {
+            id: Some(SignalId::from("mid")),
+            signal_type: Some("Midpoint".to_owned()),
+            params: mid_params,
+        },
+        SignalConfig {
+            id: Some(SignalId::from("dep_imp")),
+            signal_type: Some("DepResetImpulse".to_owned()),
+            params: dep_params,
+        },
+    ];
+    let mut graph = SignalGraph::from_configs(&configs, &registry).unwrap();
+    test_support::apply_book(&mut graph, "EX.A", 99.0, 101.0);
+    assert_eq!(
+        graph.signal_value(&SignalId::from("dep_imp")),
+        Some(SignalValue::Number(100.0))
+    );
+    let after = graph.on_after_packet();
+    assert!(
+        after.iter().any(|n| n.id == SignalId::from("dep_imp")),
+        "expected dep_imp to reset in on_after_packet after dependency update"
+    );
+    assert_eq!(
+        graph.signal_value(&SignalId::from("dep_imp")),
+        Some(SignalValue::Number(0.0))
+    );
+}
+
+#[test]
+fn feed_subscriptions_from_another_graph_fall_back_safely_by_signal_id() {
+    let mut params_a = serde_json::Map::new();
+    params_a.insert("instrument".to_owned(), serde_json::json!("EX.A"));
+    let configs_a = vec![
+        SignalConfig {
+            id: Some(SignalId::from("c1")),
+            signal_type: Some("Constant".to_owned()),
+            params: serde_json::Map::from_iter([("value".to_owned(), serde_json::json!(1.0))]),
+        },
+        SignalConfig {
+            id: Some(SignalId::from("c2")),
+            signal_type: Some("Constant".to_owned()),
+            params: serde_json::Map::from_iter([("value".to_owned(), serde_json::json!(2.0))]),
+        },
+        SignalConfig {
+            id: Some(SignalId::from("mid")),
+            signal_type: Some("Midpoint".to_owned()),
+            params: params_a.clone(),
+        },
+    ];
+    // Graph B has fewer signals so Graph A's index (2) would be out of bounds if reused blindly.
+    let configs_b = vec![SignalConfig {
+        id: Some(SignalId::from("mid")),
+        signal_type: Some("Midpoint".to_owned()),
+        params: params_a,
+    }];
+    let registry = SignalRegistry::with_builtins();
+    let graph_a = SignalGraph::from_configs(&configs_a, &registry).unwrap();
+    let mut graph_b = SignalGraph::from_configs(&configs_b, &registry).unwrap();
+
+    let mut feed = Feed::from_levels(
+        "EX.A",
+        vec![FeedBookLevel::aggregate(99.0, 1.0)],
+        vec![FeedBookLevel::aggregate(101.0, 1.0)],
+    );
+    graph_a.apply_feed_subscriptions(&mut feed);
+    let notifications = graph_b.on_book_update(&FeedBookUpdate::new(
+        &feed,
+        BookUpdate::new(1, Side::Buy, 99.0, 0.0, 1.0),
+    ));
+    assert!(notifications.iter().any(|n| n.id == SignalId::from("mid")));
+    assert_eq!(
+        graph_b.signal_value(&SignalId::from("mid")),
+        Some(SignalValue::Number(100.0))
+    );
+}
+

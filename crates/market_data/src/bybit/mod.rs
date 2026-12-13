@@ -1015,7 +1015,7 @@ impl MarketRuntime {
         let venue_ts = crate::replay::venue_time(live_timestamp_ns, live_received_timestamp_ns);
         let updates = event.payload.live_updates_for(
             ArchivedTradeSide::Aggressor,
-            &self.live.instrument_id(),
+            self.live.instrument_id(),
             live_received_timestamp_ns,
             venue_ts,
         );

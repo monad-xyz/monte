@@ -1,16 +1,16 @@
 //! `AggressorTradeImpulse` signal.
 //!
-//! Subscribes directly to raw [`MarketDataUpdate`] events via
-//! [`Signal::on_market_data_update`] so it can combine multiple fills from a
-//! single aggressor trade using venue-specific identifiers (`taker_order_id`
-//! on Coinbase/Lighter, `(tx_hash, taker_user)` on Hyperliquid, on-chain
-//! transaction/taker metadata on `TradeOrder` venues, or
+//! Subscribes directly to raw [`MarketDataUpdate`]s via
+//! [`Signal::on_market_data_update`] so it can combine multiple trade prints
+//! from a single aggressor trade using venue-specific identifiers
+//! (`taker_order_id` on Coinbase/Lighter, `(tx_hash, taker_user)` on
+//! Hyperliquid, on-chain transaction/taker metadata on `TradeOrder` venues, or
 //! `(venue_timestamp_ns, side)` on timestamp-keyed venues) while keeping
 //! `TradeUpdate` minimal.
 //!
-//! Operates in causal **running mode**: on each fill sharing the current
-//! aggressor key, accumulates running totals; on a fill with a new key, resets
-//! the accumulator to the new fill and emits immediately.
+//! Operates in causal **running mode**: on each trade print sharing the current
+//! aggressor key, accumulates running totals; on a print with a new key, resets
+//! the accumulator to the new trade and emits immediately.
 //!
 //! In `on_after_packet`, resets only its **published** value/validity (matching
 //! `TradePacketAccumulatorImpulse` so downstream `EMA`, `Accumulator`, and
@@ -111,6 +111,24 @@ impl Signal for AggressorTradeImpulseSignal {
         _ctx: &SignalContext,
         event: &MarketDataUpdate,
     ) -> SignalUpdate {
+        if self.attr == AggressorTradeAttr::Side {
+            let Some(trade) = extract_trade_only(event) else {
+                return SignalUpdate::none();
+            };
+            let notional = trade.price * trade.size;
+            if !trade.price.is_finite() || !trade.size.is_finite() || !notional.is_finite() {
+                return SignalUpdate::none();
+            }
+            let was_valid = self.is_valid;
+            self.is_valid = true;
+            self.published_in_packet = true;
+            self.value = SignalValue::Number(side_sign(trade.side));
+            return SignalUpdate {
+                value_dirty: true,
+                validity_changed: !was_valid,
+            };
+        }
+
         let Some((key, trade)) = extract_aggressor_trade(event) else {
             return SignalUpdate::none();
         };
@@ -120,50 +138,71 @@ impl Signal for AggressorTradeImpulseSignal {
             return SignalUpdate::none();
         }
 
-        let same_aggressor =
-            self.current_key == Some(key) && self.current_side == Some(trade.side);
-        if same_aggressor {
-            self.fill_count += 1;
-            self.total_quantity += trade.size;
-            self.signed_quantity += side_sign(trade.side) * trade.size;
-            self.total_notional += notional;
-            match trade.side {
-                Side::Buy => self.buy_notional += notional,
-                Side::Sell => self.sell_notional += notional,
-            }
-            self.min_price = self.min_price.min(trade.price);
-            self.max_price = self.max_price.max(trade.price);
-        } else {
-            self.current_key = Some(key);
-            self.current_side = Some(trade.side);
-            self.fill_count = 1;
-            self.total_quantity = trade.size;
-            self.signed_quantity = side_sign(trade.side) * trade.size;
-            self.total_notional = notional;
-            self.buy_notional = if trade.side == Side::Buy {
-                notional
-            } else {
-                0.0
-            };
-            self.sell_notional = if trade.side == Side::Sell {
-                notional
-            } else {
-                0.0
-            };
-            self.min_price = trade.price;
-            self.max_price = trade.price;
-        }
-
         let was_valid = self.is_valid;
         self.is_valid = true;
         self.published_in_packet = true;
+
+        if self.attr == AggressorTradeAttr::AggressorKey {
+            let hex = format_u64_hex(key);
+            let hex_str = std::str::from_utf8(&hex).expect("ascii hex");
+            match &mut self.value {
+                SignalValue::Text(buf) => {
+                    buf.clear();
+                    buf.push_str(hex_str);
+                }
+                other => {
+                    let mut buf = String::with_capacity(16);
+                    buf.push_str(hex_str);
+                    *other = SignalValue::Text(buf);
+                }
+            }
+            return SignalUpdate {
+                value_dirty: true,
+                validity_changed: !was_valid,
+            };
+        }
+
+        let same_aggressor =
+            self.current_key == Some(key) && self.current_side == Some(trade.side);
+        if !same_aggressor {
+            self.current_key = Some(key);
+            self.current_side = Some(trade.side);
+        }
+
         match self.attr {
-            AggressorTradeAttr::Count => self.value = SignalValue::Number(self.fill_count as f64),
-            AggressorTradeAttr::Quantity => self.value = SignalValue::Number(self.total_quantity),
+            AggressorTradeAttr::Count => {
+                if same_aggressor {
+                    self.fill_count += 1;
+                } else {
+                    self.fill_count = 1;
+                }
+                self.value = SignalValue::Number(self.fill_count as f64);
+            }
+            AggressorTradeAttr::Quantity => {
+                if same_aggressor {
+                    self.total_quantity += trade.size;
+                } else {
+                    self.total_quantity = trade.size;
+                }
+                self.value = SignalValue::Number(self.total_quantity);
+            }
             AggressorTradeAttr::SignedQuantity => {
-                self.value = SignalValue::Number(self.signed_quantity)
+                let signed = side_sign(trade.side) * trade.size;
+                if same_aggressor {
+                    self.signed_quantity += signed;
+                } else {
+                    self.signed_quantity = signed;
+                }
+                self.value = SignalValue::Number(self.signed_quantity);
             }
             AggressorTradeAttr::AveragePrice => {
+                if same_aggressor {
+                    self.total_quantity += trade.size;
+                    self.total_notional += notional;
+                } else {
+                    self.total_quantity = trade.size;
+                    self.total_notional = notional;
+                }
                 let avg = if self.total_quantity == 0.0 {
                     trade.price
                 } else {
@@ -171,29 +210,59 @@ impl Signal for AggressorTradeImpulseSignal {
                 };
                 self.value = SignalValue::Number(avg);
             }
-            AggressorTradeAttr::Notional => self.value = SignalValue::Number(self.total_notional),
-            AggressorTradeAttr::BuyNotional => self.value = SignalValue::Number(self.buy_notional),
-            AggressorTradeAttr::SellNotional => {
-                self.value = SignalValue::Number(self.sell_notional)
-            }
-            AggressorTradeAttr::MinPrice => self.value = SignalValue::Number(self.min_price),
-            AggressorTradeAttr::MaxPrice => self.value = SignalValue::Number(self.max_price),
-            AggressorTradeAttr::Side => self.value = SignalValue::Number(side_sign(trade.side)),
-            AggressorTradeAttr::AggressorKey => {
-                let hex = format_u64_hex(key);
-                let hex_str = std::str::from_utf8(&hex).expect("ascii hex");
-                match &mut self.value {
-                    SignalValue::Text(buf) => {
-                        buf.clear();
-                        buf.push_str(hex_str);
-                    }
-                    other => {
-                        let mut buf = String::with_capacity(16);
-                        buf.push_str(hex_str);
-                        *other = SignalValue::Text(buf);
-                    }
+            AggressorTradeAttr::Notional => {
+                if same_aggressor {
+                    self.total_notional += notional;
+                } else {
+                    self.total_notional = notional;
                 }
+                self.value = SignalValue::Number(self.total_notional);
             }
+            AggressorTradeAttr::BuyNotional => {
+                if same_aggressor {
+                    if trade.side == Side::Buy {
+                        self.buy_notional += notional;
+                    }
+                } else {
+                    self.buy_notional = if trade.side == Side::Buy {
+                        notional
+                    } else {
+                        0.0
+                    };
+                }
+                self.value = SignalValue::Number(self.buy_notional);
+            }
+            AggressorTradeAttr::SellNotional => {
+                if same_aggressor {
+                    if trade.side == Side::Sell {
+                        self.sell_notional += notional;
+                    }
+                } else {
+                    self.sell_notional = if trade.side == Side::Sell {
+                        notional
+                    } else {
+                        0.0
+                    };
+                }
+                self.value = SignalValue::Number(self.sell_notional);
+            }
+            AggressorTradeAttr::MinPrice => {
+                if same_aggressor {
+                    self.min_price = self.min_price.min(trade.price);
+                } else {
+                    self.min_price = trade.price;
+                }
+                self.value = SignalValue::Number(self.min_price);
+            }
+            AggressorTradeAttr::MaxPrice => {
+                if same_aggressor {
+                    self.max_price = self.max_price.max(trade.price);
+                } else {
+                    self.max_price = trade.price;
+                }
+                self.value = SignalValue::Number(self.max_price);
+            }
+            AggressorTradeAttr::Side | AggressorTradeAttr::AggressorKey => unreachable!(),
         }
 
         SignalUpdate {
@@ -308,6 +377,20 @@ pub(crate) fn build_aggressor_trade_impulse_signal(
         published_in_packet: false,
         dependencies: Vec::new(),
     }))
+}
+
+fn extract_trade_only(event: &MarketDataUpdate) -> Option<TradeUpdate> {
+    match &event.payload {
+        MarketDataUpdatePayload::PublicTrade(public_trade) => Some(*public_trade.trade_update()),
+        MarketDataUpdatePayload::TradeOrder(trade_order) => Some(match trade_order {
+            TradeOrderUpdate::AftermathPerps(u) => u.trade_update,
+            TradeOrderUpdate::Kuru(u) => u.trade_update,
+            TradeOrderUpdate::Kuru2(u) => u.trade_update,
+            TradeOrderUpdate::Perpl(u) => u.trade_update,
+            TradeOrderUpdate::Crystal(u) => u.trade_update,
+        }),
+        _ => None,
+    }
 }
 
 fn extract_aggressor_trade(event: &MarketDataUpdate) -> Option<(u64, TradeUpdate)> {
@@ -795,5 +878,224 @@ mod tests {
         graph.on_after_packet();
         assert_eq!(graph.signal_value(&SignalId::from("qty")), Some(SignalValue::Number(0.0)));
         assert_eq!(graph.signal_value(&SignalId::from("prev_qty")), Some(SignalValue::Number(0.0)));
+    }
+
+    #[test]
+    fn hyperliquid_non_zero_tx_hash_selects_taker_by_side() {
+        let inst = "HYPERLIQUID.MONUSDCP";
+        let configs = vec![
+            cfg("count", inst, "count"),
+            cfg("signed", inst, "signed_quantity"),
+            cfg("side", inst, "side"),
+            cfg("key", inst, "aggressor_key"),
+        ];
+        let mut graph = SignalGraph::from_configs(&configs, &SignalRegistry::with_builtins())
+            .expect("graph");
+
+        let tx_hash = Some([0xabu8; 32]);
+        let buyer_a = Some([0x11u8; 20]);
+        let seller_x = Some([0x22u8; 20]);
+        let seller_y = Some([0x33u8; 20]);
+
+        // Two buy prints with same tx_hash and same buyer (different makers) -> combine.
+        let b1 = MarketDataUpdate::public_trade_update(
+            inst,
+            PublicTradeUpdate::Hyperliquid(HyperliquidTradeUpdate {
+                trade_update: TradeUpdate::new(100, Side::Buy, 0.04, 10.0),
+                tx_hash,
+                buyer: buyer_a,
+                seller: seller_x,
+            }),
+        );
+        let b2 = MarketDataUpdate::public_trade_update(
+            inst,
+            PublicTradeUpdate::Hyperliquid(HyperliquidTradeUpdate {
+                trade_update: TradeUpdate::new(100, Side::Buy, 0.041, 20.0),
+                tx_hash,
+                buyer: buyer_a,
+                seller: seller_y,
+            }),
+        );
+        graph.on_market_data_update(&b1);
+        let k1 = graph.signal_value(&SignalId::from("key"));
+        graph.on_market_data_update(&b2);
+        assert_eq!(graph.signal_value(&SignalId::from("count")), Some(SignalValue::Number(2.0)));
+        assert_eq!(graph.signal_value(&SignalId::from("signed")), Some(SignalValue::Number(30.0)));
+        assert_eq!(graph.signal_value(&SignalId::from("side")), Some(SignalValue::Number(1.0)));
+        assert_eq!(graph.signal_value(&SignalId::from("key")), k1);
+
+        // Two sell prints with same tx_hash and same seller (different buyers) -> combine.
+        let s1 = MarketDataUpdate::public_trade_update(
+            inst,
+            PublicTradeUpdate::Hyperliquid(HyperliquidTradeUpdate {
+                trade_update: TradeUpdate::new(200, Side::Sell, 0.039, 5.0),
+                tx_hash,
+                buyer: Some([0x44u8; 20]),
+                seller: seller_x,
+            }),
+        );
+        let s2 = MarketDataUpdate::public_trade_update(
+            inst,
+            PublicTradeUpdate::Hyperliquid(HyperliquidTradeUpdate {
+                trade_update: TradeUpdate::new(200, Side::Sell, 0.038, 7.0),
+                tx_hash,
+                buyer: Some([0x55u8; 20]),
+                seller: seller_x,
+            }),
+        );
+        graph.on_market_data_update(&s1);
+        let ks1 = graph.signal_value(&SignalId::from("key"));
+        assert_ne!(ks1, k1);
+        graph.on_market_data_update(&s2);
+        assert_eq!(graph.signal_value(&SignalId::from("count")), Some(SignalValue::Number(2.0)));
+        assert_eq!(graph.signal_value(&SignalId::from("signed")), Some(SignalValue::Number(-12.0)));
+        assert_eq!(graph.signal_value(&SignalId::from("side")), Some(SignalValue::Number(-1.0)));
+        assert_eq!(graph.signal_value(&SignalId::from("key")), ks1);
+    }
+
+    #[test]
+    fn lighter_order_id_selects_taker_by_side() {
+        let inst = "LIGHTER.MONUSDCP";
+        let configs = vec![
+            cfg("count", inst, "count"),
+            cfg("qty", inst, "quantity"),
+            cfg("key", inst, "aggressor_key"),
+        ];
+        let mut graph = SignalGraph::from_configs(&configs, &SignalRegistry::with_builtins())
+            .expect("graph");
+
+        // Buy aggressor uses bid_order_id; different ask_order_ids still combine.
+        let b1 = MarketDataUpdate::public_trade_update(
+            inst,
+            PublicTradeUpdate::Lighter(LighterTradeUpdate {
+                trade_update: TradeUpdate::new(100, Side::Buy, 0.04, 15.0),
+                tx_hash: Some([0x11u8; 40]),
+                is_maker_ask: Some(true),
+                ask_account_id: Some(1),
+                bid_account_id: Some(2),
+                ask_order_id: Some(1001),
+                bid_order_id: Some(9000),
+            }),
+        );
+        let b2 = MarketDataUpdate::public_trade_update(
+            inst,
+            PublicTradeUpdate::Lighter(LighterTradeUpdate {
+                trade_update: TradeUpdate::new(101, Side::Buy, 0.041, 25.0),
+                tx_hash: Some([0x22u8; 40]),
+                is_maker_ask: Some(true),
+                ask_account_id: Some(3),
+                bid_account_id: Some(2),
+                ask_order_id: Some(1002),
+                bid_order_id: Some(9000),
+            }),
+        );
+        graph.on_market_data_update(&b1);
+        let k_buy = graph.signal_value(&SignalId::from("key"));
+        graph.on_market_data_update(&b2);
+        assert_eq!(graph.signal_value(&SignalId::from("count")), Some(SignalValue::Number(2.0)));
+        assert_eq!(graph.signal_value(&SignalId::from("qty")), Some(SignalValue::Number(40.0)));
+        assert_eq!(graph.signal_value(&SignalId::from("key")), k_buy);
+
+        // Sell aggressor uses ask_order_id; different bid_order_ids still combine.
+        let s1 = MarketDataUpdate::public_trade_update(
+            inst,
+            PublicTradeUpdate::Lighter(LighterTradeUpdate {
+                trade_update: TradeUpdate::new(200, Side::Sell, 0.039, 10.0),
+                tx_hash: Some([0x33u8; 40]),
+                is_maker_ask: Some(false),
+                ask_account_id: Some(5),
+                bid_account_id: Some(6),
+                ask_order_id: Some(7777),
+                bid_order_id: Some(2001),
+            }),
+        );
+        let s2 = MarketDataUpdate::public_trade_update(
+            inst,
+            PublicTradeUpdate::Lighter(LighterTradeUpdate {
+                trade_update: TradeUpdate::new(201, Side::Sell, 0.038, 5.0),
+                tx_hash: Some([0x44u8; 40]),
+                is_maker_ask: Some(false),
+                ask_account_id: Some(5),
+                bid_account_id: Some(7),
+                ask_order_id: Some(7777),
+                bid_order_id: Some(2002),
+            }),
+        );
+        graph.on_market_data_update(&s1);
+        let k_sell = graph.signal_value(&SignalId::from("key"));
+        assert_ne!(k_sell, k_buy);
+        graph.on_market_data_update(&s2);
+        assert_eq!(graph.signal_value(&SignalId::from("count")), Some(SignalValue::Number(2.0)));
+        assert_eq!(graph.signal_value(&SignalId::from("qty")), Some(SignalValue::Number(15.0)));
+        assert_eq!(graph.signal_value(&SignalId::from("key")), k_sell);
+    }
+
+    #[test]
+    fn aftermath_perps_combines_public_and_trade_order_and_block_tx_fallback() {
+        let inst = "AFTERMATH.MONUSDCP";
+        let configs = vec![
+            cfg("count", inst, "count"),
+            cfg("qty", inst, "quantity"),
+            cfg("avg", inst, "average_price"),
+        ];
+        let mut graph = SignalGraph::from_configs(&configs, &SignalRegistry::with_builtins())
+            .expect("graph");
+
+        // Block + tx_index fallback (no transaction_hash) combines PublicTrade and TradeOrder.
+        let attrs = BlockchainAttrs::new(42, 7, 0);
+        let u1 = MarketDataUpdate::public_trade_update(
+            inst,
+            PublicTradeUpdate::AftermathPerps(monte_feed::AftermathPerpsUnheldOrderFillUpdate {
+                trade_update: TradeUpdate::new(100, Side::Buy, 0.04, 0.0),
+                blockchain_attrs: attrs.clone(),
+                fill_index: 0,
+                order_id: 10,
+                maker_account_id: 1,
+                taker_account_id: 99,
+                taker_side: Side::Buy,
+                price_raw: 40_000_000,
+                price: 0.04,
+                filled_size_raw: 0,
+                filled_size: 0.0,
+                notional: 0.0,
+                maker_fee_quote: 0.0,
+            }),
+        );
+        let u2 = MarketDataUpdate::aftermath_perps_maker_order_filled(
+            inst,
+            monte_feed::AftermathPerpsTradeOrderUpdate {
+                order_book_update: monte_feed::OrderBookUpdate::new(
+                    BookUpdate::new(100, Side::Sell, 0.05, 10.0, 0.0).with_blockchain_attrs(attrs),
+                    "11",
+                    0.0,
+                ),
+                trade_update: TradeUpdate::new(100, Side::Buy, 0.05, 10.0),
+                fill_index: 1,
+                order_id: 11,
+                maker_account_id: 2,
+                taker_account_id: 99,
+                maker_side: Side::Sell,
+                taker_side: Side::Buy,
+                price_raw: 50_000_000,
+                price: 0.05,
+                filled_size_raw: 10_000_000_000,
+                filled_size: 10.0,
+                remaining_size_raw: 0,
+                remaining_size: 0.0,
+                notional: 0.5,
+                maker_fee_quote: 0.0,
+            },
+        );
+
+        // First print has size 0.0 -> average_price falls back to trade.price (0.04).
+        graph.on_market_data_update(&u1);
+        assert_eq!(graph.signal_value(&SignalId::from("avg")), Some(SignalValue::Number(0.04)));
+        assert_eq!(graph.signal_value(&SignalId::from("count")), Some(SignalValue::Number(1.0)));
+
+        // Second print shares (block_number, tx_index, taker_account_id, side) -> combines.
+        graph.on_market_data_update(&u2);
+        assert_eq!(graph.signal_value(&SignalId::from("count")), Some(SignalValue::Number(2.0)));
+        assert_eq!(graph.signal_value(&SignalId::from("qty")), Some(SignalValue::Number(10.0)));
+        assert_eq!(graph.signal_value(&SignalId::from("avg")), Some(SignalValue::Number(0.05)));
     }
 }

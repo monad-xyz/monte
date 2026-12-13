@@ -271,8 +271,12 @@ fn archived_coinbase_and_lighter_trade_metadata_decode_into_venue_variants() {
         price: 0.04,
         size: 100.0,
         trade_type: None,
-        taker_order_id: Some("550e8400-e29b-41d4-a716-446655440000".to_owned()),
-        maker_order_id: Some("11111111-2222-3333-4444-555555555555".to_owned()),
+        taker_order_id: Some(ArchivedUuidU128::from_str_inline(
+            "550e8400-e29b-41d4-a716-446655440000",
+        )),
+        maker_order_id: Some(ArchivedUuidU128::from_str_inline(
+            "11111111-2222-3333-4444-555555555555",
+        )),
         block_trade: None,
         rpi: None,
         count: None,
@@ -319,7 +323,7 @@ fn archived_coinbase_and_lighter_trade_metadata_decode_into_venue_variants() {
         block_trade: None,
         rpi: None,
         count: None,
-        tx_hash: Some(lighter_hex),
+        tx_hash: Some(ArchivedHex40::from_str_inline(&lighter_hex)),
         is_maker_ask: Some(false),
         ask_account_id: Some(11),
         bid_account_id: Some(22),

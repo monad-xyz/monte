@@ -21,6 +21,7 @@ mod kraken;
 mod kucoin;
 mod kuru;
 pub(crate) mod level_archive;
+mod level_avro_fast;
 mod lighter;
 mod okx;
 pub(crate) mod onchain;

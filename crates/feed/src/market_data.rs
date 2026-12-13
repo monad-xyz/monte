@@ -1445,7 +1445,7 @@ mod tests {
         let coinbase = MarketDataUpdate::public_trade_update(
             "COINBASE.MONUSD",
             PublicTradeUpdate::Coinbase(CoinbaseTradeUpdate {
-                trade_update: base_trade.clone(),
+                trade_update: base_trade,
                 taker_order_id: Some(taker_id),
                 maker_order_id: Some(maker_id),
             }),
@@ -1472,7 +1472,7 @@ mod tests {
         let hyperliquid = MarketDataUpdate::public_trade_update(
             "HYPERLIQUID.MONUSDCP",
             PublicTradeUpdate::Hyperliquid(HyperliquidTradeUpdate {
-                trade_update: base_trade.clone(),
+                trade_update: base_trade,
                 tx_hash: Some(hl_hash),
                 buyer: Some(buyer),
                 seller: Some(seller),

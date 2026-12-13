@@ -106,13 +106,12 @@ impl BinanceHistoricalSource {
         let mut events = Vec::new();
         let mut has_overlay_events = false;
         for path in &paths {
-            read_events(
-                segments.rows(path)?,
-                start_ns,
-                end_ns,
-                &mut events,
-                &mut has_overlay_events,
-            );
+            let rows = segments.rows_with(
+                path,
+                super::level_avro_fast::BinancePlan::compile,
+                super::level_avro_fast::BinancePlan::decode,
+            )?;
+            read_events(rows, start_ns, end_ns, &mut events, &mut has_overlay_events);
         }
         #[cfg(feature = "profiling")]
         record_replay_avro_read(profile.as_deref_mut(), avro_start, events.len());
@@ -150,7 +149,11 @@ fn newest_snapshot_ns(
         .rev()
     {
         let newest = segments
-            .rows::<ArchivedRecord>(path)?
+            .rows_with::<ArchivedRecord, _>(
+                path,
+                super::level_avro_fast::BinancePlan::compile,
+                super::level_avro_fast::BinancePlan::decode,
+            )?
             .iter()
             .filter(|record| {
                 matches!(record.payload, ArchivedPayload::Snapshot { .. })
@@ -281,21 +284,21 @@ impl BinanceReplayEvent {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ArchivedRecord {
-    received_timestamp_ns: i64,
-    timestamp_ns: i64,
+pub(super) struct ArchivedRecord {
+    pub(super) received_timestamp_ns: i64,
+    pub(super) timestamp_ns: i64,
     #[serde(default)]
-    source_sequence: Option<i64>,
+    pub(super) source_sequence: Option<i64>,
     #[serde(default)]
-    fast_depth: Option<bool>,
-    payload: ArchivedPayload,
+    pub(super) fast_depth: Option<bool>,
+    pub(super) payload: ArchivedPayload,
 }
 
 /// The Binance Avro payload union, read by branch index in declaration order:
 /// 0 = Snapshot, 1 = L2Update, 2 = Trade, 3 = Bbo (added for `@bookTicker` /
 /// SBE `@bestBidAsk`; older 3-branch archives decode identically).
 #[derive(Deserialize)]
-enum ArchivedPayload {
+pub(super) enum ArchivedPayload {
     Snapshot {
         bids: Vec<ArchivedLevel>,
         asks: Vec<ArchivedLevel>,
@@ -325,16 +328,16 @@ enum ArchivedPayload {
 }
 
 #[derive(Deserialize)]
-struct ArchivedLevel {
-    price: f64,
-    size: f64,
+pub(super) struct ArchivedLevel {
+    pub(super) price: f64,
+    pub(super) size: f64,
 }
 
 #[derive(Deserialize)]
-struct ArchivedLevelChange {
-    side: ArchivedSide,
-    price: f64,
-    size: f64,
+pub(super) struct ArchivedLevelChange {
+    pub(super) side: ArchivedSide,
+    pub(super) price: f64,
+    pub(super) size: f64,
 }
 
 #[inline]
