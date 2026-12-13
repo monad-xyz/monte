@@ -96,6 +96,15 @@
   (publish, then release the held rows) once nothing is left. A websocket recorder that
   publishes per frame gives a live strategy one cycle per frame where replay
   gives one.
+- Keep live wire parsing allocation-lean on the hot path: do not parse incoming
+  market-data frames through `serde_json::Value` DOM trees. Use single-pass
+  routing and typed `#[derive(Deserialize)]` structs with borrowed string
+  fields (`&'a str` / `Cow<'a, str>` / `WsStr`) and allocation-free side/enum
+  parsing (see `crates/market_data/src/coinbase.rs` and
+  `crates/market_data/src/lighter.rs`), reserving `serde_json::Value` for
+  startup, control, or error frames. Extract only what `LiveBatcher` needs
+  before publishing and defer `apache_avro::types::Value` construction into
+  `BackgroundAvroWriter::hold_with`.
 - Every `publisher_sequence` a recorder takes must reach the live stream. A
   recorder that numbers a message and then does not publish it leaves a hole
   the strategy reads as lost messages, which holds its feed invalid; publish
@@ -152,6 +161,31 @@
   crossed or locked books, monotonic depth spreads, trade notional/size
   reconciliation), and add a `tests/test_<venue>_signal_sampling.py` fixture
   test.
+- Profile the new parser and replay path before opening a PR: run a 5-minute
+  `signal_sampling` job on a live recording of an active instrument on the new
+  venue, invoking a representative set of standard Signals on that instrument:
+  - top-of-book & imbalance: `Midpoint`, `Microprice`
+    (`exclude_own_orders=True`), and `TopOfBookImbalanceFitSignal`;
+  - depth walk: `PriceForNotionalFitSignal` (e.g. `max_depth_bps=25`);
+  - book-change order flow: `PassiveOFIImpulse`;
+  - trade flow: `TradeFlowImbalanceFitSignal` and
+    `EventWeightedEMATradePriceFitSignal` (or `CumulativeTradeVolumeFitSignal`),
+  sampled on a lightweight `ClockSampler` (e.g. 1s) so CSV serialization does
+  not mask parser and book-maintenance cost. Measure the release binary using
+  **both** callgrind instruction counts (`valgrind --tool=callgrind` +
+  `callgrind_annotate` with `CARGO_PROFILE_RELEASE_DEBUG=true`, without
+  `--features profiling`) **and** wall-clock timing paired with the built-in
+  `--features profiling` counters (`MONTE_PROFILE=1`); see
+  `docs/core-workflow/profiling.md`. Inspect the top hotspots (especially in
+  `historical_replay.avro_read`, `historical_replay.packet_normalize`, and
+  `feed_apply` / `feed_mutate` — such as avoidable allocations, wire/JSON
+  parsing, decimal parsing, or redundant book work), remediate any clear
+  hotspots, re-measure on the same 5-minute window to confirm the gain with
+  unchanged output, and include the profiling summary in the PR description.
+  Because `signal_sampling` exercises Avro replay rather than live wire
+  framing, for high-rate feeds or complex wire formats also spot-check the live
+  frame parser (e.g. a small benchmark or callgrind pass over captured frames)
+  so `feed_receive_ts -> packet_publish_ts` stays lean.
 - Run the recorder as a service that sets `MARKET_DATA_SEGMENT_SPOOL`, for
   example one generated from the production services config (currently under
   `recorders`, as `monte-recorder-<name>.service`). Then confirm

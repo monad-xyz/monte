@@ -256,6 +256,17 @@ Before accepting a new feed:
       exactly (see [Live Stream](#live-stream)).
 - [ ] Signal sampling tests added or updated so the feed behavior is
       reviewable.
+- [ ] Live frame parser avoids `serde_json::Value` DOM parsing on the hot path
+      (uses single-pass routing, typed structs with borrowed strings, and
+      deferred Avro construction inside `BackgroundAvroWriter::hold_with`).
+- [ ] Profiled a 5-minute `signal_sampling` job on a live recording with
+      standard Signals (`Midpoint`, `Microprice`, `TopOfBookImbalanceFitSignal`,
+      `PriceForNotionalFitSignal`, `PassiveOFIImpulse`,
+      `TradeFlowImbalanceFitSignal`, `EventWeightedEMATradePriceFitSignal`)
+      using both callgrind (`Ir`) and wall-clock + `MONTE_PROFILE=1` counters,
+      and remediated parser/replay hotspots (see
+      [Profiling](../core-workflow/profiling.md)); for high-rate feeds, also
+      spot-checked the live frame parser directly.
 - [ ] Audited new recorder, parser, and replay code against existing venues
       for duplicated logic and refactored shared pieces into common helpers.
 
