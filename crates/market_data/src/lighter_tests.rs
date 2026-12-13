@@ -298,6 +298,35 @@ fn sample_events() -> Vec<LighterEvent> {
                     trade_type: "trade".to_string(),
                     tx_hash: "0xabc".to_string(),
                     is_maker_ask: true,
+                    ask_account_id: Some(57_890),
+                    bid_account_id: Some(317_068),
+                    ask_order_id: Some(281_476_612_587_355),
+                    bid_order_id: Some(562_948_334_068_259),
+                },
+            },
+        },
+        LighterEvent {
+            timestamp_ns: 1_001,
+            received_timestamp_ns: 2_001,
+            market_type: LighterMarketType::Perp,
+            symbol: "MON".to_string(),
+            market_index: 9,
+            source_sequence: Some(43),
+            offset: None,
+            begin_nonce: None,
+            payload: LighterPayload::Trade {
+                side: Side::Buy,
+                price: 100.75,
+                size: 0.5,
+                trade_id: "t2".to_string(),
+                extra: LighterTradeExtra {
+                    trade_type: "liquidation".to_string(),
+                    tx_hash: "0xdef".to_string(),
+                    is_maker_ask: false,
+                    ask_account_id: None,
+                    bid_account_id: None,
+                    ask_order_id: None,
+                    bid_order_id: None,
                 },
             },
         },
@@ -867,4 +896,252 @@ fn snapshot_missing_nonce_exits_with_error() {
             );
         },
     );
+}
+
+fn avro_optional_long(fields: &[(String, Value)], name: &str) -> Option<i64> {
+    let (_, value) = fields
+        .iter()
+        .find(|(field, _)| field == name)
+        .unwrap_or_else(|| panic!("missing field {name} in {fields:?}"));
+    match value {
+        Value::Union(_, inner) => match inner.as_ref() {
+            Value::Null => None,
+            Value::Long(v) => Some(*v),
+            other => panic!("unexpected union branch for {name}: {other:?}"),
+        },
+        other => panic!("expected union for {name}, got {other:?}"),
+    }
+}
+
+fn trade_payload_fields(row: Value) -> Vec<(String, Value)> {
+    match row {
+        Value::Record(fields) => fields
+            .into_iter()
+            .find(|(name, _)| name == "payload")
+            .and_then(|(_, value)| match value {
+                Value::Union(_, inner) => match *inner {
+                    Value::Record(pfields) => Some(pfields),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("TradePayload record"),
+        other => panic!("expected record, got {other:?}"),
+    }
+}
+
+/// Public trades with `ask_account_id`, `bid_account_id`, `ask_id`, and
+/// `bid_id` preserve those values in Avro; trades omitting them (e.g.
+/// liquidations or special trades) record `null`, and both replay cleanly.
+#[test]
+fn trades_record_account_and_order_ids_and_replay() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let trade_msg = json!({
+        "channel": "trade:4510",
+        "type": "update/trade",
+        "trades": [{
+            "trade_id": 16_164_557_907i64,
+            "trade_id_str": "16164557907",
+            "tx_hash": "0x019f",
+            "type": "trade",
+            "price": "4012.75",
+            "size": "0.5000",
+            "is_maker_ask": false,
+            "ask_account_id": 57_890i64,
+            "bid_account_id": 317_068i64,
+            "ask_id": 281_476_612_587_355i64,
+            "bid_id": 562_948_334_068_259i64,
+            "timestamp": now_ms,
+            "transaction_time": now_ms * 1_000
+        }],
+        "liquidation_trades": [{
+            "trade_id": 16_164_557_908i64,
+            "tx_hash": "0x019e",
+            "type": "liquidation",
+            "price": "4012.50",
+            "size": "0.2500",
+            "is_maker_ask": true,
+            "timestamp": now_ms
+        }]
+    });
+    let socket = runtime.block_on(scripted_socket(2, vec![trade_msg]));
+    with_recorder_env(
+        &runtime,
+        "lighter_trade_ids",
+        &[4510],
+        &[("LIGHTER_WS_URL", Some(socket.url.as_str()))],
+        |root| {
+            let error = runtime
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
+                })
+                .expect("the recorder ends")
+                .expect_err("the venue closed");
+            assert!(
+                error.to_string().contains("closed by the venue"),
+                "{error:#}"
+            );
+
+            let files = segment_files(&root.join("market_data/lighter/spot/events/WEETHUSDC"));
+            assert_eq!(files.len(), 1, "{files:?}");
+
+            let reader = apache_avro::Reader::new(std::fs::File::open(&files[0]).unwrap()).unwrap();
+            let ids: Vec<(Option<i64>, Option<i64>, Option<i64>, Option<i64>)> = reader
+                .map(|row| {
+                    let fields = trade_payload_fields(row.unwrap());
+                    (
+                        avro_optional_long(&fields, "askAccountId"),
+                        avro_optional_long(&fields, "bidAccountId"),
+                        avro_optional_long(&fields, "askOrderId"),
+                        avro_optional_long(&fields, "bidOrderId"),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                ids,
+                vec![
+                    (
+                        Some(57_890),
+                        Some(317_068),
+                        Some(281_476_612_587_355),
+                        Some(562_948_334_068_259),
+                    ),
+                    (None, None, None, None),
+                ]
+            );
+
+            // Replay must decode the new TradePayload fields without error.
+            let packets = replay_recent(&root.join("market_data"), "LIGHTER.WEETHUSDC").unwrap();
+            let trade_prices: Vec<f64> = packets
+                .iter()
+                .flat_map(|packet| packet.updates())
+                .filter_map(|update| match &update.payload {
+                    monte_engine::MarketDataUpdatePayload::PublicTrade(
+                        monte_engine::PublicTradeUpdate::TradeUpdate(trade),
+                    ) => Some(trade.price),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(trade_prices, vec![4012.75, 4012.50]);
+        },
+    );
+}
+
+/// Previously recorded Lighter segments written with the old `TradePayload`
+/// schema (missing account/order IDs) must decode cleanly against the updated
+/// reader schema with `null` defaults and replay without error.
+#[test]
+fn old_schema_trade_segments_decode_against_updated_schema_and_replay() {
+    let updated_schema =
+        Schema::parse_str(include_str!("../schemas/lighter_market_event.avsc")).unwrap();
+
+    // Build the pre-change schema by removing the four new fields from TradePayload.
+    let mut old_schema_json: JsonValue =
+        serde_json::from_str(include_str!("../schemas/lighter_market_event.avsc")).unwrap();
+    let payload_branches = old_schema_json["fields"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|f| f["name"] == "payload")
+        .unwrap()["type"]
+        .as_array_mut()
+        .unwrap();
+    let trade_fields = payload_branches
+        .iter_mut()
+        .find(|b| b["name"] == "TradePayload")
+        .unwrap()["fields"]
+        .as_array_mut()
+        .unwrap();
+    trade_fields.retain(|f| {
+        !matches!(
+            f["name"].as_str(),
+            Some("askAccountId" | "bidAccountId" | "askOrderId" | "bidOrderId")
+        )
+    });
+    let old_schema = Schema::parse_str(&old_schema_json.to_string()).unwrap();
+
+    let now_ns = now_timestamp_ns().unwrap();
+    let old_row = Value::Record(vec![
+        ("eventType".to_string(), Value::Enum(3, "Trade".to_string())),
+        ("sequenceNumber".to_string(), Value::Long(0)),
+        ("sourceSequence".to_string(), optional_long_value(Some(999))),
+        ("offset".to_string(), optional_long_value(None)),
+        ("beginNonce".to_string(), optional_long_value(None)),
+        ("timestampNs".to_string(), Value::Long(now_ns)),
+        ("receivedTimestampNs".to_string(), Value::Long(now_ns)),
+        ("marketType".to_string(), Value::String("perp".to_string())),
+        ("symbol".to_string(), Value::String("MON".to_string())),
+        ("marketIndex".to_string(), Value::Long(91)),
+        (
+            "payload".to_string(),
+            Value::Union(
+                2,
+                Box::new(Value::Record(vec![
+                    ("side".to_string(), Value::Enum(1, "Buy".to_string())),
+                    ("price".to_string(), Value::Double(1.25)),
+                    ("size".to_string(), Value::Double(10.0)),
+                    ("tradeId".to_string(), Value::String("999".to_string())),
+                    ("tradeType".to_string(), Value::String("trade".to_string())),
+                    ("txHash".to_string(), Value::String("0x123".to_string())),
+                    ("isMakerAsk".to_string(), Value::Boolean(true)),
+                ])),
+            ),
+        ),
+    ]);
+    assert!(old_row.validate(&old_schema));
+
+    let mut buffer = Vec::new();
+    {
+        let mut writer = apache_avro::Writer::new(&old_schema, &mut buffer);
+        writer
+            .add_user_metadata("instrument".to_string(), b"LIGHTER.MONUSDCP".to_vec())
+            .unwrap();
+        writer.append(old_row).unwrap();
+        writer.flush().unwrap();
+    }
+
+    // 1. Reader schema resolution: old bytes decode under updated schema with null defaults.
+    let reader = apache_avro::Reader::with_schema(&updated_schema, buffer.as_slice()).unwrap();
+    let rows: Vec<Value> = reader.map(|r| r.unwrap()).collect();
+    assert_eq!(rows.len(), 1);
+    let fields = trade_payload_fields(rows.into_iter().next().unwrap());
+    assert_eq!(avro_optional_long(&fields, "askAccountId"), None);
+    assert_eq!(avro_optional_long(&fields, "bidAccountId"), None);
+    assert_eq!(avro_optional_long(&fields, "askOrderId"), None);
+    assert_eq!(avro_optional_long(&fields, "bidOrderId"), None);
+
+    // 2. Replay reader decodes the old-schema segment cleanly.
+    let root =
+        std::env::temp_dir().join(format!("lighter_old_schema_replay_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let market_dir = root.join("lighter/perp/events/MON");
+    crate::replay::recorded_markets::write_legacy_market(
+        &market_dir,
+        "lighter",
+        "LIGHTER.MONUSDCP",
+        json!({"market_type": "perp", "symbol": "MON", "market_index": 91}),
+        json!({}),
+    );
+    let date_dir = chrono::DateTime::from_timestamp_nanos(now_ns)
+        .format("%Y/%m/%d")
+        .to_string();
+    let seg_dir = market_dir.join(date_dir);
+    std::fs::create_dir_all(&seg_dir).unwrap();
+    let seg_path = seg_dir.join(format!("{}_{}.avro", now_ns - 1_000, now_ns + 1_000));
+    std::fs::write(&seg_path, &buffer).unwrap();
+
+    let packets = replay_recent(&root, "LIGHTER.MONUSDCP").unwrap();
+    let trade_prices: Vec<f64> = packets
+        .iter()
+        .flat_map(|packet| packet.updates())
+        .filter_map(|update| match &update.payload {
+            monte_engine::MarketDataUpdatePayload::PublicTrade(
+                monte_engine::PublicTradeUpdate::TradeUpdate(trade),
+            ) => Some(trade.price),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(trade_prices, vec![1.25]);
+    let _ = std::fs::remove_dir_all(&root);
 }

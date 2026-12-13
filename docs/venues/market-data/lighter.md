@@ -107,7 +107,7 @@ MARKET_DATA_ROOT/lighter/<market_type>/events/<symbol>/YYYY/MM/DD/START_STOP.avr
 
 - `<market_type>` is `perp` or `spot`. `<symbol>` is a perp's base (`MON`) or a spot market's instrument symbol (`WEETHUSDC`).
 - **Schema:** [lighter_market_event.avsc](../../../crates/market_data/schemas/lighter_market_event.avsc) (one event stream per market, no minute book snapshots).
-- **Rows:** `Snapshot` (the subscribe image, or an empty unseed marker on a sequence gap), `L2Update` (changed levels), and `Trade` (trades and liquidation trades). Book rows keep the book `nonce`, `offset`, and `begin_nonce` where the venue sent them; trade rows keep the trade ID.
+- **Rows:** `Snapshot` (the subscribe image, or an empty unseed marker on a sequence gap), `L2Update` (changed levels), and `Trade` (trades and liquidation trades). Book rows keep the book `nonce`, `offset`, and `begin_nonce` where the venue sent them; trade rows keep the trade ID and, when present, the ask/bid account and order IDs (`askAccountId`, `bidAccountId`, `askOrderId`, `bidOrderId`).
 - **Backfill:** none; Lighter is live-only.
 
 ### Venue documentation

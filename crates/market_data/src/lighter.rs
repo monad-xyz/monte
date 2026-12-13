@@ -533,6 +533,10 @@ impl App {
                         trade_type: trade.trade_type,
                         tx_hash: trade.tx_hash,
                         is_maker_ask: trade.is_maker_ask,
+                        ask_account_id: trade.ask_account_id,
+                        bid_account_id: trade.bid_account_id,
+                        ask_order_id: trade.ask_id,
+                        bid_order_id: trade.bid_id,
                     },
                 },
             })?;
@@ -760,6 +764,10 @@ struct LighterTradeExtra {
     trade_type: String,
     tx_hash: String,
     is_maker_ask: bool,
+    ask_account_id: Option<i64>,
+    bid_account_id: Option<i64>,
+    ask_order_id: Option<i64>,
+    bid_order_id: Option<i64>,
 }
 
 impl TradeExtra for LighterTradeExtra {
@@ -768,6 +776,22 @@ impl TradeExtra for LighterTradeExtra {
             ("tradeType".to_string(), Value::String(self.trade_type)),
             ("txHash".to_string(), Value::String(self.tx_hash)),
             ("isMakerAsk".to_string(), Value::Boolean(self.is_maker_ask)),
+            (
+                "askAccountId".to_string(),
+                optional_long_value(self.ask_account_id),
+            ),
+            (
+                "bidAccountId".to_string(),
+                optional_long_value(self.bid_account_id),
+            ),
+            (
+                "askOrderId".to_string(),
+                optional_long_value(self.ask_order_id),
+            ),
+            (
+                "bidOrderId".to_string(),
+                optional_long_value(self.bid_order_id),
+            ),
         ]
     }
 }
@@ -843,6 +867,14 @@ struct WsTrade {
     timestamp: i64,
     #[serde(default)]
     transaction_time: Option<i64>,
+    #[serde(default)]
+    ask_account_id: Option<i64>,
+    #[serde(default)]
+    bid_account_id: Option<i64>,
+    #[serde(default)]
+    ask_id: Option<i64>,
+    #[serde(default)]
+    bid_id: Option<i64>,
 }
 
 /// One background rotating writer for a Lighter market.
