@@ -7,15 +7,15 @@
 //! parity with the live stream.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use monte_core::{InstrumentId, Timestamp};
 use monte_engine::{MarketDataPacket, MarketDataUpdate};
 use monte_venues::aftermath_perps::definition::MarketDefinition;
 use serde::Deserialize;
 use serde::de::{IgnoredAny, Visitor};
 
+use crate::avro_decode::RawBytes;
 use crate::replay::continuation::ReplayContinuation;
 use crate::replay::onchain::{OnchainReplay, Seeded, load_packets as load_onchain_packets};
 use crate::replay::recorded_markets::{RecordedMarket, recorded_market};
@@ -163,8 +163,7 @@ impl OnchainReplay for AftermathPerpsReplay {
 #[serde(rename_all = "camelCase")]
 struct ArchivedOrderEvent {
     event_type: ArchivedEventType,
-    #[serde(deserialize_with = "deserialize_arc_str")]
-    transaction_digest: Arc<str>,
+    transaction_digest: String,
     transaction_index: i64,
     timestamp_ns: i64,
     #[serde(deserialize_with = "deserialize_u128_str")]
@@ -176,14 +175,10 @@ struct ArchivedOrderEvent {
     size_raw: i64,
     remaining_size_raw: Option<i64>,
     canceled_size_raw: Option<i64>,
-    #[serde(default, deserialize_with = "deserialize_opt_ifixed")]
-    maker_fees: Option<IFixed>,
-    #[serde(default, deserialize_with = "deserialize_opt_ifixed")]
-    pnl: Option<IFixed>,
-    #[serde(default, deserialize_with = "deserialize_opt_ifixed")]
-    mark_price: Option<IFixed>,
-    #[serde(default, deserialize_with = "deserialize_opt_ifixed")]
-    integrator_fee_paid_usd: Option<IFixed>,
+    maker_fees: Option<RawBytes>,
+    pnl: Option<RawBytes>,
+    mark_price: Option<RawBytes>,
+    integrator_fee_paid_usd: Option<RawBytes>,
     cancelation_reason: Option<i32>,
     reduce_only: Option<bool>,
     expiration_timestamp_ms: Option<i64>,
@@ -195,22 +190,6 @@ struct ArchivedOrderEvent {
     event_sub_index: i64,
     #[serde(default)]
     received_timestamp_ns: Option<i64>,
-}
-
-fn deserialize_arc_str<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Arc<str>, D::Error> {
-    struct ArcStrVisitor;
-    impl Visitor<'_> for ArcStrVisitor {
-        type Value = Arc<str>;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a string")
-        }
-        fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
-            Ok(Arc::from(v))
-        }
-    }
-    deserializer.deserialize_str(ArcStrVisitor)
 }
 
 fn deserialize_u128_str<'de, D: serde::Deserializer<'de>>(
@@ -269,50 +248,6 @@ fn deserialize_opt_u64_str<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_option(OptU64StrVisitor)
 }
 
-fn deserialize_opt_ifixed<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<IFixed>, D::Error> {
-    struct OptIFixedVisitor;
-    struct IFixedVisitor;
-
-    impl Visitor<'_> for IFixedVisitor {
-        type Value = IFixed;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("32 bytes")
-        }
-        fn visit_bytes<E: serde::de::Error>(
-            self,
-            v: &[u8],
-        ) -> std::result::Result<Self::Value, E> {
-            let arr: [u8; 32] = v
-                .try_into()
-                .map_err(|_| E::custom(format!("IFixed expected 32 bytes, got {}", v.len())))?;
-            Ok(IFixed(arr))
-        }
-    }
-
-    impl<'de> Visitor<'de> for OptIFixedVisitor {
-        type Value = Option<IFixed>;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("optional 32-byte IFixed")
-        }
-        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_some<D2: serde::Deserializer<'de>>(
-            self,
-            deserializer: D2,
-        ) -> std::result::Result<Self::Value, D2::Error> {
-            deserializer.deserialize_bytes(IFixedVisitor).map(Some)
-        }
-    }
-
-    deserializer.deserialize_option(OptIFixedVisitor)
-}
-
 #[derive(Clone, Copy, Deserialize)]
 enum ArchivedEventType {
     #[serde(rename = "PostedOrder")]
@@ -337,6 +272,23 @@ enum ReplayPayload {
 
 fn non_negative_u64(value: i64, field: &str) -> Result<u64> {
     u64::try_from(value).with_context(|| format!("negative {field} ({value})"))
+}
+
+fn decode_ifixed(bytes: Option<&RawBytes>, field: &str) -> Result<IFixed> {
+    match bytes {
+        Some(raw) => {
+            let slice = raw.as_slice();
+            ensure!(
+                slice.len() == 32,
+                "{field} expected 32 bytes, got {}",
+                slice.len()
+            );
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(slice);
+            Ok(IFixed(arr))
+        }
+        None => Ok(IFixed([0u8; 32])),
+    }
 }
 
 fn to_replay_event(row: ArchivedOrderEvent, config: &MarketConfig) -> Result<ReplayEvent> {
@@ -375,7 +327,7 @@ fn to_replay_event(row: ArchivedOrderEvent, config: &MarketConfig) -> Result<Rep
                 .map(|v| u32::try_from(v).with_context(|| format!("invalid integratorFeeRate {v}")))
                 .transpose()?
                 .unwrap_or(0),
-            mark_price: row.mark_price.unwrap_or(IFixed([0u8; 32])),
+            mark_price: decode_ifixed(row.mark_price.as_ref(), "markPrice")?,
             book_price,
         }),
         ArchivedEventType::Canceled => ReplayPayload::Canceled(CanceledOrder {
@@ -421,11 +373,14 @@ fn to_replay_event(row: ArchivedOrderEvent, config: &MarketConfig) -> Result<Rep
                 remaining_size,
                 canceled_size,
                 cancelation_reason,
-                pnl: row.pnl.unwrap_or(IFixed([0u8; 32])),
-                maker_fees: row.maker_fees.unwrap_or(IFixed([0u8; 32])),
-                mark_price: row.mark_price.unwrap_or(IFixed([0u8; 32])),
+                pnl: decode_ifixed(row.pnl.as_ref(), "pnl")?,
+                maker_fees: decode_ifixed(row.maker_fees.as_ref(), "makerFees")?,
+                mark_price: decode_ifixed(row.mark_price.as_ref(), "markPrice")?,
                 integrator_id,
-                integrator_fee_paid_usd: row.integrator_fee_paid_usd.unwrap_or(IFixed([0u8; 32])),
+                integrator_fee_paid_usd: decode_ifixed(
+                    row.integrator_fee_paid_usd.as_ref(),
+                    "integratorFeePaidUsd",
+                )?,
             })
         }
     };
@@ -436,7 +391,7 @@ fn to_replay_event(row: ArchivedOrderEvent, config: &MarketConfig) -> Result<Rep
             checkpoint,
             transaction_index,
             event_index,
-            transaction_digest: row.transaction_digest.to_string(),
+            transaction_digest: row.transaction_digest,
         },
         sub_index,
         payload,

@@ -178,6 +178,7 @@ fn market<P: ClmmProtocol>(root: &Path, instrument: &InstrumentId) -> Result<P::
 }
 
 /// The packets `instrument`'s pool replays over `start_ns..end_ns`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn load_pool_packets<P: ClmmProtocol>(
     root: &Path,
     instrument: &InstrumentId,
@@ -185,6 +186,7 @@ pub(crate) fn load_pool_packets<P: ClmmProtocol>(
     end_ns: Timestamp,
     require_end_coverage: bool,
     continuation: Option<&mut ReplayContinuation>,
+    #[cfg(feature = "profiling")] profile: Option<&mut crate::replay::HistoricalReplayProfile>,
 ) -> Result<Vec<MarketDataPacket>> {
     let venue = PoolReplay::<P> {
         market: market::<P>(root, instrument)?,
@@ -198,6 +200,6 @@ pub(crate) fn load_pool_packets<P: ClmmProtocol>(
         require_end_coverage,
         continuation,
         #[cfg(feature = "profiling")]
-        None,
+        profile,
     )
 }

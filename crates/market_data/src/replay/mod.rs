@@ -701,6 +701,8 @@ impl HistoricalMarketDataReader {
                     end_ns,
                     require_end_coverage,
                     continuation.as_deref_mut(),
+                    #[cfg(feature = "profiling")]
+                    profile.as_deref_mut(),
                 )
             }
             monte_venues::univ4::definition::VENUE => {
@@ -711,6 +713,8 @@ impl HistoricalMarketDataReader {
                     end_ns,
                     require_end_coverage,
                     continuation.as_deref_mut(),
+                    #[cfg(feature = "profiling")]
+                    profile.as_deref_mut(),
                 )
             }
             other => bail!("unsupported historical market data exchange {other}"),
