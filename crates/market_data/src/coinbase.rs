@@ -39,6 +39,7 @@ const DEFAULT_EXCHANGE_WS_URL: &str = "wss://ws-feed.exchange.coinbase.com";
 const EXCHANGE_RECONNECT_INITIAL_DELAY: Duration =
     Duration::from_millis(if cfg!(test) { 50 } else { 250 });
 const EXCHANGE_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(10);
+const EXCHANGE_RECONNECT_STABLE_AFTER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// Both Advanced Trade `market_trades` and Exchange `matches` report `side` as
 /// the maker/resting side; replay and the live stream invert it to the
 /// aggressor side.
@@ -63,6 +64,21 @@ struct ExchangeConnection {
     ws: RecorderWebSocket,
     receive_clock: ReceiveClock,
     last_message: Instant,
+    connected_at: Instant,
+    next_backoff: Duration,
+}
+
+impl ExchangeConnection {
+    fn new(ws: RecorderWebSocket, receive_clock: ReceiveClock, next_backoff: Duration) -> Self {
+        let now = Instant::now();
+        Self {
+            ws,
+            receive_clock,
+            last_message: now,
+            connected_at: now,
+            next_backoff,
+        }
+    }
 }
 
 enum ExchangeState {
@@ -79,11 +95,20 @@ enum ExchangeState {
 }
 
 impl ExchangeState {
-    fn reconnecting_now() -> Self {
+    fn reconnecting_with(delay: Duration) -> Self {
         Self::Reconnecting {
-            retry_at: Instant::now() + EXCHANGE_RECONNECT_INITIAL_DELAY,
-            backoff: (EXCHANGE_RECONNECT_INITIAL_DELAY * 2).min(EXCHANGE_RECONNECT_MAX_DELAY),
+            retry_at: Instant::now() + delay,
+            backoff: (delay * 2).min(EXCHANGE_RECONNECT_MAX_DELAY),
         }
+    }
+
+    fn reconnecting_after(conn: &ExchangeConnection) -> Self {
+        let delay = if conn.connected_at.elapsed() >= EXCHANGE_RECONNECT_STABLE_AFTER {
+            EXCHANGE_RECONNECT_INITIAL_DELAY
+        } else {
+            conn.next_backoff
+        };
+        Self::reconnecting_with(delay)
     }
 
     fn abort_connecting(&mut self) {
@@ -184,11 +209,11 @@ impl App {
             product_ids,
         )
         .await?;
-        let mut exchange = ExchangeState::Connected(ExchangeConnection {
-            ws: exchange_ws,
-            receive_clock: exchange_clock,
-            last_message: Instant::now(),
-        });
+        let mut exchange = ExchangeState::Connected(ExchangeConnection::new(
+            exchange_ws,
+            exchange_clock,
+            EXCHANGE_RECONNECT_INITIAL_DELAY,
+        ));
 
         let stop_at = self
             .config
@@ -216,7 +241,7 @@ impl App {
                             "Coinbase Exchange websocket silent for {}s; reconnecting",
                             DEFAULT_SILENCE_LIMIT.as_secs()
                         );
-                        exchange = ExchangeState::reconnecting_now();
+                        exchange = ExchangeState::reconnecting_after(conn);
                     }
                     if let Err(err) = now_timestamp_ns().and_then(|now| self.close_expired_writers(now)) {
                         break Err(err);
@@ -274,7 +299,7 @@ impl App {
                                 eprintln!(
                                     "Coinbase Exchange websocket disconnected ({err:#}); reconnecting"
                                 );
-                                exchange = ExchangeState::reconnecting_now();
+                                exchange = ExchangeState::reconnecting_after(conn);
                             }
                         }
                         ExchangeEvent::RetryDue => {
@@ -298,7 +323,10 @@ impl App {
                                 subscribed_products,
                                 backoff,
                                 ..
-                            } = std::mem::replace(&mut exchange, ExchangeState::reconnecting_now())
+                            } = std::mem::replace(
+                                &mut exchange,
+                                ExchangeState::reconnecting_with(EXCHANGE_RECONNECT_INITIAL_DELAY),
+                            )
                             else {
                                 unreachable!();
                             };
@@ -317,36 +345,28 @@ impl App {
                                         eprintln!(
                                             "Coinbase Exchange subscribe for hot-added markets failed ({err:#}); retrying in {backoff:?}"
                                         );
-                                        exchange = ExchangeState::Reconnecting {
-                                            retry_at: Instant::now() + backoff,
-                                            backoff: (backoff * 2)
-                                                .min(EXCHANGE_RECONNECT_MAX_DELAY),
-                                        };
+                                        exchange = ExchangeState::reconnecting_with(backoff);
                                     } else {
-                                        exchange = ExchangeState::Connected(ExchangeConnection {
-                                            ws: exchange_ws,
-                                            receive_clock: exchange_clock,
-                                            last_message: Instant::now(),
-                                        });
+                                        exchange = ExchangeState::Connected(
+                                            ExchangeConnection::new(
+                                                exchange_ws,
+                                                exchange_clock,
+                                                backoff,
+                                            ),
+                                        );
                                     }
                                 }
                                 Ok(Err(err)) => {
                                     eprintln!(
                                         "Coinbase Exchange websocket reconnect failed ({err:#}); retrying in {backoff:?}"
                                     );
-                                    exchange = ExchangeState::Reconnecting {
-                                        retry_at: Instant::now() + backoff,
-                                        backoff: (backoff * 2).min(EXCHANGE_RECONNECT_MAX_DELAY),
-                                    };
+                                    exchange = ExchangeState::reconnecting_with(backoff);
                                 }
                                 Err(err) => {
                                     eprintln!(
                                         "Coinbase Exchange reconnect task failed ({err}); retrying in {backoff:?}"
                                     );
-                                    exchange = ExchangeState::Reconnecting {
-                                        retry_at: Instant::now() + backoff,
-                                        backoff: (backoff * 2).min(EXCHANGE_RECONNECT_MAX_DELAY),
-                                    };
+                                    exchange = ExchangeState::reconnecting_with(backoff);
                                 }
                             }
                         }
@@ -400,7 +420,7 @@ impl App {
                 eprintln!(
                     "Coinbase Exchange websocket subscribe failed on hot-reload ({err:#}); reconnecting"
                 );
-                *exchange = ExchangeState::reconnecting_now();
+                *exchange = ExchangeState::reconnecting_after(conn);
             }
             for market in new_markets {
                 self.add_market(&new_config, market.clone())?;

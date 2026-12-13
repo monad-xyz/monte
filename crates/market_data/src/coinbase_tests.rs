@@ -875,11 +875,11 @@ fn refresh_config_subscribes_new_markets_on_both_websockets() {
 
             let (mut l2_ws, _) = runtime.block_on(connect_websocket(&l2_ws_url)).unwrap();
             let (ex_ws, ex_clock) = runtime.block_on(connect_websocket(&ex_ws_url)).unwrap();
-            let mut exchange = ExchangeState::Connected(ExchangeConnection {
-                ws: ex_ws,
-                receive_clock: ex_clock,
-                last_message: Instant::now(),
-            });
+            let mut exchange = ExchangeState::Connected(ExchangeConnection::new(
+                ex_ws,
+                ex_clock,
+                EXCHANGE_RECONNECT_INITIAL_DELAY,
+            ));
 
             let mut updated_config = initial_config;
             let btc_def = MarketDefinition {
@@ -1052,3 +1052,166 @@ fn old_segments_without_order_ids_decode_backwards_compatibly() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Canonical `{"type":"..."}` Exchange frames hit the prefix fast path, while
+/// non-canonical Advanced Trade frames fall back to `WsRoute`.
+#[test]
+fn fast_path_and_fallback_routing_handle_canonical_and_reordered_frames() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    with_recorder_env(
+        &runtime,
+        "coinbase_fast_path_routing",
+        &["AAVE-USD"],
+        &[],
+        |root| {
+            let schema = Box::leak(Box::new(
+                Schema::parse_str(include_str!("../schemas/coinbase_market_event.avsc")).unwrap(),
+            ));
+            let config = runtime.block_on(Config::from_env()).unwrap();
+            let mut app = App::new(config, schema).unwrap();
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+            let recv_ns = now_timestamp_ns().unwrap();
+
+            // Canonical `{"type":"..."}` Exchange fast-path frames (note `json!`
+            // sorts keys alphabetically so it only exercises the fallback).
+            let canonical_match = format!(
+                r#"{{"type":"match","trade_id":"301","maker_order_id":"  ","taker_order_id":" taker-fast ","side":"sell","size":"0.25","price":"102.0","product_id":"AAVE-USD","sequence":55,"time":"{now}"}}"#
+            );
+            let canonical_last_match = format!(
+                r#"{{"type":"last_match","trade_id":300,"side":"buy","size":"9.0","price":"100.0","product_id":"AAVE-USD","sequence":54,"time":"{now}"}}"#
+            );
+            let canonical_heartbeat = format!(
+                r#"{{"type":"heartbeat","last_trade_id":301,"product_id":"AAVE-USD","sequence":55,"time":"{now}"}}"#
+            );
+            let canonical_error = r#"{"type":"error","message":"bad product"}"#;
+
+            assert!(app.handle_exchange_text(&canonical_last_match, recv_ns).is_ok());
+            assert!(app.handle_exchange_text(&canonical_heartbeat, recv_ns).is_ok());
+            assert!(app.handle_exchange_text(&canonical_match, recv_ns).is_ok());
+            assert!(app.handle_exchange_text(canonical_error, recv_ns).is_err());
+
+            // Non-canonical key order on Advanced Trade (does not start with `{"channel":"`)
+            // must take the `WsRoute` fallback and still record the snapshot.
+            let reordered_l2 = format!(
+                r#"{{"sequence_num":9,"timestamp":"{now}","channel":"l2_data","events":[{{"type":"snapshot","product_id":"AAVE-USD","updates":[{{"side":"bid","event_time":"{now}","price_level":"101.5","new_quantity":"2.0"}}]}}]}}"#
+            );
+            app.handle_advanced_text(&reordered_l2, recv_ns).unwrap();
+            assert!(
+                app.handle_advanced_text(r#"{"type":"error","message":"rejected"}"#, recv_ns)
+                    .is_err()
+            );
+
+            app.close_writers().unwrap();
+
+            let files = segment_files(&root.join("market_data/coinbase/events/AAVE-USD"));
+            assert_eq!(files.len(), 1, "{files:?}");
+            let trades = read_trade_rows(&files[0], None);
+            assert_eq!(
+                trades,
+                vec![DecodedTradeRow {
+                    side: "Sell".to_string(),
+                    price: 102.0,
+                    size: 0.25,
+                    trade_id: "301".to_string(),
+                    taker_order_id: Some("taker-fast".to_string()),
+                    maker_order_id: None,
+                    source_sequence: Some(55),
+                }]
+            );
+            // 1 Trade + 1 Snapshot from the reordered L2 frame.
+            assert_eq!(segment_rows(&files[0]), 2);
+        },
+    );
+}
+
+/// If the Exchange socket connects and immediately fails with a venue error,
+/// reconnect backoff must escalate rather than resetting to the initial delay.
+#[test]
+fn exchange_backoff_escalates_on_immediate_post_connect_errors() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let (gaps_tx, gaps_rx) = tokio::sync::oneshot::channel::<Vec<Duration>>();
+
+    let l2_url = runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for _ in 0..2 {
+                let _ = ws.next().await;
+            }
+            ws.send(Message::Text(snapshot("AAVE-USD").to_string().into()))
+                .await
+                .unwrap();
+            let _ = done_rx.await;
+            let _ = ws.send(Message::Close(None)).await;
+        });
+        url
+    });
+
+    let exchange_url = runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut accepted_at = Vec::new();
+            for attempt in 0..3 {
+                let (stream, _) = listener.accept().await.unwrap();
+                accepted_at.push(Instant::now());
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = ws.next().await;
+                if attempt < 2 {
+                    ws.send(Message::Text(
+                        r#"{"type":"error","message":"rate limited"}"#.into(),
+                    ))
+                    .await
+                    .unwrap();
+                } else {
+                    ws.send(Message::Text(
+                        format!(
+                            r#"{{"type":"match","trade_id":501,"side":"buy","size":"1.0","price":"101.5","product_id":"AAVE-USD","sequence":1,"time":"{now}"}}"#
+                        )
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            let gaps = accepted_at
+                .windows(2)
+                .map(|w| w[1].saturating_duration_since(w[0]))
+                .collect();
+            let _ = gaps_tx.send(gaps);
+            let _ = done_tx.send(());
+        });
+        url
+    });
+
+    with_recorder_env(
+        &runtime,
+        "coinbase_exchange_backoff",
+        &["AAVE-USD"],
+        &[
+            ("COINBASE_WS_URL", Some(l2_url.as_str())),
+            ("COINBASE_EXCHANGE_WS_URL", Some(exchange_url.as_str())),
+        ],
+        |root| {
+            record_one_snapshot(&runtime, root);
+            let gaps = gaps_rx.blocking_recv().unwrap();
+            assert_eq!(gaps.len(), 2, "{gaps:?}");
+            // Initial test delay is 50 ms; second immediate post-connect error
+            // must back off to ~100 ms rather than resetting to 50 ms.
+            assert!(
+                gaps[0] >= Duration::from_millis(40),
+                "first retry too fast: {gaps:?}"
+            );
+            assert!(
+                gaps[1] >= Duration::from_millis(85),
+                "second retry did not back off after post-connect error: {gaps:?}"
+            );
+        },
+    );
+}
+

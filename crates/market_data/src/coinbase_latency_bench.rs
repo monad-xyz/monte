@@ -1,6 +1,6 @@
 //! Coinbase recorder latency, receive to publish, the way the live stream
 //! reports it: `published_ts_ns - received_ts_ns` of every envelope, over a
-//! synthetic BTC-USD `level2` and `market_trades` stream, one message per
+//! synthetic BTC-USD `level2` and `matches` stream, one message per
 //! millisecond. Run with
 //! `cargo test -p monte-market-data --release coinbase_recorder_latency -- --ignored --nocapture`.
 use super::tests::with_recorder_env;
@@ -90,9 +90,9 @@ fn coinbase_recorder_latency() {
     let runtime = crate::latency_bench::bench_runtime();
     let (nats_url, latencies) = fake_nats();
     // Two subscribes on Advanced Trade: level2, heartbeats.
-    let (l2_socket, sends) = runtime.block_on(paced_socket(2, l2_steps));
+    let (l2_socket, l2_sends) = runtime.block_on(paced_socket(2, l2_steps));
     // One subscribe on Exchange: matches + heartbeat.
-    let (exchange_socket, _) = runtime.block_on(paced_socket(1, trade_steps));
+    let (exchange_socket, exchange_sends) = runtime.block_on(paced_socket(1, trade_steps));
     with_recorder_env(
         &runtime,
         "coinbase_latency_bench",
@@ -110,5 +110,9 @@ fn coinbase_recorder_latency() {
             let _ = run_until_done(&runtime, run_from_env);
         },
     );
+    let mut merged_sends = l2_sends.lock().unwrap().clone();
+    merged_sends.extend(exchange_sends.lock().unwrap().iter().copied());
+    merged_sends.sort_unstable();
+    let sends = std::sync::Arc::new(std::sync::Mutex::new(merged_sends));
     report(sent, &latencies, Some(&sends));
 }
