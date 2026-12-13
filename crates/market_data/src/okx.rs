@@ -13,7 +13,8 @@ use crate::recorder_common::{
     timestamp_ms_to_ns,
 };
 use crate::recorder_websocket::{
-    DEFAULT_SILENCE_LIMIT, connect_websocket, drain_ready_frames, skip_interval,
+    DEFAULT_SILENCE_LIMIT, ReadyFrames, ReceiveClock, RecorderWebSocket, connect_websocket,
+    skip_interval,
 };
 use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
 use monte_core::Side;
@@ -25,7 +26,7 @@ use futures_util::{Sink, SinkExt, Stream, StreamExt, future::try_join_all};
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json, value::RawValue};
 use std::{collections::HashMap, path::PathBuf};
-use tokio::time::{Duration, Instant, interval, sleep_until, timeout};
+use tokio::time::{Duration, Instant, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 /// The venue as error messages name it.
@@ -35,9 +36,34 @@ const DEFAULT_WS_URL: &str = "wss://ws.okx.com/ws/v5/public";
 const DEFAULT_BOOK_CHANNEL: &str = "books";
 const BBO_CHANNEL: &str = "bbo-tbt";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum consecutive fast-lane reads before giving the deep lane a turn
+/// when both sockets are continuously ready.
+const MAX_FAST_STREAK: u8 = 4;
 /// Exit after this many consecutive book sequence gaps on a single market
 /// without an intervening contiguous update, so systemd forces a clean reconnect.
 const MAX_CONSECUTIVE_GAPS: u32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WsLane {
+    Fast,
+    Deep,
+}
+
+impl WsLane {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Deep => "deep",
+        }
+    }
+}
+
+struct WsConn {
+    ws: RecorderWebSocket,
+    receive_clock: ReceiveClock,
+    last_message: Instant,
+    lane: WsLane,
+}
 
 pub async fn run_from_env() -> Result<()> {
     dotenv().ok();
@@ -71,23 +97,43 @@ struct CategoryApp {
     min_event_timestamp_ns: i64,
     publisher: BestEffortNatsPublisher,
     publisher_session_id: String,
+    /// Monotonic floor across dual `ReceiveClock`s so interleaving fast and
+    /// deep socket reads cannot regress `received_timestamp_ns`.
+    last_received_ns: i64,
     /// `instId`s whose `books` channel saw a `prevSeqId` gap and must be
     /// unsubscribed + resubscribed for a fresh snapshot.
     resubscribe_books: Vec<String>,
 }
 
 impl CategoryApp {
-    fn arbitrate_bbo(&self) -> bool {
+    /// True when recording the default 400-level `books` channel alongside
+    /// 10 ms `bbo-tbt`: `bbo-tbt` + `trades` run on a dedicated fast socket so
+    /// 400-level `books` snapshots and gap-resubscribe bursts cannot cause TCP
+    /// head-of-line blocking on touch/trade updates.
+    fn has_deep_lane(&self) -> bool {
         self.book_channel == DEFAULT_BOOK_CHANNEL
     }
 
-    fn market_subscription_args(&self, inst_id: &str) -> Vec<JsonValue> {
-        let mut args = vec![json!({"channel": self.book_channel, "instId": inst_id})];
-        if self.arbitrate_bbo() {
-            args.push(json!({"channel": BBO_CHANNEL, "instId": inst_id}));
+    fn fast_subscription_args(&self, inst_id: &str) -> Vec<JsonValue> {
+        if self.has_deep_lane() {
+            vec![
+                json!({"channel": BBO_CHANNEL, "instId": inst_id}),
+                json!({"channel": "trades", "instId": inst_id}),
+            ]
+        } else {
+            vec![
+                json!({"channel": self.book_channel, "instId": inst_id}),
+                json!({"channel": "trades", "instId": inst_id}),
+            ]
         }
-        args.push(json!({"channel": "trades", "instId": inst_id}));
-        args
+    }
+
+    fn deep_subscription_args(&self, inst_id: &str) -> Vec<JsonValue> {
+        if self.has_deep_lane() {
+            vec![json!({"channel": self.book_channel, "instId": inst_id})]
+        } else {
+            Vec::new()
+        }
     }
 
     fn from_config(config: Config, schema: &'static Schema) -> Result<Vec<Self>> {
@@ -144,6 +190,7 @@ impl CategoryApp {
                 min_event_timestamp_ns,
                 publisher: publisher.clone(),
                 publisher_session_id: publisher_session_id.clone(),
+                last_received_ns: 0,
                 resubscribe_books: Vec::new(),
             });
         }
@@ -160,22 +207,18 @@ impl CategoryApp {
         result.and(flush_result).and(close_result)
     }
 
-    async fn run_loop(&mut self) -> Result<()> {
-        let mut shutdown = ShutdownSignal::new()?;
+    async fn connect_lane(&self, lane: WsLane, args: &[JsonValue]) -> Result<WsConn> {
         let (mut ws, receive_clock) = connect_websocket(&self.ws_url)
             .await
             .with_context(|| format!("failed to connect {}", self.ws_url))?;
-        let venue_label = format!("OKX {}", self.category.as_str());
+        let lane_label = format!("OKX {} ({})", self.category.as_str(), lane.label());
 
-        if let Some(ref credentials) = self.credentials {
-            authenticate_websocket(&mut ws, credentials, &venue_label).await?;
+        if lane == WsLane::Fast
+            && let Some(ref credentials) = self.credentials
+        {
+            authenticate_websocket(&mut ws, credentials, &lane_label).await?;
         }
 
-        let args = self
-            .markets
-            .values()
-            .flat_map(|market| self.market_subscription_args(&market.config.inst_id))
-            .collect::<Vec<_>>();
         ws.send(Message::Text(
             json!({
                 "op": "subscribe",
@@ -185,31 +228,54 @@ impl CategoryApp {
             .into(),
         ))
         .await
-        .with_context(|| format!("failed to subscribe OKX {}", self.category.as_str()))?;
+        .with_context(|| format!("failed to subscribe {lane_label}"))?;
+
+        Ok(WsConn {
+            ws,
+            receive_clock,
+            last_message: Instant::now(),
+            lane,
+        })
+    }
+
+    async fn run_loop(&mut self) -> Result<()> {
+        let mut shutdown = ShutdownSignal::new()?;
+        let fast_args = self
+            .markets
+            .values()
+            .flat_map(|market| self.fast_subscription_args(&market.config.inst_id))
+            .collect::<Vec<_>>();
+        let (mut fast_conn, mut deep_conn) = if self.has_deep_lane() {
+            let deep_args = self
+                .markets
+                .values()
+                .flat_map(|market| self.deep_subscription_args(&market.config.inst_id))
+                .collect::<Vec<_>>();
+            let (fast, deep) = tokio::try_join!(
+                self.connect_lane(WsLane::Fast, &fast_args),
+                self.connect_lane(WsLane::Deep, &deep_args),
+            )?;
+            (fast, Some(deep))
+        } else {
+            let fast = self.connect_lane(WsLane::Fast, &fast_args).await?;
+            (fast, None)
+        };
+        let connected_at = Instant::now();
+        fast_conn.last_message = connected_at;
+        if let Some(conn) = deep_conn.as_mut() {
+            conn.last_message = connected_at;
+        }
 
         let stop_at = self.run_seconds.map(|duration| Instant::now() + duration);
         let mut heartbeat = skip_interval(Duration::from_secs(20));
-        let mut rotate_tick = interval(Duration::from_secs(1));
-        rotate_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut last_message = Instant::now();
+        let mut rotate_tick = skip_interval(Duration::from_secs(1));
         // Editing the recorded instruments file adds its new instruments.
         let mut config_refresh =
             spawn_config_watcher(&[RECORDED_INSTRUMENTS_ENV], Config::from_env)?;
+        let mut fast_streak: u8 = 0;
         loop {
             tokio::select! {
-                _ = rotate_tick.tick() => {
-                    if last_message.elapsed() > DEFAULT_SILENCE_LIMIT {
-                        bail!("{venue_label} websocket silent for {}s", DEFAULT_SILENCE_LIMIT.as_secs());
-                    }
-                    self.close_expired_writers(now_timestamp_ns()?)?;
-                }
-                refresh = recv_refresh(&mut config_refresh) => {
-                    if let Some(new_config) = refresh {
-                        self.refresh_config(&mut ws, new_config).await?;
-                    } else {
-                        config_refresh = None;
-                    }
-                }
+                biased;
                 _ = shutdown.recv() => break,
                 _ = async {
                     if let Some(stop_at) = stop_at {
@@ -219,32 +285,152 @@ impl CategoryApp {
                     }
                 } => break,
                 _ = heartbeat.tick() => {
-                    ws.send(Message::Text("ping".to_string().into()))
-                        .await
-                        .context("failed to send OKX ping")?;
+                    self.send_ping(&mut fast_conn).await?;
+                    if let Some(conn) = deep_conn.as_mut() {
+                        self.send_ping(conn).await?;
+                    }
                 }
-                message = ws.next() => {
-                    last_message = Instant::now();
-                    drain_ready_frames(
-                        &mut ws,
-                        &receive_clock,
-                        message,
-                        &venue_label,
-                        |text, received_timestamp_ns| self.handle_text(text, received_timestamp_ns),
-                    )
-                    .await?;
+                _ = rotate_tick.tick() => {
+                    self.check_silence(&fast_conn)?;
+                    if let Some(conn) = deep_conn.as_ref() {
+                        self.check_silence(conn)?;
+                    }
+                    self.close_expired_writers(now_timestamp_ns()?)?;
+                }
+                refresh = recv_refresh(&mut config_refresh) => {
+                    if let Some(new_config) = refresh {
+                        self.refresh_config(
+                            &mut fast_conn.ws,
+                            deep_conn.as_mut().map(|conn| &mut conn.ws),
+                            new_config,
+                        )
+                        .await?;
+                    } else {
+                        config_refresh = None;
+                    }
+                }
+                (is_fast, message) = next_socket_frame(
+                    &mut fast_conn,
+                    deep_conn.as_mut(),
+                    fast_streak < MAX_FAST_STREAK,
+                ) => {
+                    if is_fast {
+                        fast_streak = if fast_streak < MAX_FAST_STREAK {
+                            fast_streak + 1
+                        } else {
+                            0
+                        };
+                        self.drain_socket(&mut fast_conn, message).await?;
+                    } else {
+                        fast_streak = 0;
+                        let conn = deep_conn.as_mut().expect("deep connection active");
+                        self.drain_socket(conn, message).await?;
+                    }
                 }
             }
             // Publish what the frames, timers and snapshots just handled gathered
             // before sending any outbound gap-recovery resubscribes.
             self.flush_live()?;
-            self.resubscribe_lost_books(&mut ws).await?;
+            let book_conn = deep_conn.as_mut().unwrap_or(&mut fast_conn);
+            self.resubscribe_lost_books(&mut book_conn.ws, book_conn.lane)
+                .await?;
         }
 
         Ok(())
     }
 
-    async fn resubscribe_lost_books<S>(&mut self, ws: &mut S) -> Result<()>
+    /// Take every frame ready on `conn` before publishing, so the frames of
+    /// one socket read go out as one envelope per market.
+    async fn drain_socket(
+        &mut self,
+        conn: &mut WsConn,
+        first_message: Option<Result<Message, WsError>>,
+    ) -> Result<()> {
+        let mut ready = ReadyFrames::new();
+        let mut frame = (first_message, conn.receive_clock.last_read_ns());
+        loop {
+            let (message, raw_received_ns) = frame;
+            let Some(message) = message else {
+                bail!(
+                    "OKX {} websocket closed ({})",
+                    self.category.as_str(),
+                    conn.lane.label()
+                );
+            };
+            let received_timestamp_ns = raw_received_ns.max(self.last_received_ns);
+            self.last_received_ns = received_timestamp_ns;
+            conn.last_message = Instant::now();
+            match message.with_context(|| {
+                format!(
+                    "OKX {} websocket error ({})",
+                    self.category.as_str(),
+                    conn.lane.label()
+                )
+            })? {
+                Message::Text(text) => self.handle_text(&text, received_timestamp_ns)?,
+                Message::Binary(bytes) => {
+                    let text = std::str::from_utf8(&bytes).with_context(|| {
+                        format!(
+                            "OKX {} websocket binary message is not UTF-8 ({})",
+                            self.category.as_str(),
+                            conn.lane.label()
+                        )
+                    })?;
+                    self.handle_text(text, received_timestamp_ns)?;
+                }
+                Message::Ping(payload) => {
+                    conn.ws
+                        .send(Message::Pong(payload))
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "failed to send OKX {} pong ({})",
+                                self.category.as_str(),
+                                conn.lane.label()
+                            )
+                        })?;
+                }
+                Message::Close(frame) => bail!(
+                    "OKX {} websocket closed by the venue ({}): {frame:?}",
+                    self.category.as_str(),
+                    conn.lane.label()
+                ),
+                Message::Pong(_) | Message::Frame(_) => {}
+            }
+            let Some(next) = ready.next(&mut conn.ws, &conn.receive_clock) else {
+                break;
+            };
+            frame = (next.message, next.received_ns);
+        }
+        Ok(())
+    }
+
+    async fn send_ping(&self, conn: &mut WsConn) -> Result<()> {
+        conn.ws
+            .send(Message::Text("ping".to_string().into()))
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to send OKX {} ping ({})",
+                    self.category.as_str(),
+                    conn.lane.label()
+                )
+            })
+    }
+
+    fn check_silence(&self, conn: &WsConn) -> Result<()> {
+        if conn.last_message.elapsed() > DEFAULT_SILENCE_LIMIT {
+            bail!(
+                "OKX {} websocket silent for {}s ({})",
+                self.category.as_str(),
+                DEFAULT_SILENCE_LIMIT.as_secs(),
+                conn.lane.label()
+            );
+        }
+        Ok(())
+    }
+
+    async fn resubscribe_lost_books<S>(&mut self, ws: &mut S, lane: WsLane) -> Result<()>
     where
         S: Sink<Message, Error = WsError> + Unpin,
     {
@@ -266,12 +452,23 @@ impl CategoryApp {
                 .into(),
             ))
             .await
-            .with_context(|| format!("failed to {op} OKX {} after book gap", self.category.as_str()))?;
+            .with_context(|| {
+                format!(
+                    "failed to {op} OKX {} ({}) after book gap",
+                    self.category.as_str(),
+                    lane.label()
+                )
+            })?;
         }
         Ok(())
     }
 
-    async fn refresh_config<S>(&mut self, ws: &mut S, new_config: Config) -> Result<()>
+    async fn refresh_config<S>(
+        &mut self,
+        fast_ws: &mut S,
+        mut deep_ws: Option<&mut S>,
+        new_config: Config,
+    ) -> Result<()>
     where
         S: Sink<Message, Error = WsError> + Unpin,
     {
@@ -293,7 +490,8 @@ impl CategoryApp {
             .cloned()
             .collect::<Vec<_>>();
         for market in new_markets {
-            self.subscribe_market(ws, &market).await?;
+            self.subscribe_market(fast_ws, deep_ws.as_deref_mut(), &market)
+                .await?;
             self.add_market(&new_config, market.clone())?;
             eprintln!(
                 "hot-added OKX {} market {}",
@@ -304,20 +502,39 @@ impl CategoryApp {
         Ok(())
     }
 
-    async fn subscribe_market<S>(&self, ws: &mut S, market: &MarketConfig) -> Result<()>
+    async fn subscribe_market<S>(
+        &self,
+        fast_ws: &mut S,
+        deep_ws: Option<&mut S>,
+        market: &MarketConfig,
+    ) -> Result<()>
     where
         S: Sink<Message, Error = WsError> + Unpin,
     {
-        ws.send(Message::Text(
-            json!({
-                "op": "subscribe",
-                "args": self.market_subscription_args(&market.inst_id),
-            })
-            .to_string()
-            .into(),
-        ))
-        .await
-        .with_context(|| format!("failed to subscribe OKX {}", market.inst_id))?;
+        fast_ws
+            .send(Message::Text(
+                json!({
+                    "op": "subscribe",
+                    "args": self.fast_subscription_args(&market.inst_id),
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .with_context(|| format!("failed to subscribe OKX {} (fast)", market.inst_id))?;
+        if let Some(deep_ws) = deep_ws {
+            deep_ws
+                .send(Message::Text(
+                    json!({
+                        "op": "subscribe",
+                        "args": self.deep_subscription_args(&market.inst_id),
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .with_context(|| format!("failed to subscribe OKX {} (deep)", market.inst_id))?;
+        }
         Ok(())
     }
 
@@ -601,6 +818,37 @@ impl CategoryApp {
         }
         Ok(())
     }
+}
+
+async fn next_socket_frame(
+    fast: &mut WsConn,
+    mut deep: Option<&mut WsConn>,
+    prefer_fast: bool,
+) -> (bool, Option<Result<Message, WsError>>) {
+    std::future::poll_fn(|cx| {
+        if prefer_fast {
+            if let std::task::Poll::Ready(msg) = fast.ws.poll_next_unpin(cx) {
+                return std::task::Poll::Ready((true, msg));
+            }
+            if let Some(conn) = deep.as_deref_mut()
+                && let std::task::Poll::Ready(msg) = conn.ws.poll_next_unpin(cx)
+            {
+                return std::task::Poll::Ready((false, msg));
+            }
+            std::task::Poll::Pending
+        } else {
+            if let Some(conn) = deep.as_deref_mut()
+                && let std::task::Poll::Ready(msg) = conn.ws.poll_next_unpin(cx)
+            {
+                return std::task::Poll::Ready((false, msg));
+            }
+            if let std::task::Poll::Ready(msg) = fast.ws.poll_next_unpin(cx) {
+                return std::task::Poll::Ready((true, msg));
+            }
+            std::task::Poll::Pending
+        }
+    })
+    .await
 }
 
 /// Authenticate an OKX WebSocket connection before subscribing to VIP book
