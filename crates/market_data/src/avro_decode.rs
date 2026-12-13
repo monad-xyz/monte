@@ -127,6 +127,95 @@ pub(crate) fn read_all<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
     Ok(rows)
 }
 
+/// Read a single metadata value from an Avro object container file header
+/// without reading the body or parsing/validating `avro.schema`.
+///
+/// Validates the OCF magic, complete metadata map, presence of `avro.schema`,
+/// and the 16-byte sync marker so empty or half-written segments return `Err`,
+/// matching `apache_avro::Reader::new`'s readability check.
+pub(crate) fn read_header_metadata(path: &Path, target_key: &str) -> Result<Option<Vec<u8>>> {
+    use std::io::{BufReader, Read};
+
+    fn read_varint<R: Read>(reader: &mut R) -> Result<i64> {
+        let mut raw = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let mut byte = [0u8; 1];
+            reader.read_exact(&mut byte)?;
+            let b = byte[0];
+            raw |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return Ok(((raw >> 1) as i64) ^ -((raw & 1) as i64));
+            }
+            shift += 7;
+            ensure!(shift < 64, "Avro varint overflow");
+        }
+    }
+
+    fn read_len<R: Read>(reader: &mut R) -> Result<usize> {
+        let n = read_varint(reader)?;
+        usize::try_from(n).map_err(|_| anyhow!("negative Avro length {n}"))
+    }
+
+    fn skip_exact<R: Read>(reader: &mut R, mut remaining: usize) -> Result<()> {
+        let mut scratch = [0u8; 1024];
+        while remaining > 0 {
+            let chunk = remaining.min(scratch.len());
+            reader.read_exact(&mut scratch[..chunk])?;
+            remaining -= chunk;
+        }
+        Ok(())
+    }
+
+    let file =
+        std::fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut reader = BufReader::with_capacity(8 * 1024, file);
+    let mut magic = [0u8; 4];
+    reader.read_exact(&mut magic)?;
+    ensure!(&magic == MAGIC, "not an Avro object container file");
+
+    let target = target_key.as_bytes();
+    let mut key_buf = Vec::new();
+    let mut has_schema = false;
+    let mut found = None;
+    loop {
+        let raw_count = read_varint(&mut reader)?;
+        if raw_count == 0 {
+            break;
+        }
+        let count = if raw_count < 0 {
+            let _block_bytes = read_len(&mut reader)?;
+            usize::try_from(
+                raw_count
+                    .checked_neg()
+                    .ok_or_else(|| anyhow!("Avro block count overflow"))?,
+            )?
+        } else {
+            usize::try_from(raw_count)?
+        };
+        for _ in 0..count {
+            let key_len = read_len(&mut reader)?;
+            key_buf.resize(key_len, 0);
+            reader.read_exact(&mut key_buf)?;
+            let val_len = read_len(&mut reader)?;
+            if key_buf.as_slice() == b"avro.schema" {
+                has_schema = true;
+            }
+            if key_buf.as_slice() == target {
+                let mut val = vec![0u8; val_len];
+                reader.read_exact(&mut val)?;
+                found = Some(val);
+            } else {
+                skip_exact(&mut reader, val_len)?;
+            }
+        }
+    }
+    ensure!(has_schema, "Avro header missing avro.schema");
+    let mut sync = [0u8; SYNC_LEN];
+    reader.read_exact(&mut sync)?;
+    Ok(found)
+}
+
 struct Header {
     schema: Arc<CompiledSchema>,
     codec: Codec,

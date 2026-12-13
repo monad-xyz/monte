@@ -287,8 +287,7 @@ fn dir_name(dir: &Path) -> String {
 /// The raw definition in the header of the segment at `path`: `None` if the
 /// segment cannot be read, `Some(None)` if its header has no definition.
 fn header_definition(path: &Path) -> Option<Option<Vec<u8>>> {
-    let reader = apache_avro::Reader::new(fs::File::open(path).ok()?).ok()?;
-    Some(reader.user_metadata().get(MARKET_DEFINITION_KEY).cloned())
+    crate::avro_decode::read_header_metadata(path, MARKET_DEFINITION_KEY).ok()
 }
 
 /// Write `instrument`'s sidecar into the market directory `dir`, as the

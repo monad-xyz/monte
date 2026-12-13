@@ -451,3 +451,46 @@ fn decimals_and_hex_convert_as_the_general_routes_do() {
         assert_eq!(hex.0.as_slice(), bytes.as_slice());
     }
 }
+
+#[test]
+fn read_header_metadata_reads_key_and_rejects_incomplete_headers() {
+    let schema = Schema::Long;
+
+    // Valid Avro file with custom metadata key.
+    let with_meta = temp_path("header_meta_present");
+    let mut writer = Writer::with_codec(&schema, Vec::new(), Codec::Null);
+    writer
+        .add_user_metadata("market_definition".to_owned(), r#"{"instrument":"TEST"}"#)
+        .unwrap();
+    writer.append(Value::Long(1)).unwrap();
+    let full_bytes = writer.into_inner().unwrap();
+    fs::write(&with_meta, &full_bytes).unwrap();
+    assert_eq!(
+        read_header_metadata(&with_meta, "market_definition").unwrap(),
+        Some(br#"{"instrument":"TEST"}"#.to_vec())
+    );
+    assert_eq!(read_header_metadata(&with_meta, "other_key").unwrap(), None);
+
+    // Valid Avro file without custom metadata.
+    let without_meta = temp_path("header_meta_absent");
+    write_rows(&without_meta, Codec::Null, [row(1)]);
+    assert_eq!(
+        read_header_metadata(&without_meta, "market_definition").unwrap(),
+        None
+    );
+
+    // Empty file (e.g. open recorder segment).
+    let empty = temp_path("header_meta_empty");
+    fs::write(&empty, []).unwrap();
+    assert!(read_header_metadata(&empty, "market_definition").is_err());
+
+    // Bad magic bytes.
+    let bad_magic = temp_path("header_meta_bad_magic");
+    fs::write(&bad_magic, b"not an avro file at all").unwrap();
+    assert!(read_header_metadata(&bad_magic, "market_definition").is_err());
+
+    // Truncated header (missing sync marker).
+    let truncated = temp_path("header_meta_truncated");
+    fs::write(&truncated, &full_bytes[..20]).unwrap();
+    assert!(read_header_metadata(&truncated, "market_definition").is_err());
+}
