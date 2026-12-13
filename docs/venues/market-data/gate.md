@@ -7,7 +7,7 @@ Live-only incremental OBU level-book and trade feed for Gate spot and USDT-settl
 | **Products & IDs** | Spot (`GATE.BTCUSDT`) and USDT-settled linear perpetuals (`GATE.BTCUSDTP`) |
 | **Book** | Incremental OBU diffs (`ob.<PAIR>.50`, 50 levels/side at ~20 ms cadence, `U`/`u`-sequenced) plus 1-minute full book images; capped at `max_book_depth_bps` (200 bps default) |
 | **Trades vs. book** | **Mixed; book often leads in bursts** — local trade book-cleaning is **off** |
-| **Clock** | Replay on `receivedTimestampNs`; microsecond venue `t_us` / `create_time_us` in `timestampNs` and publish `time_us` in `eventTimestampNs` (`supports_venue_time`: **no**) |
+| **Clock** | Replay on `receivedTimestampNs`; microsecond venue `t` / `createTimeUs` (or JSON `t_us` / `create_time_us`) in `timestampNs` and server send `time` (`time_us`) in `eventTimestampNs` (`supports_venue_time`: **no**) |
 | **Seeding & backfill** | Seeds from subscribe snapshot and 1-minute book images (live waits for a snapshot, ≤ 60 s); **live-only** (no backfill) |
 | **Simulation & trading** | `Levels` queue model (200 ms book lead) · market-data-only |
 | **Units** | Spot in base units; **perpetuals in contracts** scaled via `instrument-metadata.json` (`quanto_multiplier`) |
@@ -31,7 +31,7 @@ Live-only incremental OBU level-book and trade feed for Gate spot and USDT-settl
 
 ### Book
 
-- **Venue endpoints & channels:** `spot.obu` / `spot.trades` on `wss://api.gateio.ws/ws/v4/?timeUnit=microsecond`, and `futures.obu` / `futures.trades` on `wss://fx-ws.gateio.ws/v4/ws/usdt?timeUnit=microsecond`.
+- **Venue endpoints & channels:** binary SBE `spot.obu` / `spot.trades` on `wss://api.gateio.ws/ws/v4/ws/spot/sbe`, and `futures.obu` / `futures.trades` on `wss://fx-ws.gateio.ws/v4/ws/usdt/sbe`. Control frames (`subscribe`, `unsubscribe`, `pong`, `error`) arrive as JSON text while market-data pushes arrive as binary SBE frames; overriding the URL to a JSON `?timeUnit=microsecond` endpoint remains supported.
 - **OBU (`ob.<PAIR>.50`):** sends a full 50-level-per-side venue snapshot immediately on subscribe (`full: true`) followed by incremental updates at ~20 ms cadence (~50 msg/s) carrying `U` (first update ID) and `u` (last update ID). Gate explicitly sends zero-size updates for levels that leave the top 50.
 - **Minute book images:** the recorder maintains a local book per market and archives a full `Snapshot` row every minute (`timestampNs == receivedTimestampNs`, so `replay::venue_time` returns `None`) so replay can seed close to any start time.
 - **Engine depth cap:** replay and live strategies retain only levels within `max_book_depth_bps` of the midpoint (200 bps default); see [How Much Book The Engine Keeps](../../concepts/market-data.md#how-much-book-the-engine-keeps).
@@ -48,7 +48,7 @@ Live-only incremental OBU level-book and trade feed for Gate spot and USDT-settl
 ### Clock and latency
 
 - **Replay clock:** `receivedTimestampNs` (recorder socket-read time). Live runs on the strategy's receive time.
-- **Microsecond venue timestamps:** both WebSocket connections pass `?timeUnit=microsecond`, storing `result.t_us` (OBU) and `result.create_time_us` (trades) at nanosecond resolution in `timestampNs` (exposed as `venue_timestamp_ns` during replay). The outer envelope publish timestamp (`time_us`, falling back to `time_ms` / `time`) is preserved in `eventTimestampNs` (`null` when absent on the wire, as on the initial `spot.obu` snapshot, and on synthetic minute images).
+- **Microsecond venue timestamps:** SBE binary frames carry microsecond engine timestamps (`t` on OBU — falling back to millisecond conversion if a future schema sends ms `t` — and `createTimeUs` / `t` on trades) stored at nanosecond resolution in `timestampNs` (exposed as `venue_timestamp_ns` during replay), and microsecond server send timestamps (`time`) preserved in `eventTimestampNs` (`null` if `time == 0` or on synthetic minute images). JSON `?timeUnit=microsecond` fallback frames map `result.t_us` / `result.create_time_us` and envelope `time_us` to the same fields.
 - **Observed publish lag (`time_us - inner_ts` on live `BTC_USDT`, 2026-12-06):**
   - `spot.obu`: p50 0.48 ms / p99 1.25 ms
   - `spot.trades`: p50 1.19 ms / p99 7.33 ms
@@ -119,8 +119,8 @@ Shared recorder runtime settings, supervision, and spool rules: [Live Recording 
   | --- | --- | --- |
   | `GATE_CATEGORY` | *(none)* | `spot` or `perp`; required per production unit |
   | `GATE_OBU_DEPTH` | `50` | `50` (20 ms cadence) or `400` (100 ms cadence) |
-  | `GATE_SPOT_WS_URL` | `wss://api.gateio.ws/ws/v4/?timeUnit=microsecond` | Optional spot WebSocket override (tests default to local fakes) |
-  | `GATE_PERP_WS_URL` | `wss://fx-ws.gateio.ws/v4/ws/usdt?timeUnit=microsecond` | Optional perp WebSocket override |
+  | `GATE_SPOT_WS_URL` | `wss://api.gateio.ws/ws/v4/ws/spot/sbe` | Optional spot WebSocket override (JSON `wss://api.gateio.ws/ws/v4/?timeUnit=microsecond` also supported; tests default to local fakes) |
+  | `GATE_PERP_WS_URL` | `wss://fx-ws.gateio.ws/v4/ws/usdt/sbe` | Optional perp WebSocket override (JSON `wss://fx-ws.gateio.ws/v4/ws/usdt?timeUnit=microsecond` also supported) |
   | `GATE_WS_URL` | *(none)* | Fallback WebSocket override for both categories |
   | `GATE_REST_URL` | `https://api.gateio.ws` | Optional REST endpoint override |
 
@@ -151,8 +151,8 @@ Gate offers four public book channels (`obu` 50-level, `obu` 400-level, `order_b
 | Perp | JSON `futures.book_ticker` (BBO only) | 44.8 | 249 | 79.60 / 89.47 / 177.84 | 4.80 / 89.26 | +7.80 |
 | Perp | SBE `futures.obu` (`ob.*.50`, 20 ms) | 51.7 | 286 | 71.27 / 72.27 / 98.17 | — | +0.16 (`n=1552`) |
 
-**Chosen feed:** JSON `spot.obu` / `futures.obu` at depth 50 (`ob.<PAIR>.50`, 20 ms) plus `spot.trades` / `futures.trades` with `?timeUnit=microsecond`.
+**Chosen feed:** binary SBE `spot.obu` / `futures.obu` at depth 50 (`ob.<PAIR>.50`, 20 ms) plus SBE `spot.trades` / `futures.trades` (with JSON `?timeUnit=microsecond` retained as an override fallback).
 
-- Among JSON book channels, `obu.50` delivers 5× higher cadence than spot `order_book_update` / `obu.400` (20 ms vs 100 ms), 2.5× deeper book and 1.10 ms lower matched-`u` latency than perp `order_book_update` (50 vs 20 levels), and avoids `book_ticker`'s BBO-only limit and 2.3–7.8 ms extra publish lag. It also sends a full in-band WebSocket snapshot on subscribe without REST snapshot stitching.
-- Binary SBE `obu.50` saves ~36–44% wire bandwidth and was 2.22 ms faster at p50 on spot, but showed no latency improvement on USDT perpetuals (+0.16 ms p50, +24.79 ms p99). Because Gate's SBE schema is versioned and still evolving across channels while JSON `?timeUnit=microsecond` is uniform across spot and perpetuals, we start with JSON `obu.50`; switching spot to SBE is a clear follow-up if ~2 ms spot book latency becomes material.
+- Among book channels, `obu.50` delivers 5× higher cadence than spot `order_book_update` / `obu.400` (20 ms vs 100 ms), 2.5× deeper book and 1.10 ms lower matched-`u` latency than perp `order_book_update` (50 vs 20 levels), and avoids `book_ticker`'s BBO-only limit and 2.3–7.8 ms extra publish lag. It also sends a full in-band WebSocket snapshot on subscribe without REST snapshot stitching.
+- Binary SBE `obu.50` reduces spot matched-`u` p50 latency by 2.22 ms and unmatched `rx - inner_ts` p99 from 73.39 ms to 70.61 ms (-2.78 ms) with 42% smaller wire size (193 B vs 335 B). On USDT perpetuals, matched-`u` p50 is essentially flat (+0.16 ms) while unmatched `rx - inner_ts` p99 drops from 119.95 ms to 98.17 ms with 30% smaller wire size (286 B vs 408 B). The decoder honors SBE `blockLength` and repeating-group `blockLength` so trailing schema additions remain compatible.
 :::
