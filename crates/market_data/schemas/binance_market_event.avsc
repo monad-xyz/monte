@@ -9,9 +9,9 @@
       "type": {
         "type": "enum",
         "name": "EventType",
-        "symbols": ["Reserved0", "Snapshot", "L2Update", "Trade"]
+        "symbols": ["Reserved0", "Snapshot", "L2Update", "Trade", "Bbo"]
       },
-      "doc": "Valid binary enum codes are Snapshot=1, L2Update=2, Trade=3. Reserved0 is invalid."
+      "doc": "Valid binary enum codes are Snapshot=1, L2Update=2, Trade=3, Bbo=4. Reserved0 is invalid."
     },
     {
       "name": "sequenceNumber",
@@ -170,6 +170,16 @@
               "default": null,
               "doc": "Spot `M`, which Binance documents as \"Ignore\". Observed always true."
             }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "BboPayload",
+          "fields": [
+            { "name": "bidPrice", "type": "double" },
+            { "name": "bidSize", "type": "double" },
+            { "name": "askPrice", "type": "double" },
+            { "name": "askSize", "type": "double" }
           ]
         }
       ],

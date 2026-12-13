@@ -121,13 +121,13 @@ fn binance_large_diff_stage_cost() {
             );
             let payload = BinancePayload::L2Update { changes };
             lap(2);
-            let updates = payload.live_updates(ArchivedTradeSide::Aggressor);
-            lap(3);
-            black_box(crate::live_publish::encode_body(&header, fields, &updates));
-            lap(4);
             let BinancePayload::L2Update { changes } = &payload else {
                 unreachable!()
             };
+            let updates = BinanceBookState::default().apply_l2_update_live(None, changes);
+            lap(3);
+            black_box(crate::live_publish::encode_body(&header, fields, &updates));
+            lap(4);
             book.apply(changes);
             lap(5);
             black_box(unknown_fields(envelope.data, DEPTH_FIELDS));
@@ -156,7 +156,10 @@ fn binance_large_diff_stage_cost() {
         let (bids, asks) = book.image();
         let payload = BinancePayload::Snapshot { bids, asks };
         lap(0);
-        let updates = payload.live_updates(ArchivedTradeSide::Aggressor);
+        let BinancePayload::Snapshot { bids, asks } = &payload else {
+            unreachable!()
+        };
+        let updates = BinanceBookState::default().apply_snapshot_live(None, bids, asks);
         lap(1);
         black_box(crate::live_publish::encode_body(&header, fields, &updates));
         lap(2);
