@@ -487,7 +487,7 @@ tokens, whitespace, and non-final `>` wildcards are also rejected).
 | `ARCHIVE_NATS_SUBJECTS` | Status | Reason |
 | --- | --- | --- |
 | `md.ext_model.>,md.binance.*.bbo` | Valid | Disjoint venue tokens (`ext_model` vs `binance`). |
-| `md.binance.*.default,md.binance.*.bbo` | Valid | Same venue, disjoint channel tokens (`default` vs `bbo`). |
+| `md.binance.*.l1,md.binance.*.bbo` | Valid | Same venue, disjoint channel tokens (`l1` vs `bbo`). |
 | `md.ext_model.>,md.ext_oracle.>` | Valid | Disjoint external venue prefixes. |
 | `md.>,md.binance.*.bbo` | Rejected | `md.>` already matches `md.binance.btcusdt.bbo`. |
 | `md.ext_model.>,md.*.*.bbo` | Rejected | Both patterns match `md.ext_model.btcusdt.bbo`. |
@@ -651,7 +651,7 @@ the same instrument must configure the same `archive_source` and
 
 | Symptom / Error | Cause | Fix |
 | --- | --- | --- |
-| `overlapping ARCHIVE_NATS_SUBJECTS patterns ... would duplicate NATS deliveries` | Two configured NATS patterns match a common subject (for example, `md.>,md.binance.*.bbo`), which would write duplicate envelopes. | Replace with disjoint venue or channel patterns (for example, `md.ext_model.>,md.binance.*.bbo` or `md.binance.*.default,md.binance.*.bbo`). |
+| `overlapping ARCHIVE_NATS_SUBJECTS patterns ... would duplicate NATS deliveries` | Two configured NATS patterns match a common subject (for example, `md.>,md.binance.*.bbo`), which would write duplicate envelopes. | Replace with disjoint venue or channel patterns (for example, `md.ext_model.>,md.binance.*.bbo` or `md.binance.*.l1,md.binance.*.bbo`). |
 | Built-in venue (for example, `BINANCE.BTCUSDT`) replays native data or errors with missing native segments instead of reading `external/` | Built-in venues default to their native archive reader unless overridden. | Set `feed_settings={"BINANCE.BTCUSDT": {"archive_source": "external", "archive_channel": "bbo"}}` in `SignalSamplingSpec` or `strategy.json`. |
 | `multiple external channels (...) without a default channel` | More than one non-`default` channel exists under `external/<exchange>/<instrument>/` and `archive_channel` was omitted. | Specify `"archive_channel": "<channel>"` in `feed_settings` for that instrument. |
 | `venue <NAME> of <NAME>.<SYMBOL> is in neither BASE_UNIT_VENUES nor CONTRACT_SIZED_VENUES in instrument_metadata.rs` | Non-built-in venue prefix does not use `EXT`, `EXTERNAL`, or `EXT_<NAME>`. Arbitrary unknown prefixes are rejected to catch typos. | Rename the custom feed's venue to `EXT`, `EXTERNAL`, or `EXT_<NAME>` (for example, `EXT_MODEL.BTCUSDT`), which defaults to base units with no catalog edits. |

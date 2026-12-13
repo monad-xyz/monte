@@ -552,8 +552,12 @@ impl HistoricalMarketDataReader {
             }
             None => (true, None),
         };
+        let mut from_generic = false;
         let packets = match explicit_external {
-            Some(result) => result,
+            Some(result) => {
+                from_generic = true;
+                result
+            }
             None => match exchange {
             "KURU1" => load!(KuruHistoricalSource),
             "EXTENDED" => load!(ExtendedHistoricalSource),
@@ -772,6 +776,7 @@ impl HistoricalMarketDataReader {
                             instrument,
                         )) =>
             {
+                from_generic = true;
                 GenericHistoricalSource.load_packets(
                     &self.market_data_root,
                     instrument,
@@ -796,7 +801,7 @@ impl HistoricalMarketDataReader {
             .into_iter()
             .map(|packet| crate::quantity_scaling::scale_packet(packet, multiplier))
             .collect();
-        if !SourceExchange::from_instrument(instrument).is_onchain() {
+        if from_generic || !SourceExchange::from_instrument(instrument).is_onchain() {
             return Ok(packets);
         }
         let mut local = ReceiveClock::default();

@@ -3,7 +3,7 @@ use crate::nats_auth;
 use monte_core::{InstrumentId, Side, Timestamp};
 use monte_engine::{BookSnapshot, MarketDataPacket, MarketDataUpdate, SourceExchange};
 use monte_feed::{BookUpdate, FeedBookLevel, MultiLevelBookUpdate, ScalarUpdate, TradeUpdate};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::Value as JsonValue;
@@ -957,11 +957,16 @@ fn normalized_token(value: &str) -> String {
 }
 
 fn book_update_from_value(value: &JsonValue, timestamp_ns: Timestamp) -> Result<BookUpdate> {
+    let qty_before = optional_f64(value, &["qty_before", "qtyBefore"])?.unwrap_or(0.0);
+    ensure!(
+        qty_before.is_finite(),
+        "numeric field qty_before/qtyBefore must be finite"
+    );
     let mut update = BookUpdate::new(
         timestamp_ns,
         side_from_value(value, &["side"])?,
         required_f64(value, &["price"])?,
-        optional_f64(value, &["qty_before", "qtyBefore"])?.unwrap_or(0.0),
+        qty_before,
         required_f64(value, &["qty_after", "qtyAfter", "quantity", "qty", "size"])?,
     );
     if let Some(level) = optional_u64(value, &["level"])? {
@@ -1023,7 +1028,14 @@ fn string_field(value: &JsonValue, keys: &[&str]) -> Option<String> {
 }
 
 fn required_f64(value: &JsonValue, keys: &[&str]) -> Result<f64> {
-    optional_f64(value, keys)?.ok_or_else(|| anyhow!("missing numeric field {}", keys.join("/")))
+    let parsed = optional_f64(value, keys)?
+        .ok_or_else(|| anyhow!("missing numeric field {}", keys.join("/")))?;
+    ensure!(
+        parsed.is_finite(),
+        "numeric field {} must be finite",
+        keys.join("/")
+    );
+    Ok(parsed)
 }
 
 fn optional_f64(value: &JsonValue, keys: &[&str]) -> Result<Option<f64>> {
@@ -1825,5 +1837,38 @@ mod tests {
         let dup_after_null = br#"{"exchange":"BINANCE","instrument":null,"instrument":"BTCUSDT","channel":"default","publisher_sequence":1,"publisher_session_id":"s","event_ts_ns":10,"received_ts_ns":10,"normalized_ts_ns":10,"published_ts_ns":10,"updates":[{"type":"RowBoundary"}]}"#;
         assert!(canonical::parse_envelope(dup_after_null).is_none());
         assert!(parse_market_data_envelope(dup_after_null).is_err());
+    }
+
+    #[test]
+    fn rejects_non_finite_string_floats_except_scalar_coercion() {
+        let trade_nan = serde_json::json!({
+            "type": "trade",
+            "side": "buy",
+            "price": "NaN",
+            "quantity": "1.0"
+        });
+        assert!(parse_normalized_update(&trade_nan, InstrumentId::from("EXT_TEST.BTC"), 100).is_err());
+
+        let delta_inf = serde_json::json!({
+            "type": "book_delta",
+            "side": "bid",
+            "price": "100.0",
+            "qty_before": "inf",
+            "qty_after": "2.0"
+        });
+        assert!(parse_normalized_update(&delta_inf, InstrumentId::from("EXT_TEST.BTC"), 100).is_err());
+
+        let scalar_nan = serde_json::json!({
+            "type": "scalar",
+            "key": "alpha",
+            "value": "NaN"
+        });
+        let updates =
+            parse_normalized_update(&scalar_nan, InstrumentId::from("EXT_TEST.BTC"), 100).unwrap();
+        assert_eq!(updates.len(), 1);
+        let scalar = updates[0]
+            .as_scalar_update()
+            .expect("expected scalar update");
+        assert_eq!(scalar.value, None);
     }
 }

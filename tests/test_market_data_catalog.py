@@ -603,6 +603,54 @@ class MarketDataCatalogTests(unittest.TestCase):
                 key, _ = classify_partition(tuple(market_dir.split("/")), segment_path=segment)
                 self.assertEqual(key.instrument_id, instrument)
 
+    def test_external_builtin_venue_default_channel_does_not_collide_with_native(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            market_data_root = root / "market_data"
+            catalog_root = root / "catalog"
+            native_seg = self._write_avro(
+                market_data_root / "binance" / "usdm" / "events" / "BTCUSDT" / "2026" / "06" / "02"
+                / "100_200.avro",
+                _avro_header(
+                    {
+                        "market_definition": json.dumps(
+                            {"instrument": "BINANCE.BTCUSDT"}
+                        ).encode(),
+                    }
+                ),
+            )
+            ext_seg = self._write_avro(
+                market_data_root / "external" / "binance" / "btcusdt" / "default" / "2026" / "06"
+                / "02" / "100_200.avro",
+                _avro_header(
+                    {
+                        "market_definition": json.dumps(
+                            {"instrument": "binance.BTCUSDT"}
+                        ).encode(),
+                    }
+                ),
+            )
+            self.assertTrue(native_seg.exists() and ext_seg.exists())
+
+            summary = build_catalog(
+                market_data_root=market_data_root,
+                catalog_root=catalog_root,
+            )
+
+            self.assertEqual(summary.manifests_written, 2)
+            self.assertTrue(
+                (
+                    catalog_root / "BINANCE" / "BTCUSDT" / "default" / "2026-06-02"
+                    / "manifest.json"
+                ).exists()
+            )
+            self.assertTrue(
+                (
+                    catalog_root / "BINANCE" / "BTCUSDT" / "external_default" / "2026-06-02"
+                    / "manifest.json"
+                ).exists()
+            )
+
     @staticmethod
     def _write_avro(path: Path, body: bytes) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)

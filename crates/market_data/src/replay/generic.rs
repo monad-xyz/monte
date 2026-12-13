@@ -280,11 +280,17 @@ pub(crate) fn resolve_partition_dir(
             ),
         };
     }
-    if let Some(default_match) = matches
+    let default_matches: Vec<&PathBuf> = matches
         .iter()
-        .find(|dir| dir.file_name().and_then(|name| name.to_str()) == Some("default"))
-    {
-        return Ok(default_match.clone());
+        .filter(|dir| dir.file_name().and_then(|name| name.to_str()) == Some("default"))
+        .collect();
+    match default_matches.len() {
+        1 => return Ok(default_matches[0].clone()),
+        n if n > 1 => bail!(
+            "multiple external default archives found under {} for {instrument}",
+            exchange_root.display()
+        ),
+        _ => {}
     }
     match matches.len() {
         1 => Ok(matches.remove(0)),

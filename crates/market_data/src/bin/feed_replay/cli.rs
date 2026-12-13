@@ -74,8 +74,16 @@ impl Args {
                 }
                 "--archive-channel" => {
                     let value = required_arg(&mut args, "--archive-channel")?;
-                    if value.trim().is_empty() {
-                        bail!("--archive-channel must not be empty");
+                    let valid = !value.is_empty()
+                        && !value.starts_with('_')
+                        && !value.ends_with('_')
+                        && value.bytes().all(|b| {
+                            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
+                        });
+                    if !valid {
+                        bail!(
+                            "invalid --archive-channel {value:?}; must be a non-empty lowercase ASCII token ([a-z0-9_-]) without leading or trailing underscores"
+                        );
                     }
                     archive_channel = Some(value);
                 }

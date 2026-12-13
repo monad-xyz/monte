@@ -142,6 +142,7 @@ impl SequenceTracker {
 }
 
 struct StreamWriter {
+    canonical_instrument: String,
     writer: RotatingAvroWriter,
     last_row_ts_ns: i64,
     last_wall_ns: i64,
@@ -243,17 +244,29 @@ impl EnvelopeArchiveWriters {
             .transpose()
             .context("publisherSequence exceeds i64")
             .map_err(WritePacketError::InvalidMessage)?;
-        if let Some(existing) = self.streams.get(&partition)
-            && let Some(cutoff_ns) = existing.writer.monotonic_cutoff_ns()
-            && received_timestamp_ns < cutoff_ns
-        {
-            return Err(WritePacketError::InvalidMessage(anyhow!(
-                "late packet for {}/{} has receivedTimestampNs {} before segment cutoff {}",
-                meta.instrument,
-                partition.channel_dir,
-                received_timestamp_ns,
-                cutoff_ns
-            )));
+        let canonical_instrument = monte_core::canonical_id(meta.instrument.as_str()).into_owned();
+        if let Some(existing) = self.streams.get(&partition) {
+            if existing.canonical_instrument != canonical_instrument {
+                return Err(WritePacketError::InvalidMessage(anyhow!(
+                    "partition {}/{}/{} already archives {} and cannot also archive {}",
+                    partition.exchange_dir,
+                    partition.instrument_dir,
+                    partition.channel_dir,
+                    existing.canonical_instrument,
+                    canonical_instrument
+                )));
+            }
+            if let Some(cutoff_ns) = existing.writer.monotonic_cutoff_ns()
+                && received_timestamp_ns < cutoff_ns
+            {
+                return Err(WritePacketError::InvalidMessage(anyhow!(
+                    "late packet for {}/{} has receivedTimestampNs {} before segment cutoff {}",
+                    meta.instrument,
+                    partition.channel_dir,
+                    received_timestamp_ns,
+                    cutoff_ns
+                )));
+            }
         }
         let wire_updates = crate::live_publish::flat_live_updates_for_timestamp(
             packet.updates().to_vec(),
@@ -335,6 +348,7 @@ impl EnvelopeArchiveWriters {
                 label: "EnvelopeArchiver",
             });
             StreamWriter {
+                canonical_instrument,
                 writer,
                 last_row_ts_ns: received_timestamp_ns,
                 last_wall_ns: wall_now_ns,

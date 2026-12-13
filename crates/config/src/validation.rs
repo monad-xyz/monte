@@ -898,13 +898,15 @@ pub(crate) fn validate_feed_settings(
         }
         if let Some(channel) = &settings.archive_channel {
             let valid = !channel.is_empty()
+                && !channel.starts_with('_')
+                && !channel.ends_with('_')
                 && channel.bytes().all(|b| {
                     b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
                 });
             if !valid {
                 errors.push(ValidationError::new(
                     format!("{owner}.archive_channel"),
-                    "must be a non-empty lowercase ASCII token ([a-z0-9_-])",
+                    "must be a non-empty lowercase ASCII token ([a-z0-9_-]) without leading or trailing underscores",
                 ));
             }
             if settings.archive_source == Some(ArchiveSource::Native) {

@@ -303,11 +303,16 @@ def _classify_external_partition(
             f"external market directory {'/'.join(prefix)} names {instrument}, "
             f"not a {exchange_dir.upper()} instrument"
         )
+    catalog_channel = (
+        "external_default"
+        if exchange_dir.lower() in MARKET_DIR_LAYOUTS and channel == DEFAULT_CHANNEL
+        else channel
+    )
     return (
         PartitionKey(
-            exchange=found_venue,
+            exchange=found_venue.upper(),
             instrument=symbol,
-            channel=channel,
+            channel=catalog_channel,
             date="",
         ),
         "events",

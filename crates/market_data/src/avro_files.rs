@@ -26,7 +26,7 @@ pub fn floor_to_utc_day_start(timestamp_ns: i64) -> i64 {
 }
 
 pub fn next_utc_day_start(timestamp_ns: i64) -> i64 {
-    floor_to_utc_day_start(timestamp_ns) + DAY_NS
+    floor_to_utc_day_start(timestamp_ns).saturating_add(DAY_NS)
 }
 
 pub fn live_segment_end_for(segment_start_ns: i64, segment_duration_ns: Option<i64>) -> i64 {
@@ -1166,5 +1166,10 @@ mod tests {
             ),
             10 * 60 * 1_000_000_000
         );
+    }
+
+    #[test]
+    fn next_utc_day_start_saturates_near_i64_max() {
+        assert_eq!(next_utc_day_start(i64::MAX), i64::MAX);
     }
 }

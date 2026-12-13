@@ -609,3 +609,58 @@ fn resolve_partition_dir_rejects_ambiguous_multi_channel_without_default() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn writer_rejects_sanitized_partition_collision_between_distinct_instruments() {
+    let root = temp_dir("partition-collision");
+    const T0: u64 = 1_795_467_540_000_000_000;
+    let make_meta = |instrument: &str| EnvelopeMeta {
+        feed_id: format!("{instrument}.default"),
+        exchange: "EXT_MODEL".to_owned(),
+        instrument: InstrumentId::from(instrument),
+        channel: "default".to_owned(),
+        market_type: None,
+        publisher_sequence: Some(0),
+        publisher_session_id: Some("sess-1".to_owned()),
+        event_ts_ns: Some(T0),
+        received_ts_ns: Some(T0),
+        normalized_ts_ns: Some(T0),
+        published_ts_ns: Some(T0),
+    };
+    let pkt1 = MarketDataPacket::scalar_update(ScalarUpdate::new(
+        T0,
+        "EXT_MODEL.BTC/USDT",
+        "alpha",
+        Some(1.0),
+    ));
+    let pkt2 = MarketDataPacket::scalar_update(ScalarUpdate::new(
+        T0 + 1_000,
+        "EXT_MODEL.BTC_USDT",
+        "alpha",
+        Some(2.0),
+    ));
+
+    crate::test_env::with_env(&[("MARKET_DATA_SEGMENT_SPOOL", Some("none"))], || {
+        let mut writers = EnvelopeArchiveWriters::new(
+            root.join("external"),
+            Some(Duration::from_secs(60)),
+            AvroCodecChoice::Null,
+        );
+        writers
+            .write_packet(&make_meta("EXT_MODEL.BTC/USDT"), &pkt1, T0 as i64)
+            .expect("first instrument writes cleanly");
+        let err = writers
+            .write_packet(
+                &make_meta("EXT_MODEL.BTC_USDT"),
+                &pkt2,
+                (T0 + 1_000) as i64,
+            )
+            .expect_err("colliding canonical instrument must be rejected");
+        assert!(
+            matches!(err, WritePacketError::InvalidMessage(_)),
+            "expected InvalidMessage, got {err:?}"
+        );
+        writers.close_all((T0 + 2_000) as i64).unwrap();
+    });
+    let _ = fs::remove_dir_all(&root);
+}
