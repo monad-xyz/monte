@@ -50,6 +50,7 @@ fn with_recorder_env(
     let mut all_vars = vec![
         ("LIGHTER_REST_URL", Some(rest_url.as_str())),
         ("LIGHTER_WS_URL", None),
+        ("LIGHTER_WS_AUTH_TOKEN", None),
     ];
     all_vars.extend_from_slice(vars);
     crate::test_env::with_recorder_env(name, &entries, &all_vars, body);
@@ -71,8 +72,8 @@ fn a_recording_carries_the_definition_it_looked_up_and_replays_by_it() {
             "nonce": 1
         }
     });
-    // Two subscribes: order_book and trade.
-    let socket = runtime.block_on(scripted_socket(2, vec![book]));
+    // Three subscribes: order_book, ticker, and trade.
+    let socket = runtime.block_on(scripted_socket(3, vec![book]));
     with_recorder_env(
         &runtime,
         "lighter_definition",
@@ -384,7 +385,7 @@ fn book_messages_older_than_lookback_are_not_dropped_or_promoted() {
             "timestamp": old_ms
         }]
     });
-    let socket = runtime.block_on(scripted_socket(2, vec![snapshot, delta, stale_trade]));
+    let socket = runtime.block_on(scripted_socket(3, vec![snapshot, delta, stale_trade]));
     with_recorder_env(
         &runtime,
         "lighter_lookback",
@@ -506,15 +507,18 @@ fn sequence_gap_unseeds_resubscribes_and_resumes_on_fresh_snapshot() {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
 
-            // Expect initial subscribe for order_book/4510 and trade/4510.
+            // Expect initial subscribe for order_book/4510, ticker/4510, and trade/4510.
             let mut initial_subs = Vec::new();
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let parsed = next_json(&mut ws).await;
                 assert_eq!(parsed["type"], "subscribe");
                 initial_subs.push(parsed["channel"].as_str().unwrap().to_string());
             }
             initial_subs.sort();
-            assert_eq!(initial_subs, vec!["order_book/4510", "trade/4510"]);
+            assert_eq!(
+                initial_subs,
+                vec!["order_book/4510", "ticker/4510", "trade/4510"]
+            );
 
             let snap = |nonce: i64| {
                 json!({
@@ -557,13 +561,30 @@ fn sequence_gap_unseeds_resubscribes_and_resumes_on_fresh_snapshot() {
             ws.send(Message::Text(delta(9, 11).to_string().into()))
                 .await
                 .unwrap();
-            // 3. Gap (expected begin_nonce=11, got 15) + in-flight unsynced delta (16 -> 17).
+            // 3. Gap (expected begin_nonce=11, got 15) + in-flight unsynced delta (16 -> 17)
+            //    + unsynced ticker (nonce 18, must be ignored while book is unseeded).
             ws.send(Message::Text(delta(15, 16).to_string().into()))
                 .await
                 .unwrap();
             ws.send(Message::Text(delta(16, 17).to_string().into()))
                 .await
                 .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "channel": "ticker:4510",
+                    "type": "update/ticker",
+                    "nonce": 18,
+                    "timestamp": now_ms + 15,
+                    "ticker": {
+                        "b": {"price": "4012.80", "size": "1.0000"},
+                        "a": {"price": "4013.00", "size": "0.7500"}
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
 
             // 4. Recorder must unsubscribe then subscribe order_book/4510.
             let unsub = next_json(&mut ws).await;
@@ -586,13 +607,30 @@ fn sequence_gap_unseeds_resubscribes_and_resumes_on_fresh_snapshot() {
             assert_eq!(resub["type"], "subscribe");
             assert_eq!(resub["channel"], "order_book/4510");
 
-            // 5. Fresh snapshot (nonce 20) + contiguous delta (20 -> 21), then close.
+            // 5. Fresh snapshot (nonce 20) + contiguous delta (20 -> 21) + post-reseed
+            //    ticker (nonce 22, must resume emitting BBO updates), then close.
             ws.send(Message::Text(snap(20).to_string().into()))
                 .await
                 .unwrap();
             ws.send(Message::Text(delta(20, 21).to_string().into()))
                 .await
                 .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "channel": "ticker:4510",
+                    "type": "update/ticker",
+                    "nonce": 22,
+                    "timestamp": now_ms + 25,
+                    "ticker": {
+                        "b": {"price": "4012.75", "size": "1.5000"},
+                        "a": {"price": "4013.00", "size": "0.7500"}
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
             ws.send(Message::Close(None)).await.unwrap();
             while ws.next().await.is_some() {}
         });
@@ -631,6 +669,7 @@ fn sequence_gap_unseeds_resubscribes_and_resumes_on_fresh_snapshot() {
                     ("Snapshot".to_string(), None, 0, 0), // empty unseed marker on gap
                     ("Snapshot".to_string(), Some(20), 1, 1),
                     ("L2Update".to_string(), Some(21), 0, 0),
+                    ("L2Update".to_string(), Some(22), 0, 0), // post-reseed ticker BBO
                 ]
             );
 
@@ -666,7 +705,7 @@ fn three_consecutive_sequence_gaps_exit_the_recorder() {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
 
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let _ = next_json(&mut ws).await;
             }
 
@@ -783,7 +822,7 @@ fn contiguous_update_resets_consecutive_gap_counter() {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
 
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let _ = next_json(&mut ws).await;
             }
 
@@ -877,7 +916,7 @@ fn snapshot_missing_nonce_exits_with_error() {
             "asks": [{"price": "4013.00", "size": "0.7500"}]
         }
     });
-    let socket = runtime.block_on(scripted_socket(2, vec![snapshot_without_nonce]));
+    let socket = runtime.block_on(scripted_socket(3, vec![snapshot_without_nonce]));
     with_recorder_env(
         &runtime,
         "lighter_missing_nonce",
@@ -965,7 +1004,7 @@ fn trades_record_account_and_order_ids_and_replay() {
             "timestamp": now_ms
         }]
     });
-    let socket = runtime.block_on(scripted_socket(2, vec![trade_msg]));
+    let socket = runtime.block_on(scripted_socket(3, vec![trade_msg]));
     with_recorder_env(
         &runtime,
         "lighter_trade_ids",
@@ -1144,4 +1183,325 @@ fn old_schema_trade_segments_decode_against_updated_schema_and_replay() {
         .collect();
     assert_eq!(trade_prices, vec![1.25]);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A fresher `ticker` BBO update emits an `L2Update` immediately ahead of the
+/// 50 ms batched `order_book` delta; a stale `ticker` is dropped; and when the
+/// `order_book` batch catches up to the same nonce, already-emitted BBO changes
+/// are deduplicated while deeper levels still apply.
+#[test]
+fn ticker_bbo_arbitrates_ahead_of_order_book_and_reconciles() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let snap = json!({
+        "channel": "order_book:4510",
+        "type": "subscribed/order_book",
+        "timestamp": now_ms,
+        "order_book": {
+            "bids": [{"price": "4012.50", "size": "1.2500"}, {"price": "4012.00", "size": "5.0000"}],
+            "asks": [{"price": "4013.00", "size": "0.7500"}, {"price": "4014.00", "size": "2.0000"}],
+            "nonce": 100
+        }
+    });
+    // Fresher ticker (nonce 105) improves best bid to 4012.75.
+    let fresh_ticker = json!({
+        "channel": "ticker:4510",
+        "last_updated_at": now_ms * 1_000 + 5_000,
+        "nonce": 105,
+        "ticker": {
+            "s": "weETH/USDC",
+            "b": {"price": "4012.75", "size": "2.5000"},
+            "a": {"price": "4013.00", "size": "0.7500"},
+            "last_updated_at": now_ms * 1_000 + 5_000
+        },
+        "timestamp": now_ms + 5,
+        "type": "update/ticker"
+    });
+    // Stale ticker (nonce 100) must be dropped.
+    let stale_ticker = json!({
+        "channel": "ticker:4510",
+        "last_updated_at": now_ms * 1_000,
+        "nonce": 100,
+        "ticker": {
+            "s": "weETH/USDC",
+            "b": {"price": "4012.50", "size": "1.2500"},
+            "a": {"price": "4013.00", "size": "0.7500"},
+            "last_updated_at": now_ms * 1_000
+        },
+        "timestamp": now_ms,
+        "type": "update/ticker"
+    });
+    // Order book delta catching up to nonce 105 carries both the BBO change
+    // already emitted by ticker and a deeper ask level change (4014.00 -> 3.0).
+    let book_delta = json!({
+        "channel": "order_book:4510",
+        "type": "update/order_book",
+        "timestamp": now_ms + 40,
+        "order_book": {
+            "bids": [{"price": "4012.75", "size": "2.5000"}],
+            "asks": [{"price": "4014.00", "size": "3.0000"}],
+            "begin_nonce": 100,
+            "nonce": 105
+        }
+    });
+    let socket = runtime.block_on(scripted_socket(
+        3,
+        vec![snap, fresh_ticker, stale_ticker, book_delta],
+    ));
+    with_recorder_env(
+        &runtime,
+        "lighter_ticker_bbo",
+        &[4510],
+        &[("LIGHTER_WS_URL", Some(socket.url.as_str()))],
+        |root| {
+            let error = runtime
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
+                })
+                .expect("the recorder ends")
+                .expect_err("the venue closed");
+            assert!(
+                error.to_string().contains("closed by the venue"),
+                "{error:#}"
+            );
+
+            let files = segment_files(&root.join("market_data/lighter/spot/events/WEETHUSDC"));
+            assert_eq!(files.len(), 1, "{files:?}");
+            let summaries = read_book_summaries(&files[0]);
+            assert_eq!(
+                summaries,
+                vec![
+                    ("Snapshot".to_string(), Some(100), 2, 2),
+                    ("L2Update".to_string(), Some(105), 0, 0), // from ticker BBO
+                    ("L2Update".to_string(), Some(105), 0, 0), // deep ask from order_book
+                ]
+            );
+
+            // Replay sees the snapshot, the ticker BBO delta, and the deep ask delta.
+            let packets = replay_recent(&root.join("market_data"), "LIGHTER.WEETHUSDC").unwrap();
+            let deltas: Vec<(Side, f64, f64)> = packets
+                .iter()
+                .flat_map(|packet| packet.updates())
+                .filter_map(|update| match &update.payload {
+                    monte_engine::MarketDataUpdatePayload::Level(
+                        monte_engine::LevelUpdate::MultiLevelBookUpdate(multi),
+                    ) => Some(
+                        multi
+                            .updates
+                            .iter()
+                            .map(|u| (u.side, u.price, u.qty_after))
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            assert_eq!(
+                deltas,
+                vec![(Side::Buy, 4012.75, 2.5), (Side::Sell, 4014.0, 3.0)]
+            );
+        },
+    );
+}
+
+/// When `LIGHTER_WS_AUTH_TOKEN` is set, the recorder sends `{"type":"auth",...}`
+/// before subscribing to market channels and ignores the `authenticated` ack.
+#[test]
+fn ws_auth_token_sends_auth_frame_before_subscribing() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let (ws_url, server_handle) = runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+            // First frame must be auth with the configured token.
+            let auth = next_json(&mut ws).await;
+            assert_eq!(auth["type"], "auth");
+            assert_eq!(auth["auth"], "ro-test-token");
+
+            ws.send(Message::Text(
+                json!({"type": "authenticated"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+
+            // Next three frames are the market subscriptions.
+            let mut subs = Vec::new();
+            for _ in 0..3 {
+                let parsed = next_json(&mut ws).await;
+                assert_eq!(parsed["type"], "subscribe");
+                subs.push(parsed["channel"].as_str().unwrap().to_string());
+            }
+            subs.sort();
+            assert_eq!(subs, vec!["order_book/4510", "ticker/4510", "trade/4510"]);
+
+            ws.send(Message::Text(
+                json!({
+                    "channel": "order_book:4510",
+                    "type": "subscribed/order_book",
+                    "timestamp": now_ms,
+                    "order_book": {
+                        "bids": [{"price": "4012.50", "size": "1.2500"}],
+                        "asks": [{"price": "4013.00", "size": "0.7500"}],
+                        "nonce": 1
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Close(None)).await.unwrap();
+            while ws.next().await.is_some() {}
+        });
+        (format!("ws://{addr}"), handle)
+    });
+
+    with_recorder_env(
+        &runtime,
+        "lighter_ws_auth",
+        &[4510],
+        &[
+            ("LIGHTER_WS_URL", Some(ws_url.as_str())),
+            ("LIGHTER_WS_AUTH_TOKEN", Some("  ro-test-token  ")),
+        ],
+        |root| {
+            let error = runtime
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
+                })
+                .expect("the recorder ends")
+                .expect_err("the venue closed");
+            let server_result = runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), server_handle).await
+            });
+            assert!(
+                error.to_string().contains("closed by the venue"),
+                "recorder error: {error:#}; server result: {server_result:?}"
+            );
+            server_result.expect("server timed out").unwrap();
+
+            let files = segment_files(&root.join("market_data/lighter/spot/events/WEETHUSDC"));
+            assert_eq!(files.len(), 1, "{files:?}");
+            assert_eq!(segment_rows(&files[0]), 1);
+        },
+    );
+}
+
+/// Lighter WebSocket error frames (`{"error":...}` or `{"type":"error",...}`)
+/// fail fast instead of being silently dropped.
+#[test]
+fn ws_error_frames_exit_with_error() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for (name, frame) in [
+        (
+            "lighter_ws_error_obj",
+            json!({"error": {"code": 20001, "message": "invalid auth token"}}),
+        ),
+        (
+            "lighter_ws_error_type",
+            json!({"type": "error", "message": "subscription rejected"}),
+        ),
+        (
+            "lighter_ws_trade_channel_error",
+            json!({"channel": "trade:4510", "type": "error", "error": {"code": 20002, "message": "trade channel error"}}),
+        ),
+    ] {
+        let socket = runtime.block_on(scripted_socket(3, vec![frame]));
+        with_recorder_env(
+            &runtime,
+            name,
+            &[4510],
+            &[("LIGHTER_WS_URL", Some(socket.url.as_str()))],
+            |_| {
+                let error = runtime
+                    .block_on(async {
+                        tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
+                    })
+                    .expect("the recorder ends")
+                    .expect_err("websocket error frame must fail");
+                assert!(
+                    error.to_string().contains("Lighter websocket error"),
+                    "{name}: {error:#}"
+                );
+            },
+        );
+    }
+}
+
+/// Frames that do not start with `{"channel":"` (reordered keys, whitespace, or
+/// control frames like `connected` and `unsubscribed/ticker`) fall through to
+/// `WsRoute` and are routed or ignored identically to the fast path.
+#[test]
+fn ws_route_fallback_handles_reordered_keys_and_control_frames() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let (ws_url, server_handle) = runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for _ in 0..3 {
+                let _ = next_json(&mut ws).await;
+            }
+            let frames = [
+                r#"{"session_id":"abc","type":"connected"}"#.to_string(),
+                format!(
+                    r#"{{"type":"subscribed/order_book","channel":"order_book:4510","timestamp":{now_ms},"order_book":{{"bids":[{{"price":"4012.50","size":"1.2500"}}],"asks":[{{"price":"4013.00","size":"0.7500"}}],"nonce":10}}}}"#
+                ),
+                format!(
+                    r#"{{"type":"update/ticker","channel":"ticker:4510","nonce":11,"timestamp":{now_ms},"ticker":{{"b":{{"price":"4012.75","size":"2.0000"}},"a":{{"price":"4013.00","size":"0.7500"}}}}}}"#
+                ),
+                r#"{"channel":"ticker:4510","type":"unsubscribed/ticker"}"#.to_string(),
+            ];
+            for frame in frames {
+                ws.send(Message::Text(frame.into())).await.unwrap();
+            }
+            ws.send(Message::Close(None)).await.unwrap();
+            while ws.next().await.is_some() {}
+        });
+        (format!("ws://{addr}"), handle)
+    });
+
+    with_recorder_env(
+        &runtime,
+        "lighter_ws_route_fallback",
+        &[4510],
+        &[("LIGHTER_WS_URL", Some(ws_url.as_str()))],
+        |root| {
+            let error = runtime
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
+                })
+                .expect("the recorder ends")
+                .expect_err("the venue closed");
+            assert!(
+                error.to_string().contains("closed by the venue"),
+                "{error:#}"
+            );
+            runtime
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(5), server_handle).await
+                })
+                .expect("server timed out")
+                .unwrap();
+
+            let files = segment_files(&root.join("market_data/lighter/spot/events/WEETHUSDC"));
+            assert_eq!(files.len(), 1, "{files:?}");
+            let summaries = read_book_summaries(&files[0]);
+            assert_eq!(
+                summaries,
+                vec![
+                    ("Snapshot".to_string(), Some(10), 1, 1),
+                    ("L2Update".to_string(), Some(11), 0, 0),
+                ]
+            );
+        },
+    );
 }
