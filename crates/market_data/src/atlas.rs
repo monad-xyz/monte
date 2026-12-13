@@ -22,9 +22,10 @@ use crate::live_publish::{
 };
 use crate::recorded_instruments::load_recorded;
 use crate::recorder_common::{
-    AvroCodecChoice, ShutdownSignal, env_var_any, market_data_root_env, now_timestamp_ns,
-    optional_long_value, parse_non_negative_decimal_f64, parse_positive_decimal_f64,
-    parse_segment_duration_env, rest_client, run_seconds_env, timestamp_ms_to_ns,
+    AvroCodecChoice, ShutdownSignal, WsLevel, WsStr, env_var_any, market_data_root_env,
+    now_timestamp_ns, optional_long_value, parse_buy_sell_side, parse_non_negative_decimal_f64,
+    parse_positive_decimal_f64, parse_segment_duration_env, raw_field, raw_str, rest_client,
+    run_seconds_env, timestamp_ms_to_ns,
 };
 use crate::recorder_websocket::{
     DEFAULT_SILENCE_LIMIT, connect_websocket, drain_ready_frames, skip_interval,
@@ -36,10 +37,15 @@ use dotenvy::dotenv;
 use futures_util::{Sink, SinkExt, StreamExt};
 use monte_core::Side;
 use monte_venues::atlas::{self, MarketDefinition, MarketKind};
+use serde::de::{self, Deserializer, Visitor};
 use serde::Deserialize;
-use serde_json::{Value as JsonValue, json};
+#[cfg(test)]
+use serde_json::Value as JsonValue;
+use serde_json::{json, value::RawValue};
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::time::{Duration, Instant, interval, sleep_until};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
@@ -267,43 +273,84 @@ impl App {
         text: &str,
         received_ns: i64,
     ) -> Result<Option<(String, u64, Stream)>> {
-        let message: JsonValue =
-            serde_json::from_str(text).with_context(|| format!("bad ATLAS message {text}"))?;
-        if let Some(id) = message["id"].as_u64() {
-            return self.on_answer(id, &message).map(|()| None);
+        // Fast path: ATLAS stream notifications lead with
+        // `{"jsonrpc":"2.0","method":"stream.<name>",...}`. Routing by prefix
+        // parses the frame in a single pass with borrowed strings and avoids
+        // allocating a `serde_json::Value` DOM tree. Frames with whitespace,
+        // reordered keys, RPC answers, or `stream.closed` fall through to
+        // `WsRoute`.
+        if let Some(rest) = text.strip_prefix(r#"{"jsonrpc":"2.0","method":"stream."#) {
+            if rest.starts_with("order_book\"") {
+                if let Ok(message) = serde_json::from_str::<WsBookNotification<'_>>(text) {
+                    return self.on_book_params(message.params, received_ns);
+                }
+            } else if rest.starts_with("trades\"")
+                && let Ok(message) = serde_json::from_str::<WsTradesNotification<'_>>(text)
+            {
+                return self.on_trades_params(message.params, received_ns);
+            }
         }
-        match message["method"].as_str() {
-            Some("stream.order_book" | "stream.trades") => {
-                self.on_frame(&message["params"], received_ns)
+        let route: WsRoute<'_> =
+            serde_json::from_str(text).with_context(|| format!("bad ATLAS message {text}"))?;
+        if let Some(id) = route.id {
+            return self.on_answer(id, route.result, route.error, text).map(|()| None);
+        }
+        match route.method.as_deref() {
+            Some("stream.order_book") => {
+                let raw = route
+                    .params
+                    .ok_or_else(|| anyhow!("ATLAS order_book frame without params: {text}"))?;
+                let params: WsBookParams<'_> = serde_json::from_str(raw.get())
+                    .with_context(|| format!("bad ATLAS order_book params: {text}"))?;
+                self.on_book_params(params, received_ns)
+            }
+            Some("stream.trades") => {
+                let raw = route
+                    .params
+                    .ok_or_else(|| anyhow!("ATLAS trades frame without params: {text}"))?;
+                let params: WsTradesParams<'_> = serde_json::from_str(raw.get())
+                    .with_context(|| format!("bad ATLAS trades params: {text}"))?;
+                self.on_trades_params(params, received_ns)
             }
             Some("stream.closed") => {
-                if let Some(sub_id) = message["params"]["subscriptionId"].as_str()
+                if let Some(raw) = route.params
+                    && let Ok(closed) = serde_json::from_str::<WsClosedParams<'_>>(raw.get())
+                    && let Some(sub_id) = closed.subscription_id.as_deref()
                     && self.unsubscribed.remove(sub_id)
                 {
                     return Ok(None);
                 }
-                bail!("ATLAS closed a subscription: {}", message["params"])
+                let params = route.params.map_or("null", RawValue::get);
+                bail!("ATLAS closed a subscription: {params}")
             }
             _ => Ok(None),
         }
     }
 
-    fn on_answer(&mut self, id: u64, message: &JsonValue) -> Result<()> {
+    fn on_answer(
+        &mut self,
+        id: u64,
+        result: Option<&RawValue>,
+        error: Option<&RawValue>,
+        raw_message: &str,
+    ) -> Result<()> {
         let Some((market_id, stream)) = self.pending.remove(&id) else {
             // An unsubscribe's answer.
             return Ok(());
         };
-        if let Some(error) = message.get("error").filter(|error| !error.is_null()) {
+        if let Some(error) = error.filter(|raw| raw.get() != "null") {
             bail!(
-                "ATLAS refused the {} subscription of {market_id}: {error}",
-                stream.name()
+                "ATLAS refused the {} subscription of {market_id}: {}",
+                stream.name(),
+                error.get()
             );
         }
-        let subscription_id = message["result"]["subscriptionId"]
-            .as_str()
-            .ok_or_else(|| anyhow!("ATLAS subscription answered {message}"))?;
+        let subscription_id = result
+            .and_then(|raw| serde_json::from_str::<WsSubscribeResult<'_>>(raw.get()).ok())
+            .and_then(|res| res.subscription_id)
+            .ok_or_else(|| anyhow!("ATLAS subscription answered {raw_message}"))?;
         self.subscriptions.insert(
-            subscription_id.to_owned(),
+            subscription_id.0.into_owned(),
             Subscription {
                 market_id,
                 stream,
@@ -313,60 +360,98 @@ impl App {
         Ok(())
     }
 
-    fn on_frame(
+    fn drop_lost(
         &mut self,
-        params: &JsonValue,
-        received_ns: i64,
-    ) -> Result<Option<(String, u64, Stream)>> {
-        let subscription_id = params["subscriptionId"].as_str().unwrap_or_default();
-        // A frame of a subscription already dropped, or not yet answered.
-        let (market_id, stream, expected_seq) = match self.subscriptions.get(subscription_id) {
-            Some(subscription) => (
-                subscription.market_id,
-                subscription.stream,
-                subscription.seq.map_or(1, |last| last + 1),
-            ),
-            None => return Ok(None),
+        subscription_id: &str,
+        market_id: u64,
+        stream: Stream,
+    ) -> (String, u64, Stream) {
+        self.subscriptions.remove(subscription_id);
+        let owned = subscription_id.to_owned();
+        self.unsubscribed.insert(owned.clone());
+        if stream == Stream::OrderBook
+            && let Some(market) = self.markets.get_mut(&market_id)
+        {
+            market.book_update_id = None;
+        }
+        (owned, market_id, stream)
+    }
+
+    /// Check subscription existence and monotonic `seq`. Returns
+    /// `Ok(Some((market_id, seq)))` when the frame should be processed,
+    /// `Ok(None)` when the subscription is unknown, or `Err(lost)` when `seq`
+    /// skipped/repeated and the subscription was dropped for resubscribe.
+    fn check_subscription_seq(
+        &mut self,
+        subscription_id: &str,
+        seq: Option<u64>,
+    ) -> Result<Result<Option<(u64, Stream, u64)>, (String, u64, Stream)>> {
+        let Some(subscription) = self.subscriptions.get(subscription_id) else {
+            return Ok(Ok(None));
         };
-        let drop_lost = |app: &mut Self| -> Option<(String, u64, Stream)> {
-            app.subscriptions.remove(subscription_id);
-            app.unsubscribed.insert(subscription_id.to_owned());
-            if stream == Stream::OrderBook
-                && let Some(market) = app.markets.get_mut(&market_id)
-            {
-                market.book_update_id = None;
-            }
-            Some((subscription_id.to_owned(), market_id, stream))
-        };
-        let seq = number(&params["seq"]).context("ATLAS frame without seq")?;
+        let market_id = subscription.market_id;
+        let stream = subscription.stream;
+        let expected_seq = subscription.seq.map_or(1, |last| last + 1);
+        let seq = seq.context("ATLAS frame without seq")?;
         if seq != expected_seq {
-            return Ok(drop_lost(self));
+            return Ok(Err(self.drop_lost(subscription_id, market_id, stream)));
         }
         if let Some(subscription) = self.subscriptions.get_mut(subscription_id) {
             subscription.seq = Some(seq);
         }
+        Ok(Ok(Some((market_id, stream, seq))))
+    }
+
+    fn on_book_params(
+        &mut self,
+        params: WsBookParams<'_>,
+        received_ns: i64,
+    ) -> Result<Option<(String, u64, Stream)>> {
+        let subscription_id = params.subscription_id.as_deref().unwrap_or_default();
+        let (market_id, stream, seq) = match self.check_subscription_seq(subscription_id, params.seq)? {
+            Ok(Some(checked)) => checked,
+            Ok(None) => return Ok(None),
+            Err(lost) => return Ok(Some(lost)),
+        };
+        debug_assert_eq!(stream, Stream::OrderBook);
         let Some(market) = self.markets.get_mut(&market_id) else {
             return Ok(None);
         };
-        let snapshot = params["snapshot"].as_bool() == Some(true);
-        let data = &params["data"];
-        match stream {
-            Stream::OrderBook => {
-                if market.on_book(data, snapshot, seq, received_ns)? {
-                    Ok(None)
-                } else {
-                    Ok(drop_lost(self))
-                }
-            }
-            Stream::Trades => {
-                if !snapshot {
-                    for trade in data.as_array().into_iter().flatten() {
-                        market.on_trade(trade, seq, received_ns)?;
-                    }
-                }
-                Ok(None)
+        if market.on_book(
+            params.data,
+            params.snapshot.unwrap_or(false),
+            seq,
+            received_ns,
+        )? {
+            Ok(None)
+        } else {
+            Ok(Some(self.drop_lost(subscription_id, market_id, stream)))
+        }
+    }
+
+    fn on_trades_params(
+        &mut self,
+        params: WsTradesParams<'_>,
+        received_ns: i64,
+    ) -> Result<Option<(String, u64, Stream)>> {
+        let subscription_id = params.subscription_id.as_deref().unwrap_or_default();
+        let (market_id, stream, seq) = match self.check_subscription_seq(subscription_id, params.seq)? {
+            Ok(Some(checked)) => checked,
+            Ok(None) => return Ok(None),
+            Err(lost) => return Ok(Some(lost)),
+        };
+        debug_assert_eq!(stream, Stream::Trades);
+        let Some(market) = self.markets.get_mut(&market_id) else {
+            return Ok(None);
+        };
+        if !params.snapshot.unwrap_or(false)
+            && let Some(trades) = params.data
+        {
+            for trade in trades {
+                market.on_trade(trade, seq, received_ns)?;
             }
         }
+        Ok(None)
     }
 
     /// Publish every market's gathered envelope, then queue the archive rows
@@ -389,32 +474,191 @@ impl App {
     }
 }
 
-/// A JSON number, or a decimal string of one.
-fn number(value: &JsonValue) -> Option<u64> {
-    match value {
-        JsonValue::String(text) => text.parse().ok(),
-        other => other.as_u64(),
+#[derive(Deserialize)]
+struct WsRoute<'a> {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default, borrow)]
+    method: Option<WsStr<'a>>,
+    #[serde(default, borrow, deserialize_with = "raw_field")]
+    params: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw_field")]
+    result: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw_field")]
+    error: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct WsSubscribeResult<'a> {
+    #[serde(rename = "subscriptionId", default, borrow)]
+    subscription_id: Option<WsStr<'a>>,
+}
+
+#[derive(Deserialize)]
+struct WsClosedParams<'a> {
+    #[serde(rename = "subscriptionId", default, borrow)]
+    subscription_id: Option<WsStr<'a>>,
+}
+
+#[derive(Deserialize)]
+struct WsBookNotification<'a> {
+    #[serde(borrow)]
+    params: WsBookParams<'a>,
+}
+
+#[derive(Deserialize)]
+struct WsBookParams<'a> {
+    #[serde(rename = "subscriptionId", default, borrow)]
+    subscription_id: Option<WsStr<'a>>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_or_str")]
+    seq: Option<u64>,
+    #[serde(default)]
+    snapshot: Option<bool>,
+    #[serde(borrow)]
+    data: WsBookData<'a>,
+}
+
+#[derive(Deserialize)]
+struct WsBookData<'a> {
+    #[serde(rename = "updateId", default, deserialize_with = "deserialize_opt_u64_or_str")]
+    update_id: Option<u64>,
+    #[serde(
+        rename = "prevUpdateId",
+        default,
+        deserialize_with = "deserialize_opt_u64_or_str"
+    )]
+    prev_update_id: Option<u64>,
+    #[serde(default)]
+    timestamp: Option<WsTimestampMs>,
+    #[serde(default, borrow)]
+    bids: Option<Vec<WsLevel<'a>>>,
+    #[serde(default, borrow)]
+    asks: Option<Vec<WsLevel<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct WsTradesNotification<'a> {
+    #[serde(borrow)]
+    params: WsTradesParams<'a>,
+}
+
+#[derive(Deserialize)]
+struct WsTradesParams<'a> {
+    #[serde(rename = "subscriptionId", default, borrow)]
+    subscription_id: Option<WsStr<'a>>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_or_str")]
+    seq: Option<u64>,
+    #[serde(default)]
+    snapshot: Option<bool>,
+    #[serde(default, borrow)]
+    data: Option<Vec<WsTrade<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct WsTrade<'a> {
+    #[serde(default, borrow)]
+    side: Option<WsStr<'a>>,
+    #[serde(default, borrow)]
+    price: Option<WsStr<'a>>,
+    #[serde(default, borrow)]
+    size: Option<WsStr<'a>>,
+    #[serde(default)]
+    timestamp: Option<WsTimestampMs>,
+    #[serde(rename = "tradeId", default, borrow, deserialize_with = "raw_field")]
+    trade_id: Option<&'a RawValue>,
+    #[serde(default)]
+    liquidation: Option<bool>,
+}
+
+/// Deserialize an optional JSON unsigned integer or decimal string into `Option<u64>`.
+fn deserialize_opt_u64_or_str<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error> {
+    struct OptU64Visitor;
+
+    impl<'de> Visitor<'de> for OptU64Visitor {
+        type Value = Option<u64>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a u64, decimal string, or null")
+        }
+
+        fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E: de::Error>(self, value: u64) -> std::result::Result<Self::Value, E> {
+            Ok(Some(value))
+        }
+
+        fn visit_i64<E: de::Error>(self, value: i64) -> std::result::Result<Self::Value, E> {
+            Ok(u64::try_from(value).ok())
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<Self::Value, E> {
+            Ok(value.parse().ok())
+        }
+    }
+
+    deserializer.deserialize_any(OptU64Visitor)
+}
+
+/// A millisecond timestamp carried as a JSON integer or decimal string.
+struct WsTimestampMs(i64);
+
+impl<'de> Deserialize<'de> for WsTimestampMs {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct TimestampVisitor;
+
+        impl<'de> Visitor<'de> for TimestampVisitor {
+            type Value = WsTimestampMs;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a millisecond timestamp integer or decimal string")
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> std::result::Result<Self::Value, E> {
+                Ok(WsTimestampMs(value))
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> std::result::Result<Self::Value, E> {
+                i64::try_from(value)
+                    .map(WsTimestampMs)
+                    .map_err(|_| de::Error::custom(format!("bad ATLAS timestamp {value}")))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<Self::Value, E> {
+                value
+                    .parse::<i64>()
+                    .map(WsTimestampMs)
+                    .map_err(|_| de::Error::custom(format!("bad ATLAS timestamp {value:?}")))
+            }
+        }
+
+        deserializer.deserialize_any(TimestampVisitor)
     }
 }
 
 /// A timestamp in milliseconds: absent/null falls back to `received_ns`,
-/// integer or decimal string converts to nanoseconds, anything else errors.
-fn parse_timestamp_ns(value: &JsonValue, received_ns: i64) -> Result<i64> {
+/// integer or decimal string converts to nanoseconds.
+fn parse_timestamp_ns(value: Option<WsTimestampMs>, received_ns: i64) -> Result<i64> {
     match value {
-        JsonValue::Null => Ok(received_ns),
-        JsonValue::String(text) => {
-            let ms: i64 = text
-                .parse()
-                .with_context(|| format!("bad ATLAS timestamp {text:?}"))?;
-            timestamp_ms_to_ns(VENUE, ms)
-        }
-        other => {
-            let ms = other
-                .as_i64()
-                .with_context(|| format!("bad ATLAS timestamp {other}"))?;
-            timestamp_ms_to_ns(VENUE, ms)
-        }
+        None => Ok(received_ns),
+        Some(WsTimestampMs(ms)) => timestamp_ms_to_ns(VENUE, ms),
     }
+}
+
+fn parse_level(level: WsLevel<'_>) -> Result<Level> {
+    let price = level.price.as_deref().unwrap_or_default();
+    let size = level.size.as_deref().unwrap_or_default();
+    Ok(Level {
+        price: parse_positive_decimal_f64(VENUE, price, "book price")?,
+        size: parse_non_negative_decimal_f64(VENUE, size, "book size")?,
+    })
 }
 
 struct MarketRuntime {
@@ -429,36 +673,30 @@ impl MarketRuntime {
     /// One `order_book` frame. `false` when the book lost messages.
     fn on_book(
         &mut self,
-        data: &JsonValue,
+        data: WsBookData<'_>,
         snapshot: bool,
         seq: u64,
         received_ns: i64,
     ) -> Result<bool> {
-        let update_id = number(&data["updateId"]).context("ATLAS book without updateId")?;
-        let prev_update_id = number(&data["prevUpdateId"]);
-        let timestamp_ns = parse_timestamp_ns(&data["timestamp"], received_ns)?;
-        let levels = |side: &str, required: bool| -> Result<Vec<Level>> {
-            let entries = match &data[side] {
-                JsonValue::Array(items) => items.as_slice(),
-                JsonValue::Null if !required => &[],
-                other => bail!("ATLAS order_book {side} is not an array: {other}"),
-            };
-            entries
-                .iter()
-                .map(|pair| {
-                    let text = |index: usize| pair[index].as_str().unwrap_or_default();
-                    Ok(Level {
-                        price: parse_positive_decimal_f64(VENUE, text(0), "book price")?,
-                        size: parse_non_negative_decimal_f64(VENUE, text(1), "book size")?,
-                    })
-                })
-                .collect()
-        };
+        let update_id = data.update_id.context("ATLAS book without updateId")?;
+        let prev_update_id = data.prev_update_id;
+        let timestamp_ns = parse_timestamp_ns(data.timestamp, received_ns)?;
         let payload = if snapshot {
-            AtlasPayload::Snapshot {
-                bids: levels("bids", true)?,
-                asks: levels("asks", true)?,
+            let raw_bids = data
+                .bids
+                .ok_or_else(|| anyhow!("ATLAS order_book bids is not an array"))?;
+            let raw_asks = data
+                .asks
+                .ok_or_else(|| anyhow!("ATLAS order_book asks is not an array"))?;
+            let mut bids = Vec::with_capacity(raw_bids.len());
+            for level in raw_bids {
+                bids.push(parse_level(level)?);
             }
+            let mut asks = Vec::with_capacity(raw_asks.len());
+            for level in raw_asks {
+                asks.push(parse_level(level)?);
+            }
+            AtlasPayload::Snapshot { bids, asks }
         } else {
             let Some(book) = self.book_update_id else {
                 // No snapshot yet: nothing to apply the change to.
@@ -473,15 +711,24 @@ impl MarketRuntime {
             if prev > book {
                 return Ok(false);
             }
-            let mut changes = Vec::new();
-            for (side, name) in [(Side::Buy, "bids"), (Side::Sell, "asks")] {
-                for level in levels(name, false)? {
-                    changes.push(LevelChange {
-                        side,
-                        price: level.price,
-                        size: level.size,
-                    });
-                }
+            let raw_bids = data.bids.unwrap_or_default();
+            let raw_asks = data.asks.unwrap_or_default();
+            let mut changes = Vec::with_capacity(raw_bids.len() + raw_asks.len());
+            for level in raw_bids {
+                let level = parse_level(level)?;
+                changes.push(LevelChange {
+                    side: Side::Buy,
+                    price: level.price,
+                    size: level.size,
+                });
+            }
+            for level in raw_asks {
+                let level = parse_level(level)?;
+                changes.push(LevelChange {
+                    side: Side::Sell,
+                    price: level.price,
+                    size: level.size,
+                });
             }
             AtlasPayload::L2Update { changes }
         };
@@ -490,7 +737,7 @@ impl MarketRuntime {
             timestamp_ns,
             received_timestamp_ns: received_ns,
             kind: self.config.kind,
-            symbol: self.config.symbol.clone(),
+            symbol: Arc::clone(&self.config.symbol),
             market_id: self.config.market_id,
             source_sequence: i64::try_from(update_id).ok(),
             prev_update_id: prev_update_id.and_then(|id| i64::try_from(id).ok()),
@@ -500,33 +747,40 @@ impl MarketRuntime {
         Ok(true)
     }
 
-    fn on_trade(&mut self, trade: &JsonValue, seq: u64, received_ns: i64) -> Result<()> {
-        let text = |field: &str| trade[field].as_str().unwrap_or_default();
-        let side = match text("side") {
-            "buy" => Side::Buy,
-            "sell" => Side::Sell,
-            other => bail!("ATLAS trade side {other:?}"),
+    fn on_trade(&mut self, trade: WsTrade<'_>, seq: u64, received_ns: i64) -> Result<()> {
+        let side_raw = trade.side.as_deref().unwrap_or_default();
+        let side = parse_buy_sell_side(VENUE, side_raw)?;
+        let timestamp_ns = parse_timestamp_ns(trade.timestamp, received_ns)?;
+        let trade_id = match trade.trade_id {
+            Some(raw) => raw_str(raw)
+                .map(std::borrow::Cow::into_owned)
+                .unwrap_or_else(|| raw.get().to_owned()),
+            None => "null".to_owned(),
         };
-        let timestamp_ns = parse_timestamp_ns(&trade["timestamp"], received_ns)?;
         self.append(AtlasEvent {
             timestamp_ns,
             received_timestamp_ns: received_ns,
             kind: self.config.kind,
-            symbol: self.config.symbol.clone(),
+            symbol: Arc::clone(&self.config.symbol),
             market_id: self.config.market_id,
             source_sequence: None,
             prev_update_id: None,
             stream_seq: i64::try_from(seq).ok(),
             payload: AtlasPayload::Trade {
                 side,
-                price: parse_positive_decimal_f64(VENUE, text("price"), "trade price")?,
-                size: parse_non_negative_decimal_f64(VENUE, text("size"), "trade size")?,
-                trade_id: match &trade["tradeId"] {
-                    JsonValue::String(id) => id.clone(),
-                    other => other.to_string(),
-                },
+                price: parse_positive_decimal_f64(
+                    VENUE,
+                    trade.price.as_deref().unwrap_or_default(),
+                    "trade price",
+                )?,
+                size: parse_non_negative_decimal_f64(
+                    VENUE,
+                    trade.size.as_deref().unwrap_or_default(),
+                    "trade size",
+                )?,
+                trade_id,
                 extra: AtlasTradeExtra {
-                    liquidation: trade["liquidation"].as_bool().unwrap_or(false),
+                    liquidation: trade.liquidation.unwrap_or(false),
                 },
             },
         });
@@ -610,7 +864,7 @@ fn recorded_market_ids() -> Result<Vec<u64>> {
 struct MarketConfig {
     kind: MarketKindName,
     /// The market directory and instrument symbol: `BTCUSDTP`.
-    symbol: String,
+    symbol: Arc<str>,
     market_id: u64,
     definition_json: String,
 }
@@ -619,7 +873,7 @@ impl MarketConfig {
     fn new(definition: MarketDefinition) -> Result<Self> {
         Ok(Self {
             kind: MarketKindName(definition.kind),
-            symbol: definition.market_dir(),
+            symbol: Arc::from(definition.market_dir()),
             market_id: definition.market_id,
             definition_json: serde_json::to_string(&definition)
                 .context("failed to encode an ATLAS market definition")?,
@@ -643,7 +897,7 @@ struct AtlasEvent {
     timestamp_ns: i64,
     received_timestamp_ns: i64,
     kind: MarketKindName,
-    symbol: String,
+    symbol: Arc<str>,
     market_id: u64,
     source_sequence: Option<i64>,
     prev_update_id: Option<i64>,
@@ -675,7 +929,7 @@ impl AtlasEvent {
                 "marketType".to_owned(),
                 Value::String(self.kind.as_str().to_owned()),
             ),
-            ("symbol".to_owned(), Value::String(self.symbol)),
+            ("symbol".to_owned(), Value::String(self.symbol.to_string())),
             ("marketId".to_owned(), Value::Long(self.market_id as i64)),
             ("payload".to_owned(), self.payload.to_avro()),
         ])
@@ -708,12 +962,12 @@ fn new_background(
             schema,
             codec,
             dataset_dir: data_dir.join(market.kind.as_str()).join("events"),
-            market_dir: market.symbol.clone(),
+            market_dir: market.symbol.to_string(),
             metadata: vec![
                 ("dataset_kind".to_owned(), "events".to_owned()),
                 ("exchange".to_owned(), "atlas".to_owned()),
                 ("market_type".to_owned(), market.kind.as_str().to_owned()),
-                ("symbol".to_owned(), market.symbol.clone()),
+                ("symbol".to_owned(), market.symbol.to_string()),
                 ("market_id".to_owned(), market.market_id.to_string()),
                 ("instrument".to_owned(), format!("ATLAS.{}", market.symbol)),
                 (

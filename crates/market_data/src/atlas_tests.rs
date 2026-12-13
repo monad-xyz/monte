@@ -251,3 +251,46 @@ fn missing_prev_update_id_resubscribes_and_ignores_matching_stream_closed() {
         },
     );
 }
+
+#[test]
+fn typed_ws_parsers_handle_fast_path_reordered_keys_and_numeric_variants() {
+    // Fast-path book notification with numeric seq/updateId and string timestamp.
+    let book_fast = r#"{"jsonrpc":"2.0","method":"stream.order_book","params":{"subscriptionId":"b1","seq":1,"snapshot":true,"data":{"updateId":100,"timestamp":"1796856163116","bids":[["70200","0.3"]],"asks":[["70300","1.2"]]}}}"#;
+    let parsed_book: WsBookNotification<'_> = serde_json::from_str(book_fast).unwrap();
+    assert_eq!(parsed_book.params.subscription_id.as_deref(), Some("b1"));
+    assert_eq!(parsed_book.params.seq, Some(1));
+    assert_eq!(parsed_book.params.snapshot, Some(true));
+    assert_eq!(parsed_book.params.data.update_id, Some(100));
+    assert_eq!(
+        parse_timestamp_ns(parsed_book.params.data.timestamp, 999).unwrap(),
+        1_796_856_163_116_000_000
+    );
+    assert_eq!(parsed_book.params.data.bids.as_ref().unwrap().len(), 1);
+    assert_eq!(parsed_book.params.data.asks.as_ref().unwrap().len(), 1);
+
+    // Reordered-key route fallback with null timestamp, null snapshot, and null bids.
+    let book_reordered = r#"{"params":{"data":{"asks":[["70400","0"]],"bids":null,"prevUpdateId":100,"timestamp":null,"updateId":"105"},"seq":"2","snapshot":null,"subscriptionId":"b1"},"method":"stream.order_book","jsonrpc":"2.0"}"#;
+    let route: WsRoute<'_> = serde_json::from_str(book_reordered).unwrap();
+    assert_eq!(route.method.as_deref(), Some("stream.order_book"));
+    let params: WsBookParams<'_> = serde_json::from_str(route.params.unwrap().get()).unwrap();
+    assert_eq!(params.seq, Some(2));
+    assert_eq!(params.snapshot, None);
+    assert_eq!(params.data.update_id, Some(105));
+    assert_eq!(params.data.prev_update_id, Some(100));
+    assert_eq!(parse_timestamp_ns(params.data.timestamp, 42).unwrap(), 42);
+    assert!(params.data.bids.is_none());
+    assert_eq!(params.data.asks.as_ref().unwrap().len(), 1);
+
+    // Trades notification with numeric tradeId and nullable liquidation.
+    let trades_fast = r#"{"jsonrpc":"2.0","method":"stream.trades","params":{"subscriptionId":"t1","seq":"2","snapshot":false,"data":[{"price":"70280","size":"0.1","side":"sell","timestamp":1796856163116,"tradeId":98765,"liquidation":null}]}}"#;
+    let parsed_trades: WsTradesNotification<'_> = serde_json::from_str(trades_fast).unwrap();
+    let trades = parsed_trades.params.data.unwrap();
+    assert_eq!(trades.len(), 1);
+    assert_eq!(
+        parse_buy_sell_side(VENUE, trades[0].side.as_deref().unwrap()).unwrap(),
+        Side::Sell
+    );
+    assert_eq!(trades[0].trade_id.unwrap().get(), "98765");
+    assert_eq!(trades[0].liquidation.unwrap_or(false), false);
+}
+
