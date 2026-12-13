@@ -119,7 +119,9 @@ Why use a reserved external prefix:
 
 When forwarding an existing built-in venue instrument (such as an external
 low-latency BBO feed for `BINANCE.BTCUSDT`), publish on a dedicated lowercase
-channel matching `[a-z0-9_-]` rather than `default`:
+channel matching `[a-z0-9_-]` (prefer `[a-z0-9_]` so raw NATS subjects match
+`live_publish::market_data_subject`, which maps `-` to `_`) rather than
+`default`:
 
 ```text
 Instrument ID: BINANCE.BTCUSDT
@@ -142,6 +144,11 @@ Why avoid `.default` on built-in venues:
   during live consumption and replay, so publish decoded venue quantities
   (base units for Binance spot/USD-M; contract counts for contract-sized venues
   such as OKX swaps).
+- **Current `monte_bot` live scope:** `monte_bot` currently subscribes only to
+  `.default` (and `.proposed` for on-chain venues). Option A (`EXT*` on
+  `.default`) works live in `monte_bot` today, while Option B custom channels
+  are supported for `envelope_archiver` and historical replay
+  (`signal_sampling`, `strategy_simulation`, and `feed_replay`).
 - In historical replay (`signal_sampling` and `strategy_simulation`), select
   the external archive explicitly via `feed_settings` (see
   [Step 4](#replay-in-signal_sampling-and-strategy_simulation)).
@@ -548,8 +555,9 @@ cargo run -q -p monte-market-data --bin feed_replay -- \
 - `feed_replay` automatically resolves `EXT*` instruments from
   `MARKET_DATA_ROOT/external/` and prints `BookSnapshot`, `LevelUpdate`,
   `MultiLevelUpdate`, `PublicTradeUpdate`, and `ScalarUpdate` (`scalar_key` and
-  `scalar_value`). See [Run Feed Replay](../core-workflow/feed-replay.md) for
-  filter flags.
+  `scalar_value`). For built-in venue external archives or multi-channel
+  partitions, pass `--archive-source external --archive-channel <channel>`. See
+  [Run Feed Replay](../core-workflow/feed-replay.md) for filter flags.
 
 ### Discover Partitions With `monte.market_data.catalog`
 

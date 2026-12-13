@@ -2,10 +2,12 @@ use super::config::{
     ArchiverConfig, parse_subjects, subjects_overlap, validate_non_overlapping_subjects,
 };
 use super::writer::{
-    EnvelopeArchiveWriters, SequenceGap, SequenceTracker, sanitize_path_component,
+    EnvelopeArchiveWriters, SequenceGap, SequenceTracker, WritePacketError,
+    sanitize_channel_component, sanitize_path_component,
 };
 use crate::live_consume::EnvelopeMeta;
 use crate::recorder_common::AvroCodecChoice;
+use crate::replay::generic::{GenericHistoricalSource, resolve_partition_dir};
 use monte_core::InstrumentId;
 use monte_engine::MarketDataPacket;
 use monte_feed::ScalarUpdate;
@@ -135,6 +137,13 @@ fn sanitize_path_component_blocks_traversal_and_lowercases() {
     assert!(sanitize_path_component("", "channel").is_err());
     assert!(sanitize_path_component(".", "channel").is_err());
     assert!(sanitize_path_component("..", "channel").is_err());
+    assert!(sanitize_path_component(".writer.lock", "exchange").is_err());
+    assert!(sanitize_path_component(".hidden", "channel").is_err());
+    assert!(sanitize_path_component("../foo", "exchange").is_err());
+    assert_eq!(sanitize_channel_component("v1.0").unwrap(), "v1_0");
+    assert_eq!(sanitize_channel_component("bbo-v1").unwrap(), "bbo-v1");
+    assert!(sanitize_channel_component(".").is_err());
+    assert!(sanitize_channel_component("...").is_err());
 }
 
 #[test]
@@ -304,5 +313,263 @@ fn envelope_archive_writers_tracks_sequence_gaps_and_resets_across_sessions() {
 
         writers.close_all((T0 + 10) as i64).unwrap();
     });
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn write_packet_classifies_invalid_messages_and_guards_finalized_windows() {
+    let root = temp_dir("invalid-and-late");
+    const T0: u64 = 1_795_467_540_000_000_000;
+    const SEGMENT_NS: u64 = 60_000_000_000;
+    let make_meta = |exchange: &str, instrument: &str, channel: &str, ts: u64| EnvelopeMeta {
+        feed_id: format!("{instrument}.{channel}"),
+        exchange: exchange.to_owned(),
+        instrument: InstrumentId::from(instrument),
+        channel: channel.to_owned(),
+        market_type: None,
+        publisher_sequence: Some(0),
+        publisher_session_id: Some("sess-1".to_owned()),
+        event_ts_ns: Some(ts),
+        received_ts_ns: Some(ts),
+        normalized_ts_ns: Some(ts),
+        published_ts_ns: Some(ts),
+    };
+    let packet = MarketDataPacket::scalar_update(ScalarUpdate::new(
+        T0,
+        "EXT_MODEL.MONUSDC",
+        "alpha",
+        Some(1.0),
+    ));
+
+    crate::test_env::with_env(&[("MARKET_DATA_SEGMENT_SPOOL", Some("none"))], || {
+        let mut writers = EnvelopeArchiveWriters::new(
+            root.join("external"),
+            Some(Duration::from_secs(60)),
+            AvroCodecChoice::Null,
+        );
+
+        // Poison-pill path components and >i64::MAX timestamps are InvalidMessage, not ArchiveIo.
+        assert!(matches!(
+            writers.write_packet(
+                &make_meta(".writer.lock", ".writer.lock.MONUSDC", "default", T0),
+                &packet,
+                T0 as i64,
+            ),
+            Err(WritePacketError::InvalidMessage(_))
+        ));
+        assert!(matches!(
+            writers.write_packet(
+                &make_meta("EXT_MODEL", "EXT_MODEL.MONUSDC", "..", T0),
+                &packet,
+                T0 as i64,
+            ),
+            Err(WritePacketError::InvalidMessage(_))
+        ));
+        assert!(matches!(
+            writers.write_packet(
+                &make_meta("EXT_MODEL", "EXT_MODEL.MONUSDC", "default", u64::MAX),
+                &packet,
+                T0 as i64,
+            ),
+            Err(WritePacketError::InvalidMessage(_))
+        ));
+
+        // Healthy write succeeds, expires and finalizes, then a late packet in the closed window is InvalidMessage.
+        writers
+            .write_packet(
+                &make_meta("EXT_MODEL", "EXT_MODEL.MONUSDC", "default", T0),
+                &packet,
+                T0 as i64,
+            )
+            .unwrap();
+        writers.close_expired((T0 + SEGMENT_NS) as i64).unwrap();
+        assert!(matches!(
+            writers.write_packet(
+                &make_meta("EXT_MODEL", "EXT_MODEL.MONUSDC", "default", T0 + 1_000),
+                &packet,
+                (T0 + SEGMENT_NS + 1_000) as i64,
+            ),
+            Err(WritePacketError::InvalidMessage(_))
+        ));
+        // Next window continues cleanly.
+        let next_ts = T0 + SEGMENT_NS + 5_000;
+        let next_packet = MarketDataPacket::scalar_update(ScalarUpdate::new(
+            next_ts,
+            "EXT_MODEL.MONUSDC",
+            "alpha",
+            Some(2.0),
+        ));
+        writers
+            .write_packet(
+                &make_meta("EXT_MODEL", "EXT_MODEL.MONUSDC", "default", next_ts),
+                &next_packet,
+                next_ts as i64,
+            )
+            .unwrap();
+        writers.close_all((next_ts + 1_000) as i64).unwrap();
+    });
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn startup_recovers_unfinalized_segments_for_quiet_streams() {
+    let root = temp_dir("startup-recovery");
+    const T0: u64 = 1_795_467_540_000_000_000;
+    let meta = EnvelopeMeta {
+        feed_id: "EXT_QUIET.MONUSDC.default".to_owned(),
+        exchange: "EXT_QUIET".to_owned(),
+        instrument: InstrumentId::from("EXT_QUIET.MONUSDC"),
+        channel: "default".to_owned(),
+        market_type: None,
+        publisher_sequence: Some(0),
+        publisher_session_id: Some("sess-1".to_owned()),
+        event_ts_ns: Some(T0),
+        received_ts_ns: Some(T0),
+        normalized_ts_ns: Some(T0),
+        published_ts_ns: Some(T0),
+    };
+    let packet = MarketDataPacket::scalar_update(ScalarUpdate::new(
+        T0,
+        "EXT_QUIET.MONUSDC",
+        "alpha",
+        Some(42.0),
+    ));
+
+    crate::test_env::with_env(&[("MARKET_DATA_SEGMENT_SPOOL", Some("none"))], || {
+        // Write a row, flush it to disk, then rename back to an unfinalized
+        // `<start_ns>.avro` filename to simulate a crash after flushing a block.
+        let day_dir = root.join("external/ext_quiet/monusdc/default/2026/11/23");
+        {
+            let mut writers = EnvelopeArchiveWriters::new(
+                root.join("external"),
+                Some(Duration::from_secs(60)),
+                AvroCodecChoice::Null,
+            );
+            writers.write_packet(&meta, &packet, T0 as i64).unwrap();
+            writers.close_all((T0 + 1_000) as i64).unwrap();
+        }
+        let finalized = fs::read_dir(&day_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("avro"))
+            .expect("finalized avro file");
+        let unfinalized = day_dir.join(format!("{T0}.avro"));
+        fs::rename(&finalized, &unfinalized).unwrap();
+        assert!(unfinalized.exists());
+
+        // Restarting EnvelopeArchiveWriters recovers the leftover file immediately without new traffic.
+        let _restarted = EnvelopeArchiveWriters::new(
+            root.join("external"),
+            Some(Duration::from_secs(60)),
+            AvroCodecChoice::Null,
+        );
+        assert!(!unfinalized.exists());
+        let packets = GenericHistoricalSource
+            .load_packets(
+                &root,
+                &InstrumentId::from("EXT_QUIET.MONUSDC"),
+                None,
+                T0,
+                T0 + 1_000,
+                false,
+                None,
+                #[cfg(feature = "profiling")]
+                None,
+            )
+            .unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].timestamp(), T0);
+    });
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn replay_preserves_distinct_update_timestamps_and_filters_without_truncating() {
+    let root = temp_dir("distinct-ts-and-window");
+    const START: u64 = 1_795_467_540_000_000_000;
+    const END: u64 = START + 10_000_000_000;
+    let instrument = InstrumentId::from("EXT_SKEW.MONUSDC");
+    let make_meta = |seq: u64, recv_ts: u64| EnvelopeMeta {
+        feed_id: "EXT_SKEW.MONUSDC.default".to_owned(),
+        exchange: "EXT_SKEW".to_owned(),
+        instrument: instrument.clone(),
+        channel: "default".to_owned(),
+        market_type: None,
+        publisher_sequence: Some(seq),
+        publisher_session_id: Some("sess-1".to_owned()),
+        event_ts_ns: Some(recv_ts),
+        received_ts_ns: Some(recv_ts),
+        normalized_ts_ns: Some(recv_ts),
+        published_ts_ns: Some(recv_ts),
+    };
+
+    crate::test_env::with_env(&[("MARKET_DATA_SEGMENT_SPOOL", Some("none"))], || {
+        let mut writers = EnvelopeArchiveWriters::new(
+            root.join("external"),
+            Some(Duration::from_secs(60)),
+            AvroCodecChoice::Null,
+        );
+        // Row 1: received inside [START, END), but embedded update timestamp >= END (clock skew).
+        let skewed_packet = MarketDataPacket::scalar_update(ScalarUpdate::new(
+            END + 5_000,
+            instrument.as_str(),
+            "alpha",
+            Some(1.0),
+        ));
+        writers
+            .write_packet(&make_meta(0, START + 1_000), &skewed_packet, (START + 1_000) as i64)
+            .unwrap();
+        // Row 2: subsequent in-window row with distinct embedded timestamp < received_ts_ns.
+        let in_window_ts = START + 2_000;
+        let in_window_packet = MarketDataPacket::scalar_update(ScalarUpdate::new(
+            in_window_ts,
+            instrument.as_str(),
+            "alpha",
+            Some(2.0),
+        ));
+        writers
+            .write_packet(
+                &make_meta(1, START + 3_000),
+                &in_window_packet,
+                (START + 3_000) as i64,
+            )
+            .unwrap();
+        writers.close_all((END + 10_000) as i64).unwrap();
+
+        let packets = GenericHistoricalSource
+            .load_packets(
+                &root,
+                &instrument,
+                None,
+                START,
+                END,
+                false,
+                None,
+                #[cfg(feature = "profiling")]
+                None,
+            )
+            .unwrap();
+        // Row 1 is filtered out (not emitted, and does NOT truncate Row 2), and Row 2 preserves its own timestamp.
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].timestamp(), in_window_ts);
+    });
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn resolve_partition_dir_rejects_ambiguous_multi_channel_without_default() {
+    let root = temp_dir("ambiguous-channels");
+    let inst_dir = root.join("external/ext_multi/monusdc");
+    fs::create_dir_all(inst_dir.join("alpha")).unwrap();
+    fs::create_dir_all(inst_dir.join("beta")).unwrap();
+    let instrument = InstrumentId::from("EXT_MULTI.MONUSDC");
+
+    let err = resolve_partition_dir(&root, &instrument, None).unwrap_err();
+    assert!(format!("{err:#}").contains("multiple channels"));
+    assert_eq!(
+        resolve_partition_dir(&root, &instrument, Some("beta")).unwrap(),
+        inst_dir.join("beta")
+    );
     let _ = fs::remove_dir_all(&root);
 }

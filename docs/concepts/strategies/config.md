@@ -182,6 +182,24 @@ Strategy(
 )
 ```
 
+### `archive_source` and `archive_channel`
+
+When replaying feeds archived by `envelope_archiver` under
+`MARKET_DATA_ROOT/external/`, `feed_settings` can also select which historical
+archive a feed reads from:
+
+- `archive_source`: `"native"` (built-in venue archive only) or `"external"`
+  (canonical live-envelope archive under `MARKET_DATA_ROOT/external/`). Omit to
+  use the default routing (`EXT*` instruments resolve from `external/`, built-in
+  venues from their native archives).
+- `archive_channel`: lowercase channel directory (`[a-z0-9_-]`, for example
+  `"bbo"`) inside `MARKET_DATA_ROOT/external/<exchange>/<symbol>/<channel>/`.
+  Valid only when `archive_source` is `"external"` (or omitted, which implies
+  `"external"`).
+
+See [External Feeds & Archiving](../../operations/external-feeds.md) for the
+full external ingest, archiving, and replay workflow.
+
 ## Trading hours
 
 `trading_hours` confines order placement to a daily window of local

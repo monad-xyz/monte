@@ -306,18 +306,34 @@ fn flat_book_delta(book: monte_feed::BookUpdate) -> LiveMarketDataUpdate {
 pub fn flat_live_updates_from_market_data_updates(
     updates: Vec<MarketDataUpdate>,
 ) -> Vec<LiveMarketDataUpdate> {
+    flat_live_updates_for_timestamp(updates, None)
+}
+
+/// Like [`flat_live_updates_from_market_data_updates`], but when
+/// `envelope_timestamp_ns` is `Some(ts)`, only flattens updates whose
+/// `header.timestamp_ns == ts`. Updates carrying a distinct timestamp are kept
+/// as lossless [`LiveMarketDataUpdate::Update`] so replay reproduces their
+/// original timestamp and never mixes timestamps inside a single row.
+pub fn flat_live_updates_for_timestamp(
+    updates: Vec<MarketDataUpdate>,
+    envelope_timestamp_ns: Option<monte_core::Timestamp>,
+) -> Vec<LiveMarketDataUpdate> {
     use monte_engine::{
         GenericSourceEventType, LevelUpdate, MarketDataUpdatePayload, PublicTradeUpdate,
         SnapshotUpdate, SourceEventType,
     };
     let mut out = Vec::with_capacity(updates.len());
     for update in updates {
+        let timestamp_matches = envelope_timestamp_ns
+            .is_none_or(|expected| update.header.timestamp_ns == expected);
         match update.payload {
             MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(snapshot))
-                if header_is_plain(
-                    &update.header,
-                    SourceEventType::Generic(GenericSourceEventType::BookSnapshot),
-                ) && snapshot.instrument == update.header.instrument
+                if timestamp_matches
+                    && header_is_plain(
+                        &update.header,
+                        SourceEventType::Generic(GenericSourceEventType::BookSnapshot),
+                    )
+                    && snapshot.instrument == update.header.instrument
                     && snapshot.timestamp == update.header.timestamp_ns
                     && snapshot.curves.is_none()
                     && snapshot.bids.iter().all(|l| l.orders().is_empty())
@@ -343,10 +359,12 @@ pub fn flat_live_updates_from_market_data_updates(
                 });
             }
             MarketDataUpdatePayload::Level(LevelUpdate::BookUpdate(book))
-                if header_is_plain(
-                    &update.header,
-                    SourceEventType::Generic(GenericSourceEventType::LevelUpdate),
-                ) && book.timestamp == update.header.timestamp_ns
+                if timestamp_matches
+                    && header_is_plain(
+                        &update.header,
+                        SourceEventType::Generic(GenericSourceEventType::LevelUpdate),
+                    )
+                    && book.timestamp == update.header.timestamp_ns
                     && book.blockchain_attrs.is_none()
                     && book.curve.is_none() =>
             {
@@ -356,10 +374,12 @@ pub fn flat_live_updates_from_market_data_updates(
                 out.push(flat_book_delta(book));
             }
             MarketDataUpdatePayload::Level(LevelUpdate::MultiLevelBookUpdate(multi))
-                if header_is_plain(
-                    &update.header,
-                    SourceEventType::Generic(GenericSourceEventType::LevelUpdate),
-                ) && multi.timestamp == update.header.timestamp_ns
+                if timestamp_matches
+                    && header_is_plain(
+                        &update.header,
+                        SourceEventType::Generic(GenericSourceEventType::LevelUpdate),
+                    )
+                    && multi.timestamp == update.header.timestamp_ns
                     && !multi.updates.is_empty()
                     && multi
                         .updates
@@ -372,10 +392,12 @@ pub fn flat_live_updates_from_market_data_updates(
                 out.extend(multi.updates.into_iter().map(flat_book_delta));
             }
             MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(trade))
-                if header_is_plain(
-                    &update.header,
-                    SourceEventType::Generic(GenericSourceEventType::PublicTrade),
-                ) && trade.timestamp == update.header.timestamp_ns =>
+                if timestamp_matches
+                    && header_is_plain(
+                        &update.header,
+                        SourceEventType::Generic(GenericSourceEventType::PublicTrade),
+                    )
+                    && trade.timestamp == update.header.timestamp_ns =>
             {
                 out.push(LiveMarketDataUpdate::Trade {
                     side: LiveSide::from(trade.side),
@@ -385,10 +407,12 @@ pub fn flat_live_updates_from_market_data_updates(
                 });
             }
             MarketDataUpdatePayload::Scalar(scalar)
-                if header_is_plain(
-                    &update.header,
-                    SourceEventType::Generic(GenericSourceEventType::Scalar),
-                ) && scalar.instrument == update.header.instrument
+                if timestamp_matches
+                    && header_is_plain(
+                        &update.header,
+                        SourceEventType::Generic(GenericSourceEventType::Scalar),
+                    )
+                    && scalar.instrument == update.header.instrument
                     && scalar.timestamp == update.header.timestamp_ns =>
             {
                 let value = scalar.finite_value();

@@ -7,7 +7,7 @@ use super::recorded_markets::newest_definition_json;
 use super::segments::Segments;
 use crate::avro_files::{discover_avro_files, ensure_partition_covers_end};
 use crate::generic_archive::EXTERNAL_ARCHIVE_DIR;
-use crate::generic_archive::writer::sanitize_path_component;
+use crate::generic_archive::writer::{sanitize_channel_component, sanitize_path_component};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use monte_core::{InstrumentId, Timestamp};
 use monte_engine::{MarketDataPacket, MarketDataUpdate};
@@ -155,13 +155,10 @@ impl GenericHistoricalSource {
         let normalize_start = replay_profile_start(profile.as_deref());
         let mut packets = Vec::with_capacity(events.len());
         for row in events {
-            let packet_timestamp_ns = row.packet_timestamp_ns;
-            if !row.updates.is_empty() {
-                packets.push(MarketDataPacket::new(row.updates));
+            if row.packet_timestamp_ns < start_ns || row.packet_timestamp_ns >= end_ns {
+                continue;
             }
-            if packet_timestamp_ns >= end_ns {
-                break;
-            }
+            packets.push(MarketDataPacket::new(row.updates));
         }
         #[cfg(feature = "profiling")]
         if let (Some(profile), Some(normalize_start)) = (profile.as_deref_mut(), normalize_start) {
@@ -222,9 +219,7 @@ pub(crate) fn resolve_partition_dir(
         .ok_or_else(|| anyhow!("instrument must have exchange prefix: {instrument}"))?;
     let exchange_dir_name = sanitize_path_component(exchange, "exchange")?;
     let symbol_dir_name = sanitize_path_component(symbol, "instrument")?;
-    let requested_channel = channel
-        .map(|ch| sanitize_path_component(ch, "channel"))
-        .transpose()?;
+    let requested_channel = channel.map(sanitize_channel_component).transpose()?;
     let exchange_root = market_data_root
         .join(EXTERNAL_ARCHIVE_DIR)
         .join(&exchange_dir_name);

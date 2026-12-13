@@ -50,6 +50,7 @@ pub(crate) struct RotatingAvroWriter {
     spec: RotatingWriterSpec,
     segment_duration_ns: Option<i64>,
     current: Option<OpenAvroFile>,
+    last_finalized_end_ns: Option<i64>,
 }
 
 struct OpenAvroFile {
@@ -69,7 +70,16 @@ impl RotatingAvroWriter {
             spec,
             segment_duration_ns,
             current: None,
+            last_finalized_end_ns: None,
         }
+    }
+
+    pub(crate) fn has_open_segment(&self) -> bool {
+        self.current.is_some()
+    }
+
+    pub(crate) fn last_finalized_end_ns(&self) -> Option<i64> {
+        self.last_finalized_end_ns
     }
 
     /// Run the writer on its own thread, so appends never block the feed.
@@ -143,6 +153,10 @@ impl RotatingAvroWriter {
         drop(current.writer);
         let stop_ns = current.segment_end_ns.min(now_ns);
         finalize_avro_file_at(&current.path, current.segment_start_ns, stop_ns)?;
+        self.last_finalized_end_ns = Some(
+            self.last_finalized_end_ns
+                .map_or(stop_ns, |prev| prev.max(stop_ns)),
+        );
         Ok(())
     }
 
@@ -215,7 +229,17 @@ impl RotatingAvroWriter {
 /// comes first, and `finalize_market_data_files --unfinalized-only` can finish
 /// the job.
 fn recover_unfinalized_files(spec: &RotatingWriterSpec) {
-    let mut dirs = vec![spec.dataset_dir.join(&spec.market_dir)];
+    recover_unfinalized_files_under(
+        &spec.dataset_dir.join(&spec.market_dir),
+        spec.codec,
+        spec.label,
+    );
+}
+
+/// Walk `root` and finalize any unfinalized `<start_ns>.avro` segments left
+/// open by an earlier crashed run.
+pub(crate) fn recover_unfinalized_files_under(root: &Path, codec: Codec, label: &str) {
+    let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -228,20 +252,17 @@ fn recover_unfinalized_files(spec: &RotatingWriterSpec) {
             let Some(start_ns) = unfinalized_start_ns(&path) else {
                 continue;
             };
-            match recover_unfinalized_avro_file(&path, start_ns, spec.codec) {
+            match recover_unfinalized_avro_file(&path, start_ns, codec) {
                 Ok(Some(finalized)) => eprintln!(
-                    "{}: finalized {} left open by an earlier run",
-                    spec.label,
+                    "{label}: finalized {} left open by an earlier run",
                     finalized.display()
                 ),
                 Ok(None) => eprintln!(
-                    "{}: removed {}, left open by an earlier run with no readable rows",
-                    spec.label,
+                    "{label}: removed {}, left open by an earlier run with no readable rows",
                     path.display()
                 ),
                 Err(error) => eprintln!(
-                    "{}: could not recover {}: {error:#}",
-                    spec.label,
+                    "{label}: could not recover {}: {error:#}",
                     path.display()
                 ),
             }

@@ -14,7 +14,7 @@ pub(crate) mod continuation;
 mod databento;
 mod extended;
 mod gate;
-mod generic;
+pub(crate) mod generic;
 pub(crate) mod hellotrade;
 pub(crate) mod hyperliquid;
 mod kraken;

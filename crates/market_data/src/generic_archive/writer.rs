@@ -1,8 +1,11 @@
 use crate::live_consume::EnvelopeMeta;
 use crate::recorder_common::{AvroCodecChoice, optional_long_value, optional_value};
-use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
-use anyhow::{Context, Result, ensure};
+use crate::rotating_writer::{
+    RotatingAvroWriter, RotatingWriterSpec, recover_unfinalized_files_under,
+};
+use anyhow::{Context, Result, anyhow, ensure};
 use apache_avro::{Schema as AvroSchema, types::Value as AvroValue};
+use monte_core::Timestamp;
 use monte_engine::MarketDataPacket;
 use serde_json::json;
 use std::{
@@ -24,8 +27,17 @@ pub(crate) fn canonical_schema() -> &'static AvroSchema {
     &SCHEMA
 }
 
+/// Distinguishes per-message validation failures (which the archiver logs and
+/// skips so a single bad message cannot crash archival of healthy feeds) from
+/// fatal archive I/O or rotation errors (which fail fast).
+#[derive(Debug)]
+pub(crate) enum WritePacketError {
+    InvalidMessage(anyhow::Error),
+    ArchiveIo(anyhow::Error),
+}
+
 /// Sanitize a single directory component for the `external/` archive layout.
-/// Refuses empty strings and dot-traversal components.
+/// Refuses empty strings and any leading-dot name (`.` / `..` / `.writer.lock` / `.hidden`).
 pub(crate) fn sanitize_path_component(raw: &str, label: &str) -> Result<String> {
     let sanitized: String = raw
         .trim()
@@ -41,8 +53,31 @@ pub(crate) fn sanitize_path_component(raw: &str, label: &str) -> Result<String> 
         .trim_matches('_')
         .to_owned();
     ensure!(
-        !sanitized.is_empty() && sanitized != "." && sanitized != "..",
+        !sanitized.is_empty() && !sanitized.starts_with('.'),
         "invalid {label} path component: {raw:?}"
+    );
+    Ok(sanitized)
+}
+
+/// Sanitize a channel directory component to `[a-z0-9_-]` so archived channel
+/// names always match `feed_settings.<instrument>.archive_channel` validation.
+pub(crate) fn sanitize_channel_component(raw: &str) -> Result<String> {
+    let sanitized: String = raw
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
+                ch.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('_')
+        .to_owned();
+    ensure!(
+        !sanitized.is_empty(),
+        "invalid channel path component: {raw:?}"
     );
     Ok(sanitized)
 }
@@ -136,6 +171,7 @@ impl EnvelopeArchiveWriters {
         segment_duration: Option<Duration>,
         codec: AvroCodecChoice,
     ) -> Self {
+        recover_unfinalized_files_under(&archive_dir, codec.codec(), "EnvelopeArchiver");
         Self {
             archive_dir,
             segment_duration,
@@ -183,31 +219,53 @@ impl EnvelopeArchiveWriters {
         meta: &EnvelopeMeta,
         packet: &MarketDataPacket,
         wall_now_ns: i64,
-    ) -> Result<()> {
-        let (exchange_upper, _, partition) = partition_for_meta(meta)?;
+    ) -> std::result::Result<(), WritePacketError> {
+        let (exchange_upper, _, partition) =
+            partition_for_meta(meta).map_err(WritePacketError::InvalidMessage)?;
         self.check_sequence(&partition, meta);
         let received_timestamp_ns = i64::try_from(
             meta.received_ts_ns.unwrap_or_else(|| packet.timestamp()),
         )
-        .context("receivedTimestampNs exceeds i64")?;
+        .context("receivedTimestampNs exceeds i64")
+        .map_err(WritePacketError::InvalidMessage)?;
         let event_timestamp_ns =
             i64::try_from(meta.event_ts_ns.unwrap_or_else(|| packet.timestamp()))
-                .context("eventTimestampNs exceeds i64")?;
+                .context("eventTimestampNs exceeds i64")
+                .map_err(WritePacketError::InvalidMessage)?;
         let normalized_timestamp_ns = meta
             .normalized_ts_ns
             .map(i64::try_from)
             .transpose()
-            .context("normalizedTimestampNs exceeds i64")?;
+            .context("normalizedTimestampNs exceeds i64")
+            .map_err(WritePacketError::InvalidMessage)?;
         let publisher_sequence = meta
             .publisher_sequence
             .map(i64::try_from)
             .transpose()
-            .context("publisherSequence exceeds i64")?;
-        let wire_updates = crate::live_publish::flat_live_updates_from_market_data_updates(
+            .context("publisherSequence exceeds i64")
+            .map_err(WritePacketError::InvalidMessage)?;
+        if let Some(existing) = self.streams.get(&partition)
+            && !existing.writer.has_open_segment()
+            && existing
+                .writer
+                .last_finalized_end_ns()
+                .is_some_and(|closed_end| received_timestamp_ns < closed_end)
+        {
+            return Err(WritePacketError::InvalidMessage(anyhow!(
+                "late packet for {}/{} has receivedTimestampNs {} before finalized segment cutoff {}",
+                meta.instrument,
+                partition.channel_dir,
+                received_timestamp_ns,
+                existing.writer.last_finalized_end_ns().unwrap_or_default()
+            )));
+        }
+        let wire_updates = crate::live_publish::flat_live_updates_for_timestamp(
             packet.updates().to_vec(),
+            Some(received_timestamp_ns as Timestamp),
         );
         let updates_json = crate::live_publish::encode_live_updates(&wire_updates)
-            .context("failed to serialize canonical LiveMarketDataUpdate array")?;
+            .context("failed to serialize canonical LiveMarketDataUpdate array")
+            .map_err(WritePacketError::InvalidMessage)?;
 
         let row = AvroValue::Record(vec![
             (
@@ -286,7 +344,10 @@ impl EnvelopeArchiveWriters {
             }
         });
 
-        stream.writer.append(received_timestamp_ns, row)?;
+        stream
+            .writer
+            .append(received_timestamp_ns, row)
+            .map_err(WritePacketError::ArchiveIo)?;
         stream.last_row_ts_ns = stream.last_row_ts_ns.max(received_timestamp_ns);
         stream.last_wall_ns = wall_now_ns;
         Ok(())
@@ -322,7 +383,7 @@ fn partition_for_meta(meta: &EnvelopeMeta) -> Result<(String, String, PartitionI
     let partition = PartitionId {
         exchange_dir: sanitize_path_component(&exchange_upper, "exchange")?,
         instrument_dir: sanitize_path_component(&symbol_upper, "instrument")?,
-        channel_dir: sanitize_path_component(&meta.channel, "channel")?,
+        channel_dir: sanitize_channel_component(&meta.channel)?,
     };
     Ok((exchange_upper, symbol_upper, partition))
 }
