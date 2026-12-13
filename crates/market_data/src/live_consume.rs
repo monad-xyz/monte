@@ -480,8 +480,8 @@ impl NatsClient {
         header: MsgHeader,
         allow_idle_timeout: bool,
     ) -> Result<NatsMessage> {
-        if allow_idle_timeout && self.reader.buffer().len() < header.size.saturating_add(2) {
-            self.set_read_timeout(Some(self.payload_read_timeout))?;
+        if self.reader.buffer().len() < header.size.saturating_add(2) {
+            self.set_read_timeout(allow_idle_timeout.then_some(self.payload_read_timeout))?;
         }
         let mut payload = vec![0_u8; header.size];
         self.reader
