@@ -769,9 +769,19 @@ impl MarketDataEngine {
         // this process received its packet.
         let now_ns = self.live_now_ns.unwrap_or_else(|| update.timestamp());
         let mut now_notifications = self.signal_graph.set_now_ns(now_ns);
-        // The `now_ns` change leads the update's notifications.
+        let mut market_data_notifications = if self
+            .signal_graph
+            .has_market_data_update_subscribers(&update.header.instrument)
+        {
+            self.signal_graph.on_market_data_update(&update)
+        } else {
+            Vec::new()
+        };
+        // The `now_ns` change and direct `on_market_data_update` callbacks lead
+        // the normalized `Feed` callbacks.
         if let CycleSink::Notifications(all) = out {
             append_notifications(all, std::mem::take(&mut now_notifications));
+            append_notifications(all, std::mem::take(&mut market_data_notifications));
         }
         let first_cycle = match out {
             CycleSink::Cycles { cycles, .. } => cycles.len(),
@@ -853,12 +863,14 @@ impl MarketDataEngine {
             }
             MarketDataUpdatePayload::OrderLifecycle(update) => match update {},
         }
-        if !now_notifications.is_empty() {
-            // Every update yields a cycle; the `now_ns` change leads the first.
+        if !now_notifications.is_empty() || !market_data_notifications.is_empty() {
+            // Every update yields a cycle; `now_ns` and direct
+            // `on_market_data_update` notifications lead the first cycle.
             let first = match out {
                 CycleSink::Cycles { cycles, .. } => &mut cycles[first_cycle],
                 CycleSink::Notifications(_) => unreachable!("already led the notifications"),
             };
+            now_notifications.extend(market_data_notifications);
             first
                 .signal_notifications_mut()
                 .splice(0..0, now_notifications);
@@ -2027,3 +2039,204 @@ mod packet_signal_notifications_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod market_data_update_dispatch_tests {
+    use super::*;
+    use monte_config::SignalConfig;
+    use monte_core::{InstrumentId, Side, SignalId};
+    use monte_feed::{MarketDataUpdatePayload, PublicTradeUpdate, TradeUpdate};
+    use monte_signals::{
+        Dependency, Signal, SignalContext, SignalRegistry, SignalUpdate, SignalValue,
+    };
+    use std::cell::RefCell;
+
+    thread_local! {
+        static CALL_LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    const INST: &str = "BINANCE.MONUSDT";
+
+    struct RawTradeSignal {
+        id: SignalId,
+        deps: Vec<SignalId>,
+        dep: Option<Dependency>,
+        subs: Vec<InstrumentId>,
+        value: f64,
+    }
+
+    impl Signal for RawTradeSignal {
+        fn id(&self) -> &SignalId {
+            &self.id
+        }
+
+        fn dependencies(&self) -> &[SignalId] {
+            &self.deps
+        }
+
+        fn market_data_update_subscriptions(&self) -> &[InstrumentId] {
+            &self.subs
+        }
+
+        fn resolve_dependencies(&mut self, ctx: &SignalContext) {
+            if let Some(dep_id) = self.deps.first() {
+                let mut dep = Dependency::new(dep_id.clone());
+                dep.resolve(ctx);
+                self.dep = Some(dep);
+            }
+        }
+
+        fn on_market_data_update(
+            &mut self,
+            ctx: &SignalContext,
+            event: &MarketDataUpdate,
+        ) -> SignalUpdate {
+            let MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(t)) =
+                &event.payload
+            else {
+                return SignalUpdate::none();
+            };
+            let upstream = self
+                .dep
+                .as_ref()
+                .and_then(|d| ctx.valid_number(d))
+                .unwrap_or(0.0);
+            self.value = upstream + t.size;
+            CALL_LOG.with(|log| {
+                log.borrow_mut()
+                    .push(format!("{}:raw={}", self.id.as_str(), self.value));
+            });
+            SignalUpdate {
+                value_dirty: true,
+                validity_changed: false,
+            }
+        }
+
+        fn value(&self) -> SignalValue {
+            SignalValue::Number(self.value)
+        }
+
+        fn is_valid(&self) -> bool {
+            true
+        }
+    }
+
+    struct NormalizedTradeSignal {
+        id: SignalId,
+        subs: Vec<InstrumentId>,
+        value: f64,
+    }
+
+    impl Signal for NormalizedTradeSignal {
+        fn id(&self) -> &SignalId {
+            &self.id
+        }
+
+        fn dependencies(&self) -> &[SignalId] {
+            &[]
+        }
+
+        fn trade_update_subscriptions(&self) -> &[InstrumentId] {
+            &self.subs
+        }
+
+        fn on_trade_update(
+            &mut self,
+            _ctx: &SignalContext,
+            event: &FeedTradeUpdate,
+        ) -> SignalUpdate {
+            self.value = event.update.size;
+            CALL_LOG.with(|log| {
+                log.borrow_mut()
+                    .push(format!("{}:feed={}", self.id.as_str(), self.value));
+            });
+            SignalUpdate {
+                value_dirty: true,
+                validity_changed: false,
+            }
+        }
+
+        fn value(&self) -> SignalValue {
+            SignalValue::Number(self.value)
+        }
+
+        fn is_valid(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn raw_market_data_update_runs_in_topological_order_before_feed() {
+        CALL_LOG.with(|log| log.borrow_mut().clear());
+        let inst = InstrumentId::from(INST);
+        let mut registry = SignalRegistry::new();
+
+        registry.register("RawA", |cfg| {
+            Ok(Box::new(RawTradeSignal {
+                id: cfg.id.clone().unwrap(),
+                deps: Vec::new(),
+                dep: None,
+                subs: vec![InstrumentId::from(INST)],
+                value: 0.0,
+            }))
+        });
+        registry.register("RawB", |cfg| {
+            Ok(Box::new(RawTradeSignal {
+                id: cfg.id.clone().unwrap(),
+                deps: vec![SignalId::from("raw_a")],
+                dep: None,
+                subs: vec![InstrumentId::from(INST)],
+                value: 0.0,
+            }))
+        });
+        registry.register("FeedTrade", |cfg| {
+            Ok(Box::new(NormalizedTradeSignal {
+                id: cfg.id.clone().unwrap(),
+                subs: vec![InstrumentId::from(INST)],
+                value: 0.0,
+            }))
+        });
+
+        // Deliberately register RawB before RawA to verify topological sort.
+        let configs = vec![
+            SignalConfig {
+                id: Some(SignalId::from("raw_b")),
+                signal_type: Some("RawB".to_owned()),
+                params: Default::default(),
+            },
+            SignalConfig {
+                id: Some(SignalId::from("feed_trade")),
+                signal_type: Some("FeedTrade".to_owned()),
+                params: Default::default(),
+            },
+            SignalConfig {
+                id: Some(SignalId::from("raw_a")),
+                signal_type: Some("RawA".to_owned()),
+                params: Default::default(),
+            },
+        ];
+        let graph = SignalGraph::from_configs(&configs, &registry).expect("graph");
+        let mut engine = MarketDataEngine::new(graph, [inst.clone()]);
+
+        let update = MarketDataUpdate::trade_update(
+            inst,
+            TradeUpdate::new(1_000, Side::Buy, 0.01, 5.0),
+        );
+        let cycles = engine.on_packet(MarketDataPacket::new(vec![update]));
+
+        // 1. RawA runs before RawB (topological order), and RawB sees RawA's updated value (5 + 5 = 10).
+        // 2. Both run before Feed's normalized on_trade_update.
+        CALL_LOG.with(|log| {
+            assert_eq!(
+                *log.borrow(),
+                vec!["raw_a:raw=5", "raw_b:raw=10", "feed_trade:feed=5"]
+            );
+        });
+        let notif_ids: Vec<&str> = cycles
+            .iter()
+            .flat_map(|c| c.signal_notifications().iter().map(|n| n.id.as_str()))
+            .collect();
+        assert_eq!(notif_ids, vec!["raw_a", "raw_b", "feed_trade"]);
+    }
+}
+

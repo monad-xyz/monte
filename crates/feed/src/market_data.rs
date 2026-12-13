@@ -4,7 +4,7 @@ pub use crate::aftermath_perps::{
 };
 pub use crate::source_exchange::SourceExchange;
 use monte_core::{InstrumentId, Side, Timestamp};
-use monte_feed::{
+use crate::{
     BookCurves, BookUpdate, CrossingEvidence, FeedBookLevel, MultiLevelBookUpdate, OrderBookUpdate,
     TradeUpdate,
 };

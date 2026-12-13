@@ -16,11 +16,14 @@ use monte_config::{SignalConfig, ValidationRegistry};
 use monte_core::{InstrumentId, SignalId};
 use monte_feed::{
     Feed, FeedBookUpdate, FeedMultiLevelBookUpdate, FeedSubscriptions, FeedTradeUpdate,
+    MarketDataUpdate,
 };
 use pending::PendingSignals;
+use rustc_hash::FxHashMap;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 #[cfg(feature = "profiling")]
 use std::time::Instant;
 
@@ -75,6 +78,12 @@ pub trait Signal {
         &[]
     }
 
+    /// Instruments whose raw, venue-specific [`MarketDataUpdate`]s this signal
+    /// subscribes to directly (bypassing `Feed` normalization).
+    fn market_data_update_subscriptions(&self) -> &[InstrumentId] {
+        &[]
+    }
+
     fn after_packet_subscribed(&self) -> bool {
         false
     }
@@ -126,6 +135,16 @@ pub trait Signal {
     }
 
     fn on_trade_update(&mut self, _ctx: &SignalContext, _event: &FeedTradeUpdate) -> SignalUpdate {
+        SignalUpdate::none()
+    }
+
+    /// Invoked when a raw [`MarketDataUpdate`] arrives for an instrument in
+    /// [`Self::market_data_update_subscriptions`], before `Feed` applies it.
+    fn on_market_data_update(
+        &mut self,
+        _ctx: &SignalContext,
+        _event: &MarketDataUpdate,
+    ) -> SignalUpdate {
         SignalUpdate::none()
     }
 
@@ -264,6 +283,9 @@ pub struct SignalGraph {
     now_subscribers: Vec<usize>,
     own_resting_order_subscribers: Vec<usize>,
     feed_subscriptions: BTreeMap<InstrumentId, FeedSubscriptions>,
+    /// Pre-sorted (topological order) per-instrument subscribers for direct
+    /// [`MarketDataUpdate`] callbacks, built once at startup.
+    market_data_update_subscribers: FxHashMap<InstrumentId, Arc<[SignalId]>>,
     /// The sets every propagation schedules into, kept between events so it
     /// does not allocate them again; see `take_pending`.
     value_pending: PendingSignals,
@@ -324,6 +346,8 @@ impl SignalGraph {
         let own_resting_order_subscribers =
             Self::build_own_resting_order_subscribers(&signals, &order);
         let feed_subscriptions = Self::build_feed_subscriptions(&signals, &order);
+        let market_data_update_subscribers =
+            Self::build_market_data_update_subscribers(&signals, &order);
         let context = Self::build_context(&signals, &order, &signal_indices);
         let mut signals = Self::build_ordered_signals(signals, &order);
         for signal in &mut signals {
@@ -341,6 +365,7 @@ impl SignalGraph {
             now_subscribers,
             own_resting_order_subscribers,
             feed_subscriptions,
+            market_data_update_subscribers,
             value_pending: PendingSignals::default(),
             validity_pending: PendingSignals::default(),
             #[cfg(feature = "profiling")]
@@ -447,6 +472,35 @@ impl SignalGraph {
         let notifications =
             self.process_event_for(subscribers, SignalEventKind::Trade, |signal, ctx| {
                 signal.on_trade_update(ctx, event)
+            });
+        #[cfg(feature = "profiling")]
+        if let Some(start) = start {
+            self.profile.record_trade_update(start.elapsed());
+        }
+        notifications
+    }
+
+    pub fn has_market_data_update_subscribers(&self, instrument: &InstrumentId) -> bool {
+        !self.market_data_update_subscribers.is_empty()
+            && self.market_data_update_subscribers.contains_key(instrument)
+    }
+
+    pub fn on_market_data_update(
+        &mut self,
+        event: &MarketDataUpdate,
+    ) -> Vec<SignalNotification> {
+        let Some(subscribers) = self
+            .market_data_update_subscribers
+            .get(&event.header.instrument)
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        #[cfg(feature = "profiling")]
+        let start = self.profile.enabled().then(Instant::now);
+        let notifications =
+            self.process_event_for(&subscribers, SignalEventKind::Trade, |signal, ctx| {
+                signal.on_market_data_update(ctx, event)
             });
         #[cfg(feature = "profiling")]
         if let Some(start) = start {
@@ -1140,6 +1194,26 @@ impl SignalGraph {
             }
         }
         subscriptions
+    }
+
+    fn build_market_data_update_subscribers(
+        signals: &BTreeMap<SignalId, Box<dyn Signal>>,
+        order: &[SignalId],
+    ) -> FxHashMap<InstrumentId, Arc<[SignalId]>> {
+        let mut grouped: FxHashMap<InstrumentId, Vec<SignalId>> = FxHashMap::default();
+        for id in order {
+            let signal = signals.get(id).expect("topological id exists");
+            for instrument in signal.market_data_update_subscriptions() {
+                let entry = grouped.entry(instrument.clone()).or_default();
+                if !entry.contains(id) {
+                    entry.push(id.clone());
+                }
+            }
+        }
+        grouped
+            .into_iter()
+            .map(|(instrument, ids)| (instrument, Arc::<[SignalId]>::from(ids)))
+            .collect()
     }
 
     fn record_update(

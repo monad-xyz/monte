@@ -8,13 +8,20 @@ use std::fmt;
 use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 
+pub mod aftermath_perps;
 mod book_orders;
 mod curve;
+mod decimal_string;
 mod level_batch;
+pub mod market_data;
 mod side_levels;
+mod source_exchange;
 mod stale_orders;
+pub use aftermath_perps::*;
 pub use book_orders::BookOrders;
 pub use curve::{BookCurves, CurveRange, CurveTable, LevelCurve};
+pub use market_data::*;
+pub use source_exchange::SourceExchange;
 pub use stale_orders::{OrderKeyedBook, remove_orders_crossed_by};
 
 use level_batch::ListedOrder;
