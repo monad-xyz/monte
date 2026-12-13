@@ -223,9 +223,10 @@ impl<V: LiveVenue> LiveRuntime<V> {
                 return Ok(Some(cycles));
             };
             // Deliberate, validated full-book replacement after discarded
-            // deltas. Restart sequence tracking here rather than releasing on
-            // a timer.
+            // deltas. Restart sequence tracking and the packet watermark here
+            // rather than releasing on a timer or dropping the resync snapshot.
             self.feed_sequences.feeds.remove(instrument);
+            self.feed_silence.reset_packet_watermark(instrument);
             if update.is_recorder_book_snapshot() {
                 self.feed_sequences.reseeding.insert(instrument.clone());
             }

@@ -184,11 +184,14 @@ Example `runtime.json` combining three common `feed_overrides` patterns:
   `max_feed_silence_seconds` remain supported).
 
 **Out-of-order off-chain packet guard:** within a publisher session on an
-off-chain feed, `monte_bot` drops packets whose timestamp is strictly older than
-the highest packet timestamp already seen in that session before mutating the
-book (logging a power-of-two rate-limited warning). Synthetic 1-minute recorder
-book images and distinct updates sharing the latest timestamp remain preserved,
-and a new `publisher_session_id` resets the session watermark. See
+already-seeded off-chain feed, `monte_bot` drops non-empty, non-recorder
+`BookSnapshot` packets (such as full-book/BBO replacement quotes) whose
+timestamp is strictly older than the highest packet timestamp already seen in
+that session before mutating the book (logging a power-of-two rate-limited
+warning). Incremental book updates, trades, empty `BookSnapshot` unseed
+markers, synthetic 1-minute recorder book images, snapshots on unseeded feeds,
+and distinct updates sharing the latest timestamp remain preserved, and a new
+`publisher_session_id` resets the session watermark. See
 [Per-Feed Overrides And Custom Feeds](../operations/live-strategies.md#per-feed-overrides-and-custom-feeds)
 for subject-resolution rules and validation commands.
 

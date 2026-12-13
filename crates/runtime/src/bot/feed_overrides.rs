@@ -605,6 +605,29 @@ mod tests {
                 silence.should_drop_out_of_order(&older_delta, true).is_none(),
                 "incremental BookUpdate deltas must never be dropped out-of-order"
             );
+
+            let older_empty_snap = MarketDataPacket::single(
+                monte_engine::MarketDataUpdate::book_snapshot(BookSnapshot::new(
+                    old_ts,
+                    binance.clone(),
+                    Vec::<FeedBookLevel>::new(),
+                    Vec::<FeedBookLevel>::new(),
+                )),
+            );
+            assert!(
+                silence
+                    .should_drop_out_of_order(&older_empty_snap, true)
+                    .is_none(),
+                "empty BookSnapshot unseed markers must never be dropped"
+            );
+
+            silence.reset_packet_watermark(&binance);
+            assert!(
+                silence
+                    .should_drop_out_of_order(&older_plain_snap, true)
+                    .is_none(),
+                "reset_packet_watermark allows validated backlog-recovery resync snapshot"
+            );
         }
         drop(live_runtime);
         let _ = fs::remove_dir_all(&live_dir);

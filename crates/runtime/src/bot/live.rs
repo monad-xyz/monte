@@ -924,14 +924,16 @@ impl<V: LiveVenue> LiveRuntime<V> {
         // The packet's `now_ns`, cycles, feed checks and logs all read this
         // one time, not the recorder's clock the packet carries.
         let now = self.runner.engine.market_data.set_live_now_ns(received_ns);
-        let feed_is_valid = self
+        let feed_is_seeded = self
             .runner
             .engine
             .market_data
-            .feed_is_valid(packet.instrument());
+            .feeds
+            .get(packet.instrument())
+            .is_some_and(monte_feed::Feed::is_valid);
         if let Some(log_msg) = self
             .feed_silence
-            .should_drop_out_of_order(&packet, feed_is_valid)
+            .should_drop_out_of_order(&packet, feed_is_seeded)
         {
             if let Some(message) = log_msg {
                 eprintln!("live {message}");

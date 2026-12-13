@@ -127,18 +127,29 @@ impl FeedSilence {
             .is_none_or(|feed| feed.last_packet_order == PacketTimeOrder::New)
     }
 
-    /// Drop strictly older off-chain full-book replacement snapshots (such as
-    /// BBO quotes) on already-seeded feeds before they can overwrite the book
-    /// with stale quotes. Never drops incremental deltas (which would desync
-    /// the book) or snapshots for an unseeded feed (so periodic minute book
-    /// images can still seed the feed). Returns `Some(maybe_warning)` when
-    /// `packet` must be dropped, with a power-of-two rate-limited warning.
+    /// Clear the per-session packet timestamp watermark for `instrument` (used
+    /// when backlog recovery admits a validated resynchronization snapshot so
+    /// it is never dropped as out-of-order relative to earlier discarded deltas).
+    pub(super) fn reset_packet_watermark(&mut self, instrument: &InstrumentId) {
+        if let Some(feed) = self.feeds.get_mut(instrument) {
+            feed.last_packet_ts_ns = None;
+            feed.last_packet_order = PacketTimeOrder::New;
+        }
+    }
+
+    /// Drop strictly older off-chain non-empty full-book replacement snapshots
+    /// (such as BBO quotes) on already-seeded feeds before they can overwrite
+    /// the book with stale quotes. Never drops incremental deltas (which would
+    /// desync the book), empty BookSnapshot unseed markers, or snapshots for
+    /// an unseeded feed (so periodic minute book images can still seed the
+    /// feed). Returns `Some(maybe_warning)` when `packet` must be dropped,
+    /// with a power-of-two rate-limited warning.
     pub(super) fn should_drop_out_of_order(
         &mut self,
         packet: &MarketDataPacket,
-        feed_is_valid: bool,
+        feed_is_seeded: bool,
     ) -> Option<Option<String>> {
-        if !feed_is_valid {
+        if !feed_is_seeded {
             return None;
         }
         let instrument = packet.instrument();
@@ -149,12 +160,13 @@ impl FeedSilence {
             }
             feed.last_packet_ts_ns.unwrap_or_default()
         };
-        let is_non_recorder_snapshot = !packet.updates().is_empty()
-            && packet
-                .updates()
-                .iter()
-                .all(|u| u.as_book_snapshot().is_some() && !u.is_recorder_book_snapshot());
-        if !is_non_recorder_snapshot {
+        let is_non_empty_non_recorder_snapshot = !packet.updates().is_empty()
+            && packet.updates().iter().all(|u| {
+                u.as_book_snapshot()
+                    .is_some_and(|s| !s.bids.is_empty() || !s.asks.is_empty())
+                    && !u.is_recorder_book_snapshot()
+            });
+        if !is_non_empty_non_recorder_snapshot {
             return None;
         }
         let count = self
