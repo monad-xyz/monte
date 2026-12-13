@@ -5,6 +5,8 @@ Live-only incremental OBU level-book and trade feed for Gate spot and USDT-settl
 | | |
 | --- | --- |
 | **Products & IDs** | Spot (`GATE.BTCUSDT`) and USDT-settled linear perpetuals (`GATE.BTCUSDTP`) |
+| **Subscribed sources** | **Spot:** binary SBE `spot.obu` (`ob.<PAIR>.50`, 20 ms) + `spot.trades` on `wss://api.gateio.ws/ws/v4/ws/spot/sbe`<br>**Perp:** binary SBE `futures.obu` (`ob.<PAIR>.50`, 20 ms) + `futures.trades` on `wss://fx-ws.gateio.ws/v4/ws/usdt/sbe`<br>*(Not subscribed: `book_ticker`, `order_book_update`, or parallel JSON feeds)* |
+| **Arbitration** | **None** — single SBE WebSocket connection per category (no BBO-vs-depth, SBE-vs-JSON, or dual-connection arbitration) |
 | **Book** | Incremental OBU diffs (`ob.<PAIR>.50`, 50 levels/side at ~20 ms cadence, `U`/`u`-sequenced) plus 1-minute full book images; capped at `max_book_depth_bps` (200 bps default) |
 | **Trades vs. book** | **Mixed; book often leads in bursts** — local trade book-cleaning is **off** |
 | **Clock** | Replay on `receivedTimestampNs`; microsecond venue `t` / `createTimeUs` (or JSON `t_us` / `create_time_us`) in `timestampNs` and server send `time` (`time_us`) in `eventTimestampNs` (`supports_venue_time`: **no**) |
@@ -29,17 +31,27 @@ Live-only incremental OBU level-book and trade feed for Gate spot and USDT-settl
 - **Units:** spot sizes are in base units and need no metadata entry. Perpetual sizes are contracts: replay and live consumers scale them by the instrument's `instrument-metadata.json` multiplier (`quanto_multiplier`), and by nothing else. The recorder refuses to start if a perpetual's `quanto_multiplier` is missing from or differs from `instrument-metadata.json`.
 - **Market definitions:** each segment header carries `instrument`, `category`, `symbol`, `base`, `quote`, `tick_size`, `qty_step`, `contract_value` (`quanto_multiplier` on perpetuals), `min_size`, and `min_notional` under `market_definition`; see [Market Definitions](../../architecture/market-definitions.md).
 
+### Subscribed sources, transport, and arbitration
+
+| Category | Endpoint (default) | Book channel | Trade channel | Arbitration |
+| --- | --- | --- | --- | --- |
+| **Spot** (`GATE_CATEGORY=spot`) | `wss://api.gateio.ws/ws/v4/ws/spot/sbe` (binary SBE) | `spot.obu` (`ob.<PAIR>.50`, 20 ms) | `spot.trades` | None |
+| **Perp** (`GATE_CATEGORY=perp`) | `wss://fx-ws.gateio.ws/v4/ws/usdt/sbe` (binary SBE) | `futures.obu` (`ob.<PAIR>.50`, 20 ms) | `futures.trades` | None |
+
+- **No arbitration:** each recorder unit maintains a single SBE WebSocket connection for its category and consumes one book channel (`<prefix>.obu`) and one trade channel (`<prefix>.trades`). We do **not** arbitrate across `book_ticker` vs. OBU, SBE vs. JSON, or redundant WebSocket connections.
+- **Not subscribed:** `book_ticker` (BBO-only and +2.3 to +7.8 ms slower than `obu.50` in our benchmark) and `order_book_update` are not subscribed.
+- **Wire transport & JSON fallback:** control frames (`subscribe`, `unsubscribe`, `pong`, `error`) arrive as JSON text while market-data pushes arrive as binary SBE frames (`templateId = 3` for OBU, `templateId = 2` for trades). Overriding `GATE_SPOT_WS_URL` / `GATE_PERP_WS_URL` to Gate's JSON `?timeUnit=microsecond` endpoints remains supported as a fallback, but JSON is not run concurrently with SBE.
+
 ### Book
 
-- **Venue endpoints & channels:** binary SBE `spot.obu` / `spot.trades` on `wss://api.gateio.ws/ws/v4/ws/spot/sbe`, and `futures.obu` / `futures.trades` on `wss://fx-ws.gateio.ws/v4/ws/usdt/sbe`. Control frames (`subscribe`, `unsubscribe`, `pong`, `error`) arrive as JSON text while market-data pushes arrive as binary SBE frames; overriding the URL to a JSON `?timeUnit=microsecond` endpoint remains supported.
-- **OBU (`ob.<PAIR>.50`):** sends a full 50-level-per-side venue snapshot immediately on subscribe (`full: true`) followed by incremental updates at ~20 ms cadence (~50 msg/s) carrying `U` (first update ID) and `u` (last update ID). Gate explicitly sends zero-size updates for levels that leave the top 50.
+- **OBU (`ob.<PAIR>.50`):** sends a full 50-level-per-side venue snapshot immediately on subscribe (`full = 1` / `full: true`) followed by incremental updates at ~20 ms cadence (~50 msg/s) carrying `U` (`firstID`) and `u` (`lastID`). Gate explicitly sends zero-size updates for levels that leave the top 50.
 - **Minute book images:** the recorder maintains a local book per market and archives a full `Snapshot` row every minute (`timestampNs == receivedTimestampNs`, so `replay::venue_time` returns `None`) so replay can seed close to any start time.
 - **Engine depth cap:** replay and live strategies retain only levels within `max_book_depth_bps` of the midpoint (200 bps default); see [How Much Book The Engine Keeps](../../concepts/market-data.md#how-much-book-the-engine-keeps).
 
 ### Trades and book alignment
 
-- **Spot trades (`spot.trades`):** emits one trade object per frame with explicit `"buy"` / `"sell"` aggressor side and base-unit `amount`.
-- **Perpetual trades (`futures.trades`):** emits an array of trades per frame with signed contract `size` (positive = buyer-initiated, negative = seller-initiated); the recorder normalizes aggressor side from the sign and stores `abs(size)`.
+- **Spot trades (`spot.trades`):** emits one trade per frame with explicit aggressor side (SBE `Side` enum `0 = SELL` / `1 = BUY`, or JSON `"buy"` / `"sell"`) and base-unit `amount`.
+- **Perpetual trades (`futures.trades`):** emits a repeating group / array of trades per frame with signed contract `size` (positive = buyer-initiated, negative = seller-initiated); the recorder normalizes aggressor side from the sign and stores `abs(size)`.
 - **Non-positive prints:** trades without a positive price and size are dropped by the normalizer (`level_events::is_print`), so replay and the live stream agree.
 - **Mixed ordering; book often leads in bursts:** measured on 65 seconds of live data on 2026-12-06 across `BTC_USDT` and `ETH_USDT` spot and USDT perpetuals, OBU delay stayed steady (~47 ms median), while the trade stream lagged in bursts (up to 90 ms on spot, 380–645 ms on perpetuals). As a result, 28–36% of spot trades and 35–49% of perpetual trades arrived after the OBU update that had already removed their liquidity (with `t_us > create_time_us`).
 - **No local trade book-cleaning:** `SourceExchange::trades_lead_the_book` is `false` so late-arriving trades do not erroneously consume fresh resting liquidity.
