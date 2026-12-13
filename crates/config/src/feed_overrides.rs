@@ -92,13 +92,14 @@ pub(crate) fn validate_feed_overrides(
     feeds: &[FeedConfig],
     errors: &mut Vec<ValidationError>,
 ) {
-    let subscribed: BTreeSet<&str> = feeds
+    let subscribed: BTreeSet<InstrumentId> = feeds
         .iter()
         .filter_map(|feed| feed.params.get("instrument").and_then(Value::as_str))
+        .map(InstrumentId::from)
         .collect();
     for (instrument, override_cfg) in feed_overrides {
         let owner = format!("feed_overrides.{instrument}");
-        if !subscribed.contains(instrument.as_str()) {
+        if !subscribed.contains(instrument) {
             errors.push(ValidationError::new(
                 owner.clone(),
                 "names an instrument with no feed",

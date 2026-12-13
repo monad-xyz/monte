@@ -557,7 +557,8 @@ mod tests {
                 )
             },
         );
-        // Recorder book snapshots are never dropped by should_drop_out_of_order.
+        // Recorder book snapshots, unseeded snapshots, and incremental deltas are never dropped;
+        // strictly older non-recorder BookSnapshots on already-seeded feeds are dropped.
         {
             let rt = live_runtime.borrow();
             let mut silence = FeedSilence::from_config(&config);
@@ -574,7 +575,36 @@ mod tests {
             let mut env = bbo_envelope("BINANCE.XAUTUSDTP", "s2", 2, old_ts, 99.0);
             env.packet = Some(older_recorder_snap.clone());
             silence.heard_envelope(&rt.runner.engine.market_data, &env, t + 60_000_000);
-            assert!(silence.should_drop_out_of_order(&older_recorder_snap).is_none());
+            assert!(
+                silence
+                    .should_drop_out_of_order(&older_recorder_snap, true)
+                    .is_none()
+            );
+
+            let older_plain_snap = bbo_envelope("BINANCE.XAUTUSDTP", "s2", 3, old_ts, 99.0)
+                .packet
+                .unwrap();
+            assert!(
+                silence
+                    .should_drop_out_of_order(&older_plain_snap, false)
+                    .is_none(),
+                "unseeded feed must still accept older periodic minute BookSnapshot"
+            );
+            assert!(
+                silence
+                    .should_drop_out_of_order(&older_plain_snap, true)
+                    .is_some(),
+                "seeded feed drops strictly older BBO BookSnapshot"
+            );
+
+            let older_delta = MarketDataPacket::book_update(
+                binance.clone(),
+                monte_feed::BookUpdate::new(old_ts, monte_core::Side::Buy, 99.0, 5.0, 0.0),
+            );
+            assert!(
+                silence.should_drop_out_of_order(&older_delta, true).is_none(),
+                "incremental BookUpdate deltas must never be dropped out-of-order"
+            );
         }
         drop(live_runtime);
         let _ = fs::remove_dir_all(&live_dir);

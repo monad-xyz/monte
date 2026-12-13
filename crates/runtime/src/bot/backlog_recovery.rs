@@ -8,7 +8,6 @@
 //! across the gap.
 
 use super::*;
-use monte_engine::SourceExchange;
 
 #[derive(Default)]
 pub(in crate::bot) struct BacklogRecovery {
@@ -105,7 +104,10 @@ impl<V: LiveVenue> LiveRuntime<V> {
                     .gapped
                     .iter()
                     .filter(|instrument| {
-                        SourceExchange::from_instrument(instrument).feed_waits_for_a_snapshot()
+                        self.runner
+                            .engine
+                            .market_data
+                            .feed_waits_for_snapshot(instrument)
                     })
                     .cloned()
                     .collect();
@@ -201,8 +203,9 @@ impl<V: LiveVenue> LiveRuntime<V> {
                 // `STALE_FEED_AGE_NS` so quiet off-chain minute book images
                 // (which carry the last venue update timestamp) are accepted
                 // while genuinely stale data is rejected.
+                let stale_limit_ns = self.feed_stale_ages.stale_limit_ns(instrument);
                 let age_ok = packet.timestamp() > 0
-                    && now.saturating_sub(packet.timestamp()) <= STALE_FEED_AGE_NS;
+                    && now.saturating_sub(packet.timestamp()) <= stale_limit_ns;
                 let update = packet.updates().first()?;
                 let snapshot = update.as_book_snapshot()?;
                 // Reject empty BookSnapshot unseed markers emitted when a

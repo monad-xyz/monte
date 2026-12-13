@@ -184,6 +184,13 @@ impl MarketDataEngine {
         let resolved = self.resolved_policy_for(instrument);
         (resolved.level_updates_seed, resolved.level_updates_to_seed)
     }
+
+    /// Whether `instrument` waits for a non-empty `BookSnapshot` to seed
+    /// under its resolved feed policy (including `feed_settings` /
+    /// `feed_overrides` overrides).
+    pub fn feed_waits_for_snapshot(&self, instrument: &InstrumentId) -> bool {
+        !self.seeding_for(instrument).0
+    }
 }
 
 #[cfg(test)]
@@ -474,5 +481,38 @@ mod tests {
 
         // Coinbase: added by runtime_overrides.
         assert!(engine.trades_lead_the_book_for(&coinbase));
+    }
+
+    #[test]
+    fn immediate_seeding_ignores_zero_qty_delete_on_empty_book() {
+        let binance = InstrumentId::from("BINANCE.BTCUSDT");
+        let mut engine = MarketDataEngine::from_signal_configs(
+            &[],
+            vec![binance.clone()],
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap()
+        .with_feed_policy_overrides(BTreeMap::from([(
+            binance.clone(),
+            FeedPolicyOverride {
+                seeding_mode: Some(FeedSeedingMode::Immediate),
+                ..Default::default()
+            },
+        )]));
+        assert!(!engine.feed_waits_for_snapshot(&binance));
+
+        // Zero-quantity deletion on an empty book must NOT mark the feed valid.
+        engine.on_update(crate::MarketDataUpdate::book_update(
+            binance.clone(),
+            BookUpdate::new(1, Side::Buy, 100.0, 0.0, 0.0),
+        ));
+        assert!(!engine.feed_is_valid(&binance));
+
+        // First positive resting level seeds immediately.
+        engine.on_update(crate::MarketDataUpdate::book_update(
+            binance.clone(),
+            BookUpdate::new(2, Side::Buy, 100.0, 0.0, 1.5),
+        ));
+        assert!(engine.feed_is_valid(&binance));
     }
 }

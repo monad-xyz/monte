@@ -1059,7 +1059,15 @@ impl ShadowRuntime {
         // The packet's `now_ns`, cycles, feed checks and logs all read this
         // one time, not the recorder's clock the packet carries.
         let now = self.runner.engine.market_data.set_live_now_ns(received_ns);
-        if let Some(log_msg) = self.feed_silence.should_drop_out_of_order(&packet) {
+        let feed_is_valid = self
+            .runner
+            .engine
+            .market_data
+            .feed_is_valid(packet.instrument());
+        if let Some(log_msg) = self
+            .feed_silence
+            .should_drop_out_of_order(&packet, feed_is_valid)
+        {
             if let Some(message) = log_msg {
                 eprintln!("shadow-live {message}");
                 self.strategy_log.warn(now, message);

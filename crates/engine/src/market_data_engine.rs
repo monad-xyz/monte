@@ -1185,15 +1185,12 @@ impl MarketDataEngine {
         let mutate_start = self.profile.enabled().then(Instant::now);
         // A snapshot replaces the book, so the feed's own settings and scalars
         // have to be carried over rather than reset.
-        let (scalars, seed_on_scalar) = {
-            let existing = self.feeds.at_mut(index);
-            (
-                std::mem::take(existing.scalars_mut()),
-                existing.seed_on_scalar(),
-            )
-        };
-        let max_book_depth_bps = self.max_book_depth_bps_for(&instrument);
-        let (level_updates_seed, level_updates_to_seed) = self.seeding_for(&instrument);
+        let existing = self.feeds.at_mut(index);
+        let max_book_depth_bps = existing.max_book_depth_bps();
+        let level_updates_seed = existing.level_updates_seed();
+        let level_updates_to_seed = existing.level_updates_to_seed();
+        let seed_on_scalar = existing.seed_on_scalar();
+        let scalars = std::mem::take(existing.scalars_mut());
         let mut feed = Feed::from_levels(instrument.clone(), snapshot.bids, snapshot.asks)
             .with_curves(snapshot.curves.as_deref())
             .with_scalars(scalars)

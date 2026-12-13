@@ -784,6 +784,10 @@ impl Feed {
         )
     }
 
+    pub fn max_book_depth_bps(&self) -> Option<f64> {
+        self.max_book_depth_bps
+    }
+
     pub fn apply_book_update(&mut self, update: &BookUpdate) {
         self.apply_book_update_untrimmed(update);
         self.trim_to_depth();
@@ -801,16 +805,33 @@ impl Feed {
                     .set_level(update.price, update.qty_after, update.curve);
             }
         }
+        self.maybe_seed_after_level_updates();
     }
 
     /// What a level update does to the feed besides changing its level.
     fn record_level_update(&mut self, update: &BookUpdate) {
         self.level_updates = self.level_updates.saturating_add(1);
-        if self.level_updates_seed && self.level_updates >= self.level_updates_to_seed {
+        if self.level_updates_seed
+            && self.level_updates_to_seed > 1
+            && self.level_updates >= self.level_updates_to_seed
+        {
             self.valid = true;
         }
         if let Some(attrs) = update.blockchain_attrs.clone() {
             self.blockchain_attrs = Some(attrs);
+        }
+    }
+
+    /// Immediate seeding (`level_updates_to_seed == 1`) requires at least one
+    /// resting level so a zero-quantity deletion on an empty book does not
+    /// mark an empty feed valid (matching `apply_order_book_update`).
+    fn maybe_seed_after_level_updates(&mut self) {
+        if self.level_updates_seed
+            && self.level_updates_to_seed == 1
+            && self.level_updates >= 1
+            && self.has_book_data()
+        {
+            self.valid = true;
         }
     }
 
@@ -857,6 +878,7 @@ impl Feed {
                 ListedOrder::Unordered => {}
             }
         }
+        self.maybe_seed_after_level_updates();
         listed
     }
 

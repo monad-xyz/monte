@@ -129,12 +129,12 @@ md.okx.xauusdtp.default
 ```
 
 When overriding subjects, each feed must match **exactly one** channel and
-subject, or startup refuses. Multi-channel venues (on-chain venues publishing
-`default` and `proposed`, and Binance publishing `default` and `bbo`) reject
-channel wildcards such as `md.>`, `md.kuru2.*.*`, or `md.binance.*.*` — name
-the channel explicitly (`md.kuru2.*.default`, `md.binance.*.default`).
-Likewise, avoid overlapping subjects such as `md.okx.>` alongside
-`md.*.*.default`. See
+subject, or startup refuses. Multi-channel feeds — on-chain venues publishing
+`default` and `proposed`, and any instrument configured with a custom
+`feed_overrides.<instrument>.channel` (such as an external `.bbo` stream) —
+reject channel wildcards such as `md.>` or `md.kuru2.*.*`; name the channel
+explicitly (`md.kuru2.*.default`, `md.binance.*.bbo`). Likewise, avoid
+overlapping subjects such as `md.okx.>` alongside `md.*.*.default`. See
 [Per-Feed Overrides And Custom Feeds](#per-feed-overrides-and-custom-feeds).
 
 ### Smoke Test

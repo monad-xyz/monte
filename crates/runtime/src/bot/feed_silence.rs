@@ -24,7 +24,6 @@
 //!
 //! See docs/architecture/feed-validity.md.
 use super::*;
-use monte_engine::MarketDataUpdate;
 
 /// Interval between an on-chain recorder's periodic full-book snapshots.
 const ONCHAIN_MINUTE_SNAPSHOT_INTERVAL_NS: u64 = 60_000_000_000;
@@ -128,13 +127,20 @@ impl FeedSilence {
             .is_none_or(|feed| feed.last_packet_order == PacketTimeOrder::New)
     }
 
-    /// Drop strictly older off-chain non-snapshot packets before they can
-    /// overwrite the book with stale quotes. Returns `Some(maybe_warning)` when
+    /// Drop strictly older off-chain full-book replacement snapshots (such as
+    /// BBO quotes) on already-seeded feeds before they can overwrite the book
+    /// with stale quotes. Never drops incremental deltas (which would desync
+    /// the book) or snapshots for an unseeded feed (so periodic minute book
+    /// images can still seed the feed). Returns `Some(maybe_warning)` when
     /// `packet` must be dropped, with a power-of-two rate-limited warning.
     pub(super) fn should_drop_out_of_order(
         &mut self,
         packet: &MarketDataPacket,
+        feed_is_valid: bool,
     ) -> Option<Option<String>> {
+        if !feed_is_valid {
+            return None;
+        }
         let instrument = packet.instrument();
         let prev_ts_ns = {
             let feed = self.feeds.get(instrument)?;
@@ -143,11 +149,12 @@ impl FeedSilence {
             }
             feed.last_packet_ts_ns.unwrap_or_default()
         };
-        if packet
-            .updates()
-            .iter()
-            .all(MarketDataUpdate::is_recorder_book_snapshot)
-        {
+        let is_non_recorder_snapshot = !packet.updates().is_empty()
+            && packet
+                .updates()
+                .iter()
+                .all(|u| u.as_book_snapshot().is_some() && !u.is_recorder_book_snapshot());
+        if !is_non_recorder_snapshot {
             return None;
         }
         let count = self

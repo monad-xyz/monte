@@ -49,7 +49,11 @@ def validate_feed_settings(
         owner = f"feed_settings.{instrument}"
         if not isinstance(settings, Mapping):
             raise ValueError(f"{owner} must be a mapping")
-        unknown = sorted(key for key in settings if key not in FEED_SETTINGS_KEYS)
+        unknown = sorted(
+            key if isinstance(key, str) else repr(key)
+            for key in settings
+            if key not in FEED_SETTINGS_KEYS
+        )
         if unknown:
             allowed = ", ".join(sorted(FEED_SETTINGS_KEYS))
             raise ValueError(
