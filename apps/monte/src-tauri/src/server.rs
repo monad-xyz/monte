@@ -203,6 +203,9 @@ impl Server {
             if path == CONTROL_PATH && self.own_origin(&request) {
                 return self.forward_control(client, &request, &head, rest);
             }
+            if path == "/events" {
+                return self.forward_events(client, &head, &rest);
+            }
             return self.forward(client, &backend_head(&head, None), &rest);
         }
         match (request.method.as_str(), path) {
@@ -300,6 +303,41 @@ impl Server {
             let _ = upstream.shutdown(Shutdown::Write);
         });
         let _ = io::copy(&mut backend, &mut client);
+        let _ = client.shutdown(Shutdown::Both);
+        let _ = backend.shutdown(Shutdown::Both);
+        let _ = uploader.join();
+        Ok(())
+    }
+
+    /// Forwards `/events` asking the backend for zstd compression over the
+    /// tunnel. WKWebView does not advertise `zstd` over plain `http://`, so
+    /// without this the backend falls back to gzip's 32 KB window. When the
+    /// backend answers with `Content-Encoding: zstd`, this proxy decompresses
+    /// each flushed block locally and streams plain SSE to the webview.
+    fn forward_events(&self, mut client: TcpStream, head: &[u8], rest: &[u8]) -> io::Result<()> {
+        let backend = self
+            .tunnel
+            .backend()
+            .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok());
+        let Some(mut backend) = backend else {
+            return respond(
+                &mut client,
+                "502 Bad Gateway",
+                "text/plain",
+                b"the tunnel to the backend is not open",
+                "",
+            );
+        };
+        let _ = client.set_nodelay(true);
+        backend.write_all(&rewrite_request_head(head, None, Some("zstd, gzip")))?;
+        backend.write_all(rest)?;
+        let mut upstream = backend.try_clone()?;
+        let mut downstream = client.try_clone()?;
+        let uploader = thread::spawn(move || {
+            let _ = io::copy(&mut downstream, &mut upstream);
+            let _ = upstream.shutdown(Shutdown::Write);
+        });
+        let _ = stream_events_response(&mut backend, &mut client);
         let _ = client.shutdown(Shutdown::Both);
         let _ = backend.shutdown(Shutdown::Both);
         let _ = uploader.join();
@@ -625,6 +663,14 @@ const DROPPED_HEADERS: [&str; 3] = ["connection", "keep-alive", "x-control-token
 /// alive would carry the next request (a control among them) past this
 /// check. `token` is added as `X-Control-Token`.
 fn backend_head(head: &[u8], token: Option<&str>) -> Vec<u8> {
+    rewrite_request_head(head, token, None)
+}
+
+fn rewrite_request_head(
+    head: &[u8],
+    token: Option<&str>,
+    accept_encoding: Option<&str>,
+) -> Vec<u8> {
     let text = String::from_utf8_lossy(head);
     let mut lines = text.split("\r\n").filter(|line| !line.is_empty());
     let mut out = String::with_capacity(head.len() + 128);
@@ -637,6 +683,7 @@ fn backend_head(head: &[u8], token: Option<&str>) -> Vec<u8> {
         if DROPPED_HEADERS
             .iter()
             .any(|dropped| name.eq_ignore_ascii_case(dropped))
+            || (accept_encoding.is_some() && name.eq_ignore_ascii_case("accept-encoding"))
         {
             continue;
         }
@@ -644,9 +691,73 @@ fn backend_head(head: &[u8], token: Option<&str>) -> Vec<u8> {
         out.push_str("\r\n");
     }
     out.push_str("Connection: close\r\n");
+    if let Some(encoding) = accept_encoding {
+        out.push_str("Accept-Encoding: ");
+        out.push_str(encoding);
+        out.push_str("\r\n");
+    }
     if let Some(token) = token {
         out.push_str("X-Control-Token: ");
         out.push_str(token);
+        out.push_str("\r\n");
+    }
+    out.push_str("\r\n");
+    out.into_bytes()
+}
+
+/// Streams an `/events` response from `backend` to `client`, decompressing
+/// `Content-Encoding: zstd` on the fly so the webview receives plain SSE.
+fn stream_events_response(backend: &mut TcpStream, client: &mut TcpStream) -> io::Result<()> {
+    let Some((resp_head, resp_rest)) = read_head(backend)? else {
+        return Ok(());
+    };
+    if !response_is_zstd(&resp_head) {
+        client.write_all(&resp_head)?;
+        client.write_all(&resp_rest)?;
+        client.flush()?;
+        io::copy(backend, client)?;
+        return Ok(());
+    }
+    client.write_all(&strip_zstd_headers(&resp_head))?;
+    client.flush()?;
+    let mut decoder = zstd::stream::read::Decoder::new(io::Cursor::new(resp_rest).chain(backend))?;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = decoder.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        client.write_all(&chunk[..read])?;
+        client.flush()?;
+    }
+    Ok(())
+}
+
+fn response_is_zstd(head: &[u8]) -> bool {
+    String::from_utf8_lossy(head).split("\r\n").skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("content-encoding")
+                && value.trim().eq_ignore_ascii_case("zstd")
+        })
+    })
+}
+
+fn strip_zstd_headers(head: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(head);
+    let mut lines = text.split("\r\n").filter(|line| !line.is_empty());
+    let mut out = String::with_capacity(head.len());
+    if let Some(status_line) = lines.next() {
+        out.push_str(status_line);
+        out.push_str("\r\n");
+    }
+    for line in lines {
+        let name = line.split(':').next().unwrap_or_default().trim();
+        if name.eq_ignore_ascii_case("content-encoding")
+            || name.eq_ignore_ascii_case("content-length")
+        {
+            continue;
+        }
+        out.push_str(line);
         out.push_str("\r\n");
     }
     out.push_str("\r\n");
@@ -905,5 +1016,85 @@ mod tests {
         assert!(!valid_token("abc\n"));
         assert!(!valid_token("clé"));
         assert!(!valid_token(&"a".repeat(1025)));
+    }
+
+    #[test]
+    fn events_request_asks_for_zstd_and_strips_zstd_response_header() {
+        let req = b"GET /events?instruments= HTTP/1.1\r\nHost: 127.0.0.1:18790\r\nAccept-Encoding: gzip, deflate\r\n\r\n";
+        let rewritten =
+            String::from_utf8(rewrite_request_head(req, None, Some("zstd, gzip"))).unwrap();
+        assert!(rewritten.contains("Accept-Encoding: zstd, gzip\r\n"));
+        assert!(!rewritten.contains("Accept-Encoding: gzip, deflate"));
+
+        let zstd_resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: zstd\r\nVary: Accept-Encoding\r\n\r\n";
+        assert!(response_is_zstd(zstd_resp));
+        let stripped = String::from_utf8(strip_zstd_headers(zstd_resp)).unwrap();
+        assert!(!stripped.to_ascii_lowercase().contains("content-encoding"));
+        assert!(stripped.contains("Content-Type: text/event-stream\r\n"));
+        assert!(!response_is_zstd(
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n"
+        ));
+    }
+
+    #[test]
+    fn zstd_sse_streams_flushed_events_without_waiting_for_eof() {
+        use std::sync::mpsc;
+
+        let backend_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let backend_addr = backend_listener.local_addr().unwrap();
+        let client_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client_addr = client_listener.local_addr().unwrap();
+
+        let (send_second_tx, send_second_rx) = mpsc::channel::<()>();
+
+        let backend_thread = thread::spawn(move || {
+            let (mut stream, _) = backend_listener.accept().unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: zstd\r\n\r\n",
+                )
+                .unwrap();
+            let mut encoder = zstd::stream::write::Encoder::new(stream, 3).unwrap();
+            encoder.window_log(23).unwrap();
+            encoder.write_all(b"event: snapshot\ndata: {\"v\":1}\n\n").unwrap();
+            encoder.flush().unwrap();
+            // Keep the stream open until the client confirms event 1 arrived.
+            send_second_rx.recv().unwrap();
+            encoder.write_all(b"event: snapshot\ndata: {\"v\":2}\n\n").unwrap();
+            encoder.flush().unwrap();
+            encoder.finish().unwrap();
+        });
+
+        let proxy_thread = thread::spawn(move || {
+            let mut backend = TcpStream::connect(backend_addr).unwrap();
+            let (mut client, _) = client_listener.accept().unwrap();
+            stream_events_response(&mut backend, &mut client).unwrap();
+        });
+
+        let mut client = TcpStream::connect(client_addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (head, mut received) = read_head(&mut client).unwrap().unwrap();
+        let head_str = String::from_utf8(head).unwrap();
+        assert!(head_str.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(!head_str.to_ascii_lowercase().contains("content-encoding"));
+
+        let mut buf = [0u8; 256];
+        while !String::from_utf8_lossy(&received).contains("{\"v\":1}\n\n") {
+            let n = client.read(&mut buf).unwrap();
+            assert!(n > 0, "stream closed before first event arrived");
+            received.extend_from_slice(&buf[..n]);
+        }
+        // Event 1 arrived while the backend stream is still open! Now trigger event 2.
+        send_second_tx.send(()).unwrap();
+        while !String::from_utf8_lossy(&received).contains("{\"v\":2}\n\n") {
+            let n = client.read(&mut buf).unwrap();
+            assert!(n > 0, "stream closed before second event arrived");
+            received.extend_from_slice(&buf[..n]);
+        }
+
+        backend_thread.join().unwrap();
+        proxy_thread.join().unwrap();
     }
 }
