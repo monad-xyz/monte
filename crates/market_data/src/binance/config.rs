@@ -39,11 +39,23 @@ impl BookStream {
     }
 }
 
+fn non_empty_env(names: &[&str]) -> Option<String> {
+    for &name in names {
+        if let Some(raw) = env_var_any(&[name]) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
 fn parse_bool_env(name: &str) -> Result<Option<bool>> {
-    let Some(raw) = env_var_any(&[name]) else {
+    let Some(raw) = non_empty_env(&[name]) else {
         return Ok(None);
     };
-    match raw.trim().to_ascii_lowercase().as_str() {
+    match raw.to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(Some(true)),
         "0" | "false" | "no" | "off" => Ok(Some(false)),
         other => bail!("invalid {name} value {other:?}; expected true/false or 1/0"),
@@ -114,7 +126,8 @@ impl Config {
             .map(|value| value.parse::<u16>().context("invalid BINANCE_DEPTH_LEVELS"))
             .transpose()?
             .unwrap_or(DEFAULT_DEPTH_LEVELS);
-        let depth_interval = env_var_any(&["BINANCE_DEPTH_INTERVAL"])
+        let depth_interval = non_empty_env(&["BINANCE_DEPTH_INTERVAL"])
+            .map(|v| v.to_ascii_lowercase())
             .unwrap_or_else(|| DEFAULT_DEPTH_INTERVAL.to_string());
         let book_stream = env_var_any(&["BINANCE_BOOK_STREAM"])
             .map(|value| BookStream::parse(&value))
@@ -123,11 +136,12 @@ impl Config {
         let book_ticker = parse_bool_env("BINANCE_BOOK_TICKER")?.unwrap_or(true);
         let usdm_fast_depth = parse_bool_env("BINANCE_USDM_FAST_DEPTH")?.unwrap_or(true);
         let explicit_spot_sbe = parse_bool_env("BINANCE_SPOT_SBE")?;
-        let dedicated_sbe_key = env_var_any(&["BINANCE_SBE_API_KEY"]);
+        let dedicated_sbe_key = non_empty_env(&["BINANCE_SBE_API_KEY"]);
+        let needs_spot = category != Some(BinanceCategory::Usdm);
         let (spot_sbe, sbe_api_key) = match explicit_spot_sbe {
-            Some(true) => {
+            Some(true) if needs_spot => {
                 let key = dedicated_sbe_key
-                    .or_else(|| env_var_any(&["BINANCE_API_KEY"]))
+                    .or_else(|| non_empty_env(&["BINANCE_API_KEY"]))
                     .ok_or_else(|| {
                         anyhow!(
                             "BINANCE_SPOT_SBE=true requires BINANCE_SBE_API_KEY (or BINANCE_API_KEY) \
@@ -136,10 +150,10 @@ impl Config {
                     })?;
                 (true, Some(key))
             }
-            Some(false) => (false, None),
+            Some(true) | Some(false) => (false, None),
             None => match dedicated_sbe_key {
-                Some(key) => (true, Some(key)),
-                None => (false, None),
+                Some(key) if needs_spot => (true, Some(key)),
+                _ => (false, None),
             },
         };
         let spot_rest_url = env_var_any(&["BINANCE_SPOT_REST_URL"])

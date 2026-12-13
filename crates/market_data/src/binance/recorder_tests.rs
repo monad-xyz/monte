@@ -454,6 +454,7 @@ fn stream_urls_include_book_ticker_fast_depth_and_spot_sbe_when_configured() {
         None,
         &[
             ("BINANCE_SPOT_SBE", Some("true")),
+            ("BINANCE_SBE_API_KEY", Some("  ")),
             ("BINANCE_API_KEY", None),
         ],
         |_| {
@@ -461,10 +462,44 @@ fn stream_urls_include_book_ticker_fast_depth_and_spot_sbe_when_configured() {
             assert!(format!("{err:#}").contains("BINANCE_SBE_API_KEY"), "{err:#}");
         },
     );
+
+    // Empty BINANCE_SBE_API_KEY="" must not auto-enable SBE; BINANCE_SPOT_SBE=true
+    // without a key must not fail BINANCE_CATEGORY=perp; uppercase "0MS" must
+    // normalize and avoid duplicate @depth@0ms.
+    with_binance_vars(
+        &runtime,
+        "binance_streams_edge_cases",
+        &[("perp", "BTCUSDT")],
+        ("ws://spot", "ws://usdm"),
+        Some("perp"),
+        None,
+        &[
+            ("BINANCE_BOOK_STREAM", Some("diff")),
+            ("BINANCE_SPOT_SBE", Some("true")),
+            ("BINANCE_SBE_API_KEY", Some("")),
+            ("BINANCE_API_KEY", None),
+            ("BINANCE_DEPTH_INTERVAL", Some(" 0MS ")),
+            ("BINANCE_BOOK_TICKER", Some("")),
+        ],
+        |_| {
+            let config = runtime.block_on(Config::from_env()).unwrap();
+            assert!(!config.uses_sbe(BinanceCategory::Usdm));
+            assert!(config.book_ticker, "empty bool env falls back to default true");
+            let sym = "BTCUSDT".to_string();
+            let usdm_url = config.ws_url_for(BinanceCategory::Usdm, [&sym]).unwrap();
+            assert_eq!(
+                usdm_url,
+                "ws://usdm/stream?streams=btcusdt@depth@0ms/btcusdt@trade/btcusdt@bookTicker"
+            );
+        },
+    );
 }
 
 #[test]
 fn usdm_book_ticker_and_fast_depth_arbitrate_and_survive_fast_gap() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let now_ms = chrono::Utc::now().timestamp_millis();
     let rest_snapshot = json!({
@@ -474,9 +509,20 @@ fn usdm_book_ticker_and_fast_depth_arbitrate_and_survive_fast_gap() {
         "bids": [["100.0", "5.0"], ["99.0", "4.0"]],
         "asks": [["101.0", "6.0"], ["102.0", "7.0"]]
     });
+    let depth_served = Arc::new(Notify::new());
+    let depth_served_rest = depth_served.clone();
+    let rest_url = runtime.block_on(serve_json(move |target, _| {
+        if target.contains("/depth?") {
+            depth_served_rest.notify_one();
+            (200, rest_snapshot.clone())
+        } else {
+            exchange_info(target)
+        }
+    }));
+
     // 1. Canonical @depth@100ms bridging snapshot (U=100, u=102)
-    // 2. Contiguous @depth@0ms fast diff (pu=102, u=104)
-    // 3. Fresh @bookTicker (u=106) overlaying top
+    // 2. Contiguous @depth@0ms fast diff (pu=102, u=104) setting 100.5 -> 2.0
+    // 3. Fresh @bookTicker (u=106) overlaying top 100.6 -> 1.5
     // 4. Gapped @depth@0ms (pu=105 != 104) — must NOT clear book or trigger REST resync
     // 5. Canonical @depth@100ms catching up (pu=102, u=108)
     let frames = vec![
@@ -526,9 +572,17 @@ fn usdm_book_ticker_and_fast_depth_arbitrate_and_survive_fast_gap() {
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-            for frame in frames {
+            let mut iter = frames.into_iter();
+            if let Some(first) = iter.next() {
+                let _ = ws.send(Message::Text(first.to_string().into())).await;
+                // Wait for the recorder's REST snapshot fetch to complete before
+                // sending fast-depth and BBO frames.
+                depth_served.notified().await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            for frame in iter {
                 let _ = ws.send(Message::Text(frame.to_string().into())).await;
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let _ = ws.send(Message::Close(None)).await;
         });
@@ -540,8 +594,11 @@ fn usdm_book_ticker_and_fast_depth_arbitrate_and_survive_fast_gap() {
         &[("perp", "BTCUSDT")],
         ("ws://unused", &ws_url),
         Some("perp"),
-        Some(rest_snapshot),
-        &[("BINANCE_BOOK_STREAM", Some("diff"))],
+        None,
+        &[
+            ("BINANCE_USDM_REST_URL", Some(&rest_url)),
+            ("BINANCE_BOOK_STREAM", Some("diff")),
+        ],
         |root| {
             run_until_done(&runtime, run_from_env).expect_err("closed");
             let files = segment_files(&root.join("market_data/binance/usdm/events/BTCUSDT"));
@@ -551,9 +608,11 @@ fn usdm_book_ticker_and_fast_depth_arbitrate_and_survive_fast_gap() {
                 &monte_core::InstrumentId::from("BINANCE.BTCUSDTP"),
             )
             .unwrap();
-            // Verify no empty snapshot (gap) was emitted, BBO was applied, and
-            // the gapped @depth@0ms (99.0 -> 999.0) never reached replay.
+            // Verify no empty snapshot (gap) was emitted, @depth@0ms (100.5 -> 2.0)
+            // arrived before @bookTicker (100.6), and gapped @depth@0ms (99.0 -> 999.0)
+            // never reached replay.
             let mut book = crate::local_book::LocalBook::default();
+            let mut saw_fast_depth_price = false;
             let mut saw_bbo_price = false;
             for update in updates {
                 match &update.payload {
@@ -589,6 +648,10 @@ fn usdm_book_ticker_and_fast_depth_arbitrate_and_survive_fast_gap() {
                             })
                             .collect();
                         book.apply(&changes);
+                        if book.best_bid() == Some(100.5) && book.size_at(Side::Buy, 100.5) == 2.0 {
+                            assert!(!saw_bbo_price, "@depth@0ms should precede @bookTicker");
+                            saw_fast_depth_price = true;
+                        }
                         if book.best_bid() == Some(100.6) {
                             saw_bbo_price = true;
                         }
@@ -601,6 +664,10 @@ fn usdm_book_ticker_and_fast_depth_arbitrate_and_survive_fast_gap() {
                     _ => {}
                 }
             }
+            assert!(
+                saw_fast_depth_price,
+                "expected @depth@0ms fast diff 100.5 -> 2.0 to reach replay"
+            );
             assert!(saw_bbo_price, "expected @bookTicker BBO 100.6 to reach replay");
             assert_eq!(book.best_bid(), Some(100.6));
             assert_eq!(book.size_at(Side::Buy, 99.0), 10.0);
@@ -612,6 +679,7 @@ fn usdm_book_ticker_and_fast_depth_arbitrate_and_survive_fast_gap() {
 fn spot_sbe_binary_streams_authenticate_record_and_replay() {
     use std::sync::{Arc, Mutex};
     use tokio::net::TcpListener;
+    use tokio::sync::Notify;
     use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -621,6 +689,17 @@ fn spot_sbe_binary_streams_authenticate_record_and_replay() {
         "bids": [["100.0", "5.0"], ["99.0", "4.0"]],
         "asks": [["101.0", "6.0"]]
     });
+    let depth_served = Arc::new(Notify::new());
+    let depth_served_rest = depth_served.clone();
+    let rest_url = runtime.block_on(serve_json(move |target, _| {
+        if target.contains("/depth?") {
+            depth_served_rest.notify_one();
+            (200, rest_snapshot.clone())
+        } else {
+            exchange_info(target)
+        }
+    }));
+
     let bin_frames = vec![
         sbe::test_encode::encode_depth_diff(
             now_us,
@@ -671,9 +750,15 @@ fn spot_sbe_binary_streams_authenticate_record_and_replay() {
             )
             .await
             .unwrap();
-            for frame in bin_frames {
+            let mut iter = bin_frames.into_iter();
+            if let Some(first) = iter.next() {
+                let _ = ws.send(Message::Binary(first.into())).await;
+                depth_served.notified().await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            for frame in iter {
                 let _ = ws.send(Message::Binary(frame.into())).await;
-                tokio::time::sleep(Duration::from_millis(60)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let _ = ws.send(Message::Close(None)).await;
         });
@@ -686,8 +771,9 @@ fn spot_sbe_binary_streams_authenticate_record_and_replay() {
         &[("spot", "BTCUSDT")],
         ("ws://unused", "ws://unused"),
         Some("spot"),
-        Some(rest_snapshot),
+        None,
         &[
+            ("BINANCE_SPOT_REST_URL", Some(&rest_url)),
             ("BINANCE_BOOK_STREAM", Some("diff")),
             ("BINANCE_SBE_API_KEY", Some("ed25519-sbe-secret-key")),
             ("BINANCE_SPOT_SBE_WS_URL", Some(&ws_url)),

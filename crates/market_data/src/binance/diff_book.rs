@@ -50,8 +50,10 @@ struct FastDepthTracker {
 
 impl FastDepthTracker {
     fn on_canonical(&mut self, canonical_u: i64) {
-        self.fast_u = Some(canonical_u);
-        self.broken = false;
+        if self.broken || self.fast_u.is_none_or(|f| canonical_u >= f) {
+            self.fast_u = Some(canonical_u);
+            self.broken = false;
+        }
     }
 
     fn reset(&mut self) {
@@ -179,6 +181,7 @@ impl CategoryApp {
             first_update_id: Some(first_update_id),
             previous_final_update_id: data.previous_final_update_id,
             st: data.st,
+            fast_depth: false,
             payload: BinancePayload::L2Update { changes },
         };
         self.handle_canonical_depth_diff_event(
@@ -256,6 +259,7 @@ impl CategoryApp {
             first_update_id: Some(first_update_id),
             previous_final_update_id: data.previous_final_update_id,
             st: data.st,
+            fast_depth: true,
             payload: BinancePayload::L2Update { changes },
         };
         diff_book.last_book_received_ns = Some(received_timestamp_ns);
@@ -470,6 +474,7 @@ fn snapshot_event(
         first_update_id: None,
         previous_final_update_id: None,
         st: None,
+        fast_depth: false,
         payload: BinancePayload::Snapshot { bids, asks },
     }
 }
@@ -491,6 +496,24 @@ pub(super) fn level_changes(bids: Vec<Level>, asks: Vec<Level>) -> Vec<LevelChan
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_depth_tracker_does_not_rewind_when_ahead_of_canonical() {
+        let mut tracker = FastDepthTracker::default();
+        tracker.on_canonical(100);
+        assert_eq!(tracker.fast_u, Some(100));
+        // @depth@0ms advances to 110.
+        tracker.fast_u = Some(110);
+        // Canonical @depth@100ms arrives at 105 (< 110): must NOT rewind fast_u.
+        tracker.on_canonical(105);
+        assert_eq!(tracker.fast_u, Some(110));
+        assert!(!tracker.broken);
+        // After a @depth@0ms gap, canonical @depth@100ms re-anchors even if <= old fast_u.
+        tracker.broken = true;
+        tracker.on_canonical(108);
+        assert_eq!(tracker.fast_u, Some(108));
+        assert!(!tracker.broken);
+    }
 
     #[test]
     fn diff_levels_become_bid_then_ask_changes() {

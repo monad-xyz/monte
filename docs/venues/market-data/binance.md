@@ -75,7 +75,7 @@ Live-only level-book and trade feed for Binance spot and USD-M perpetuals.
 
 - **Lost diff:** if an incoming diff breaks the update-ID sequence, the recorder archives and publishes an **empty `Snapshot`** (unseeding consumers rather than leaving a stale book), buffers subsequent diffs, and fetches a new REST snapshot (retrying from 0.5 s up to 30 s backoff) until one bridges the buffered diffs.
 - **Seeding:**
-  - **Replay** seeds from the newest archived `Snapshot` within 15 minutes before the requested start (`replay::level_archive`) and replays events forward, giving a complete book from the first packet.
+  - **Replay** seeds from the newest archived `Snapshot` within 15 minutes before the requested start (`replay::binance`) and replays events forward, giving a complete book from the first packet.
   - **Live** waits for a `Snapshot` (arriving at least every 60 s) before marking the feed valid. See [How each venue seeds](../../architecture/market-data-feeds.md#how-each-venue-seeds).
 - **Partial stream gaps:** on `@depth20@100ms`, a `previousFinalUpdateId` mismatch indicates a dropped frame, but no resync is needed because the next message is a full image.
 - **Disconnects & backfill:** Binance is live-only with no backfill. The recorder exits on disconnect so systemd restarts it, resubscribes, and re-seeds from REST.
@@ -135,7 +135,7 @@ Shared recorder runtime settings, supervision, and spool rules: [Live Recording 
   | `BINANCE_BOOK_TICKER` | `true` | Subscribe to `<symbol>@bookTicker` (or SBE `<symbol>@bestBidAsk`) and overlay real-time BBO over the multi-level book |
   | `BINANCE_USDM_FAST_DEPTH` | `true` | Subscribe to USD-M `<symbol>@depth@0ms` as an arbitrated fast path alongside `@depth@100ms` in `diff` mode |
   | `BINANCE_SPOT_SBE` | *(auto)* | `true`/`false` to force Spot SBE binary streams; defaults to `true` when `BINANCE_SBE_API_KEY` is set |
-  | `BINANCE_SBE_API_KEY` | *(none)* | Ed25519 API key sent in `X-MBX-APIKEY` for Spot SBE streams (no special permissions needed) |
+  | `BINANCE_SBE_API_KEY` | *(none)* | Ed25519 API key sent in `X-MBX-APIKEY` for Spot SBE streams (no special permissions needed; falls back to `BINANCE_API_KEY` when `BINANCE_SPOT_SBE=true`) |
   | `BINANCE_SPOT_SBE_WS_URL` | `wss://stream-sbe.binance.com:9443` | Spot SBE WebSocket URL |
   | `BINANCE_SPOT_WS_URL` | `wss://stream.binance.com:9443` | Spot JSON WebSocket URL |
   | `BINANCE_USDM_WS_URL` | `wss://fstream.binance.com/public` | USD-M WebSocket URL (`BINANCE_PERP_WS_URL` alias) |

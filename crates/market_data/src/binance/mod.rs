@@ -125,9 +125,11 @@ struct CategoryApp {
     publisher_session_id: String,
     /// Stream field names already reported by [`CategoryApp::warn_unknown_fields`].
     reported_unknown_fields: HashSet<String>,
-    /// Whether `@bookTicker` wire fields have been audited on this session
-    /// (checked once per connection to avoid a second JSON pass on every tick).
-    checked_book_ticker_fields: bool,
+    /// Message counters used to sample `warn_unknown_fields` on high-rate
+    /// `@bookTicker` and `@depth@0ms` streams (checked on frame 1 and every
+    /// 10,000th frame to avoid a second JSON pass on every tick).
+    book_ticker_frames: u64,
+    fast_depth_frames: u64,
 }
 
 impl CategoryApp {
@@ -212,7 +214,8 @@ impl CategoryApp {
                 min_event_timestamp_ns,
                 subscription_request_id: 0,
                 reported_unknown_fields: HashSet::new(),
-                checked_book_ticker_fields: false,
+                book_ticker_frames: 0,
+                fast_depth_frames: 0,
                 publisher: publisher.clone(),
                 publisher_session_id: publisher_session_id.clone(),
             });
@@ -486,21 +489,32 @@ impl CategoryApp {
     }
 
     fn handle_text(&mut self, text: &str, received_timestamp_ns: i64) -> Result<()> {
+        const HIGH_RATE_AUDIT_EVERY: u64 = 10_000;
         let envelope: WsCombinedEnvelope = serde_json::from_str(text)
             .with_context(|| format!("bad Binance websocket message {text}"))?;
         let stream = envelope.stream.to_ascii_lowercase();
-        // Fields are checked after the message is published: a scan of a
-        // large diff costs about as much as decoding it.
         if stream.ends_with("@bookticker") {
             let result = self.handle_book_ticker(envelope.data.get(), received_timestamp_ns);
-            if !self.checked_book_ticker_fields {
-                self.checked_book_ticker_fields = true;
+            self.book_ticker_frames += 1;
+            if self.book_ticker_frames == 1
+                || self.book_ticker_frames.is_multiple_of(HIGH_RATE_AUDIT_EVERY)
+            {
                 self.warn_unknown_fields("bookTicker", envelope.data, BOOK_TICKER_FIELDS);
             }
             result
         } else if stream.contains("@depth") {
+            let is_fast = self.usdm_fast_depth && stream.ends_with("@depth@0ms");
             let result = self.handle_depth(stream, envelope.data.get(), received_timestamp_ns);
-            self.warn_unknown_fields("depth", envelope.data, DEPTH_FIELDS);
+            if is_fast {
+                self.fast_depth_frames += 1;
+                if self.fast_depth_frames == 1
+                    || self.fast_depth_frames.is_multiple_of(HIGH_RATE_AUDIT_EVERY)
+                {
+                    self.warn_unknown_fields("depth", envelope.data, DEPTH_FIELDS);
+                }
+            } else {
+                self.warn_unknown_fields("depth", envelope.data, DEPTH_FIELDS);
+            }
             result
         } else if stream.contains("@trade") {
             let result = self.handle_trade(envelope.data.get(), received_timestamp_ns);
@@ -512,27 +526,9 @@ impl CategoryApp {
     }
 
     /// Handle JSON text control frames on a Spot SBE session (`serverShutdown`,
-    /// subscribe/unsubscribe acks).
+    /// subscribe/unsubscribe acks, and error responses).
     fn handle_sbe_text(&self, text: &str) -> Result<()> {
-        #[derive(Deserialize)]
-        struct SbeControlFrame {
-            #[serde(default)]
-            event: Option<SbeControlEvent>,
-        }
-        #[derive(Deserialize)]
-        struct SbeControlEvent {
-            #[serde(rename = "e", default)]
-            kind: Option<String>,
-        }
-        if let Ok(frame) = serde_json::from_str::<SbeControlFrame>(text)
-            && frame
-                .event
-                .and_then(|e| e.kind)
-                .is_some_and(|kind| kind == "serverShutdown")
-        {
-            bail!("Binance spot SBE serverShutdown received; reconnecting");
-        }
-        Ok(())
+        check_sbe_control_text(text)
     }
 
     /// Decode and dispatch one Binance Spot SBE binary WebSocket frame.
@@ -578,6 +574,7 @@ impl CategoryApp {
                     first_update_id: Some(first_book_update_id),
                     previous_final_update_id: None,
                     st: None,
+                    fast_depth: false,
                     payload: BinancePayload::L2Update { changes },
                 };
                 self.handle_canonical_depth_diff_event(
@@ -609,6 +606,7 @@ impl CategoryApp {
                     first_update_id: None,
                     previous_final_update_id: None,
                     st: None,
+                    fast_depth: false,
                     payload: BinancePayload::Snapshot { bids, asks },
                 })
             }
@@ -636,6 +634,7 @@ impl CategoryApp {
                         first_update_id: None,
                         previous_final_update_id: None,
                         st: None,
+                        fast_depth: false,
                         payload: BinancePayload::Trade {
                             side: side_from_buyer_is_maker(trade.is_buyer_maker),
                             price: trade.price,
@@ -734,6 +733,7 @@ impl CategoryApp {
             first_update_id: None,
             previous_final_update_id: None,
             st,
+            fast_depth: false,
             payload: BinancePayload::Bbo {
                 bid_price,
                 bid_size,
@@ -786,6 +786,7 @@ impl CategoryApp {
             first_update_id: data.update_id,
             previous_final_update_id: data.previous_final_update_id,
             st: data.st,
+            fast_depth: false,
             payload: BinancePayload::Snapshot {
                 bids: levels_from_ws(data.bids, "depth bid")?,
                 asks: levels_from_ws(data.asks, "depth ask")?,
@@ -820,6 +821,7 @@ impl CategoryApp {
             first_update_id: None,
             previous_final_update_id: None,
             st: trade.st,
+            fast_depth: false,
             payload: BinancePayload::Trade {
                 side: side_from_buyer_is_maker(trade.buyer_is_maker),
                 price: parse_decimal_f64(VENUE, &trade.price, "trade price")?,
@@ -870,15 +872,11 @@ impl MarketRuntime {
     /// Publish a synthetic minute book image stamped with the receive time of
     /// the last venue book message applied to it, while archiving it at `event`'s
     /// wall-clock `received_timestamp_ns` so segment rotation and replay ordering
-    /// stay monotonic.
+    /// stay monotonic. Uses [`BinanceBookState::minute_image_live`] so active
+    /// `@depth@0ms` / `@bookTicker` overlays are preserved and `raw_book` is not
+    /// redundantly rebuilt.
     fn append_minute_image(&mut self, event: BinanceEvent, live_received_ns: i64) -> Result<()> {
-        let updates = match &event.payload {
-            BinancePayload::Snapshot { bids, asks } => {
-                self.book_state
-                    .apply_snapshot_live(event.source_sequence, bids, asks)
-            }
-            _ => Vec::new(),
-        };
+        let updates = self.book_state.minute_image_live();
         let sequence_number = self.live.add(
             live_received_ns,
             live_received_ns,
@@ -954,6 +952,43 @@ impl MarketRuntime {
     }
 }
 
+/// Inspect a JSON text control frame on a Spot SBE session: bail on either
+/// top-level or nested `serverShutdown` so systemd reconnects immediately, and
+/// warn on `SUBSCRIBE` error frames.
+fn check_sbe_control_text(text: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    struct SbeControlFrame<'a> {
+        #[serde(rename = "e", default, borrow)]
+        kind: Option<WsStr<'a>>,
+        #[serde(default, borrow)]
+        event: Option<SbeControlEvent<'a>>,
+        #[serde(default, borrow)]
+        error: Option<&'a RawValue>,
+        #[serde(default)]
+        code: Option<i64>,
+    }
+    #[derive(Deserialize)]
+    struct SbeControlEvent<'a> {
+        #[serde(rename = "e", default, borrow)]
+        kind: Option<WsStr<'a>>,
+    }
+    if let Ok(frame) = serde_json::from_str::<SbeControlFrame>(text) {
+        let is_shutdown = frame.kind.as_deref() == Some("serverShutdown")
+            || frame
+                .event
+                .and_then(|e| e.kind)
+                .as_deref()
+                == Some("serverShutdown");
+        if is_shutdown {
+            bail!("Binance spot SBE serverShutdown received; reconnecting");
+        }
+        if frame.error.is_some() || frame.code.is_some() {
+            eprintln!("Binance spot SBE control error frame: {text}");
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 struct BinanceEvent {
     timestamp_ns: i64,
@@ -965,6 +1000,7 @@ struct BinanceEvent {
     first_update_id: Option<i64>,
     previous_final_update_id: Option<i64>,
     st: Option<i32>,
+    fast_depth: bool,
     payload: BinancePayload,
 }
 
@@ -1002,6 +1038,10 @@ impl BinanceEvent {
                 optional_long_value(self.previous_final_update_id),
             ),
             ("st".to_string(), optional_value(self.st.map(Value::Int))),
+            (
+                "fastDepth".to_string(),
+                optional_value(self.fast_depth.then_some(Value::Boolean(true))),
+            ),
             ("payload".to_string(), payload),
         ])
     }
@@ -1328,6 +1368,7 @@ mod tests {
                 first_update_id: Some(40),
                 previous_final_update_id: Some(39),
                 st: Some(1),
+                fast_depth: false,
                 payload: BinancePayload::Snapshot {
                     bids: vec![
                         Level {
@@ -1361,6 +1402,7 @@ mod tests {
                 first_update_id: None,
                 previous_final_update_id: None,
                 st: Some(1),
+                fast_depth: false,
                 payload: BinancePayload::Trade {
                     side: Side::Sell,
                     price: 100.5,
@@ -1384,6 +1426,7 @@ mod tests {
                 first_update_id: None,
                 previous_final_update_id: None,
                 st: Some(1),
+                fast_depth: false,
                 payload: BinancePayload::Trade {
                     side: Side::Buy,
                     price: 0.0,
@@ -1408,6 +1451,7 @@ mod tests {
                 first_update_id: None,
                 previous_final_update_id: None,
                 st: Some(1),
+                fast_depth: false,
                 payload: BinancePayload::Trade {
                     side: Side::Buy,
                     price: 99.0,
@@ -1431,6 +1475,7 @@ mod tests {
                 first_update_id: None,
                 previous_final_update_id: None,
                 st: None,
+                fast_depth: false,
                 payload: BinancePayload::Trade {
                     side: Side::Buy,
                     price: 100.5,
@@ -1526,9 +1571,36 @@ mod tests {
                 "{json}"
             );
         }
+        for json in [
+            r#"{"u":123,"s":"BTCUSDT","b":"100.0","B":"1.0","a":"101.0","A":"2.0"}"#,
+            r#"{"e":"bookTicker","u":123,"E":1,"T":1,"s":"BTCUSDT","ps":"BTCUSDT","b":"100.0","B":"1.0","a":"101.0","A":"2.0","st":1}"#,
+        ] {
+            assert!(
+                unknown_fields(message(json), BOOK_TICKER_FIELDS).is_empty(),
+                "{json}"
+            );
+        }
         assert_eq!(
             unknown_fields(message(r#"{"e":"trade","zz":1}"#), TRADE_FIELDS),
             vec!["zz"]
+        );
+    }
+
+    #[test]
+    fn sbe_control_text_detects_both_shutdown_shapes_and_allows_acks() {
+        assert!(check_sbe_control_text(r#"{"result":null,"id":1}"#).is_ok());
+        assert!(check_sbe_control_text(r#"{"error":{"code":-1,"msg":"bad"},"id":1}"#).is_ok());
+        assert!(
+            check_sbe_control_text(r#"{"e":"serverShutdown","E":1700000000000}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("serverShutdown")
+        );
+        assert!(
+            check_sbe_control_text(r#"{"event":{"e":"serverShutdown","E":1700000000000}}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("serverShutdown")
         );
     }
 
@@ -1605,6 +1677,7 @@ mod tests {
             first_update_id: None,
             previous_final_update_id: None,
             st: None,
+            fast_depth: false,
             payload,
         }
     }

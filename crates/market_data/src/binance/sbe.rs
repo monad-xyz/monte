@@ -282,7 +282,7 @@ fn scale_decimal(mantissa: i64, exponent: i8) -> f64 {
     if exponent == 0 {
         m
     } else if exponent < 0 {
-        let neg = (-exponent) as usize;
+        let neg = exponent.unsigned_abs() as usize;
         if neg < POW10.len() {
             m / POW10[neg]
         } else {
@@ -618,5 +618,8 @@ mod tests {
         let mut bad_schema = encode_best_bid_ask(1, 1, 0, 0, 1, 1, 2, 1, "BTCUSDT");
         bad_schema[4] = 99;
         assert!(decode_frame(&bad_schema).is_err());
+        // Extreme i8::MIN (-128) exponent must not panic in debug builds.
+        let extreme = encode_best_bid_ask(1, 1, i8::MIN, i8::MIN, 1, 1, 2, 1, "BTCUSDT");
+        assert!(decode_frame(&extreme).is_ok());
     }
 }

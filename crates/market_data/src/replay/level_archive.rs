@@ -300,13 +300,13 @@ const TRADE_TYPE_BYTES: usize = 24;
 /// An archived `tradeType`, held inline so that reading one allocates
 /// nothing.
 #[derive(Clone, Copy)]
-struct ArchivedTradeType {
+pub(super) struct ArchivedTradeType {
     len: usize,
     bytes: [u8; TRADE_TYPE_BYTES],
 }
 
 impl ArchivedTradeType {
-    fn matches(&self, expected: &str) -> bool {
+    pub(super) fn matches(&self, expected: &str) -> bool {
         self.len == expected.len()
             && self.len <= TRADE_TYPE_BYTES
             && self.bytes[..self.len] == *expected.as_bytes()

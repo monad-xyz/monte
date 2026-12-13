@@ -1,5 +1,6 @@
 use super::binance_book::BinanceBookState;
 use super::continuation::ReplayContinuation;
+use super::level_archive::ArchivedTradeType;
 use super::recorded_markets::find_market_dir;
 use super::segments::Segments;
 use super::{ArchivedSide, collect_packets};
@@ -147,6 +148,7 @@ struct BinanceReplayEvent {
     timestamp_ns: i64,
     venue_timestamp_ns: Option<i64>,
     source_sequence: Option<i64>,
+    fast_depth: bool,
     kind: BinanceReplayEventKind,
 }
 
@@ -190,14 +192,12 @@ impl BinanceReplayEvent {
                 &asks,
             ),
             BinanceReplayEventKind::L2Update { changes } => {
-                // If an arbitrated `@depth@0ms` fast diff already advanced the
-                // book past this canonical `@depth@100ms` update ID, skip the
-                // redundant update while keeping `raw_book` exact.
-                if let (Some(u), Some(latest)) = (self.source_sequence, book_state.latest_update_id())
-                    && u <= latest
-                    && !book_state.has_active_overlay()
-                {
-                    Vec::new()
+                if self.fast_depth {
+                    if let Some(u) = self.source_sequence {
+                        book_state.apply_fast_l2_update_replay(timestamp, instrument, u, &changes)
+                    } else {
+                        Vec::new()
+                    }
                 } else {
                     book_state.apply_l2_update_replay(
                         timestamp,
@@ -246,6 +246,8 @@ struct ArchivedRecord {
     timestamp_ns: i64,
     #[serde(default)]
     source_sequence: Option<i64>,
+    #[serde(default)]
+    fast_depth: Option<bool>,
     payload: ArchivedPayload,
 }
 
@@ -266,7 +268,7 @@ enum ArchivedPayload {
         price: f64,
         size: f64,
         #[serde(rename = "tradeType", default)]
-        trade_type: Option<String>,
+        trade_type: Option<ArchivedTradeType>,
     },
     Bbo {
         #[serde(rename = "bidPrice")]
@@ -346,9 +348,7 @@ fn to_event(record: &ArchivedRecord) -> BinanceReplayEvent {
             side: (*side).into(),
             price: *price,
             size: *size,
-            book_trade: trade_type
-                .as_deref()
-                .is_none_or(|kind| kind == BOOK_TRADE_TYPE),
+            book_trade: trade_type.is_none_or(|kind| kind.matches(BOOK_TRADE_TYPE)),
         },
         ArchivedPayload::Bbo {
             bid_price,
@@ -366,6 +366,7 @@ fn to_event(record: &ArchivedRecord) -> BinanceReplayEvent {
         timestamp_ns,
         venue_timestamp_ns: super::venue_time(record.timestamp_ns, timestamp_ns),
         source_sequence: record.source_sequence,
+        fast_depth: record.fast_depth.unwrap_or(false),
         kind,
     }
 }
