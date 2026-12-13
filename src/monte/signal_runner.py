@@ -44,7 +44,7 @@ def _validate_concrete_subject(value: str, field_name: str) -> None:
     if (
         not isinstance(value, str)
         or not value
-        or any(ch.isspace() for ch in value)
+        or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
         or "*" in value
         or ">" in value
         or not all(value.split("."))
@@ -429,7 +429,7 @@ class SignalRunnerConfig:
             if (
                 not isinstance(subject, str)
                 or not subject
-                or any(ch.isspace() for ch in subject)
+                or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in subject)
                 or not all(subject.split("."))
             ):
                 raise ValueError(

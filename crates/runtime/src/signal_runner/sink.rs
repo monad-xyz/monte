@@ -271,6 +271,8 @@ impl SignalSink for NatsSignalSink {
             || subject
                 .chars()
                 .any(|ch| ch.is_whitespace() || ch.is_ascii_control())
+            || subject.contains('*')
+            || subject.contains('>')
             || subject.split('.').any(str::is_empty)
         {
             eprintln!("signal runner NATS sink rejected invalid publish subject {subject:?}");

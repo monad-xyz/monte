@@ -568,7 +568,9 @@ fn is_valid_channel_name(value: &str) -> bool {
 
 fn is_valid_concrete_subject(value: &str) -> bool {
     !value.is_empty()
-        && !value.chars().any(char::is_whitespace)
+        && !value
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_ascii_control())
         && !value.contains('*')
         && !value.contains('>')
         && value.split('.').all(|token| !token.is_empty())

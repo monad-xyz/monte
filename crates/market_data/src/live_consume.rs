@@ -90,6 +90,15 @@ fn validate_nats_subject(subject: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_nats_publish_subject(subject: &str, label: &str) -> Result<()> {
+    validate_nats_subject(subject, label)?;
+    anyhow::ensure!(
+        !subject.contains('*') && !subject.contains('>'),
+        "invalid NATS {label} (wildcards not allowed on publish): {subject:?}"
+    );
+    Ok(())
+}
+
 impl NatsClient {
     /// Connect to `addr`, `host:port` or `user:pass@host:port` /
     /// `token@host:port` as [`crate::live_publish::nats_addr_from_url`]
@@ -101,8 +110,9 @@ impl NatsClient {
         Self::connect_inner(addr, client_name, subjects, None, None)
     }
 
-    /// Like [`Self::connect`], but bounds TCP connect, initial `INFO` handshake
-    /// read, and subsequent socket writes with explicit timeouts.
+    /// Like [`Self::connect`], but bounds total TCP connect time, initial
+    /// `INFO`/auth handshake, `answer_server` reads, and socket writes with
+    /// explicit timeouts.
     pub fn connect_with_timeouts(
         addr: &str,
         client_name: &str,
@@ -133,13 +143,22 @@ impl NatsClient {
         let stream = match connect_timeout {
             Some(timeout) => {
                 use std::net::ToSocketAddrs;
+                let deadline = Instant::now() + timeout;
                 let mut last_err = None;
                 let mut connected = None;
                 for sock_addr in host
                     .to_socket_addrs()
                     .with_context(|| format!("failed to resolve {host}"))?
                 {
-                    match TcpStream::connect_timeout(&sock_addr, timeout) {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        last_err = Some(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("timed out after {timeout:?} connecting to {host}"),
+                        ));
+                        break;
+                    }
+                    match TcpStream::connect_timeout(&sock_addr, remaining) {
                         Ok(stream) => {
                             connected = Some(stream);
                             break;
@@ -185,10 +204,7 @@ impl NatsClient {
         let server = nats_auth::read_server_info(&info).map_err(|error| anyhow!(error))?;
         client.write_line(&nats_auth::connect_line(client_name, auth.as_ref()))?;
         if auth.is_some() || server.auth_required {
-            client.await_connect_accepted()?;
-        }
-        if io_timeout.is_some() {
-            client.set_read_timeout(None)?;
+            client.await_connect_accepted(io_timeout)?;
         }
         for (index, subject) in subjects.iter().enumerate() {
             client.write_line(&format!("SUB {subject} {}", index + 1))?;
@@ -200,13 +216,13 @@ impl NatsClient {
 
     /// Ping after `CONNECT` and wait for the `PONG`: a server that rejects
     /// the credentials answers `-ERR` instead and closes the connection.
-    fn await_connect_accepted(&mut self) -> Result<()> {
+    fn await_connect_accepted(&mut self, io_timeout: Option<Duration>) -> Result<()> {
         self.write_line("PING")?;
         self.flush()?;
-        self.set_read_timeout(Some(CONNECT_ACCEPT_TIMEOUT))?;
+        self.set_read_timeout(Some(io_timeout.unwrap_or(CONNECT_ACCEPT_TIMEOUT)))?;
         nats_auth::await_connect_accepted(&mut self.reader, &mut self.writer)
             .map_err(|error| anyhow!(error))?;
-        self.set_read_timeout(None)
+        self.set_read_timeout(io_timeout)
     }
 
     /// Add or remove a subscription without interrupting other instruments.
@@ -407,9 +423,9 @@ impl NatsClient {
         reply: Option<&str>,
         payload: &[u8],
     ) -> Result<()> {
-        validate_nats_subject(subject, "subject")?;
+        validate_nats_publish_subject(subject, "subject")?;
         if let Some(reply) = reply {
-            validate_nats_subject(reply, "reply subject")?;
+            validate_nats_publish_subject(reply, "reply subject")?;
         }
         match reply {
             Some(reply) => self.write_line(&format!("PUB {subject} {reply} {}", payload.len()))?,
