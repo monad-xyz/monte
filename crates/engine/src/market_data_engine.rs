@@ -375,6 +375,11 @@ impl MarketDataEngineProfile {
             "signal_graph_trade_phases",
             &signal_graph.trade_event,
         );
+        write_event_phase_profile(
+            &mut output,
+            "signal_graph_market_data_phases",
+            &signal_graph.market_data_event,
+        );
 
         let mut signal_rows = signal_graph
             .signals
@@ -781,7 +786,11 @@ impl MarketDataEngine {
         let now_ns = self.live_now_ns.unwrap_or_else(|| update.timestamp());
         let mut now_notifications = self.signal_graph.set_now_ns(now_ns);
         #[cfg(feature = "profiling")]
-        let md_start = self.profile.enabled().then(Instant::now);
+        let md_start = (self.profile.enabled()
+            && self
+                .signal_graph
+                .has_market_data_update_subscribers(&update.header.instrument))
+        .then(Instant::now);
         let mut market_data_notifications = self.signal_graph.on_market_data_update(&update);
         #[cfg(feature = "profiling")]
         if let Some(md_start) = md_start {

@@ -380,7 +380,11 @@ fn onchain_key(
     fallback_ts: u64,
 ) -> u64 {
     if let Some(attrs) = attrs {
-        if let Some(tx_hash) = attrs.transaction_hash.as_deref() {
+        if let Some(tx_hash) = attrs
+            .transaction_hash
+            .as_deref()
+            .filter(|h| !h.is_empty())
+        {
             return fnv1a_key(5, side, tx_hash.as_bytes(), taker);
         }
         if let Some(tx_idx) = attrs.transaction_index {

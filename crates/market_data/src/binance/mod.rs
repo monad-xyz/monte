@@ -924,7 +924,7 @@ impl MarketRuntime {
                     let venue_ts =
                         crate::replay::venue_time(event.timestamp_ns, event.received_timestamp_ns);
                     let mut updates = vec![monte_engine::MarketDataUpdate::public_trade_update(
-                        self.live.instrument_id(),
+                        self.live.instrument_id().clone(),
                         monte_feed::PublicTradeUpdate::Binance(monte_feed::BinanceTradeUpdate {
                             trade_update: monte_feed::TradeUpdate::new(ts, *side, *price, *size),
                             buyer_is_maker: Some(extra.buyer_is_maker),

@@ -352,3 +352,75 @@ fn archived_coinbase_and_lighter_trade_metadata_decode_into_venue_variants() {
         other => panic!("expected Lighter public trade, got {other:?}"),
     }
 }
+
+#[test]
+fn archived_bybit_and_okx_trade_metadata_decode_into_venue_variants() {
+    let bybit_payload = ArchivedPayload::Trade {
+        side: ArchivedSide::Buy,
+        price: 0.04,
+        size: 120.0,
+        trade_type: None,
+        taker_order_id: None,
+        maker_order_id: None,
+        block_trade: Some(true),
+        rpi: Some(false),
+        count: None,
+        tx_hash: None,
+        is_maker_ask: None,
+        ask_account_id: None,
+        bid_account_id: None,
+        ask_order_id: None,
+        bid_order_id: None,
+    };
+    let bybit_kind = event_kind(&archive_without_a_book_trade_type(), &bybit_payload);
+    let bybit_updates = LevelEvent {
+        timestamp_ns: 30,
+        venue_timestamp_ns: None,
+        kind: bybit_kind,
+    }
+    .into_updates(InstrumentId::from("BYBIT.MONUSDTP"))
+    .unwrap();
+    assert_eq!(bybit_updates.len(), 1);
+    match &bybit_updates[0].payload {
+        monte_feed::MarketDataUpdatePayload::PublicTrade(monte_feed::PublicTradeUpdate::Bybit(
+            b,
+        )) => {
+            assert_eq!(b.block_trade, Some(true));
+            assert_eq!(b.rpi, Some(false));
+        }
+        other => panic!("expected Bybit public trade, got {other:?}"),
+    }
+
+    let okx_payload = ArchivedPayload::Trade {
+        side: ArchivedSide::Sell,
+        price: 0.04,
+        size: 80.0,
+        trade_type: None,
+        taker_order_id: None,
+        maker_order_id: None,
+        block_trade: None,
+        rpi: None,
+        count: Some(5),
+        tx_hash: None,
+        is_maker_ask: None,
+        ask_account_id: None,
+        bid_account_id: None,
+        ask_order_id: None,
+        bid_order_id: None,
+    };
+    let okx_kind = event_kind(&archive_without_a_book_trade_type(), &okx_payload);
+    let okx_updates = LevelEvent {
+        timestamp_ns: 40,
+        venue_timestamp_ns: None,
+        kind: okx_kind,
+    }
+    .into_updates(InstrumentId::from("OKX.MONUSDTP"))
+    .unwrap();
+    assert_eq!(okx_updates.len(), 1);
+    match &okx_updates[0].payload {
+        monte_feed::MarketDataUpdatePayload::PublicTrade(monte_feed::PublicTradeUpdate::Okx(o)) => {
+            assert_eq!(o.count, Some(5));
+        }
+        other => panic!("expected OKX public trade, got {other:?}"),
+    }
+}
