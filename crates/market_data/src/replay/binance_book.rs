@@ -208,7 +208,8 @@ impl BinanceBookState {
 
         // If a BBO overlay is still strictly ahead of this canonical diff,
         // emit only deeper levels (unless exact-fast already emitted them) and
-        // preserve `overlaid` for every suppressed price before mutating `raw_book`.
+        // preserve `overlaid` + `bbo_touched` for every suppressed price before
+        // mutating `raw_book`.
         if let Some(saved) = self.last_bbo
             && source_sequence.is_some_and(|u| u < saved.update_id)
         {
@@ -221,9 +222,13 @@ impl BinanceBookState {
                 if caught_up_exact_fast || shadowed {
                     let csz = self.consumer_size(change.side, change.price);
                     self.set_overlaid(change.side, change.price, csz);
+                    if !caught_up_exact_fast {
+                        self.upsert_bbo_touched(change.side, change.price, change.size);
+                    }
                 } else {
                     out.push(change.clone());
                     self.remove_overlaid(change.side, change.price);
+                    self.remove_bbo_touched(change.side, change.price);
                 }
             }
             self.raw_book.apply(changes);
@@ -297,9 +302,14 @@ impl BinanceBookState {
                     Side::Buy => change.price >= saved.bid_price,
                     Side::Sell => change.price <= saved.ask_price,
                 };
-                if !shadowed && self.consumer_size(change.side, change.price) != change.size {
-                    out.push(change.clone());
-                    self.set_overlaid(change.side, change.price, change.size);
+                if shadowed {
+                    self.upsert_bbo_touched(change.side, change.price, change.size);
+                } else {
+                    self.remove_bbo_touched(change.side, change.price);
+                    if self.consumer_size(change.side, change.price) != change.size {
+                        out.push(change.clone());
+                        self.set_overlaid(change.side, change.price, change.size);
+                    }
                 }
             }
             return out;
@@ -600,6 +610,32 @@ impl BinanceBookState {
                 price,
                 pre_bbo_size,
             });
+        }
+    }
+
+    fn upsert_bbo_touched(&mut self, side: Side, price: f64, depth_size: f64) {
+        if let Some(entry) = self
+            .bbo_touched
+            .iter_mut()
+            .find(|e| e.side == side && e.price.to_bits() == price.to_bits())
+        {
+            entry.pre_bbo_size = depth_size;
+        } else {
+            self.bbo_touched.push(BboTouchedPrice {
+                side,
+                price,
+                pre_bbo_size: depth_size,
+            });
+        }
+    }
+
+    fn remove_bbo_touched(&mut self, side: Side, price: f64) {
+        if let Some(idx) = self
+            .bbo_touched
+            .iter()
+            .position(|e| e.side == side && e.price.to_bits() == price.to_bits())
+        {
+            self.bbo_touched.swap_remove(idx);
         }
     }
 
@@ -1021,6 +1057,52 @@ mod tests {
             "transient BBO level must be removed when fast depth clears last_bbo"
         );
         assert_eq!(consumer.best_bid(), Some(100.0));
+        assert_eq!(consumer.size_at(Side::Sell, 101.0), 7.0);
+    }
+
+    #[test]
+    fn intermediate_fast_depth_under_bbo_does_not_resurrect_or_delete_bbo_levels() {
+        // Case 1: BBO drops best bid 100 -> 99; intermediate @depth@0ms cancels 100;
+        // catch-up @depth@0ms only updates 99 and must NOT resurrect cancelled 100.
+        let mut state = BinanceBookState::default();
+        let mut consumer = LocalBook::default();
+        let (bids, asks) = state.apply_snapshot(
+            Some(100),
+            &[lvl(100.0, 5.0), lvl(99.0, 3.0)],
+            &[lvl(101.0, 6.0)],
+        );
+        consumer.reset(&bids, &asks);
+
+        let bbo = state.apply_bbo(Some(103), 99.0, 4.0, 101.0, 6.0);
+        apply_to_consumer(&mut consumer, &bbo);
+        assert!(
+            state
+                .apply_fast_l2_update(102, &[chg(Side::Buy, 100.0, 0.0)])
+                .is_empty()
+        );
+        let catchup = state.apply_fast_l2_update(103, &[chg(Side::Buy, 99.0, 4.0)]);
+        apply_to_consumer(&mut consumer, &catchup);
+        assert_eq!(consumer.size_at(Side::Buy, 100.0), 0.0);
+        assert_eq!(consumer.best_bid(), Some(99.0));
+
+        // Case 2: BBO posts new best bid 100.5; intermediate @depth@0ms adds 100.5;
+        // catch-up @depth@0ms updates ask only and must NOT delete live best bid 100.5.
+        let mut state = BinanceBookState::default();
+        let mut consumer = LocalBook::default();
+        let (bids, asks) = state.apply_snapshot(Some(100), &[lvl(100.0, 5.0)], &[lvl(101.0, 6.0)]);
+        consumer.reset(&bids, &asks);
+
+        let bbo = state.apply_bbo(Some(103), 100.5, 2.0, 101.0, 6.0);
+        apply_to_consumer(&mut consumer, &bbo);
+        assert!(
+            state
+                .apply_fast_l2_update(102, &[chg(Side::Buy, 100.5, 2.0)])
+                .is_empty()
+        );
+        let catchup = state.apply_fast_l2_update(103, &[chg(Side::Sell, 101.0, 7.0)]);
+        apply_to_consumer(&mut consumer, &catchup);
+        assert_eq!(consumer.best_bid(), Some(100.5));
+        assert_eq!(consumer.size_at(Side::Buy, 100.5), 2.0);
         assert_eq!(consumer.size_at(Side::Sell, 101.0), 7.0);
     }
 }
