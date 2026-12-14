@@ -304,16 +304,18 @@ Name each activity by what it does, and qualify it with **replay** or
   - Replaces: "strategy position" and `strategy_position`.
 - **Starting positions**: where a run starts, per instrument. Not part of the
   strategy config. Live, read from the account: a perpetual's position, or a
-  spot account's base balance less the venue's `target_base_quantity`. In a
-  simulation, the spec's `starting_positions`.
+  spot or outcome account's base balance less the venue's
+  `target_base_quantity`. In a simulation, the spec's `starting_positions`.
   - In code: `RuntimeBuildOptions.starting_positions`.
-- **Target base quantity**: the base balance a spot account holds when flat, set
-  as `target_base_quantity` on a spot venue (`Kuru2`, `Crystal`, `Kraken`,
-  `Extended` spot, `Okx` spot, `Binance` spot, `Bybit` spot, `Coinbase`, or
-  `Polymarket`) in `runtime.json`. Because spot accounts cannot short (sell
-  tokens they do not hold), a market maker pre-funds a neutral base-token buffer
-  to sell from; a live run starts at `base_balance - target_base_quantity` so
-  that neutral buffer counts as position `0`.
+- **Target base quantity**: the base balance a spot or fully collateralized
+  outcome account holds when flat, set as `target_base_quantity` on a spot or
+  outcome venue (`Kuru2`, `Crystal`, `Kraken`, `Extended` spot, `Okx` spot,
+  `Binance` spot, `Bybit` spot, `Coinbase`, `Polymarket`, or `Hyperliquid`
+  HIP-4 outcomes) in `runtime.json`. Because spot and outcome accounts cannot
+  short (sell tokens they do not hold), a market maker pre-funds a neutral
+  base-token buffer to sell from; a live run starts at
+  `base_balance - target_base_quantity` so that neutral buffer counts as
+  position `0`.
 - **Global position**: positions in several instruments converted into an
   equivalent position by a global position projector, which states the
   conversion explicitly.

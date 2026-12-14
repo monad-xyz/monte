@@ -33,14 +33,17 @@ pub fn perpl_order_rules(params: &PerplMarketParams) -> OrderSizeRules {
     }
 }
 
-/// Hyperliquid: whole lots of `10^-sz_decimals`, and an order must be worth
-/// at least 10 USDC, which the venue refuses as a local check would, so a
-/// reducing order under it is not sent at all. Strategy simulation applies
-/// the same minimum and size grid.
-pub fn hyperliquid_order_rules(sz_decimals: u32) -> OrderSizeRules {
+/// Hyperliquid: whole lots of `10^-sz_decimals`. Main-dex perps enforce a
+/// 10 USDC minimum notional; HIP-4 outcomes size in whole shares (`sz_decimals = 0`)
+/// with a 1 USDC minimum notional, matching `min_order_notional` in simulation.
+pub fn hyperliquid_order_rules(sz_decimals: u32, is_outcome: bool) -> OrderSizeRules {
     OrderSizeRules {
         size_units: Some(10f64.powi(sz_decimals as i32)),
-        min_notional: monte_venues::hyperliquid::MIN_ORDER_NOTIONAL,
+        min_notional: if is_outcome {
+            monte_venues::hyperliquid::OUTCOME_MIN_ORDER_NOTIONAL
+        } else {
+            monte_venues::hyperliquid::MIN_ORDER_NOTIONAL
+        },
         min_quantity: 0.0,
     }
 }
@@ -312,11 +315,17 @@ mod tests {
     /// so the strategy sends no order to reduce it. Sizes snap to `10^-sz_decimals`.
     #[test]
     fn hyperliquid_orders_must_be_worth_ten_usdc_and_on_size_grid() {
-        let rules = hyperliquid_order_rules(5);
+        let rules = hyperliquid_order_rules(5, false);
         assert_eq!(rules.size_units, Some(100_000.0));
         assert!(!rules.meets_minimum(0.0001, 60_000.0));
         assert!(rules.meets_minimum(0.0002, 60_000.0));
         assert_eq!(rules.on_grid(0.00009000000000000021), 0.00009);
+
+        let outcome = hyperliquid_order_rules(0, true);
+        assert_eq!(outcome.size_units, Some(1.0));
+        assert_eq!(outcome.min_notional, 1.0);
+        assert!(!outcome.meets_minimum(1.0, 0.5));
+        assert!(outcome.meets_minimum(2.0, 0.5));
     }
 
     #[test]

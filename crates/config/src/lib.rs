@@ -382,6 +382,7 @@ impl VenueConfig {
             Self::Bybit(venue) if venue.category == Some(BybitCategoryConfig::Spot) => {
                 venue.target_base_quantity
             }
+            Self::Hyperliquid(venue) if venue.is_outcome() => venue.target_base_quantity,
             Self::Coinbase(venue) => venue.target_base_quantity,
             Self::Polymarket(venue) => venue.target_base_quantity,
             Self::Univ3(venue) => venue.target_base_quantity,

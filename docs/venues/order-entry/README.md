@@ -18,7 +18,7 @@ How each venue's order entry behaves: how orders reach the venue, what it accept
 | [Bybit](bybit.md) | CEX | Spot, perpetual | V5 Trade WS + Private WS | No | Yes (per symbol) | None | [Yes](../market-data/bybit.md) |
 | [Coinbase](coinbase.md) | CEX | Spot | REST (CDP JWT) + `user` WS | No | No (`batch_cancel`) | None | [Yes](../market-data/coinbase.md) |
 | [Extended](extended.md) | Off-chain (Arc) | Spot, perpetual | SNIP-12 signed REST + account WS | `cancelId` replace | Yes (`massCancel`) | `deadmanswitch` (30 s) | [Yes](../market-data/extended.md) |
-| [Hyperliquid](hyperliquid.md) | Hyperliquid | Perpetual | Signed L1 actions over WS | `batchModify` (pipelined) | No | `scheduleCancel` (30 s) | [Yes](../market-data/hyperliquid.md) |
+| [Hyperliquid](hyperliquid.md) | Hyperliquid | Perpetual, prediction market (HIP-4) | Signed L1 actions over WS | `batchModify` (pipelined) | No | `scheduleCancel` (30 s) | [Yes](../market-data/hyperliquid.md) |
 | [Kraken](kraken.md) | CEX | Spot | Auth WS v2 + REST v0 | No | No (account-wide only) | None | [Yes](../market-data/kraken.md) |
 | [Lighter](lighter.md) | Lighter | Perpetual | Signed Schnorr tx over REST + WS | No | Yes (`CancelAllOrders`) | None | [Yes](../market-data/lighter.md) |
 | [OKX](okx.md) | CEX | Spot, perpetual | Private WS v5 | In-place `batch-amend-orders` | No | `cancel-all-after` (30 s) | [Yes](../market-data/okx.md) |
@@ -55,7 +55,7 @@ New to trading terms? See the [Trading & Market-Making Primer](../../trading-pri
 | [Bybit](bybit.md) | `bybit-oe`, V5 Trade WS + Private WS | `BYBIT_API_KEY` + `BYBIT_API_SECRET` (no gas); UTA balances | No | None (rejected at startup) | None |
 | [Coinbase](coinbase.md) | `coinbase-oe`, REST + `user` WS | CDP API key name + private key (no gas); portfolio spot balances | No | None (rejected at startup) | None |
 | [Extended](extended.md) | `extended-oe`, SNIP-12 REST + account WS | `EXTENDED_API_KEY` + Stark key (`STRATEGY_PRIVATE_KEY`, no gas); USDC collateral / spot balances | No | New signed order with `cancelId`; matching-engine reject cancels parent (local/REST reject keeps parent) | None |
-| [Hyperliquid](hyperliquid.md) | `hyperliquid-oe`, signed L1 WS | API wallet key for `account_address` (no gas); perp balance | No | `batchModify` by cloid (new cloid, pipelined); crossing cancels old | None |
+| [Hyperliquid](hyperliquid.md) | `hyperliquid-oe`, signed L1 WS | API wallet key for `account_address` (no gas); perp balance (perps) / spot USDC + outcome shares (HIP-4) | No | `batchModify` by cloid (new cloid, pipelined); crossing cancels old | None |
 | [Kraken](kraken.md) | `kraken-oe`, Auth WS v2 + REST v0 | `KRAKEN_API_KEY` + base64 secret (no gas); spot balances | No | None (rejected at startup) | None |
 | [Lighter](lighter.md) | `lighter-oe`, REST (1 batch in flight) + WS | API key private key (no gas); USDC collateral | No | None (rejected at startup) | None |
 | [OKX](okx.md) | `okx-oe`, Private WS v5 | `OKX_API_KEY`, `OKX_API_SECRET`, `OKX_API_PASSPHRASE` (no gas); trading account | No | In-place `batch-amend-orders` (`cxlOnFail: false`); refused keeps parent | None |
@@ -79,7 +79,7 @@ New to trading terms? See the [Trading & Market-Making Primer](../../trading-pri
 | [Bybit](bybit.md) | `execution.<category>` | Account (linear) / balance − `target_base_quantity` (spot) | Cancelled | One REST `cancel-all` · 10 s | REST `cancel-all` for `(category, symbol)` |
 | [Coinbase](coinbase.md) | `user` channel (cumulative deltas) | Balance − `target_base_quantity` | Cancelled | Batched `batch_cancel` by order ID · 10 s | REST `batch_cancel` of open orders on product |
 | [Extended](extended.md) | Account WS `TRADE` | Account (perp) / balance − `target_base_quantity` (spot) | Cancelled (other market stops startup) | One `massCancel` · 10 s | Worker sends `massCancel` (DMS stays armed) |
-| [Hyperliquid](hyperliquid.md) | `userFills` | Account | Cancelled | Cancel per order (1 batch) · 10 s | Socket cancels + REST open-orders sweep (`scheduleCancel` fallback) |
+| [Hyperliquid](hyperliquid.md) | `userFills` | Account (perp) / `+<enc>` share balance − `target_base_quantity` (HIP-4) | Cancelled | Cancel per order (1 batch) · 10 s | Socket cancels + REST open-orders sweep (`scheduleCancel` fallback) |
 | [Kraken](kraken.md) | `executions` channel (`trade`) | Config (`target_base_quantity`) | Cancelled | Cancel per order by `cl_ord_id` · 10 s | Socket `cancel_order` + REST `OpenOrders` sweep |
 | [Lighter](lighter.md) | `account_all_trades` | Account | Cancelled | One `CancelAllOrders` · 10 s | Worker sends `CancelAllOrders` |
 | [OKX](okx.md) | `orders` channel | Account (perp) / balance − `target_base_quantity` (spot) | Cancelled (other inst stops startup) | Batched by `clOrdId` (chunks of 20) · 10 s | Socket `batch-cancel-orders` + REST sweep (`cancel-all-after` fallback) |

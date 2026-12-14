@@ -68,7 +68,7 @@ and process layout.
 | Crypto.com (CDC) | [✓](venues/market-data/cdc.md) |  | CEX | Spot, perpetual | Levels |
 | Extended | [✓](venues/market-data/extended.md) | [✓](venues/order-entry/extended.md) | Off-chain (Arc) | Spot, perpetual | Levels |
 | Gate | [✓](venues/market-data/gate.md) |  | CEX | Spot, perpetual | Levels |
-| Hyperliquid | [✓](venues/market-data/hyperliquid.md) | [✓](venues/order-entry/hyperliquid.md) | Hyperliquid | Perpetual | Levels |
+| Hyperliquid | [✓](venues/market-data/hyperliquid.md) | [✓](venues/order-entry/hyperliquid.md) | Hyperliquid | Perpetual, spot, prediction market | Levels |
 | Kraken | [✓](venues/market-data/kraken.md) | [✓](venues/order-entry/kraken.md) | CEX | Spot | Levels |
 | KuCoin | [✓](venues/market-data/kucoin.md) |  | CEX | Spot, perpetual | Levels |
 | Lighter | [✓](venues/market-data/lighter.md) | [✓](venues/order-entry/lighter.md) | Lighter | Perpetual | Levels |

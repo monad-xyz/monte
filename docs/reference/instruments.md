@@ -63,7 +63,7 @@ practice:
 | **Perpetual ("perp")** | A margin-backed derivative with no expiry date that tracks an asset's price. Lets you go long or short easily using collateral. | Symbol ends in **`P`** | `BINANCE.BTCUSDTP`, `HYPERLIQUID.BTCUSDCP`, `PERPL.MONAUSDP`, `OKX.XAUUSDTP` |
 | **AMM pool** | An on-chain Automated Market Maker (no resting orders; liquidity sits on a price curve). `monte` turns the curve into price levels. | `VENUE.<chain_id>.<BASE><QUOTE>_<fee_or_tick>` | `UNIV4.143.MONUSDC_500`, `UNIV3.143.WETHUSDC_500`, `SLIPSTREAM.8453.ETHUSDC_100` |
 | **US equities (via Databento)** | Stock market feeds. One stock recorded under multiple feeds/schemas is multiple instruments. | `DB.EQUSM.<TICKER>` (composite) or `<MIC>.<SCHEMA>.<TICKER>` | `DB.EQUSM.SPY`, `XNAS.DBMBP10.SPY`, `XNAS.DBMBO.SPY` |
-| **Prediction market** | Binary outcome shares priced between `$0.00` and `$1.00` (representing implied probability). | `POLYMARKET.<SLUG>_<OUTCOME>_<HASH8>` | `POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172` |
+| **Prediction market** | Binary outcome shares priced between `$0.00` and `$1.00` (representing implied probability). | `POLYMARKET.<SLUG>_<OUTCOME>_<HASH8>` · `HYPERLIQUID.OUTCOME.<ID>_<SIDE>` | `POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172`, `HYPERLIQUID.OUTCOME.71338_YES`, `HYPERLIQUID.OUTCOME.67562_LONG`, `HYPERLIQUID.OUTCOME.70373_NOP` |
 | **Aggregated price feed** | Reference-only oracle prices (no order sizes; used as Signal inputs, cannot be traded directly). | `PYTH.<ASSET_CLASS>.<SYMBOL>` | `PYTH.METAL.XAUUSD`, `PYTH.FX.EURUSD` |
 
 ## Canonical IDs
@@ -77,6 +77,7 @@ naming rule in `crates/venues/src/` (see
 | `KURU2.MONUSDC` | `KURU2` | `MONUSDC` | Spot `MON/USDC` on Kuru v2 |
 | `BINANCE.BTCUSDTP` | `BINANCE` | `BTCUSDTP` | Perpetual `BTC/USDT` on Binance (`P` = perpetual) |
 | `HYPERLIQUID.XYZ.TSLAUSDCP` | `HYPERLIQUID` | `XYZ.TSLAUSDCP` | Builder-dex (`XYZ`) perpetual on Hyperliquid |
+| `HYPERLIQUID.OUTCOME.71338_YES` | `HYPERLIQUID` | `OUTCOME.71338_YES` | HIP-4 outcome `71338`, side `0` (`YES`) on Hyperliquid (native ID `#713380`, where `encoding = 10 * outcome + side`) |
 | `XNAS.DBMBP10.SPY` | `XNAS` | `DBMBP10.SPY` | NASDAQ (`XNAS`) 10-level Databento book for `SPY` |
 | `UNIV4.143.MONUSDC_500` | `UNIV4` | `143.MONUSDC_500` | Uniswap v4 pool on chain `143` (Monad), `500` pips (`0.05%`) fee |
 | `PYTH.METAL.XAUUSD` | `PYTH` | `METAL.XAUUSD` | Pyth Pro metals feed for gold (`XAU/USD`) |
@@ -86,11 +87,14 @@ Rules to remember when handling instrument IDs in code:
 - **Always split on the first dot only:** the **symbol** is everything after
   the first dot (`instrument.split(".", 1)` in Python, `split_once('.')` in
   Rust). A dot inside a symbol separates a **namespace** (such as a Hyperliquid
-  builder dex, a Databento schema, a chain ID, or a Pyth asset class). Never
-  take only the last segment — `TSLAUSDCP` or `SPY` alone can refer to a
-  different market.
+  builder dex, Hyperliquid's `OUTCOME` namespace, a Databento schema, a chain
+  ID, or a Pyth asset class). Never take only the last segment — `TSLAUSDCP` or
+  `SPY` alone can refer to a different market.
 - **Perpetual suffix `P`:** perpetual symbols normally end in `P` (`BINANCE.BTCUSDT`
   is spot; `BINANCE.BTCUSDTP` is perpetual). The `P` is part of the symbol.
+  Hyperliquid HIP-4 outcomes under the `OUTCOME.` namespace are never
+  perpetuals even when a side label ends in `P` (for example,
+  `HYPERLIQUID.OUTCOME.70373_NOP`).
 - **Never use venue display names or legacy aliases:** always write canonical
   IDs in Signals, Strategies, and CLI flags — not `BTC/USD`, `BTC-USDT-SWAP`,
   or the retired `KURU` alias.
@@ -111,7 +115,8 @@ or integer ID.
 | Perpl | `{"market_id": 31}` | `PERPL.SOLAUSDP` |
 | Binance | `{"category": "perp", "symbol": "BTCUSDT"}` | `BINANCE.BTCUSDTP` |
 | Coinbase | `{"product_id": "MON-USD"}` | `COINBASE.MONUSD` |
-| Hyperliquid | `{"coin": "xyz:TSLA"}` | `HYPERLIQUID.XYZ.TSLAUSDCP` |
+| Hyperliquid (perp) | `{"coin": "xyz:TSLA"}` | `HYPERLIQUID.XYZ.TSLAUSDCP` |
+| Hyperliquid (HIP-4) | `{"coin": "#713380"}` | `HYPERLIQUID.OUTCOME.71338_YES` |
 | OKX | `{"inst_id": "BTC-USDT-SWAP"}` | `OKX.BTCUSDTP` |
 | Databento | `{"raw_symbol": "SPY"}` (+ dataset/schema) | `XNAS.DBMBP10.SPY` |
 | Pyth Pro | `{"pyth_lazer_id": 346}` | `PYTH.METAL.XAUUSD` |

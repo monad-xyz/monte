@@ -1747,11 +1747,7 @@ fn hyperliquid_venue_trades_one_main_dex_perp() {
         ),
         (
             HYPERLIQUID_VENUE.replace("\"BTC\"", "\"#538920\""),
-            "venue.native_id: must be a perp on Hyperliquid's main dex",
-        ),
-        (
-            HYPERLIQUID_VENUE.replace("\"BTC\"", "\" #538920\""),
-            "venue.native_id: must be a perp on Hyperliquid's main dex",
+            "venue.instrument: HIP-4 outcome coin requires a HYPERLIQUID.OUTCOME.* instrument",
         ),
         (
             HYPERLIQUID_VENUE.replace("HYPERLIQUID.BTCUSDCP", "OTHER.BTCUSDCP"),
@@ -1760,6 +1756,10 @@ fn hyperliquid_venue_trades_one_main_dex_perp() {
         (
             HYPERLIQUID_VENUE.replace("\"leverage\": 5", "\"leverage\": 2.5"),
             "venue.leverage: must be a whole number",
+        ),
+        (
+            format!("{HYPERLIQUID_VENUE},\n    \"target_base_quantity\": 0"),
+            "venue.target_base_quantity: not used for Hyperliquid perps",
         ),
         (
             format!("{HYPERLIQUID_VENUE},\n    \"account_address\": \"0x1234\""),
@@ -1771,6 +1771,76 @@ fn hyperliquid_venue_trades_one_main_dex_perp() {
             expected,
         );
     }
+    // Valid HIP-4 outcome config: no leverage, target_base_quantity required.
+    let hip4_venue = r##"    "instrument": "HYPERLIQUID.OUTCOME.71338_YES",
+    "tick_size": 0.001,
+    "native_id": "#713380",
+    "target_base_quantity": 0.0"##;
+    let hip4_runtime = |venue: &str| {
+        hyperliquid_runtime_json(venue)
+            .replace("HYPERLIQUID.BTCUSDCP", "HYPERLIQUID.OUTCOME.71338_YES")
+    };
+    let parsed = RuntimeConfig::from_json(&hip4_runtime(hip4_venue)).unwrap();
+    let VenueConfig::Hyperliquid(venue) = &parsed.venues[0] else {
+        panic!("expected Hyperliquid venue");
+    };
+    assert!(venue.is_outcome());
+    assert_eq!(venue.leverage, None);
+    assert_eq!(venue.target_base_quantity, Some(0.0));
+    assert_eq!(parsed.venues[0].target_base_quantity(), Some(0.0));
+    for (bad, expected) in [
+        (
+            format!("{hip4_venue},\n    \"leverage\": 2"),
+            "venue.leverage: Hyperliquid HIP-4 outcomes are fully collateralized and do not take leverage",
+        ),
+        (
+            hip4_venue.replace(",\n    \"target_base_quantity\": 0.0", ""),
+            "venue.target_base_quantity: required for Hyperliquid HIP-4 outcome markets",
+        ),
+        (
+            hip4_venue.replace("\"target_base_quantity\": 0.0", "\"target_base_quantity\": -1.0"),
+            "venue.target_base_quantity: must be non-negative",
+        ),
+        (
+            hip4_venue.replace("\"#713380\"", "\" #713380\""),
+            "venue.native_id: must not have leading or trailing whitespace",
+        ),
+        (
+            hip4_venue.replace("\"#713380\"", "\"#0713380\""),
+            "venue.native_id: HIP-4 outcome coin must be canonical '#<encoding>' with side 0 or 1",
+        ),
+        (
+            hip4_venue.replace("\"#713380\"", "\"#713382\""),
+            "venue.native_id: HIP-4 outcome coin must be canonical '#<encoding>' with side 0 or 1",
+        ),
+        (
+            hip4_venue.replace("\"#713380\"", "\"#4294967291\""),
+            "venue.native_id: HIP-4 outcome coin must be canonical '#<encoding>' with side 0 or 1",
+        ),
+        (
+            hip4_venue.replace("\"tick_size\": 0.001", "\"tick_size\": 1.0"),
+            "venue.tick_size: must be less than 1 for Hyperliquid HIP-4 outcome markets",
+        ),
+        (
+            hip4_venue.replace("\"#713380\"", "\"BTC\""),
+            "venue.native_id: HYPERLIQUID.OUTCOME.* instrument requires a HIP-4 '#<encoding>' native_id",
+        ),
+    ] {
+        assert_validation_message_contains(
+            RuntimeConfig::from_json(&hip4_runtime(&bad)),
+            expected,
+        );
+    }
+    let neg_tbq_err = RuntimeConfig::from_json(&hip4_runtime(
+        &hip4_venue.replace("\"target_base_quantity\": 0.0", "\"target_base_quantity\": -1.0"),
+    ))
+    .unwrap_err()
+    .to_string();
+    assert_eq!(
+        neg_tbq_err.matches("venue.target_base_quantity").count(),
+        1,
+        "unexpected duplicate validation error: {neg_tbq_err}"
+    );
     let venue = format!("{HYPERLIQUID_VENUE},\n    \"maker_fee_bps\": 0");
     assert_json_error_contains(
         RuntimeConfig::from_json(&hyperliquid_runtime_json(&venue)),

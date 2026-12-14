@@ -53,13 +53,21 @@ pub const DEFAULT_INFO_URL: &str = "https://api.hyperliquid.xyz/info";
 /// every such perp, and refused before it reaches the book.
 pub const MIN_ORDER_NOTIONAL: f64 = 10.0;
 
-/// The least an order on `instrument` may be worth, in quote, when it is a
-/// main-dex perp: [`MIN_ORDER_NOTIONAL`]. `None` for any other instrument,
-/// including Hyperliquid spot pairs, builder-dex perps, and HIP-4 outcomes,
+/// The least an order on a HIP-4 outcome may be worth, in USDC (`Order must
+/// have minimum value of 1 USDC`, confirmed on live mainnet).
+pub const OUTCOME_MIN_ORDER_NOTIONAL: f64 = 1.0;
+
+/// The least an order on `instrument` may be worth, in quote:
+/// [`MIN_ORDER_NOTIONAL`] (10 USDC) for main-dex perps and
+/// [`OUTCOME_MIN_ORDER_NOTIONAL`] (1 USDC) for HIP-4 outcomes. `None` for any
+/// other instrument, including Hyperliquid spot pairs and builder-dex perps,
 /// whose minimums order entry has not confirmed.
 pub fn min_order_notional(instrument: &str) -> Option<f64> {
     let instrument = monte_core::canonical_id(instrument);
     let symbol = instrument.strip_prefix(VENUE)?.strip_prefix('.')?;
+    if symbol.starts_with("OUTCOME.") {
+        return Some(OUTCOME_MIN_ORDER_NOTIONAL);
+    }
     (!symbol.contains('.') && monte_core::is_perp_symbol(symbol)).then_some(MIN_ORDER_NOTIONAL)
 }
 
@@ -674,10 +682,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_main_dex_perps_have_the_order_minimum() {
+    fn main_dex_perps_and_hip4_outcomes_have_order_minimums() {
         for (instrument, minimum) in [
             ("HYPERLIQUID.BTCUSDCP", Some(10.0)),
             ("HYPERLIQUID.MONUSDCP", Some(10.0)),
+            ("HYPERLIQUID.OUTCOME.71338_YES", Some(1.0)),
             ("HYPERLIQUID.XYZ.TSLAUSDCP", None),
             ("HYPERLIQUID.HYPEUSDC", None),
             ("BINANCE.BTCUSDTP", None),
@@ -942,7 +951,7 @@ mod tests {
             // Outcome instruments are never perps, even when the side ends in 'P'.
             assert!(!monte_core::is_perp_instrument(&def.instrument));
             assert!(!monte_core::is_perp_symbol(def.symbol()));
-            assert_eq!(min_order_notional(&def.instrument), None);
+            assert_eq!(min_order_notional(&def.instrument), Some(1.0));
         }
         // Embedded placeholders and malformed brace syntax.
         assert_eq!(

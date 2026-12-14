@@ -32,10 +32,10 @@ pub fn venue_starting_positions(
         | VenueConfig::Atlas(_)
         | VenueConfig::Perpl(_)
         | VenueConfig::HelloTrade(_)
-        | VenueConfig::Hyperliquid(_)
         | VenueConfig::Lighter(_)
         | VenueConfig::Qfex(_)
         | VenueConfig::Travix(_) => AccountRead::Position,
+        VenueConfig::Hyperliquid(venue) if !venue.is_outcome() => AccountRead::Position,
         VenueConfig::Extended(venue)
             if venue
                 .instrument
@@ -53,7 +53,8 @@ pub fn venue_starting_positions(
         {
             AccountRead::Position
         }
-        VenueConfig::Kuru2(_)
+        VenueConfig::Hyperliquid(_)
+        | VenueConfig::Kuru2(_)
         | VenueConfig::Crystal(_)
         | VenueConfig::Kraken(_)
         | VenueConfig::Extended(_)
@@ -66,8 +67,8 @@ pub fn venue_starting_positions(
         | VenueConfig::Univ3(_)
         | VenueConfig::Univ4(_) => {
             AccountRead::BaseBalance(config.target_base_quantity().ok_or(
-                "venue.target_base_quantity is required to trade spot live: set it to the base \
-                 balance the account holds when flat",
+                "venue.target_base_quantity is required to trade spot/outcomes live: set it to \
+                 the base balance the account holds when flat",
             )?)
         }
     };
@@ -303,5 +304,30 @@ mod tests {
             engine.strategy.starting_positions_by_instrument(),
             &BTreeMap::from([(weth, 0.006)])
         );
+    }
+
+    #[test]
+    fn hyperliquid_outcome_uses_target_base_quantity_and_base_balance() {
+        let balances = vec![
+            balance("+713380", "15", "deposited"),
+            balance("USDC", "997.745", "deposited"),
+        ];
+        assert_eq!(AccountRead::BaseBalance(10.0).position(&balances).unwrap(), 5.0);
+        // A HIP-4 outcome config without target_base_quantity is refused before any network call.
+        let venue = VenueConfig::Hyperliquid(monte_config::HyperliquidVenueConfig {
+            instrument: Some(InstrumentId::from("HYPERLIQUID.OUTCOME.71338_YES")),
+            tick_size: Some(0.001),
+            native_id: Some("#713380".to_owned()),
+            leverage: None,
+            target_base_quantity: None,
+            network: None,
+            account_address: None,
+            shutdown_grace_secs: None,
+            max_order_quantity: None,
+            max_order_quote_notional: None,
+            private_key_env: None,
+        });
+        let err = venue_starting_positions(&venue).unwrap_err();
+        assert!(err.contains("target_base_quantity is required"), "{err}");
     }
 }

@@ -92,6 +92,51 @@ fn hyperliquid_collateral_is_account_value_less_unrealized_pnl() {
 }
 
 #[test]
+fn hyperliquid_outcome_balances_read_spot_share_and_usdc() {
+    let data = json!({
+        "balances": [
+            {"coin": "OTHER_JUNK", "total": 123},
+            {"coin": "USDC", "token": 0, "total": "1250.50", "hold": "0.0"},
+            {"coin": "+713380", "token": 100713380, "total": "42", "hold": "10"},
+            {"coin": "+713381", "token": 100713381, "total": "7", "hold": "0"}
+        ]
+    });
+    let balances = hyperliquid::hyperliquid_outcome_balances(&data, "#713380").unwrap();
+    // Base outcome token must come first for AccountRead::BaseBalance, and both
+    // use kind="deposited" so WalletSnapshot::value_deposits values shares + USDC.
+    assert_eq!(balances[0].asset, "+713380");
+    assert_eq!(balances[0].amount, "42");
+    assert_eq!(balances[0].kind, "deposited");
+    assert_eq!(balances[1].asset, "USDC");
+    assert_eq!(balances[1].amount, "1250.5");
+    assert_eq!(balances[1].kind, "deposited");
+
+    // Side 1 reads +713381 without mixing +713380.
+    let side1 = hyperliquid::hyperliquid_outcome_balances(&data, "#713381").unwrap();
+    assert_eq!(side1[0].asset, "+713381");
+    assert_eq!(side1[0].amount, "7");
+
+    // Missing outcome token defaults to 0 shares.
+    let empty = json!({"balances": [{"coin": "USDC", "total": "500"}]});
+    let balances = hyperliquid::hyperliquid_outcome_balances(&empty, "#713380").unwrap();
+    assert_eq!(balances[0].asset, "+713380");
+    assert_eq!(balances[0].amount, "0");
+    assert_eq!(balances[1].amount, "500");
+
+    // Malformed payloads and invalid outcome coins fail cleanly.
+    assert!(hyperliquid::hyperliquid_outcome_balances(&json!({}), "#713380").is_err());
+    assert!(
+        hyperliquid::hyperliquid_outcome_balances(
+            &json!({"balances": [{"coin": "+713380"}]}),
+            "#713380"
+        )
+        .is_err()
+    );
+    assert!(hyperliquid::hyperliquid_outcome_balances(&data, "BTC").is_err());
+    assert!(hyperliquid::hyperliquid_outcome_balances(&data, "#713382").is_err());
+}
+
+#[test]
 fn lighter_reads_collateral_and_the_signed_position() {
     let data = json!({"code": 200, "total": 1, "accounts": [{
         "index": 12345, "collateral": "100.250000",

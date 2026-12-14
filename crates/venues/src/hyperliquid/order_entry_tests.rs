@@ -1782,7 +1782,7 @@ fn live_config(socket: &MockSocket, api: &MockApi) -> HyperliquidLiveConfig {
         mainnet: true,
         private_key_hex: KEY.to_owned(),
         account: None,
-        leverage: 5,
+        leverage: Some(5),
     }
 }
 
@@ -1924,7 +1924,7 @@ fn startup_refuses_what_does_not_fit_the_venue() {
     config.tick_size = 0.5;
     assert!(start(config).contains("significant figures"));
     let mut config = live_config(&socket, &api);
-    config.leverage = 50;
+    config.leverage = Some(50);
     assert!(start(config).contains("above Hyperliquid's 40x maximum"));
     let mut config = live_config(&socket, &api);
     config.instrument = InstrumentId::from("HYPERLIQUID.BTCUSD");
@@ -2359,7 +2359,7 @@ fn hyperliquid_testnet_takes_our_signed_orders_and_cancels() {
         mainnet: false,
         private_key_hex: key.clone(),
         account: std::env::var("HYPERLIQUID_TESTNET_ACCOUNT").ok(),
-        leverage: 2,
+        leverage: Some(2),
     };
     let mut venue = spawn_live_venue_with(
         config,
@@ -2402,7 +2402,7 @@ fn hyperliquid_testnet_takes_our_modifies() {
         mainnet: false,
         private_key_hex: key.clone(),
         account: std::env::var("HYPERLIQUID_TESTNET_ACCOUNT").ok(),
-        leverage: 2,
+        leverage: Some(2),
     };
     let mut venue = spawn_live_venue_with(
         config,
@@ -2451,6 +2451,176 @@ fn hyperliquid_testnet_takes_our_modifies() {
     };
     venue.cancel(cancel(last, Side::Buy)).unwrap();
     wait_for(&mut venue, |events| has(events, "canceled", last));
+}
+
+/// Live HIP-4 outcome smoke test: places a far-from-mid GTC post-only Buy,
+/// replaces it via `batchModify`, cancels it, and (optionally, when
+/// `HYPERLIQUID_LIVE_FILL_BUY_PX` and `HYPERLIQUID_LIVE_FILL_SELL_PX` are set)
+/// crosses shares and sells them back via IOC to verify fills and
+/// `spotClearinghouseState` balance updates.
+///
+/// Env vars:
+/// - `HYPERLIQUID_LIVE_KEY`: funded account private key (required)
+/// - `HYPERLIQUID_LIVE_COIN`: e.g. `#719740` (required)
+/// - `HYPERLIQUID_LIVE_INSTRUMENT`: e.g. `HYPERLIQUID.OUTCOME.71974_YES` (required)
+/// - `HYPERLIQUID_LIVE_MAINNET`: `"true"` for mainnet, otherwise testnet
+/// - `HYPERLIQUID_LIVE_ACCOUNT`: optional master account address if using API wallet
+/// - `HYPERLIQUID_LIVE_FILL_BUY_PX` / `HYPERLIQUID_LIVE_FILL_SELL_PX`: optional IOC round-trip prices
+/// - `HYPERLIQUID_LIVE_FILL_QTY`: optional whole-share IOC quantity (defaults to the smallest whole share count meeting Hyperliquid's 1 USDC minimum at both prices)
+#[test]
+#[ignore = "trades HIP-4 outcomes on live Hyperliquid"]
+fn hyperliquid_live_hip4_outcome_orders_modifies_and_cancels() {
+    let key = std::env::var("HYPERLIQUID_LIVE_KEY").expect("HYPERLIQUID_LIVE_KEY");
+    let coin = std::env::var("HYPERLIQUID_LIVE_COIN").expect("HYPERLIQUID_LIVE_COIN");
+    let inst = InstrumentId::from(
+        std::env::var("HYPERLIQUID_LIVE_INSTRUMENT").expect("HYPERLIQUID_LIVE_INSTRUMENT"),
+    );
+    let mainnet = std::env::var("HYPERLIQUID_LIVE_MAINNET")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false);
+    let (api_url, ws_url) = if mainnet {
+        (
+            "https://api.hyperliquid.xyz",
+            "wss://api.hyperliquid.xyz/ws",
+        )
+    } else {
+        (
+            "https://api.hyperliquid-testnet.xyz",
+            "wss://api.hyperliquid-testnet.xyz/ws",
+        )
+    };
+    let account = std::env::var("HYPERLIQUID_LIVE_ACCOUNT").ok();
+    let signer = HyperliquidSigner::new(&key, mainnet).unwrap();
+    let balance_addr = account.clone().unwrap_or_else(|| signer.address_hex());
+    let balance_reader = crate::wallet_balances::BalanceReader::new(
+        crate::wallet_balances::BalanceSource::Hyperliquid {
+            info_url: format!("{api_url}/info"),
+            coin: coin.clone(),
+        },
+        balance_addr,
+        None,
+    )
+    .unwrap();
+    let balances_before = balance_reader.read().unwrap();
+    println!("HIP-4 wallet balances before: {balances_before:?}");
+
+    let config = HyperliquidLiveConfig {
+        instrument: inst.clone(),
+        coin: coin.clone(),
+        tick_size: 0.001,
+        api_url: api_url.to_owned(),
+        websocket_url: ws_url.to_owned(),
+        mainnet,
+        private_key_hex: key,
+        account,
+        leverage: None,
+    };
+    let mut venue = spawn_live_venue_with(config, signer, RecoveryLimits::default()).unwrap();
+
+    let mk_submit = |id: &str, side: Side, price: f64, qty: f64, tif: TimeInForce, post_only: bool| {
+        let mut req = submit(id, side, price, qty);
+        req.instrument = inst.clone();
+        req.time_in_force = tif;
+        req.post_only = post_only;
+        req
+    };
+    let mk_cancel = |id: &str, side: Side| {
+        let mut req = cancel(id, side);
+        req.instrument = inst.clone();
+        req
+    };
+    let has = |events: &[OrderEvent], kind: &str, id: &str| {
+        events.iter().any(|event| {
+            let name = match event {
+                OrderEvent::Accepted { .. } => "accepted",
+                OrderEvent::CancelAccepted { .. } => "canceled",
+                OrderEvent::Filled { .. } => "filled",
+                OrderEvent::Expired { .. } => "expired",
+                OrderEvent::Rejected { .. } => "rejected",
+                _ => "other",
+            };
+            name == kind && event.internal_order_id().as_str() == id
+        })
+    };
+
+    // 1. Place far-from-mid GTC post-only Buy (100 shares @ 0.011 = $1.10, above $1 min value).
+    venue
+        .submit(mk_submit("h1", Side::Buy, 0.011, 100.0, TimeInForce::Gtc, true))
+        .unwrap();
+    let ev1 = wait_for(&mut venue, |events| !events.is_empty());
+    println!("h1 events: {ev1:?}");
+    assert!(has(&ev1, "accepted", "h1"), "expected h1 accepted: {ev1:?}");
+
+    // 2. Replace (batchModify) h1 -> h2 @ 0.012.
+    venue
+        .replace(ReplaceOrderRequest {
+            cancel: mk_cancel("h1", Side::Buy),
+            submit: mk_submit("h2", Side::Buy, 0.012, 100.0, TimeInForce::Gtc, true),
+        })
+        .unwrap();
+    let ev2 = wait_for(&mut venue, |events| {
+        has(events, "accepted", "h2") && has(events, "canceled", "h1")
+    });
+    println!("h1->h2 modify events: {ev2:?}");
+
+    // 3. Cancel h2.
+    venue.cancel(mk_cancel("h2", Side::Buy)).unwrap();
+    let ev3 = wait_for(&mut venue, |events| has(events, "canceled", "h2"));
+    println!("h2 cancel events: {ev3:?}");
+
+    // 4. Optional IOC Buy + Sell round-trip.
+    if let (Ok(buy_px), Ok(sell_px)) = (
+        std::env::var("HYPERLIQUID_LIVE_FILL_BUY_PX"),
+        std::env::var("HYPERLIQUID_LIVE_FILL_SELL_PX"),
+    ) {
+        let buy_px: f64 = buy_px.parse().expect("HYPERLIQUID_LIVE_FILL_BUY_PX");
+        let sell_px: f64 = sell_px.parse().expect("HYPERLIQUID_LIVE_FILL_SELL_PX");
+        let min_px = buy_px.min(sell_px);
+        let default_qty = (1.0 / min_px).ceil().max(1.0);
+        let fill_qty: f64 = std::env::var("HYPERLIQUID_LIVE_FILL_QTY")
+            .ok()
+            .map(|s| s.parse().expect("HYPERLIQUID_LIVE_FILL_QTY"))
+            .unwrap_or(default_qty);
+        venue
+            .submit(mk_submit(
+                "hb",
+                Side::Buy,
+                buy_px,
+                fill_qty,
+                TimeInForce::Ioc,
+                false,
+            ))
+            .unwrap();
+        let ev_buy = wait_for(&mut venue, |events| {
+            has(events, "filled", "hb") || has(events, "expired", "hb") || has(events, "rejected", "hb")
+        });
+        println!("hb IOC buy events: {ev_buy:?}");
+        assert!(has(&ev_buy, "filled", "hb"), "expected hb fill: {ev_buy:?}");
+
+        let balances_mid = balance_reader.read().unwrap();
+        println!("HIP-4 wallet balances after buy: {balances_mid:?}");
+
+        venue
+            .submit(mk_submit(
+                "hs",
+                Side::Sell,
+                sell_px,
+                fill_qty,
+                TimeInForce::Ioc,
+                false,
+            ))
+            .unwrap();
+        let ev_sell = wait_for(&mut venue, |events| {
+            has(events, "filled", "hs") || has(events, "expired", "hs") || has(events, "rejected", "hs")
+        });
+        println!("hs IOC sell events: {ev_sell:?}");
+        assert!(has(&ev_sell, "filled", "hs"), "expected hs fill: {ev_sell:?}");
+
+        let balances_after = balance_reader.read().unwrap();
+        println!("HIP-4 wallet balances after sell: {balances_after:?}");
+    }
+
+    assert!(venue.check_health().is_ok());
 }
 
 /// The live testnet recovers our signer's address from our signature: an
@@ -3091,4 +3261,392 @@ fn replace_queued_during_dead_man_rearm_is_refused_as_not_sent() {
         "stale replace queued during dead-man re-arm must not send batchModify"
     );
     assert!(venue.check_health().is_ok());
+}
+
+fn hip4_outcome_meta() -> Value {
+    json!({
+        "outcomes": [{
+            "outcome": 71338,
+            "name": "Recurring",
+            "description": "class:priceBinary|underlying:BTC|expiry:20261215-0600|targetPrice:47448|period:1d",
+            "sideSpecs": [{"name": "Yes"}, {"name": "No"}],
+            "quoteToken": "USDC"
+        }]
+    })
+}
+
+fn hip4_live_config(socket: &MockSocket, api: &MockApi) -> HyperliquidLiveConfig {
+    HyperliquidLiveConfig {
+        instrument: InstrumentId::from("HYPERLIQUID.OUTCOME.71338_YES"),
+        coin: "#713380".to_owned(),
+        tick_size: 0.001,
+        api_url: api.url.clone(),
+        websocket_url: socket.url.clone(),
+        mainnet: true,
+        private_key_hex: KEY.to_owned(),
+        account: None,
+        leverage: None,
+    }
+}
+
+#[test]
+fn hip4_outcome_live_venue_starts_submits_fills_recovers_and_shuts_down() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    api.reply("outcomeMeta", hip4_outcome_meta());
+    // Intentionally omit "#713380" from allMids: thin/one-sided outcomes must
+    // still start without needing a mid price.
+    api.reply("allMids", json!({"BTC": "60000.0"}));
+    api.replies(
+        "openOrders",
+        vec![
+            json!([{"coin": "#713380", "side": "B", "limitPx": "0.40", "sz": "3",
+                    "oid": 8801u64, "timestamp": 1, "origSz": "3"}]),
+            json!([]),
+        ],
+    );
+    api.reply(
+        "spotClearinghouseState",
+        json!({
+            "balances": [
+                {"coin": "USDC", "total": "1000"},
+                {"coin": "+713380", "total": "10"}
+            ]
+        }),
+    );
+    let outcome_inst = InstrumentId::from("HYPERLIQUID.OUTCOME.71338_YES");
+    let mut venue = spawn(hip4_live_config(&socket, &api), Duration::from_secs(1)).unwrap();
+
+    // Startup cancelled resting #713380 order using HIP-4 asset ID 100_713_380,
+    // skipped updateLeverage and allMids, and read spotClearinghouseState.
+    let startup_cancel = api.expect_action("cancel");
+    assert_eq!(
+        startup_cancel["action"]["cancels"],
+        json!([{"a": 100_713_380, "o": 8801u64}])
+    );
+    assert_eq!(api.route_count("exchange:updateLeverage"), 0);
+    assert_eq!(api.route_count("allMids"), 0);
+    assert_eq!(api.route_count("spotClearinghouseState"), 1);
+    for kind in ["orderUpdates", "userFills"] {
+        let subscribe = socket.expect(kind);
+        assert_eq!(subscribe["subscription"]["user"], ACCOUNT);
+    }
+
+    // Local validation rejects prices outside (0, 1) and fractional shares.
+    let mut bad_px = submit("bad_px", Side::Buy, 1.0, 5.0);
+    bad_px.instrument = outcome_inst.clone();
+    venue.submit(bad_px).unwrap();
+    let mut bad_sz = submit("bad_sz", Side::Buy, 0.45, 1.5);
+    bad_sz.instrument = outcome_inst.clone();
+    venue.submit(bad_sz).unwrap();
+    let rejects = wait_for(&mut venue, |events| events.len() >= 2);
+    assert!(
+        matches!(
+            &rejects[0],
+            OrderEvent::Rejected { internal_order_id, reason: RejectReason::InvalidPrice(_), .. }
+                if internal_order_id.as_str() == "bad_px"
+        ),
+        "{rejects:?}"
+    );
+    assert!(
+        matches!(
+            &rejects[1],
+            OrderEvent::Rejected { internal_order_id, reason: RejectReason::InvalidSize(_), .. }
+                if internal_order_id.as_str() == "bad_sz"
+        ),
+        "{rejects:?}"
+    );
+
+    // Valid Buy order goes out with HIP-4 asset ID 100_713_380 and fills (+5 -> 15 shares).
+    let mut buy = submit("o1", Side::Buy, 0.451, 5.0);
+    buy.instrument = outcome_inst.clone();
+    venue.submit(buy).unwrap();
+    let post = socket.expect("order");
+    assert_eq!(action(&post)["orders"][0]["a"], 100_713_380);
+    assert_eq!(action(&post)["orders"][0]["p"], "0.451");
+    assert_eq!(action(&post)["orders"][0]["s"], "5");
+    let cloid1 = action(&post)["orders"][0]["c"].as_str().unwrap().to_owned();
+    socket.send(reply(&post, json!([{"resting": {"oid": 9001}}])));
+    socket.send(fills(vec![json!({
+        "coin": "#713380",
+        "px": "0.451",
+        "sz": "5",
+        "side": "B",
+        "time": 1_700_000_000_000u64,
+        "oid": 9001,
+        "tid": 7001,
+        "fee": "0.0",
+        "crossed": false,
+        "liquidation": null
+    })]));
+    socket.send(json!({
+        "channel": "orderUpdates",
+        "data": [{
+            "order": {
+                "coin": "#713380", "side": "B", "limitPx": "0.451",
+                "sz": "0", "origSz": "5", "oid": 9001, "cloid": cloid1,
+                "timestamp": 1_700_000_000_000u64
+            },
+            "status": "filled",
+            "statusTimestamp": 1_700_000_000_001u64
+        }]
+    }));
+    let events = wait_for(&mut venue, |events| {
+        events.iter().any(|e| matches!(e, OrderEvent::Filled { .. }))
+    });
+    assert!(events.iter().any(|e| matches!(
+        e,
+        OrderEvent::Filled { internal_order_id, price, quantity, fee_quote, side, .. }
+            if internal_order_id.as_str() == "o1"
+                && *price == 0.451
+                && *quantity == 5.0
+                && *fee_quote == 0.0
+                && *side == Side::Buy
+    )));
+
+    // Sell order rests, modifies via batchModify with asset 100_713_380, then fills (-3 -> 12 shares).
+    let mut sell = submit("o2", Side::Sell, 0.52, 3.0);
+    sell.instrument = outcome_inst.clone();
+    venue.submit(sell).unwrap();
+    let sell_post = socket.expect("order");
+    let cloid2 = action(&sell_post)["orders"][0]["c"].as_str().unwrap().to_owned();
+    socket.send(reply(&sell_post, json!([{"resting": {"oid": 9002}}])));
+    wait_for(&mut venue, |events| {
+        events.iter().any(|e| matches!(
+            e, OrderEvent::Accepted { internal_order_id, .. } if internal_order_id.as_str() == "o2"
+        ))
+    });
+
+    let mut cancel_old = cancel("o2", Side::Sell);
+    cancel_old.instrument = outcome_inst.clone();
+    let mut sell_new = submit("o3", Side::Sell, 0.515, 3.0);
+    sell_new.instrument = outcome_inst.clone();
+    venue
+        .replace(ReplaceOrderRequest {
+            cancel: cancel_old,
+            submit: sell_new,
+        })
+        .unwrap();
+    let modify = socket.expect("batchModify");
+    assert_eq!(action(&modify)["modifies"][0]["oid"], cloid2);
+    assert_eq!(action(&modify)["modifies"][0]["order"]["a"], 100_713_380);
+    assert_eq!(action(&modify)["modifies"][0]["order"]["p"], "0.515");
+    let cloid3 = action(&modify)["modifies"][0]["order"]["c"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    socket.send(reply(&modify, json!([{"resting": {"oid": 9003}}])));
+    socket.send(json!({
+        "channel": "orderUpdates",
+        "data": [{
+            "order": {
+                "coin": "#713380", "side": "A", "limitPx": "0.52",
+                "sz": "3", "origSz": "3", "oid": 9002, "cloid": cloid2,
+                "timestamp": 1_700_000_000_099u64
+            },
+            "status": "canceled",
+            "statusTimestamp": 1_700_000_000_100u64
+        }]
+    }));
+    socket.send(fills(vec![json!({
+        "coin": "#713380", "px": "0.515", "sz": "3", "side": "A",
+        "time": 1_700_000_000_100u64, "oid": 9003, "tid": 7002,
+        "fee": "0.00108", "crossed": false, "liquidation": null
+    })]));
+    socket.send(json!({
+        "channel": "orderUpdates",
+        "data": [{
+            "order": {
+                "coin": "#713380", "side": "A", "limitPx": "0.515",
+                "sz": "0", "origSz": "3", "oid": 9003, "cloid": cloid3,
+                "timestamp": 1_700_000_000_100u64
+            },
+            "status": "filled",
+            "statusTimestamp": 1_700_000_000_101u64
+        }]
+    }));
+    wait_for(&mut venue, |events| {
+        events.iter().any(|e| matches!(
+            e, OrderEvent::Filled { internal_order_id, quantity, side, .. }
+                if internal_order_id.as_str() == "o3" && *quantity == 3.0 && *side == Side::Sell
+        ))
+    });
+
+    // Leave one order open across a disconnect to test HIP-4 reconnect cancel,
+    // orderStatus settlement, and spotClearinghouseState (+713380 == 12) check.
+    let mut resting = submit("o4", Side::Buy, 0.44, 4.0);
+    resting.instrument = outcome_inst.clone();
+    venue.submit(resting).unwrap();
+    let rest_post = socket.expect("order");
+    let cloid4 = action(&rest_post)["orders"][0]["c"].as_str().unwrap().to_owned();
+    socket.send(reply(&rest_post, json!([{"resting": {"oid": 9004}}])));
+    wait_for(&mut venue, |events| {
+        events.iter().any(|e| matches!(
+            e, OrderEvent::Accepted { internal_order_id, .. } if internal_order_id.as_str() == "o4"
+        ))
+    });
+
+    api.reply(
+        "orderStatus",
+        json!({
+            "status": "order",
+            "order": {
+                "order": {
+                    "coin": "#713380", "side": "B", "limitPx": "0.44",
+                    "sz": "4", "origSz": "4", "oid": 9004, "cloid": cloid4,
+                    "timestamp": 1_700_000_000_200u64
+                },
+                "status": "canceled",
+                "statusTimestamp": 1_700_000_000_201u64
+            }
+        }),
+    );
+    api.reply(
+        "spotClearinghouseState",
+        json!({
+            "balances": [
+                {"coin": "USDC", "total": "999.29"},
+                {"coin": "+713380", "total": "12"}
+            ]
+        }),
+    );
+    socket.close();
+    for kind in ["orderUpdates", "userFills"] {
+        let _ = socket.expect(kind);
+    }
+    let rec_cancel = socket.expect("cancelByCloid");
+    assert_eq!(action(&rec_cancel)["cancels"][0]["asset"], 100_713_380);
+    assert_eq!(action(&rec_cancel)["cancels"][0]["cloid"], cloid4);
+    socket.send(reply(&rec_cancel, json!(["success"])));
+    wait_for(&mut venue, |events| {
+        events.iter().any(|e| matches!(
+            e, OrderEvent::Expired { internal_order_id, .. } if internal_order_id.as_str() == "o4"
+        ))
+    });
+    assert!(venue.check_health().is_ok());
+
+    // Place a final order after recovery completes and verify graceful shutdown
+    // cancels it via cancelByCloid.
+    let mut final_post = None;
+    let mut final_id = String::new();
+    for index in 5..10 {
+        final_id = format!("o{index}");
+        let mut final_order = submit(&final_id, Side::Buy, 0.43, 2.0);
+        final_order.instrument = outcome_inst.clone();
+        venue.submit(final_order).unwrap();
+        final_post = socket.try_expect("order", Duration::from_millis(500));
+        if final_post.is_some() {
+            break;
+        }
+    }
+    let final_post = final_post.expect("post-recovery order should reach socket");
+    assert!(api.route_count("spotClearinghouseState") >= 2);
+    let cloid5 = action(&final_post)["orders"][0]["c"].as_str().unwrap().to_owned();
+    socket.send(reply(&final_post, json!([{"resting": {"oid": 9005}}])));
+    wait_for(&mut venue, |events| {
+        events.iter().any(|e| matches!(
+            e, OrderEvent::Accepted { internal_order_id, .. } if internal_order_id.as_str() == final_id
+        ))
+    });
+    let shutdown_handle = std::thread::spawn(move || {
+        drop(venue);
+    });
+    let shutdown_cancel = socket.expect("cancelByCloid");
+    assert_eq!(action(&shutdown_cancel)["cancels"][0]["asset"], 100_713_380);
+    assert_eq!(action(&shutdown_cancel)["cancels"][0]["cloid"], cloid5);
+    socket.send(reply(&shutdown_cancel, json!(["success"])));
+    shutdown_handle.join().unwrap();
+}
+
+#[test]
+fn hip4_outcome_startup_refusals_and_recovery_position_mismatch() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    api.reply("outcomeMeta", hip4_outcome_meta());
+    api.reply(
+        "spotClearinghouseState",
+        json!({"balances": [{"coin": "USDC", "total": "1000"}, {"coin": "+713380", "total": "10"}]}),
+    );
+    // Refuses leverage on an outcome.
+    let mut with_lev = hip4_live_config(&socket, &api);
+    with_lev.leverage = Some(2);
+    assert!(
+        spawn(with_lev, Duration::from_secs(1))
+            .err()
+            .expect("expected startup error")
+            .to_string()
+            .contains("takes no leverage")
+    );
+    // Refuses missing leverage on a perp.
+    let mut perp_no_lev = live_config(&socket, &api);
+    perp_no_lev.leverage = None;
+    assert!(
+        spawn(perp_no_lev, Duration::from_secs(1))
+            .err()
+            .expect("expected startup error")
+            .to_string()
+            .contains("requires leverage")
+    );
+    // Refuses foreign resting order (e.g. complementary side #713381).
+    api.reply(
+        "openOrders",
+        json!([{"coin": "#713381", "side": "B", "limitPx": "0.55", "sz": "2",
+                "oid": 8802u64, "timestamp": 1, "origSz": "2"}]),
+    );
+    assert!(
+        spawn(hip4_live_config(&socket, &api), Duration::from_secs(1))
+            .err()
+            .expect("expected startup error")
+            .to_string()
+            .contains("#713381")
+    );
+    // Refuses non-USDC outcome quote token.
+    api.reply("openOrders", json!([]));
+    api.reply(
+        "outcomeMeta",
+        json!({
+            "outcomes": [{
+                "outcome": 71338,
+                "name": "Recurring",
+                "description": "class:priceBinary|underlying:BTC|expiry:20261215-0600|targetPrice:47448|period:1d",
+                "sideSpecs": [{"name": "Yes"}, {"name": "No"}],
+                "quoteToken": "USDH"
+            }]
+        }),
+    );
+    assert!(
+        spawn(hip4_live_config(&socket, &api), Duration::from_secs(1))
+            .err()
+            .expect("expected startup error")
+            .to_string()
+            .contains("not USDC")
+    );
+
+    // Recovery stops fatally when spotClearinghouseState share balance mismatches
+    // (for example if an outcome auto-settled while disconnected).
+    api.reply("outcomeMeta", hip4_outcome_meta());
+    let mut venue = spawn(hip4_live_config(&socket, &api), Duration::from_millis(100)).unwrap();
+    for kind in ["orderUpdates", "userFills"] {
+        let _ = socket.expect(kind);
+    }
+    api.reply(
+        "spotClearinghouseState",
+        json!({"balances": [{"coin": "USDC", "total": "1010"}]}),
+    );
+    socket.close();
+    for kind in ["orderUpdates", "userFills"] {
+        let _ = socket.expect(kind);
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Err(err) = venue.check_health() {
+            assert!(
+                err.to_string().contains("position"),
+                "expected position mismatch fatal error, got {err}"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "venue did not stop fatally on position mismatch");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }

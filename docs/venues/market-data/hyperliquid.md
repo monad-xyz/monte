@@ -12,7 +12,7 @@ Live-only 20-level book, per-block BBO, and trade feed for Hyperliquid main-dex 
 | **Venue time ⇒ distinct event** | **Yes at block granularity between `bbo` and `trades`** (shared block clock), **No across `l2` vs. `bbo`/`trades`** (`l2` refreshes every ~540 ms, so an event's deeper-book change carries a later `l2` timestamp). |
 | **Clock** | Replay on receive time (segments also cut on it); `supports_venue_time`: **yes** for perps/spot, **no** for HIP-4 outcomes |
 | **Seeding & backfill** | Every `L2Book` row replays as a `BookSnapshot` (complete from first image, no seeding step); **live-only** (no backfill) |
-| **Simulation & trading** | `Levels` queue model (20 levels/side, book first, 5 ms book lead for perps/spot; 0 ms for HIP-4 outcomes) · [Hyperliquid Order Entry](../order-entry/hyperliquid.md) *(main-dex perps only)* |
+| **Simulation & trading** | `Levels` queue model (20 levels/side, book first, 5 ms book lead for perps/spot; 0 ms for HIP-4 outcomes) · [Hyperliquid Order Entry](../order-entry/hyperliquid.md) *(main-dex perps and HIP-4 outcomes)* |
 | **Units** | Base units (no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — editing `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect without a restart |
 
@@ -38,10 +38,19 @@ Live-only 20-level book, per-block BBO, and trade feed for Hyperliquid main-dex 
   | Spot pair | `<BASE><QUOTE>` | `@107` is `HYPEUSDC` |
   | HIP-4 outcome | `OUTCOME.<OUTCOME_ID>_<SIDE>` | `#713380` is `OUTCOME.71338_YES`, `#675620` is `OUTCOME.67562_LONG`, `#703730` is `OUTCOME.70373_NOP` |
 
-- **Builder dexes and `OUTCOME` are namespaces:** split an instrument ID on its first dot only — `TSLAUSDCP` alone can name a different market, and `OUTCOME` is reserved for HIP-4 outcomes.
-- **HIP-4 outcome display labels:** outcome symbols stay compact (`OUTCOME.<ID>_<SIDE>`); `MarketDefinition::display_label()` formats the human-readable description (deployer, underlying/event, threshold/expiry, and side) from `outcomeMeta`. Outcomes size in whole shares (`sz_decimals = 0`) with prices in `(0, 1)`.
+- **Builder dexes and `OUTCOME` are namespaces:** split an instrument ID on its first dot only — `TSLAUSDCP` alone can name a different market, and `OUTCOME` is reserved for HIP-4 outcomes. `HYPERLIQUID.OUTCOME.*` instruments are never treated as perpetuals even when `<SIDE>` ends in `P` (such as `OUTCOME.70373_NOP`).
+- **HIP-4 symbology & identifiers:** each binary outcome has an integer `outcome` ID in `outcomeMeta` and two sides (`side = 0` and `side = 1`), combined into `encoding = 10 * outcome + side`. `<SIDE>` is derived from `sideSpecs[side].name` (stripping any `template:` prefix, expanding `{key}` placeholders from `description`, and uppercasing ASCII alphanumerics — e.g., `YES`/`NO`, `LONG`/`SHORT`, or team codes like `NOP`). `MarketDefinition::display_label()` formats the full human-readable description separately so the symbol stays compact:
+
+  | Identifier | Formula | Example (`outcome = 71338`, side `0` / `1`) | Where used |
+  | --- | --- | --- | --- |
+  | **Canonical Instrument ID** | `HYPERLIQUID.OUTCOME.<ID>_<SIDE>` | `HYPERLIQUID.OUTCOME.71338_YES` / `..._NO` | Signals, Actors, Strategies, replay, simulation |
+  | **Native ID / WS coin** | `#<encoding>` | `#713380` / `#713381` | Recorder config, `runtime.json` `native_id`, WS `l2`/`trades`/`orderUpdates`/`userFills` |
+  | **Spot balance coin** | `+<encoding>` | `+713380` / `+713381` | `spotClearinghouseState` share balances |
+  | **L1 action asset ID** | `100_000_000 + encoding` | `100713380` / `100713381` | Signed `order`, `batchModify`, `cancelByCloid` actions |
+
+  Outcomes size in whole shares (`sz_decimals = 0`) with prices strictly in `(0, 1)`.
 - **Renamed markets:** `xyz:ANT` and `xyz:GOLD`, recorded before the rule as `ANTUSDCP` and `GOLDUSDCP`, are now `XYZ.ANTUSDCP` and `XYZ.GOLDUSDCP`; their older segments' sidecars name them the same way.
-- **Trading scope:** only main-dex perps can be traded live; builder-dex perps, spot pairs, and HIP-4 outcomes are recorded for research and simulation.
+- **Trading scope:** main-dex perps and HIP-4 outcomes can be traded live; builder-dex perps and spot pairs are recorded for research and simulation.
 - **Validation:** at startup and whenever the instruments file changes, the recorder looks each coin up on the info API (`HYPERLIQUID_INFO_URL`, including `outcomeMeta` when any `#<encoding>` coin is configured) and refuses any coin the venue does not list.
 - **Market definitions:** each segment header carries instrument, coin, kind, dex, base, quote, size and price decimals (plus `outcome_id`, `outcome_side`, `outcome_name`, `outcome_description`, and `deployer_fee_scale` for HIP-4 outcomes) under `market_definition`. Older segments name their market through their market directory's sidecar (`legacy-market.json`). Hyperliquid is the reference implementation of [Market Definitions](../../architecture/market-definitions.md).
 

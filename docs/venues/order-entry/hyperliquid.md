@@ -1,28 +1,29 @@
 # Hyperliquid Order Entry
 
-Live trading on Hyperliquid main-dex perpetuals (cross margin) using signed L1 actions over WebSocket, with no gas.
+Live trading on Hyperliquid main-dex perpetuals (cross margin) and HIP-4 outcome (prediction) markets (fully collateralized) using signed L1 actions over WebSocket, with no gas.
 
 | | |
 | --- | --- |
-| **Products & IDs** | Main-dex perpetuals (`HYPERLIQUID.BTCUSDCP`, `BTC`) · spot pairs (`@107`) and builder-dex perps (`xyz:TSLA`) refused |
+| **Products & IDs** | Main-dex perpetuals (`HYPERLIQUID.BTCUSDCP`, `BTC`) and HIP-4 outcomes (`HYPERLIQUID.OUTCOME.71338_YES`, `#713380`) · spot pairs (`@107`) and builder-dex perps (`xyz:TSLA`) refused |
 | **Transport** | Signed L1 actions as WS `post`s (`hyperliquid-oe` worker) |
 | **Auth & gas** | API wallet ECDSA key (`STRATEGY_PRIVATE_KEY`) for `account_address` · no gas |
 | **Order types** | Limit `Gtc`, post-only `Alo`, `Ioc` (`post_only` not required) |
 | **Client order IDs** | Yes (128-bit `cloid`, pre-ack cancels supported) |
 | **Native modify** | `batchModify` by cloid (new cloid/oid, **pipelined**, crossing cancels parent) |
 | **Fills** | `userFills` WS stream |
-| **Fees** | Reported per fill (negative for maker rebate; `fills_report_fees: true`; fee config keys refused) |
-| **Position & margin** | Cross margin, `leverage` required (set via `updateLeverage`); starting position read from account |
+| **Fees** | Reported per fill (negative for maker rebate on perps; `fills_report_fees: true`; fee config keys refused) |
+| **Position & margin** | Perps: cross margin (`leverage` required via `updateLeverage`, position from `clearinghouseState`). HIP-4 outcomes: fully collateralized (`leverage` refused, `target_base_quantity` required, share balance from `spotClearinghouseState` under `+<encoding>`) |
 | **Startup** | Cancels own coin; resting orders on another coin stop startup |
 | **Shutdown** | Per-order `cancelByCloid` in one batch (`shutdown_grace_secs`: `10` s) |
 | **Dead-man switch** | `scheduleCancel` (30 s horizon, refreshed every 15 s) |
-| **Reconnect & recovery** | Reconnects, cancels open orders by cloid, settles via `orderStatus` + fill history, verifies position, re-arms `scheduleCancel` |
+| **Reconnect & recovery** | Reconnects, cancels open orders by cloid, settles via `orderStatus` + fill history, verifies position (`clearinghouseState` or `spotClearinghouseState`), re-arms `scheduleCancel` |
 | **Market data** | [Hyperliquid Market Data](../market-data/hyperliquid.md) |
 
 ::: warning Watch out
 - **Never re-approve a replaced API wallet address:** Hyperliquid may prune nonce state for a replaced API wallet, allowing old signed actions to be replayed. Always approve a fresh API wallet per strategy (`STRATEGY_PRIVATE_KEY` + `account_address`).
 - **Mind the address request budget:** Hyperliquid allows 10,000 actions + 1 per USDC traded, then 1 every 10 s; every order and cancel counts, batched or not. A `modify` Quoter spends 1 action per reprice vs. 2 for `cancel_and_submit`. Startup logs budget used.
-- **No local pacing & strict price/notional checks:** orders under 10 USDC or off the 5-significant-figure tick grid fail fast as local checks (3 in a row stop the strategy). Rate-limit rejections trigger strategy backoff via `rate_limited`.
+- **No local pacing & strict price/notional checks:** perp orders under 10 USDC or off the 5-significant-figure tick grid (and HIP-4 outcome orders under 1 USDC, outside `(0, 1)`, or with fractional shares) fail fast as local checks (3 in a row stop the strategy). Rate-limit rejections trigger strategy backoff via `rate_limited`.
+- **HIP-4 auto-settlement at expiry:** HyperCore automatically settles expired outcome shares into USDC (removing `+<encoding>` from `spotClearinghouseState`). Flatten and shut down strategy processes before expiry so settlement does not surface as an unexplained position change during recovery.
 - **Dead-man switch requires 1,000,000 USDC cumulative volume:** below that threshold Hyperliquid refuses `scheduleCancel`; startup logs a warning and continues without it.
 :::
 
@@ -39,8 +40,8 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Post-only** | Sends `Alo`; crossing rejects count toward [submit-reject policy](../../architecture/prod-strategy-architecture.md#submit-rejects) |
 | **IOC** | Unmatched IOC expires (Hyperliquid calls it a rejection, not counted toward submit-rejects) |
 | **Modify (`batchModify`)** | Names old order by cloid and gives new order its own cloid (new `oid`). Supports [pipelined modifies](../../concepts/order-management.md#pipelined-modifies) (`ModifyPipelining::Unordered`). Out-of-order modify rolls back (`Cannot modify canceled or filled order`) without overwriting newer price. Crossing post-only child cancels old order and rejects new (`Error placing new order during modify`). Modify of gone order places nothing |
-| **Price grid** | At most `6 - szDecimals` decimals and ≤ 5 significant figures unless whole (e.g. BTC `szDecimals=5` quotes whole dollars; `60,000.5` has 6 sig figs and fails); never rounded |
-| **Size & notional limits** | Min notional **10 USDC**; reducing orders sized in `10^-szDecimals` lots (never under 10 USDC). Off-grid or under-min fails fast (local check; 3 in a row stop strategy; simulation uses same rules) |
+| **Price grid** | Perps: at most `6 - szDecimals` decimals and ≤ 5 significant figures unless whole (e.g. BTC `szDecimals=5` quotes whole dollars). HIP-4 outcomes: strictly in `(0, 1)`, at most 5 decimals and ≤ 5 significant figures; never rounded |
+| **Size & notional limits** | Perps: min notional **10 USDC**, lots of `10^-szDecimals`. HIP-4 outcomes: min notional **1 USDC**, whole shares (`szDecimals=0`), `asset = 100_000_000 + encoding`. Off-grid or under-min fails fast (local check; 3 in a row stop strategy; simulation uses same rules) |
 | **Rate limits** | No local pacing; budget/congestion rejections (text-matched via `is_rate_limited`) map to `rate_limited` → strategy [rate-limit backoff](../../architecture/prod-strategy-architecture.md#rate-limits) |
 
 ## Fills and Fees
@@ -48,22 +49,22 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 - **Acceptance:** placement reply or first order update accepts the order.
 - **Fills:** from `userFills`, deduplicated by trade ID. Fills name only `oid`, so a fill arriving before its order's ack waits for it.
 - **Order end:** terminal order update reports total filled quantity; order ends once fills sum to that total. Unrequested cancels (e.g. STP, margin) map to `Expired`.
-- **Fees:** from each fill's `fee` (negative for maker rebate). `maker_fee_bps` and `taker_fee_bps` are refused.
+- **Fees:** from each fill's `fee` (negative for maker rebate on perps; HIP-4 outcomes pay 0 on opening/minting and spot-tier × `(1 + deployerFeeScale)` on closing/settling, charged in USDC). `maker_fee_bps` and `taker_fee_bps` are refused.
 
 ## Position and Margin
 
-- **Cross margin:** `leverage` (whole number, e.g. `5` for 5x) is set via signed `updateLeverage` before session open; exceeding `maxLeverage` stops startup.
-- **Starting position:** read from the account; see [Position At Startup](../../operations/live-strategies.md#position-at-startup).
+- **Perps (cross margin):** `leverage` (whole number, e.g. `5` for 5x) is set via signed `updateLeverage` before session open; exceeding `maxLeverage` stops startup. Starting position is read from `clearinghouseState`.
+- **HIP-4 outcomes (fully collateralized):** `leverage` is refused and `updateLeverage` is skipped. Requires `target_base_quantity`; starting position is the `+<encoding>` share balance in `spotClearinghouseState` minus `target_base_quantity`.
 - **No subaccounts or vaults:** actions are signed for the account itself (`account_address`).
 
 ## Startup and Shutdown
 
 Startup, before any order:
 
-1. Reads coin from `meta`, checks instrument ID, leverage, and tick against current mid (adjacent multiples of `tick_size` must fit the price grid).
+1. Reads coin from `meta` (perps) or `outcomeMeta` (HIP-4 outcomes), checks instrument ID, USDC quote (outcomes), leverage (perps), and `tick_size` (for perps, checked against `allMids`; for outcomes, any tick in `(0, 1)` with ≤ 5 decimals is valid without requiring a mid).
 2. Lists `openOrders`; any order on another coin stops startup.
 3. Cancels resting orders on this coin by `oid` and re-reads the account.
-4. Sets cross-margin leverage, reads starting position, and logs request budget used.
+4. Sets cross-margin leverage (perps only; skipped for HIP-4 outcomes), reads starting position (`clearinghouseState` for perps, `spotClearinghouseState` under `+<encoding>` for outcomes), and logs request budget used.
 5. Opens WebSocket and subscribes to `orderUpdates` and `userFills`.
 6. Arms `scheduleCancel` dead-man switch (30 s horizon; warns and continues disabled if below 1,000,000 USDC cumulative volume).
 
@@ -101,6 +102,8 @@ Shutdown:
 
 ## Configuration
 
+Main-dex perp:
+
 ```json
 {
   "strategy_id": "Strategy:hyperliquid_btc",
@@ -117,13 +120,32 @@ Shutdown:
 }
 ```
 
+HIP-4 outcome market (`encoding = 10 * outcome + side` with `side ∈ {0, 1}`; e.g. outcome `71338`, side `0` → `instrument: "HYPERLIQUID.OUTCOME.71338_YES"`, `native_id: "#713380"`, spot balance coin `"+713380"`, L1 asset ID `100713380`; see [Instruments](../../reference/instruments.md#canonical-ids) and [Hyperliquid Market Data](../market-data/hyperliquid.md#instruments)):
+
+```json
+{
+  "strategy_id": "Strategy:hyperliquid_hip4_btc",
+  "venue": {
+    "type": "Hyperliquid",
+    "instrument": "HYPERLIQUID.OUTCOME.71338_YES",
+    "tick_size": 0.001,
+    "native_id": "#713380",
+    "target_base_quantity": 0.0,
+    "account_address": "0x...",
+    "max_order_quantity": 100,
+    "max_order_quote_notional": 100
+  }
+}
+```
+
 ### Config fields
 
 | Field | Required | Default | Notes |
 | --- | --- | --- | --- |
-| `native_id` | Yes | — | Perp coin (`BTC` for `HYPERLIQUID.BTCUSDCP`), matching recorded instruments; spot and builder-dex refused |
-| `tick_size` | Yes | — | Must fit Hyperliquid's 5-sig-fig price grid around mid |
-| `leverage` | Yes | — | Whole number ≤ `maxLeverage` |
+| `native_id` | Yes | — | Main-dex perp coin (`BTC` for `HYPERLIQUID.BTCUSDCP`) or canonical HIP-4 outcome coin (`#713380` for `HYPERLIQUID.OUTCOME.71338_YES`); spot and builder-dex refused |
+| `tick_size` | Yes | — | Perps: must fit Hyperliquid's 5-sig-fig price grid around mid. HIP-4 outcomes: strictly in `(0, 1)` with ≤ 5 decimals |
+| `leverage` | Perps only | — | Whole number ≤ `maxLeverage` for main-dex perps; refused for fully-collateralized HIP-4 outcomes |
+| `target_base_quantity` | HIP-4 outcomes only | — | Neutral outcome-share balance held when flat (`>= 0`); refused for perps |
 | `account_address` | When using API wallet | Signer address | Account traded; wallet lock claims both key and account |
 | `network` | No | `"mainnet"` | `"mainnet"` or `"testnet"` |
 | `shutdown_grace_secs` | No | `10` | Seconds to wait for shutdown cancels |
@@ -132,7 +154,7 @@ Shutdown:
 
 ### Account & funding
 
-- Fund the account's perp balance with USDC before running (no deposits/transfers).
+- For main-dex perps, fund the account's perp balance with USDC before running. For HIP-4 outcomes, fund the account's spot balance (`spotClearinghouseState`) with USDC (and any initial `+<encoding>` outcome shares reflected in `target_base_quantity`).
 - Approve one dedicated API wallet per strategy on Hyperliquid's API page (can trade, cannot withdraw) and store its key in `STRATEGY_PRIVATE_KEY` in `--secrets-env`.
 
 ## Implementation Notes
@@ -141,7 +163,7 @@ Shutdown:
 | --- | --- |
 | Code | `crates/venues/src/hyperliquid/`: `live.rs`, `live/recovery.rs`, `orders.rs` (`modify.rs`, `replies.rs`, `settle.rs`), `signing.rs`, `wire.rs`, `units.rs`, `mod.rs`, `order_entry_tests.rs` |
 | Capabilities (`HYPERLIQUID`) | `client_order_ids: true`, `modify: Supported` (`ModifyPipelining::Unordered`, `rejected_modify_keeps_parent: false`), `fills_report_fees: true`, `cancel_all: false` |
-| Testnet tests (`#[ignore]`) | `hyperliquid_testnet_takes_our_signed_orders_and_cancels`, `hyperliquid_testnet_takes_our_modifies`, `hyperliquid_testnet_recovers_our_signer_from_our_signature` (source of modify and 80/80 cancel ordering measurements; real orders have also traded live) |
+| Testnet / live checks | Perps: `hyperliquid_testnet_takes_our_signed_orders_and_cancels`, `hyperliquid_testnet_takes_our_modifies`, `hyperliquid_testnet_recovers_our_signer_from_our_signature` (`#[ignore]`; real perp orders have also traded live). HIP-4 outcomes: `hyperliquid_live_hip4_outcome_orders_modifies_and_cancels` (`#[ignore]`; verified live on mainnet with GTC post-only submit, `batchModify`, `cancelByCloid`, 1 USDC minimum notional, IOC Buy/Sell fills, and `spotClearinghouseState` balance reconciliation) plus in-process fake-venue lifecycle/recovery tests in `order_entry_tests.rs`. |
 
 ::: details Nonces
 Two nonces must never repeat, and neither does:
