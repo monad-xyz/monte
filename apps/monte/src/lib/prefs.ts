@@ -1,7 +1,7 @@
 // The operator's choices: what they are, their defaults, and how stored
 // ones are read back and checked. The store holds and saves them.
 
-import { DEFAULT_CUSTOM, type Density, type MarketColors, type PaletteId, type PnlColors, type ThemeMode } from "./appearance.ts";
+import { DEFAULT_CUSTOM, resolveMode, type Density, type MarketColors, type PaletteId, type PnlColors, type ThemeMode } from "./appearance.ts";
 import { isDesktop } from "./desktop.ts";
 
 export const PREFS_KEY = "monte.prefs.v2";
@@ -127,9 +127,10 @@ export const DEFAULT_PREFS: Prefs = {
 export function loadPrefs(): Prefs {
   try {
     const stored = JSON.parse(localStorage.getItem(PREFS_KEY) || "{}");
-    // Saved before there was a mode to follow: the mode is the theme chosen then.
-    if (stored.theme && !stored.themeMode) stored.themeMode = stored.theme;
-    return { ...DEFAULT_PREFS, ...stored };
+    // Older versions saved only theme. With a mode, theme is just the last resolved colour.
+    const mode = stored.themeMode ?? stored.theme;
+    const themeMode = mode === "light" || mode === "system" ? mode : "dark";
+    return { ...DEFAULT_PREFS, ...stored, themeMode, theme: resolveMode(themeMode) };
   } catch {
     return { ...DEFAULT_PREFS };
   }

@@ -44,7 +44,7 @@
   transform: translateY(calc(var(--fold) * -6px));
 }
 /* Folded, what cannot be seen cannot be reached either. */
-.ds-page-header.is-folded .ds-page-header__eyebrow, .ds-page-header.is-folded .ds-page-header__subtitle { visibility: hidden; }
+.ds-page-header.is-folded .ds-page-header__eyebrow, .ds-page-header.is-folded:not(.ds-page-header--compact) .ds-page-header__subtitle { visibility: hidden; }
 /* Compact headers do not fold: they stick, and take the hairline. */
 .ds-page-header.ds-page-header--compact .ds-page-header__title, .ds-page-header.ds-page-header--compact .ds-page-header__subtitle { transform: none; opacity: 1; visibility: visible; }
 .ds-page-header__titles { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }

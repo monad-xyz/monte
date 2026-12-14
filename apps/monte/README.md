@@ -136,7 +136,7 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
 - **Settings** (`g` `,`): every preference in one place (theme, sounds,
   notifications, single-key shortcuts, chart ranges, book depth, card
   order), and the backend and controls this console runs with.
-- **Appearance** (in Settings): dark, light or as the system is set; a
+- **Appearance** (in Settings): Dark by default, with Light and System as options. A
   list of themes, neutral and tinted, tried on by pointing at one; a custom
   theme from two colours (frame and accent) beside a small console drawn in
   it, moved where it would not read; bid/ask and gain/loss colours of
@@ -398,8 +398,9 @@ pass the backend's origin check with no change on the server.
   in the repository. Connection → Connection… (⇧⌘,) reopens that step, with
   the tunnel's state and ssh's last error; Settings → General shows the whole
   introduction again. The modal contains keyboard focus and returns it on
-  close. Skip is immediate. The Controls step has a practice hold with no
-  backend request. Illustrations pause in hidden windows and respect reduced
+  close. Skip and Open monte share an exit animation, skipped with reduced
+  motion. The Controls step has a practice hold with no backend request.
+  Illustrations pause in hidden windows and respect reduced
   motion. The console keeps a static glow and does not render it behind the
   introduction. Strategy views, charts and instruments load on demand.
 - **Local origin.** The console is served on `http://127.0.0.1:18790` (another

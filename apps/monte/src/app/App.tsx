@@ -20,7 +20,8 @@ import { PendingWatcher, recheckControls } from "./controls.tsx";
 import { connectionActions } from "./connection.ts";
 import { setPageName, updateTabSignal } from "./tabSignal.ts";
 import { useUrlState } from "./urlState.ts";
-import { buildShortcuts, NARROW_RAIL } from "./shortcuts.ts";
+import { buildShortcuts } from "./shortcuts.ts";
+import { NARROW_RAIL, openSection } from "../features/strategy/openSection.ts";
 import { available, cancelPending, dispatch, type Scope, type Shortcut } from "./keys.ts";
 import { SequenceHint, ShortcutSheet } from "./ShortcutSheet.tsx";
 import { initSounds } from "../lib/sounds.ts";
@@ -226,6 +227,7 @@ function commands(toast: ToastFn, shortcuts: Shortcut[], scope: Scope): Command[
         icon: tab.value === "log" ? "log" : tab.value === "controls" ? "sliders" : tab.value === "orders" ? "orders" : "chart",
         shortcut: scope === "strategy" ? String(index + 1) : undefined,
         run: () => {
+          if (scope === "strategy") return openSection(tab.value);
           setPref("strategyTab", tab.value);
           navigate({ page: "strategy", id: current });
         },

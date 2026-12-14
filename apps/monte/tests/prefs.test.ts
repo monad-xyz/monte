@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DEFAULT_PREFS, LEVELS, RAIL_WIDTH, validPrefs, type Prefs } from "../src/lib/prefs.ts";
+import { DEFAULT_PREFS, LEVELS, RAIL_WIDTH, loadPrefs, validPrefs, type Prefs } from "../src/lib/prefs.ts";
 
 const prefs = (over: Record<string, unknown>) => validPrefs({ ...DEFAULT_PREFS, ...over } as Prefs);
 
@@ -51,4 +51,32 @@ test("validPrefs keeps each strategy's book choices and drops malformed ones", (
   });
   assert.deepEqual(out.strategyBooks, { s1: { hidden: ["A"], shown: ["B"] }, s4: { hidden: [], shown: ["C"] } });
   assert.deepEqual(prefs({ strategyBooks: ["x"] }).strategyBooks, {});
+});
+
+test("a light OS only affects the initial theme when System was chosen", () => {
+  const storage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const browser = Object.getOwnPropertyDescriptor(globalThis, "window");
+  let saved: string | null = null;
+  try {
+    Object.defineProperty(globalThis, "window", { configurable: true, value: { matchMedia: () => ({ matches: true }) } });
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => saved } });
+    const theme = () => {
+      const { themeMode, theme } = loadPrefs();
+      return [themeMode, theme];
+    };
+    assert.deepEqual(theme(), ["dark", "dark"]);
+    saved = JSON.stringify({ themeMode: "invalid", theme: "light" });
+    assert.deepEqual(theme(), ["dark", "dark"]);
+    saved = JSON.stringify({ themeMode: "dark", theme: "light" });
+    assert.deepEqual(theme(), ["dark", "dark"]);
+    saved = JSON.stringify({ theme: "light" });
+    assert.deepEqual(theme(), ["light", "light"]);
+    saved = JSON.stringify({ themeMode: "system", theme: "dark" });
+    assert.deepEqual(theme(), ["system", "light"]);
+  } finally {
+    if (storage) Object.defineProperty(globalThis, "localStorage", storage);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+    if (browser) Object.defineProperty(globalThis, "window", browser);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
 });

@@ -14,7 +14,7 @@ import {
 } from "../lib/store.ts";
 import * as f from "../lib/format.ts";
 import { STRATEGY_TABS, neighbour } from "../features/strategy/navigation.ts";
-import { openSection } from "../features/strategy/openSection.ts";
+import { NARROW_RAIL, openSection } from "../features/strategy/openSection.ts";
 import { VIEW_KEYS, VIEWS, sortedStrategies } from "../features/strategies/model.tsx";
 import { toggleExpanded } from "../features/books/Ladder.tsx";
 import { navigate, type Route } from "./router.ts";
@@ -23,9 +23,6 @@ import { healthUnknown } from "./tabSignal.ts";
 import { canPopOut, popOut, popOutMarket } from "./popout.ts";
 import { toggleDrawer, toggleWatch } from "../lib/desktop.ts";
 import type { Shortcut } from "./keys.ts";
-
-/** Where the open side panel floats over the books (shell.css). */
-export const NARROW_RAIL = "(max-width: 1100px)";
 
 export interface ShortcutDeps {
   route: () => Route;
@@ -296,12 +293,7 @@ export function buildShortcuts(deps: ShortcutDeps): Shortcut[] {
     {
       id: "st-mode", keys: "m", label: "Change mode (asks to confirm)", group: "Strategy", scope: "strategy", command: { icon: "bolt", label: "Change mode…" },
       run: () => {
-        openSection("controls");
-        // Twice: the section renders on the next frame, then its options.
-        requestAnimationFrame(() => requestAnimationFrame(() => {
-          const options = page()?.querySelector<HTMLElement>(".mode-options");
-          (options?.querySelector<HTMLElement>('[aria-checked="true"]') ?? options?.querySelector<HTMLElement>("[role='radio']"))?.focus();
-        }));
+        openSection("controls", { focusMode: true });
       },
     },
     { id: "st-ack", keys: "e", label: "Acknowledge this strategy's non-critical alerts", group: "Strategy", scope: "strategy", run: () => acknowledge(onStrategy(), deps), command: { icon: "check" } },

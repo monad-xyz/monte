@@ -2,7 +2,7 @@
 // the market), then its figures, charts, orders, log and controls.
 
 import {
-  Badge, Button, EmptyState, IconButton, PageHeader, Popover, SectionLabel, Stepper, Tabs, animateLayout, holdHeight, useAutoHeight, type TabItem,
+  Badge, Button, EmptyState, IconButton, PageHeader, Popover, SectionLabel, Stepper, Tabs, animateLayout, type TabItem,
 } from "../../ds/index.ts";
 import { lazy, Suspense, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { arrange, moved } from "../../lib/layout.ts";
@@ -130,7 +130,6 @@ function SectionTabs({ strategy, move }: { strategy: Strategy; move?: ReactNode 
   const id = strategy.strategy_id;
   const tab = state.prefs.strategyTab;
   const unread = state.unreadErrors.get(id) ?? 0;
-  const panelBox = useAutoHeight();
   const tabs: TabItem<StrategyTab>[] = STRATEGY_TABS.map(item => ({
     ...item,
     badge: item.value === "log" && unread ? <Badge title={`${unread} unread errors`}>{unread}</Badge> : undefined,
@@ -138,11 +137,11 @@ function SectionTabs({ strategy, move }: { strategy: Strategy; move?: ReactNode 
   return (
     <section className="strategy__sections" aria-label="Strategy sections">
       <div className="strategy__tabs-bar">
-        <Tabs label="Strategy sections" items={tabs} value={tab} onChange={value => { holdHeight(panelBox.current); setPref("strategyTab", value); }} />
+        <Tabs label="Strategy sections" items={tabs} value={tab} onChange={value => setPref("strategyTab", value)} />
         {move}
       </div>
-      <div className="strategy__tab" role="tabpanel" id="strategy-section" tabIndex={-1} aria-label={STRATEGY_TABS.find(item => item.value === tab)?.label as string | undefined} ref={panelBox}>
-        {/* Keyed by tab: the new section fades in while the box eases to its height. */}
+      <div className="strategy__tab" role="tabpanel" id="strategy-section" tabIndex={-1} aria-label={STRATEGY_TABS.find(item => item.value === tab)?.label as string | undefined}>
+        {/* Fade the contents without reserving the previous tab's scroll range. */}
         <div key={tab} className="motion-enter">
           {tab === "performance" ? <Suspense fallback={<p role="status">Loading charts…</p>}><PerformanceTab strategyId={id} /></Suspense> : null}
           {tab === "orders" ? <OrdersTab strategy={strategy} /> : null}

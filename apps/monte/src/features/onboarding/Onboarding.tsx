@@ -5,7 +5,7 @@
 // that matter. Each step's picture is printed in the way the wordmark is.
 
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { MOVE_MS, useReducedMotion } from "../../ds/motion.ts";
+import { useReducedMotion } from "../../ds/motion.ts";
 import { Button, HoldButton, KeyCombo, StatusDot, Switch, cx, reducedMotion, useToast, type StatusTone } from "../../ds/index.ts";
 import { clickTradingBuilt, controlsEnabled } from "../../lib/api.ts";
 import { isDesktop } from "../../lib/desktop.ts";
@@ -23,7 +23,9 @@ import "./onboarding.css";
 
 const STEPS = ["Welcome", "Connect", "Controls", "Alerts", "Keys"] as const;
 
-const AFTER_FLIGHT_MS = 120;
+const AFTER_FLIGHT_MS = 220;
+const OPEN_MS = 1200;
+const FLOOR_FPS = 24;
 
 /** The wordmark's width on the welcome step, and its height once it has flown to the top. */
 const HERO_WIDTH = 150;
@@ -51,10 +53,10 @@ export function Onboarding({ startAt = 0, onDone }: { startAt?: number; onDone: 
     setDir(to > step ? 1 : -1);
     setStep(to);
   };
-  const finish = (skip = false) => {
+  const finish = () => {
     if (leaving || (!linked && !state.prefs.introDone)) return;
     if (linked) setPref("introDone", true);
-    if (skip || reducedMotion()) onDone();
+    if (reducedMotion()) onDone();
     else setLeaving(true);
   };
 
@@ -110,7 +112,7 @@ export function Onboarding({ startAt = 0, onDone }: { startAt?: number; onDone: 
         if (root.current?.querySelector('[data-phase="holding"]')) return;
         event.preventDefault();
         if (typing) (event.target as HTMLElement).blur();
-        else finish(true);
+        else finish();
       } else if (!typing && event.key === "ArrowRight" && !blocked) {
         event.preventDefault();
         if (step === last) finish();
@@ -150,23 +152,53 @@ export function Onboarding({ startAt = 0, onDone }: { startAt?: number; onDone: 
   const maskId = `intro-mark-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   useLayoutEffect(() => {
     if (!svg.current || !letters.current || still) return;
-    const run = printIn(svg.current, letters.current, maskId, { delayMs: 0, durationMs: MOVE_MS });
+    const run = printIn(svg.current, letters.current, maskId, { delayMs: 0, durationMs: 600 });
     return () => run.stop();
   }, [maskId, still]);
 
-  useEffect(() => {
+  // The end: the glow on the floor rises until it fills the page, the page
+  // clears under it, and it goes on up and out, uncovering the console from the
+  // bottom; meanwhile the wordmark flies to its place there and settles.
+  useLayoutEffect(() => {
     if (!leaving) return;
-    const timer = window.setTimeout(onDone, MOVE_MS);
-    return () => window.clearTimeout(timer);
-  }, [leaving, onDone]);
+    if (still) { onDone(); return; }
+    const mark = logo.current;
+
+    const home = document.querySelector<SVGSVGElement>(".sidenav__brand .brand__mark");
+    const homeBox = home?.getBoundingClientRect();
+    const word = home?.closest<HTMLElement>(".brand__word") ?? null;
+    const visibility = word?.style.visibility;
+    if (mark && home && homeBox && homeBox.width > 0) {
+      // Folded to its "m", the console's mark shows the first letter only.
+      const rest = home.querySelector(".brand__rest");
+      mark.classList.toggle("is-folded", rest ? getComputedStyle(rest).opacity === "0" : false);
+      if (word) word.style.visibility = "hidden";
+      mark.classList.add("is-landing");
+      mark.style.transform = `translate(${homeBox.left}px, ${homeBox.top}px) scale(${homeBox.width / HERO_WIDTH})`;
+    } else if (mark) {
+      mark.classList.add("is-fading");
+    }
+
+    const timer = window.setTimeout(onDone, OPEN_MS);
+    return () => {
+      window.clearTimeout(timer);
+      if (word) word.style.visibility = visibility ?? "";
+    };
+  }, [leaving, still, onDone]);
 
   return (
-    <dialog ref={root} onCancel={event => event.preventDefault()} className={cx("onboarding", isDesktop && "onboarding--desktop", leaving && "is-leaving")} aria-labelledby="onboarding-title">
-      {still ? null : <Floor light={theme === "light"} />}
+    <dialog
+      ref={root}
+      style={{ "--intro-exit": `${OPEN_MS}ms` } as React.CSSProperties}
+      onCancel={event => event.preventDefault()}
+      className={cx("onboarding", isDesktop && "onboarding--desktop", leaving && "is-leaving")}
+      aria-labelledby="onboarding-title"
+    >
+      {still ? null : <Floor rising={leaving} light={theme === "light"} />}
       {/* The window moves by this bar, as by the console's title bar it covers. */}
       <header className="onboarding__top" data-tauri-drag-region="">
         <span className="onboarding__corner">
-          {step < last && (linked || state.prefs.introDone) ? <Button variant="ghost" size="sm" onClick={() => finish(true)}>{linked ? "Skip" : "Close"}</Button> : null}
+          {step < last && (linked || state.prefs.introDone) ? <Button variant="ghost" size="sm" onClick={finish}>{linked ? "Skip" : "Close"}</Button> : null}
         </span>
         <span ref={top} className="onboarding__top-slot" style={{ width: TOP_HEIGHT * MARK_RATIO, height: TOP_HEIGHT }} aria-hidden="true" />
         <Progress step={step} />
@@ -186,7 +218,7 @@ export function Onboarding({ startAt = 0, onDone }: { startAt?: number; onDone: 
         {step > 0 ? <Button variant="secondary" onClick={() => go(step - 1)}>Back</Button> : <span />}
         {step < last
           ? <Button variant="primary" disabled={blocked} onClick={() => go(step + 1)}>{step === 0 ? "Start" : "Next"}</Button>
-          : <Button variant="primary" disabled={!linked} onClick={() => finish()}>Open monte</Button>}
+          : <Button variant="primary" disabled={!linked} onClick={finish}>Open monte</Button>}
       </footer>
       <div ref={logo} className="onboarding__logo" style={{ width: HERO_WIDTH }} aria-hidden="true">
         <svg ref={svg} viewBox="0 0 1024 242" width={HERO_WIDTH} height={HERO_WIDTH / MARK_RATIO} fill="currentColor">
@@ -213,20 +245,59 @@ function Progress({ step }: { step: number }) {
   );
 }
 
-function Floor({ light }: { light: boolean }) {
+/** A share of the way from a to b, eased at both ends; 0 before a, 1 after b. */
+function phase(p: number, a: number, b: number) {
+  const x = Math.max(0, Math.min(1, (p - a) / (b - a)));
+  return x < 0.5 ? 4 * x * x * x : 1 - (-2 * x + 2) ** 3 / 2;
+}
+
+/**
+ * The glow on the floor, behind everything. When monte opens it rises in one
+ * movement: it climbs, grows and brightens until it fills the page; the page
+ * clears under it; and it goes on up and out of the top, its lower edge
+ * uncovering the console from the bottom as it goes.
+ */
+function Floor({ rising, light }: { rising: boolean; light: boolean }) {
+  const [p, setP] = useState(0);
+  useEffect(() => {
+    if (!rising) return;
+    const begin = performance.now();
+    let frame = 0;
+    let last = 0;
+    const tick = (now: number) => {
+      const x = Math.min(1, (now - begin) / OPEN_MS);
+      // Only animate during the exit, at the same cadence as the canvas.
+      if (now - last >= 1000 / FLOOR_FPS - 2 || x === 1) {
+        setP(x);
+        last = now;
+      }
+      if (x < 1) frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [rising]);
+  const up = phase(p, 0, 0.5);
+  const away = phase(p, 0.42, 1);
+  // The mask: clear below `tail`, full from 30% above it to 44% under `head`, clear above `head`.
+  const head = 62 + up * 200;
+  const tail = -40 + away * 170;
+  const mask = `linear-gradient(to top, transparent ${tail}%, #000 ${tail + 30}%, #000 ${head - 44}%, transparent ${head}%)`;
   return (
     <GradientASCII
       className="onboarding__backdrop"
       aria-hidden="true"
-      fps={24}
+      fps={FLOOR_FPS}
       dpr={1}
       mouseInteraction={false}
       clickEffect="none"
+      style={{ maskImage: mask, WebkitMaskImage: mask }}
       shape="rise"
       colors={GLOW_COLORS}
       cellSize={11}
-      gradientOpacity={0.55}
-      glyphOpacity={0.5}
+      scale={1 + up * 1.5}
+      lift={up * 0.75 + away * 0.75}
+      gradientOpacity={0.55 + up * 0.45}
+      glyphOpacity={0.5 + up * 0.35}
       glow={0.12}
       lightMode={light}
     />

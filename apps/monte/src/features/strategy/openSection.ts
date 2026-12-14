@@ -1,17 +1,30 @@
-// Opens a section of the strategy page and brings it into view: the tabs sit
-// below the books, so switching the tab alone would change nothing visible.
+import { prefersReducedMotion } from "../../ds/motion.ts";
+import { setPref, state, type StrategyTab } from "../../lib/store.ts";
 
-import { holdHeight, prefersReducedMotion } from "../../ds/index.ts";
-import { setPref, type StrategyTab } from "../../lib/store.ts";
+/** Where the open side panel floats over the books (shell.css). */
+export const NARROW_RAIL = "(max-width: 1100px)";
 
-export function openSection(tab: StrategyTab) {
-  holdHeight(document.getElementById("strategy-section"));
+/** Reveal the tab strip below the sticky strategy header, even when it wraps. */
+export function openSection(tab: StrategyTab, { focusMode = false } = {}) {
+  const panel = document.getElementById("strategy-section");
+  if (!state.prefs.railCollapsed && window.matchMedia?.(NARROW_RAIL).matches) setPref("railCollapsed", true);
   setPref("strategyTab", tab);
   requestAnimationFrame(() => {
-    const panel = document.getElementById("strategy-section");
-    if (!panel) return;
-    const reduce = prefersReducedMotion();
-    panel.scrollIntoView?.({ behavior: reduce ? "auto" : "smooth", block: "start" });
-    panel.focus({ preventScroll: true });
+    if (!panel?.isConnected || state.prefs.strategyTab !== tab) return;
+    const page = panel.closest<HTMLElement>(".frame__page");
+    const tabs = panel.closest(".strategy__sections");
+    if (!page || !tabs) return;
+
+    // scrollIntoView can move the enclosing sheet too, taking the rail with it.
+    // The page clamps the target to the new tab's actual scroll range.
+    const header = page.querySelector<HTMLElement>(".ds-page-header");
+    const viewport = page.getBoundingClientRect();
+    let top = page.scrollTop + tabs.getBoundingClientRect().top - viewport.top - (header?.offsetHeight ?? 0);
+    // Mode can be moved below the limits. Keep the focused option in view even then.
+    const options = focusMode ? panel.querySelector(".mode-options") : null;
+    const mode = options?.querySelector<HTMLElement>('[aria-checked="true"]') ?? options?.querySelector<HTMLElement>('[role="radio"]');
+    if (mode) top = Math.max(top, page.scrollTop + mode.getBoundingClientRect().bottom - viewport.bottom);
+    page.scrollTo({ top, behavior: prefersReducedMotion() ? "instant" : "smooth" });
+    (mode ?? panel).focus({ preventScroll: true });
   });
 }

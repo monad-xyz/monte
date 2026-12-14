@@ -20,7 +20,7 @@ export function Scene({ paint, tone, label }: { paint: Painter; tone?: "ok" | "c
     let stop: (() => void) | undefined;
     const resize = new ResizeObserver(() => {
       stop?.();
-      stop = runReveal(node, (ctx, t) => painter.current(ctx, t), { ...SCENE, cell: 2, arriveMs: stop ? 0 : 300, delayMs, animate: true });
+      stop = runReveal(node, (ctx, t) => painter.current(ctx, t), { ...SCENE, cell: 2, arriveMs: stop ? 0 : 520, delayMs, animate: true });
     });
     resize.observe(node);
     return () => { resize.disconnect(); stop?.(); };

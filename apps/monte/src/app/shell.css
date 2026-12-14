@@ -8,7 +8,7 @@
   grid-template-columns: var(--nav-width) minmax(0, 1fr);
   transition: grid-template-columns var(--duration-move) var(--ease-drawer);
   height: 100dvh;
-  overflow: hidden;
+  overflow: clip;
   background: var(--color-chrome);
   position: relative;
   isolation: isolate;
@@ -49,13 +49,15 @@
   flex: 1;
   min-height: 0;
   display: grid;
+  grid-template-rows: minmax(0, 1fr);
   grid-template-columns: minmax(0, 1fr);
   margin: 0 var(--frame-inset) var(--frame-inset) 0;
   /* The sheet is the same black as the window: no edge, just the content. */
   border: 1px solid transparent;
   border-radius: var(--radius-lg);
   background: var(--color-bg);
-  overflow: hidden;
+  /* Only the page and the rail scroll, even when focus moves programmatically. */
+  overflow: clip;
 }
 .shell--rail-open .frame, .shell--rail-folded .frame { grid-template-columns: minmax(0, 1fr) var(--right); }
 /* Page content adapts to this column's width, which the side panel changes. */
