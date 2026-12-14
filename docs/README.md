@@ -103,6 +103,9 @@ and process layout.
 - **Signals**
   - [Signals](concepts/signals.md): values, validity, impulses, and
     dependencies.
+    - [Why a Signal Graph?](concepts/why-signal-graph.md): why `monte` models
+      market state as a reactive DAG instead of pandas rewrites or monolithic
+      strategy callbacks.
     - [Signal Callbacks](concepts/signal-callbacks.md): which callback a
       Signal implements, and when each runs.
   - How the Engine orders callbacks and builds configs:

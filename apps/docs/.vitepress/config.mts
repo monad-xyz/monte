@@ -262,6 +262,7 @@ const config = withMermaid({
         text: "Deep Concepts",
         collapsed: true,
         items: [
+          { text: "Why a Signal Graph?", link: "/concepts/why-signal-graph" },
           { text: "Timestamps", link: "/concepts/timestamps" },
           { text: "Signal Callbacks", link: "/concepts/signal-callbacks" },
           { text: "Strategy Config", link: "/concepts/strategies/config" },
