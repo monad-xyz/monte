@@ -1595,6 +1595,7 @@ struct MockApi {
     url: String,
     replies: Arc<Mutex<HashMap<String, VecDeque<Value>>>>,
     route_counts: Arc<Mutex<HashMap<String, usize>>>,
+    held_route: Arc<(Mutex<Option<String>>, std::sync::Condvar)>,
     actions: std_mpsc::Receiver<Value>,
 }
 
@@ -1607,6 +1608,8 @@ impl MockApi {
         let shared = replies.clone();
         let route_counts = Arc::new(Mutex::new(HashMap::new()));
         let shared_counts = route_counts.clone();
+        let held_route = Arc::new((Mutex::new(None::<String>), std::sync::Condvar::new()));
+        let shared_held = held_route.clone();
         let (actions_tx, actions) = std_mpsc::channel();
         thread::spawn(move || {
             for stream in listener.incoming() {
@@ -1639,6 +1642,13 @@ impl MockApi {
                     body["type"].as_str().unwrap_or_default().to_owned()
                 };
                 *shared_counts.lock().unwrap().entry(route.clone()).or_insert(0) += 1;
+                {
+                    let (lock, cvar) = &*shared_held;
+                    let mut held = lock.lock().unwrap();
+                    while held.as_deref() == Some(route.as_str()) {
+                        held = cvar.wait(held).unwrap();
+                    }
+                }
                 let reply = {
                     let mut replies = shared.lock().unwrap();
                     replies
@@ -1666,6 +1676,7 @@ impl MockApi {
             url,
             replies,
             route_counts,
+            held_route,
             actions,
         };
         api.reply(
@@ -1716,6 +1727,14 @@ impl MockApi {
             .insert(route.to_owned(), bodies.into());
     }
 
+    fn hold_route(&self, route: &str) -> RouteHold<'_> {
+        let (lock, _) = &*self.held_route;
+        *lock.lock().unwrap() = Some(route.to_owned());
+        RouteHold {
+            held_route: &self.held_route,
+        }
+    }
+
     fn route_count(&self, route: &str) -> usize {
         self.route_counts
             .lock()
@@ -1738,6 +1757,18 @@ impl MockApi {
                 return body;
             }
         }
+    }
+}
+
+struct RouteHold<'a> {
+    held_route: &'a (Mutex<Option<String>>, std::sync::Condvar),
+}
+
+impl Drop for RouteHold<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = self.held_route;
+        *lock.lock().unwrap() = None;
+        cvar.notify_all();
     }
 }
 
@@ -2902,3 +2933,162 @@ fn dead_man_switch_fatal_disarms_only_after_clean_sweep() {
     }
 }
 
+/// Quotes queued while `recover()` is awaiting the dead-man switch re-arm REST
+/// reply must be refused locally as `NotSent` and never sent on the new socket,
+/// while a fresh post-recovery quote still succeeds.
+#[test]
+fn submits_queued_during_dead_man_rearm_are_refused_and_fresh_quote_succeeds() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let signer = HyperliquidSigner::new(KEY, true).unwrap();
+    let mut venue = spawn_live_venue_with(
+        live_config(&socket, &api),
+        signer,
+        RecoveryLimits {
+            reconnect: Duration::from_secs(2),
+            settle: Duration::from_secs(2),
+            poll: Duration::from_millis(50),
+        },
+    )
+    .unwrap();
+
+    // Wait for startup scheduleCancel arm to complete.
+    let _startup = api.expect_action("scheduleCancel");
+
+    // Hold the reconnect scheduleCancel reply, then drop the socket so the
+    // worker runs reconnect + settle + first drain and blocks in scheduleCancel.
+    let hold = api.hold_route("exchange:scheduleCancel");
+    socket.close();
+    let _rearm = api.expect_action("scheduleCancel");
+
+    // Queue a two-sided stale quote while recovery is awaiting the re-arm reply.
+    venue
+        .submit(submit("bid_stale", Side::Buy, 60_000.0, 0.001))
+        .unwrap();
+    venue
+        .submit(submit("ask_stale", Side::Sell, 60_010.0, 0.001))
+        .unwrap();
+    drop(hold);
+
+    // Both stale legs must be refused locally with no send timestamps.
+    let events = wait_for(&mut venue, |events| events.len() >= 2);
+    for id in ["bid_stale", "ask_stale"] {
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                OrderEvent::Rejected { internal_order_id, reason, .. }
+                    if internal_order_id.as_str() == id
+                        && matches!(reason, RejectReason::NotSent(text) if text.contains("reconnecting"))
+            )),
+            "expected NotSent(reconnecting) for {id}, got {events:?}"
+        );
+    }
+    let mut timings = crate::worker::wait_for_timings(&mut venue, 2);
+    timings.sort();
+    assert_eq!(
+        timings,
+        [
+            ("ask_stale".to_owned(), false),
+            ("bid_stale".to_owned(), false),
+        ]
+    );
+    assert!(
+        socket.try_expect("order", Duration::from_millis(50)).is_none(),
+        "stale quotes queued during dead-man re-arm must not be sent"
+    );
+
+    // A fresh quote submitted after recovery completes must still go out and be accepted.
+    venue
+        .submit(submit("bid_fresh", Side::Buy, 59_990.0, 0.001))
+        .unwrap();
+    let post = socket.expect("order");
+    let orders = action(&post)["orders"].as_array().unwrap();
+    assert_eq!(orders.len(), 1, "expected only the fresh order: {post}");
+    assert_eq!(orders[0]["p"], "59990");
+    let post_id = post["id"].as_u64().unwrap();
+    socket.send(json!({
+        "channel": "post",
+        "data": {
+            "id": post_id,
+            "response": {
+                "type": "action",
+                "payload": {
+                    "status": "ok",
+                    "response": {
+                        "type": "order",
+                        "data": {"statuses": [{"resting": {"oid": 8001}}]}
+                    }
+                }
+            }
+        }
+    }));
+    let accepted = wait_for(&mut venue, |events| {
+        events.iter().any(|e| {
+            matches!(
+                e,
+                OrderEvent::Accepted { internal_order_id, .. }
+                    if internal_order_id.as_str() == "bid_fresh"
+            )
+        })
+    });
+    assert!(!accepted.is_empty());
+    assert!(venue.check_health().is_ok());
+}
+
+/// A replacement queued while `recover()` is awaiting the dead-man switch
+/// re-arm reply must be refused as `NotSent("Hyperliquid is reconnecting")`
+/// rather than reaching normal modify validation (`OrderNotLive`).
+#[test]
+fn replace_queued_during_dead_man_rearm_is_refused_as_not_sent() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let signer = HyperliquidSigner::new(KEY, true).unwrap();
+    let mut venue = spawn_live_venue_with(
+        live_config(&socket, &api),
+        signer,
+        RecoveryLimits {
+            reconnect: Duration::from_secs(2),
+            settle: Duration::from_secs(2),
+            poll: Duration::from_millis(50),
+        },
+    )
+    .unwrap();
+
+    let _startup = api.expect_action("scheduleCancel");
+    let hold = api.hold_route("exchange:scheduleCancel");
+    socket.close();
+    let _rearm = api.expect_action("scheduleCancel");
+
+    venue.replace(replace("absent_parent", "child_stale", 60_005.0)).unwrap();
+    drop(hold);
+
+    let events = wait_for(&mut venue, |events| {
+        events.iter().any(|event| {
+            matches!(
+                event,
+                OrderEvent::Rejected { internal_order_id, .. }
+                    if internal_order_id.as_str() == "child_stale"
+            )
+        })
+    });
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            OrderEvent::Rejected { internal_order_id, reason, .. }
+                if internal_order_id.as_str() == "child_stale"
+                    && matches!(reason, RejectReason::NotSent(text) if text.contains("reconnecting"))
+        )),
+        "expected NotSent(reconnecting) for child_stale, got {events:?}"
+    );
+    assert_eq!(
+        crate::worker::wait_for_timings(&mut venue, 1),
+        [("child_stale".to_owned(), false)]
+    );
+    assert!(
+        socket
+            .try_expect("batchModify", Duration::from_millis(50))
+            .is_none(),
+        "stale replace queued during dead-man re-arm must not send batchModify"
+    );
+    assert!(venue.check_health().is_ok());
+}

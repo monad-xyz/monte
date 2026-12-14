@@ -80,6 +80,9 @@ impl Session {
             });
         }
 
+        // Refuse anything queued during settlement, position confirmation, or
+        // dead-man switch re-arm so stale pre-recovery orders never enter `trade()`.
+        self.reject_ready_commands()?;
         eprintln!("{VENUE} recovered");
         Ok(())
     }

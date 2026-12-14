@@ -869,6 +869,11 @@ impl QfexSession {
         self.session_start_unix_ts = self
             .session_start_unix_ts
             .max(max_trade_ts.saturating_sub(60));
+        // Refuse anything queued during the final position read so stale
+        // pre-recovery orders never enter `run_connected()`.
+        if drain_commands_during_recovery(&mut self.commands, &self.output, VENUE_NAME) {
+            return Err(Interrupt::Shutdown);
+        }
         Ok(())
     }
 
