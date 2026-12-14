@@ -17,6 +17,7 @@ Live-only incremental OBU level-book and trade feed for Gate spot and USDT-settl
 | **Simulation & trading** | `Levels` queue model (200 ms book lead) · market-data-only |
 | **Units** | Spot in base units; **perpetuals in contracts** scaled via `instrument-metadata.json` (`quanto_multiplier`) |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
+| **Tardis support** | [Yes](tardis.md) |
 
 ::: warning Watch out
 - **Perpetual sizes are contracts:** replay and live scale `GATE.*P` sizes exclusively via `instrument-metadata.json` (`quanto_multiplier`). The recorder refuses to start if a perpetual's multiplier is missing or mismatched.

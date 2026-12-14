@@ -15,6 +15,7 @@ Live-only full-book delta and trade feed for Lighter perpetual and spot markets.
 | **Simulation & trading** | `Levels` queue model (level changes, trades first, 0 book lead) · [Lighter Order Entry](../order-entry/lighter.md) *(perps only)* |
 | **Units** | Base units (markets with size `multiplier != 1` are refused; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — editing `MARKET_DATA_RECORDED_INSTRUMENTS` adds new markets without a restart |
+| **Tardis support** | [Yes](tardis.md) |
 
 ::: warning Watch out
 - **No minute book snapshots (late joiners never get a full image):** Lighter sends a snapshot only on subscribe, so a consumer that joins later seeds from 30 level updates and never holds a book it can prove complete (slower and shallower in quiet markets).

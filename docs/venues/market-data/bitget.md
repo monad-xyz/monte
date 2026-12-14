@@ -15,6 +15,7 @@ Live-only incremental level-book and trade feed for Bitget spot and USDT-settled
 | **Simulation & trading** | `Levels` queue model (0 book lead) · market-data-only |
 | **Units** | Base units (`BASE_UNIT_VENUES`; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
+| **Tardis support** | [Yes](tardis.md) |
 
 ::: warning Watch out
 - **Reverse-chronological trade batches:** Bitget sends multi-trade `publicTrade` arrays newest-first on both SBE and JSON; the parser reverses each batch before archiving and publishing so rows stay chronological.

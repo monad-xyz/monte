@@ -15,6 +15,7 @@ Live-only incremental level-book and trade feed for Crypto.com Exchange spot pai
 | **Simulation & trading** | Market-data-only (`QueueModel` is `None` pending multi-hour measurements) |
 | **Units** | Base units (`BASE_UNIT_VENUES`, `contract_size == "1"`; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
+| **Tardis support** | [Yes](tardis.md) |
 
 ::: warning Watch out
 - **Subscribe-reply historical trades & newest-first batches:** `trade.<instrument_name>` returns the last 50 historical trades on subscribe (`id > 0`) and sends multi-trade batches newest-first. The recorder drops `id > 0` replies, guards with `INITIAL_LOOKBACK_SECONDS` (5 s default), and reverses descending batches.

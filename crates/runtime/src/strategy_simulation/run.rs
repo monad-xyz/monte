@@ -185,6 +185,7 @@ fn run_single_simulation(
         record_profile_counter(&mut profile.final_venue_poll, final_poll_start);
         run_summary
     };
+    replay.write_provenance_if_configured()?;
 
     if run_summary.packets_seen == 0 {
         bail!("historical replay loaded no packets");
@@ -359,6 +360,7 @@ fn run_multi_simulation(
         record_profile_counter(&mut profile.final_venue_poll, final_poll_start);
         run_summary
     };
+    replay.write_provenance_if_configured()?;
 
     if run_summary.packets_seen == 0 {
         bail!("historical replay loaded no packets");

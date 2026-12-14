@@ -15,6 +15,7 @@ Live-only level-book and trade feed for Binance spot and USD-M perpetuals.
 | **Simulation & trading** | `Levels` queue model (0 book lead) · [Binance Order Entry](../order-entry/binance.md) |
 | **Units** | Base units (no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
+| **Tardis support** | [Yes](tardis.md) |
 
 ::: warning Watch out
 - **Zero-price `X: NA` trades (USD-M):** ~8 trades/min per symbol arrive with `X: NA` and zero price and size (likely real fills whose price/size Binance withholds). They are archived but dropped by the normalizer so consumers and the simulator never see them.

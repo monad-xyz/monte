@@ -142,6 +142,7 @@ impl HistoricalSignalSamplingRun {
         self.signal_sampling.sample_end(&mut self.market_data);
         self.signal_sampling
             .fulfill_remaining_time_lookaheads(&self.market_data);
+        self.replay.write_provenance_if_configured()?;
         Ok(())
     }
 

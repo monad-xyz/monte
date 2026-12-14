@@ -446,6 +446,30 @@ class MarketDataBackfillTests(unittest.TestCase):
             self.assertEqual(payload["replay_start_block"], 100)
             self.assertEqual(payload["end_block"], 200)
 
+    def test_tardis_cli_plan_outputs_json(self) -> None:
+        with TemporaryDirectory() as tmp:
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc = main(
+                    [
+                        "plan",
+                        "--exchange",
+                        "tardis",
+                        "--start",
+                        "2026-12-01T00:00:00Z",
+                        "--end",
+                        "2026-12-01T00:15:00Z",
+                        "--market-data-root",
+                        str(Path(tmp) / "market_data"),
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            payload = json.loads(stdout.getvalue())
+            self.assertEqual(payload["exchange"], "tardis")
+            self.assertIn("tardis_backfill", payload["writer_command"])
+            self.assertIsNone(payload["end_block"])
+
 
 if __name__ == "__main__":
     unittest.main()

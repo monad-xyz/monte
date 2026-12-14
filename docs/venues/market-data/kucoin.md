@@ -15,6 +15,7 @@ Live-only incremental UTA OBU level-book and trade feed for KuCoin spot and USDT
 | **Simulation & trading** | Market-data-only (`QueueModel` is `None` pending full level-queue measurements) |
 | **Units** | Spot in base units; **perpetuals in contracts** scaled via `instrument-metadata.json` (`unitSize`) |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
+| **Tardis support** | [Yes](tardis.md) |
 
 ::: warning Watch out
 - **Perpetual sizes are contracts:** replay and live scale `KUCOIN.*P` sizes exclusively via `instrument-metadata.json` (`unitSize`). The recorder refuses to start if a perpetual's multiplier is missing or mismatched.

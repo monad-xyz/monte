@@ -15,6 +15,7 @@ Live-only incremental level-book and trade feed for OKX spot and perpetual futur
 | **Simulation & trading** | `Levels` queue model (0 book lead) · [OKX Order Entry](../order-entry/okx.md) |
 | **Units** | Spot in base units; **swaps in contracts** scaled via `instrument-metadata.json` |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
+| **Tardis support** | [Yes](tardis.md) |
 
 ::: warning Watch out
 - **Swap sizes are contracts:** replay and live scale `OKX.*P` sizes exclusively via `instrument-metadata.json`. The recorder refuses any swap whose contract value is missing from or differs from `instrument-metadata.json` — add or fix the entry first.

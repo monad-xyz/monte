@@ -15,6 +15,7 @@ Live-only level-book and trade feed for Polymarket CLOB prediction-market outcom
 | **Simulation & trading** | Simulatable (`QueueModel::Levels`, 50 ms book lead) · [Polymarket Order Entry](../order-entry/polymarket.md) |
 | **Units** | Base units (outcome shares in `BASE_UNIT_VENUES`; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — adding `token_id` entries to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
+| **Tardis support** | [Yes](tardis.md) |
 
 ::: warning Watch out
 - **No book sequence numbers & multi-frame sweeps:** Polymarket splits multi-level crossing sweeps across consecutive same-timestamp `price_change` frames that all carry the *final* post-match BBO (and can transiently lock the book — `best_bid == best_ask` — mid-sweep). The recorder buffers same-timestamp frames until `LocalBook` is uncrossed and matches the reported BBO, and resyncs via `unsubscribe` + `subscribe` on genuine mismatch or 500 ms timeout.

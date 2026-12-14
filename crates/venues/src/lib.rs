@@ -32,6 +32,7 @@ pub mod signing;
 pub mod slipstream;
 pub mod strategy_key;
 pub mod sui;
+pub mod tardis;
 pub mod travix;
 mod units;
 pub mod univ3;

@@ -15,6 +15,7 @@ Live-only 20-level book, per-block BBO, and trade feed for Hyperliquid main-dex 
 | **Simulation & trading** | `Levels` queue model (20 levels/side, book first, 5 ms book lead for perps/spot; 0 ms for HIP-4 outcomes) · [Hyperliquid Order Entry](../order-entry/hyperliquid.md) *(main-dex perps and HIP-4 outcomes)* |
 | **Units** | Base units (no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — editing `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect without a restart |
+| **Tardis support** | [Yes](tardis.md) |
 
 ::: warning Watch out
 - **Shallow 20-level book with ~540 ms depth cadence:** `bbo` updates on every block that changes the top (~80–130 ms on BTC), but deeper levels refresh only on the `l2` diff cadence (~540 ms) and carry no per-level order counts. Twenty levels reach only ~2 bps on BTC, ~8 bps on ETH, and 15–19 bps on MON.

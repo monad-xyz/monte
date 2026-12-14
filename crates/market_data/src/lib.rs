@@ -68,6 +68,7 @@ pub mod slipstream;
 mod stale_orders;
 pub mod sui_bcs;
 pub mod sui_onchain;
+pub mod tardis;
 #[cfg(test)]
 mod test_env;
 mod thread_priority;

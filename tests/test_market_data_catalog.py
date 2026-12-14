@@ -523,6 +523,64 @@ class MarketDataCatalogTests(unittest.TestCase):
                 key, _ = classify_partition(tuple(market_dir.split("/")), segment_path=segment)
                 self.assertEqual(key.instrument_id, instrument)
 
+    def test_tardis_markets_resolve_from_the_segment_header(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            market_data_root = root / "market_data"
+            catalog_root = root / "catalog"
+            cases = [
+                ("binance-futures", "BTCUSDT", "BINANCE", "BTCUSDTP", "perp"),
+                ("bitget-futures", "BTCUSDT", "BITGET", "BTCUSDTP", "perp"),
+                ("coinbase", "BTC-USD", "COINBASE", "BTCUSD", "spot"),
+                ("crypto-com", "BTCUSD-PERP", "CDC", "BTCUSDP", "perp"),
+                ("gate-io-futures", "BTC_USDT", "GATE", "BTCUSDTP", "perp"),
+                ("kraken", "XBT-USD", "KRAKEN", "BTCUSD", "spot"),
+                ("kucoin-futures", "XBTUSDTM", "KUCOIN", "BTCUSDTP", "perp"),
+                ("lighter", "1", "LIGHTER", "BTCUSDCP", "perp"),
+                ("polymarket", "12345", "POLYMARKET", "12345", "prediction"),
+                ("upbit", "KRW-BTC", "UPBIT", "BTCKRW", "spot"),
+            ]
+            for tardis_exchange, tardis_symbol, venue, symbol, kind in cases:
+                definition = json.dumps(
+                    {
+                        "schema_version": 1,
+                        "instrument": f"{venue}.{symbol}",
+                        "tardis_exchange": tardis_exchange,
+                        "tardis_symbol": tardis_symbol,
+                        "kind": kind,
+                    }
+                ).encode("utf-8")
+                self._write_avro(
+                    market_data_root
+                    / "tardis"
+                    / tardis_exchange
+                    / "events"
+                    / tardis_symbol
+                    / "2026"
+                    / "12"
+                    / "01"
+                    / "100_200.avro",
+                    _avro_header({"market_definition": definition}),
+                )
+
+            summary = build_catalog(
+                market_data_root=market_data_root,
+                catalog_root=catalog_root,
+            )
+            self.assertEqual(summary.cataloged_segments, len(cases))
+            for _, _, venue, symbol, _ in cases:
+                self.assertTrue(
+                    (
+                        catalog_root
+                        / venue
+                        / symbol
+                        / "default"
+                        / "2026-12-01"
+                        / "manifest.json"
+                    ).exists(),
+                    f"missing manifest for {venue}.{symbol}",
+                )
+
     def test_slipstream_depth3_partition_returns_none(self) -> None:
         with TemporaryDirectory() as tmp:
             segment = self._write_avro(
