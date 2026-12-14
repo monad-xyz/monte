@@ -16,7 +16,7 @@ Live-only diff-depth and trade feed for **Based** on **Atlas** (LayerZero's Zero
 | **Units** | Base units (`BASE_UNIT_VENUES`; no `instrument-metadata.json` entry needed) |
 
 ::: warning Watch out
-- **No simulator queue model:** multi-hour live recordings with sufficient trade volume are needed before setting `book_lead_ns`, so `QueueModel::for_instrument` returns `None` and strategy simulation refuses `BASED.*` instruments. Recordings can be used for signal sampling.
+- **No simulator queue model:** multi-hour live recordings with sufficient trade volume are needed before setting `book_lead_ns` (how far ahead a venue's book drop can precede its matching trade print; see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md)), so `QueueModel::for_instrument` returns `None` and strategy simulation refuses `BASED.*` instruments. Recordings can be used for signal sampling.
 - **Spot endpoints not yet live:** spot config, naming, and `/api/v3/*` paths are wired ahead of Based enabling spot markets.
 - **Live-only:** a stopped recorder leaves a permanent gap.
 :::
@@ -31,13 +31,13 @@ Live-only diff-depth and trade feed for **Based** on **Atlas** (LayerZero's Zero
 
 ### Book
 
-- **Diff-depth (default):** subscribes to `<symbol>@depth@0ms` and seeds via `GET /fapi/v1/depth?symbol=<symbol>&limit=500` (Atlas snapshots hold up to 500 levels per side). Based doubles Atlas's update IDs (`lastUpdateId = 2p + 1`, `U = 2p + 1`, `u = 2q`, `pu = 2p`), bridged with `Binance::book_sync::BookSync` (`DepthSequencing::Usdm` for perps, `Spot` for spot).
+- **Diff-depth (default):** subscribes to `<symbol>@depth@0ms` and seeds via `GET /fapi/v1/depth?symbol=<symbol>&limit=500` (Atlas snapshots hold up to 500 levels per side). Based follows Binance's diff-book sequencing (`U` = first update ID in the diff, `u` = final update ID, `pu` = previous diff's `u`; see [Binance diff-stream sequencing](binance.md#output)), doubling Atlas's update IDs (`lastUpdateId = 2p + 1`, `U = 2p + 1`, `u = 2q`, `pu = 2p`) and bridging with `Binance::book_sync::BookSync` (`DepthSequencing::Usdm` for perps, `Spot` for spot).
 - **Partial-depth (optional):** `BASED_BOOK_STREAM=partial` subscribes to `<symbol>@depth<levels>@<interval>` (default `20` levels, `0ms`).
 - **Minute images & seeding:** every minute while in sync, the recorder archives and publishes a full `Snapshot` from its `LocalBook`, so consumers wait for a snapshot (`feed_waits_for_a_snapshot: true`).
 
 ### Trades and book alignment
 
-- **Trades:** subscribes to `<symbol>@trade`. `m` (`buyerIsMaker`) maps to aggressor side (`m == true` → `Sell`, `m == false` → `Buy`), and `X` (`MARKET`) is preserved in `tradeType` (non-`MARKET` rows are filtered consistently on live and replay).
+- **Trades:** subscribes to `<symbol>@trade`. `m` (`buyerIsMaker`) maps to aggressor side (`m == true` → `Sell` because the buyer was the passive resting bid hit by an aggressive seller; `m == false` → `Buy`), and `X` (`MARKET`) is preserved in `tradeType` (non-`MARKET` rows are filtered consistently on live and replay).
 - **Trades leading the book:** not measured yet (`trades_lead_the_book: false`).
 
 ### Clock and latency

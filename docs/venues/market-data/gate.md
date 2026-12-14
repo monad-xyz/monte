@@ -30,8 +30,8 @@ Live-only incremental OBU level-book and trade feed for Gate spot and USDT-settl
 
 - **Native ID:** `{"category": "spot" | "perp", "symbol": "BTC_USDT"}`. Spot and perpetual markets share the same `BASE_QUOTE` spelling, so `category` is required.
 - **Instrument ID:** base and quote without the underscore, plus `P` for a perpetual (`GATE.BTCUSDT` for spot, `GATE.BTCUSDTP` for USDT perpetual), defined in `crates/venues/src/gate.rs`.
-- **Validation:** at startup (and on config refresh), the recorder refuses unlisted symbols, inverse or non-USDT-settled futures contracts, malformed pair names, or duplicate instrument names.
-- **Units:** spot sizes are in base units and need no metadata entry. Perpetual sizes are contracts: replay and live consumers scale them by the instrument's `instrument-metadata.json` multiplier (`quanto_multiplier`), and by nothing else. The recorder refuses to start if a perpetual's `quanto_multiplier` is missing from or differs from `instrument-metadata.json`.
+- **Validation:** at startup (and on config refresh), the recorder refuses unlisted symbols, inverse (base-settled, e.g. BTC-margined) or non-USDT-settled futures contracts, malformed pair names, or duplicate instrument names.
+- **Units:** spot sizes are in base units and need no metadata entry. Perpetual sizes are contracts: replay and live consumers scale them by the instrument's `instrument-metadata.json` multiplier (`quanto_multiplier` — e.g. on `GATE.BTCUSDTP`, `10 contracts × 0.0001 = 0.001 BTC`), and by nothing else. The recorder refuses to start if a perpetual's `quanto_multiplier` is missing from or differs from `instrument-metadata.json`.
 - **Market definitions:** each segment header carries `instrument`, `category`, `symbol`, `base`, `quote`, `tick_size`, `qty_step`, `contract_value` (`quanto_multiplier` on perpetuals), `min_size`, and `min_notional` under `market_definition`; see [Market Definitions](../../architecture/market-definitions.md).
 
 ### Subscribed sources, transport, and arbitration
@@ -41,7 +41,7 @@ Live-only incremental OBU level-book and trade feed for Gate spot and USDT-settl
 | **Spot** (`GATE_CATEGORY=spot`) | `wss://api.gateio.ws/ws/v4/ws/spot/sbe` (binary SBE) | `spot.obu` (`ob.<PAIR>.50`, 20 ms) | `spot.trades` | None |
 | **Perp** (`GATE_CATEGORY=perp`) | `wss://fx-ws.gateio.ws/v4/ws/usdt/sbe` (binary SBE) | `futures.obu` (`ob.<PAIR>.50`, 20 ms) | `futures.trades` | None |
 
-- **No arbitration:** each recorder unit maintains a single SBE WebSocket connection for its category and consumes one book channel (`<prefix>.obu`) and one trade channel (`<prefix>.trades`). We do **not** arbitrate across `book_ticker` vs. OBU, SBE vs. JSON, or redundant WebSocket connections.
+- **No arbitration:** each recorder unit maintains a single SBE (Simple Binary Encoding) WebSocket connection for its category and consumes one Order Book Update (`<prefix>.obu`) channel and one trade channel (`<prefix>.trades`). We do **not** arbitrate across `book_ticker` vs. OBU, SBE vs. JSON, or redundant WebSocket connections.
 - **Not subscribed:** `book_ticker` (BBO-only and +2.3 to +7.8 ms slower than `obu.50` in our benchmark) and `order_book_update` are not subscribed.
 - **Wire transport & JSON fallback:** control frames (`subscribe`, `unsubscribe`, `pong`, `error`) arrive as JSON text while market-data pushes arrive as binary SBE frames (`templateId = 3` for OBU, `templateId = 2` for trades). Overriding `GATE_SPOT_WS_URL` / `GATE_PERP_WS_URL` to Gate's JSON `?timeUnit=microsecond` endpoints remains supported as a fallback, but JSON is not run concurrently with SBE.
 
@@ -57,7 +57,7 @@ Live-only incremental OBU level-book and trade feed for Gate spot and USDT-settl
 - **Perpetual trades (`futures.trades`):** emits a repeating group / array of trades per frame with signed contract `size` (positive = buyer-initiated, negative = seller-initiated); the recorder normalizes aggressor side from the sign and stores `abs(size)`.
 - **Non-positive prints:** trades without a positive price and size are dropped by the normalizer (`level_events::is_print`), so replay and the live stream agree.
 - **Mixed ordering; book often leads in bursts:** measured on 65 seconds of live data on 2026-12-06 across `BTC_USDT` and `ETH_USDT` spot and USDT perpetuals, OBU delay stayed steady (~47 ms median), while the trade stream lagged in bursts (up to 90 ms on spot, 380–645 ms on perpetuals). As a result, 28–36% of spot trades and 35–49% of perpetual trades arrived after the OBU update that had already removed their liquidity (with `t_us > create_time_us`).
-- **No local trade book-cleaning:** `SourceExchange::trades_lead_the_book` is `false` so late-arriving trades do not erroneously consume fresh resting liquidity.
+- **No local trade book-cleaning:** `SourceExchange::trades_lead_the_book` is `false` so late-arriving trades do not erroneously consume fresh resting liquidity; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades).
 - **Simulation:** uses `QueueModel::Levels` with `images: false` and a 200 ms book lead (`GATE_BOOK_LEAD_NS`); see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#gate-spot-and-perpetual).
 
 ### Clock and latency
@@ -69,7 +69,7 @@ Live-only incremental OBU level-book and trade feed for Gate spot and USDT-settl
   - `spot.trades`: p50 1.19 ms / p99 7.33 ms
   - `futures.obu`: p50 0.52 ms / p99 42.86 ms
   - `futures.trades`: p50 12.67 ms / p99 108.72 ms
-- **`supports_venue_time`:** `false` — because OBU stays at a steady delay while trades lag in bursts with earlier match times, monotonic venue-time clamping would collapse to receive time (same rationale as Coinbase).
+- **`supports_venue_time`:** `false` — because OBU stays at a steady delay while trades lag in bursts with earlier match times, monotonic venue-time clamping would collapse to receive time (same rationale as Coinbase); see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
 
 ## Gaps and Validity
 

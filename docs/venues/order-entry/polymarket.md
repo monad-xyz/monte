@@ -1,13 +1,13 @@
 # Polymarket Order Entry
 
-Live trading on Polymarket CLOB prediction-market outcome tokens using EIP-712 CLOB V2/V3 order signatures and L2 HMAC-SHA256 authentication over REST with real-time order and trade updates over the User WebSocket, and no gas on order placement or cancellation.
+Live trading on Polymarket CLOB prediction-market outcome tokens using EIP-712 CLOB V2/V3 order signatures and L2 HMAC-SHA256 authentication over REST with real-time order and trade updates over the User WebSocket, and no gas on order placement or cancellation. Each instrument is a binary outcome share priced in `(0, 1)` USDC (settling to `$1` if the event occurs or `$0` otherwise), so Polymarket's taker fee scales with `min(price, 1 - price)` — peaking at `0.50` and shrinking toward zero near `0` or `1` where price certainty leaves little room for fee drag.
 
 | | |
 | --- | --- |
 | **Products & IDs** | Binary and categorical prediction-market outcome tokens (`POLYMARKET.<SLUG>_<OUTCOME>_<HASH8>`, `token_id: "<decimal_asset_id>"`) |
 | **Transport** | REST (`POST /order`, `DELETE /order`, `DELETE /cancel-market-orders`) + authenticated User WS (`wss://ws-subscriptions-clob.polymarket.com/ws/user`; `polymarket-oe` worker) |
 | **Auth & gas** | EVM private key (`private_key_env`, EIP-712 order signing) + L2 HMAC-SHA256 API credentials (`api_key_env`, `api_secret_env`, `api_passphrase_env`) · no gas for CLOB orders |
-| **Order types** | Limit `Gtc`, post-only (`postOnly: true`), `Ioc` (`FAK`) (`post_only` not required) |
+| **Order types** | Limit `Gtc`, post-only (`postOnly: true`), `Ioc` (`FAK`, Fill-and-Kill) (`post_only` not required) |
 | **Client order IDs** | No (`POST /order` returns CLOB-assigned `orderID`; cancels address `orderID`) |
 | **Native modify** | No (`price_change_mode: modify` refused; repricing uses cancel + submit) |
 | **Fills** | User WS `trade` events (`MATCHED`, deduplicated across `MINED`/`CONFIRMED`) and REST `GET /data/trades` on reconnect recovery |
@@ -21,8 +21,8 @@ Live trading on Polymarket CLOB prediction-market outcome tokens using EIP-712 C
 
 ::: warning Watch out
 - **No native modify or pre-ack cancels:** Polymarket CLOB cancels by the `orderID` returned from `POST /order` (`client_order_ids: false`) and has no native modify endpoint (`modify: Unsupported`). Use `price_change_mode: "cancel_then_submit"` on Quoters.
-- **CLOB V2 & Protocol V2 (`ExchangeV3`) signing:** Polymarket permanently retired CLOB V1 in April 2026. The adapter signs CLOB V2 orders (domain `"Polymarket CTF Exchange"`, version `"2"`, CTF Exchange V2 `0xE111180000d2663C0091e4f400237545B87B996B` / NegRisk V2 `0xe2222d279d744050d28e00520010520000310F59`), or ExchangeV3 (version `"3"`, `0xe3333700cA9d93003F00f0F71f8515005F6c00Aa`) when `use_exchange_v3: true`.
-- **Smart wallets (`Proxy`, `GnosisSafe`, `Poly1271`):** For smart-contract or Deposit Wallets, set `signature_type` and `funder_address` explicitly; EOA trading (`signature_type: "eoa"`, default) requires `funder_address` omitted or equal to the signing EOA.
+- **CLOB V2 & Protocol V2 (`ExchangeV3`) signing:** Polymarket permanently retired CLOB V1 in April 2026. The adapter signs CLOB V2 orders (domain `"Polymarket CTF Exchange"`, version `"2"`, CTF — Conditional Token Framework — Exchange V2 `0xE111180000d2663C0091e4f400237545B87B996B` / NegRisk — negative-risk multi-outcome adapter for mutually exclusive markets — V2 `0xe2222d279d744050d28e00520010520000310F59`), or ExchangeV3 (version `"3"`, `0xe3333700cA9d93003F00f0F71f8515005F6c00Aa`) when `use_exchange_v3: true`.
+- **Smart wallets (`Proxy`, `GnosisSafe`, `Poly1271`):** For smart-contract or Deposit Wallets, set `signature_type` and `funder_address` explicitly; EOA (Externally Owned Account, standard private-key wallet) trading (`signature_type: "eoa"`, default) requires `funder_address` omitted or equal to the signing EOA.
 - **On-chain settlement failures (`FAILED` trade status):** Polymarket matches off-chain and settles on Polygon. If a previously `MATCHED` trade later transitions to `FAILED`, the adapter treats it as fatal and cancels all resting orders.
 - **Dynamic tick sizes:** Polymarket can change a market's tick size live (e.g. `0.01` -> `0.001` near `0.04`/`0.96`). Startup checks `tick_size` against `/book`; if the venue changes tick size mid-run, off-tick submits return `InvalidPrice`.
 - **Live order entry not yet tested against funded credentials:** L1 `ClobAuth` and L2 HMAC-SHA256 signatures are verified byte-for-byte against `Polymarket/rs-clob-client-v2` test vectors and live `clob.polymarket.com` auth/WS endpoints, and full lifecycle/recovery paths are tested against an in-process fake HTTP+WS server; live authenticated placement has not yet been run with a funded Polygon wallet from an unblocked region.
@@ -35,7 +35,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | Aspect | Behavior |
 | --- | --- |
 | **Order IDs** | CLOB-assigned `orderID` returned synchronously by `POST /order`; cancels address `DELETE /order` (`{"orderID": ...}`) |
-| **Order types & TIF** | Limit `Gtc` -> `"GTC"`, `Ioc` -> `"FAK"`; `post_only: true` sets `postOnly: true` on `GTC` (rejected locally on `FAK`) |
+| **Order types & TIF** | Limit `Gtc` -> `"GTC"`, `Ioc` -> `"FAK"` (Fill-and-Kill, Polymarket's name for IOC); `post_only: true` sets `postOnly: true` on `GTC` (rejected locally on `FAK`) |
 | **Post-only** | Crossing post-only orders return `"invalid post-only order: crosses book"` (mapped to `PostOnlyWouldCross`) |
 | **IOC** | Unmatched `FAK` (`status: "unmatched"` or `"canceled"`) emits `Accepted` followed by `Expired` |
 | **Modify** | Unsupported (`ModifySupport::Unsupported`); `Replace` requests are rejected locally with `InvalidOrder` |
@@ -48,12 +48,12 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 - **User WebSocket (`wss://ws-subscriptions-clob.polymarket.com/ws/user`):** delivers authenticated `order` (`PLACEMENT`, `UPDATE`, `CANCELLATION`) and `trade` (`MATCHED`, `MINED`, `CONFIRMED`, `RETRYING`, `FAILED`) events for the market's `condition_id` (10 s text `"PING"` / `"PONG"`, 30 s silence timeout).
 - **Fills:** applied once per `(trade_id, venue_order_id)` on `MATCHED` (deduplicated across subsequent `MINED`/`CONFIRMED` updates and REST `GET /data/trades` reconciliation). Both taker legs (`taker_order_id`) and maker legs (`maker_orders[]`) are matched against tracked orders.
-- **Fees:** `fills_report_fees: true` (`maker_fee_bps` and `taker_fee_bps` are refused in live config). Maker fills record `fee_quote = 0.0` (maker rebates are paid out-of-band); taker fills record Polymarket's symmetric CTF Exchange fee `fee_quote = (fee_rate_bps / 10_000) * min(price, 1 - price) * quantity` (with BUY taker fees deducted in outcome shares from net balance reconciliation).
+- **Fees:** `fills_report_fees: true` (`maker_fee_bps` and `taker_fee_bps` are refused in live config). Maker fills record `fee_quote = 0.0` (maker rebates are paid out-of-band); taker fills record Polymarket's symmetric CTF Exchange fee `fee_quote = (fee_rate_bps / 10_000) * min(price, 1 - price) * quantity` (peaking at `0.50` and tapering toward `0` and `1`; BUY taker fees are deducted in outcome shares from net balance reconciliation).
 - **Simulation default fees:** `default_fee_bps` returns `None` for `POLYMARKET` because Polymarket's fee schedule is market-dependent and nonlinear in price; simulation specs must set `fees_bps.<instrument>.maker` / `fees_bps.<instrument>.taker` explicitly.
 
 ## Position and Margin
 
-- **Spot outcome shares:** requires `target_base_quantity` in `runtime.json`. Starting position is the account's `CONDITIONAL` share balance (`GET /balance-allowance?asset_type=CONDITIONAL&token_id=...`) minus `target_base_quantity`.
+- **Spot outcome shares:** requires `target_base_quantity` in `runtime.json`. Starting position is the account's `CONDITIONAL` share balance (`GET /balance-allowance?asset_type=CONDITIONAL&token_id=...`) minus `target_base_quantity` (see [Position At Startup](../../operations/live-strategies.md#position-at-startup)).
 - **Wallet balance telemetry:** reports `[instrument ("deposited"), "USDC" ("deposited")]` via `GET /balance-allowance`.
 - **One account, one strategy:** wallet locks claim the API key fingerprint, EOA signing address, and (when distinct) smart-wallet `funder_address`; `KeyUse::Unshared` prevents sharing keys across venues in a multi-venue strategy.
 

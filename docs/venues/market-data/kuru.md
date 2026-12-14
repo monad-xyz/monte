@@ -39,13 +39,13 @@ Shared on-chain recording behavior (windows, snapshots, OCF metadata): [On-chain
 
 Incremental files contain three row types in chain order (`block_number`, `transaction_index`, `log_index`), which governs both the book and the feed:
 
-- **`OrderCreated`:** insert or replace the order keyed by `(market_address, order_id)`, then update its level. Flip orders (`FlipOrderCreated`, `FlippedOrderCreated`) are normalized into `OrderCreated` rows: the resting order is stored in `orderId`, `owner`, `size`, `price`, and `isBuy`, while the paired flip is kept in `flippedId`, `flippedPriceRaw`, and `flippedPrice`, and `sourceEventType` preserves the original contract event name.
+- **`OrderCreated`:** insert or replace the order keyed by `(market_address, order_id)`, then update its level. Flip orders (`FlipOrderCreated`, `FlippedOrderCreated`) — resting limit orders that automatically post a paired order on the opposite side at `flippedPrice` once filled — are normalized into `OrderCreated` rows: the resting order is stored in `orderId`, `owner`, `size`, `price`, and `isBuy`, while the paired flip is kept in `flippedId`, `flippedPriceRaw`, and `flippedPrice`, and `sourceEventType` preserves the original contract event name.
 - **`OrderCanceled`:** remove the order and update or remove its level. Batch cancels (`OrdersCanceled`) are not archived because they duplicate the per-order `OrderCanceled` events.
 - **`Trade`:** update the maker order's remaining size or remove it when zero.
 
 Book-maintenance and consumer rules:
 
-- **Stale-order cleanup:** before applying a trade or order creation, remove resting orders that conflict with its price using strict comparisons; see [Removal of stale orders and levels](../../architecture/market-update-types.md#removal-of-stale-orders-and-levels).
+- **Stale-order cleanup:** before applying a trade or order creation, remove resting orders that conflict with its price (`bids >= ask`, `asks <= bid`) using strict comparisons; see [Removal of stale orders and levels](../../architecture/market-update-types.md#removal-of-stale-orders-and-levels).
 - **Unknown orders:** a trade or cancel naming an order not on the book was still archived, with the recorder logging it as an anomaly.
 - **Consumer contract:** rebuild the book by applying `incremental` rows in chain order (`OrderCreated` → insert/replace, `Trade` → maker size update/removal, `OrderCanceled` → removal), or start faster from the latest snapshot at or before the target time and apply incremental rows after that snapshot's last event position. Both streams come from the same in-memory book, so they agree at every snapshot boundary.
 

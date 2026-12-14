@@ -1,6 +1,6 @@
 # Crystal Order Entry
 
-Live trading on Crystal's on-chain spot CLOB on Monad (chain 143), sending each order as the strategy wallet's own transaction through Crystal's router.
+Live trading on Crystal's on-chain spot Central Limit Order Book (CLOB) on Monad (chain 143), sending each order as the strategy wallet's own transaction through Crystal's router.
 
 | | |
 | --- | --- |
@@ -11,7 +11,7 @@ Live trading on Crystal's on-chain spot CLOB on Monad (chain 143), sending each 
 | **Client order IDs** | Yes (pre-send `cloid`, pre-ack cancels supported, nonce-ordered) |
 | **Native modify** | In-place `replaceOrder` (same `cloid`; reverted replace keeps parent) |
 | **Fills** | Chain log polling in block order (250 ms cadence + on send) |
-| **Fees** | Reported on chain logs · default sim fees: `-0.5` / `3.5` bps (stable `0` / `1`) |
+| **Fees** | Reported on chain logs (`fills_report_fees: true`) · default sim fees: `-0.5` / `3.5` bps (stable `0` / `1`) |
 | **Position & margin** | Spot (`target_base_quantity` required); `deposited_balances` required (`true` = Crystal deposits, `false` = wallet approval) |
 | **Startup** | Cancels own market's cloid orders; other market or pending tx stops startup |
 | **Shutdown** | Individual cancel per resting order (`shutdown_grace_secs`: `30` s) |
@@ -21,9 +21,9 @@ Live trading on Crystal's on-chain spot CLOB on Monad (chain 143), sending each 
 
 ::: warning Watch out
 - **No funded order has been placed through the adapter yet.**
-- **Every `Quoter` must set `post_only: true`, and prices have ≤ 5 significant figures:** e.g. MON/USDC near `0.03` uses tick `0.000001` (raise 10× past `0.1`). Validation refuses non-post-only Quoters.
+- **Every `Quoter` must set `post_only: true`, and prices have ≤ 5 significant figures:** `post_only: true` prevents resting quotes from accidentally crossing the book and taking liquidity inside a placement tx (validation refuses non-post-only Quoters). E.g. MON/USDC near `0.03` uses tick `0.000001` (raise 10× past `0.1`).
 - **Dedicated wallet only:** any manual transaction moves the account nonce and stops the run. Startup also refuses accounts with pending transactions or cloid orders in another market.
-- **No gas estimation or confirmations:** crossing post-only orders revert on chain (and pay gas) before returning as rejections; orders report as soon as their block executes.
+- **No gas estimation or confirmation delay:** crossing post-only orders revert on chain (and pay gas) before returning as rejections; orders report as soon as their block executes (before block finality, so a rare reorg after reporting is fatal).
 :::
 
 Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.md) · Comparison: [Order Entry](README.md#comparison).
@@ -32,7 +32,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 | Aspect | Behavior |
 | --- | --- |
-| **Post-only** | Every `Quoter` must set `post_only: true` (validated at startup) |
+| **Post-only** | Every `Quoter` must set `post_only: true` (validated at startup) so resting quotes cannot accidentally cross and take liquidity inside a placement tx |
 | **Price grid** | At most 5 significant figures; chain-rejected prices return as order rejections |
 | **No gas estimate** | Calls that would revert (e.g. crossing post-only) revert on chain and map to rejections; off-tick / below-min fail before send (both count toward [submit-reject policy](../../architecture/prod-strategy-architecture.md#submit-rejects)) |
 | **Client order IDs (`cloid`)** | Assigned at submit before sending |
@@ -54,7 +54,7 @@ Fills come from the venue's own log polling filtered to this account (not from l
 
 - **Chain order & cadence:** loads blocks sequentially and never past a block an in-flight send could land in; polls immediately on send completion, otherwise every 250 ms. RPC reads run off the worker thread so sends never wait for a poll.
 - **Missing-block guard:** empty log response at chain head waits for next block; behind head, verifies `logsBloom` (and own receipts) before trusting `[]`, cross-checking with `eth_getBlockReceipts`.
-- **No confirmations:** orders report immediately when their block executes.
+- **No confirmation delay:** orders report immediately when their block executes, before block finality (a subsequent reorg is fatal).
 - **Default simulation fees:** `-0.5` bps maker rebate / `3.5` bps taker on standard pairs (`0` / `1` on stable pairs; `default_fee_bps` in `crates/venues/src/fees.rs`).
 
 ## Position and Margin
@@ -130,5 +130,5 @@ Shutdown:
 | Code | `crates/venues/src/crystal/` (`crystal-oe` thread); shared worker/sweep in `crates/venues/src/evm/live.rs` |
 | Send timing | One thread per tx via `eth_sendRawTransactionSync` ([Sending](../../architecture/prod-strategy-architecture.md#sending), [Nonces](../../architecture/prod-strategy-architecture.md#nonces)); `send_start_ts` / `send_done_ts` are call start and receipt times |
 | Gas limits (`abi.rs`) | Limit / replace `350,000` · Cancel `250,000` · IOC `600,000` |
-| Capabilities (`CRYSTAL`) | `client_order_ids: true` (`replaceOrder` keeps cloid), `requires_post_only: true`, `cancel_all: false` |
+| Capabilities (`CRYSTAL`) | `client_order_ids: true` (`replaceOrder` keeps cloid), `modify: Supported` (`rejected_modify_keeps_parent: true`), `requires_post_only: true`, `fills_report_fees: true`, `cancel_all: false` |
 | Checked live | No funded order has been placed through the adapter yet |

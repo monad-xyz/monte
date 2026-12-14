@@ -99,16 +99,18 @@ Request latencies are nonnegative delays: a submit sent at `t` with
 
 On Lighter, simulations assume a `"premium"` account by default. Configure
 `submit_latency_to_md_ms` and `cancel_latency_to_md_ms` as the base
-transport/sequencer latency without speed bumps (matching `"premium"`'s `0 ms`
-speed bump on post-only orders and cancels); the simulator adds the tier's
-speed bump as an offset on top of those configured latencies (`+140 ms` for
-non-post-only/IOC submits on `"premium"`; `+300 ms` for cancels and
-non-post-only/IOC submits on `"standard"` and `"plus"`; `+0 ms` for post-only
-submits on all tiers) and enforces single-key FIFO ordering so faster requests
-sent behind a slower one wait for it. Do not add the speed bump to
-`submit_latency_to_md_ms` or `cancel_latency_to_md_ms` yourself. Default fees
-also follow the tier (`0.4 / 2.8 bps` for `"premium"`, `0 / 0 bps` for
-`"standard"`, `1.5 / 1.5 bps` for `"plus"`) unless `fees_bps` overrides them.
+transport/sequencer latency without speed bumps (venue-imposed artificial
+delays on aggressive/non-post-only orders so makers can cancel stale resting
+orders; matching `"premium"`'s `0 ms` speed bump on post-only orders and
+cancels). The simulator adds the tier's speed bump as an offset on top of those
+configured latencies (`+140 ms` for non-post-only/IOC submits on `"premium"`;
+`+300 ms` for cancels and non-post-only/IOC submits on `"standard"` and
+`"plus"`; `+0 ms` for post-only submits on all tiers) and enforces single-key
+FIFO ordering so faster requests sent behind a slower one wait for it. Do not
+add the speed bump to `submit_latency_to_md_ms` or `cancel_latency_to_md_ms`
+yourself. Default fees also follow the tier (`0.4 bps maker / 2.8 bps taker`
+for `"premium"`, `0 / 0 bps` for `"standard"`, `1.5 / 1.5 bps` for `"plus"`)
+unless `fees_bps` overrides them.
 
 `fill_delta_vs_md_ms`:
 
@@ -132,8 +134,9 @@ also follow the tier (`0.4 / 2.8 bps` for `"premium"`, `0 / 0 bps` for
 Choosing values:
 
 - Zero submit and cancel latency: an optimistic event-ordering smoke test.
-- Positive submit and cancel latency: the Strategy experiences queue and
-  cancellation risk on the replay timeline.
+- Positive submit and cancel latency: the Strategy experiences queue risk
+  (arriving later and joining further back in line) and cancellation risk
+  (getting filled while a cancel is in flight) on the replay timeline.
 
 ## Venue Time
 
@@ -224,7 +227,7 @@ The other venues are refused:
   the book messages that show them. An instrument never steps back in venue
   time, so those trades would be pushed forward to the book message before
   them, and Coinbase would match as on receive time.
-- **Gate:** its OBU book's venue time stays at a steady ~47 ms delay while
+- **Gate:** its OBU (Order Book Update) book's venue time stays at a steady ~47 ms delay while
   trades lag in bursts with earlier match times, so monotonic clamping pushes
   late trades forward to the book message before them, matching as on receive
   time.
@@ -258,13 +261,15 @@ burst. A fill or reject in that window is not simulated.
 
 ## Submit, Cancel, Modify, And Fill Behavior
 
-Submits (GTC limit and IOC):
+Submits ([GTC](../trading-primer.md#7-quant-jargon-cheat-sheet) — Good-Til-Canceled
+resting limit — and IOC):
 
 - Scheduled at `request.timestamp + submit_latency_to_md_ms`.
 - Duplicate local order IDs are rejected.
-- Post-only orders that would cross real resting liquidity are rejected. These
-  rejects feed the same submit-reject policy as live trading, so repeated
-  rejects can block a side or stop the Strategy mid-replay; see
+- Post-only orders (maker-only limits) that would cross (immediately match
+  against) real resting liquidity are rejected. These rejects feed the same
+  submit-reject policy as live trading, so repeated rejects can block a side or
+  stop the Strategy mid-replay; see
   [Submit Rejects](../architecture/prod-strategy-architecture.md#submit-rejects).
 - Otherwise `Accepted` is emitted at visibility time, and the order is attached
   behind the last real order known at its price level.
@@ -312,7 +317,8 @@ table (`monte_core::venue_capabilities`):
 
 Fills are driven by market data:
 
-- Trades through a simulated limit price fill eligible simulated orders.
+- [Trades through](simulator-fill-model/README.md#trade-throughs) a simulated
+  limit price fill eligible simulated orders.
 - Trades at the order's price fill it once its queue attachment is no longer
   ahead of it.
 - Order-by-order venues (Kuru, KURU2, Perpl, Crystal): the simulated
@@ -337,7 +343,7 @@ Fills are driven by market data:
 - A fully filled order is removed from the simulator, along with its pending
   cancels.
 - A passive fill pays the instrument's maker fee and any other fill its taker
-  fee, in bps of the fill's notional.
+  fee, in bps of the fill's notional (quote value, `price × quantity`).
 
 ## Batch And Multi-Instrument Simulation
 

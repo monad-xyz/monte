@@ -74,19 +74,23 @@
   (`market_definition`). See `docs/architecture/market-definitions.md`; the
   Hyperliquid recorder is the reference.
 - Add the venue to `BASE_UNIT_VENUES` or `CONTRACT_SIZED_VENUES` in
-  `crates/market_data/src/instrument_metadata.rs`; a venue in neither cannot
+  `crates/market_data/src/instrument_metadata.rs` (venues whose quantities are
+  reported in base tokens vs. fixed-size derivative contracts, e.g. 1 contract
+  = 10 MON, that need a constant multiplier); a venue in neither cannot
   replay or be consumed live. For `CONTRACT_SIZED_VENUES`, also populate
   `crates/market_data/config/instrument-metadata.json`, add a live-API fetcher
   in `src/monte/market_data/_metadata_check_sources.py`, and refuse to start
   the recorder when a recorded contract's multiplier is missing or mismatched
   (e.g. via `check_contract_multipliers`).
 - Add a `SourceExchange` variant in `crates/engine/src/market_data.rs` and set
-  `caps_book_depth`, `feed_waits_for_a_snapshot`, and `trades_lead_the_book`
+  `caps_book_depth` (whether the venue only publishes top-N levels),
+  `feed_waits_for_a_snapshot`, and `trades_lead_the_book`
   from live-recording measurements (documenting `trades_lead_the_book` in
-  `docs/analysis/leading-trades.md`). Sequenced diff/OBU recorders whose feeds
-  wait for a snapshot should emit an empty-snapshot unseed marker on a
-  sequence gap so live and replay consumers hold the feed invalid until the
-  resubscribe snapshot arrives; see `docs/architecture/feed-validity.md`.
+  `docs/analysis/leading-trades.md`). Sequenced diff / order-book-update (OBU)
+  recorders whose feeds wait for a snapshot should emit an empty-snapshot unseed
+  marker on a sequence gap so live and replay consumers hold the feed invalid
+  until the resubscribe snapshot arrives; see
+  `docs/architecture/feed-validity.md`.
 - Add the venue's lowest-tier (VIP 0) default maker/taker fees with source and
   date (or an explicit `None`) in `crates/venues/src/fees.rs`.
 - Publish the frames of one socket read as one envelope per market, as
@@ -143,8 +147,9 @@
   - timestamps: `timestamp` is monotonic in the right unit (nanoseconds) and
     `venue_timestamp` is populated where the venue provides one;
   - book state and updates: both sides populate promptly with plausible depth
-    and spreads, the book is never locked or crossed, `qty_before`/`qty_after`
-    match the book transition, and zero-quantity levels are removed;
+    and spreads, the book is never locked or crossed (`best_bid < best_ask`),
+    `qty_before`/`qty_after` match the book transition, and zero-quantity
+    levels are removed;
   - units and trades: prices, book quantities, and `trade_size` are in the
     expected quote/base units (e.g. contract multipliers applied), and
     `trade_side` is the aggressor side (`Buy` near/at ask, `Sell` near/at bid,
@@ -158,9 +163,9 @@
   When reporting back to the user on the integration, include a few packets of
   `feed_replay` output so the normalized updates and resulting book can be
   reviewed directly. Confirm deterministic replay and book/trade invariants (no
-  crossed or locked books, monotonic depth spreads, trade notional/size
-  reconciliation), and add a `tests/test_<venue>_signal_sampling.py` fixture
-  test.
+  crossed or locked books, strictly ordered price levels with bids descending
+  and asks ascending, trade notional/size reconciliation), and add a
+  `tests/test_<venue>_signal_sampling.py` fixture test.
 - Profile the new parser and replay path before opening a PR: run a 5-minute
   `signal_sampling` job on a live recording of an active instrument on the new
   venue, invoking a representative set of standard Signals on that instrument:

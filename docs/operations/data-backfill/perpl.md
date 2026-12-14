@@ -106,9 +106,10 @@ Without `END_BLOCK`, the recorder also walks:
   so the first live snapshot is complete. If that walk fails, the recorder
   refuses to start empty unless `ALLOW_EMPTY_BOOK_START=true`.
 - **The book comes from the chain**, so a restart heals a wrong book instead
-  of carrying it forward. Re-seeding from the snapshot's own orders is how the
-  makers a failed settlement removed survived every restart from May 2026
-  until they were found.
+  of carrying it forward. Previously, re-seeding from archived snapshots meant
+  that resting maker orders removed on-chain during a failed settlement — and
+  missed by the recorder — kept getting copied forward across every restart
+  from May 2026 until they were discovered.
 - **Fallback to the archived book:** a recorder with no `RPC_URL` state to
   walk, or whose newest snapshot predates `snapshotBlockNumber` and so names
   no block, reads the archived book as before.
@@ -124,7 +125,7 @@ PERPL_RPC_HTTP_URL=<archive rpc> \
 
 | Test | Checks |
 | --- | --- |
-| `walking_the_chain_reproduces_the_books_order_count` | A walk matches `getOrderIdIndex` and the pruned book is uncrossed. |
+| `walking_the_chain_reproduces_the_books_order_count` | A walk matches `getOrderIdIndex` and the pruned book is uncrossed (`best_bid < best_ask`). |
 | `an_unfinalized_block_is_refused` | The invariant that lets a block be named by number. |
 | `a_market_listed_later_seeds_empty_without_failing_the_walk` | A market not yet listed at the block seeds empty. |
 | `a_walked_book_plus_its_logs_is_the_later_walk` | A walk at one block, plus every later block through the recorder's own reducer, equals an independent walk at the later block. That equality is the premise parallel backfill rests on. |
@@ -154,6 +155,12 @@ Repair depends on what was lost:
   event versions or expired-order metadata.
 
 ### Closing-order repair
+
+A closing (reduce-only) maker order is a resting order meant only to close an
+existing position, so once that position closes, the venue cancels any
+remaining size on the order — if the recorder misses that `PositionClosed`
+removal, the already-canceled order stays behind as a phantom level that later
+prices cross, producing negative spreads.
 
 How closing orders are handled:
 
@@ -189,7 +196,7 @@ To repair that history:
 4. Bring the repaired checkpoint up to the live recording boundary, then
    switch the recorder to that state. Do not restart from the old,
    contaminated state.
-6. Recompute hourly statistics from the repaired files. Check spread values
+5. Recompute hourly statistics from the repaired files. Check spread values
    and trade totals before treating the dashboard data as repaired.
 
 Keep both stdout and stderr in the repair log. A failed run must keep its

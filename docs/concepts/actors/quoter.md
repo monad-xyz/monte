@@ -35,8 +35,9 @@ Related: [Aggressor](aggressor.md), [Global Position](global-position.md).
 ## Submit vs maintenance edges
 
 Fair value jitters around tick boundaries. Repricing every time the ideal
-price moves a tick would churn cancels and submits, so a Quoter submits at one
-edge and keeps an order while it stays within a band:
+price moves a tick would churn cancels and submits and give up queue priority
+at that price level, so a Quoter submits at one edge and keeps an order while
+it stays within a band:
 
 ```text
 submit_edge_bps     = side_edge_bps                       (from skew)
@@ -56,10 +57,12 @@ cancel_inward_edge  = submit_edge_bps + scale * prop_improve
 
 An existing order is repriced when:
 
-- **Its edge is below `cancel_outward_edge`** (fair value moved against it):
-  replace it with a wider order.
+- **Its edge is below `cancel_outward_edge`** (fair value moved *closer* to the
+  order, shrinking its edge and raising adverse-selection risk): replace it
+  with a wider order.
 - **Its edge is above `cancel_inward_edge` and the new submit price is
-  tighter** (fair value moved toward it): replace it with a tighter order.
+  tighter** (fair value moved *away* from the order, leaving it too passive to
+  fill): replace it with a tighter order.
 - **It is larger than the desired quantity**, for example after
   `ReducePosition` clips the size.
 
@@ -112,7 +115,7 @@ On top of the [shared parameters](README.md#shared-parameters):
 | `prop_maintain` | required | Share of submit edge an existing order may lose before it is repriced wider. |
 | `prop_improve` | `0` | Share of extra edge an existing order may have before it is repriced tighter. |
 | `price_change_mode` | `cancel_and_submit` | How a reprice is sequenced; see [Price change modes](#price-change-modes). |
-| `post_only` | `False` | Mark limit orders post-only at venues that support it. |
+| `post_only` | `False` | Mark limit orders [post-only](../../trading-primer.md#7-quant-jargon-cheat-sheet) (rest passively as maker; reject instead of crossing the spread) at venues that support it. |
 | `num_levels` | `1` | Orders rested per side. |
 | `level_spacing` | tick size | Price grid for every order and distance between levels. A multiple of the tick size; required when `num_levels > 1`. |
 | `bid_valuation` | none | Signal the bid is priced and maintained against instead of `valuation`. See [Per-side valuations](#per-side-valuations). |
@@ -136,12 +139,12 @@ entry side, but wider:
 
 `price_change_mode` sequences a reprice:
 
-| Mode | Behavior |
-| --- | --- |
-| `cancel_then_submit` | Cancel the old order; submit the new one once the cancel is accepted. |
-| `cancel_and_submit` | Send the cancel and the new order together. |
-| `submit_then_cancel` | Submit the new order first. The old one stays resting, and no other replacement is sent while the new one is pending. Once it is accepted, cancel stale same-side orders by internal order ID. |
-| `modify` | One request cancels the old order and submits the new price and size as a new order. Until the venue answers, the old order cannot be canceled or modified again. |
+| Mode | Behavior | Tradeoff |
+| --- | --- | --- |
+| `cancel_then_submit` | Cancel the old order; submit the new one once the cancel is accepted. | Zero double-fill risk, but leaves an unquoted gap during the cancel round trip. |
+| `cancel_and_submit` | Send the cancel and the new order together. | Fast repricing without waiting a round trip, but both orders can briefly rest and double-fill if the submit lands before the cancel. |
+| `submit_then_cancel` | Submit the new order first. The old one stays resting, and no other replacement is sent while the new one is pending. Once it is accepted, cancel stale same-side orders by internal order ID. | Continuous quoting with no gap even if the new order rejects, at the cost of higher double-fill risk while both orders rest. |
+| `modify` | One request cancels the old order and submits the new price and size as a new order. Until the venue answers, the old order cannot be canceled or modified again. | Atomic single request with no double-fill gap, saving venue rate-limit budget and on-chain gas where supported. |
 
 `modify` needs a venue with a native modify: Crystal, Perpl, Hyperliquid,
 OKX, and Binance. On KURU2 it needs `post_only: true`: the venue then sends each modify as one
@@ -151,12 +154,14 @@ reprice costs two. Strategy validation, live and in simulation, rejects a
 [Order Management](../order-management.md#modifies). On Hyperliquid the Quoter
 can reprice again before its last modify is answered
 ([pipelined modifies](../order-management.md#pipelined-modifies)), and each
-reprice spends one action of the address budget where `cancel_and_submit`
+reprice spends one action of the rate-limit budget where `cancel_and_submit`
 spends two.
 
 ## Levels
 
-`num_levels` and `level_spacing` set a ladder of orders per side.
+`num_levels` and `level_spacing` set a ladder of orders per side, letting a
+Quoter catch larger incoming sweeps at progressively wider edge while outer
+levels stay put with minimal cancel/submit churn.
 
 - **`level_spacing` alone** (`num_levels = 1`) only changes the rounding grid:
   every price is a multiple of it.

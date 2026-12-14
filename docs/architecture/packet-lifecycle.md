@@ -21,6 +21,8 @@ The canonical reference for callback order inside `VenueEventLoop`,
 starting from normalized `MarketDataPacket`s. Components:
 [System Overview](overview.md#components). The signal author's view:
 [Signal Callbacks](../concepts/signal-callbacks.md#the-callback-model).
+Terminology: [Glossary](../glossary.md) and
+[Trading & Market-Making Primer](../trading-primer.md).
 
 ## Contents
 
@@ -224,7 +226,7 @@ message is one cycle even when it touches many price levels.
 A cycle does not carry the feed because a later step of the same update, such
 as a fill's trade after its book change, changes the feed in place. A caller
 that needs the book as each cycle left it, as signal sampling does to detect
-BBO changes, reads it as the cycle is made through
+BBO (best bid and offer) changes, reads it as the cycle is made through
 `MarketDataEngine::on_update_observing`. The strategy reads only the
 notifications, so it gets no cycles at all.
 
@@ -258,8 +260,9 @@ before `start_ns` warm up market-data and signal state without sending orders.
 Engine and immediately passes the returned cycles to
 `SignalSamplingProcess::on_market_data_update`, which:
 
-1. Records signal notifications so lookaheads and impulse samplers see dirty
-   signals.
+1. Records signal notifications so lookaheads (future target/label values
+   recorded for offline research and ML training rows) and impulse samplers see
+   dirty signals.
 2. Advances matching instrument-scoped event-clock lookaheads
    (`TradeCountLookahead`, `BBOPriceChangeLookahead`,
    `BBOQuantityChangeLookahead`) and `VolumeLookahead`s. A BBO change is read

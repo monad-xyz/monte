@@ -3,6 +3,13 @@
 Computes one output (`middle`, `upper`, `lower`, or `percent_b`) of
 exponentially weighted Bollinger bands on an explicit `clock` signal.
 
+Bollinger bands form a rolling volatility envelope around the input's moving
+average: `upper` and `lower` widen during volatile regimes and tighten when the
+market is calm, giving a regime-adaptive sense of how extreme the current value
+is. `percent_b` rescales that position like a z-score—`0.5` sits right at the
+rolling mean, `0` and `1` sit at `±num_std` standard deviations, and values
+below `0` or above `1` indicate moves outside the band.
+
 ```text
 alpha    = 2.0 / (max(length, 2.0) + 1.0)
 diff     = input - previous_mean

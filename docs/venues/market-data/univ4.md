@@ -47,7 +47,7 @@ Shared on-chain recording behavior (modes, windows, snapshots, resume, finalized
   - **Chain ID:** EIP-155 chain ID read from RPC (`eth_chainId`) and written into the market definition. Supported chains are Ethereum (`1`), Monad (`143`), HyperEVM (`999`), Base (`8453`), Arbitrum One (`42161`), and Elysium (`99901`); unknown chains are refused at startup.
   - **Fee in pips:** included because a pair has one pool per fee, and expressed in pips rather than basis points because basis points can be fractional (a 9-pip pool would be 0.9 bp).
   - **Name collisions:** a second pool that would take a name already listed (such as a wrapped native pool beside a native pool of the same fee) is refused at startup.
-- **Inverted pools are recorded and tradeable:** quote currencies have two priority tiers — USD stables (`USDC`, `AUSD`, `USDT`, `USDT0`, `USDE`, `USDH`) above the chain's native asset (`MON`, `ETH`, or `HYPE`, native and wrapped), above everything else. When `currency0` has strictly higher quote priority than `currency1` (for example `USDC`/`cbBTC`, `USDC`/`WETH`, or `MON`/memecoin, while `MON`/`USDC` and `WETH`/`USDC` stay straight), the name puts `currency1` first (`CBBTCUSDC`, `ETHUSDC`, `MEMEMON`). The pool key stays in address order, while the book inverts prices so the named base is `currency1`: each level's price is the reciprocal, its quantity is the `currency1` the pool trades over that tick, and both sides stay best first. Uniswap v3 uses the same orientation rule.
+- **Inverted pools are recorded and tradeable:** Uniswap sorts `currency0 < currency1` lexicographically by token contract address rather than by trading base/quote convention, so a stablecoin or native token often lands in `currency0`. Quote currencies have two priority tiers — USD stables (`USDC`, `AUSD`, `USDT`, `USDT0`, `USDE`, `USDH`) above the chain's native asset (`MON`, `ETH`, or `HYPE`, native and wrapped), above everything else. When `currency0` has strictly higher quote priority than `currency1` (for example `USDC`/`cbBTC`, `USDC`/`WETH`, or `MON`/memecoin, while `MON`/`USDC` and `WETH`/`USDC` stay straight), the name puts `currency1` first (`CBBTCUSDC`, `ETHUSDC`, `MEMEMON`). The pool key stays in address order, while the book inverts prices so the named base is `currency1`: each level's price is the reciprocal, its quantity is the `currency1` the pool trades over that tick, and both sides stay best first. Uniswap v3 uses the same orientation rule.
 - **Refused pools** (refused rather than named, so no name changes if supported later):
   - pools with hooks (whose hooks can change swap behavior);
   - pools with a dynamic fee (which only hooks can set).
@@ -65,6 +65,8 @@ The recorder fetches three PoolManager events filtered to the listed pool IDs, a
 `Donate` changes no price or liquidity and is not recorded. The book is drawn at replay from the archived events by the same code that powers the live stream, so drawing logic can change without re-recording.
 
 #### How the Book Is Drawn
+
+Unlike a central limit order book (CLOB) with discrete resting orders at explicit prices, an AMM holds continuous liquidity along a bonding curve with no order book of its own. Monte discretizes each 1-bp tick of that curve into a synthetic price level so the Engine, signals, and simulator can consume AMM pools through the same book interface as CLOB venues.
 
 A tick `t` covers prices `1.0001^t` to `1.0001^(t+1)` (one basis point), and the liquidity active over it is constant. Each level is keyed by its tick out to 500 ticks (about 5%) either side of the price. Base and quote here are the named base and quote; for a straight pool (`currency0` is base) a tick's price rises with `t`:
 
@@ -130,7 +132,7 @@ What replay and live consumers receive (`SourceExchange::Univ4`, a level venue):
 
 ### Seeding
 
-- **Storage seed via `extsload`:** seeding reads the PoolManager's storage through `extsload` — the pool's `Slot0` (price, tick, fees), active liquidity, every word of its tick bitmap, and the net liquidity of every marked tick (a few calls per pool).
+- **Storage seed via `extsload`:** seeding reads the PoolManager's storage through `extsload` — the pool's `Slot0` (`sqrtPriceX96`, Uniswap's Q64.96 fixed-point representation of `sqrt(currency1 / currency0)`, plus current tick and fees), active liquidity, every word of its tick bitmap, and the net liquidity of every marked tick (a few calls per pool).
 - **Where it seeds:** for a bounded backfill, at the block before `START_BLOCK`. On a live resume, each pool at the block of its own newest archived snapshot. With nothing archived, at the finalized head.
 - **Replay:** seeds from the latest snapshot at or before the requested start, then applies events after that snapshot's block. A pool replayed with no snapshot before its events is refused rather than drawn from nothing.
 

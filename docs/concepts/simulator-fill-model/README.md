@@ -11,9 +11,11 @@
 - **Crossing and IOC orders fill at once against visible real liquidity,** at
   the resting real order's price. Liquidity they take stays taken, and an
   IOC's unfilled remainder expires.
-- **The model is deterministic and simplified:** no gas, simulated orders
-  never match each other, and only GTC limit and IOC orders. Fills pay the
-  instrument's maker or taker fee.
+- **The model is deterministic and simplified:** simulated orders never match
+  each other, only [GTC](../../trading-primer.md#7-quant-jargon-cheat-sheet)
+  (Good-Til-Canceled resting limit) and IOC orders are supported, and fills pay
+  the instrument's maker or taker fee (plus gas only where `gas` lists the
+  instrument).
 
 Read [Execution And Simulator Semantics](../execution-and-simulator-semantics.md)
 first for the simulation loop and latency. Level venues:
@@ -53,9 +55,11 @@ UNIV4 pools, which fill against their curve rather than behind a queue.
 
 ## Queue Model
 
-The source book is held as real orders keyed by side, price, and source
-order ID. Snapshots rebuild the real queues; incremental updates insert,
-resize, move, or remove individual real orders.
+Orders at each price level fill in FIFO (price-time priority) order: earlier
+resting orders execute before later ones. The source book is held as real
+orders keyed by side, price, and source order ID. Snapshots rebuild the real
+queues; incremental updates insert, resize, move, or remove individual real
+orders.
 
 - **Joining.** An accepted simulated limit order attaches behind the last real
   order at its price, or at the front of the level if there is none. Simulated
@@ -81,7 +85,8 @@ a book message can fill them too; see
 
 ### Trade-throughs
 
-A trade worse than our resting price fills our order:
+A trade at a worse price for the taker than our resting order fills us — the
+taker would have matched our better price first:
 
 - A sell fills when a buy trade prints above its price.
 - A buy fills when a sell trade prints below its price.
@@ -107,8 +112,9 @@ Rules:
 A trade at our price fills our order only when queue position says it reached
 it.
 
-- **Order-identified trades** (such as Kuru and Perpl maker-fill events): the
-  simulator walks a synthetic queue of:
+- **Order-identified trades** (such as Kuru and Perpl maker-fill events, which
+  name the specific resting order that was hit): the simulator walks a
+  synthetic queue of:
   1. simulated front-of-level orders.
   2. each real source order.
   3. simulated orders attached behind each real source order.
@@ -124,7 +130,8 @@ it.
 ### Same-Price Corner Case
 
 The source feed has three sell orders at one price, and we submit two
-simulated sells, `O1 = 2` in front of `A` and `O2 = 2` in front of `B`:
+simulated sells, `O1 = 2` in front of `A` and `O2 = 2` in front of `B`
+(resting before `A` and `B` arrived):
 
 ```text
 source:     A = 3, B = 2, C = 4

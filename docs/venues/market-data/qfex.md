@@ -17,12 +17,12 @@ Live-only 500 ms pulsed L2 order book and real-time public trade stream for QFEX
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
 
 ::: warning Watch out
-- **Displayed liquidity only:** QFEX omits private (`dark: true`) resting orders from public `level2` snapshots and omits private-on-private executions from the public `trade` tape.
+- **Displayed liquidity only:** QFEX omits private (`dark: true`) hidden resting orders — undisplayed liquidity that can still fill incoming orders without appearing on the public book — from public `level2` snapshots and omits private-on-private executions from the public `trade` tape, so public depth can understate true executable liquidity.
 - **500 ms pulsed book vs. real-time trades:** `level2` refreshes every 500 ms (and has ~45 ms higher publish latency than `trade`), while `trade` prints in real time. `trades_lead_the_book` is `true` so the Feed reflects fills immediately between snapshots, and `supports_venue_time` stays `false` until multi-hour clock stability is characterized.
 - **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
 :::
 
-## How the Stream Works
+## How the Feed Works
 
 ### Instruments
 
@@ -39,12 +39,12 @@ Live-only 500 ms pulsed L2 order book and real-time public trade stream for QFEX
 ### Trades and book alignment
 
 - **Public trades (`trade`):** carry `trade_id` (UUID), `sequence`, nanosecond RFC3339 `time`, `symbol`, `price`, `size`, aggressor `side` (`BUY`/`SELL`), and `execution_type` (`NEW` or `LIQUIDATION`).
-- **Book vs. trades & simulation:** measured 2026-12-12 on live `wss://mds.qfex.com`, real-time trades arrive 167–497 ms before the next 500 ms `level2` snapshot that reflects them (`trades_lead_the_book = true`, `QueueModel::Levels { images: true, book_lead_ns: 0 }`).
+- **Book vs. trades & simulation:** measured 2026-12-12 on live `wss://mds.qfex.com`, real-time trades arrive 167–497 ms before the next 500 ms `level2` snapshot that reflects them, so the Engine applies trades locally (`trades_lead_the_book = true`; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades)) and simulation uses `QueueModel::Levels` configured for full book images rather than incremental diffs (`images = true`) with zero book lead (`book_lead_ns = 0`); see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md).
 
 ### Clock and latency
 
 - **Replay clock:** `receivedTimestampNs` (recorder socket-read time). Both `level2` and `trade` archive QFEX's nanosecond RFC3339 `time` in `timestampNs` (exposed as `venue_timestamp_ns`).
-- **Venue time:** `supports_venue_time` is `false`: live measurements showed `level2` snapshots carry ~45 ms higher publish latency than `trade` prints (median `recv - venue` 119 ms for `level2` vs. 74 ms for `trade`), so trades can arrive before an L2 snapshot with an earlier venue timestamp.
+- **Venue time:** `supports_venue_time` is `false`: live measurements showed `level2` snapshots carry ~45 ms higher publish latency than `trade` prints (median `recv - venue` 119 ms for `level2` vs. 74 ms for `trade`), so trades can arrive before an L2 snapshot with an earlier venue timestamp; see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
 
 ## Gaps and Validity
 

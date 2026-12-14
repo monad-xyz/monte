@@ -214,9 +214,9 @@ see [LiveViewer](../core-workflow/live-viewer/README.md) for running it.
 - It is a separate process. It subscribes to the live stream for book state
   (kept in its own `MarketDataEngine`) and to `strategy.*.status` and
   `strategy.*.log`, and serves the browser over HTTP/SSE.
-- The browser shows ladders, mode, PnL, positions, drawdown, fair-value
-  validity, active orders, status sequence, freshness, and the log (acks,
-  fills, rejects with decoded venue reasons, runtime errors).
+- The browser shows ladders (live order-book views), mode, PnL, positions,
+  drawdown, fair-value validity, active orders, status sequence, freshness, and
+  the log (acks, fills, rejects with decoded venue reasons, runtime errors).
 - Controls go browser -> `/strategy-control` -> a NATS request on the
   strategy's control subject -> the strategy's reply. The viewer never mutates
   strategy state; a successful control shows up in the next status.
@@ -282,7 +282,10 @@ through the shared `evm::sync_send`, but sign on their order-entry thread
   [Kuru2 Live](../venues/order-entry/kuru2.md#orders)).
 - A leg that cannot apply does not revert the call: a cancel of an order
   already off the book is rejected with `order already filled`, and a
-  post-only order that would cross with `post-only order would cross`.
+  post-only order (a maker-only limit order that must rest rather than match
+  immediately) whose price would cross the opposite side is rejected with
+  `post-only order would cross` — an expected race whenever the on-chain book
+  moves ahead of the strategy's local view.
 - If the call reverts anyway, every leg is rejected and the old quote stays
   live. The strategy retries rolled-back cancels independently and holds new
   limit quotes on that side until the old orders are cancelled, filled, or
@@ -292,7 +295,9 @@ through the shared `evm::sync_send`, but sign on their order-entry thread
 ### Gas
 
 - Each call carries a fixed gas limit: a packed call sizes its own from its
-  number of orders, and an IOC has its own. Through Kuru Relay, Relay pays.
+  number of orders, and an IOC (Immediate-or-Cancel, an aggressive order that
+  fills immediately and cancels any unfilled remainder) has its own. Through
+  Kuru Relay, Relay pays.
   Per-venue values are in the
   [venue table](../venues/order-entry/README.md#comparison).
 - There is no per-action gas estimate: this avoids an RPC round trip per order
@@ -311,10 +316,13 @@ through the shared `evm::sync_send`, but sign on their order-entry thread
 | `CancelAccepted` | The receipt shows the order left the book in that transaction. |
 | `Rejected`, `CancelRejected` | A reverted receipt. See [Rejects](#rejects). |
 
-- There is no separate fill polling. The live stream follows finalized blocks,
-  so a maker fill arrives about one finality lag after it executes, while
-  receipts arrive at execution. Simulation fills are also driven by market
-  data, so live and simulation share a fill source.
+- Taker fills come from the transaction receipt because an aggressive order
+  matches inside our own transaction, whereas a passive (maker) order rests on
+  the book until someone else's later transaction hits it, so maker fills come
+  from the live market-data stream. There is no separate fill polling. The live
+  stream follows finalized blocks, so a maker fill arrives about one finality
+  lag after it executes, while receipts arrive at execution. Simulation fills
+  are also driven by market data, so live and simulation share a fill source.
 - Receipt events reach the main thread over a channel, drained without
   blocking after every packet and control command and before each wait.
   Everything one drain takes is applied before the Actors run once, so an
@@ -392,7 +400,7 @@ Execution limits, and sends that cannot be made at all, are fatal; see
 | Mode | Behavior |
 | --- | --- |
 | `Normal` | Actors place, cancel, and update orders normally. |
-| `ReducePosition` | New orders only if they reduce position. Cancels allowed. Moves to `Stopped` once flat with no open orders. |
+| `ReducePosition` | New orders only if they reduce position. Cancels allowed. Moves to `Stopped` once flat (zero position) with no open orders. |
 | `NormalPaused` | Entered from `Normal` when the PnL mark is invalid. Cancels only. |
 | `ReducePositionPaused` | Entered from `ReducePosition` when the PnL mark is invalid. Cancels only. |
 | `NormalOutsideTradingHours` | Entered from `Normal` or `NormalPaused` outside the strategy's trading hours. Cancels only. |
@@ -403,7 +411,8 @@ Execution limits, and sends that cannot be made at all, are fatal; see
 - Drawdown compares current PnL to the high-water mark: `drawdown_reduce`
   moves to `ReducePosition`, `drawdown_shutdown` to `Stopped`.
 - An invalid PnL mark pauses the active mode until the mark is valid again for
-  the configured delay.
+  the configured delay, because drawdown limits cannot be trusted when held
+  inventory has no valid reference price.
 - Outside the strategy's `trading_hours`, if it has them, the active mode
   becomes its outside-trading-hours mode until they open.
 
@@ -446,11 +455,11 @@ safety condition:
   changed nothing), and stale cancel rejects arriving after the order is
   terminal (still logged as responses).
 - Not counted: a cancel rejected as `order already filled`. The order was
-  picked off and waits in `PendingFill` for its fill, which comes from market
-  data and can lag the receipt (KURU2's feed has lagged by 16 s); nothing
-  cancels or modifies it again meanwhile. If it is still waiting 60 s after
-  the reject, its fill was missed and the position is wrong: graceful
-  shutdown (`fill_unconfirmed`).
+  picked off (filled by another trader before our cancel landed) and waits in
+  `PendingFill` for its fill, which comes from market data and can lag the
+  receipt (KURU2's feed has lagged by 16 s); nothing cancels or modifies it
+  again meanwhile. If it is still waiting 60 s after the reject, its fill was
+  missed and the position is wrong: graceful shutdown (`fill_unconfirmed`).
 - Not counted: a cancel refused by the venue's rate limit (`rate_limited`);
   see [Rate Limits](#rate-limits).
 - LiveViewer's **CxlRej** column counts applied cancel rejects, batch

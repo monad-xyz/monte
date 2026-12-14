@@ -13,7 +13,7 @@ pinning its behavior with a signal sampling test.
 | Step | Where |
 | --- | --- |
 | 1. Implement the `Signal` trait | `crates/signals/src/` |
-| 2. Register in `SignalRegistry` & `ValidationRegistry` | `crates/signals/src/registry.rs` |
+| 2. Register in `SignalRegistry` & `ValidationRegistry` | `crates/signals/src/lib.rs` & `crates/config/src/validation.rs` |
 | 3. Add the Python wrapper (deterministic ID) | `src/monte/signals/` |
 | 4. Document parameters & behavior | `docs/signals/<name>.md` and [Signal Library](../signals/README.md) |
 | 5. Add Rust unit tests + 200-row signal sampling test | `crates/signals/`, `tests/test_*signal_sampling*.py` |
@@ -274,7 +274,7 @@ it in `dependencies()` and check it explicitly in `on_signal_update`.
   samples `input` only if `clock` is valid and nonzero.
 - `TimeClock`
   ([`time_clock.rs`](../../crates/signals/src/signals/time_clock.rs)) is the
-  usual clock: `1.0` on each tick, `0.0` after time-clock cleanup.
+  usual clock: `1.0` on each clock interval, `0.0` after time-clock cleanup.
 - Other triggers: a trade impulse (compute only on trade packets), an
   accumulator or end-of-packet Signal (packet-final computation), a hold
   trigger (copy another Signal only when active).

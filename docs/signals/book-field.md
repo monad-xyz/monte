@@ -19,10 +19,19 @@ zero-indexed aggregate order book level for one instrument.
 
 - Starts invalid until the first book update for `instrument`.
 - Updates on every book update for `instrument` and emits the selected field at
-  aggregate level `level` (`0` is the best level).
-- **AMM curve fields (`near_price`, `far_price`):** where a taker of the level
-  starts and ends on an AMM pool's curve, before fees; `near_price` at level 0
-  is the pool's price. Only UNIV3, UNIV4, and SLIPSTREAM levels carry curve ranges.
+  aggregate level `level`. An aggregate book merges all resting orders sharing
+  the same price into one level, sorted best-first: bids from highest price
+  down, asks from lowest price up, so `level=0` is always the top of book (best
+  bid or best ask), `level=1` is the second-best price, and so on.
+- **AMM curve fields (`near_price`, `far_price`):** concentrated-liquidity AMMs
+  (UNIV3, UNIV4, SLIPSTREAM) have no discrete resting orders; Monte instead
+  represents each tick range as a synthetic book level whose execution price
+  moves continuously along the pool's bonding curve from `near_price` (where a
+  taker starts) to `far_price` (where consuming the entire level ends), both
+  before pool fees (`near_price` at `level=0` is the pool's exact spot price).
+  On these pools, `field="price"` emits the conservative full-level boundary
+  price a taker receives after pool fees. Only UNIV3, UNIV4, and SLIPSTREAM
+  levels carry curve ranges.
 - **Invalid when:**
   - The requested `level` does not exist on `side`.
   - `field` is `near_price` or `far_price` and the level has no AMM curve

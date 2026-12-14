@@ -257,16 +257,16 @@ account balances on each venue (with a Monadscan link for on-chain wallets):
 | Venue | Balance shown |
 | --- | --- |
 | KURU2 | Deposits including funds reserved for orders. |
+| HelloTrade | Deposited collateral, excluding unrealized PnL, and the signed base-asset position. |
 | Crystal | Deposits or wallet balances, as the strategy config selects. No total deposit value for wallet balances. |
 | Perpl | Deposited collateral, including margin held in open positions, and the signed base-asset position. |
-| HelloTrade | Deposited collateral, excluding unrealized PnL, and the signed base-asset position. |
-| Hyperliquid | Deposited collateral (account value less unrealized PnL) and the signed base-asset position. |
-| Lighter | USDC collateral and the signed base-asset position. |
-| Kraken | Spot account base and quote balances. |
-| OKX | Trading account base/quote balances (spot) or settlement collateral and signed base-asset position (perpetual). |
 | Binance | Spot wallet base/quote balances or USD-M Futures margin balance and signed base-asset position. |
 | Bybit | Unified Trading Account base/quote balances (spot) or collateral and signed base-asset position (linear perpetual). |
 | Coinbase | Portfolio spot base and quote balances. |
+| Hyperliquid | Deposited collateral (account value less unrealized PnL) and the signed base-asset position. |
+| Kraken | Spot account base and quote balances. |
+| Lighter | USDC collateral and the signed base-asset position. |
+| OKX | Trading account base/quote balances (spot) or settlement collateral and signed base-asset position (perpetual). |
 
 - **Deposit value** (spot): base deposits times the instrument's current
   `pnl_mark_signal`, plus quote deposits. The label names the quote currency;

@@ -18,7 +18,7 @@ Live-only 20-level book, per-block BBO, and trade feed for Hyperliquid main-dex 
 
 ::: warning Watch out
 - **Shallow 20-level book with ~540 ms depth cadence:** `bbo` updates on every block that changes the top (~80–130 ms on BTC), but deeper levels refresh only on the `l2` diff cadence (~540 ms) and carry no per-level order counts. Twenty levels reach only ~2 bps on BTC, ~8 bps on ETH, and 15–19 bps on MON.
-- **Liquidations are not marked:** market liquidations print on `trades` as ordinary trades; backstop liquidations (HLP vault) and ADL never print on `trades` at all. An all-zero `hash` marks a TWAP slice, not a liquidation.
+- **Liquidations are not marked:** market liquidations print on `trades` as ordinary trades; backstop liquidations (HLP vault) and ADL (auto-deleveraging — forced off-book closeouts against profitable counterparties) never print on `trades` at all. An all-zero `hash` marks a TWAP (time-weighted average price) slice, not a liquidation.
 - **Pre-2026-12-09 recordings had ~5.4 s depth cadence:** before switching from legacy `l2Book`, depth below the top refreshed only every ~5.4 s (and before 2026-12-01, the live stream also skipped `bbo`).
 - **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
 :::
@@ -27,7 +27,7 @@ Live-only 20-level book, per-block BBO, and trade feed for Hyperliquid main-dex 
 
 ### Instruments
 
-- **Native ID:** the coin as Hyperliquid spells it: `MON` (main-dex perp), `xyz:ANT` (builder-dex perp), `@107` (spot pair).
+- **Native ID:** the coin as Hyperliquid spells it: `MON` (main-dex perp), `xyz:ANT` (builder-dex perp — a permissionless third-party perpetual market deployed under a builder namespace), `@107` (spot pair).
 - **Instrument ID:** derived from the naming rule in `crates/venues/src/hyperliquid/mod.rs`, never from the host, so every installation names a market the same way. The rule has no exceptions:
 
   | Market | Name | Example |
@@ -57,14 +57,14 @@ Live-only 20-level book, per-block BBO, and trade feed for Hyperliquid main-dex 
 ### Trades and book alignment
 
 - **Trade rows:** prints from `trades`, often several per message. Side codes normalize as `B`/`Buy` -> `Buy` and `A`/`Sell` -> `Sell`. Any trade without a positive price and size is dropped by the normalizer, as on every level venue; see [Trades](../../architecture/venue-book-messages.md#trades).
-- **Liquidations are not marked:** first-line (market) liquidations match on the book and print on `trades` as ordinary trades; backstop liquidations (taken over off-book by the HLP liquidator vault) and ADL never print on `trades` at all. The `liquidation` marker only exists on per-account `userFills`, so trade signals cannot tell liquidations apart from ordinary trades (an all-zero `hash` marks a TWAP slice, not a liquidation).
+- **Liquidations are not marked:** first-line (market) liquidations match on the book and print on `trades` as ordinary trades; backstop liquidations (taken over off-book by the HLP liquidator vault) and ADL (auto-deleveraging) never print on `trades` at all. The `liquidation` marker only exists on per-account `userFills`, so trade signals cannot tell liquidations apart from ordinary trades (an all-zero `hash` marks a TWAP slice — an order automatically sliced over time — not a liquidation).
 - **Book leads trades:** each block's image arrived about a tenth of a millisecond before that block's trades for all 205 matched BTC trades (2026-10-26). Accordingly, the Engine does not apply trades to the book; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades).
 - **Simulation:** uses `QueueModel::Levels` with 20 levels/side, book first, and a 5 ms book lead; see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#hyperliquid).
 
 ### Clock and latency
 
 - **Replay clock:** runs on the recorder's receive time (the clock a live strategy ran on); segments also cut on it. See [Timestamps](../../concepts/timestamps.md).
-- **Venue time (`supports_venue_time: true`):** Hyperliquid stamps its book and trades on one clock, and recent recordings show a steady delay that grows in bursts, so the simulator supports matching on `SimulatorClock::Venue`.
+- **Venue time (`supports_venue_time: true`):** Hyperliquid stamps its book and trades on one clock, and recent recordings show a steady delay that grows in bursts, so the simulator supports matching on `SimulatorClock::Venue`; see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
 
 ## Gaps and Validity
 
@@ -132,7 +132,7 @@ Measured live against `api.hyperliquid.xyz` on 2026-12-09 across `BTC`, `MON`, `
 | **Legacy WS `l2Book` (`fast: false`)** | No *(used before 2026-12-09)* | 20 | ~5–12 s (~5.4 s median in earlier recordings) | Yes | 1 WS sub / coin | Too stale for depth; replaced by WS `l2`. |
 | **Legacy WS `l2Book` (`fast: true`)** | No | 5 | ~536 ms | Yes | 1 WS sub / coin | Same cadence as WS `l2` but truncated to 5 levels/side. |
 | **REST `POST /info` `l2Book`** | No | 20 | ~500–600 ms (identical snapshots to WS `l2`) | Yes | Weight 2 / req out of 1,200/min/IP (shared with `/exchange`) | Polling at 500 ms costs 240 weight/min/coin (5 coins exhaust 100% of IP budget) and adds phase delay, HTTP RTT, and multi-second tail spikes (5.1 s on 2 of 40 calls). |
-| **Non-validating node / third-party L2/L4 stream** | No | Full / configurable | Per-block (~80 ms) | Yes (L4) | Self-hosted or paid | Required if a strategy needs per-block depth or >20 levels. |
+| **Non-validating node / third-party L2/L4 stream** | No | Full / configurable | Per-block (~80 ms) | Yes (L4 — Hyperliquid's name for an L3 order-by-order book) | Self-hosted or paid | Required if a strategy needs per-block depth or >20 levels. |
 :::
 
 ### Venue documentation

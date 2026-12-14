@@ -9,34 +9,34 @@ recorder.
 - How segments are stored and replayed:
   [Market Data Storage and Replay Specification](../../reference/market-data-spec/README.md).
 
-| Venue | Chain | Matching engine | Book granularity | Trades vs. book | Backfill | Simulatable | Order entry |
+| Venue | Matching | Matching engine | Book granularity | Trades vs. book | Backfill | Simulatable | Order entry |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | [Kuru (KURU2)](kuru2.md) | Monad | N/A | Order by order | Atomic | Yes (RPC / ClickHouse) | Yes (OrderByOrder) | [Yes](../order-entry/kuru2.md) |
-| [Perpl](perpl.md) | Monad | N/A | Order by order | Atomic | Yes (RPC) | Yes (OrderByOrder) | [Yes](../order-entry/perpl.md) |
+| [HelloTrade](hellotrade.md) | Off-chain (Monad) | Tokyo | Levels (images) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/hellotrade.md) |
 | [Crystal](crystal.md) | Monad | N/A | Order by order | Atomic | Yes (RPC) | Yes (OrderByOrder) | [Yes](../order-entry/crystal.md) |
-| [HelloTrade](hellotrade.md) | Monad | Tokyo | Levels (images) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/hellotrade.md) |
-| [QFEX](qfex.md) | Off-chain | Tokyo (AWS `ap-northeast-1`) | Levels (500 ms snapshots) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/qfex.md) |
-| [Travix](travix.md) | Off-chain | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | No local cleaning | Live-only | Signals only | [Yes](../order-entry/travix.md) |
-| [Uniswap v3 (UNIV3)](univ3.md) | Ethereum, Monad, HyperEVM, Base, Arbitrum One, Elysium | N/A | Levels (AMM curve) | Atomic | Yes (RPC) | Yes (CLMM) | [Yes](../order-entry/univ3.md) |
-| [Uniswap v4 (UNIV4)](univ4.md) | Ethereum, Monad, HyperEVM, Base, Arbitrum One, Elysium | N/A | Levels (AMM curve) | Atomic | Yes (RPC) | Yes (CLMM) | [Yes](../order-entry/univ4.md) |
-| [Aerodrome / Aero Slipstream (SLIPSTREAM)](slipstream.md) | Base, Elysium | N/A | Levels (AMM curve) | Atomic | Yes (RPC) | Signals only | No |
-| [Aftermath Perps (AFPERPS)](aftermath-perps.md) | Sui | N/A | Order by order | Atomic | Yes (gRPC / GraphQL) | Yes (OrderByOrder) | [Yes](../order-entry/aftermath-perps.md) |
-| [Extended](extended.md) | Starknet | Tokyo (AWS `ap-northeast-1`) | Levels (diffs + BBO) | No local cleaning | Live-only | Yes (Levels) | [Yes](../order-entry/extended.md) |
+| [Perpl](perpl.md) | Monad | N/A | Order by order | Atomic | Yes (RPC) | Yes (OrderByOrder) | [Yes](../order-entry/perpl.md) |
+| [Aero Slipstream](slipstream.md) | Base, Elysium | N/A | Levels (AMM curve) | Atomic | Yes (RPC) | Signals only | No |
+| [Aftermath Perps](aftermath-perps.md) | Sui | N/A | Order by order | Atomic | Yes (gRPC / GraphQL) | Yes (OrderByOrder) | [Yes](../order-entry/aftermath-perps.md) |
+| [ATLAS](atlas.md) | Off-chain (Zero) | Tokyo | Levels (diffs) | Not measured | Live-only | Signals only | [Yes](../order-entry/atlas.md) |
+| [Based (Atlas)](based.md) | Off-chain (Zero) | Tokyo | Levels (diffs) | Not measured | Live-only | Signals only | [Yes](../order-entry/based.md) |
+| [Binance](binance.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/binance.md) |
+| [Bitget](bitget.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Live-only | Yes (Levels) | No |
+| [Bybit](bybit.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/bybit.md) |
+| [Coinbase](coinbase.md) | CEX | N. Virginia (AWS `us-east-1`) | Levels (diffs) | No local cleaning | Live-only | Yes (Levels) | [Yes](../order-entry/coinbase.md) |
+| [Crypto.com (CDC)](cdc.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Live-only | Signals only | No |
+| [Extended](extended.md) | Off-chain (Arc) | Tokyo (AWS `ap-northeast-1`) | Levels (diffs + BBO) | No local cleaning | Live-only | Yes (Levels) | [Yes](../order-entry/extended.md) |
+| [Gate](gate.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Book leads | Live-only | Yes (Levels) | No |
 | [Hyperliquid](hyperliquid.md) | Hyperliquid | Tokyo (AWS `ap-northeast-1`, validators) | Levels (`l2` + `bbo`) | Book leads | Live-only | Yes (Levels) | [Yes](../order-entry/hyperliquid.md) |
+| [Kraken](kraken.md) | CEX | London (Equinix) | Levels (diffs) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/kraken.md) |
+| [KuCoin](kucoin.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | No local cleaning | Live-only | Signals only | No |
 | [Lighter](lighter.md) | Lighter | Tokyo | Levels (diffs) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/lighter.md) |
-| [ATLAS](atlas.md) | Off-chain | Tokyo | Levels (diffs) | Not measured | Live-only | Signals only | [Yes](../order-entry/atlas.md) |
-| [Based (Atlas)](based.md) | Zero | Tokyo | Levels (diffs) | Not measured | Live-only | Signals only | [Yes](../order-entry/based.md) |
-| [Binance](binance.md) | Off-chain | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/binance.md) |
-| [Bitget](bitget.md) | Off-chain | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Live-only | Yes (Levels) | No |
-| [Bybit](bybit.md) | Off-chain | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/bybit.md) |
-| [Crypto.com (CDC)](cdc.md) | Off-chain | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Live-only | Signals only | No |
-| [Coinbase](coinbase.md) | Off-chain | N. Virginia (AWS `us-east-1`) | Levels (diffs) | No local cleaning | Live-only | Yes (Levels) | [Yes](../order-entry/coinbase.md) |
-| [Gate](gate.md) | Off-chain | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Book leads | Live-only | Yes (Levels) | No |
-| [Kraken](kraken.md) | Off-chain | London (Equinix) | Levels (diffs) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/kraken.md) |
-| [KuCoin](kucoin.md) | Off-chain | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | No local cleaning | Live-only | Signals only | No |
-| [OKX](okx.md) | Off-chain | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/okx.md) |
+| [OKX](okx.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/okx.md) |
 | [Polymarket](polymarket.md) | Polygon | London (AWS `eu-west-2`) | Levels (diffs) | Book leads | Live-only | Yes (Levels) | [Yes](../order-entry/polymarket.md) |
-| [Upbit](upbit.md) | Off-chain | Seoul (AWS `ap-northeast-2`) | Levels (images) | No local cleaning | Live-only | Signals only | No |
+| [QFEX](qfex.md) | Off-chain | Tokyo (AWS `ap-northeast-1`) | Levels (500 ms snapshots) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/qfex.md) |
+| [Travix](travix.md) | Off-chain (Monad) | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | No local cleaning | Live-only | Signals only | [Yes](../order-entry/travix.md) |
+| [Uniswap v3 (UNIV3)](univ3.md) | many | N/A | Levels (AMM curve) | Atomic | Yes (RPC) | Yes (CLMM) | [Yes](../order-entry/univ3.md) |
+| [Uniswap v4 (UNIV4)](univ4.md) | many | N/A | Levels (AMM curve) | Atomic | Yes (RPC) | Yes (CLMM) | [Yes](../order-entry/univ4.md) |
+| [Upbit](upbit.md) | CEX | Seoul (AWS `ap-northeast-2`) | Levels (images) | No local cleaning | Live-only | Signals only | No |
 | [NASDAQ](nasdaq.md) (via Databento) | Off-chain | Carteret, NJ (Equinix NY11) | Top of book, levels, order by order | No local cleaning | Yes (Databento) | Signals only | No |
 | [NYSE](nyse.md) (via Databento) | Off-chain | Mahwah, NJ | Levels, order by order | No local cleaning | Yes (Databento) | Signals only | No |
 | [NYSE Arca](arca.md) (via Databento) | Off-chain | Mahwah, NJ | Levels, order by order | No local cleaning | Yes (Databento) | Signals only | No |
@@ -47,4 +47,9 @@ recorder.
 | [Pyth Pro](pyth.md) *(price feed)* | Off-chain | N/A | Top of book (aggregate, no sizes) | No trades | Yes (Pyth Pro) | Signals only | No |
 | [Kuru](kuru.md) *(retired; archived data only)* | Monad | N/A | Order by order | Atomic | Archived only | Yes (OrderByOrder) | No |
 
-*Matching engine locations reflect public venue documentation, AWS IP ranges, or latency probes and can change when exchanges migrate infrastructure. `N/A` marks on-chain venues, multi-venue composites, and price-feed aggregators.*
+*Matching engine locations reflect public venue documentation, AWS IP ranges, or latency probes and can change when venues migrate infrastructure. `N/A` marks on-chain venues, multi-venue composites, and price-feed aggregators.*
+
+- **Book granularity:** **Order by order** (L3) tracks individual resting orders and their FIFO queue position; **Levels** (L2) aggregates total size at each price (as full **images** or incremental **diffs**); **Top of book** (BBO) carries only the best bid and ask; **Levels (AMM curve)** discretizes continuous automated-market-maker liquidity into synthetic price levels.
+- **Trades vs. book:** off-chain venues publish trades and book updates on separate streams that race each other. **Trades lead** means a trade print typically arrives before the book drop reflecting it, so the Engine locally cleans the traded depth ([Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades)); **Book leads** means the book drop arrives first (no local cleaning, and the simulator accounts for the lead); **No local cleaning** leaves the book untouched on trades; **Atomic** on-chain feeds deliver fills and depth reductions together in one transaction.
+- **CLMM:** concentrated-liquidity automated market maker (Uniswap v3/v4, Slipstream), where liquidity providers supply funds across bounded price ranges rather than discrete limit orders.
+- **New to trading or Monte's market-data model?** Start with the [Trading & Market-Making Primer](../../trading-primer.md) and [Market Data Concepts](../../concepts/market-data.md).

@@ -52,6 +52,7 @@ from monte.signals import (
     PriceForSize,
 )
 
+# Average execution price to fill 10k base units into the book (mean of bid/ask)
 depth_price = PriceForSize(
     instrument="COINBASE.MONUSD",
     target_qty=10_000,
@@ -79,7 +80,7 @@ flowchart LR
     OKX[OKX.MONUSDT Feed] --> MID["Midpoint"]
     PFS --> LC["LinearCombination (fair_value)"]
     MID --> LC
-    LC -->|"valid: quote; invalid: pull"| Quoter["Quoter Actor"]
+    LC -->|"valid: quote; invalid: cancel"| Quoter["Quoter Actor"]
 ```
 
 ## Validity
@@ -97,7 +98,8 @@ Every Signal has two outputs:
   number internally.
 - **Examples of invalidity:**
   - a book field when the requested level is missing.
-  - fixed-notional depth when displayed depth is insufficient.
+  - fixed-notional depth (average price to fill a fixed quote value, e.g. $10k)
+    when visible book size is insufficient.
   - a composed Signal when a required dependency is invalid.
 
 ## Impulses

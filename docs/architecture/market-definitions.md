@@ -57,14 +57,17 @@ Recorder contract: [Recording](recording.md). Multipliers:
 
 Every definition has `schema_version` and `instrument` (the full instrument
 ID). The rest is the venue's, with `deny_unknown_fields`, and at least what
-reading the recording needs: the native ID, kind (spot or perp), base and
-quote, and the venue's price and size units. A definition may also carry
+reading the recording needs: the native ID, kind (spot or perp), base (the
+traded asset) and quote (the pricing currency), and the venue's price and size
+units (such as tick size, the minimum price step). A definition may also carry
 the order limits the venue reported, which simulating orders needs: KURU2's
-`min_quote_notional`, Kuru's `min_size` and `max_size`, Crystal's `min_size`
+`min_quote_notional` (minimum order value, `price × quantity`, in quote
+currency), Kuru's `min_size` and `max_size`, Crystal's `min_size`
 and `max_price`, and HelloTrade's `min_quantity`, `max_quantity`,
 `quantity_increment`, and `max_order_value`. A simulation sizes reducing
-orders by a recording's size grid and minimums
-(`replay::recorded_size_rules`), as live trading does by the venue's.
+orders (orders that shrink an open position) by a recording's size grid
+(minimum quantity step) and minimums (`replay::recorded_size_rules`), as live
+trading does by the venue's.
 Limits that change while a market trades, such as its status or maximum
 leverage, are not recorded: a definition is resolved once, so it would go
 stale.
@@ -109,33 +112,33 @@ Venues that resolve their own markets, and the entry each lists:
 
 | Venue | Entry |
 | --- | --- |
-| Hyperliquid | `{"coin": "xyz:ANT"}` |
+| KURU2 | `{"market_address": "0x..."}` |
+| HelloTrade | `{"native_id": "BTC"}` |
+| Crystal | `{"market_address": "0x..."}` |
+| Perpl | `{"market_id": 31}` |
+| SLIPSTREAM | `{"chain_id": 99901, "pool_address": "0x..."}`; named `SLIPSTREAM.<chain ID>.<BASE><QUOTE>_<tick_spacing>` |
 | Based (Atlas) | `{"category": "spot" \| "perp", "symbol": "BTCUSDT"}` |
 | Binance | `{"category": "spot" \| "perp", "symbol": "BTCUSDT"}` |
 | Bitget | `{"category": "spot" \| "perp", "symbol": "BTCUSDT"}` |
 | Bybit | `{"category": "spot" \| "linear", "symbol": "BTCUSDT"}` |
-| Gate | `{"category": "spot" \| "perp", "symbol": "BTC_USDT"}` |
-| KuCoin | `{"category": "spot", "symbol": "BTC-USDT"}` / `{"category": "perp", "symbol": "XBTUSDTM"}` |
-| OKX | `{"inst_id": "BTC-USDT-SWAP"}` |
-| CDC | `{"instrument_name": "BTC_USD"}` or `{"instrument_name": "BTCUSD-PERP"}` |
 | Coinbase | `{"product_id": "MON-USD"}` |
-| Kraken | `{"pair": "BTC/USD"}` |
-| Polymarket | `{"token_id": "<clob_token_id>"}`; named `POLYMARKET.<SLUG>_<OUTCOME>_<HASH8>` |
-| Upbit | `{"market": "KRW-BTC"}` |
-| Lighter | `{"market_index": 91}` |
+| CDC | `{"instrument_name": "BTC_USD"}` or `{"instrument_name": "BTCUSD-PERP"}` |
 | Extended | `{"market": "BTC-USD"}` (perp) or `{"market": "BTCSPOT-USD"}` (spot) |
+| Gate | `{"category": "spot" \| "perp", "symbol": "BTC_USDT"}` |
+| Hyperliquid | `{"coin": "xyz:ANT"}` |
+| Kraken | `{"pair": "BTC/USD"}` |
+| KuCoin | `{"category": "spot", "symbol": "BTC-USDT"}` / `{"category": "perp", "symbol": "XBTUSDTM"}` |
+| Lighter | `{"market_index": 91}` |
+| OKX | `{"inst_id": "BTC-USDT-SWAP"}` |
+| Polymarket | `{"token_id": "<clob_token_id>"}`; named `POLYMARKET.<SLUG>_<OUTCOME>_<HASH8>` |
 | QFEX | `{"symbol": "AAPL-USD"}` |
 | Travix | `{"symbol": "BTC-USDC"}` |
+| UNIV3 | `{"chain_id": 143, "pool_address": "0x..."}`; named `UNIV3.<chain ID>.<BASE><QUOTE>_<fee in pips>` (`1 pip = 1e-6`, e.g. `500 = 0.05%`) |
+| UNIV4 | `{"chain_id": 143, "pool_id": "0x...", "currency0": "0x...", "currency1": "0x...", "fee": 500, "tick_spacing": 10, "hooks": "0x..."}`: the pool ID and the key it hashes from; named `UNIV4.<chain ID>.<BASE><QUOTE>_<fee in pips>` |
+| Upbit | `{"market": "KRW-BTC"}` |
 | Databento | `{"raw_symbol": "SPY"}`, within `DATABENTO_DATASET` / `DATABENTO_SCHEMA`; named `DB.EQUSM.<symbol>` for `EQUS.MINI` and `<MIC>.<schema namespace>.<symbol>` (e.g. `XNAS.DBCMBP1.<symbol>`, `XNAS.DBMBP10.<symbol>`, `XNAS.DBMBO.<symbol>`) for single-exchange feeds |
-| HelloTrade | `{"native_id": "BTC"}` |
 | Pyth Pro | `{"pyth_lazer_id": 346}`; named `PYTH.<dotted symbol>` from Pyth's `/v1/symbols` (`Metal.XAU/USD` is `PYTH.METAL.XAUUSD`) |
 | Kuru | `{"market_address": "0x..."}` |
-| KURU2 | `{"market_address": "0x..."}` |
-| Crystal | `{"market_address": "0x..."}` |
-| Perpl | `{"market_id": 31}` |
-| UNIV3 | `{"chain_id": 143, "pool_address": "0x..."}`; named `UNIV3.<chain ID>.<BASE><QUOTE>_<fee in pips>` |
-| UNIV4 | `{"chain_id": 143, "pool_id": "0x...", "currency0": "0x...", "currency1": "0x...", "fee": 500, "tick_spacing": 10, "hooks": "0x..."}`: the pool ID and the key it hashes from; named `UNIV4.<chain ID>.<BASE><QUOTE>_<fee in pips>` |
-| SLIPSTREAM | `{"chain_id": 99901, "pool_address": "0x..."}`; named `SLIPSTREAM.<chain ID>.<BASE><QUOTE>_<tick_spacing>` |
 
 Any entry may also carry a `comment` string naming its market for whoever
 reads the file, as in `{"market_address": "0xc9dE…", "comment": "KURU2.MONUSDC"}`.
@@ -216,7 +219,10 @@ sidecars, so copy a new sidecar to the bucket by hand with
 
 ## Quantity units
 
-Replay and the live stream scale quantities to base units by the
+Some derivatives venues report perpetual order and trade sizes in fixed-size
+**contracts** rather than base tokens (for example, 1 contract = `0.001` XAU),
+so every consumer must multiply raw contract counts by a constant factor to get
+base units. Replay and the live stream scale quantities to base units by the
 instrument's quantity multiplier, read from `instrument-metadata.json` alone,
 never from a segment's definition, so the two always agree. Every venue is in
 one of two lists in `instrument_metadata.rs`, and a venue in neither is an

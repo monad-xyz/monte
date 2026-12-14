@@ -20,20 +20,20 @@ US equities market data on IEX recorded via Databento under venue ID `IEXG` (`IE
 - **Historical-only on Databento live gateway:** effective February 1, 2025, Databento discontinued live `IEXG.TOPS` streaming (replacing it with `EQUS.MINI` for live top-of-book). Historical `IEXG.TOPS` data remains available via `databento_backfill` (delayed 10 minutes / next day `00:00 ET`).
 - **Not simulatable for execution:** `IEXG.*` instruments drive signals in signal sampling and simulation, but `QueueModel::for_instrument` returns none, so the simulator refuses orders placed on IEX instruments.
 - **Replay clock is Databento's gateway (`ts_recv`), not our host:** unlike every other WebSocket venue (which replays on local recorder receive time), `tsRecvNs` reflects arrival at Databento's gateway. Live runs still use the strategy's local receive time.
-- **Unknown trade sides (`N`) are inferred:** some equity prints arrive with side `N`; raw `N` is archived, and live/replay infer buy/sell from the current BBO and then the tick rule.
+- **Unknown trade sides (`N`) are inferred:** some equity prints (such as hidden midpoint fills or unattributed reports) arrive with aggressor side `N`; raw `N` is archived, and live/replay infer buy/sell from the current BBO and fall back to the tick rule (comparing the print price to the previous trade).
 :::
 
 ## How the Feed Works
 
 ### Instruments
 
-`IEXG.TOPS` uses its own namespace (`IEXG.DBMBP1.<symbol>`):
+`IEXG.TOPS` (IEX's Top of Book Quote Feed) uses its own namespace (`IEXG.DBMBP1.<symbol>`):
 
 | Dataset | Schema (`DATABENTO_SCHEMA`) | Namespace | Book | Trades |
 | --- | --- | --- | --- | --- |
-| `IEXG.TOPS` | `mbp-1` *(default)* | `DBMBP1` | Top of book on IEX TOPS (`MBP-1`) | IEX TOPS prints (publisher 38) |
+| `IEXG.TOPS` | `mbp-1` *(default)* | `DBMBP1` | Market-by-Price top level (`MBP-1`, best bid/ask) on IEX TOPS (Top of Book Quote Feed) | IEX TOPS prints (publisher 38) |
 
-Other DBN schemas (`TBBO`, `BBO`, `OHLCV`, `Imbalance`, `Statistics`, `Status`) are not recorded. Databento does not carry IEX DEEP or any L2/L3 depth schema (`MBP-10`, `MBO`) for IEX; `MBP-1` is the most granular book schema available on `IEXG.TOPS`.
+Other DBN schemas (`TBBO`, `BBO`, `OHLCV`, `Imbalance`, `Statistics`, `Status`) are not recorded. Databento does not carry IEX DEEP (Depth of Book) or any L2/L3 depth schema (`MBP-10`, `MBO`) for IEX; `MBP-1` is the most granular book schema available on `IEXG.TOPS`.
 
 - **Native ID:** `raw_symbol`, trimmed and uppercase (e.g. `{"raw_symbol": "SPY"}`). `IEXG.TOPS` uses the Nasdaq symbology convention (for example `BRK.B`).
 - **Instrument ID:** `IEXG.<namespace>.<symbol>`, keeping only letters and digits in `<symbol>` (`BRK.B` on `IEXG.TOPS` → `IEXG.DBMBP1.BRKB`). Split on the first dot only (`DBMBP1.BRKB`). Defined in `crates/venues/src/databento.rs`.
@@ -49,7 +49,7 @@ Other DBN schemas (`TBBO`, `BBO`, `OHLCV`, `Imbalance`, `Statistics`, `Status`) 
 
 - **One trade per message:** from `Trades`.
 - **Publishers:** `IEXG.TOPS` has a single publisher (publisher 38, IEX TOPS), so `trade_publishers` is empty in `crates/venues/src/databento.rs` and the instrument carries every trade.
-- **Side inference:** prints with side `N` are archived raw; live and replay infer `Buy`/`Sell` from the current BBO, falling back to the tick rule. Prints without positive price and size are dropped (`level_events::is_print`); see [Trades](../../architecture/venue-book-messages.md#trades).
+- **Side inference:** prints with side `N` (unattributed or hidden executions) are archived raw; live and replay infer `Buy`/`Sell` from the current BBO, falling back to the tick rule (whether the print price moved up or down from the prior trade). Prints without positive price and size are dropped (`level_events::is_print`); see [Trades](../../architecture/venue-book-messages.md#trades).
 - **Simulation:** no queue model or trading adapter is wired in (`QueueModel::for_instrument` returns none for `SourceExchange::Other`).
 
 ### Clock and latency

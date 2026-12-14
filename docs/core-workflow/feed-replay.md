@@ -33,7 +33,8 @@ Other tools: [Choosing A Tool](#choosing-a-tool).
 
 - Did the segment contain this packet, update, trade, or order id?
 - Did a book update move the best bid or ask the way the signal saw it?
-- Did a venue parser produce a locked, crossed, or stale-looking book?
+- Did a venue parser produce a locked (`best bid == best ask`), crossed
+  (`best bid > best ask`), or stale-looking book?
 - Is a surprising signal sampling or simulation value already visible in the
   raw feed state?
 
@@ -71,13 +72,15 @@ update is still replayed so the book stays correct.
 | Value | Prints |
 | --- | --- |
 | `trade`, `trades` | Trade updates |
-| `bbo`, `bbo_quantity` | Updates that change best bid or ask price or aggregate quantity |
+| `bbo`, `bbo_quantity` | Updates that change BBO (best bid and offer) price or aggregate quantity |
 | `bbo_price` | Updates that change best bid or ask price |
 | `all` | Every update in the range |
 
 - Repeat `--type` or comma-separate values; they combine with OR.
 - `bbo_price` suits spread or midpoint questions; `bbo` suits signals that
-  depend on best-level quantity, queue depth, or top-of-book notional.
+  depend on best-level quantity, queue depth, or top-of-book notional
+  (`price × quantity` in quote currency; see
+  [Trading & Market-Making Primer](../trading-primer.md) for book terms).
 
 ```sh
 cargo run -q -p monte-market-data --bin feed_replay -- \
@@ -131,8 +134,9 @@ book instrument=KURU2.MONUSDC top_10:
 - The book is printed after the update is applied.
 - Level `0` is the innermost level on both sides. Asks print from farther
   levels toward the best ask; bids from the best bid outward.
-- Aggregate venues usually show price and total only. Order-book venues can
-  also show `orders=[order_id:quantity, ...]`.
+- Aggregate (L2) venues usually show price and total size per level only.
+  Order-by-order (L3) venues can also show individual resting orders as
+  `orders=[order_id:quantity, ...]`.
 - Venue-specific fields:
   - Kuru order updates, and Kuru, KURU2, Perpl, and Crystal trades, print
     fields such as owner, maker, or account id, and

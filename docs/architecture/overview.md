@@ -2,7 +2,11 @@
 
 This page explains how the Rust engine, Python config layer, market-data
 recorders, simulator, and live strategy runner fit together — and where to look
-when you want to modify or extend the codebase.
+when you want to modify or extend the codebase. New to trading terms? See the
+[Trading & Market-Making Primer](../trading-primer.md): in short, a **Signal**
+is a streaming feature or fair-value estimate computed from market data, an
+**Actor** turns Signals into order intents for one instrument, and a **fill**
+is an executed trade on one of our orders.
 
 Key invariants:
 
@@ -166,8 +170,13 @@ In flow order:
   [Strategy State Machine](../concepts/strategies/README.md#strategy-state-machine);
   drawdown and pause rules in
   [PnL Monitor](../concepts/strategies/README.md#pnl-monitor).
-- **Valuation validity and PnL mark validity are separate checks.** Feed
-  silence does not automatically invalidate a signal.
+- **Valuation validity and PnL mark validity are separate checks.** An Actor's
+  valuation is the predictive fair value it prices orders around (often built
+  from faster reference venues), whereas the PnL mark values held inventory for
+  risk and drawdown checks (usually a local book price) — keeping them separate
+  lets a strategy keep tracking PnL if an Actor's valuation drops out, or pause
+  all trading when inventory can no longer be safely marked. Feed silence does
+  not automatically invalidate a signal.
 - **Numbers:** book prices and quantities are `f64` and timestamps integer
   nanoseconds; the shared runtime is not fixed-point. Venue adapters handle
   wire integers and order precision.
@@ -281,7 +290,7 @@ Each Rust crate's responsibility and the dependency rules between them are in
 | If you want to… | Start here |
 | --- | --- |
 | Add or modify a **Signal** | `crates/signals/` (Rust impl + registries), `src/monte/signals/` (Python wrapper), `tests/test_*signal_sampling*.py` ([Write a New Signal](../core-workflow/writing-a-new-signal.md)) |
-| Change **Actor** (`Quoter`/`Aggressor`) or **Strategy** logic | `crates/strategy/` + `crates/core/`, `src/monte/strategy/`, `tests/test_strategy_simulation.py` |
+| Change **Actor** (`Quoter` — passive limit orders — or `Aggressor` — aggressive IOC orders) or **Strategy** logic | `crates/strategy/` + `crates/core/`, `src/monte/strategy/`, `tests/test_strategy_simulation.py` |
 | Change **Exchange Simulator** fill or latency behavior | `crates/simulator/`, `docs/concepts/simulator-fill-model/README.md` |
 | Add a **Market Data Venue / Recorder** | `crates/market_data/` + `crates/market_data_recorder/` + `crates/venues/`, `src/monte/market_data/catalog.py` ([New Market Data Sources](../checklists/new-market-data-source.md)) |
 | Add a **Live Order-Entry Venue** | `crates/venues/` + `crates/core/src/venue_capabilities.rs` + `crates/runtime/` ([New Trading Venues](../checklists/new-trading-venue.md)) |

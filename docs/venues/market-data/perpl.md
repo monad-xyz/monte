@@ -4,7 +4,7 @@ On-chain order-by-order perpetuals feed for Perpl on Monad mainnet (chain 143), 
 
 | | |
 | --- | --- |
-| **Products & IDs** | Monad perpetuals (`PERPL.MONAUSDP`, `PERPL.BTCP`, `PERPL.SOLAUSDP`) |
+| **Products & IDs** | Monad perpetuals (`PERPL.MONAUSDP`, `PERPL.BTCAUSDP`, `PERPL.SOLAUSDP`) |
 | **Chain & finality** | Monad mainnet (chain 143) · `default` records **finalized** blocks (~2 s lag); `proposed` publishes ~0.55 s sooner |
 | **Book** | Full **order-by-order** book with FIFO queue sequence; two streams (`order_events` + 1-minute `orderbook_snapshots`) plus `expired_orders.json` |
 | **Trades vs. book** | **Atomic** — each maker fill arrives as a combined `TradeOrderUpdate::Perpl` with its depth reduction |
@@ -20,7 +20,7 @@ On-chain order-by-order perpetuals feed for Perpl on Monad mainnet (chain 143), 
 ::: warning Watch out
 - **Orders expire silently on-chain:** the chain emits no log when an order's `expiryBlock` passes. The recorder emits a synthetic `OrderExpired` row (`transactionIndex = logIndex = i64::MAX`) and persists expired-order metadata in `checkpoint/expired_orders.json` — the one piece of state the archive cannot rebuild on its own (a later change can reference an expired order without its side or type).
 - **Deploy consumers before new `source_event_type` tokens:** `OrderExpired` is a live `source_event_type` token, and live consumers reject unknown tokens; rebuild and deploy consumers before deploying a recorder that emits a new one.
-- **Event stream mixes lifecycle events with book changes:** requests, failures, and position closes sit beside book-moving events, and `ClearingRemainingOrderLockBeyondBalance` is context rather than a depth removal.
+- **Event stream mixes lifecycle events with book changes:** requests, failures, and position closes sit beside book-moving events. `ClearingOrder` records contract-side housekeeping removals of resting orders (e.g. expiry, self-matching, frozen accounts), whereas `ClearingRemainingOrderLockBeyondBalance` is a margin-lock accounting notice (excess locked collateral) rather than a depth removal.
 :::
 
 Shared on-chain recording behavior (modes, windows, snapshots, resume, finalized blocks, proposed channel): [On-chain Recording Engine](../../reference/market-data-spec/onchain-engine.md). Order entry: [Perpl Order Entry](../order-entry/perpl.md).
@@ -29,7 +29,7 @@ Shared on-chain recording behavior (modes, windows, snapshots, resume, finalized
 
 ### Instruments
 
-- **Native ID:** the numeric Perpl market ID, the exchange's `perpId` (`{"market_id": 10, "comment": "PERPL.BTCP"}`).
+- **Native ID:** the numeric Perpl market ID, the venue's `perpId` (e.g. `{"market_id": 1, "comment": "PERPL.BTCAUSDP"}` or `{"market_id": 10, "comment": "PERPL.MONAUSDP"}`).
 - **Instrument ID:** `<BASE><COLLATERAL>P`, resolved on-chain at startup via `getPerpetualInfo` and `getExchangeInfo` (for collateral), stripping a relisting's version (`SOL_v2` → `PERPL.SOLAUSDP`). Defined in `crates/venues/src/perpl/definition.rs`.
 - **Paused perpetuals:** skipped with a warning so a retired listing never takes its live counterpart's name and one paused market never blocks others. A market paused at startup is recorded from the next restart or edit of the recorded instruments file.
 - **Units:** quantities are in base units, so Perpl needs no `instrument-metadata.json` entry.
@@ -51,8 +51,8 @@ The recorder fetches logs for the exchange instance address and decodes them in 
 Book-building rules:
 
 - **Within a transaction:** `OrderRequest` context fills in later order events that lack full market or order context.
-- **What moves the book:** for book state alone, apply `OrderPlaced`, `OrderChanged`, `OrderCancelled`, `OrderCancelledByAuthority`, `MakerOrderFilled`, relevant `ClearingOrder` rows, `MakerOrderSettlementFailed`, and synthetic `OrderExpired` rows. Treat the rest as diagnostics or trade/position context. `ClearingRemainingOrderLockBeyondBalance` is context, not a depth removal.
-- **Queue priority:** same-price quantity reductions keep FIFO priority; size increases and price changes lose it. Snapshots, replay, the live stream, and simulation all preserve this queue sequence.
+- **What moves the book:** for book state alone, apply `OrderPlaced`, `OrderChanged`, `OrderCancelled`, `OrderCancelledByAuthority`, `MakerOrderFilled`, `ClearingOrder` removals (contract housekeeping for expired, self-matching, frozen-account, or invalid-close orders), `MakerOrderSettlementFailed`, and synthetic `OrderExpired` rows. Treat the rest as diagnostics or trade/position context — in particular, `ClearingRemainingOrderLockBeyondBalance` reports excess locked collateral rather than removing resting depth.
+- **Queue priority:** same-price quantity reductions keep FIFO priority; size increases and price changes lose it (preventing a participant from jumping the queue with a tiny resting order and inflating its size later). Snapshots, replay, the live stream, and simulation all preserve this queue sequence.
 - **Expiry:**
   - `OrderPlaced` carries a nullable `expiryBlock` (legacy placements recover it from the preceding `OrderRequest` in the same transaction).
   - An order remains executable during its expiry block; snapshots before that block keep it.
@@ -109,8 +109,12 @@ Shared on-chain recorder setup: [On-chain Venue Recording](../../operations/reco
     },
     "instruments": [
       {
+        "market_id": 1,
+        "comment": "PERPL.BTCAUSDP"
+      },
+      {
         "market_id": 10,
-        "comment": "PERPL.BTCP"
+        "comment": "PERPL.MONAUSDP"
       }
     ]
   }

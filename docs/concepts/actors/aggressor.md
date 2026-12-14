@@ -30,6 +30,13 @@ Related: [Quoter](quoter.md), [Global Position](global-position.md).
 
 ## When it fires
 
+How can a resting ask ever sit *below* `fair_value - edge`? When price
+discovery on faster reference venues moves `fair_value` up before slower makers
+on the traded venue cancel their stale asks, creating a brief mispricing wide
+enough to pay taker fees and still clear your required edge. For example, if
+`fair_value` jumps to `$1.0020` and `bid_edge_bps` is `5` (`aggressor_buy_price
+= $1.0015`), a stale ask resting at `$1.0010` triggers an immediate IOC buy.
+
 Using the skewed edges from
 [Edge And Position Skew](README.md#edge-and-position-skew):
 
@@ -60,8 +67,9 @@ same way on the global position.
 - **The default is safe.** Both limits default to `iterations_max`, so a burst
   of IOCs sent before the first fill arrives cannot carry the position past
   the limit.
-- **Set the in-flight limit higher for a buffer.** IOCs often miss, and
-  counting every one as filled can stop entry long before the position is
+- **Set the in-flight limit higher for a buffer.** IOCs often miss (other
+  takers grab the liquidity first, or makers cancel before your order arrives),
+  so counting every one as filled can stop entry long before the position is
   near the limit.
 - **`ReducePosition` counts in-flight IOCs in full**, whatever the in-flight
   limit is, so they cannot carry the position past flat. One that misses only
@@ -89,6 +97,10 @@ aggressive in-flight limit per side):
 - **A more aggressive limit alone is not enough:** with nothing on the book
   past the in-flight limit, the new IOC could only take what the in-flight
   one is already taking.
+- **Example:** IOC #1 is in flight with a buy limit of `$1.0040`, and an ask
+  rests at `$1.0050`. If `fair_value` rises so the new buy limit is `$1.0060`,
+  IOC #2 fires because it reaches the `$1.0050` ask that IOC #1 cannot fill;
+  with no ask between `$1.0040` and `$1.0060`, IOC #2 would not fire.
 - **Once the IOC is answered,** the side is back to the plain rule in
   [When it fires](#when-it-fires).
 

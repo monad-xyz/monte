@@ -9,8 +9,10 @@ trading, shadow trading, and simulation.
   never see, including the new order created by a modify) and a venue order ID
   once acknowledged.
 - **Venue capabilities live in one table** (`monte_core::venue_capabilities`):
-  pre-ack cancels, native modifies, pipelined modifies, and required post-only.
-  Live validation, the order manager, and the simulator all read it so
+  pre-ack cancels, native modifies, pipelined modifies, and required
+  [post-only](../trading-primer.md#7-quant-jargon-cheat-sheet) (limit orders
+  that must rest passively as maker and reject if they would cross the opposite
+  BBO). Live validation, the order manager, and the simulator all read it so
   simulation matches live behavior.
 - **At most one cancel in flight per order:** nothing is queued behind an
   unanswered cancel (except where a venue explicitly supports pipelined
@@ -56,7 +58,7 @@ Actor <--ActorOrderEvent-- OrderManager <--OrderEvent-- ExecutionVenue
 | Name | Whose ID | Example |
 | --- | --- | --- |
 | Internal order ID (`internal_order_id`) | Ours, assigned by the order manager. Venues never see it. | `Strategy:s\|Quoter:q\|buy\|2` |
-| Venue order ID (`venue_order_id`) | The venue's ID for one of our orders, from its ack. | A Kuru order ID, a Crystal cloid, a Perpl order ID, `sim-3` |
+| Venue order ID (`venue_order_id`) | The venue's ID for one of our orders, from its ack. | A Kuru order ID, a Crystal client order ID (cloid), a Perpl order ID, `sim-3` |
 | Order ID (`order_id`) | Any order in market data, ours or anyone's. | A book order in a Kuru update |
 
 Every order has its own internal order ID, including the new order a modify
@@ -204,12 +206,12 @@ requote stacks another order.
 | Venue | Sends a replace as |
 | --- | --- |
 | Simulator | One modify, visible after `modify_latency_to_md_ms`, answered as the instrument's venue answers (the capability table). |
+| KURU2 | Post-only Quoter only: one `replaceBySlotPacked` transaction that cancels the parent and rests the new order in its slot. If the parent already left the book, its cancel is answered as already filled (it waits in `PendingFill` for its fill) and the new order still rests. If the new order would cross, the parent is still cancelled and nothing rests. Not post-only: rejected at startup, since the cancel and submit would go out as separate transactions. |
 | Crystal | One `replaceOrder` transaction. The new order keeps the parent's cloid and takes it over when the replace executes: fills before then are the parent's, fills after are the new order's. |
 | Perpl | One `Change` request. The new order keeps the parent's exchange order ID and takes it over when the change executes, as on Crystal. |
-| KURU2 | Post-only Quoter only: one `replaceBySlotPacked` transaction that cancels the parent and rests the new order in its slot. If the parent already left the book, its cancel is answered as already filled (it waits in `PendingFill` for its fill) and the new order still rests. If the new order would cross, the parent is still cancelled and nothing rests. Not post-only: rejected at startup, since the cancel and submit would go out as separate transactions. |
+| Binance | Spot: `order.cancelReplace` (`STOP_ON_FAILURE`); USD-M perps: `order.modify` (same order ID and cloid). On both, a post-only replacement that would cross cancels the parent and rests nothing. See [Binance Order Entry](../venues/order-entry/binance.md#orders). |
 | Hyperliquid | One `batchModify` by cloid; the new order takes its own cloid and a new `oid`. A post-only new order that would cross is refused after the old order is cancelled. See [Hyperliquid Live](../venues/order-entry/hyperliquid.md#orders). |
 | OKX | One in-place `batch-amend-orders` (`cxlOnFail: false`), keeping the same `ordId` and `clOrdId`. A refused amend leaves the parent resting. See [OKX Order Entry](../venues/order-entry/okx.md#orders). |
-| Binance | Spot: `order.cancelReplace` (`STOP_ON_FAILURE`); USD-M perps: `order.modify` (same order ID and cloid). On both, a post-only replacement that would cross cancels the parent and rests nothing. See [Binance Order Entry](../venues/order-entry/binance.md#orders). |
 | Kuru, HelloTrade, Lighter, Kraken, Bybit, Coinbase | No native modify: rejected by strategy validation, live and in simulation. |
 | Shadow | Local cancel and submit acknowledgements. |
 
@@ -274,8 +276,8 @@ until its fill, expiry, or reject. See
 [Short limit](strategies/README.md#short-limit).
 
 An Actor is woken by the events applied to its orders. A Quoter requotes when an
-order is accepted, and in `cancel_then_submit` and `submit_then_cancel` modes
-when a cancel is accepted.
+order is accepted, and in [`cancel_then_submit` and `submit_then_cancel`
+modes](actors/quoter.md#price-change-modes) when a cancel is accepted.
 
 The events the strategy takes from a venue at once are all applied before any
 Actor runs, and then the Actors run once. A receipt that both acknowledges and
@@ -295,7 +297,7 @@ four kinds:
 | Kind | Meaning | Reasons |
 | --- | --- | --- |
 | Local check | Refused before anything was sent. The same order fails the same way every time. | `InvalidPrice`, `InvalidSize`, `BelowMinimumValue`, `InvalidOrder` |
-| Expected | What a moving market does to orders. Routine, though a long run of them means the venue or our view of it is wrong. | `PostOnlyWouldCross`, `OrderAlreadyFilled`, `OrderNotLive`, `ReplacedOrderGone`, `BatchRolledBack`, `NoFreeSlot` |
+| Expected | What a moving market does to orders — for example, a post-only order (maker-only limit) arriving after the opposite BBO moved across its price (`PostOnlyWouldCross`). Routine, though a long run of them means the venue or our view of it is wrong. | `PostOnlyWouldCross`, `OrderAlreadyFilled`, `OrderNotLive`, `ReplacedOrderGone`, `BatchRolledBack`, `NoFreeSlot` |
 | Unexpected | The venue refused for another reason. | `Reverted`, `RateLimited`, `VenueError` |
 | Unknown outcome | Not known to have reached the venue. | `NotSent` |
 
@@ -346,8 +348,10 @@ never succeeds. A dropped connection resolves within a few attempts.
 
 ### Cancel rejects
 
-Cancel rejects follow a per-order rule, live only, which does not use kinds
-apart from three reasons it treats specially:
+Unlike submit rejects, an order you cannot cancel is uncontrolled risk resting
+on the book, so repeated cancel rejects escalate to process shutdown rather
+than `Stopped` mode. Cancel rejects follow a per-order rule, live only, which
+does not use kinds apart from three reasons it treats specially:
 
 | Cancel reject | Effect |
 | --- | --- |

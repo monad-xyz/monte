@@ -287,9 +287,9 @@ What you run — and where — depends on what changed:
 | Recorder `instruments` list | Commit + `hosts.py --execute` *(control host)* | Only for recorders that do not hot-reload\* |
 | Services config (new recorder, jobs, tuning) | Commit + `hosts.py --execute` *(control host)* | Helper restarts affected recorders; restart strategies manually |
 
-\*Recorders that pick up `instruments` file changes automatically without a
-restart: **Hyperliquid, Binance, Bitget, Bybit, CDC, Gate, KuCoin, OKX,
-Coinbase, Kraken, Polymarket, Upbit, and Lighter**.
+\*The 16 recorders marked *Hot-reloads* in
+[Exact entry shape by venue](#exact-entry-shape-by-venue) pick up newly added
+`instruments` automatically without a restart.
 
 ### Pull and rebuild
 
@@ -453,35 +453,39 @@ To add or remove instruments on a host:
 #### Exact entry shape by venue
 
 Defined by `NATIVE_ID_RECORDERS` in
-`src/monte/deployment/recorded_instruments.py`:
+`src/monte/deployment/recorded_instruments.py`. In the table below, `spot` vs.
+`perp` / `linear` / `-SWAP` are each venue's own names for spot (direct token)
+vs. perpetual-futures categories:
 
 | Venue(s) | Recorder binary | Entry to add to `"instruments"` | Notes |
 | --- | --- | --- | --- |
-| Hyperliquid | `hyperliquid_recorder` | `{"coin": "MON"}` or `{"coin": "xyz:ANT"}` | Hot-reloads |
+| Kuru, KURU2, Crystal | `kuru_recorder`, `kuru2_recorder`, `crystal_recorder` | `{"market_address": "0x...", "comment": "KURU2.MONUSDC"}` | `"comment"` is optional and ignored |
+| HelloTrade | `hellotrade_recorder` | `{"native_id": "BTC"}` | Same name used in strategy venue config |
+| Perpl | `perpl_recorder` | `{"market_id": 10, "comment": "PERPL.BTCP"}` | `"comment"` is optional and ignored |
+| SLIPSTREAM | `slipstream_recorder` | `{"chain_id": 99901, "pool_address": "0x...", "factory_address": "0x...", "expected_instrument": "SLIPSTREAM.99901.KNTQHYPE_200", "comment": "..."}` | Optional `factory_address`, `expected_instrument`, and ignored `"comment"` |
+| Aftermath Perps | `aftermath_perps_recorder` | `{"clearing_house_id": "0x...", "comment": "..."}` | `"comment"` is optional and ignored |
+| ATLAS | `atlas_recorder` | `{"market_id": 4294967297}` | Read at startup; restart to add/remove markets |
 | Based (Atlas) | `based_recorder` | `{"category": "spot" \| "perp", "symbol": "BTCUSDT"}` | Must match unit's `BASED_CATEGORY`; hot-reloads |
 | Binance | `binance_recorder` | `{"category": "spot" \| "perp", "symbol": "BTCUSDT"}` | Must match unit's `BINANCE_CATEGORY`; hot-reloads |
-| Bybit | `bybit_recorder` | `{"category": "spot" \| "linear", "symbol": "BTCUSDT"}` | Must match unit's `BYBIT_CATEGORY`; hot-reloads |
 | Bitget | `bitget_recorder` | `{"category": "spot" \| "perp", "symbol": "BTCUSDT"}` | Must match unit's `BITGET_CATEGORY`; hot-reloads |
-| Gate | `gate_recorder` | `{"category": "spot" \| "perp", "symbol": "BTC_USDT"}` | Must match unit's `GATE_CATEGORY`; hot-reloads |
-| KuCoin | `kucoin_recorder` | `{"category": "spot" \| "perp", "symbol": "BTC-USDT" \| "XBTUSDTM"}` | Must match unit's `KUCOIN_CATEGORY`; hot-reloads |
-| OKX | `okx_recorder` | `{"inst_id": "BTC-USDT-SWAP"}` | Must match unit's `OKX_CATEGORY`; hot-reloads |
-| Crypto.com (CDC) | `cdc_recorder` | `{"instrument_name": "BTC_USD"}` or `{"instrument_name": "BTCUSD-PERP"}` | Hot-reloads |
+| Bybit | `bybit_recorder` | `{"category": "spot" \| "linear", "symbol": "BTCUSDT"}` | Must match unit's `BYBIT_CATEGORY`; hot-reloads |
 | Coinbase | `coinbase_recorder` | `{"product_id": "MON-USD"}` | Hot-reloads |
-| Kraken | `kraken_recorder` | `{"pair": "BTC/USD"}` | Hot-reloads |
-| Polymarket | `polymarket_recorder` | `{"token_id": "<clob_token_id>", "comment": "..."}` | Hot-reloads; `"comment"` is optional and ignored |
-| Upbit | `upbit_recorder` | `{"market": "KRW-BTC"}` | Hot-reloads |
-| Lighter | `lighter_recorder` | `{"market_index": 91}` | Hot-reloads |
+| Crypto.com (CDC) | `cdc_recorder` | `{"instrument_name": "BTC_USD"}` or `{"instrument_name": "BTCUSD-PERP"}` | Hot-reloads |
 | Extended | `extended_recorder` | `{"market": "BTC-USD"}` or `{"market": "BTCSPOT-USD"}` | Read at startup; restart to add/remove markets |
+| Gate | `gate_recorder` | `{"category": "spot" \| "perp", "symbol": "BTC_USDT"}` | Must match unit's `GATE_CATEGORY`; hot-reloads |
+| Hyperliquid | `hyperliquid_recorder` | `{"coin": "MON"}` or `{"coin": "xyz:ANT"}` | Hot-reloads |
+| Kraken | `kraken_recorder` | `{"pair": "BTC/USD"}` | Hot-reloads |
+| KuCoin | `kucoin_recorder` | `{"category": "spot" \| "perp", "symbol": "BTC-USDT" \| "XBTUSDTM"}` | Must match unit's `KUCOIN_CATEGORY`; hot-reloads |
+| Lighter | `lighter_recorder` | `{"market_index": 91}` | Hot-reloads |
+| OKX | `okx_recorder` | `{"inst_id": "BTC-USDT-SWAP"}` | Must match unit's `OKX_CATEGORY`; hot-reloads |
+| Polymarket | `polymarket_recorder` | `{"token_id": "<clob_token_id>", "comment": "..."}` | Hot-reloads; `"comment"` is optional and ignored |
 | QFEX | `qfex_recorder` | `{"symbol": "AAPL-USD"}` | Hot-reloads |
 | Travix | `travix_recorder` | `{"symbol": "BTC-USDC"}` | Hot-reloads |
-| Databento | `databento_recorder` | `{"raw_symbol": "SPY"}` | Within `DATABENTO_DATASET` |
-| Pyth Pro | `pyth_recorder` | `{"pyth_lazer_id": 346, "comment": "PYTH.METAL.XAUUSD"}` | Within `PYTH_PRO_CHANNEL`; `"comment"` is optional and ignored |
-| HelloTrade | `hellotrade_recorder` | `{"native_id": "BTC"}` | Same name used in strategy venue config |
-| Kuru, KURU2, Crystal | `kuru_recorder`, `kuru2_recorder`, `crystal_recorder` | `{"market_address": "0x...", "comment": "KURU2.MONUSDC"}` | `"comment"` is optional and ignored |
-| Perpl | `perpl_recorder` | `{"market_id": 10, "comment": "PERPL.BTCP"}` | `"comment"` is optional and ignored |
 | UNIV3 | `univ3_recorder` | `{"chain_id": 143, "pool_address": "0x...", "factory_address": "0x...", "expected_instrument": "UNIV3.143.MONUSDC_3000", "comment": "..."}` | Optional `factory_address`, `expected_instrument`, and ignored `"comment"` |
 | UNIV4 | `univ4_recorder` | `{"chain_id": 143, "pool_id": "0x...", "currency0": "0x...", "currency1": "0x...", "fee": 500, "tick_spacing": 10, "hooks": "0x...", "pool_manager_address": "0x...", "expected_instrument": "UNIV4.143.MONUSDC_500", "comment": "..."}` | Pool ID plus hash key; optional `pool_manager_address`, `expected_instrument`, and ignored `"comment"` |
-| SLIPSTREAM | `slipstream_recorder` | `{"chain_id": 99901, "pool_address": "0x...", "factory_address": "0x...", "expected_instrument": "SLIPSTREAM.99901.KNTQHYPE_200", "comment": "..."}` | Optional `factory_address`, `expected_instrument`, and ignored `"comment"` |
+| Upbit | `upbit_recorder` | `{"market": "KRW-BTC"}` | Hot-reloads |
+| Databento | `databento_recorder` | `{"raw_symbol": "SPY"}` | Within `DATABENTO_DATASET` |
+| Pyth Pro | `pyth_recorder` | `{"pyth_lazer_id": 346, "comment": "PYTH.METAL.XAUUSD"}` | Within `PYTH_PRO_CHANNEL`; `"comment"` is optional and ignored |
 
 - **No checked-in market configs:** recorder entries reject `config_env` and
   `config_path`. For opaque addresses/IDs, add a `"comment"` field naming the
@@ -489,7 +493,8 @@ Defined by `NATIVE_ID_RECORDERS` in
   [Recorder Setup](recorder-setup/README.md#venues)).
 - **How it reaches the recorder:** `services.py validate` checks entry shape,
   duplicates, and single-category matches (`BASED_CATEGORY`, `BINANCE_CATEGORY`,
-  `BITGET_CATEGORY`, `BYBIT_CATEGORY`, `GATE_CATEGORY`, `OKX_CATEGORY`); whether an ID exists on the venue is checked by the recorder
+  `BITGET_CATEGORY`, `BYBIT_CATEGORY`, `GATE_CATEGORY`, `KUCOIN_CATEGORY`,
+  `OKX_CATEGORY`); whether an ID exists on the venue is checked by the recorder
   at startup. `generate` writes each unit's list to
   `/etc/monte/recorded-instruments/<name>.json` and sets
   `MARKET_DATA_RECORDED_INSTRUMENTS` on that unit only (never in the shared env
@@ -525,7 +530,8 @@ Set `viewer_service.enabled: true` in `production-services.json` to generate
 `monte-live-viewer.service`.
 
 - **Not read-only by default:** anyone reaching its HTTP port can send strategy
-  controls (mode, drawdown limits, high-water mark reset) unless
+  controls (mode, drawdown limits, high-water mark reset — the loss-limit
+  circuit breakers that automatically halt trading on losses) unless
   `viewer_service.read_only: true` is set. Keep it bound to loopback or behind
   an authenticating proxy.
 - **Behind a proxy:** list the proxy origin in `viewer_service.allowed_origins`

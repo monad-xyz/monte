@@ -7,7 +7,8 @@ on real market data.
 
 Sometimes a price move up happens because of a buy trade. Other times it
 happens because bids get added to the book or offers get cancelled. We wanted
-a Signal that captures that passive book activity quantitatively.
+a Signal that captures that passive book activity quantitatively — passive
+**Order Flow Imbalance (OFI)**.
 
 To get there, we followed an exploration loop:
 
@@ -42,12 +43,13 @@ including the bugs we caught and the ideas we dropped along the way.
 We start by looking at what our current valuation models already predict and
 the residual they still miss.
 
-Some of an instrument's short-term price action is driven by moves on other
-instruments (`lead_mids`), and some is driven internally by activity on its
-own book (`own_imb`, using `Microprice`). Even with both in the model, a
-large residual remains unexplained. We wanted to see how much of that
-residual we could predict with a new Signal that measures passive book
-additions and cancellations.
+Some of an instrument's short-term price action is driven by moves on faster
+reference venues (`lead_mids`, leader venues' midpoints relative to this
+instrument's midpoint), and some is driven internally by activity on its own
+book (`own_imb`, own-book top-of-book imbalance `Microprice - Midpoint`). Even
+with both in the model, a large residual remains unexplained. We wanted to see
+how much of that residual we could predict with a new Signal that measures
+passive book additions and cancellations.
 
 Measuring a price change while it is happening is straightforward. Predicting
 a *future* price change over the next 1–10 seconds is hard, so a Signal that
@@ -61,21 +63,21 @@ true value ticks up by 1–2 bps:
 
 | Time | Book event | `Midpoint` (`lead_mids`) | `Trade` impulse | `PassiveOFI` (`queue_cancel`) |
 | --- | --- | ---: | ---: | ---: |
-| `0 ms` | BBO is `3000.00 × 50` / `3000.01 × 40` | `3000.005` (`0 bps`) | `0` | `0` |
-| `40 ms` | Fast market makers spot an outside move and pull `32` off the `3000.01` ask to avoid getting sniped | `3000.005` (`0 bps`) | `0` | **`+32`** |
+| `0 ms` | BBO is `3000.00 × 50` / `3000.01 × 40` (bid price × size / ask price × size) | `3000.005` (`0 bps`) | `0` | `0` |
+| `40 ms` | Fast market makers spot an outside move and pull `32` off the `3000.01` ask to avoid getting sniped (filled at a stale price by a faster taker) | `3000.005` (`0 bps`) | `0` | **`+32`** |
 | `110 ms` | Another market maker adds `20` to the `3000.00` bid | `3000.005` (`0 bps`) | `0` | `+20` (`queue_add`) |
-| `180 ms` | A taker sweeps the last `8` at `3000.01`; BBO ticks to `3000.01 / 3000.02` | **`3000.015`** (`+0.33 bps`) | `+8` | `0` (trade excluded) |
+| `180 ms` | A taker sweeps (aggressively fills all remaining size at) the last `8` at `3000.01`; BBO ticks to `3000.01 / 3000.02` | **`3000.015`** (`+0.33 bps`) | `+8` | `0` (trade excluded) |
 
 At `40 ms`, `lead_mids` is still flat because the ask level has not broken
-yet. `TradePacketAccumulatorImpulse` is still zero because no trade has
-printed. `Microprice` sees a thin ask, though it cannot tell whether that ask
-has been thin for ten seconds or five market makers just pulled their quotes
-at once.
+(been completely cleared) yet. `TradePacketAccumulatorImpulse` is still zero
+because no trade has printed. `Microprice` sees a thin ask, though it cannot
+tell whether that ask has been thin for ten seconds or five market makers just
+pulled their quotes at once.
 
 Nothing in the library measured signed passive flow: limit-order additions and
-cancellations near the touch with aggressive trades removed. On centralized
-exchanges, those passive book updates happen far more often than trades and
-frequently appear before midpoint moves.
+cancellations near the touch (the BBO — best bid and best ask) with aggressive
+trades removed. On centralized exchanges, those passive book updates happen far
+more often than trades and frequently appear before midpoint moves.
 
 Two rules before writing code (see
 [Signal Research Best Practices](../core-workflow/signal-research-best-practices.md)
@@ -100,9 +102,9 @@ cancellations, and build a fast way to test different parameterizations.
 
 On each market-data packet, v1 compares the order book before and after the
 update, subtracts any quantity filled by trades in that packet, and sums
-signed passive changes (`+` for bid additions and ask cancellations, `-` for
-bid cancellations and ask additions). We started with two spatial scopes and
-two units:
+signed passive changes (`+` for upward buying pressure — bid additions and ask
+cancellations; `-` for downward selling pressure — bid cancellations and ask
+additions). We started with two spatial scopes and two units:
 
 - **BBO mode (`band_bps = 0`, Cont–Kukanov–Stoikov):** looks only at the best
   bid and best ask. If the best bid steps up, the full new bid size counts as
@@ -149,11 +151,11 @@ def passive_ofi_ema(
     impulse = PassiveOFIImpulse(instrument, **ofi_kwargs)
     bucket = Accumulator(
         input_signal=impulse,
-        snap_signal=Constant(1.0),
+        snap_signal=Constant(1.0),  # always nonzero: accumulate every packet's impulse
         reset_signal=clock,
     )
     alpha = 1.0 - math.exp(-dt_s / horizon_s)
-    length = max(2.0, round(2.0 / alpha - 1.0, 2))
+    length = max(2.0, round(2.0 / alpha - 1.0, 2))  # EMA uses alpha = 2 / (length + 1)
     return EMA(input=bucket, clock=clock, length=Constant(length))
 ```
 
@@ -179,6 +181,7 @@ from sklearn.preprocessing import StandardScaler
 def expanding_cv_delta_r2(df, base_cols, new_cols, target_col, split_idxs, purge_rows=60):
     deltas = []
     for split in split_idxs:
+        # Drop purge_rows (60s) before val so forward lookahead targets do not leak across the split.
         train = df.iloc[: split - purge_rows]
         val = df.iloc[split:]
         y_tr, y_va = train[target_col].to_numpy(), val[target_col].to_numpy()
@@ -219,7 +222,7 @@ Here is the full sequence of changes we made in this loop:
 | Target bounce | Inverted `t = -18` to `-46` weights | Target `Microprice(t + h) - Midpoint(t)` instead of `ΔMicroprice` |
 | Thin-book spikes | `10,000+` outliers blew up OOS MSE | Normalize by `max(prev_depth, new_depth)` |
 | Passive adds diluted cancels | 40–55% contemporaneous R², weak forward R² | Split `add` and `cancel` into separate components |
-| Whale tails & fixed-bps mismatch | High variance; `15 bps` is 50 levels on ETH vs. 1–2 on alts | Add `power = 0.5` and rank-weighted `levels = 3` |
+| Whale tails (rare huge orders dominating variance) & fixed-bps mismatch | High variance; `15 bps` is 50 levels on ETH vs. 1–2 on alts | Add `power = 0.5` and rank-weighted `levels = 3` |
 | Post-tick overlap & slow EMAs | Flat on Bybit ETH (`+0.03%`) and SOL (`-0.003%`) | Split `queue` vs. `reprice` and add `100ms`/`500ms` EMAs |
 
 All experiments below follow
@@ -256,10 +259,12 @@ showed up right away:
    We first regressed against `Microprice(t + h) - Microprice(t)`. Both static
    microprice imbalance and BBO OFI came back with huge negative t-stats. When
    a regression weight is strongly significant in the wrong direction, check
-   your target before trusting the sign. A passive bid add immediately pushes
-   `Microprice(t)` toward the ask, so if the midpoint stays put,
-   `Microprice(t + h) - Microprice(t)` mechanically reverts. Switching to
-   `Microprice(t + h) - Midpoint(t)` (the forward markout mark relative to
+   your target before trusting the sign. Because `Microprice` uses inverse size
+   weighting (weighting the ask by bid size and the bid by ask size), a passive
+   bid add immediately lifts `Microprice(t)` above `Midpoint(t)` toward the
+   ask, so when the book later rebalances around an unchanged midpoint,
+   `Microprice(t + h) - Microprice(t)` mechanically reverts downward. Switching
+   to `Microprice(t + h) - Midpoint(t)` (the forward markout mark relative to
    current midpoint) fixed the coupling and restored positive signs.
 
 2. **Bad OOS MSE came from thin-book denominator spikes.**
@@ -288,9 +293,10 @@ On an order book, cancels and adds come from different motives:
   and transient orders that often mean-revert when price does not follow.
 
 Summing them into `component="net"` forced both to share one weight and let
-adds dilute cancels. Splitting into `component="add"` (only passive joins and
-price improvements) and `component="cancel"` (only passive pulls, excluding
-trades) let the regression weight them separately.
+adds dilute cancels. Splitting into `component="add"` (only passive joins —
+adding size at an existing price level — and price improvements — posting a new
+order inside the current BBO) and `component="cancel"` (only passive pulls,
+excluding trades) let the regression weight them separately.
 
 Here is the 1-second Day 1 → Day 2 OOS R² lift over the baseline
 (`own_imb + lead_mids`), using `BINANCE.MONUSDTP`, `BYBIT.MONUSDTP`, and
@@ -309,9 +315,12 @@ delivered 2.7×–7× the incremental lift of aggressive trade flow.
 #### What the cross-venue differences tell you
 
 - **Binance/Bybit Perp vs. Coinbase:** Binance and Bybit perps are both
-  USDT-margined and tightly arbed, so `own_imb + lead_mids` already hits
-  62–64% OOS R² at 1s. Coinbase spot is USD-quoted with a slowly drifting
-  perp-spot basis; a Day 1 midpoint offset overfits that drift and drops to
+  USDT-margined and tightly arbed (arbitrageurs keep the two perpetuals'
+  midpoints locked together), so `own_imb + lead_mids` already hits 62–64% OOS
+  R² at 1s. Coinbase spot is USD-quoted with a slowly drifting perp-spot
+  [basis](../trading-primer.md#7-quant-jargon-cheat-sheet) (a persistent price
+  gap between perpetuals and spot driven by funding rates and USDT/USD
+  differences); a Day 1 midpoint offset overfits that drift and drops to
   `-0.78%` OOS at 2s. Because `PassiveOFIImpulse` is a zero-mean flow immune
   to basis drift, it adds its biggest lift (`+3.88%` / `+3.77%`) on Coinbase.
 - **KURU2:** On-chain books update at block cadence with wider spreads, so
@@ -339,10 +348,11 @@ Three changes held up across all four assets:
    `sign(x) * sqrt(|x|)` per level adds zero extra model parameters and beat
    `power = 1.0` on every target across ETH and MON.
 2. **Rank-weighted top-`N` (`levels = 3`, weight `1 / (1 + rank)`).** A 15 bps
-   band covers 50+ noisy levels on a 1 bps major like ETH and only 1–2 levels
-   on a wider-spread alt. Market makers quote relative to the touch (levels 0,
-   1, 2), so counting by book rank with parameter-free harmonic weights works
-   across tick and spread regimes in `O(N)` per update.
+   band covers 50+ noisy levels on a 1 bps major (high-liquidity asset like BTC
+   or ETH) and only 1–2 levels on a wider-spread alt (smaller, thinner token).
+   Market makers quote relative to the touch (levels 0, 1, 2), so counting by
+   book rank with parameter-free harmonic weights works across tick and spread
+   regimes in `O(N)` per update.
 3. **4-way `queue` vs. `reprice` + sub-second EMAs (`100ms` / `500ms`).**
    Even after tuning band widths and `1s`/`2s`/`5s` EMAs, plain BBO
    `add`/`cancel` stayed nearly flat on tight-spread majors (`BYBIT.ETHUSDTP`
@@ -389,10 +399,10 @@ signal work there too.
 We also tested **per-side depth normalization** (dividing bid deltas by bid
 depth and ask deltas by ask depth). It helped on MON CV and degraded ETH CV
 ΔR² by more than 2×. On a deep, tight-spread book like ETH, one side of the
-BBO often shrinks to a 1-lot stub right before ticking. Dividing by that
-single side's depth turned 1-lot flickers into maximal `±1.0` impulses that
-drowned out real six-figure cancels. Testing only on MON would have shipped a
-regression for majors.
+BBO often shrinks to a 1-lot stub (a single tiny remaining order) right before
+ticking. Dividing by that single side's depth turned 1-lot flickers into
+maximal `±1.0` impulses that drowned out real six-figure cancels. Testing only
+on MON would have shipped a regression for majors.
 
 We dropped two other ideas that failed to beat simpler options: a rolling 10s
 EWMA depth denominator (tied instantaneous `max(prev_depth, new_depth)`) and
@@ -453,10 +463,11 @@ Strong holdout R² shows the Signal improves fair-value prediction, and
 strategy simulation decides whether a bot can monetize it:
 
 - **Quoters benefit more than takers.** A taker has to cross the half-spread
-  and pay taker fees, so a 0.5–1 bps fair-value shift rarely pays to cross a
-  2 bps spread. A quoter already rests on the book: shifting quotes 0.5–1 bps
-  earlier on a `100ms`/`500ms` cancel burst avoids getting picked off on one
-  side and improves queue fills on the other, with no taker fee.
+  (the distance from midpoint to the opposite BBO) and pay taker fees, so a
+  0.5–1 bps fair-value shift rarely pays to cross a 2 bps spread. A quoter
+  already rests on the book: shifting quotes 0.5–1 bps earlier on a
+  `100ms`/`500ms` cancel burst avoids getting picked off on one side and
+  improves queue fills on the other, with no taker fee.
 - **Reaction latency matters.** A `100ms` EMA helps when your cancel/modify
   latency is tens of milliseconds on a co-located CEX, and helps much less if
   your reaction time is 500 ms.
@@ -466,9 +477,10 @@ strategy simulation decides whether a bot can monetize it:
   `baseline_edge_bps`, skew, and order sizing) for the new valuation, and
   compare its net PnL and fill markouts (`Microprice` with
   `exclude_own_orders=true`) against what you had before. A sharper, faster
-  valuation dodges toxic fills better and can often quote tighter to capture
-  more volume at stronger markouts, so comparing only under the old strategy's
-  edge settings can understate the gain.
+  valuation dodges toxic fills (fills where the market immediately moves
+  against you) better and can often quote tighter to capture more volume at
+  stronger markouts, so comparing only under the old strategy's edge settings
+  can understate the gain.
 
 ---
 

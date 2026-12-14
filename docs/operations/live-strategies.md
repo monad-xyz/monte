@@ -5,6 +5,9 @@ production host — from offline validation and shadow mode to live trading,
 startup safety checks, and output logs.
 
 Related docs:
+- [Trading & Market-Making Primer](../trading-primer.md) — plain-English guide
+  to trading terms (`BBO`, `bps`, `maker`/`taker`, `post-only`, `skew`,
+  `markout`, `drawdown`).
 - [Order Entry](../venues/order-entry/README.md) — per-venue rules, funding,
   and tuning variables.
 - [Prod Strategy Architecture](../architecture/prod-strategy-architecture.md) —
@@ -79,7 +82,7 @@ Key guarantees:
 | Mode | Flag | Orders |
 | --- | --- | --- |
 | Shadow | `--shadow-live` | Never sent. A local client acknowledges them. |
-| Live simulation | `--live-sim` | Never sent. Executed locally against the live NATS order book by `MultiInstrumentOrderBookExchangeSimulator` with queue modeling, latencies, and venue fees. |
+| Live simulation | `--live-sim` | Never sent. Executed locally against the live NATS order book by `MultiInstrumentOrderBookExchangeSimulator` with queue modeling (order-book price-time priority), latencies, and venue fees. |
 | Live | `--live` | Signed and sent to the venue `runtime.json` names: on chain, over ATLAS's, HelloTrade's, Hyperliquid's, Kraken's, OKX's, Binance's, Bybit's, or QFEX's websocket, or over Based's, Coinbase's, Extended's, Lighter's, Polymarket's, or Travix's REST API. |
 
 - All three live-stream modes share the runtime config, signal graph, actor
@@ -155,10 +158,11 @@ empty because shadow mode creates no fills.
 ## Live Simulation Mode
 
 Runs a strategy through the full live loop (`LiveRuntime`, feed validity checks,
-LiveViewer telemetry, operator controls, fill markouts, and post-trade logs)
+LiveViewer telemetry, operator controls, fill markouts — post-fill price
+movement measuring whether fills made or lost money — and post-trade logs)
 against live NATS market data while executing orders in Monte's order-book
 exchange simulator (`MultiInstrumentOrderBookExchangeSimulator`). No signing
-keys, wallet locks, or exchange connections are used.
+keys, wallet locks, or venue connections are used.
 
 ```sh
 target/release/monte_bot \
@@ -171,8 +175,9 @@ target/release/monte_bot \
 ```
 
 Optional `--sim-config` JSON (defaults to `50 ms` order latencies, `0 ms` fill
-delta, backlog recovery disabled, and each venue's default maker/taker fees
-from `monte_venues::fees` when omitted):
+delta, backlog recovery disabled, and each venue's default maker/taker fees in
+`bps` — passive resting-order vs. aggressive spread-crossing fees, where
+`1 bps = 0.01%` — from `monte_venues::fees` when omitted):
 
 ```json
 {
@@ -215,8 +220,9 @@ from `monte_venues::fees` when omitted):
   waiting).
 - **Known limits:** simulated orders never impact the real order book, on-chain
   KURU2 gas is not metered in live-sim, and venue order size rules are not
-  queried from exchange APIs (pass `size_steps` / `min_order_notionals` in
-  `--sim-config` to enforce them).
+  queried from venue APIs (pass `size_steps` / `min_order_notionals` — minimum
+  order value in quote currency, `price × quantity` — in `--sim-config` to
+  enforce them).
 
 ## Live Mode
 
@@ -389,9 +395,18 @@ it.
 ### Position At Startup
 
 Because a strategy tracks position from its own fills, a restart without an
-account read would quote as if flat. After clearing resting orders, startup
-reads the account and initializes position from it (feeding the Quoter's
-position limits, skew, and PnL starting position):
+account read would trade as if **flat** (zero net exposure). After clearing
+resting orders, startup reads the account and initializes position from it
+(feeding the Quoter's position limits, inventory **skew** — shifting bid/ask
+prices to steer back toward flat — and PnL starting position).
+
+How the venue reports that position differs between perpetuals and spot. A
+perpetual venue tracks a signed net position natively (positive when long,
+negative when short, zero when flat). A spot venue holds only raw token
+balances, and you must pre-fund base tokens to be able to sell — so
+`target_base_quantity` defines the base balance that represents your neutral
+flat (zero-position) baseline, and any balance above or below it is your long
+or short position:
 
 - **Perps** (Perpl, Aftermath Perps, HelloTrade, Hyperliquid, Lighter, ATLAS, Based perps, Extended perps, OKX perps,
   Binance perps, Bybit linear, Travix): account position in the instrument.
@@ -449,7 +464,8 @@ KURU2.WETHUSDC: starting from the account's position 0.006
 
 One strategy can trade multiple venues (one per instrument its actors trade),
 such as a KURU2 Quoter and a Perpl Quoter sharing a
-[global position projector](../concepts/actors/global-position.md). List them
+[global position projector](../concepts/actors/global-position.md) (which nets
+inventory across venues trading the same underlying asset). List them
 under `venues` instead of `venue` in `runtime.json`:
 
 ```json
@@ -480,9 +496,11 @@ In this example, KURU2 uses Relay so both venues can sign with
   resting-order cancels, position read). Any failure leaves no orders resting.
 - **1-to-1 instrument mapping:** every actor's instrument maps to one venue,
   and every listed venue is traded. Each actor is validated against its venue's
-  rules (post-only, `modify` support).
+  rules (post-only — orders that must rest passively as a maker rather than
+  cross the spread — and `modify` support).
 - **Unified risk unit:** a fatal error on any venue, an invalid feed, reject
-  policies, or drawdown limits pause or stop all venues together.
+  policies, or drawdown limits (loss from peak PnL) pause or stop all venues
+  together.
 - **Shutdown:** drains each venue in parallel; a previously failed venue is set
   aside so others still cancel, then shutdown reports it
   (`failed_venues=[perpl(...)]`). Graceful shutdown waits for the slowest

@@ -1,6 +1,6 @@
 # Based (Atlas) Order Entry
 
-Live trading on **Based** (**Atlas** on LayerZero's Zero chain) over Based's Binance-compatible signed REST API and `listenKey` User Data Stream, on a dedicated `based-oe` worker thread.
+Live trading on **Based** (**Atlas** on LayerZero's Zero chain) over Based's Binance-compatible signed REST API and `listenKey` User Data Stream, on a dedicated `based-oe` worker thread. Unlike direct [ATLAS](atlas.md) order entry (instruction-key-signed `/seq/ws`), Based routes to the same Atlas matching engine through an API-key gateway that adds atomic perp modifies, a dead-man switch, and per-symbol cancel-all.
 
 | | |
 | --- | --- |
@@ -21,7 +21,7 @@ Live trading on **Based** (**Atlas** on LayerZero's Zero chain) over Based's Bin
 
 ::: warning Watch out
 - **One market per Based account and API key:** the `listenKey` stream is account-wide (`KeyUse::Unshared`). Config validation refuses two Based venues sharing an API key, startup refuses orders resting on another symbol, and any fill on another symbol or unknown order is **fatal**.
-- **No simulator queue model yet:** `QueueModel::for_instrument` returns `None` until multi-hour recordings with trade volume establish `book_lead_ns`; see [Based (Atlas) Market Data](../market-data/based.md).
+- **No simulator queue model yet:** `QueueModel::for_instrument` returns `None` until multi-hour recordings with trade volume establish `book_lead_ns` (the measured receive-time offset between book diffs and trade prints; see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md) and [Based (Atlas) Market Data](../market-data/based.md)).
 - **Spot is wired, not yet live-tested:** only perpetual markets have been exercised against live `api.based.trade`.
 :::
 
@@ -30,9 +30,9 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 ## Orders
 
 - **Transport:** Because Based API does not expose Binance's `ws-fapi` WebSocket order API, order actions run concurrently over signed HTTPS REST on a `JoinSet` inside `based-oe`, keeping the `listenKey` User Data Stream loop unblocked.
-- **Order types and time in force:** Limit orders with `GTC`, `IOC`, and post-only `GTX` (`newOrderRespType=RESULT`), with `selfTradePreventionMode=EXPIRE_MAKER` (Atlas's wallet-wide self-trade prevention). Every order carries a client order ID (`monte_<run_hex>_<seq>`) before sending; an early cancel that races ahead of placement (`-2011`) is deferred and retried automatically once placement completes.
+- **Order types and time in force:** Limit orders with `GTC`, `IOC`, and post-only `GTX` (`newOrderRespType=RESULT`), with `selfTradePreventionMode=EXPIRE_MAKER` (self-trade prevention: if an incoming order would match your own resting quote, the resting maker order is cancelled while the incoming order proceeds). Every order carries a client order ID (`monte_<run_hex>_<seq>`) before sending; an early cancel that races ahead of placement (`-2011`) is deferred and retried automatically once placement completes.
 - **Local validation:** Tick grid, lot step (including Atlas markets with `step_size > 1`), minimum quantity, and minimum notional are checked locally via the shared `DecimalStep`-backed `OrderUnits` (`InvalidPrice`, `InvalidSize`, `BelowMinimumValue`).
-- **Modifies (`PUT /fapi/v1/order`, perpetual only):** Runs Atlas's atomic one-step replace under the same `orderId` and `clientOrderId`, sending the new total quantity including fills already executed. Modifies cannot change side, `post_only`, or `time_in_force` (`GTC`/`GTX`). If Atlas refuses a modify (e.g. `-5022` post-only would cross), **the parent remains resting untouched** (`rejected_modify_keeps_parent: true`) and the adapter emits `CancelRejected(BatchRolledBack)` for the parent and `Rejected` for the child. Because `clientOrderId` is shared, modifies are not pipelined. Spot rejects `price_change_mode: "modify"` at config validation.
+- **Modifies (`PUT /fapi/v1/order`, perpetual only):** Runs Atlas's atomic one-step replace under the same `orderId` and `clientOrderId`, sending the new total quantity including fills already executed. Modifies cannot change side, `post_only`, or `time_in_force` (`GTC`/`GTX`). If Atlas refuses a modify (e.g. `-5022` post-only would cross), **the parent remains resting untouched** (`rejected_modify_keeps_parent: true`) and the adapter emits `CancelRejected(BatchRolledBack)` for the parent and `Rejected` for the child. Because `clientOrderId` is shared, modifies are not [pipelined](../../concepts/order-management.md#pipelined-modifies). Spot rejects `price_change_mode: "modify"` at config validation.
 - **Cancel-all:** `DELETE /fapi/v1/allOpenOrders` scoped to the configured `symbol`. Each removed order reports `CANCELED` on `ORDER_TRADE_UPDATE`.
 
 ## Fills and Fees
@@ -43,8 +43,8 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 ## Position and Margin
 
-- **Perpetual:** One-way (`BOTH`) position mode only, verified at startup via `GET /fapi/v1/positionSide/dual`. Startup sets `leverage` (`POST /fapi/v1/leverage`) and reads starting position from `GET /fapi/v2/account`.
-- **Spot:** Starting position is initialized to **account base balance minus `target_base_quantity`** (read from `GET /api/v3/account`), matching Binance/Bybit/Coinbase spot.
+- **Perpetual:** One-way (`BOTH`) position mode only — a single net signed position per symbol rather than separate simultaneous long and short legs (hedge mode) — verified at startup via `GET /fapi/v1/positionSide/dual`. Startup sets `leverage` (`POST /fapi/v1/leverage`) and reads starting position from `GET /fapi/v2/account`.
+- **Spot:** Starting position is initialized to **account base balance minus `target_base_quantity`** (read from `GET /api/v3/account`), matching Binance/Bybit/Coinbase spot; see [Position At Startup](../../operations/live-strategies.md#position-at-startup).
 
 ## Startup and Shutdown
 
@@ -64,11 +64,13 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | Dead-man switch refresh failure | Recovery |
 | Ambiguous REST outcome (`-1006`, `-1007`, transport error on unconfirmed order, or any 5xx other than `-1008`) | Recovery |
 | 23 h session age (before Based's 24 h WS limit) | Proactive rotation: refresh dead-man switch, re-sync time, open new `listenKey` WS, close & drain old WS |
-| Fill for an unknown order, fill on another symbol, liquidation/ADL (`CALCULATED` / `autoclose-*` / `adl_autoclose`), auth error (`-2014` / `-2015` / `-1022`), or unexplained position/balance mismatch | Fatal (sweeps open orders and stops) |
+| Fill for an unknown order, fill on another symbol, liquidation or ADL (Auto-Deleveraging, forced position reduction when a liquidated counterparty leaves a deficit; `CALCULATED` / `autoclose-*` / `adl_autoclose`), auth error (`-2014` / `-2015` / `-1022`), or unexplained position/balance mismatch | Fatal (sweeps open orders and stops) |
 
 - Recovery aborts in-flight REST tasks, drains untimed records, rejects queued commands, re-syncs server time, opens a fresh `listenKey` stream, sweeps open orders (`DELETE /fapi/v1/allOpenOrders`), settles orphaned in-flight modify children, polls `GET /fapi/v1/order` + paginated `GET /fapi/v1/userTrades` (waiting for `userTrades` to succeed before finalizing orders), confirms position/balance, and re-arms `countdownCancelAll`.
 
 ## Timestamps
+
+See [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) for stage definitions:
 
 - **Send (#7, #8):** `send_start_ts` and `send_done_ts` bracket the signed HTTPS REST request; locally refused or recovery-dropped requests get default timing so every action record is closed.
 - **Answer (#10) & Venue time (#11):** `answer_observed_ts` is set when the worker receives the REST reply or WS frame; `venue_ts` maps `updateTime` / `transactTime` (REST) and `T` / `E` (`ORDER_TRADE_UPDATE`).

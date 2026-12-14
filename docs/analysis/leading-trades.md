@@ -1,8 +1,26 @@
 # Handling Leading Trades
 
-The conclusion from the sampled MON data is:
+Some venues publish public trades and order-book updates on separate streams.
+On some venues, the trade stream arrives 1–500 ms *before* the next visible book
+update that removes or reduces the traded level; if downstream Signals read only
+the last published book, they briefly see stale displayed liquidity that has
+already been traded away. Conversely, on other venues the book update arrives
+*before* the trade print — so locally subtracting the trade size would
+**double-subtract** liquidity that the venue already removed.
 
-- Enable local leading-trade handling for `BINANCE`, `BITGET` (see
+This analysis measures each venue empirically to decide whether
+`MarketDataEngine` should apply public trade impact to the local `Feed` book
+before the next book update arrives (`SourceExchange::trades_lead_the_book` in
+`crates/engine/src/market_data.rs`). Enabling local leading-trade handling is
+valuable only when trades reliably lead the matching book update; when local
+trade handling changes the book, `MarketDataEngine` dispatches the trade
+callback first and then emits a synthetic book callback
+(`FeedBookUpdate::is_synthetic`, no source `update`) so book-derived Signals
+refresh immediately from the cleaned `Feed`.
+
+### Per-Venue Decisions
+
+- **Enable** local leading-trade handling for `BINANCE`, `BITGET` (see
   [Bitget](../venues/market-data/bitget.md#trades-and-book-alignment)), `BYBIT`,
   `LIGHTER`, and `OKX`, where trades often lead the next matching book
   reduction, and for `HELLOTRADE`, measured separately on BTC (see
@@ -11,7 +29,7 @@ The conclusion from the sampled MON data is:
   and perpetual (see [CDC](#cdc)), and `QFEX`, where real-time `trade` prints
   arrive 167–497 ms before the next 500 ms pulsed `level2` snapshot (see
   [QFEX](../venues/market-data/qfex.md#trades-and-book-alignment)).
-- Leave it disabled for `COINBASE`, `EXTENDED` (see
+- **Leave disabled** for `COINBASE`, `EXTENDED` (see
   [Extended](../venues/market-data/extended.md#trades-and-book-alignment)),
   `GATE` (see [Gate](../venues/market-data/gate.md#trades-and-book-alignment)),
   `HYPERLIQUID`, `KUCOIN` (see
@@ -19,28 +37,10 @@ The conclusion from the sampled MON data is:
   `POLYMARKET` (see [Polymarket](#polymarket)), `TRAVIX` (unmeasured pending live
   production volume), and `UPBIT` (see [Upbit](#upbit)), where the observed
   relationship is less consistently a clean leading-trade pattern (or the book
-  already leads trades).
-- It is not needed for order-by-order venues such as `KURU1` and `PERPL`, where
-  normalized order events already carry the book-state changes from the source
-  event.
-
-Some venues publish public trades and book updates on separate streams. The
-trade stream can arrive before the next visible book update that removes or
-reduces the traded level. If downstream Signals read only the last published
-book, they may briefly see stale displayed liquidity immediately after a trade.
-
-The motivation for this analysis was to decide whether `MarketDataEngine`
-should apply public trade impact to the local `Feed` book before dispatching the
-trade callback. That local correction is useful when trades reliably lead the
-corresponding book update, because it lets research, replay, signal sampling, and
-strategy logic observe a feed view closer to the tradable state.
-
-The enabled venues are listed in `SourceExchange::trades_lead_the_book`
-(`crates/engine/src/market_data.rs`). When local trade handling changes
-the book, `MarketDataEngine` dispatches the trade callback first, then emits a
-synthetic book callback so book-derived Signals refresh from the cleaned
-`Feed`. Synthetic book callbacks have `FeedBookUpdate::is_synthetic` set and no
-source `update`, and should not be treated as source book events.
+  already leads trades, risking double-subtraction).
+- **Not needed** for order-by-order venues such as `KURU1`, `KURU2`, `CRYSTAL`,
+  and `PERPL`, where normalized order events already carry the book-state
+  changes from the source event.
 
 ## Observed Trade And Book Timing
 
@@ -213,8 +213,9 @@ book update in the same timestamped packet or within a few milliseconds.
 HelloTrade has no MON market, so it was measured on BTC, over every live trade
 priced at the best bid or offer it printed against, matched to the level in the
 next book image. HelloTrade sends a book image about every 100 ms and
-trades without an aggressor side; the side here is the recorder's
-(`infer_side`), which a trade at the touch takes from the touch.
+trades without an aggressor side (who crossed the spread to remove resting
+liquidity); the side here is the recorder's (`infer_side`), which a trade at
+the touch (best bid or ask) takes from the side it traded against.
 
 | Sample | Trade leads exact/batch | Partial next decrease | Already zero before trade | p10 ms | p50 ms | p90 ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -241,14 +242,15 @@ No trade on any of the three came after the change that showed it, and none
 hit a level the book had already emptied. The change followed within 3.4 ms on
 USDC/USD, 22.2 ms on BTC/USD and 6.0 ms on ETH/USD, and Kraken stamps the
 trade and the change with the same timestamp. So Kraken is enabled with the
-leading-trade venues, and the simulator's level queue gives it no book lead.
+leading-trade venues, and the simulator's level queue gives it no book lead
+(see [Level Venues](../concepts/simulator-fill-model/level-venues.md#trades-and-the-levels-they-took)).
 
 BTC/USD's partial column is the one number that does not look like the others.
-It is the cost of measuring a busy level: a join or cancel landing between the
-trade and the change leaves the next decrease inexact, so the match is noisier
-there, not the ordering. What would argue against enabling the venue is a
-trade arriving after its change, or against a level already emptied, and
-neither happened once in the three samples.
+It is the cost of measuring a busy level: a new resting order (join) or cancel
+landing between the trade and the change leaves the next decrease inexact, so
+the match is noisier there, not the ordering. What would argue against enabling
+the venue is a trade arriving after its change, or against a level already
+emptied, and neither happened once in the three samples.
 
 ### CDC
 
@@ -321,6 +323,9 @@ Because over 20% of trades arrive after the 10 ms BBO update has already
 removed or shrunk the level, enabling local leading-trade subtraction on the
 live Engine would double-subtract those fills. `SourceExchange::trades_lead_the_book`
 is therefore `false` for `EXTENDED`, and the simulator uses `book_lead_ns = 5 ms`
+(a window telling the level-queue simulator not to double-count a trade whose
+book drop already arrived; see
+[Level Venues](../concepts/simulator-fill-model/level-venues.md#trades-and-the-levels-they-took))
 to cover the observed 3.2 ms book lead without double-counting trades.
 
 ### Polymarket

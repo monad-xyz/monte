@@ -131,12 +131,34 @@ const config = withMermaid({
     "(.*)/README.md": "(.*)/index.md",
   },
   transformPageData(pageData, ctx) {
-    if (pageData.frontmatter?.description) {
+    const sourcePath = path.join(ctx.siteConfig.srcDir, pageData.filePath);
+    if (!fs.existsSync(sourcePath)) {
       return;
     }
-    const sourcePath = path.join(ctx.siteConfig.srcDir, pageData.filePath);
-    if (fs.existsSync(sourcePath)) {
-      const markdown = fs.readFileSync(sourcePath, "utf8");
+    const markdown = fs.readFileSync(sourcePath, "utf8");
+
+    if (pageData.frontmatter?.aside == null) {
+      let inFence = false;
+      let hasOutlineHeading = false;
+      for (const line of markdown.split(/\r?\n/)) {
+        if (/^\s*(?:```|~~~)/.test(line)) {
+          inFence = !inFence;
+          continue;
+        }
+        if (!inFence && /^##\s+\S/.test(line)) {
+          hasOutlineHeading = true;
+          break;
+        }
+      }
+      if (!hasOutlineHeading) {
+        pageData.frontmatter = {
+          ...pageData.frontmatter,
+          aside: false,
+        };
+      }
+    }
+
+    if (!pageData.frontmatter?.description) {
       pageData.description = extractPageDescription(
         markdown,
         DEFAULT_SITE_DESCRIPTION
@@ -368,7 +390,7 @@ const config = withMermaid({
       },
       {
         text: "Recipes",
-        collapsed: false,
+        collapsed: true,
         items: [
           { text: "All Recipes", link: "/recipes/" },
           {
@@ -389,27 +411,27 @@ const config = withMermaid({
               { text: "Kuru (KURU2)", link: "/venues/market-data/kuru2" },
               { text: "HelloTrade", link: "/venues/market-data/hellotrade" },
               { text: "Crystal", link: "/venues/market-data/crystal" },
-              { text: "QFEX", link: "/venues/market-data/qfex" },
-              { text: "Travix", link: "/venues/market-data/travix" },
-              { text: "Uniswap v3 (UNIV3)", link: "/venues/market-data/univ3" },
-              { text: "Uniswap v4 (UNIV4)", link: "/venues/market-data/univ4" },
-              { text: "Slipstream (SLIPSTREAM)", link: "/venues/market-data/slipstream" },
+              { text: "Aero Slipstream (SLIPSTREAM)", link: "/venues/market-data/slipstream" },
               { text: "Aftermath Perps (AFPERPS)", link: "/venues/market-data/aftermath-perps" },
-              { text: "Extended", link: "/venues/market-data/extended" },
-              { text: "Hyperliquid", link: "/venues/market-data/hyperliquid" },
-              { text: "Lighter", link: "/venues/market-data/lighter" },
               { text: "ATLAS", link: "/venues/market-data/atlas" },
               { text: "Based (Atlas)", link: "/venues/market-data/based" },
               { text: "Binance", link: "/venues/market-data/binance" },
               { text: "Bitget", link: "/venues/market-data/bitget" },
               { text: "Bybit", link: "/venues/market-data/bybit" },
-              { text: "Crypto.com (CDC)", link: "/venues/market-data/cdc" },
               { text: "Coinbase", link: "/venues/market-data/coinbase" },
+              { text: "Crypto.com (CDC)", link: "/venues/market-data/cdc" },
+              { text: "Extended", link: "/venues/market-data/extended" },
               { text: "Gate", link: "/venues/market-data/gate" },
+              { text: "Hyperliquid", link: "/venues/market-data/hyperliquid" },
               { text: "Kraken", link: "/venues/market-data/kraken" },
               { text: "KuCoin", link: "/venues/market-data/kucoin" },
+              { text: "Lighter", link: "/venues/market-data/lighter" },
               { text: "OKX", link: "/venues/market-data/okx" },
               { text: "Polymarket", link: "/venues/market-data/polymarket" },
+              { text: "QFEX", link: "/venues/market-data/qfex" },
+              { text: "Travix", link: "/venues/market-data/travix" },
+              { text: "Uniswap v3 (UNIV3)", link: "/venues/market-data/univ3" },
+              { text: "Uniswap v4 (UNIV4)", link: "/venues/market-data/univ4" },
               { text: "Upbit", link: "/venues/market-data/upbit" },
               { text: "NASDAQ", link: "/venues/market-data/nasdaq" },
               { text: "NYSE", link: "/venues/market-data/nyse" },
@@ -429,22 +451,22 @@ const config = withMermaid({
               { text: "Kuru (KURU2)", link: "/venues/order-entry/kuru2" },
               { text: "HelloTrade", link: "/venues/order-entry/hellotrade" },
               { text: "Crystal", link: "/venues/order-entry/crystal" },
-              { text: "QFEX", link: "/venues/order-entry/qfex" },
-              { text: "Travix", link: "/venues/order-entry/travix" },
-              { text: "Uniswap v3 (UNIV3)", link: "/venues/order-entry/univ3" },
-              { text: "Uniswap v4 (UNIV4)", link: "/venues/order-entry/univ4" },
               { text: "Aftermath Perps (AFPERPS)", link: "/venues/order-entry/aftermath-perps" },
-              { text: "Extended", link: "/venues/order-entry/extended" },
-              { text: "Hyperliquid", link: "/venues/order-entry/hyperliquid" },
-              { text: "Lighter", link: "/venues/order-entry/lighter" },
               { text: "ATLAS", link: "/venues/order-entry/atlas" },
               { text: "Based (Atlas)", link: "/venues/order-entry/based" },
               { text: "Binance", link: "/venues/order-entry/binance" },
               { text: "Bybit", link: "/venues/order-entry/bybit" },
               { text: "Coinbase", link: "/venues/order-entry/coinbase" },
+              { text: "Extended", link: "/venues/order-entry/extended" },
+              { text: "Hyperliquid", link: "/venues/order-entry/hyperliquid" },
               { text: "Kraken", link: "/venues/order-entry/kraken" },
+              { text: "Lighter", link: "/venues/order-entry/lighter" },
               { text: "OKX", link: "/venues/order-entry/okx" },
               { text: "Polymarket", link: "/venues/order-entry/polymarket" },
+              { text: "QFEX", link: "/venues/order-entry/qfex" },
+              { text: "Travix", link: "/venues/order-entry/travix" },
+              { text: "Uniswap v3 (UNIV3)", link: "/venues/order-entry/univ3" },
+              { text: "Uniswap v4 (UNIV4)", link: "/venues/order-entry/univ4" },
             ],
           },
         ],

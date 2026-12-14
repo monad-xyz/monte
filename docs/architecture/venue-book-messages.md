@@ -6,6 +6,15 @@ how deep each book reaches. For anyone adding a venue, changing a recorder,
 or debugging a feed. Read [Market Data](../concepts/market-data.md) first for
 the two feed models and the corrections the Engine applies.
 
+**Terms used on this page** (see also the
+[Trading & Market-Making Primer](../trading-primer.md#7-quant-jargon-cheat-sheet)):
+a **maker** rests a limit order on the book while the **aggressor (taker)**
+crosses the spread to hit it; **the touch** is the best bid and ask (BBO);
+**bps** (basis points) are `0.01%` (`1e-4`); a **CLOB** is a Central Limit
+Order Book; **MBO / MBP** are Market-By-Order (individual orders) vs.
+Market-By-Price (aggregated price levels); and OKX calls perpetual contracts
+**swaps**.
+
 ## Contents
 
 - [What a recorder's listeners receive](#what-a-recorders-listeners-receive)
@@ -43,20 +52,20 @@ message" does not mean "whole book"; see
 
 | Venue | Venue channels | Book messages | Book image sent | Book msgs/s | Trades/msg |
 | --- | --- | --- | --- | --- | --- |
-| Databento | `MBP-1` (EQUS.MINI, IEXG.TOPS), `CMBP-1` (XNAS.BASIC), `MBP-10` (XNAS.ITCH, ARCX.PILLAR, BATS.PITCH, XNYS.PILLAR, EDGX.PITCH) + `Trades`; or `MBO` (XNAS.ITCH, ARCX.PILLAR, BATS.PITCH, XNYS.PILLAR, EDGX.PITCH) | A venue snapshot of the top 1 or 10 levels every time (`MBP-1`/`CMBP-1`/`MBP-10`), or order-by-order updates with minute recorder book snapshots (`MBO`) | Every book message (`MBO`: on start and every minute) | Not measured | One |
-| Pyth Pro | `stream`, one channel (`fixed_rate@200ms` by default) | One aggregate quote per feed per tick: best bid, best ask and price, with no sizes; a tick whose price was not regenerated carries the last one forward | Every fresh quote (top of book only, at a nominal size) | 5 at `fixed_rate@200ms` | None: Pyth sends no trades |
 | HelloTrade | `orderbook` and `trades` | A venue snapshot of about 10 levels a side, every time | Every book message | About 0.2 on BTC | One |
-| Hyperliquid | `l2`, `bbo`, and `trades` (`l2Book` before 2026-12-09) | Initial 20-level venue snapshot then ~540 ms diffs, materialized by the recorder into full `L2Book` images; once seeded, each `bbo` emits compact level deltas for the top | Every `L2Book` (~540 ms; ~5.4 s before 2026-12-09) | About 4 on ETH, 2 on MON | Several |
-| Upbit | `orderbook` and `trade` | A venue snapshot of the top 30 levels a side, every time | Every book message | About 10 | One |
 | Binance | `<symbol>@depth@100ms` and `<symbol>@trade`, with a REST depth snapshot (`<symbol>@depth20@100ms` with `book_stream: partial`, and before the diff stream) | Level deltas against the REST snapshot; the recorder adds an image of its whole book every minute (the partial stream: a venue snapshot of the top 20 levels a side, every time) | On start, after a lost diff, and every minute (partial: every book message) | At most 10; about 9 on ETH perp, 3 on MON perp, measured on the partial stream | One |
 | Bybit | `orderbook.<depth>.<symbol>` at depths 1, 50, 200 and 1000, and `publicTrade.<symbol>` | Each depth: one venue snapshot, then level deltas. The recorder merges the depths into one book and records the level changes to it, plus an image of it every minute. Before 2026-10-29: `orderbook.50` alone | On start, when a depth deeper than 1 restarts, and every minute (before 2026-10-29: on subscribe only) | About 65 merged changes on BTC perp, 50 on ETH perp, 12 on MON perp | Several |
-| Gate | `spot.obu` / `futures.obu` (`ob.<PAIR>.50`) and `trades` | One 50-level venue snapshot on subscribe, then `U`/`u`-sequenced level deltas every ~20 ms; the recorder keeps the book and adds an image every minute | On subscribe and every minute | Up to 50 | Several |
-| KuCoin | UTA `obu` (`increment@10ms`) and `trade` | One 500-level venue snapshot on subscribe, then `O`/`C`-sequenced level updates every 10 ms; the recorder keeps the book and adds an image every minute | On subscribe and every minute | Up to 500 | Several |
-| Kraken | `book` at depth 1000 and `trade` | One venue snapshot of the book at that depth, then level changes, one or two levels a message. Every book message carries a CRC32 of the top ten levels a side; the recorder verifies its book against it and adds an image of that book every minute | On subscribe and every minute | About 123 on BTC, 112 on ETH, 4 on USDC | Several on BTC, where a third of the messages carry more than one, up to 17; usually one on ETH and USDC |
-| Polymarket | CLOB `market` channel (`book`, `price_change`, `last_trade_price`) | Full venue `book` snapshot on subscribe and after trade matches, plus absolute level changes (`price_change`) verified against reported `best_bid`/`best_ask` (coalescing same-timestamp multi-frame sweeps); the recorder adds an image of its book every minute | On subscribe, after matches, and every minute | About 400–660 on active 5m crypto markets | One |
 | Coinbase | `level2` and `heartbeats` (Advanced Trade), `matches` and `heartbeat` (Exchange; legacy `market_trades`) | One venue snapshot of the whole book, then level deltas. The venue guarantees delivery of book updates | On subscribe only | About 15 on ETH, 4 on MON | One (legacy `market_trades`: several, batched on a short interval) |
+| Gate | `spot.obu` / `futures.obu` (`ob.<PAIR>.50`) and `trades` | One 50-level venue snapshot on subscribe, then `U`/`u`-sequenced level deltas every ~20 ms; the recorder keeps the book and adds an image every minute | On subscribe and every minute | Up to 50 | Several |
+| Hyperliquid | `l2`, `bbo`, and `trades` (`l2Book` before 2026-12-09) | Initial 20-level venue snapshot then ~540 ms diffs, materialized by the recorder into full `L2Book` images; once seeded, each `bbo` emits compact level deltas for the top | Every `L2Book` (~540 ms; ~5.4 s before 2026-12-09) | About 4 on ETH, 2 on MON | Several |
+| Kraken | `book` at depth 1000 and `trade` | One venue snapshot of the book at that depth, then level changes, one or two levels a message. Every book message carries a CRC32 of the top ten levels a side; the recorder verifies its book against it and adds an image of that book every minute | On subscribe and every minute | About 123 on BTC, 112 on ETH, 4 on USDC | Several on BTC, where a third of the messages carry more than one, up to 17; usually one on ETH and USDC |
+| KuCoin | UTA `obu` (`increment@10ms`) and `trade` | One 500-level venue snapshot on subscribe, then `O`/`C`-sequenced level updates every 10 ms; the recorder keeps the book and adds an image every minute | On subscribe and every minute | Up to 500 | Several |
 | Lighter | `order_book/{market_index}` and `trade/{market_index}` | One venue snapshot of the book, not capped by the subscription, then level deltas | On subscribe only | About 15 on ETH, 1 on MON | Several, with liquidations in the same message |
 | OKX | `books`, `bbo-tbt`, and `trades` (or VIP `books50-l2-tbt` / `books-l2-tbt` + `trades`) | One venue snapshot of 400 levels a side, then 100 ms level deltas with 10 ms `bbo-tbt` arbitrated over the touch (or 10 ms incremental depth on VIP channels), verified by `prevSeqId`. Before 2026-07-04 the recorder used `books5`: a venue snapshot of 5 levels a side every time | On subscribe and after a `prevSeqId` gap resubscribe | About 10 on ETH swap, 3 on MON swap (pre-`bbo-tbt`) | Several |
+| Polymarket | CLOB `market` channel (`book`, `price_change`, `last_trade_price`) | Full venue `book` snapshot on subscribe and after trade matches, plus absolute level changes (`price_change`) verified against reported `best_bid`/`best_ask` (coalescing same-timestamp multi-frame sweeps); the recorder adds an image of its book every minute | On subscribe, after matches, and every minute | About 400–660 on active 5m crypto markets | One |
+| Upbit | `orderbook` and `trade` | A venue snapshot of the top 30 levels a side, every time | Every book message | About 10 | One |
+| Databento | `MBP-1` (EQUS.MINI, IEXG.TOPS), `CMBP-1` (XNAS.BASIC), `MBP-10` (XNAS.ITCH, ARCX.PILLAR, BATS.PITCH, XNYS.PILLAR, EDGX.PITCH) + `Trades`; or `MBO` (XNAS.ITCH, ARCX.PILLAR, BATS.PITCH, XNYS.PILLAR, EDGX.PITCH) | A venue snapshot of the top 1 or 10 levels every time (`MBP-1`/`CMBP-1`/`MBP-10`), or order-by-order updates with minute recorder book snapshots (`MBO`) | Every book message (`MBO`: on start and every minute) | Not measured | One |
+| Pyth Pro | `stream`, one channel (`fixed_rate@200ms` by default) | One aggregate quote per feed per tick: best bid, best ask and price, with no sizes; a tick whose price was not regenerated carries the last one forward | Every fresh quote (top of book only, at a nominal size) | 5 at `fixed_rate@200ms` | None: Pyth sends no trades |
 
 Rates are from 2026-10-24 recordings, except Bybit's (its merged recorder on
 2026-10-29) and Kraken's (2026-11-11). A recorder restart also
@@ -68,15 +77,22 @@ resubscribes, which brings a new venue snapshot; see
 Details the table has no room for:
 
 - Coinbase's trade `side` is the maker side, not the aggressor's; replay
-  inverts it (`coinbase::TRADE_SIDE`).
+  inverts it (`coinbase::TRADE_SIDE`). Getting this right matters because
+  trade-flow Signals rely on aggressor direction to measure whether buyers or
+  sellers are pushing the market; flipping maker and aggressor inverts every
+  such Signal.
 - Kraken documents a trade's price as the average price of the trade, and one
   message may batch trades from different taker orders. The recorder archives
   one row per trade, keyed by Kraken's trade id.
-- Not every trade a venue sends printed on its order book. Binance's USD-M
-  trade stream sends about 8 trades a minute per symbol with trade type
-  `X: NA` and zero price and size; Lighter sends deleveraging records at a
-  zero price. Recorders archive every trade; the normalizer drops the ones
-  that did not print, so replay and the live stream agree. Two rules:
+- Not every trade a venue sends printed on its order book. Liquidation
+  backstops (`INSURANCE_FUND`) and auto-deleveraging (`ADL` / deleveraging)
+  are venue-forced position closures matched off-book rather than market-taker
+  orders consuming resting liquidity, so feeding them into Signals or book
+  updates distorts price and flow estimates. Binance's USD-M trade stream sends
+  about 8 trades a minute per symbol with trade type `X: NA` and zero price and
+  size; Lighter sends deleveraging records at a zero price. Recorders archive
+  every trade; the normalizer drops the ones that did not print, so replay and
+  the live stream agree. Two rules:
   - Any trade without a positive price and size, on every level venue
     (`level_events::is_print`), since a signal would take its price as real.
   - A Binance trade whose archived `tradeType` is not `MARKET`
@@ -113,17 +129,19 @@ starts, when a market joins, and on every UTC minute:
 
 | Venue | Chain events decoded | Book messages |
 | --- | --- | --- |
+| KURU2 | `BookUpdatesPacked`, `TradesPacked`, and `PassiveBandUpdated` logs | Order updates for orders placed and removed, maker fills as combined trade and order updates, and each passive liquidity band (KURU2's built-in on-chain AMM liquidity range alongside the order book) as a bid at its low price and an ask a fixed spread above it. The contract has no per-order book view, so with no archived book snapshot to resume from, the recorder rebuilds the book from the market's deployment |
 | Crystal | `OrdersUpdated` and `Fill` logs | Order updates for place, cancel, and decrease, and a combined trade and order update for each `Fill`; the aggregate `Trade` log is dropped. With no archived book snapshot to resume from, the recorder builds its book by walking the chain's FIFO order lists |
-| KURU2 | `BookUpdatesPacked`, `TradesPacked`, and `PassiveBandUpdated` logs | Order updates for orders placed and removed, maker fills as combined trade and order updates, and each passive liquidity band as a bid at its low price and an ask a fixed spread above it. The contract has no per-order book view, so with no archived book snapshot to resume from, the recorder rebuilds the book from the market's deployment |
 | Perpl | Order lifecycle events | Order updates for placement, change, cancellation, authority cancel, and expiry, plus maker fills as combined trade and order updates. `OrderExpired` comes from the venue, unlike the inferred [stale-order removal](../concepts/market-data.md#removing-stale-orders-in-order-by-order-sources) |
 
-SLIPSTREAM, UNIV3, and UNIV4 are on chain but have no orders: their recorders draw a book
-of one level per tick from each pool's liquidity, and send level batches
-instead of order updates, each level carrying the curve range it covers. Each
-`Swap` is a public trade followed by a level batch of the levels it moved;
-liquidity changes (and v4's protocol fee changes) are level batches. The
-minute snapshot is the drawn book, 501 levels a side, as a recorder book
-snapshot. See [Uniswap v4 market data](../venues/market-data/univ4.md) and
+SLIPSTREAM, UNIV3, and UNIV4 are on chain but have no orders: as
+concentrated-liquidity AMMs, they hold continuous liquidity curves across
+discrete price ranges ("ticks") rather than individual limit orders. Their
+recorders draw a book of one level per tick from each pool's liquidity, and
+send level batches instead of order updates, each level carrying the curve
+range it covers. Each `Swap` is a public trade followed by a level batch of the
+levels it moved; liquidity changes (and v4's protocol fee changes) are level
+batches. The minute snapshot is the drawn book, 501 levels a side, as a
+recorder book snapshot. See [Uniswap v4 market data](../venues/market-data/univ4.md) and
 [Slipstream market data](../venues/market-data/slipstream.md).
 
 ## How far a book reaches

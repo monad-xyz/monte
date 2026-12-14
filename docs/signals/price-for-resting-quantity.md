@@ -1,7 +1,16 @@
 # PriceForRestingQuantity
 
 Depth-aware book price inferred by summing resting quantity across the inside
-levels of one side and walking the opposite side's depth for that quantity.
+levels (the top/best levels closest to the midpoint) of one side and walking
+the opposite side's depth for that quantity.
+
+Walking the **opposite** side for the resting quantity generalizes
+[`Microprice`](microprice.md) across multiple book levels. When resting bid
+depth is heavy and the ask side is thin, walking the asks for that large bid
+quantity penetrates deeper up the ask ladder and pulls `mean` upward; when asks
+outweigh bids, the reverse pulls `mean` downward. Because the walk size comes
+from the book itself, it adapts automatically to changing liquidity regimes
+without hardcoding a fixed clip size.
 
 - **Feed subscription:** book updates for `instrument`
 - **Impulse:** no
@@ -20,17 +29,20 @@ levels of one side and walking the opposite side's depth for that quantity.
 
 - Starts invalid until the first book update for `instrument`.
 - **`metric`:**
-  - `ask`: sums quantity resting on the inside `levels` bids, optionally caps
-    that quantity at `max_size`, then walks ask depth and emits the average
+  - `ask`: sums quantity resting on the inside (best) `levels` bids, optionally
+    caps that quantity at `max_size`, then walks ask depth and emits the average
     fill price to buy that quantity.
-  - `bid`: performs the symmetric calculation from the inside `levels` asks
-    into bid depth.
+  - `bid`: performs the symmetric calculation from the inside (best) `levels`
+    asks into bid depth.
   - `mean`: emits the average of the `bid` and `ask` prices.
 - **Depth cap (`max_depth_bps`):**
-  - Measured from the quantity-weighted average price of the inside `levels` on
-    the **resting** side (unlike [`PriceForSize`](price-for-size.md) and
-    [`PriceForNotional`](price-for-notional.md), which measure from the best
-    price on the side being consumed).
+  - Measured from the quantity-weighted average price (VWAP) of the inside
+    `levels` on the **resting** side (unlike [`PriceForSize`](price-for-size.md)
+    and [`PriceForNotional`](price-for-notional.md), which measure from the best
+    price on the side being consumed). Anchoring to the resting side's VWAP
+    bounds the walk relative to where the driving liquidity actually sits, so a
+    wide spread or empty top level on the opposite side cannot shift the cap
+    arbitrarily far away.
   - If the opposite-side walk reaches a price beyond `max_depth_bps`, or runs
     out of displayed levels, any remaining quantity is filled at the capped
     price.

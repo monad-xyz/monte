@@ -1,6 +1,6 @@
 # Databento Blended Markets (`EQUS.MINI`)
 
-Databento's blended US equities feed (`EQUS.MINI`), recorded under venue ID `DB` (`MBP-1` top-of-book plus `Trades`). For single-exchange feeds recorded via Databento, see [NASDAQ](nasdaq.md) (`XNAS.BASIC`, `XNAS.ITCH`), [NYSE](nyse.md) (`XNYS.PILLAR`), [NYSE Arca](arca.md) (`ARCX.PILLAR`), [Cboe BZX (BATS)](bats.md) (`BATS.PITCH`), [Cboe EDGX](edgx.md) (`EDGX.PITCH`), and [IEX](iex.md) (`IEXG.TOPS`).
+Databento's blended US equities feed (`EQUS.MINI`), recorded under venue ID `DB` (Market-by-Price top-of-book `MBP-1` plus `Trades`). Because US equities trade across roughly 16 separate lit venues rather than a single order book, `EQUS.MINI` blends top-of-book quotes and prints across a subset of smaller licensed venues into one feed. It excludes Nasdaq and NYSE, so it is a partial composite rather than the full National Best Bid and Offer (NBBO / SIP) — for major single-venue books recorded via Databento, see [NASDAQ](nasdaq.md) (`XNAS.BASIC`, `XNAS.ITCH`), [NYSE](nyse.md) (`XNYS.PILLAR`), [NYSE Arca](arca.md) (`ARCX.PILLAR`), [Cboe BZX (BATS)](bats.md) (`BATS.PITCH`), [Cboe EDGX](edgx.md) (`EDGX.PITCH`), and [IEX](iex.md) (`IEXG.TOPS`).
 
 | | |
 | --- | --- |
@@ -19,7 +19,7 @@ Databento's blended US equities feed (`EQUS.MINI`), recorded under venue ID `DB`
 ::: warning Watch out
 - **Not simulatable for execution:** `DB.*` instruments drive signals in signal sampling and simulation, but `QueueModel::for_instrument` returns none, so the simulator refuses orders placed on Databento blended instruments.
 - **Replay clock is Databento's gateway (`ts_recv`), not our host:** unlike every other WebSocket venue (which replays on local recorder receive time), `tsRecvNs` reflects arrival at Databento's gateway. Live runs still use the strategy's local receive time.
-- **Unknown trade sides (`N`) are inferred:** some equity prints arrive with side `N`; raw `N` is archived, and live/replay infer buy/sell from the current BBO and then the tick rule.
+- **Unknown trade sides (`N`) are inferred:** some equity prints (such as hidden midpoint fills or unattributed reports) arrive with aggressor side `N`; raw `N` is archived, and live/replay infer buy/sell from the current BBO and fall back to the tick rule (comparing the print price to the previous trade).
 - **No session starts Sunday `09:30`–Monday `06:00 UTC`:** Databento's gateway maps no `EQUS.MINI` symbol around its Sunday `10:30 UTC` restart, so the recorder waits until Monday `06:00 UTC` before connecting.
 :::
 
@@ -27,17 +27,17 @@ Databento's blended US equities feed (`EQUS.MINI`), recorded under venue ID `DB`
 
 ### Instruments
 
-Each `(dataset, schema)` subscription is its own namespace, so `EQUS.MINI` instruments (`DB.EQUSM.*`) stay separate from single-exchange subscriptions (`XNAS.DBCMBP1.*`, `XNAS.DBMBP10.*`, `XNAS.DBMBO.*`, `ARCX.DBMBP10.*`, `ARCX.DBMBO.*`, `BATS.DBMBP10.*`, `BATS.DBMBO.*`, `XNYS.DBMBP10.*`, `XNYS.DBMBO.*`, `IEXG.DBMBP1.*`, `EDGX.DBMBP10.*`, `EDGX.DBMBO.*`):
+Each `(dataset, schema)` subscription is its own namespace, so `EQUS.MINI` instruments (`DB.EQUSM.*`) stay separate from single-venue subscriptions (`XNAS.DBCMBP1.*`, `XNAS.DBMBP10.*`, `XNAS.DBMBO.*`, `ARCX.DBMBP10.*`, `ARCX.DBMBO.*`, `BATS.DBMBP10.*`, `BATS.DBMBO.*`, `XNYS.DBMBP10.*`, `XNYS.DBMBO.*`, `IEXG.DBMBP1.*`, `EDGX.DBMBP10.*`, `EDGX.DBMBO.*`):
 
 | Dataset | Schema (`DATABENTO_SCHEMA`) | Namespace | Book | Trades |
 | --- | --- | --- | --- | --- |
-| `EQUS.MINI` | `mbp-1` *(default)* | `EQUSM` | Top of book (`MBP-1`), composite of the smaller venues licensed for it; not Nasdaq or NYSE | Its venues' prints, anonymized |
+| `EQUS.MINI` | `mbp-1` *(default)* | `EQUSM` | Market-by-Price top level (`MBP-1`, best bid/ask), composite of the smaller venues licensed for it; not Nasdaq or NYSE | Its venues' prints, anonymized |
 
 Other DBN schemas (`OHLCV`, `TBBO`, `BBO`, `Imbalance`, `Statistics`, `Status`) are not recorded.
 
 - **Native ID:** `raw_symbol`, trimmed and uppercase (e.g. `{"raw_symbol": "SPY"}`).
 - **Instrument ID:** `DB.<namespace>.<symbol>`, keeping only letters and digits in `<symbol>` (`BRK.B` in `EQUS.MINI` → `DB.EQUSM.BRKB`). Split on the first dot only (`EQUSM.BRKB`). Defined in `crates/venues/src/databento.rs`.
-- **US equities only:** `DATASETS` (`crates/venues/src/databento.rs`) is restricted to US equity datasets whose sizes are shares (base units); futures and options datasets (e.g. `GLBX.MDP3`) are contract-sized and refused until multipliers are wired in.
+- **US equities only:** `DATASETS` (`crates/venues/src/databento.rs`) is restricted to US equity datasets whose sizes are shares (base units); futures and options datasets (e.g. `GLBX.MDP3`) are contract-sized (each contract represents a fixed bundle of underlying units — such as 100 shares or a dollar multiple of an index — rather than 1 unit) and refused until multipliers are wired in.
 - **No pre-start symbol lookup:** Databento's only symbol lookup is its keyed historical API, so the live recorder exits with an error if the gateway rejects a symbol or fails to send a symbol mapping for every configured symbol within 60 s. A backfill's historical requests refuse an unknown symbol themselves.
 - **Market definitions:** each segment header embeds instrument, raw symbol, dataset, kind, base, and quote under `market_definition`; see [Market Definitions](../../architecture/market-definitions.md).
 - **Renamed:** Databento markets were first recorded as `DATABENTO.<symbol>`, all from `EQUS.MINI`. Unlike Kuru's rename, the archive was rewritten to the new names, so nothing persisted keeps the old one.
@@ -51,7 +51,7 @@ Other DBN schemas (`OHLCV`, `TBBO`, `BBO`, `Imbalance`, `Statistics`, `Status`) 
 
 - **One trade per message:** from `Trades`.
 - **Publishers:** `EQUS.MINI` carries prints from every publisher in its dataset (`trade_publishers` is empty in `crates/venues/src/databento.rs`).
-- **Side inference:** prints with side `N` are archived raw; live and replay infer `Buy`/`Sell` from the current BBO, falling back to the tick rule. Prints without positive price and size are dropped (`level_events::is_print`); see [Trades](../../architecture/venue-book-messages.md#trades).
+- **Side inference:** prints with side `N` (unattributed or hidden executions) are archived raw; live and replay infer `Buy`/`Sell` from the current BBO, falling back to the tick rule (whether the print price moved up or down from the prior trade). Prints without positive price and size are dropped (`level_events::is_print`); see [Trades](../../architecture/venue-book-messages.md#trades).
 - **Simulation:** no queue model or trading adapter is wired in (`EQUS.MINI` sends only the best level and `QueueModel::for_instrument` returns none); see [Enabling another venue](../../concepts/simulator-fill-model/level-venue-measurements.md#enabling-another-venue).
 
 ### Clock and latency

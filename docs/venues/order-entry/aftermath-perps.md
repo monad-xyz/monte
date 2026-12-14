@@ -1,31 +1,39 @@
 # Aftermath Perps Order Entry
 
-Aftermath Perpetuals is an on-chain order-by-order perpetuals DEX on Sui.
-Order entry builds and signs native Sui Programmable Transaction Blocks (PTBs)
-directly against the `clearing_house` Move package (v2), pays gas from the
-sender's SUI address balance (`AddressBalanceGas`), supports **Post-Only GTC,
-Standard GTC, IOC, and FOK** live (with Market orders also exposed in `calls.rs`
-but refused by live config validation) and **both wallet roles and key schemes**
-(`ADMIN` owner and `ASSISTANT` agent `AuthorityCap` wallets; classical Ed25519,
-post-quantum ML-DSA-65, 2-of-2 Hybrid Ed25519+ML-DSA-65 multisig, and Sui
-Address Alias), and runs on its own `aftermath-perps-oe` worker thread
-(`WorkerVenue`).
+Live trading on Aftermath Perpetuals — an on-chain order-by-order perpetuals DEX on Sui — by building and signing native Sui Programmable Transaction Blocks (PTBs) directly against the `clearing_house` Move package (v2) on a dedicated `aftermath-perps-oe` worker (`WorkerVenue`).
 
-> **Low-latency streaming ready (API coming soon):** Passive maker fills and
-> live market data currently run over finalized Sui gRPC v2 checkpoints
-> (~225 ms Mysticeti cadence, `feed_mode: "finalized"`). Pre-checkpoint
-> executed-finality streaming (`feed_mode: "executed"` + `stream_url` via
-> `AftermathExecutedFeed`) is wired end-to-end and ready to activate once
-> Aftermath releases its streaming API; selecting `executed` before release
-> fails fast with `FeedError::NotYetAvailable` rather than silently falling
-> back.
+| | |
+| --- | --- |
+| **Products & IDs** | Sui perpetuals (`AFPERPS.BTCUSDCP`, `market_id`) |
+| **Transport** | Native Sui Move PTBs over gRPC v2 (`aftermath-perps-oe` worker) + GraphQL startup object resolution |
+| **Auth & gas** | `STRATEGY_PRIVATE_KEY` (Ed25519, ML-DSA-65, 2-of-2 Hybrid, or Sui Address Alias) + `AuthorityCap` (`ADMIN` or `ASSISTANT`) · SUI `AddressBalanceGas` (`max_gas_budget_mist` default `25_000_000` MIST, `1 MIST = 10^-9 SUI`) |
+| **Order types** | Post-Only GTC, Standard GTC, IOC, and FOK (`post_only` not required; Market refused by live config validation) |
+| **Client order IDs** | No for cancels (`client_order_ids: false`; `u64` client ID echoed in `PostedOrder`, but cancels require venue `u128` order ID after ack) |
+| **Native modify** | Atomic PTB (`cancel_orders` + `place_limit_order`; refused replace reverts and keeps parent; not pipelined) |
+| **Fills** | Taker: same-tx events (`FilledMakerOrders` + `FilledTakerOrder`) · Maker: finalized Sui `CheckpointFeed` (~225 ms cadence; pre-checkpoint streaming `feed_mode: "executed"` wired and coming soon) |
+| **Fees** | Reported per fill (`fills_report_fees: true`; default `-0.5` bps maker rebate / `4.5` bps taker; priority gas triggers `priority_taker_fee`, e.g. `10` bps) |
+| **Position & margin** | Shared `Account<USDC>` with per-market `Position`; starting position from `/api/perpetuals/accounts/positions` |
+| **Startup** | Verifies package/market state, initializes missing `Position`, sets optional `leverage`, cancels own market (other market stops startup) |
+| **Shutdown** | Batched `try_cancel_orders` by `u128` order ID (`shutdown_grace_secs`: `10` s) |
+| **Dead-man switch** | None — rely on mandatory finite `order_ttl_ms` + strategy kill switch |
+| **Reconnect & recovery** | Reconciles ambiguous submits by tx digest before reusing gas budget or mutating order state; fatal error runs `try_cancel_orders` sweep |
+| **Market data** | [Aftermath Perps Market Data](../market-data/aftermath-perps.md) |
+
+::: warning Watch out
+- **~225 ms maker-fill lag on finalized checkpoints:** passive maker fills currently arrive over finalized Sui gRPC v2 checkpoints (~225 ms Mysticeti cadence, `feed_mode: "finalized"`). Pre-checkpoint executed-finality streaming (`feed_mode: "executed"` + `stream_url` via `AftermathExecutedFeed`) is wired end-to-end but fails fast with `FeedError::NotYetAvailable` until Aftermath releases its streaming API.
+- **Keep `gas_price_mist` at `epoch_RGP` (RGP toxicity filter):** paying gas above the epoch reference gas price signals priority latency-arbitrage ("toxic") flow, so Aftermath charges a punitive `priority_taker_fee` (10 bps on BTCUSD) on taking fills or aborts with `market` code `1004` if priority taking is disabled. Leave `gas_price_mist` unset to track `epoch_RGP` automatically.
+- **No dead-man switch — pin `order_ttl_ms`:** Aftermath has no on-chain dead-man switch, so every order carries an explicit `order_ttl_ms` expiry bounding how long resting quotes can outlive a crashed process.
+- **No pre-ack cancels:** on-chain `cancel_orders` and `try_cancel_orders` accept only the venue's `u128` order ID (`client_order_ids: false`), so an order cannot be cancelled until its placement lands and emits `PostedOrder`.
+- **Use an `ASSISTANT` cap on trading servers:** both owner (`ADMIN`) and agent (`ASSISTANT`) `AuthorityCap` wallets work out of the box, but `withdraw_collateral` and cap administration require `ADMIN` — delegate an `ASSISTANT` cap and pin `capability_role: "assistant"` in production.
+:::
+
+Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.md) · Comparison: [Order Entry](README.md#comparison).
 
 Code: `crates/venues/src/sui/exec/` (`monte_venues::sui::exec`: PTB building,
 Ed25519 + ML-DSA-65 signing, `AddressBalanceGas`, `GasCoinPool`, transaction
 simulation, and the compile-time `SubmitPermit` gate) and
 `crates/venues/src/aftermath_perps/order_entry/` (the venue adapter and
-`aftermath-perps-oe` worker). Market data is separate:
-[Aftermath Perps market data](../market-data/aftermath-perps.md).
+`aftermath-perps-oe` worker).
 
 ## Contents
 
@@ -35,8 +43,8 @@ simulation, and the compile-time `SubmitPermit` gate) and
 - [Startup and Shutdown](#startup-and-shutdown)
 - [Failures and Recovery](#failures-and-recovery)
 - [Execution Best Practices on Sui and Aftermath](#execution-best-practices-on-sui-and-aftermath)
+- [Timestamps](#timestamps)
 - [Configuration](#configuration)
-- [Proof by Transaction Simulation](#proof-by-transaction-simulation)
 - [Implementation Notes](#implementation-notes)
 
 ## Orders
@@ -73,11 +81,11 @@ The low-level PTB builder (`calls.rs`) also exposes:
 
 ### Order types, grid, IDs, and expiration
 
-- **All five order types:**
-  - **Post-Only GTC** (`VenueOrderType::PostOnly`, code `2`): `OrderType::Limit` + `post_only: true`.
-  - **Standard GTC** (`VenueOrderType::Standard`, code `0`): `OrderType::Limit` + `post_only: false` (crosses what is available and rests the remainder).
-  - **Immediate-or-Cancel (IOC)** (`VenueOrderType::ImmediateOrCancel`, code `3`): `OrderType::Ioc` with default `ioc_order_type: "ioc"`.
-  - **Fill-or-Kill (FOK)** (`VenueOrderType::FillOrKill`, code `1`): `OrderType::Ioc` with `ioc_order_type: "fok"` (fills in full at or better than the limit price or aborts with code 46).
+- **All five order types** (see the [Trading Primer](../../trading-primer.md#7-quant-jargon-cheat-sheet) for maker/taker and TIF definitions):
+  - **Post-Only GTC** (`VenueOrderType::PostOnly`, code `2`): `OrderType::Limit` + `post_only: true` (Good-Til-Cancelled maker order; aborts rather than crossing the book).
+  - **Standard GTC** (`VenueOrderType::Standard`, code `0`): `OrderType::Limit` + `post_only: false` (crosses what is available immediately and rests any remainder on the book).
+  - **Immediate-or-Cancel (IOC)** (`VenueOrderType::ImmediateOrCancel`, code `3`): `OrderType::Ioc` with default `ioc_order_type: "ioc"` (fills what it can immediately at or better than the limit price and expires any remainder).
+  - **Fill-or-Kill (FOK)** (`VenueOrderType::FillOrKill`, code `1`): `OrderType::Ioc` with `ioc_order_type: "fok"` (all-or-nothing: fills in full at or better than the limit price or aborts with code 46).
   - **Market** (`clearing_house::place_market_order`): built by `calls.rs`, but
     config validation refuses `ioc_order_type: "market"`. A market order
     carries no limit price, so nothing bounds its fills, while the order
@@ -128,13 +136,14 @@ startup against live chain state.
   subsequent finalized Sui checkpoints read by the worker's `CheckpointFeed`
   subscription (`decode_checkpoint_maker_events`). Low-latency pre-checkpoint
   streaming (`AftermathExecutedFeed`) is **coming soon**.
-- **Fee schedule:** Default fees in `crates/venues/src/fees.rs` are **-0.5 bps
-  maker (rebate)** and **4.5 bps taker** (verified against live mainnet
-  `ClearingHouse.market_params.fees_params`). Submitting with a gas price
-  strictly above the epoch reference gas price (RGP) flags the session as
-  priority and charges the market's `priority_taker_fee` (10 bps on BTCUSD) on
-  taking fills, or aborts with `market` code 1004 if the market disables
-  priority taking.
+- **Fee schedule & RGP toxicity filter:** Default fees in `crates/venues/src/fees.rs`
+  are **-0.5 bps maker (rebate)** and **4.5 bps taker** (verified against live
+  mainnet `ClearingHouse.market_params.fees_params`). Because paying gas
+  strictly above Sui's epoch reference gas price (RGP) signals informed
+  latency-arbitrage ("toxic") flow racing to snipe stale quotes, Aftermath
+  flags priority-gas sessions and charges the market's punitive
+  `priority_taker_fee` (10 bps on BTCUSD) on taking fills, or aborts with
+  `market` code 1004 if the market disables priority taking.
 - **Builder / integrator fees (v3):** Optional `builder_code`
   (`integrator_id`, `integrator_fee_bps`) attaches an `account::IntegratorInfo`
   to `start_session`, enabling third-party frontends and trading bots to
@@ -213,7 +222,7 @@ strategy kill switch.
   before reusing gas budget or changing order state.
 - **Gas lease quarantine:** A `BudgetLease` (or `GasCoinLease`) marked sent and
   dropped without a definite outcome remains reserved until reconciled.
-- **Self-matching (expire-maker STP):** A post-only order that crosses only the
+- **Self-matching (expire-maker STP — self-trade prevention):** A post-only order that crosses only the
   account's own resting order does **not** abort; the venue removes the resting
   order without emitting `CanceledOrder` and reports a zero-fill entry
   (`filled_size == 0`, `remaining_size == 0`, `canceled_size == resting_size`,
@@ -270,14 +279,15 @@ strategy kill switch.
    RGP toxicity filter (`priority_taker_fee`, 10 bps on BTCUSD, or abort
    `market` 1004 if disabled). Leave `gas_price_mist` unset (default) to track
    `epoch_RGP` dynamically across epoch rollovers; only set a higher fixed
-   `gas_price_mist` when intentionally buying SIP-45 consensus priority.
+   `gas_price_mist` when intentionally buying SIP-45 (Sui Improvement Proposal 45)
+   priority gas ordering in consensus.
 4. **Batch actions in one PTB (~24-action sweet spot):** Sui's post-v138/v139
    gas schedule charges per-object storage upfront and returns a **99.99%
    storage rebate** when orders are canceled or filled, so net gas for a cancel
    is often negative (net rebate). Size `max_gas_budget_mist` to cover peak
-   upfront storage before rebates (default `25_000_000` MIST) and pack plain
-   cancels + replaces + new quotes for a cycle into a single PTB (up to ~24
-   actions before diminishing returns).
+   upfront storage before rebates (default `25_000_000` MIST, where `1 MIST = 10^-9 SUI`)
+   and pack plain cancels + replaces + new quotes for a cycle into a single PTB
+   (up to ~24 actions before diminishing returns).
 5. **All Sui signing schemes (`SuiAccountSigner`):** Supports classical
    **Ed25519** (`suiprivkey1...`, Base64 `sui.keystore`, or raw 32-byte hex),
    post-quantum **ML-DSA-65** (`suiprivkey1...` or Base64), **2-of-2 Hybrid
@@ -286,6 +296,13 @@ strategy kill switch.
    and redacted in all `Debug` output.
 6. **Pin `order_ttl_ms`:** Always set a finite `order_ttl_ms` (e.g. `30_000` ms)
    because Aftermath has no built-in dead-man switch.
+
+## Timestamps
+
+See [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) for stage definitions:
+
+- **Send (#7, #8):** `send_start_ts` and `send_done_ts` bracket `Transport::execute` on the gRPC v2 submit; locally refused or dropped requests receive default timing via `UntimedRequests` so every action record is closed.
+- **Answer (#10):** when the worker processes the transaction execution reply (acks, rejects, and immediate taker fills) or the finalized `CheckpointFeed` maker-fill event (~225 ms Mysticeti cadence).
 
 ## Configuration
 
@@ -332,24 +349,6 @@ omitted), `call_package_override` + `package_version_override`, `feed_mode`
 `30`), `shutdown_grace_secs` (default `10`), `max_order_quantity`,
 `max_order_quote_notional`.
 
-## Proof by Transaction Simulation
-
-Verified against Sui mainnet (epoch 1336, RGP 100 MIST, address-balance gas
-with 25,000,000 MIST budget) using `SimulateTransaction` (no signature, nothing
-broadcast, `SubmitPolicy::Disabled`) via the ignored live test
-`aftermath_perps::order_entry::live_proof::simulate_orders_on_a_live_market`:
-
-| Case | Status | Detail |
-| --- | --- | --- |
-| Post-only ask 2% above best ask (`ADMIN` cap) | Success | `PostedOrder` with client order ID, full size, exact price; net gas 497,530 MIST |
-| Same at 2x RGP (200 MIST) | Success | Computation 200,000 MIST vs. 100,000 MIST; storage unchanged |
-| Cancel one resting order (`try_cancel_orders`) | Success | `CanceledOrder`; net gas -232,508 MIST (storage rebate) |
-| Cancel + place bid and ask in one PTB | Success | 1 `CanceledOrder`, 2 `PostedOrder`; net gas 558,696 MIST |
-| `ASSISTANT` agent cap: cancel one resting order | Success | `CanceledOrder` |
-| `ASSISTANT` agent cap: place without sufficient margin | Abort 30 | `clearing_house::end_session_`, command 3 |
-| `ASSISTANT` agent cap: place in market with no position | Abort 1 | `0x2::dynamic_field::borrow_child_object_mut`, command 1 (`start_session`) |
-| Post-only ask at account's own best bid | Success | Expire-maker STP: zero-fill `FilledMakerOrders` (reason 6) + `PostedOrder` |
-
 ## Implementation Notes
 
 - **Worker thread:** `spawn_aftermath_perps_worker` in
@@ -368,3 +367,21 @@ broadcast, `SubmitPolicy::Disabled`) via the ignored live test
   overridable via `call_package_override` + `package_version_override`); types
   and events keep original v1
   (`0x3ec740df8428aa9c93aaef7f8cc1542ac3194fd014826b51bfe245346d64efc7`).
+
+::: details Proof by Transaction Simulation
+Verified against Sui mainnet (epoch 1336, RGP 100 MIST, address-balance gas
+with 25,000,000 MIST budget) using `SimulateTransaction` (no signature, nothing
+broadcast, `SubmitPolicy::Disabled`) via the ignored live test
+`aftermath_perps::order_entry::live_proof::simulate_orders_on_a_live_market`:
+
+| Case | Status | Detail |
+| --- | --- | --- |
+| Post-only ask 2% above best ask (`ADMIN` cap) | Success | `PostedOrder` with client order ID, full size, exact price; net gas 497,530 MIST |
+| Same at 2x RGP (200 MIST) | Success | Computation 200,000 MIST vs. 100,000 MIST; storage unchanged |
+| Cancel one resting order (`try_cancel_orders`) | Success | `CanceledOrder`; net gas -232,508 MIST (storage rebate) |
+| Cancel + place bid and ask in one PTB | Success | 1 `CanceledOrder`, 2 `PostedOrder`; net gas 558,696 MIST |
+| `ASSISTANT` agent cap: cancel one resting order | Success | `CanceledOrder` |
+| `ASSISTANT` agent cap: place without sufficient margin | Abort 30 | `clearing_house::end_session_`, command 3 |
+| `ASSISTANT` agent cap: place in market with no position | Abort 1 | `0x2::dynamic_field::borrow_child_object_mut`, command 1 (`start_session`) |
+| Post-only ask at account's own best bid | Success | Expire-maker STP: zero-fill `FilledMakerOrders` (reason 6) + `PostedOrder` |
+:::

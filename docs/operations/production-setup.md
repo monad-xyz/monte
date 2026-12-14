@@ -3,6 +3,11 @@
 > **Just want to try it locally first?** Start with the 5-minute
 > [Local Quickstart](../quickstart.md) — no cloud server, Postgres database, or
 > API keys required.
+>
+> **New to trading terminology?** Read the 5-minute
+> [Trading & Market-Making Primer](../trading-primer.md) first for plain-English
+> definitions (`BBO`, `bps`, `edge`, `maker`/`taker`, `spot` vs. `perp`, and
+> more).
 
 This guide walks through the full production setup: set up research locally and
 recording on a cloud server, then fit a valuation and run it as a strategy. The
@@ -49,12 +54,14 @@ other MON markets.
 | Signal sampling and strategy simulation | Prod | Replay recorded data with a signal sampling spec to produce a sample table for fitting, or with a strategy config to run a strategy simulation. |
 | Python research | A control host: your laptop or a sandbox | Build signal sampling specs, orchestrate remote replay, fit models, and produce valuation and strategy JSON. |
 | Strategy process | Prod | Load JSON, subscribe to live market data, and submit orders. |
-| LiveViewer | Prod, opened through an SSH tunnel | Show live ladders and strategy status, and send operator controls. |
+| LiveViewer | Prod, opened through an SSH tunnel | Show live order-book ladders (price levels with resting bid/ask sizes) and strategy status, and send operator controls. |
 
 - Recorders (`<venue>_recorder`), signal sampling and strategy simulation,
   the strategy process (`monte_bot`), and LiveViewer are Rust binaries built
-  from this repo on prod. Recorders run as systemd services; Binance, Bybit,
-  Gate, KuCoin, and OKX get one per category (spot and perp).
+  from this repo on prod. Recorders run as systemd services; Based, Binance,
+  Bitget, Bybit, Gate, KuCoin, and OKX get one per category (`spot` for direct
+  token markets and `perp` for perpetual futures, whose instrument IDs carry a
+  trailing `P` such as `BINANCE.MONUSDTP`).
 - The sample table can come back to the control host without copying the
   market-data archive. A control host also deploys the other hosts; see
   [Control Hosts](host-roles.md#control-hosts).
@@ -187,12 +194,14 @@ the prediction target, and the reference instruments the signals read:
   abbreviation such as `fra`, then set that `colo` in the services config.
   See [Set Up a Host](deployment.md#set-up-a-host).
 - Start from the example's `deploy/hosts/fal0/production-services.json`
-  and select the recorders you need: `kuru2`, `coinbase`, `kraken`,
-  `bybit-spot`, `okx-spot`, `binance-perp`, and `okx-perp`. Each recorder's
-  `instruments` lists the instruments it records on this host; set them to the
-  instruments above, since the example's lists are only a starting set. The
-  file is in your control repo, so your choice never shows up as a diff here. [Deployment](deployment.md)
-  covers service generation and the separate ingestion and upload jobs.
+  (`fal0` is just the example host alias from `control-repo-example/` — replace
+  it with your own host alias folder) and select the recorders you need: `kuru2`,
+  `coinbase`, `kraken`, `bybit-spot`, `okx-spot`, `binance-perp`, and
+  `okx-perp`. Each recorder's `instruments` lists the instruments it records on
+  this host; set them to the instruments above, since the example's lists are
+  only a starting set. The file is in your control repo, so your choice never
+  shows up as a diff here. [Deployment](deployment.md) covers service generation
+  and the separate ingestion and upload jobs.
 - KURU2 has no on-chain book to walk, so a first recording has to start at the
   markets' deployment (`START_BLOCK` 113639000, as in the example services
   config) and catch up from there; later runs seed from the archive's newest
@@ -227,10 +236,15 @@ A few hours of overlapping coverage is enough to try the workflow end to end;
 a meaningful fit needs several days, so the training, validation, and test
 splits can each cover different dates. Pick a prediction target for the same
 underlying asset: to trade `KURU2.MONUSDC`, predicting `COINBASE.MONUSD` is
-reasonable. Both represent MON, but `KURU2.MONUSDC` is quoted in USDC and
-`COINBASE.MONUSD` in USD, so divide the target by `KRAKEN.USDCUSD` to put it in
-USDC and take the USDC/USD spread out of what the model has to learn. The
-valuation still has to handle the remaining venue price differences.
+reasonable. Price discovery for MON happens primarily on deeper, faster
+centralized venues and on-chain books like KURU2 tend to react with a lag
+(cross-venue lead-lag), so predicting a liquid centralized venue produces a
+cleaner fair value than predicting the thinner local book directly. Both
+represent MON, but `KURU2.MONUSDC` is quoted in USDC (a dollar-pegged
+stablecoin whose market price can drift slightly from $1 USD) while
+`COINBASE.MONUSD` is quoted in USD, so divide the target by `KRAKEN.USDCUSD` to
+convert it to USDC and take the USDC/USD spread out of what the model has to
+learn. The valuation still has to handle the remaining venue price differences.
 
 > Fit a valuation for a strategy that trades KURU2.MONUSDC.
 >
@@ -240,15 +254,16 @@ valuation still has to handle the remaining venue price differences.
 > - Build reasonable signal sets from these reference instruments:
 >   BYBIT.MONUSDT, OKX.MONUSDT, BINANCE.MONUSDTP, and OKX.MONUSDTP.
 > - Sample on trades in all of the reference instruments.
-> - Use time lookaheads of 1s, 2s, 4s, and 8s, and BBO quantity-change
->   lookaheads of 16, 32, and 64 changes.
+> - Use time lookaheads of 1s, 2s, 4s, and 8s, and BBO (Best Bid and Offer)
+>   quantity-change lookaheads of 16, 32, and 64 changes.
 > - Fit with linear regression (you can also experiment with other models such
 >   as Lasso, Ridge, or decision trees).
 > - Run a strategy simulation of KURU2.MONUSDC on the test dates with a
->   reasonable quoting configuration: start from a 4 bps baseline edge and
->   choose reasonable values for the other parameters.
+>   reasonable quoting configuration: start from a 4 bps (`1 bps = 0.01%`)
+>   baseline edge (margin placed above/below fair value) and choose reasonable
+>   values for the other parameters.
 > - Report PnL, fills, inventory, and drawdown, and compare against a simple
->   midpoint valuation.
+>   midpoint (`(best bid + best ask) / 2`) valuation.
 
 - Select models and parameters on the validation dates; keep the test dates
   out of both.
@@ -271,9 +286,10 @@ prediction target and the execution instrument can differ.
 - The Rust strategy process loads the JSON, subscribes to live market data,
   evaluates the valuation, and submits orders to the configured venue.
 - Two KURU2 requirements catch people out: `feeds` must include
-  `KURU2.MONUSDC` itself, because maker fills come from its live stream, and
-  the funds must sit in AccountCore rather than the wallet, deposited before
-  the first run. See [Kuru2 Live](../venues/order-entry/kuru2.md).
+  `KURU2.MONUSDC` itself, because maker fills (your resting limit orders
+  getting filled) come from its live stream, and the funds must sit in
+  AccountCore rather than the wallet, deposited before the first run. See
+  [Kuru2 Live](../venues/order-entry/kuru2.md).
 - Commands and services: [Running Live Strategies](live-strategies.md)
   and [Deployment](deployment.md).
 - Keeping each prod strategy's configs and history in a team repo:
@@ -282,8 +298,8 @@ prediction target and the execution instrument can differ.
 ## 10. Watch the strategy in LiveViewer
 
 LiveViewer shows live order-book ladders from the recorders, each strategy's
-status, quotes, and logs, and the operator controls. Use it to check the shadow
-run before enabling live execution.
+status, resting orders, and logs, and the operator controls. Use it to check
+the shadow run before enabling live execution.
 
 > Enable the LiveViewer service on prod in the deployment config, install it,
 > and confirm its health check passes.

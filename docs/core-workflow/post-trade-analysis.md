@@ -49,7 +49,7 @@ states: [Order Management](../concepts/order-management.md).
 
 | Question | Where to look |
 | --- | --- |
-| Why did the bot submit, modify, or cancel an order (and what fair value / BBO / position did it see)? | `actions.csv` |
+| Why did the strategy submit, modify, or cancel an order (and what fair value / BBO (best bid and offer) / position did it see)? | `actions.csv` |
 | Why was an order rejected, or did a cancel race with a fill? | `responses.csv` |
 | What fills occurred, at what price/fee, and how much edge did they capture? | `fills.csv` (simulation) or `fill` rows in `responses.csv` (live) |
 | Where is live tick-to-trade latency spent (recorder → NATS → decision → send → venue)? | Hop timestamps in `actions.csv` and `responses.csv` ([Latency Timestamps](#latency-timestamps)) |
@@ -62,7 +62,7 @@ What the Strategy saw when it acted. One record per order action:
 - Passive limit submit.
 - Modify of a resting limit order.
 - Cancel of a passive limit order.
-- IOC submit.
+- IOC (Immediate-or-Cancel) submit.
 - Cancels sent as part of a batch.
 
 Each action record includes:
@@ -75,7 +75,8 @@ Each action record includes:
 - Order identifier, if known. The JSONL records give the internal order ID
   whole (`strategy|actor|side|nonce`); the CSVs give only its nonce, which a
   run never reuses, so a CSV row joins a JSONL record on that last field.
-- Side, price, quantity, order type, and time-in-force.
+- Side, price, quantity, order type, and time-in-force (how long an order stays
+  active, such as GTC or IOC).
 - Instrument position at action time (`position_instr`).
 - Value and `is_valid` of the Actor's fair-value Signal.
 - Best bid, best bid quantity, best ask, and best ask quantity, when available.
@@ -139,6 +140,26 @@ buy_fill_edge_bps  = (fair_value_at_fill / fill_price - 1) * 10,000
 sell_fill_edge_bps = (fill_price / fair_value_at_fill - 1) * 10,000
 ```
 
+### Fill Edge vs. Markouts
+
+**Fill edge** and **markouts** answer two different questions — do not confuse
+them:
+
+- **Fill edge** compares your fill price against **your own model's fair value
+  at fill time**. It checks whether you got the price your Actor intended; it
+  cannot tell you whether your model was right.
+- **Markouts** compare your fill price against the **actual market price `N`
+  seconds after the fill** (`signed_qty × (mark(t + N) - fill_price)`). They
+  test whether your fills made money once the market moved, or whether faster
+  traders picked off stale resting orders (**adverse selection**).
+
+Every markout in this repo uses the same canonical **markout mark**: the
+instrument's `Microprice` with `exclude_own_orders: true` (not midpoint, which
+reads a fill on the thin side of an imbalanced book as an instant loss before
+the market moves, and not the strategy's `pnl_mark_signal`). See
+[LiveViewer Markouts](live-viewer/README.md#markouts) for live horizons and
+[Trading & Market-Making Primer](../trading-primer.md) for worked examples.
+
 ## Latency Timestamps
 
 Every point in time the system records on the way from a venue's update to
@@ -181,20 +202,20 @@ Columns 4 to 9 are in `actions.csv`. Where #1 to #3 come from is in
 | --- | --- | --- |
 | KURU2 through Relay | Relay call start and its answer, which carries the transaction hash | Every order is polled: all three, #11 the receipt's block time |
 | KURU2 direct | `eth_sendRawTransactionSync` start and its receipt | #10 equals #8, and #11 is the block time on the receipt's logs; a send that returns no receipt falls back to polling, which sets all three |
+| HelloTrade | The message's write to the websocket, once signed; a cancel waiting for its order's placement reply starts once that comes | #10: when the venue worker had the answer (an API reply or execution report). #11: an execution report's `eventTimestamp`; none for an error reply, or for what recovery settles over REST |
 | Crystal, Perpl, UNIV3, UNIV4 | `eth_sendRawTransactionSync` start and its receipt | #10: when the venue worker had the answer (the send's return, or the log poll that found a fill). #11: the block time of what a receipt shows; none for a refusal before the chain |
 | Aftermath Perps | Sui gRPC v2 `ExecuteTransaction` start (after BCS encoding and signing) and its reply; default timing for refused or disabled requests | #10: when the `aftermath-perps-oe` worker received the execution result, reconciliation outcome, or finalized checkpoint event. #11: transaction `timestamp_ms` on executed/reconciled responses (when reported) and checkpoint timestamp on passive fills/external cancels; none for pre-chain refusals or disabled policy |
-| HelloTrade | The message's write to the websocket, once signed; a cancel waiting for its order's placement reply starts once that comes | #10: when the venue worker had the answer (an API reply or execution report). #11: an execution report's `eventTimestamp`; none for an error reply, or for what recovery settles over REST |
-| Hyperliquid | The post's write to the websocket, once signed; a replace is timed under its new order | #10: when the venue worker had the answer (a post reply, order update, or fill). #11: a fill's `time` or an order update's `statusTimestamp`; none for a post reply. See [Hyperliquid timestamps](../venues/order-entry/hyperliquid.md#timestamps) |
-| Lighter | The batch's `sendTx` or `sendTxBatch` start, once signed, and the API server's reply; a request waiting behind the batch in flight starts with the next | #10: when the venue worker had the answer (an order update, trade, or transaction outcome). #11: an order update's `transaction_time` or a trade's `timestamp`; none for a refused transaction |
 | ATLAS | The signed transaction's write to `/seq/ws`; a write resent in recovery keeps its first timing | #10: when the venue worker had the answer (a write's reply or a `stream.orders` report). #11: a fill report's `timestamp`; none for a write's reply, which carries no time |
-| Extended | `POST /api/v1/user/order`, `DELETE /api/v1/user/order`, or `massCancel` start, once signed, and the HTTP response; a replace (`cancelId`) is timed under its new order | #10: when the `extended-oe` worker had the answer (REST reply or account WebSocket `ORDER` / `TRADE`). #11: an `ORDER` update's `updatedTime` or a `TRADE`'s `createdTime`; none for a REST refusal or local check |
-| Polymarket | `POST /order`, `DELETE /order`, or `DELETE /cancel-market-orders` start, once EIP-712 signed, and the HTTP response | #10: when the `polymarket-oe` worker had the answer (REST reply or User WebSocket `order` / `trade`). #11: `trade.match_time_micro` (falling back to `matchtime` / `timestamp`) or `order.timestamp`; none for REST replies or local checks |
-| Kraken | The `add_order` or `cancel_order` frame's write to the websocket | #10: when the venue worker had the answer (a reply, `executions` update, or REST recovery result). #11: `time_in` on WS replies, `timestamp` on `executions` updates, and `time` / `closetm` on REST recovery (`TradesHistory` / `QueryOrders`); none for local refusals |
-| OKX | The batch's write to the private websocket (`batch-orders`, `batch-amend-orders`, `batch-cancel-orders`); a replace is timed under its new order | #10: when the `okx-oe` worker had the answer (a reply or `orders` channel push). #11: the reply's `ts` / `outTime`, a fill's `fillTime`, or an `orders` push's `cTime` / `uTime`; none for local refusals |
 | Based | The signed REST order call (`POST/DELETE/PUT /fapi/v1/order`, `DELETE /fapi/v1/allOpenOrders`), after signing, through the HTTP response; a replace is timed under its new order | #10: when the `based-oe` worker had the answer (REST reply or `ORDER_TRADE_UPDATE`). #11: `updateTime`, `transactTime`, or `T` / `E` from Based; none for a local or error refusal |
 | Binance | The signed request's write to the WebSocket API (`order.place`, `order.cancel`, `order.cancelReplace`, `order.modify`, Spot `openOrders.cancelAll`), or the REST `DELETE /fapi/v1/allOpenOrders` call on USD-M cancel-all; a replace is timed under its new order | #10: when the venue worker had the answer (WS API reply, Spot `executionReport`, or USD-M `ORDER_TRADE_UPDATE`). #11: `transactTime`, `updateTime`, or `T` / `E` from Binance; none for a local or error refusal |
 | Bybit | The frame's write to the Trade WS (or the REST `cancel-all` request on shutdown) | #10: when the venue worker had the answer (a Trade WS reply or Private WS `order` / `execution` message). #11: an `order` update's `updatedTime` (or `createdTime`), an `execution`'s `execTime`, or a Trade WS reply's `header.Timenow` |
 | Coinbase | `POST /api/v3/brokerage/orders` or `batch_cancel` start, after JWT signing, and the HTTP response | #10: when the venue worker had the answer (REST reply or `user` WebSocket order update). #11: the `user` WebSocket message `timestamp`, or `last_fill_time` when recovery settles a filled order over REST; none for a REST submit/cancel reply or an unfilled recovery settlement |
+| Extended | `POST /api/v1/user/order`, `DELETE /api/v1/user/order`, or `massCancel` start, once signed, and the HTTP response; a replace (`cancelId`) is timed under its new order | #10: when the `extended-oe` worker had the answer (REST reply or account WebSocket `ORDER` / `TRADE`). #11: an `ORDER` update's `updatedTime` or a `TRADE`'s `createdTime`; none for a REST refusal or local check |
+| Hyperliquid | The post's write to the websocket, once signed; a replace is timed under its new order | #10: when the venue worker had the answer (a post reply, order update, or fill). #11: a fill's `time` or an order update's `statusTimestamp`; none for a post reply. See [Hyperliquid timestamps](../venues/order-entry/hyperliquid.md#timestamps) |
+| Kraken | The `add_order` or `cancel_order` frame's write to the websocket | #10: when the venue worker had the answer (a reply, `executions` update, or REST recovery result). #11: `time_in` on WS replies, `timestamp` on `executions` updates, and `time` / `closetm` on REST recovery (`TradesHistory` / `QueryOrders`); none for local refusals |
+| Lighter | The batch's `sendTx` or `sendTxBatch` start, once signed, and the API server's reply; a request waiting behind the batch in flight starts with the next | #10: when the venue worker had the answer (an order update, trade, or transaction outcome). #11: an order update's `transaction_time` or a trade's `timestamp`; none for a refused transaction |
+| OKX | The batch's write to the private websocket (`batch-orders`, `batch-amend-orders`, `batch-cancel-orders`); a replace is timed under its new order | #10: when the `okx-oe` worker had the answer (a reply or `orders` channel push). #11: the reply's `ts` / `outTime`, a fill's `fillTime`, or an `orders` push's `cTime` / `uTime`; none for local refusals |
+| Polymarket | `POST /order`, `DELETE /order`, or `DELETE /cancel-market-orders` start, once EIP-712 signed, and the HTTP response | #10: when the `polymarket-oe` worker had the answer (REST reply or User WebSocket `order` / `trade`). #11: `trade.match_time_micro` (falling back to `matchtime` / `timestamp`) or `order.timestamp`; none for REST replies or local checks |
 | QFEX | Trade WS `add_order`, `modify_order`, or `cancel_order` write start and completion | #10: when the `qfex-oe` worker received the `order_response`, `fill_response`, or `err` frame. #11: `order_response.update_time` or `fill_response.timestamp` (Unix s → ns); none for local refusals or `err` frames |
 | Travix | `POST /api/v1/order` or `DELETE /api/v1/order/{id}` start and HTTP response | #10: when the `travix-oe` worker had the answer (REST reply, `v1_orders` update, or `GET /api/v1/order/trades` reconciliation). #11: trade `created_at` or `v1_orders` `updated_at`; none for local refusals or REST error replies |
 

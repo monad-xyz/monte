@@ -41,8 +41,10 @@ sorted priority queues for a single market — for example `MON/USDC`:
   `1 bps = 0.01% = 0.0001`. Here `$0.002 / $1.000 = 20 bps`.
 - **Midpoint:** `(Best Bid + Best Ask) / 2` (`$1.000`).
 - **Microprice:** a size-weighted midpoint that leans toward the side with less
-  displayed size (if the ask has less size than the bid, price is slightly more
-  likely to tick up).
+  displayed size: `(Best Bid × Ask Size + Best Ask × Bid Size) / (Bid Size + Ask Size)`.
+  Weighting each price by the *opposite* side's size means a thin ask next to a
+  deep bid pulls the estimate up toward the ask, since the thin side is more
+  likely to be consumed next.
 - **Maker (passive) vs. Taker (aggressive):**
   - If you submit a **limit order** to buy at `$0.999`, it sits ("rests") on the
     book waiting for someone to trade against it. You are a **maker** (providing
@@ -75,7 +77,8 @@ Every instrument trades one asset (**base**) priced in another (**quote**):
     margin-backed derivatives with no expiry date; you can go long or short
     easily using collateral.
 - **PnL (Profit and Loss)** is tracked in the **quote** currency (e.g. USDC):
-  realized cash from fills plus the current marked value of any open position.
+  realized cash from fills plus the current marked value (open position valued
+  at the current market price).
 
 ## 3. What Is Market Making?
 
@@ -88,7 +91,9 @@ around what it thinks the asset is truly worth (**fair value**):
   - You post an **ask** at `$1.0005`.
 - If one trader sells to your bid at `$0.9995` and another buys from your ask at
   `$1.0005`, you end up **flat** again and pocket `$0.0010` per unit (`10 bps`
-  round-trip) minus exchange fees.
+  round-trip) minus venue fees. Makers typically pay much lower fees than takers
+  — and sometimes earn rebates — which is why passive market making can monetize
+  small edges that would not clear a taker fee plus the spread.
 
 ## 4. Fair Value, Edge, and Adverse Selection
 
@@ -96,21 +101,25 @@ Why isn't market making trivially profitable? **Adverse selection.**
 
 Suppose MON is trading at `$1.0000` on the venue you are quoting, while price
 discovery across deeper reference venues (`Binance`, `Coinbase`) moves to
-`$1.0020`. If your bot is still quoting an ask at `$1.0005`, informed traders
-will instantly buy from your stale `$1.0005` ask and immediately be up `$0.0015`
-— meaning **you just lost `$0.0015`**.
+`$1.0020`. If your strategy is still quoting an ask at `$1.0005`, informed
+traders will instantly buy from your stale `$1.0005` ask and immediately be up
+`$0.0015` — meaning **you just lost `$0.0015`**.
 
 That is why this framework builds a **valuation Signal** (a fair-value model)
 from multiple reference venues:
 - By watching cross-venue prices, depth, and trades, your valuation predicts
   where the target market is about to move.
-- You cancel or reprice stale quotes *before* getting picked off, and you price
-  your quotes around the predicted fair value instead of the stale local
-  midpoint.
+- You cancel or reprice stale resting orders *before* getting picked off, and
+  you price your orders around the predicted fair value instead of the stale
+  local midpoint.
 - **Markout** measures whether your fills were good or adversely selected: it
   compares your fill price to the market price `N` seconds later (for example,
-  5 s or 30 s after the fill). Positive markout means the market moved in your
-  favor or stayed put; negative markout means you got picked off.
+  5 s or 30 s after the fill). Positive markout means the future price is better
+  than your fill price (you captured edge or the market moved your way);
+  negative markout means you got picked off. In `monte`, markouts always use the
+  instrument's `Microprice` with `exclude_own_orders: true` rather than midpoint,
+  because midpoint falsely reads a fill on the thin side of an imbalanced book
+  as an instant loss before the market moves.
 
 ## 5. Inventory Risk and Skew
 
@@ -119,11 +128,13 @@ sellers hit your bid in a row, you are now **long** inventory — exposed to a
 sudden price drop.
 
 To steer back toward **flat**, market makers apply **inventory skew**:
-- When **long**, lower both quotes: widen the bid (make buying *less*
-  attractive) and tighten the ask (make selling *more* attractive).
-- When **short**, raise both quotes: tighten the bid and widen the ask.
-- Past a hard position limit (`iterations_max`), stop quoting the side that
-  would increase inventory altogether.
+- When **long**, shift both prices down: widen the bid (lower price, further
+  from fair value — making buying *less* attractive) and tighten the ask (lower
+  price, closer to fair value — making selling *more* attractive).
+- When **short**, shift both prices up: tighten the bid and widen the ask.
+- Past a hard position limit (`iterations_max`, measured in order multiples:
+  `abs(position) / quantity`), stop quoting the side that would increase
+  inventory altogether.
 
 ## 6. How This Repo Maps to Those Concepts
 
@@ -143,7 +154,7 @@ Venue feeds  -->  MarketDataEngine  -->  SignalGraph (DAG)  -->  StrategyEngine
 | Opportunistic taker sending IOC orders when mispriced | **`Aggressor`** Actor | [Actors](concepts/actors/README.md) |
 | Risk limits, drawdown stop, mode state machine | **`Strategy`** + `PnLMonitor` + `OrderManager` | [Strategies](concepts/strategies/README.md) |
 | Offline feature + label extraction for ML/regression | **`signal_sampling`** (Rust binary, driven by Python) | [Quickstart](quickstart.md) |
-| Queue-accurate backtest over recorded history | **`strategy_simulation`** (Rust binary, driven by Python) | [Build a Strategy](core-workflow/build-a-strategy.md) |
+| Queue-accurate simulation over recorded history | **`strategy_simulation`** (Rust binary, driven by Python) | [Build a Strategy](core-workflow/build-a-strategy.md) |
 
 ## 7. Quant Jargon Cheat Sheet
 
@@ -152,21 +163,29 @@ Venue feeds  -->  MarketDataEngine  -->  SignalGraph (DAG)  -->  StrategyEngine
 | **AMM** | Automated Market Maker (e.g. Uniswap v3/v4): liquidity sits in mathematical pools rather than an order book. |
 | **Ask / Offer** | A resting order to **sell** at a specified price. |
 | **Base / Quote** | In `MON/USDC`, `MON` is base (quantity unit) and `USDC` is quote (price & PnL unit). |
-| **BBO** | Best Bid and Offer — the highest bid and lowest ask currently on the book. |
+| **Basis** | Persistent price gap between two markets for the same underlying asset (e.g. perpetual vs. spot, or USD vs. USDC). |
+| **BBO / Touch** | Best Bid and Offer — the highest bid and lowest ask currently on the book ("at the touch" means at the BBO). |
 | **Bid** | A resting order to **buy** at a specified price. |
 | **bps (basis point)** | `0.01%` (`1e-4`). `100 bps = 1%`. |
-| **CLOB** | Central Limit Order Book — an exchange that matches resting bids and asks by price-time priority. |
+| **CEX** | Centralized exchange (e.g. Binance, Coinbase, OKX), as opposed to an on-chain venue. |
+| **CLOB** | Central Limit Order Book — a venue that matches resting bids and asks by price-time priority. |
+| **Crossed / Locked book** | **Locked:** `best_bid == best_ask`. **Crossed:** `best_bid > best_ask` (invalid book state on a matching engine, usually indicating stale or missed updates). |
+| **Crossing / Trade-through** | An order **crosses** when its price meets or passes the opposite BBO (matching immediately as a taker). A **trade-through** is a trade executing past a resting order's price. |
 | **Drawdown** | Current loss from your peak PnL (**High-Water Mark**): `HighWaterMark - CurrentPnL`. |
 | **Edge** | Required distance from fair value to trade (e.g. `3 bps` below fair value to buy, `3 bps` above to sell). |
 | **Fair value / Valuation** | Your model's estimate of what the asset is worth right now. |
 | **Fill** | An executed trade on one of your orders (partial or full). |
 | **Flat / Long / Short** | Zero (`0`), positive (`> 0`), or negative (`< 0`) base position. |
+| **GTC** | Good-Til-Canceled limit order: rests on the book until filled or explicitly canceled. |
 | **IOC** | Immediate-or-Cancel order: executes immediately against resting orders on the book; any unfilled part is canceled. |
+| **Ladder** | A vertical price-level view of an order book (in UIs like LiveViewer), or a multi-level stack of resting orders placed by a Quoter. |
 | **Lookahead** | Future price change (e.g. 2 seconds ahead) recorded during offline sampling as the ML training target. Never available live. |
 | **Maker / Passive** | Resting a limit order on the book and waiting to be filled. |
-| **Markout** | Post-fill price movement (`signed_side * (future_price - fill_price)`), measuring whether a fill made or lost money after `N` seconds. |
+| **Markout** | Post-fill price movement (`signed_side * (future_price - fill_price)`, with `+1` for buy and `-1` for sell), measured against `Microprice` (`exclude_own_orders: true`) to test whether a fill made or lost money after `N` seconds. |
 | **Midpoint** | `(Best Bid + Best Ask) / 2`. |
-| **Microprice** | Size-weighted midpoint at the BBO. |
+| **Microprice** | Opposite-size-weighted midpoint at the BBO: `(Best Bid × Ask Size + Best Ask × Bid Size) / (Bid Size + Ask Size)`. |
+| **Notional** | Order or trade value in quote currency: `price × quantity` (e.g. `1,000 MON × $1.00 = $1,000` notional). |
+| **Post-only** | A limit-order flag requiring the order to rest passively as a maker; the venue rejects it instead of executing if it would immediately cross the spread. |
 | **Queue position** | Your place in line among resting orders at the same price level. |
 | **Skew** | Shifting bid/ask edges based on inventory to encourage trading back toward flat. |
 | **Spread** | `Best Ask - Best Bid` (often expressed in `bps`). |

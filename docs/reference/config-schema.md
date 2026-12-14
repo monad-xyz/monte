@@ -9,7 +9,10 @@
   and venue/runtime wiring in separate files so the same strategy JSON runs in
   simulation, shadow, and live.
 
-Field-level map of the JSON configs. Source of truth:
+Field-level map of the JSON configs (new to trading terms like `bps`, `IOC`,
+`maker`/`taker`, or `drawdown`? See the
+[Trading & Market-Making Primer](../trading-primer.md#7-quant-jargon-cheat-sheet)).
+Source of truth:
 
 - general runtime, Strategy, signal sampling, sampler, lookahead, and Signal config:
   [`crates/config/src/lib.rs`](../../crates/config/src/lib.rs)
@@ -56,9 +59,9 @@ strategy simulation.
 | `signals` | no | Signal graph definitions used by Actors, PnL mark, and any composed Signals. |
 | `feeds` | no | Feed subscriptions. Python `Strategy` normally infers these from Actors and Signals. |
 | `feed_settings` | no | Instrument-to-settings map: what each feed does with its market data, such as `max_book_depth_bps`. See [Feed settings](../concepts/strategies/config.md#feed-settings). |
-| `global_position_projectors` | no | Projectors that convert instrument positions into equivalent positions for actors. |
-| `max_short_position` | no | Optional per-instrument short limit. When that instrument's working and new sell quantity, less its position, would exceed it, a blocked sell submit is dropped and a blocked sell `ModifyLimit` is converted to a `Cancel` of the stale resting sell order. Working sells are every sell that could still fill: resting, cancel pending until confirmed, and unanswered IOCs. |
-| `max_order_price_deviation_bps` | no | Optional instrument-to-basis-points price collar. When set for an instrument, `SubmitLimit`, `SubmitIoc`, and `ModifyLimit` intents whose price deviates further than this from the instrument's own book Microprice (excluding own resting orders; falling back to best bid or ask when one-sided) are blocked, with a blocked `ModifyLimit` converted to a `Cancel`. Fails closed if the book has no valid external reference price. |
+| `global_position_projectors` | no | Projectors that convert instrument positions into equivalent positions for actors, combining exposure across correlated or multi-venue instruments into one common unit so actors can skew and cap aggregate risk. |
+| `max_short_position` | no | Optional per-instrument short limit (e.g. with a limit of `100` and a long position of `+50`, up to `150` of working and new sells is allowed because `150 - 50 = 100` net short exposure). When an instrument's working and new sell quantity, less its position, would exceed it, a blocked sell submit is dropped and a blocked sell `ModifyLimit` is converted to a `Cancel` of the stale resting sell order. Working sells are every sell that could still fill: resting, cancel pending until confirmed, and unanswered IOCs. |
+| `max_order_price_deviation_bps` | no | Optional instrument-to-basis-points (`1 bps = 0.01%`) price collar (a hard band around the market price to block fat-finger or stale-model orders). When set for an instrument, `SubmitLimit`, `SubmitIoc`, and `ModifyLimit` intents whose price deviates further than this from the instrument's own book `Microprice` (opposite-size-weighted BBO midpoint, excluding own resting orders; falling back to best bid or ask when one-sided) are blocked, with a blocked `ModifyLimit` converted to a `Cancel`. Fails closed if the book has no valid external reference price. |
 | `pnl_mark_signal` | no | Signal ID or instrument-to-Signal-ID map used to mark inventory for PnL monitoring. Formerly `pnl_valuation`, still accepted. |
 | `pnl_monitor_params` | yes | Drawdown and pause/resume parameters. |
 | `trading_hours` | no | `{"time_zone", "start", "end", "days"?}`: when the Strategy may place orders. IANA `time_zone`, `HH:MM` or `HH:MM:SS` local times; `days` from `Mon`..`Sun`, default every day. See [Trading hours](../concepts/strategies/config.md#trading-hours). |
@@ -73,8 +76,8 @@ warning to delete them; any other value is rejected.
 
 | Field | Meaning |
 | --- | --- |
-| `drawdown_reduce` | Drawdown level where Strategy behavior should reduce risk. |
-| `drawdown_shutdown` | Drawdown level where Strategy behavior should stop trading. |
+| `drawdown_reduce` | Positive quote-currency loss from peak PnL (high-water mark) where Strategy behavior should switch to reducing risk (`ReducePosition`). |
+| `drawdown_shutdown` | Positive quote-currency loss from peak PnL (high-water mark) where Strategy behavior should stop trading (`Stopped`). |
 | `pnl_mark_resume_delay_seconds` | Seconds that PnL mark must remain valid before a paused Strategy resumes. Defaults to `10`. Formerly `pnl_valuation_resume_delay_seconds`, still accepted. |
 
 Each Actor `type` has its own config type in
@@ -131,8 +134,10 @@ Polymarket, QFEX, or Travix venue shares its key with nothing.
   [Perpl Live](../venues/order-entry/perpl.md#forwarded-order-entry).
 - `AftermathPerps`: `instrument`, `tick_size`, `grpc_url`, `market_id`,
   `account_id`, `capability_id`, optional `capability_role` (`"admin"` or
-  `"assistant"`; omit to accept either wallet role), `ioc_order_type` (`"ioc"`
-  or `"fok"`; `"market"` is refused, as it sends no limit price), `leverage`, `order_ttl_ms`, `max_gas_budget_mist`,
+  `"assistant"`; omit to accept either wallet role), `ioc_order_type` (`"ioc"`,
+  Immediate-or-Cancel — fill what you can immediately and cancel any remainder
+  — or `"fok"`, Fill-Or-Kill — fill the entire order immediately or cancel all
+  of it; `"market"` is refused, as it sends no limit price), `leverage`, `order_ttl_ms`, `max_gas_budget_mist`,
   `gas_price_mist`, `submit_enabled` (default `true`), `builder_code`
   (`integrator_id`, `integrator_fee_bps`), `feed_mode` (`"finalized"` or
   `"executed"`), `stream_url`, `stream_api_key_env`, `base_price_feed_id` /
@@ -312,7 +317,7 @@ Top-level simulation fields:
 | --- | --- | --- |
 | `strategy_path` | yes for single-case specs | Path to a separate Strategy JSON file. Relative paths resolve from the simulation config directory. |
 | `strategy_cases` | yes for batch specs | Cases, each with `strategy_path`, `output`, an optional `name` (default `strategy_<n>`), and optional `starting_positions` that replace the spec's for that case. |
-| `starting_positions` | no | Instrument-to-position map, in base units, where every case starts, e.g. `{"KURU2.MONUSDC": -50000}`. Unlisted instruments start flat. |
+| `starting_positions` | no | Instrument-to-position map, in base units, where every case starts, e.g. `{"KURU2.MONUSDC": -50000}`. Unlisted instruments start flat (zero position). |
 | `market_data_root` | yes | Root containing normalized historical market-data files. |
 | `instruments` | yes | Feed instruments to replay. |
 | `start_ns` | yes | Trading start timestamp in nanoseconds. |
@@ -321,8 +326,8 @@ Top-level simulation fields:
 | `default_tick_size` | yes | Positive default tick size. |
 | `tick_sizes` | no | Instrument-specific tick-size overrides. |
 | `size_steps` | no | Instrument-specific size steps: every size a reducing actor sends is a whole number of one. Defaults to the instrument's recording (KURU2 and Kuru `size_precision`, Perpl `size_decimals`, Aftermath Perps `lot_size`, HelloTrade `quantity_increment` or else `quantity_precision`, Hyperliquid `sz_decimals`, Lighter `size_decimals`, Extended `size_step`, Kraken `qty_precision`, OKX `lot_size * contract_value`, Binance and Based `step_size`, Bybit `qty_step`, Coinbase `base_increment`, Polymarket 0.01-share lot, QFEX `quantity_step`, Travix `quantity_step`). |
-| `min_order_notionals` | no | Instrument-specific minimum order values, in quote. Defaults to the instrument's recording (KURU2 `min_quote_notional`, Crystal `min_size`, Lighter `min_quote_amount`, Kraken `min_quote_amount`, Binance and Based `min_notional`, Bybit `min_notional`, Coinbase `quote_min_size`, Travix `min_notional`), where its segments carry it, and for a Hyperliquid main-dex perp to the 10 USDC live order entry applies. |
-| `fees_bps` | no | Instrument-to-fees map, in bps of notional, e.g. `{"KURU2.MONUSDC": {"maker": 0, "taker": 1}}`; negative is a rebate. Each simulated instrument's fees default to its venue's lowest-volume tier (`default_fee_bps` in `crates/venues/src/fees.rs`, or the selected `account_type` tier on Lighter); a side given replaces that side's default. An instrument with no default must give both. Each must be below 100 bps in magnitude, and name a simulated instrument. |
+| `min_order_notionals` | no | Instrument-specific minimum order values, in quote currency (`notional = price × quantity`). Defaults to the instrument's recording (KURU2 `min_quote_notional`, Crystal `min_size`, Lighter `min_quote_amount`, Kraken `min_quote_amount`, Binance and Based `min_notional`, Bybit `min_notional`, Coinbase `quote_min_size`, Travix `min_notional`), where its segments carry it, and for a Hyperliquid main-dex perp to the 10 USDC live order entry applies. |
+| `fees_bps` | no | Instrument-to-fees map, in bps of notional (`price × quantity`), e.g. `{"KURU2.MONUSDC": {"maker": 0, "taker": 1}}` (`maker` = passive resting fill, `taker` = aggressive crossing fill); a negative fee is a rebate (the venue pays you). Each simulated instrument's fees default to its venue's lowest-volume tier (`default_fee_bps` in `crates/venues/src/fees.rs`, or the selected `account_type` tier on Lighter); a side given replaces that side's default. An instrument with no default must give both. Each must be below 100 bps in magnitude, and name a simulated instrument. |
 | `gas` | no | KURU2 instrument-to-gas map, for `direct` order entry. An instrument not listed pays no gas. See [Gas](#gas). |
 | `simulator` | yes unless `simulators` is used | Single executable-instrument simulator config. |
 | `simulators` | yes unless `simulator` is used | Multiple simulator configs. Use either `simulator` or `simulators`, not both. |
@@ -352,11 +357,11 @@ are split into calls as live KURU2 order entry splits them.
 | `submit_latency_to_md_ms` | `0` | Delay from Strategy submit decision to simulated exchange visibility. |
 | `cancel_latency_to_md_ms` | `0` | Delay from Strategy cancel decision to simulated exchange visibility. |
 | `modify_latency_to_md_ms` | `cancel_latency_to_md_ms` | Delay for modify-style requests. |
-| `fill_delta_vs_md_ms` | `0` | Timestamp delta between the market-data event that caused a fill and when the fill response is visible to Strategy. Negative values use simulator lookahead and require submit, cancel, and modify latencies to be at least `-fill_delta_vs_md_ms`. |
-| `level_cancel_ahead_exponent` | `2` | Level venues only. The share of a level's canceled quantity taken from ahead of a simulated order is `(ahead / level) ^ exponent`. Must be positive and finite; `1` spreads cancels evenly through the queue. |
+| `fill_delta_vs_md_ms` | `0` | Timestamp delta between the market-data event that caused a fill and when the fill response is visible to Strategy. Negative values model venues where your private fill acknowledgement arrives faster than the public market-data trade print; they use simulator lookahead and require submit, cancel, and modify latencies to be at least `-fill_delta_vs_md_ms`. |
+| `level_cancel_ahead_exponent` | `2` | Level (L2) venues only: because aggregate level feeds do not reveal whether a cancel came from ahead of or behind your order in the price queue, the simulator models the share of a level's canceled quantity taken from ahead of a simulated order as `(ahead / level) ^ exponent`. Must be positive and finite; `1` spreads cancels evenly through the queue. |
 | `clock` | `"receive"` | `"receive"` matches on the recorder's receive time. `"venue"` matches on the venue's own time: request latencies then run to the venue stamping the request, and `fill_delta_vs_md_ms` must be `0`. Hyperliquid, Binance perps, Bitget, Bybit, and OKX only. See [Venue Time](../concepts/execution-and-simulator-semantics.md#venue-time). |
 | `response_latency_ms` | `0` | With `clock: "venue"` only: delay from the venue stamping any response to the Strategy receiving it. |
-| `account_type` | `"premium"` (Lighter only) | Lighter account tier (`"premium"`, `"standard"`, or `"plus"`). Simulations assume `"premium"` by default; set `submit_latency_to_md_ms` and `cancel_latency_to_md_ms` to base latencies without speed bumps, and the simulator adds the tier's speed bump as an offset (`+140 ms` non-post-only/IOC on `"premium"`; `+300 ms` cancel and non-post-only/IOC on `"standard"`/`"plus"`), enforces single-key FIFO ordering, and sets Lighter's default fee tier unless `fees_bps` overrides it. Refused on other venues. |
+| `account_type` | `"premium"` (Lighter only) | Lighter account tier (`"premium"`, `"standard"`, or `"plus"`). Simulations assume `"premium"` by default; set `submit_latency_to_md_ms` and `cancel_latency_to_md_ms` to base latencies without speed bumps (artificial venue-enforced delays on aggressive/taker orders to protect passive makers), and the simulator adds the tier's speed bump as an offset (`+140 ms` non-post-only/IOC on `"premium"`; `+300 ms` cancel and non-post-only/IOC on `"standard"`/`"plus"`), enforces single-key FIFO ordering, and sets Lighter's default fee tier unless `fees_bps` overrides it. Refused on other venues. |
 
 `instrument` must be on an order-by-order venue (Kuru, KURU2, Perpl,
 Crystal, Aftermath Perps) or a level venue (Binance, Bitget, Bybit, Coinbase, Extended, Gate,
@@ -382,10 +387,12 @@ path. The Python API always names `summary_json`.
 | `states_csv` | Strategy mode changes: one row when the run is ready and one per mode change, with PnL, high-water mark, drawdown, fair value, and fair value validity. |
 | `summary_json` | The case's summary, the same JSON the run prints (for a batch, that case's entry under `strategies`), written once the run succeeds. |
 
-The summary JSON printed by the runner has top-level `pnl`, `closed_usd`, and
-`instr_stats`. Each traded instrument in `instr_stats` includes
-`ending_position`, `num_fills`, `volume`, `pass_volume`, `aggr_volume`,
-`num_submit_attempts`, `num_submit_rejects`, `num_submit_successes`,
+The summary JSON printed by the runner has top-level `pnl`, `closed_usd`
+(cash/realized PnL excluding the marked value of any open ending position,
+i.e. `pnl - ending_mark_value`), and `instr_stats`. Each traded instrument in
+`instr_stats` includes `ending_position`, `num_fills`, `volume`, `pass_volume`
+(passive/maker filled base volume), `aggr_volume` (aggressive/taker filled base
+volume), `num_submit_attempts`, `num_submit_rejects`, `num_submit_successes`,
 `num_cancel_attempts`, `num_cancel_rejects`, `num_cancel_successes`,
 `min_position`, `max_position`, and `ending_mark_price`. Positions in
 `instr_stats` are that instrument's own position; they are never summed

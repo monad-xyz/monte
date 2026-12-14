@@ -4,6 +4,15 @@ The per-instrument quantity multipliers in
 `crates/market_data/config/instrument-metadata.json`: what they mean, the
 current values, and how to check and change them.
 
+Most venues report order and trade quantities directly in the instrument's base
+asset — for example, a size of `1` on a BTC market means `1 BTC`. Some
+derivatives venues instead size perpetuals in fixed-size **contracts**, where
+each contract represents a constant fraction or multiple of the base asset (for
+example, on `OKX.XAUUSDTP`, `1` contract equals `0.001 XAU`).
+`quantity_multiplier` converts those raw contract counts into uniform base
+units so that Signals, cross-venue models, and position limits see consistent
+quantities across every venue without hardcoding venue quirks.
+
 ```json
 {
   "schema_version": 1,
@@ -75,8 +84,12 @@ a code change. All three lists were taken from the venues' APIs on 2026-12-07:
 A contract listed after that date needs its entry added before it can be
 recorded. Run the checker below to find entries whose contract has changed.
 
-These are linear-contract conversions. An inverse contract needs its
-price-dependent conversion, not a constant base multiplier.
+These are **linear** perpetuals: margin and PnL are settled in the quote
+currency (such as USDT), and each contract represents a fixed amount of the
+base asset, so converting contracts to base units is a constant multiplier. By
+contrast, an **inverse** perpetual settles in the base asset with a fixed quote
+face value per contract (for example, `$100` of BTC per contract), so its base
+size varies as `1 / price` and cannot be represented by a constant multiplier.
 
 ## Check values
 

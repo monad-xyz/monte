@@ -18,7 +18,7 @@ Live-only incremental whole-book level and trade feed for Coinbase spot products
 
 ::: warning Watch out
 - **No periodic book images:** Coinbase sends a single full-book snapshot on subscribe and no later images. Consumers joining between recorder restarts build the book from level updates alone (`LEVEL_UPDATES_TO_SEED`), so quiet markets take longer to seed and start with shallower depth.
-- **Mixed trade-vs-book ordering:** Exchange `matches` arrives ~62 ms faster (median) than Advanced Trade `market_trades` and leads `level2` on ~90% of exact-size matched `BTC-USD` trades, but ~10% (including multi-level sweeps) still arrive after the `level2` update — and earlier `market_trades` archives were ~73% book-first. `SourceExchange::trades_lead_the_book` stays off to avoid double-subtracting book-first fills, and simulation keeps a 100 ms book lead.
+- **Mixed trade-vs-book ordering:** Exchange `matches` arrives ~62 ms faster (median) than Advanced Trade `market_trades` and leads `level2` on ~90% of exact-size matched `BTC-USD` trades, but ~10% (including multi-level sweeps, where one taker order walks through multiple price levels) still arrive after the `level2` update — and earlier `market_trades` archives were ~73% book-first. `SourceExchange::trades_lead_the_book` stays off to avoid double-subtracting book-first fills, and simulation keeps a 100 ms book lead.
 - **Maker side on the wire:** Coinbase stamps each trade's `side` as the maker side; the archive keeps it verbatim and replay/live convert it to aggressor side (`coinbase::TRADE_SIDE`).
 - **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
 :::
@@ -49,7 +49,7 @@ Live-only incremental whole-book level and trade feed for Coinbase spot products
 ### Trades and book alignment
 
 - **Public trades (`matches`):** `Trade` rows come from the Coinbase Exchange `matches` channel so each fill carries `takerOrderId` and `makerOrderId` (nullable in Avro for backwards compatibility with earlier segments recorded from Advanced Trade `market_trades`). Trades without a positive price and size are archived but dropped by the normalizer (`level_events::is_print`), so replay and the live stream agree; see [Trades](../../architecture/venue-book-messages.md#trades).
-- **Maker-side convention:** Coinbase documents a trade's `side` as the maker side, and the archive preserves it. Replay and the live publisher convert it to the aggressor side (`coinbase::TRADE_SIDE`).
+- **Maker-side convention:** Coinbase documents a trade's `side` as the maker side (so wire `"buy"` means a resting bid was hit by an aggressive seller, and `"sell"` means a resting ask was lifted by an aggressive buyer), and the archive preserves it. Replay and the live publisher flip it to the aggressor side (`"buy"` → `Sell`, `"sell"` → `Buy`, via `coinbase::TRADE_SIDE`).
 - **Trade-vs-book timing:**
   - **Exchange `matches` vs. Advanced Trade `level2` (2026-12-13 live `BTC-USD` recording):** Exchange `matches` arrives ~62.5 ms faster at the median than Advanced Trade `market_trades` (p10 15 ms, p90 92 ms, n = 204). Against `level2` exact-size matches (n = 275), Exchange `matches` led `level2` on **247 / 275 (89.8%)** of trades (median +46.4 ms, p90 +226.4 ms), while **28 / 275 (10.2%)** still arrived after the `level2` update (p10 −1.1 ms, including multi-level sweeps arriving 6.8–8.4 ms after the batched `level2` removal).
   - **Historical `market_trades` archives:** 436 of 598 (~73%) matched `BTC-USD` trades came after the book change that showed them (by 14 ms at the median, and under 90 ms for 99 in 100). In the older fixtures, 29% and 40% did in 70 seconds of `BTC-USD` and `ETH-USD`. The other 162 trades came first, with their book changes up to 600 ms after.
@@ -59,7 +59,7 @@ Live-only incremental whole-book level and trade feed for Coinbase spot products
 ### Clock and latency
 
 - **Replay clock:** `receivedTimestampNs` (recorder's clock when the message arrived). Live runs on the strategy's receive time; see [Which Clock A Packet Runs On](../../concepts/market-data.md#which-clock-a-packet-runs-on).
-- **Venue timestamps:** the venue's event time is preserved as `timestampNs`. `supports_venue_time` is `false` (the book's venue time sits at a steady delay before receipt and trade match times precede the book messages that show them, so monotonic clamping would match identically to receive time).
+- **Venue timestamps:** the venue's event time is preserved as `timestampNs`. `supports_venue_time` is `false` (the book's venue time sits at a steady delay before receipt and trade match times precede the book messages that show them, so monotonic clamping would match identically to receive time); see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
 
 ## Gaps and Validity
 

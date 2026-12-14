@@ -1,7 +1,15 @@
 # PriceForSize
 
-Average fill price (VWAP) to execute a target base quantity against an
-instrument's aggregate order book.
+Average fill price (VWAP — Volume-Weighted Average Price) to execute a target
+base quantity (amount of the base asset, e.g. `10,000` MON on `MONUSD`) against
+an instrument's aggregate order book.
+
+Walking through real book depth filters out tiny top-of-book noise orders that
+can distort [`Midpoint`](midpoint.md), showing what a fixed base clip actually
+costs to execute. Use `PriceForSize` when you want a fixed number of base units
+(for example, matching a fixed strategy order size), and
+[`PriceForNotional`](price-for-notional.md) when you want a fixed quote/dollar
+value that stays invariant across price levels.
 
 - **Feed subscription:** book updates for `instrument`
 - **Impulse:** no
@@ -29,7 +37,7 @@ instrument's aggregate order book.
   curve range they cover, and `PriceForSize` prices them along the curve
   (exactly what the pool charges for that portion) rather than at the level's
   far-edge price.
-- **Depth limits (`max_depth_bps`):**
+- **Depth limits (`max_depth_bps`, in basis points where `1 bps = 0.01%`):**
   - Measured from the best price on the side being consumed. Levels farther
     than `max_depth_bps` from that best price are ignored.
   - On thin books, setting `max_depth_bps` prevents a stray far-away order from

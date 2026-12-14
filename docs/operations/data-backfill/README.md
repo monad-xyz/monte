@@ -2,21 +2,25 @@
 
 - **A backfill writes the same segments a recorder would,** so replay,
   signal sampling, and simulation read it like live recording.
-- **Live-only venues cannot be backfilled** (Binance, Bitget, Bybit, CDC,
-  Coinbase, Gate, KuCoin, HelloTrade, Hyperliquid, Kraken, Lighter, OKX,
-  Polymarket, Upbit). A stopped recorder
+- **Live-only venues cannot be backfilled** (ATLAS, Based, Binance, Bitget,
+  Bybit, CDC, Coinbase, Extended, Gate, HelloTrade, Hyperliquid, Kraken,
+  KuCoin, Lighter, OKX, Polymarket, QFEX, Travix, Upbit). A stopped recorder
   there leaves a gap only an independent recording can fill.
 - **On-chain backfills run by block; Databento and Pyth Pro by timestamp.**
   `backfill.py` covers Databento, Pyth Pro, Kuru, and Perpl; KURU2, Crystal, SLIPSTREAM,
-  UNIV3, and UNIV4 run their recorder with `END_BLOCK`.
+  UNIV3, and UNIV4 run their recorder with `END_BLOCK` (and Aftermath Perps on
+  Sui runs with `END_CHECKPOINT`).
 - **Every run needs `MARKET_DATA_RECORDED_INSTRUMENTS`,** listing markets by
   native ID. There is no "all", and no recorder reads a market config.
 - **Stage, verify, then promote.** Write to an isolated staging root, finalize
   and inspect, then promote into `MARKET_DATA_ROOT`; run `backfill.py plan`
   before `run`.
-- **A bounded on-chain run needs a starting book.** Perpl and Crystal walk
-  the chain at `START_BLOCK - 1`; SLIPSTREAM, UNIV3, and UNIV4 read each pool's storage
-  there.
+- **A bounded on-chain run needs a starting book** because block logs only
+  record incremental diffs rather than full book state. Perpl and Crystal walk
+  the chain at `START_BLOCK - 1`; SLIPSTREAM, UNIV3, and UNIV4 read each pool's
+  storage there (and Aftermath Perps walks its on-chain B+ tree on Sui). KURU2
+  has no walkable on-chain book, so a bounded run must start at market
+  deployment or seed from an archived book snapshot.
 
 Read [Recording](../../architecture/recording.md) first. Fixtures:
 [Fixture Data](fixtures.md). Perpl repairs: [Perpl](perpl.md). Crystal:
@@ -55,13 +59,14 @@ markets to record, by native ID. There is no "all".
 
 | Venue | Entry shape |
 | --- | --- |
-| Databento | `{"instruments": [{"raw_symbol": "SPY"}]}` |
-| Pyth Pro | `{"instruments": [{"pyth_lazer_id": 346}]}` |
-| Perpl | `{"instruments": [{"market_id": 10}]}` |
 | Kuru, KURU2, Crystal | `{"instruments": [{"market_address": "0x..."}]}` |
+| Perpl | `{"instruments": [{"market_id": 10}]}` |
+| SLIPSTREAM | `{"instruments": [{"chain_id": 99901, "pool_address": "0x..."}]}` |
+| Aftermath Perps | `{"instruments": [{"clearing_house_id": "0x..."}]}` |
 | UNIV3 | `{"instruments": [{"chain_id": 143, "pool_address": "0x..."}]}` |
 | UNIV4 | `{"instruments": [{"chain_id": 143, "pool_id": "0x...", "currency0": "0x...", "currency1": "0x...", "fee": 500, "tick_spacing": 10, "hooks": "0x..."}]}` |
-| SLIPSTREAM | `{"instruments": [{"chain_id": 99901, "pool_address": "0x..."}]}` |
+| Databento | `{"instruments": [{"raw_symbol": "SPY"}]}` |
+| Pyth Pro | `{"instruments": [{"pyth_lazer_id": 346}]}` |
 
 - **No recorder reads a market config**, so `backfill.py` takes none.
 - **`backfill.py` passes its own environment through** to the recorder, so
@@ -85,25 +90,33 @@ command to inspect paths before `run`.
 
 | Venue | Entry point | Range given by | Book seed for a bounded run | Repair procedures |
 | --- | --- | --- | --- | --- |
+| Crystal | `crystal_recorder` with `END_BLOCK` | Blocks | Chain walk at `START_BLOCK - 1` | None |
+| Perpl | `backfill.py --exchange perpl` | Blocks | Chain walk at `START_BLOCK - 1` | [Closing orders; V1/V2 and expiry](perpl.md#repairing-recorded-history) |
 | Databento | `backfill.py --exchange db\|xnas\|arcx\|bats\|xnys\|iexg\|edgx` | Timestamps | None for `mbp-1`/`cmbp-1`/`mbp-10`; most recent `20:30 America/New_York` (or `DATABENTO_MBO_SEED_START_NS`) for `mbo` | None |
 | Pyth Pro | `backfill.py --exchange pyth` | Timestamps | None: every fresh quote is a full image | None |
 | Kuru (retired) | `backfill.py --exchange kuru` | Blocks | See the storage contract in [the market data spec](../../venues/market-data/kuru.md) | None |
-| Perpl | `backfill.py --exchange perpl` | Blocks | Chain walk at `START_BLOCK - 1` | [Closing orders; V1/V2 and expiry](perpl.md#repairing-recorded-history) |
-| Crystal | `crystal_recorder` with `END_BLOCK` | Blocks | Chain walk at `START_BLOCK - 1` | None |
 
 - **Kuru (the first protocol) is retired:** nothing records or trades it, and
   KURU2 replaced it on the same markets. Its row and
   [fixture example](fixtures.md#kuru-fixture-example-retired-venue) stay
   because the checked-in Kuru fixtures still reproduce from them.
 - **Other on-chain venues**, such as KURU2, backfill by running their recorder
-  with `END_BLOCK`.
-- **Live-only venues cannot be backfilled** (Binance, Bitget, Bybit, CDC,
-  Coinbase, Gate, KuCoin, HelloTrade, Hyperliquid, Kraken, Lighter, OKX,
-  Polymarket, Upbit). Stopped recording
+  with `END_BLOCK` (or `END_CHECKPOINT` for Aftermath Perps).
+- **Live-only venues cannot be backfilled** (ATLAS, Based, Binance, Bitget,
+  Bybit, CDC, Coinbase, Extended, Gate, HelloTrade, Hyperliquid, Kraken,
+  KuCoin, Lighter, OKX, Polymarket, QFEX, Travix, Upbit). Stopped recording
   leaves a gap that only an independent recording can fill. See
-  [Live recording setup](../recorder-setup/README.md).
+  [Live recording setup](../recorder-setup/README.md#which-venues-can-re-fetch).
 
 ## Databento
+
+Databento offers two book-schema families: **MBP** (*Market-By-Price*, such as
+`MBP-1`, `CMBP-1`, and `MBP-10`) delivers aggregated top-N price-level
+snapshots that are self-contained at any start time, whereas **MBO**
+(*Market-By-Order*) is an incremental per-order event log (add, modify, cancel,
+fill). Because MBO carries diffs rather than snapshots, a bounded MBO backfill
+must seed by replaying forward from the daily closed/pause window when the book
+is empty before writing the requested range.
 
 - **Range:** timestamps. No block, RPC, or checkpoint options.
 - **Data:** historical `MBP-1`, `CMBP-1`, or `MBP-10` plus `Trades` (or

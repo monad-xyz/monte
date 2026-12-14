@@ -20,7 +20,7 @@ Live-only full-depth 100 ms book, 10 ms BBO overlay, and public trade feed for E
 - **Mixed trade-vs-book ordering (no local cleaning):** 7 of 9 matched live BTC trades arrived 5.6–13.2 ms before the 10 ms BBO update, while 2 of 9 arrived 0.7–3.2 ms after it. `trades_lead_the_book` is therefore `false` so the Engine does not double-subtract book-first prints.
 - **No venue-time simulation yet:** `supports_venue_time` is `false` until multi-hour live recordings characterize clock stability across the 100 ms full-book, 10 ms BBO, and public-trades streams.
 - **No config hot-reload:** adding or removing markets requires restarting `monte-recorder-extended.service`.
-- **Order-book USD/USDC markets only:** RFQ markets (`isRfq: true`) and markets whose `collateralAssetName` is not `USD` or `USDC` are refused at startup.
+- **Order-book USD/USDC markets only:** Request for Quote (`RFQ`, bilateral off-book quote markets where `isRfq: true`) and markets whose `collateralAssetName` is not `USD` or `USDC` are refused at startup.
 - **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
 :::
 
@@ -53,16 +53,16 @@ Live-only full-depth 100 ms book, 10 ms BBO overlay, and public trade feed for E
 
 ### Trades and book alignment
 
-- **Trade rows:** `publicTrades/{market}` delivers prints with price, quantity, aggressor side (`BUY`/`SELL`), trade ID (`i`), trade type (`TRADE`, `LIQUIDATION`, `DELEVERAGE`), and match timestamp (`T`).
+- **Trade rows & non-book filtering:** `publicTrades/{market}` delivers prints with price, quantity, aggressor side (`BUY`/`SELL`), trade ID (`i`), trade type (`TRADE`, `LIQUIDATION`, `DELEVERAGE`), and match timestamp (`T`). All three trade types are archived with `tradeType`, while both live publishing (`ExtendedTradeExtra::is_book_trade`) and replay (`book_trade_type: Some("TRADE")`) filter out `LIQUIDATION` and `DELEVERAGE` so only regular order-book `TRADE` prints reach consumers and signals.
 - **Initial backlog skipped:** on subscribe (`seq == 1`), Extended replays a recent trade-history batch. Batches are sorted ascending by trade ID, and initial-batch prints older than `connect_time_ms - 2000 ms` are skipped so live and replay streams start cleanly at the connection boundary.
 - **Positive price and size only:** prints without a positive price and size are dropped before archiving and live publishing; see [Trades](../../architecture/venue-book-messages.md#trades).
 - **Trade-vs-book timing:** in a 7-minute live mainnet capture on `BTC-USD` (2026-12-11), 7 of 9 matched trades arrived 5.6–13.2 ms (median 8.9 ms) before the 10 ms BBO update, while 2 of 9 arrived 0.7–3.2 ms after it. `trades_lead_the_book` is left `false` so the Engine does not double-subtract book-first trades; see [Handling Leading Trades](../../analysis/leading-trades.md) and [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades).
-- **Simulation:** uses `QueueModel::Levels` with level changes (`images: false`), `book_lead_ns: 5 ms`, and `crossing_spares_canceling: false`; see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#extended).
+- **Simulation:** uses `QueueModel::Levels` configured for incremental level diffs rather than full book images (`images: false`), a 5 ms book lead (`book_lead_ns: 5 ms`), and standard cancel-race fills (`crossing_spares_canceling: false`, meaning an opposing quote crossing our resting price still fills our order while a cancel is in flight); see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#extended).
 
 ### Clock and latency
 
 - **Replay clock:** runs on the recorder's receive time (`receivedTimestampNs`), monotonically clamped per market across its three WebSocket streams and strictly advancing past the previous flushed envelope so live NATS envelopes and Avro replay packets share identical packet boundaries. Each row also preserves `timestampNs` (venue ms timestamp converted to ns, or clamped receive time on 1-minute recorder snapshots), nullable `eventTimestampNs` (envelope `ts` on trades), and `sourceStream` (`full`, `bbo`, or `trades`). See [Timestamps](../../concepts/timestamps.md).
-- **Venue time (`supports_venue_time: false`):** deferred until multi-hour recordings characterize clock stability across the three streams.
+- **Venue time (`supports_venue_time: false`):** deferred until multi-hour recordings characterize clock stability across the three streams; see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
 
 ## Gaps and Validity
 

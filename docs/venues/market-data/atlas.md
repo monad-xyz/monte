@@ -29,18 +29,18 @@ Live-only level-delta and trade feed for ATLAS perpetual and spot markets, from 
 - **Native ID:** the `marketId` from `atlas.getSymbols` (`4294967297` is the BTC perp; a spot market's is its `id`).
 - **Instrument ID:** a perp is its base, its quote and `P` (`BTCUSDT-PERP` is `ATLAS.BTCUSDTP`); a spot market is its base then its quote (`ZRO/USDT` is `ATLAS.ZROUSDT`). The rule is in `crates/venues/src/atlas.rs`, with a test pinning every mainnet market's name.
 - **Validation & units:** at startup the recorder looks each market up with `atlas.getSymbols` and refuses an unlisted `marketId` or a market whose size multiplier is not 1.
-- **Market definitions:** each segment header carries the instrument, `marketId`, kind, the venue's symbol, base, quote, tick size, lot size, minimum and maximum order size and notional, and the aggressive collar under `market_definition`. Simulation reads the lot size, minimum order size and minimum notional from it. See [Market Definitions](../../architecture/market-definitions.md).
+- **Market definitions:** each segment header carries the instrument, `marketId`, kind, the venue's symbol, base, quote, tick size, lot size, minimum and maximum order size and notional, and the aggressive collar (the maximum price band beyond the reference price that aggressive orders may cross, preventing extreme sweeps) under `market_definition`. Simulation reads the lot size, minimum order size and minimum notional from it. See [Market Definitions](../../architecture/market-definitions.md).
 
 ### Book
 
-- **One venue snapshot, then level changes:** `order_book` sends a snapshot on subscribe, then each change as an absolute level quantity (`"0"` removes a level). The recorder subscribes with `interval` `0ms`, every change rather than 50 ms conflations.
+- **One venue snapshot, then level changes:** `order_book` sends a snapshot on subscribe, then each change as an absolute level quantity (`"0"` removes a level). The recorder subscribes with `interval` `0ms`, receiving every change rather than 50 ms conflations (time-batched updates that merge multiple book changes into one periodic frame).
 - **Message order:** each book message carries `updateId` (increasing, not contiguous), and each change names the message before it (`prevUpdateId`). There is no checksum.
-- **Seeding:** like Lighter's, the feed does not wait for a snapshot (`feed_waits_for_a_snapshot` is false), since one comes only on subscribe.
+- **Seeding:** like Lighter's, the feed does not wait for a snapshot (`feed_waits_for_a_snapshot` is false), since one comes only on subscribe; see [How each venue seeds](../../architecture/market-data-feeds.md#how-each-venue-seeds).
 
 ### Trades and book alignment
 
 - **Trades:** `trades` sends the last 50 trades on subscribe, then each new trade with its aggressor side. The trades sent on subscribe are history and are not recorded.
-- **Trades leading the book:** not measured yet, so the Engine does not apply trades to the book (`trades_lead_the_book` is false).
+- **Trades leading the book:** not measured yet, so the Engine does not apply trades to the book (`trades_lead_the_book` is false); see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades).
 
 ### Clock and latency
 

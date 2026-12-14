@@ -9,10 +9,11 @@
 - **Never edit a fixture by hand, or regenerate one just to pass.**
   Regenerate it, then explain every changed row, column, and value;
   unexplained churn blocks the commit.
-- **Signal sampling tests always rewrite their fixtures.** A run writes each
-  output over its fixture and fails if that changed it, so the change is in
-  the working tree for review. Simulation fixtures are regenerated with
-  `REGENERATE_SIMULATION_FIXTURES=1`.
+- **Normal test runs never modify checked-in fixtures.** A mismatch fails and
+  leaves the working tree clean; regenerate intentionally with
+  `REGENERATE_SIGNAL_FIXTURES=1` (signal sampling) or
+  `REGENERATE_SIMULATION_FIXTURES=1` (simulation), then review
+  `git diff tests/fixtures`.
 - **Before changing a signal or venue parser,** make sure a signal sampling
   test shows the current behavior, adding one in an earlier commit if not.
 - **Every input is checked in;** CI downloads no data, and tests that call
@@ -153,7 +154,7 @@ one subdirectory per strategy instead.
   on fill counts, positions, and PnL still run against the new numbers.
 - Every result is checked for the PnL identity
   `closed_usd + sum(ending_position * ending_mark_price) == pnl` and for
-  `pass_volume + aggr_volume == volume`.
+  `pass_volume + aggr_volume == volume` (passive/maker + aggressive/taker).
 - Run the simulation tests after any actor or strategy change. A change that
   makes any case's `pnl` reach -1000 or below needs calling out in review.
 
@@ -170,13 +171,16 @@ Feed replay has unit tests only, no fixtures.
 
 ## Making Test Data
 
-On-chain test data (Kuru, Perpl) comes from
-`scripts/market_data/fixture.py`, which writes the seed book snapshot from the
-minute before the window and the events through 60 seconds after it, as
-`SEGMENT_SECONDS=900` segments. Run it with `plan` first, then `run`; the full
-example is in
-[Data Backfill](../operations/data-backfill/fixtures.md). Keep windows
-short: every segment is checked in.
+On-chain test data for `PERPL` (and the retired `KURU1` venue, via
+`--exchange kuru`) comes from `scripts/market_data/fixture.py`, which writes
+the seed book snapshot from the minute before the window and the events through
+60 seconds after it, as `SEGMENT_SECONDS=900` segments. Run it with `plan`
+first, then `run`; the full example is in
+[Data Backfill](../operations/data-backfill/fixtures.md). Test data for
+`KURU2` (the active Kuru protocol) and other on-chain venues (`CRYSTAL`,
+`UNIV3`, `UNIV4`, `SLIPSTREAM`) is recorded directly by their recorders under
+`tests/fixtures/market_data/<venue>/`. Keep windows short: every segment is
+checked in.
 
 ## Reviewing A Fixture Diff
 

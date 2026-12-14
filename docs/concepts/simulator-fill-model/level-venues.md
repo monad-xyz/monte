@@ -14,10 +14,11 @@
   fills it,** at its own price, from only what those levels hold. A crossed
   book message fills nothing, and on Lighter neither does one crossing an
   order whose cancel or modify is already in flight.
-- **On Coinbase, Gate, Hyperliquid, and Polymarket the book can lead its trades.** A drop still
-  counts as a cancel, but a trade within the venue's book lead that the drop
-  explains is the same trade: the cancel share goes back and the trade takes
-  the queue ahead instead, so the drop is not counted twice.
+- **On Coinbase, Extended, Gate, Hyperliquid, and Polymarket the book can lead
+  its trades.** A drop still counts as a cancel, but a trade within the venue's
+  book lead that the drop explains is the same trade: the cancel share goes
+  back and the trade takes the queue ahead instead, so the drop is not counted
+  twice.
 
 Read [Simulator Fill Model](README.md) first for the order-by-order queue and
 trade-through rules. Each venue's measurements:
@@ -91,9 +92,10 @@ How they move:
 The share of a cancel that was ahead of ours is `(ahead / level) ^ k`, with
 `k` the simulator's `level_cancel_ahead_exponent` (default 2).
 
-- **Above 1, cancels come more from the back**, where the newest orders are.
-  With the default, a tenth of the level ahead takes a hundredth of a cancel,
-  and half of it a quarter.
+- **Above 1, cancels come more from the back**, because front-of-queue orders
+  hold valuable fill priority and are canceled less often than newer orders
+  near the back. With the default, a tenth of the level ahead takes a
+  hundredth of a cancel, and half of it a quarter.
 - **`k = 1`** spreads cancels evenly.
 - **Bounded by the queue:** no more than was ahead, and at least whatever
   exceeded the quantity behind. A cancel with nothing behind ours was all
@@ -131,8 +133,9 @@ The share of a cancel that was ahead of ours is `(ahead / level) ^ k`, with
   - An order of ours on it keeps the quantity it had ahead.
   - One joining there joins behind what the level last held, rather than
     resting out of view.
-  - Read the other way, every move of the touch would take the far end of the
-    book as canceled, and, on a venue whose book leads its trades, as traded.
+  - Read the other way, every BBO move pushing the deepest level out of the
+    snapshot window would treat the far end of the book as canceled, and, on a
+    venue whose book leads its trades, as traded.
 
 ## Book messages that cross our orders
 
@@ -153,12 +156,13 @@ prints for it, since the venue had no order of ours to trade with.
   modify of ours was in flight when the book message came, the order is not
   filled.
   We were racing the other side's order, and the levels cannot say which got
-  there first. Where the order that came to rest was post-only, as makers
-  repricing onto our price usually are, the venue refused it on meeting
-  ours. An order we were not trying to move would have rested there to meet
-  it, and fills. On Lighter a post-only order pays no speed bump, where any
-  other order waits 300 ms on a Standard account, so its makers' quotes are
-  post-only. Other level venues keep the plain rule.
+  there first. Where the order that came to rest was post-only (maker-only,
+  rejected if it would cross a resting order), as makers repricing onto our
+  price usually are, the venue refused it on meeting ours. An order we were
+  not trying to move would have rested there to meet it, and fills. On Lighter
+  a post-only order pays no speed bump, where any other order waits 300 ms on
+  a Standard account, so its makers' quotes are post-only. Other level venues
+  keep the plain rule.
   - **Why:** on Lighter MON (2026-11-25), before this rule, 78% of a
     Quoter's simulated fills came from book messages with no trade printing,
     at about −8 bps markout, against +5 bps for the fills trades explained:
@@ -184,18 +188,19 @@ a venue that sends changes, the next change to that level.
 - **A new order of ours** joins behind what is left.
 - **A post-only order** is not rejected against liquidity a trade already
   took.
-- **On a venue that sends changes,** a trade no change shows within a second
-  was one the book had already shown, and the level stands as last shown.
-  Changes follow their trades within 150 ms on Bybit, OKX, and Lighter, 4 ms
-  on Kraken, and 600 ms on Coinbase.
+- **On a venue that sends changes,** if no book update reflects a trade within
+  1 s, the simulator assumes the book had already shown it and restores the
+  level to its last shown quantity. Changes follow their trades within 150 ms
+  on Bybit, OKX, and Lighter, 4 ms on Kraken, and 600 ms on Coinbase.
 
 ## Books That Lead Their Trades
 
-On Coinbase, Gate, Hyperliquid, and Polymarket, the book message that shows a trade often
-arrives before the trade. Read as above, the drop would count as a cancel,
-taking a share of the quantity ahead of ours, and the trade that follows
-would take the quantity ahead again. So on those venues a drop no trade has
-explained is kept for a short window, the venue's **book lead**:
+On Coinbase, Extended, Gate, Hyperliquid, and Polymarket, the book message
+that shows a trade often arrives before the trade. Read as above, the drop
+would count as a cancel, taking a share of the quantity ahead of ours, and the
+trade that follows would take the quantity ahead again. So on those venues a
+drop no trade has explained is kept for a short window, the venue's **book
+lead**:
 
 - **The drop counts as a cancel**, as anywhere, and an order of ours remembers
   how much of it came from ahead.

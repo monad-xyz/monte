@@ -16,7 +16,8 @@
   enabled only once recordings show how its trades are ordered against the
   book messages that show them. Measure this as described in
   `docs/concepts/simulator-fill-model/level-venue-measurements.md`
-  ("Enabling another venue"), record the result there, and set `images` and
+  ("Enabling another venue"), record the result there, and set `images`
+  (whether the venue sends periodic full-book snapshots) and
   `book_lead_ns` from it. A venue with no queue model is refused by the
   simulation spec, and the queue model must never be guessed: with the wrong
   book lead, a trade the book showed first is counted twice against the
@@ -37,9 +38,10 @@
   set `fills_report_fees: false`; the adapter then charges configured or
   default fees.
 - Live order size rules and simulated ones must agree. Size the strategy's
-  orders with the venue's grid, minimum quantity, and minimum value from
-  `order_rules`, and record the same limits in the market definition so
-  `recorded_size_rules` gives them to simulation.
+  orders with the venue's grid (quantity step), minimum quantity, and minimum
+  value (notional, `price × quantity`) from `order_rules`, and record the same
+  limits in the market definition so `recorded_size_rules` gives them to
+  simulation.
 - Avoid duplicating order-entry boilerplate across venues. Order entry runs on
   its own `<venue>-oe` worker thread (`WorkerVenue`), so the main thread only
   enqueues requests and drains events. Reuse shared infrastructure
@@ -51,7 +53,8 @@
   against the venue's own market data, cancel resting orders through
   `resting_at_startup`, and read the starting position from the account
   (perps) or from `target_base_quantity` (spot) in `venue_position`. Refuse
-  to start on an order in another market.
+  to start on an order in another market (which signals another strategy or
+  trader is sharing this wallet).
 - Record all common order-entry timestamps
   (`docs/core-workflow/post-trade-analysis.md`, "Latency Timestamps") and do
   not throw away exchange timestamps. The strategy holds each action record
@@ -104,8 +107,9 @@
   covers, not the default.
 - Recover a lost connection, or fail. After a reconnect, settle every open
   order from the venue's order status and fill history. A fill the strategy
-  did not place, a liquidation, or a position the fills do not explain is
-  fatal. On a fatal, and on shutdown with orders open, cancel them.
+  did not place, a liquidation (forced venue close on low margin), or a
+  position the fills do not explain is fatal. On a fatal, and on shutdown with
+  orders open, cancel them.
 - Wire the config through: a `VenueConfig` variant with its `KeyUse`,
   validation, `worker_venue`, `multi_venue`, `venue_position`,
   `wallet_lock` (claim the key, and the account if it differs),

@@ -7,17 +7,18 @@
   [market_data.rs](../../crates/feed/src/market_data.rs) and the venue Avro
   schema are the reference.
 - **A trade's side is the aggressor's:** a buy consumes asks, a sell consumes
-  bids. Coinbase archives keep the maker side, and replay and the live
-  publisher convert it.
+  bids. Coinbase archives keep the maker side (the resting counterparty's
+  side), and replay and the live publisher convert it.
 - **On-chain fills carry their book change** as one combined trade and order
   update, so a consumer never sees the fill twice.
 - **A multi-level batch is applied whole before its one callback,** not one
   callback per level.
 - **Every feed removes stale orders and levels from the evidence venues
-  send,** since no venue publishes a crossed book. On order-by-order venues a
-  trade or resting order at P removes orders crossing P; on level venues a
-  delta that leaves a level resting removes levels crossing it. Comparisons
-  are strict, so a locked book is left alone, and each removal is logged as a
+  send,** since no venue publishes a **crossed** book (`best_bid > best_ask`).
+  On order-by-order venues a trade or resting order at P removes orders
+  crossing P; on level venues a delta that leaves a level resting removes
+  levels crossing it. Comparisons are strict, so a **locked** book
+  (`best_bid == best_ask`) is left alone, and each removal is logged as a
   `WARN`.
 - **Order-by-order recorders apply the same rule to their book snapshots,**
   so a snapshot never restores an order consumers removed.
@@ -135,9 +136,10 @@ Venue notes:
   `PassiveBandUpdated` logs.
   - An active trade record carries the maker order's remaining size, so it
     reduces that order; a zero remainder removes the whole order, dust
-    included. Its `TradeOrderUpdate::Kuru2` also carries the trade id, maker
-    and taker account ids, and the maker fee.
-  - Passive-band depth is one synthetic order per band and side,
+    (sub-minimum leftover size) included. Its `TradeOrderUpdate::Kuru2` also
+    carries the trade id, maker and taker account ids, and the maker fee.
+  - Passive-band depth (KURU2's built-in on-chain AMM liquidity alongside the
+    order book) is one synthetic order per band and side,
     `passive-bid-<lowPrice>` and `passive-ask-<lowPrice>`, recomputed from
     each band update, so a passive fill only prints the trade.
   - `minSizeAfterBlock` stale-size caps are not modelled.
@@ -146,8 +148,10 @@ Venue notes:
 
 ## Removal of stale orders and levels
 
-No venue publishes a crossed book, so anything resting through the other side
-is something a consumer missed the removal of. On an order-by-order venue a
+No venue publishes a **crossed** book (`best_bid > best_ask`; by contrast, a
+**locked** book has `best_bid == best_ask` and is left alone by the strict
+comparisons below), so anything resting through the other side is something a
+consumer missed the removal of. On an order-by-order venue a
 missed cancel would otherwise persist forever: the venue never resends its
 book, and the recorder's minute book snapshots come from its own state. Both
 venue kinds repair this from the evidence they send: order-by-order venues
@@ -180,9 +184,9 @@ the same orders:
   and keeps asks at 100 and above.
 - Every order at each affected price goes.
 - For a fill carrying its maker's book change, P is the maker's resting price,
-  not the print: a Perpl fill can print below the bid it fills, and judging by
-  the print would remove the maker's own order. A bare trade has only its
-  print.
+  not the print (the reported trade execution price): a Perpl fill can print
+  below the bid it fills, and judging by the print would remove the maker's own
+  order. A bare trade has only its print.
 - Comparisons are strict: orders at P stay, and a locked book is left alone.
 - A cancel or a full fill leaves nothing resting and removes nothing.
 - A fill's trade price is applied with the maker's book change, so the book
@@ -192,8 +196,9 @@ the same orders:
   carrying the removal. A synthetic book cycle only ever follows a trade that
   changed the book.
 - The exchange simulator keeps its own book for queue positions and applies
-  the same rule, so a stale order cannot reject a simulated post-only order or
-  take a fill after the feed dropped it.
+  the same rule, so a stale order cannot reject a simulated post-only order (a
+  maker-only limit order rejected if it would cross the opposite side) or take
+  a fill after the feed dropped it.
 
 No update is published for a removal; each consumer works it out from the
 same updates. The live runtime prints each removal and writes it to the
@@ -233,10 +238,10 @@ resting proves the other side does not rest through it:
   the batch itself rests, so what goes is the level the move left behind.
 - **Exception: a batch whose own levels cross** (no venue sends one; it says
   both sides at once). Removing on it would take the levels the batch just
-  rested, nearest the touch, where a strategy prices, and leave a book that
-  no longer crosses, so the [crossed-book hold](feed-validity.md#crossed)
-  would not catch it. Such a batch is applied and left crossed, so the hold
-  does catch it.
+  rested, nearest the touch (best bid and ask), where a strategy prices, and
+  leave a book that no longer crosses, so the
+  [crossed-book hold](feed-validity.md#crossed) would not catch it. Such a
+  batch is applied and left crossed, so the hold does catch it.
 - A trade on a level venue proves nothing about which side is stale, and a
   book a snapshot seeds crossed is left to the crossed-book hold. (Separately,
   on venues whose trades lead the book, a trade clears the levels it printed

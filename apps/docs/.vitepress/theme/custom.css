@@ -1,0 +1,39 @@
+:root {
+  /* Expand layout up to 1760px on wide screens while keeping 1440px–1760px sidebar offsets exact */
+  --vp-layout-max-width: min(100vw, 1760px);
+}
+
+/* Remove VitePress's 688px cap on the doc column so wide tables use available screen width */
+#VPContent .VPDoc .content-container {
+  max-width: 100%;
+}
+
+@media (min-width: 1280px) {
+  #VPContent .VPDoc .content {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  #VPContent .VPDoc .aside {
+    flex: 0 0 256px;
+  }
+}
+
+/* Keep prose comfortable to read while letting tables, code blocks, images, and diagrams expand */
+.vp-doc > div > p:not(:has(img)),
+.vp-doc > div > ul,
+.vp-doc > div > ol,
+.vp-doc > div > blockquote {
+  max-width: 82ch;
+}
+
+/* Let wide tables span the full available column before scrolling horizontally */
+.vp-doc table {
+  width: max-content;
+  max-width: 100%;
+}
+
+.vp-doc th,
+.vp-doc td {
+  padding: 8px 12px;
+}

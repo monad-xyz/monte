@@ -53,9 +53,12 @@ sudo systemctl start monte-spool-ingest.service
 
 ## Recorder diagnostics
 
-Recorders with diagnostic-spool support record skipped unconfigured-market
-events and keep recording configured markets. Other errors can still stop a
-recorder.
+Some venues deliver events over shared streams — especially on-chain singleton
+or router contracts that emit logs for every market on the contract, not just
+the ones configured on your host. Recorders with diagnostic-spool support
+record those skipped unconfigured-market events to the diagnostic spool and
+keep recording configured markets rather than crashing. Other errors can still
+stop a recorder.
 
 - `MARKET_DATA_DIAGNOSTIC_SPOOL` selects the diagnostic spool directory.
 - The spool decouples recording from database availability: events accumulate as

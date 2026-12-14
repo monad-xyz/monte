@@ -33,7 +33,7 @@ The generated Strategy JSON fully specifies the Strategy. Top-level keys:
 | `feeds` | Generated feed subscriptions. |
 | `feed_settings` | Optional instrument-to-settings map; see [Feed settings](#feed-settings). |
 | `max_short_position` | Optional absolute maximum short exposure in base units, per instrument; see [Position Model](README.md#position-model). |
-| `max_order_price_deviation_bps` | Optional per-instrument price collar in basis points against the instrument's own book (excluding own resting orders). |
+| `max_order_price_deviation_bps` | Optional per-instrument price collar (safety bound blocking orders priced too far from the instrument's own book, excluding own resting orders), in basis points. |
 | `global_position_projectors` | Optional position conversion definitions. |
 | `pnl_mark_signal` | Optional Signal ID, or instrument-to-Signal-ID map. Without it, the runtime uses the first Actor valuation for each instrument. |
 | `pnl_monitor_params` | [PnL monitor](README.md#pnl-monitor) parameters. |
@@ -141,8 +141,8 @@ beyond subscribing to it. The feeds themselves stay generated.
 Venues that stream absolute level quantities (Binance, Bybit, Coinbase, Gate,
 Kraken, Lighter, OKX), and SLIPSTREAM, UNIV3, and UNIV4 pools, whose drawn books run to 501
 levels a side, can send far more book than a Strategy prices against.
-Holding it is not free: every change near the touch shifts the side, and every
-read of the book copies it.
+Holding it is not free: every change near the BBO (top of book) shifts the
+side, and every read of the book copies it.
 
 - A Coinbase ETH-USD book runs to about 19,500 levels, the furthest beyond a
   hundred times the midpoint.

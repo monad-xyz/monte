@@ -21,6 +21,7 @@
   every envelope it numbers, even one that normalizes to no updates: a hole in
   `publisher_sequence` holds the consumer's feed invalid.
 
+Book models and feed semantics: [Market Data](../concepts/market-data.md).
 Settings and supervision: [Live Recording Setup](../operations/recorder-setup/README.md).
 On-chain engine and storage: [Market Data Storage And Replay Spec](../reference/market-data-spec/README.md).
 Past ranges: [Data Backfill](../operations/data-backfill/README.md). Output
@@ -52,6 +53,13 @@ and OKX, and one per Databento `(dataset, schema)` subscription).
 | Market-data API, quotes only | [Pyth Pro](../venues/market-data/pyth.md) | `RotatingAvroWriter`; `pyth_backfill` for history | Yes, through the REST history API |
 | On-chain, order-by-order | Crystal, KURU2, Perpl | The shared on-chain engine (`OnchainVenue`) | Yes, from chain logs |
 | On-chain, levels drawn from a pool | SLIPSTREAM, UNIV3, UNIV4 | The shared on-chain engine (`OnchainVenue`) | Yes, from chain logs |
+
+In this table and below, **level-based** feeds report aggregated quantity per
+price level (`price → qty`), **order-by-order** feeds report individual resting
+orders with order IDs, **pool** feeds discretize an on-chain AMM liquidity
+curve into price levels, and Databento's **MBO** vs. **MBP-N** schemas stand
+for Market-By-Order (individual orders) vs. top-N Market-By-Price (aggregated
+levels).
 
 Whether a venue can re-fetch the past is the main difference between the
 kinds: it decides how restarts work, whether a gap is permanent, and whether

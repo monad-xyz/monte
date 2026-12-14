@@ -22,7 +22,7 @@ Live trading on Perpl on-chain perpetuals on Monad (chain 143), sending transact
 ::: warning Watch out
 - **New markets require a commit:** order entry looks up `perpId` in `crates/market_data/config/perpl-market-ids.json`; startup refuses unlisted instruments.
 - **Reused exchange order numbers:** Perpl reuses order numbers once an order leaves the book. A late cancel hitting a newer order cancels it (reported as expiry); a late `Change` hitting a newer order stops the strategy fatally.
-- **Every `Quoter` must set `post_only: true`, and `leverage` has no default:** Perpl interprets `0` leverage as market maximum.
+- **Every `Quoter` must set `post_only: true`, and `leverage` has no default:** `post_only: true` prevents resting quotes from accidentally crossing and taking liquidity inside a placement tx (and Perpl interprets `0` leverage as market maximum).
 - **Dedicated wallet only (`direct`) & regional limits (`forwarded`):** any manual wallet tx moves the nonce and stops `direct`; Perpl refuses the `forwarded` trading API from some regions including the US. The `forwarded` adapter has not yet traded live.
 :::
 
@@ -34,11 +34,11 @@ Sending, polling in chain order, 250 ms cadence, retries, and reorg handling fol
 
 | Aspect | Behavior |
 | --- | --- |
-| **Submission (`direct`)** | One `execOrders` tx per request with `revertOnFail: false`. Exchange refusals (e.g. `OrderPostFailed` on crossing post-only) log their reason without reverting; reverts (e.g. OOG) also map to rejections (both count toward [submit-reject policy](../../architecture/prod-strategy-architecture.md#submit-rejects)) |
-| **Post-only** | Every `Quoter` must set `post_only: true` (validated at startup); no reduce-only, no expiry; opposite-side orders net or flip |
-| **IOC** | Takes liquidity; matches at most **8** makers per IOC under the 1,500,000 gas limit (`direct`); unfilled remainder expires |
-| **Modify (`Change`)** | Moves resting order to new price/size under same exchange order ID. Reported once the block executes (cannot cancel/modify while in flight). Fills before belong to old order, after to new. Crossing/failed change leaves old order resting and rejects new |
-| **Order IDs** | Cancels and changes name the exchange's order ID (known only after ack); no client order IDs |
+| **Submission (`direct`)** | One `execOrders` tx per request with `revertOnFail: false`. Venue refusals (e.g. `OrderPostFailed` on crossing post-only) log their reason without reverting; reverts (e.g. OOG) also map to rejections (both count toward [submit-reject policy](../../architecture/prod-strategy-architecture.md#submit-rejects)) |
+| **Post-only** | Every `Quoter` must set `post_only: true` (validated at startup so resting quotes never cross and take liquidity inside a placement tx); no reduce-only (orders that can only shrink an existing position) and no expiry — an opposite-side fill larger than the current position nets down to zero and flips to the opposite side |
+| **IOC** | Takes liquidity; matches at most **8** makers per IOC under the 1,500,000 gas limit (`direct`), so sweeping across more than 8 small resting orders either leaves the remainder unfilled (expired) or reverts out-of-gas (OOG) |
+| **Modify (`Change`)** | Moves resting order to new price/size under same venue order ID. Reported once the block executes (cannot cancel/modify while in flight). Fills before belong to old order, after to new. Crossing/failed change leaves old order resting and rejects new |
+| **Order IDs** | Cancels and changes name the venue's order ID (known only after ack); no client order IDs |
 | **Cancel-all** | None (`execOrders` takes one `Cancel` per order) |
 | **Price & size grid** | Price, size, and collateral decimals read from chain at startup; `tick_size` must land on price grid; excess decimals rejected, never rounded |
 | **Leverage cap** | Leverage above the market's cap returns an order rejection |
@@ -49,12 +49,12 @@ With `"order_entry": "forwarded"`:
 
 - **API submits, chain confirms:** requests carry our strictly increasing `orderDescId` (ms timestamp or > last forwarded ID; `OrderDescIdTooLow` retries once with a new ID) and settle from chain logs identically to `direct`. The forwarder may bundle multiple requests into one tx.
 - **TTL window:** each request may execute until `order_ttl_blocks` (20 when written) past the API's head (usually ~2 blocks behind chain, observed up to 20 behind on 2026-11-30); once polling passes that block with nothing on chain or from API, it rejects as `NotSent`.
-- **API order IDs:** cancels and changes name the API's order ID (reported ~1 block after landing; distinct from exchange order number). Requests before then wait up to 10 s; changes assign a new API ID; cancels send size `0`.
+- **API order IDs:** cancels and changes name the API's order ID (reported ~1 block after landing; distinct from venue order number). Requests before then wait up to 10 s; changes assign a new API ID; cancels send size `0`.
 - **Capabilities & timing:** same capabilities as `direct`. Mainnet measurements from Tokyo (2026-11-28, 23 orders): proposed block ~0.9 s p50, API report ~1.2 s, finalized ~1.4 s.
 
 ## Fills and Fees
 
-Perpl events index no field, so polling scans all exchange maker fills and removals and filters to this account (both modes).
+Perpl events index no field, so polling scans all venue maker fills and removals and filters to this account (both modes).
 
 - **Maker fills:** carry their fee.
 - **IOC fills:** accepted on execution, reporting one fill per maker taken with taker fee split by size; unfilled remainder expires.
@@ -64,7 +64,7 @@ Perpl events index no field, so polling scans all exchange maker fills and remov
 ## Position and Margin
 
 - **Starting position:** read from the account; see [Position At Startup](../../operations/live-strategies.md#position-at-startup).
-- **Leverage & netting:** every order locks collateral at `leverage`; positions net across sides (no reduce-only).
+- **Leverage & netting:** every order locks collateral at `leverage`; because Perpl has no reduce-only flag (to cap a fill at closing the position), opposite-side fills net down an open position and flip sign if they exceed it.
 - **Collateral:** deposit collateral into the Perpl account before running (adapter never creates an account or deposits).
 
 ## Startup and Shutdown

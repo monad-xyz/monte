@@ -59,8 +59,8 @@ venue / chain
 - Both live consumers run the same `MarketDataEngine` and rebuild the book
   from the same messages.
 - The strategy subscribes to its config's instruments; the viewer subscribes
-  to each open ladder's instrument on the `default` channel and rebuilds its
-  feed.
+  to the instrument of each open ladder (the UI's vertical order-book display)
+  on the `default` channel and rebuilds its feed.
 - Nothing downstream of the Engine maintains a book: a browser ladder reads
   the viewer process's reconstruction over SSE.
 
@@ -76,11 +76,13 @@ publishes nothing live, and KURU2 replaced it. Its rows stay here because its
 archived segments still replay exactly as they did.
 
 - **Order keyed**: the on-chain venues (built on the shared `OnchainVenue`
-  engine in `crates/market_data/src/onchain/`) and Databento MBO. Each resting
-  order is tracked, so a level holds a list of orders. An update names its
-  order; a removal sets that order's quantity to zero.
-- **Level**: the venue sends the quantity now resting at a price, and the
-  consumer overwrites what it held. No order identity.
+  engine in `crates/market_data/src/onchain/`) and Databento MBO
+  (Market-By-Order). Each resting order is tracked, so a level holds a list of
+  orders. An update names its order; a removal sets that order's quantity to
+  zero.
+- **Level**: the venue sends the aggregate quantity now resting at a price
+  (e.g. Databento MBP, Market-By-Price), and the consumer overwrites what it
+  held. No order identity.
 
 This decides everything below: an order-keyed consumer can only remove an
 order it already knows about.
@@ -136,8 +138,9 @@ no-op.
 
 - A consumer that starts mid-minute builds a partial book from deltas until
   the next book snapshot replaces it. Until then the book has only orders
-  created since it started: too thin, and usually too wide, because the
-  levels nearest the touch are the ones already resting.
+  created since it started: too thin (missing resting liquidity), and usually
+  too wide (an artificially large bid-ask spread), because the levels nearest
+  the touch (best bid and ask) are the ones already resting.
 
 ### How each venue seeds
 
@@ -253,14 +256,15 @@ stop sharing a host.
 
 ## Reference measurements
 
-Production host, 130 seconds across every `md.>` subject, as a baseline for
-the gaps above.
+Production host, ~130-second samples across every `md.>` subject, as a baseline
+for the gaps above (message volume and `publisher_sequence` gap counts come
+from separate sampling passes on the same host, so their totals differ).
 
 | Measure | Value |
 | --- | --- |
 | Subjects | 84 |
-| Messages | 119,931 (123 MB, ≈0.95 MB/s) |
-| Messages carrying `publisher_sequence` | 135,115 |
+| Messages (volume pass) | 119,931 (123 MB, ≈0.95 MB/s) |
+| Envelopes checked for `publisher_sequence` (sequence pass) | 135,115 |
 | Sequence gaps | 0 |
 | Session changes | 0 |
 | Subjects emitting `BookSnapshot` | 50 |

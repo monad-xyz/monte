@@ -107,12 +107,12 @@ or integer ID.
 
 | Venue | Native ID (in recorder config) | Canonical Instrument ID (everywhere else) |
 | --- | --- | --- |
-| Binance | `{"category": "perp", "symbol": "BTCUSDT"}` | `BINANCE.BTCUSDTP` |
-| Coinbase | `{"product_id": "MON-USD"}` | `COINBASE.MONUSD` |
-| OKX | `{"inst_id": "BTC-USDT-SWAP"}` | `OKX.BTCUSDTP` |
-| Hyperliquid | `{"coin": "xyz:TSLA"}` | `HYPERLIQUID.XYZ.TSLAUSDCP` |
 | KURU2 | `{"market_address": "0x..."}` | `KURU2.MONUSDC` |
 | Perpl | `{"market_id": 31}` | `PERPL.SOLAUSDP` |
+| Binance | `{"category": "perp", "symbol": "BTCUSDT"}` | `BINANCE.BTCUSDTP` |
+| Coinbase | `{"product_id": "MON-USD"}` | `COINBASE.MONUSD` |
+| Hyperliquid | `{"coin": "xyz:TSLA"}` | `HYPERLIQUID.XYZ.TSLAUSDCP` |
+| OKX | `{"inst_id": "BTC-USDT-SWAP"}` | `OKX.BTCUSDTP` |
 | Databento | `{"raw_symbol": "SPY"}` (+ dataset/schema) | `XNAS.DBMBP10.SPY` |
 | Pyth Pro | `{"pyth_lazer_id": 346}` | `PYTH.METAL.XAUUSD` |
 
