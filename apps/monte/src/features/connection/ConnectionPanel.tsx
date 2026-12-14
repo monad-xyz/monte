@@ -111,10 +111,7 @@ export function ConnectionPanel({ intro }: { intro?: Intro }) {
       const response = await fetch("/__desktop/connection", { method: "POST", signal: AbortSignal.timeout(10000), body: new URLSearchParams({ host: host.trim(), port: port.trim() }) });
       if (!response.ok) setError(await response.text());
       else {
-        // Settings keeps its route on reload. Only the introduction resumes a step.
-        if (intro) {
-          try { sessionStorage.setItem("monte.connect", "1"); } catch { /* start from Welcome */ }
-        }
+        // A new document binds every request to the new connection generation.
         location.reload();
         return;
       }

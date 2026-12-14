@@ -4,6 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
+  <style>
+    /* Match the introduction during a document reload, before the theme CSS arrives. */
+    html { background: var(--color-bg, #000); }
+    html[data-theme="light"] { background: var(--color-bg, #fff); }
+  </style>
   <title>monte</title>
   <link rel="icon" href="/mark.svg" type="image/svg+xml">
   <script>

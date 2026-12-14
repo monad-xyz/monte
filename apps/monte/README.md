@@ -425,7 +425,10 @@ pass the backend's origin check with no change on the server.
   when ssh fails it says what to do (an unknown host key, a key not loaded, a
   name ssh does not know, a VPN to connect), with the command to copy. It is
   the one step that waits for a connection, an exact health reply and a
-  complete connected snapshot. Saving during setup resumes this step.
+  complete connected snapshot. The main desktop window waits for the
+  first launch decision before showing the console. An opaque screen covers
+  the introduction while it loads. Saving during setup resumes Connect even
+  if the connection changes before the save response arrives.
   Each window belongs to a connection generation. A previous generation
   cannot send controls to a new destination. Acknowledgements are scoped
   to the destination and strategy session, health history to the destination. Host and port are saved in

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { DesktopStatus } from "../src/features/connection/desktop.ts";
-import { desktopIntro, listenForSetup, showIntro } from "../src/features/onboarding/intro.ts";
+import { desktopIntro, initialIntro, listenForSetup, showIntro } from "../src/features/onboarding/intro.ts";
 import { openConnectionSettings } from "../src/app/connection.ts";
 import { parseRoute, routeHref } from "../src/app/router.ts";
 import { DEFAULT_PREFS, validPrefs } from "../src/lib/prefs.ts";
@@ -30,9 +30,14 @@ test("finishing SSH does not skip the mock, and an unset connection reopens setu
   assert.equal(desktopIntro(desktop("unset"), prefs).step, 1);
 });
 
-test("saving the connection resumes setup before the SSH welcome is complete", () => {
-  assert.deepEqual(desktopIntro(desktop("connecting"), DEFAULT_PREFS, true), { key: "tunnelIntroDone", step: 1 });
-  assert.equal(desktopIntro(desktop("direct"), DEFAULT_PREFS, true).step, 0);
+test("the main desktop window waits for the first successful status check before showing the console", () => {
+  assert.equal(initialIntro({ page: "overview" }, true, false), "checking");
+  assert.equal(initialIntro({ page: "strategy", id: "demo" }, true, false), "checking");
+  assert.equal(initialIntro({ page: "settings", tab: "connection" }, true, false), null);
+  assert.equal(initialIntro({ page: "overview" }, false, false), null);
+  assert.equal(initialIntro({ page: "overview" }, true, true), null);
+  assert.equal(initialIntro({ page: "watch" }, true, false), null);
+  assert.equal(initialIntro({ page: "drawer" }, true, false), null);
 });
 
 test("legacy preferences do not mark the SSH welcome as seen", () => {

@@ -1,22 +1,7 @@
 /* The introduction: one quiet screen at a time over the page colour, the
    picture printed in the way the wordmark is, the words under it. */
 
-.onboarding {
-  position: fixed;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  max-width: none;
-  max-height: none;
-  padding: 0;
-  margin: 0;
-  border: none;
-  overflow: hidden;
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr) auto;
-  background: var(--color-bg);
-  color: var(--color-text);
-}
+.onboarding { grid-template-rows: auto minmax(0, 1fr) auto; }
 
 /* The corners: Skip and the steps on top, Back and the way on below. */
 .onboarding__top {
@@ -133,7 +118,6 @@
 .onboarding__logo.is-folded .onboarding__logo-rest { opacity: 0; transition: opacity var(--duration-slow) var(--ease-out) var(--duration-move); }
 .onboarding__logo.is-fading { opacity: 0; transition: opacity var(--duration-slow) var(--ease-out); }
 .onboarding__hero { display: block; }
-.onboarding::backdrop { background: transparent; }
 /* Keep the modal intercepting clicks until its wordmark has landed. */
 .onboarding.is-leaving { animation: onboarding-clear var(--intro-exit) linear both; }
 @keyframes onboarding-clear {

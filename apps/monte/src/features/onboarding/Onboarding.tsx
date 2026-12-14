@@ -16,7 +16,8 @@ import { notificationDetail, toggleNotifications } from "../../app/notifications
 import { alerts, controls, keys } from "./scenes.ts";
 import { Card, Item, Scene, SceneDelay, Step, type HeadingRef } from "./Step.tsx";
 import { Connect } from "./Connect.tsx";
-import type { IntroKey } from "./intro.ts";
+import { rememberIntro, type IntroKey } from "./intro.ts";
+import { useIntroDialog } from "./IntroCover.tsx";
 import { GLYPH_PATH, REST_PATH, printIn } from "../../app/BrandMark.tsx";
 import type { IconName } from "../../ds/Icon.tsx";
 import GradientASCII, { GLOW_COLORS } from "../../ds/Backdrop.tsx";
@@ -33,9 +34,10 @@ const HERO_WIDTH = 150;
 const TOP_HEIGHT = 18;
 const MARK_RATIO = 1024 / 242;
 
-export function Onboarding({ startAt = 0, doneKey, onDone }: {
+export function Onboarding({ startAt = 0, doneKey, onReveal, onDone }: {
   startAt?: number;
   doneKey: IntroKey | null;
+  onReveal: () => void;
   onDone: () => void;
 }) {
   const [step, setStep] = useState(startAt);
@@ -47,7 +49,7 @@ export function Onboarding({ startAt = 0, doneKey, onDone }: {
   const hero = useRef<HTMLDivElement>(null);
   const top = useRef<HTMLSpanElement>(null);
   const logo = useRef<HTMLDivElement>(null);
-  const root = useRef<HTMLDialogElement>(null);
+  const root = useIntroDialog();
   const last = STEPS.length - 1;
   // The connection step holds until there is one; every other can be passed.
   const blocked = step === 1 && !linked;
@@ -63,19 +65,13 @@ export function Onboarding({ startAt = 0, doneKey, onDone }: {
     if (leaving || !canClose) return;
     if (linked && doneKey) setPref(doneKey, true);
     if (reducedMotion()) onDone();
-    else setLeaving(true);
+    else {
+      onReveal();
+      setLeaving(true);
+    }
   };
 
-  // Make the rest of the console inert, including portalled menus.
-  useLayoutEffect(() => {
-    const dialog = root.current!;
-    const previous = document.activeElement;
-    dialog.showModal();
-    return () => {
-      dialog.close();
-      if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
-    };
-  }, []);
+  useLayoutEffect(() => rememberIntro(step), [step]);
 
   const live = useStore(dataLive);
   useEffect(() => {
@@ -197,7 +193,7 @@ export function Onboarding({ startAt = 0, doneKey, onDone }: {
       ref={root}
       style={{ "--intro-exit": `${OPEN_MS}ms` } as React.CSSProperties}
       onCancel={event => event.preventDefault()}
-      className={cx("onboarding", isDesktop && "onboarding--desktop", leaving && "is-leaving")}
+      className={cx("intro-surface", "onboarding", isDesktop && "onboarding--desktop", leaving && "is-leaving")}
       aria-labelledby="onboarding-title"
     >
       {still ? null : <Floor rising={leaving} light={theme === "light"} />}
