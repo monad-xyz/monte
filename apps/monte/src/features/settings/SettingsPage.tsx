@@ -130,9 +130,9 @@ export function SettingsPage({ onShortcuts }: { onShortcuts: () => void }) {
                 title="Controls"
                 detail={!controlsEnabled ? "Read only: modes and limits are changed elsewhere."
                   : state.controlsRefused ? `${refusalNote(state.controlsRefused)}.`
-                    : "This console can change strategy modes and limits."}
+                    : state.access === "available" ? "The backend accepts controls." : "Waiting for backend verification."}
               >
-                <span className="settings__value">{!controlsEnabled ? "Off" : state.controlsRefused ? "Refused" : "On"}</span>
+                <span className="settings__value">{!controlsEnabled ? "Off" : state.controlsRefused ? "Refused" : state.access === "available" ? "On" : state.access === "checking" ? "Checking" : "Unknown"}</span>
               </Row>
               {clickTradingBuilt ? (
                 <Row

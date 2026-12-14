@@ -82,6 +82,7 @@ export interface ConfirmOptions {
   title: string;
   body: ReactNode;
   confirmLabel: string;
+  renderAction?: (confirm: () => void) => ReactNode;
   danger?: boolean;
 }
 
@@ -114,7 +115,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
           </div>
           <div className="ds-modal__footer">
             <Button variant="ghost" onClick={cancel} data-autofocus>Cancel</Button>
-            <Button variant={request.danger ? "danger" : "primary"} onClick={() => close(true)}>{request.confirmLabel}</Button>
+            {request.renderAction ? request.renderAction(() => close(true)) : <Button variant={request.danger ? "danger" : "primary"} onClick={() => close(true)}>{request.confirmLabel}</Button>}
           </div>
         </Modal>
       ) : null}

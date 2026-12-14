@@ -185,8 +185,9 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
   overtake another change (but not a Stop already sent). A hold-to-confirm
   button shows its check only once the backend took the change.
 - **The data is old**: while the data is frozen, or the strategy's own
-  status is not current, only Stop and Reduce are left: both only lower
-  risk. Every confirmation
+  status is not current, only Stop remains available. Reduce can resume
+  trading from Stopped. Confirmation rechecks the session, mode, connection,
+  limits and immediate effect before sending. Every confirmation
   says how old the status it is based on is, and new drawdown limits at or
   below the current drawdown are flagged as acting the moment they apply.
   The Controls tab lists what this console sent and how each one ended.
@@ -202,8 +203,8 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
   backend rather than "All clear", and totals show "—".
   A drawdown limit of 0 is off, as the bot treats it.
 - **The backend is read-only, or wants a control token**: the console asks
-  once at start and, if the backend refuses controls, shows them disabled
-  and says why.
+  on connection and recovery, retrying an inconclusive or refused check
+  every 15 seconds. Only Stop is available during an inconclusive check.
 - **A feed has not been seeded yet** (just after a start): a warning, not a
   critical; the strategy does not quote on it until its first snapshot.
 - **A control is accepted but not yet applied**: the mode shows where it is

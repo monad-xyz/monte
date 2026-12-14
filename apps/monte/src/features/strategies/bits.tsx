@@ -74,7 +74,7 @@ export function ModeState({ strategy }: { strategy: Strategy }) {
   const pending = state.pending.get(strategy.strategy_id);
   if (pending?.kind !== "mode") return <ModeTag mode={strategy.mode} />;
   return (
-    <span className="mode-state" data-tip="Sent and accepted; waiting for the strategy's status to show it">
+    <span className="mode-state" data-tip={pending.unknown ? "No reply. Check the strategy status before retrying." : "Accepted. Waiting for the strategy status."}>
       <ModeTag mode={strategy.mode} />
       <Tag tone="accent">→ {f.modeLabel(pending.mode)}…</Tag>
     </span>

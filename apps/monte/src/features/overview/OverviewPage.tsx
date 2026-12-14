@@ -130,7 +130,7 @@ function ModeCell({ strategy }: { strategy: Strategy }) {
         label={`Change mode of ${name}`}
         tip={gate.reason || undefined}
         value={current}
-        disabled={gate.busy}
+        disabled={!gate.allows("Stopped") && !gate.allows("Normal")}
         onChange={mode => { void control.setMode(strategy, mode); }}
         options={MODE_CHOICES.map(choice => ({ value: choice.mode, label: choice.label, disabled: choice.mode !== current && !gate.allows(choice.mode) }))}
       />

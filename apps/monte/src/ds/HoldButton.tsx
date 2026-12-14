@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { cx } from "./cx.ts";
 import { Icon, type IconName } from "./Icon.tsx";
-import { reducedMotion } from "./motion.ts";
 import "./HoldButton.css";
 
 type Phase = "idle" | "holding" | "sending" | "done";
@@ -35,7 +34,7 @@ export function HoldButton({
   const timer = useRef<number | undefined>(undefined);
   const reset = useRef<number | undefined>(undefined);
   const button = useRef<HTMLButtonElement>(null);
-  const hold = reducedMotion() ? Math.min(duration, 800) : duration;
+  const hold = duration;
 
   const cancel = () => {
     window.clearTimeout(timer.current);
@@ -60,6 +59,10 @@ export function HoldButton({
     window.clearTimeout(timer.current);
     window.clearTimeout(reset.current);
   }, []);
+
+  useEffect(() => {
+    if (disabled && phase === "holding") cancel();
+  }, [disabled, phase]);
 
   const label = (text: ReactNode, glyph: IconName | undefined) => (
     <>

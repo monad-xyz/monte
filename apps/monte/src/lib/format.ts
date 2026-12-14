@@ -97,6 +97,12 @@ export function limit(value: unknown, decimals = 2): string {
   return fixed(number, Number.isInteger(number) ? 0 : decimals);
 }
 
+/** Confirm the number that will be sent, including sub-cent limits. */
+export function exactLimit(value: unknown): string {
+  const n = finite(value);
+  return n == null ? "—" : n === 0 ? "off" : String(n);
+}
+
 export function percent(value: unknown, decimals = 0): string {
   const number = finite(value);
   return number == null ? "—" : `${fixed(number * 100, decimals)}%`;
@@ -162,6 +168,8 @@ export function plural(count: number, word: string, many = `${word}s`): string {
 
 export function modeLabel(mode: unknown): string {
   if (!mode) return "Unknown";
+  if (mode === "NormalPaused") return "Normal · paused";
+  if (mode === "NormalOutsideTradingHours") return "Normal · off hours";
   if (mode === "ReducePosition") return "Reduce";
   if (mode === "ReducePositionPaused") return "Reduce · paused";
   if (mode === "ReducePositionOutsideTradingHours") return "Reduce · off hours";

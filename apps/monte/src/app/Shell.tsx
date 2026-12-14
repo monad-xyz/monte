@@ -217,9 +217,9 @@ export function TopBar({ onSearch }: { onSearch: () => void }) {
               <span className="status-pill__text">Controls refused</span>
             </span>
           ) : (
-            <span className="status-pill status-pill--controls" data-tip="This console can change strategy modes and limits">
+            <span className="status-pill status-pill--controls" tabIndex={0} data-tip={state.access === "available" ? "The backend accepts controls" : "Waiting for backend verification"}>
               <Icon name="bolt" size={14} />
-              <span className="status-pill__text">Controls on</span>
+              <span className="status-pill__text">{state.access === "available" ? "Controls on" : state.access === "checking" ? "Checking" : "Unverified"}</span>
             </span>
           )
         ) : null}

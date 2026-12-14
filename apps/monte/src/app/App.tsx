@@ -86,13 +86,14 @@ function useBackend(route: Route) {
 
   useEffect(() => initSounds(), []);
 
-  // Whether the backend takes controls: asked at start, and again every 15 s
-  // while it refuses, so a fixed token or a restart is picked up unasked.
+  // Probe again after every recovery, including first startup without a tunnel.
+  const live = useStore(() => store.dataLive() ? state.connectionEpoch + 1 : 0);
   useEffect(() => {
+    if (!live) return;
     void recheckControls();
-    const timer = window.setInterval(() => { if (store.state.controlsRefused) void recheckControls(); }, 15_000);
+    const timer = window.setInterval(() => { if (state.access !== "available") void recheckControls(); }, 15_000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [live]);
 
   useEffect(() => {
     stream.sync();

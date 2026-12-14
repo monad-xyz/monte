@@ -90,9 +90,11 @@ export function isStopped(mode: unknown): boolean {
   return typeof mode === "string" && mode.toLowerCase() === "stopped";
 }
 
-/** The two modes are the same, counting every reduce variant as one. */
+/** The two modes are the same, including paused and outside-hours variants. */
 export function sameMode(a: unknown, b: unknown): boolean {
-  return a === b || (isReduceMode(a) && isReduceMode(b));
+  const base = (value: unknown) => typeof value === "string"
+    ? value.replace(/^(Normal|ReducePosition)(Paused|OutsideTradingHours)$/, "$1") : value;
+  return base(a) === base(b);
 }
 
 /** How a mode reads: quoting normally, reducing, or stopped. */

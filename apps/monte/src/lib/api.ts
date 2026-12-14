@@ -1,6 +1,4 @@
-// The only module that talks to the backend. Everything else receives plain
-// data through the handlers given to `createStream`, so a desktop shell can
-// swap this transport without touching the views.
+// Backend transport shared by the console and the connection step.
 
 import type { ControlPayload, ControlRefusal, History, LogLine, SimulationDetail, SimulationList, Snapshot, Strategy } from "./types.ts";
 
@@ -287,23 +285,26 @@ export async function sendControl(strategyId: string, payload: ControlPayload): 
     });
     text = await response.text();
   } catch (error) {
-    if ((error as Error).name === "AbortError") {
-      return { accepted: false, message: `no answer within ${CONTROL_TIMEOUT_MS / 1000} s`, status: null, unknown: true };
-    }
-    throw error;
+    const message = (error as Error).name === "AbortError" ? "request timed out" : "connection interrupted";
+    return { accepted: false, message, status: null, unknown: true };
   } finally {
     window.clearTimeout(timer);
   }
+  return controlReply(strategyId, response.status, text);
+}
+
+export function controlReply(id: string, code: number, text: string): ControlResult {
   const body = parseControlBody(text);
-  const message = (typeof body.message === "string" ? body.message : "") || (response.ok ? "" : `HTTP ${response.status}`);
-  return {
-    accepted: response.ok && body.accepted !== false,
-    message,
-    status: body.status || null,
-    // The viewer answers 502 when the request went out over NATS but the strategy did not reply in time.
-    unknown: (response.status === 502 || response.status === 504) && /timed out|timeout/i.test(message),
-    refused: controlRefusal(response.status, message),
-  };
+  const message = typeof body.message === "string" && body.message ? body.message : `HTTP ${code}`;
+  const refused = controlRefusal(code, message);
+  const ok = code >= 200 && code < 300;
+  // A gateway can fail after forwarding the command. Even a JSON 502
+  // with accepted=false can mean that the strategy never replied.
+  const rejected = (ok && body.accepted === false) || [400, 401, 403, 404, 409, 422].includes(code)
+    || (code === 502 && message === "the tunnel to the backend is not open");
+  const validStatus = body.status == null || (body.status.strategy_id === id && typeof body.status.mode === "string");
+  const accepted = ok && body.accepted === true && validStatus;
+  return { accepted, message, status: accepted ? body.status ?? null : null, unknown: !accepted && !rejected, refused };
 }
 
 /**
@@ -313,18 +314,24 @@ export async function sendControl(strategyId: string, payload: ControlPayload): 
  * token it was not given, refuses it with 403 before reading it; any other
  * rejects it as incomplete without sending anything.
  */
-/** Whether the backend refuses every control, and why; undefined when it cannot be asked. */
 export async function backendRefusesControls(): Promise<ControlRefusal | null | undefined> {
   if (!controlsEnabled) return null;
+  const abort = new AbortController();
+  const timer = window.setTimeout(() => abort.abort(), PROBE_TIMEOUT_MS);
   try {
     const response = await fetch(url("/strategy-control"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: "{}",
+      body: "{}", signal: abort.signal,
     });
     const body = parseControlBody(await response.text());
-    return controlRefusal(response.status, typeof body.message === "string" ? body.message : "");
+    const refusal = controlRefusal(response.status, typeof body.message === "string" ? body.message : "");
+    if (refusal) return refusal;
+    return response.status === 502 && body.accepted === false &&
+      body.message === "strategy control request is missing strategy_id" ? null : undefined;
   } catch {
     return undefined;
+  } finally {
+    window.clearTimeout(timer);
   }
 }

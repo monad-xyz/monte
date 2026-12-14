@@ -49,8 +49,9 @@
 .ds-hold[data-phase="sending"] .ds-hold__fill,
 .ds-hold[data-phase="done"] .ds-hold__fill { clip-path: inset(0 0 0 0); transition: none; }
 
-/* The sweep is the only sign of how long is left to hold, and a linear fill
-   is not the kind of motion reduced motion is about: keep it. */
 @media (prefers-reduced-motion: reduce) {
-  .ds-hold[data-phase="holding"] .ds-hold__fill { transition: clip-path var(--hold-duration, 800ms) linear !important; }
+  .ds-hold:active:not(:disabled) { transform: none; }
+  .ds-hold__fill, .ds-hold[data-phase="holding"] .ds-hold__fill { transition: none; }
+  .ds-hold[data-phase="holding"] .ds-hold__fill { clip-path: inset(0 100% 0 0); }
+  .ds-hold[data-phase="holding"] { border-color: currentColor; }
 }

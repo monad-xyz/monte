@@ -9,7 +9,7 @@ import { feedProblems, isStopped, telemetry } from "./health.ts";
 import { isManual, type Draft } from "./orderChecks.ts";
 import { ownState, strategiesOn } from "./ownOrders.ts";
 import { cue } from "./sounds.ts";
-import { contributing, dataFrozen, dataNow, invalidate, putStrategy, state, tradedInstruments } from "./store.ts";
+import { contributing, dataLive, now, invalidate, setControlAccess, state, tradedInstruments } from "./store.ts";
 import type { Book, ControlRefusal, Order, OrderPayload, Strategy } from "./types.ts";
 
 export { MANUAL_ACTOR, draftProblem, isManual, parseAmount, postOnlyOnly, type Draft } from "./orderChecks.ts";
@@ -51,6 +51,7 @@ export function armable(): string | null {
   if (!controlsEnabled) return "This console is read-only: it was started without MONTE_CONTROLS=1";
   if (!clickTradingBuilt) return "Not in this build: it needs MONTE_CLICK_TRADING=1 and a runtime that takes orders";
   if (state.controlsRefused) return refusalText(state.controlsRefused);
+  if (!dataLive() || state.access !== "available") return "Waiting for verified control access";
   return null;
 }
 
@@ -94,8 +95,8 @@ export function tradeBlock(instrument: string, strategy: Strategy | undefined, b
   if (!strategy) return "Pick the strategy the order goes to";
   if (!tradedInstruments(strategy).includes(instrument)) return "The strategy does not trade this book";
   if (isStopped(strategy.mode)) return "The strategy is stopped: it takes no orders";
-  if (telemetry(strategy, dataNow()).state !== "online") return "The strategy's status is not current";
-  if (dataFrozen()) return "The data on screen is frozen";
+  if (telemetry(strategy, now()).state !== "online") return "The strategy's status is not current";
+  if (!dataLive() || state.access !== "available") return "Waiting for current data and verified controls";
   if (!book || book.valid === false) return "The book is not valid: crossed, gapped or stale";
   const feed = strategy.feeds?.find(f => f.instrument === instrument);
   if (feed && feed.valid === false) return "The strategy's feed for this book is not valid";
@@ -122,7 +123,10 @@ async function send(strategyId: string, payload: OrderPayload): Promise<Sent> {
   touch();
   try {
     const result = await api.sendControl(strategyId, payload);
-    if (result.status) putStrategy(result.status);
+    if (result.refused) {
+      setControlAccess(result.refused);
+      setArmed(false, refusalText(result.refused));
+    }
     return { ok: result.accepted, unknown: result.unknown, message: result.message };
   } catch (error) {
     return { ok: false, unknown: true, message: (error as Error).message || "the request did not go out" };

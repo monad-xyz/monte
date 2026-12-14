@@ -575,19 +575,22 @@ function Check({ state: now, label, detail, note }: { state: "idle" | "busy" | "
 }
 
 const RULES: { icon: IconName; title: string; text: string }[] = [
-  { icon: "stop", title: "Stop is held, not clicked", text: "About a second. From the keyboard it asks first." },
+  { icon: "stop", title: "Confirm Stop", text: "Hold Stop in the side panel or confirm it in a dialog." },
   { icon: "sliders", title: "Changes ask first", text: "Modes and limits show what changes before they go." },
-  { icon: "shield", title: "Lowering risk always works", text: "Stop and Reduce, even on data that has gone quiet." },
+  { icon: "shield", title: "Check the reported mode", text: "With old data you can request Stop. Verify that it took effect." },
 ];
 
 function Controls({ headingRef }: HeadingRef) {
+  const access = useStore(() => state.access);
   const refused = useStore(() => state.controlsRefused);
   const [checking, setChecking] = useState(false);
   const verdict: { tone: StatusTone; label: string; text: ReactNode } = !controlsEnabled
     ? { tone: "neutral", label: "Read only", text: <>Start with <code>MONTE_CONTROLS=1</code> to send controls.</> }
     : refused
       ? { tone: "warning", label: "Refused", text: refusalNote(refused) }
-      : { tone: "ok", label: "Controls on", text: "This console can change modes and limits." };
+      : access !== "available"
+        ? { tone: "warning", label: access === "checking" ? "Checking" : "Unverified", text: "Waiting for backend verification." }
+        : { tone: "ok", label: "Controls on", text: "This console can change modes and limits." };
   return (
     <Step headingRef={headingRef} title="Controls, and how Stop works" subtitle="What this console can change, and what asks first." scene={<Scene paint={controls} label="A pointer holding the Stop button until it stops" />}>
       <Card>
