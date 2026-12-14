@@ -30,6 +30,22 @@ fn crystal_chain_id(venue: &CrystalVenueConfig) -> u64 {
     }
 }
 
+/// Router contract address: defaults to mainnet's `DEFAULT_ROUTER`, and refuses
+/// testnet configs without an explicit override.
+pub(crate) fn crystal_router_address(
+    venue: &CrystalVenueConfig,
+) -> Result<String, RuntimeBuildError> {
+    if let Some(address) = venue.router_address.clone() {
+        return Ok(address);
+    }
+    match venue.network.unwrap_or_default() {
+        CrystalNetworkConfig::Mainnet => Ok(DEFAULT_ROUTER.to_owned()),
+        CrystalNetworkConfig::Testnet => {
+            Err(RuntimeBuildError::MissingField("venue.router_address"))
+        }
+    }
+}
+
 pub fn crystal_shutdown_grace(venue: &CrystalVenueConfig) -> Duration {
     onchain::shutdown_grace(venue.shutdown_grace_secs)
 }
@@ -55,14 +71,13 @@ pub fn build_crystal_live_venue(
     let deposited_balances = venue
         .deposited_balances
         .ok_or(RuntimeBuildError::MissingField("venue.deposited_balances"))?;
-    let router_address = venue
-        .router_address
-        .clone()
-        .unwrap_or_else(|| DEFAULT_ROUTER.to_owned());
+    let chain_id = crystal_chain_id(venue);
+    let router_address = crystal_router_address(venue)?;
     let secrets = OnchainSecrets::claim("Crystal", venue_config.private_key_env())?;
 
     let params = CrystalMarketParams::fetch(
         &secrets.rpc_url,
+        chain_id,
         &router_address,
         &market_address,
         instrument,
@@ -73,7 +88,7 @@ pub fn build_crystal_live_venue(
         rpc_url: secrets.rpc_url,
         private_key_hex: secrets.private_key_hex,
         router_address,
-        chain_id: crystal_chain_id(venue),
+        chain_id,
         fees: secrets.fees,
         pending_timeout: onchain::pending_timeout(venue.pending_timeout_secs),
     };
@@ -143,6 +158,19 @@ mod tests {
         assert_eq!(
             crystal_chain_id(&venue(serde_json::json!({"network": "testnet"}))),
             10143
+        );
+        assert_eq!(
+            crystal_router_address(&venue(serde_json::json!({}))).unwrap(),
+            DEFAULT_ROUTER
+        );
+        assert!(crystal_router_address(&venue(serde_json::json!({"network": "testnet"}))).is_err());
+        assert_eq!(
+            crystal_router_address(&venue(serde_json::json!({
+                "network": "testnet",
+                "router_address": "0x2222222222222222222222222222222222222222"
+            })))
+            .unwrap(),
+            "0x2222222222222222222222222222222222222222"
         );
     }
 

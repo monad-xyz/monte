@@ -587,6 +587,13 @@ fn rejects_invalid_runtime_and_venue_configs() {
             Validation("venue.router_address: required with network testnet"),
         ),
         (
+            "crystal_venue_rejects_malformed_router",
+            crystal_runtime_json(&format!(
+                "{CRYSTAL_VENUE},\n    \"router_address\": \"0x1234\""
+            )),
+            Validation("venue.router_address: must be a 0x-prefixed 20-byte address"),
+        ),
+        (
             "crystal_venue_rejects_unknown_networks",
             crystal_runtime_json(&format!("{CRYSTAL_VENUE},\n    \"network\": \"devnet\"")),
             Json("unknown variant `devnet`"),

@@ -1,6 +1,6 @@
 use crate::validation::{
-    ValidationError, validate_nonzero_options, validate_order_caps, validate_positive_option,
-    validate_required_string_option, validate_venue_instrument,
+    ValidationError, is_address, validate_nonzero_options, validate_order_caps,
+    validate_positive_option, validate_required_string_option, validate_venue_instrument,
 };
 use monte_core::InstrumentId;
 use serde::Deserialize;
@@ -54,13 +54,7 @@ pub struct CrystalVenueConfig {
     pub private_key_env: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CrystalNetworkConfig {
-    #[default]
-    Mainnet,
-    Testnet,
-}
+pub type CrystalNetworkConfig = super::NetworkConfig;
 
 pub(crate) fn validate_crystal_venue(
     venue: &CrystalVenueConfig,
@@ -73,13 +67,19 @@ pub(crate) fn validate_crystal_venue(
         "venue.market_address",
         errors,
     );
-    if let Some(router) = venue.router_address.as_deref() {
-        validate_required_string_option(Some(router), "venue.router_address", errors);
-    } else if venue.network == Some(CrystalNetworkConfig::Testnet) {
-        errors.push(ValidationError::new(
+    match venue.router_address.as_deref() {
+        Some(router) if !is_address(router) => errors.push(ValidationError::new(
             "venue.router_address",
-            "required with network testnet: the default router is Crystal's mainnet deployment",
-        ));
+            "must be a 0x-prefixed 20-byte address",
+        )),
+        Some(_) => {}
+        None if venue.network == Some(CrystalNetworkConfig::Testnet) => errors.push(
+            ValidationError::new(
+                "venue.router_address",
+                "required with network testnet: the default router is Crystal's mainnet deployment",
+            ),
+        ),
+        None => {}
     }
     if venue.deposited_balances.is_none() {
         errors.push(ValidationError::new(

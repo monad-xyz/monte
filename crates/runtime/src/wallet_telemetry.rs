@@ -224,10 +224,7 @@ pub(crate) fn balance_reader(
         },
         VenueConfig::Crystal(v) => BalanceSource::Crystal {
             market: required(&v.market_address)?,
-            router: v
-                .router_address
-                .clone()
-                .unwrap_or_else(|| monte_venues::crystal::DEFAULT_ROUTER.into()),
+            router: crate::crystal::crystal_router_address(v).map_err(|e| e.to_string())?,
             deposited: v.deposited_balances.ok_or("Missing balance source")?,
         },
         VenueConfig::Univ3(v) => {
