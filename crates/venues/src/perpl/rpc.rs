@@ -11,7 +11,7 @@ use crate::evm::abi::{address_word, encode_call, function_selector, uint_word};
 use crate::evm::fees::FeeCaps;
 use crate::evm::hex::parse_contract_address;
 use crate::evm::transport::{
-    JsonRpc, LogTopics, MONAD_CHAIN_ID, RPC_TIMEOUT, RpcTransport, RpcTransportConfig,
+    JsonRpc, LogTopics, RPC_TIMEOUT, RpcTransport, RpcTransportConfig,
 };
 use crate::resting_at_startup::{RestingAtStartup, RestingOrders};
 use monte_core::InstrumentId;
@@ -25,6 +25,9 @@ pub struct PerplRpcConfig {
     pub rpc_url: String,
     pub private_key_hex: String,
     pub exchange_address: String,
+    /// The chain the exchange is deployed on; startup refuses an RPC serving
+    /// another.
+    pub chain_id: u64,
     pub fees: FeeCaps,
     pub pending_timeout: Duration,
 }
@@ -83,18 +86,22 @@ impl PerplMinimumAmounts {
 
 impl PerplMarketParams {
     /// Read a perpetual's units from the exchange, so configuration cannot
-    /// disagree with the chain. Read-only; needs no signing key. Refuses a
-    /// perpetual whose asset is not the one `instrument` names (a listing
-    /// version is not part of the name, as [`super::definition`] names it),
-    /// which catches a market ID mapped to the wrong instrument.
+    /// disagree with the chain. Read-only; needs no signing key. Checks
+    /// `eth_chainId` against `chain_id` first so a mismatched RPC fails cleanly
+    /// before any contract call. Refuses a perpetual whose asset is not the one
+    /// `instrument` names (a listing version is not part of the name, as
+    /// [`super::definition`] names it), which catches a market ID mapped to the
+    /// wrong instrument.
     pub fn fetch(
         rpc_url: &str,
+        chain_id: u64,
         exchange_address: &str,
         perp_id: u64,
         instrument: InstrumentId,
     ) -> Result<Self> {
         parse_contract_address(exchange_address)?;
         let rpc = JsonRpc::new(rpc_url, Some(RPC_TIMEOUT))?;
+        rpc.ensure_chain_id("Perpl", chain_id)?;
         let perpetual = read_perpetual(&rpc, exchange_address, perp_id)?;
         let symbol = instrument
             .as_str()
@@ -188,12 +195,13 @@ pub(super) fn connect(
         rpc_url,
         private_key_hex,
         exchange_address,
+        chain_id,
         fees,
         pending_timeout,
     } = config;
     let transport = RpcTransport::connect(
         "Perpl",
-        MONAD_CHAIN_ID,
+        chain_id,
         RpcTransportConfig {
             rpc_url,
             private_key_hex,
@@ -212,6 +220,7 @@ pub(super) fn connect(
 /// the transport and the account's ID.
 pub(super) fn connect_watching(
     rpc_url: String,
+    chain_id: u64,
     fees: FeeCaps,
     exchange_address: &str,
     owner: &str,
@@ -220,7 +229,7 @@ pub(super) fn connect_watching(
     params.validate()?;
     let transport = RpcTransport::connect_watching(
         "Perpl",
-        MONAD_CHAIN_ID,
+        chain_id,
         rpc_url,
         fees,
         exchange_address.to_owned(),
@@ -486,11 +495,13 @@ mod tests {
     #[test]
     fn fetches_a_perpetuals_units_from_the_exchange() {
         let (url, server) = mock_rpc(vec![
+            ("eth_chainId", json!({"result": "0x8f"})),
             ("eth_call", json!({"result": perpetual_info("MON", 6, 0)})),
             ("eth_call", json!({"result": exchange_info(6)})),
         ]);
         let params = PerplMarketParams::fetch(
             &url,
+            crate::evm::chains::MONAD_CHAIN_ID,
             super::super::DEFAULT_EXCHANGE,
             10,
             InstrumentId::from("PERPL.MONAUSDP"),
@@ -505,6 +516,24 @@ mod tests {
                 lot_decimals: 0,
                 collateral_decimals: 6,
             }
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn fetch_refuses_wrong_chain_id_before_contract_calls() {
+        let (url, server) = mock_rpc(vec![("eth_chainId", json!({"result": "0x8f"}))]);
+        let error = PerplMarketParams::fetch(
+            &url,
+            crate::evm::chains::MONAD_TESTNET_CHAIN_ID,
+            super::super::DEFAULT_EXCHANGE,
+            10,
+            InstrumentId::from("PERPL.MONAUSDP"),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("not chain 10143 (got 143)"),
+            "{error}"
         );
         server.join().unwrap();
     }
@@ -541,12 +570,13 @@ mod tests {
     /// the strategy reads another.
     #[test]
     fn refuses_a_perpetual_that_is_not_the_instrument() {
-        let (url, server) = mock_rpc(vec![(
-            "eth_call",
-            json!({"result": perpetual_info("BTC", 1, 5)}),
-        )]);
+        let (url, server) = mock_rpc(vec![
+            ("eth_chainId", json!({"result": "0x8f"})),
+            ("eth_call", json!({"result": perpetual_info("BTC", 1, 5)})),
+        ]);
         let error = PerplMarketParams::fetch(
             &url,
+            crate::evm::chains::MONAD_CHAIN_ID,
             super::super::DEFAULT_EXCHANGE,
             1,
             InstrumentId::from("PERPL.MONAUSDP"),

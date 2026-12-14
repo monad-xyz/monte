@@ -24,6 +24,7 @@ fn rpc_url() -> String {
 fn start() -> WorkerVenue {
     let params = PerplMarketParams::fetch(
         &rpc_url(),
+        crate::evm::chains::MONAD_CHAIN_ID,
         DEFAULT_EXCHANGE,
         params().perp_id,
         params().instrument,
@@ -33,6 +34,7 @@ fn start() -> WorkerVenue {
         rpc_url: rpc_url(),
         private_key_hex: std::env::var("PERPL_TEST_KEY").expect("set PERPL_TEST_KEY"),
         exchange_address: DEFAULT_EXCHANGE.into(),
+        chain_id: crate::evm::chains::MONAD_CHAIN_ID,
         fees: FeeCaps::default(),
         pending_timeout: Duration::from_secs(30),
     };

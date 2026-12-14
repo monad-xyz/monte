@@ -61,24 +61,27 @@ See [System Overview](docs/architecture/overview.md) for the full packet lifecyc
 | **Kuru (KURU2)** | [✓](docs/venues/market-data/kuru2.md) | [✓](docs/venues/order-entry/kuru2.md) | Monad | Spot | Order by order |
 | **HelloTrade** | [✓](docs/venues/market-data/hellotrade.md) | [✓](docs/venues/order-entry/hellotrade.md) | Monad | Perpetual | Levels |
 | **Crystal** | [✓](docs/venues/market-data/crystal.md) | [✓](docs/venues/order-entry/crystal.md) | Monad | Spot | Order by order |
-| **Uniswap v3 (UNIV3)** | [✓](docs/venues/market-data/univ3.md) | [✓](docs/venues/order-entry/univ3.md) | Ethereum, Monad, HyperEVM, Base, Arbitrum One, Elysium | Spot (AMM) | Levels (from pool) |
-| **Uniswap v4 (UNIV4)** | [✓](docs/venues/market-data/univ4.md) | [✓](docs/venues/order-entry/univ4.md) | Ethereum, Monad, HyperEVM, Base, Arbitrum One, Elysium | Spot (AMM) | Levels (from pool) |
-| **Aftermath Perps (AFPERPS)** | [✓](docs/venues/market-data/aftermath-perps.md) | [✓](docs/venues/order-entry/aftermath-perps.md) | Sui | Perpetual | Order by order |
-| **Extended** | [✓](docs/venues/market-data/extended.md) | [✓](docs/venues/order-entry/extended.md) | Starknet / Arc | Spot, perpetual | Levels |
 | **Aerodrome / Aero Slipstream (SLIPSTREAM)** | [✓](docs/venues/market-data/slipstream.md) | | Base, Elysium | Spot (AMM) | Levels (from pool) |
-| **Hyperliquid** | [✓](docs/venues/market-data/hyperliquid.md) | [✓](docs/venues/order-entry/hyperliquid.md) | Hyperliquid | Perpetual | Levels |
-| **Lighter** | [✓](docs/venues/market-data/lighter.md) | [✓](docs/venues/order-entry/lighter.md) | Lighter | Perpetual | Levels |
-| **ATLAS** | [✓](docs/venues/market-data/atlas.md) | [✓](docs/venues/order-entry/atlas.md) | Off-chain | Perpetual | Levels |
-| **Based (Atlas)** | [✓](docs/venues/market-data/based.md) | [✓](docs/venues/order-entry/based.md) | Zero | Spot, perpetual | Levels |
+| **Aftermath Perps (AFPERPS)** | [✓](docs/venues/market-data/aftermath-perps.md) | [✓](docs/venues/order-entry/aftermath-perps.md) | Sui | Perpetual | Order by order |
+| **ATLAS** | [✓](docs/venues/market-data/atlas.md) | [✓](docs/venues/order-entry/atlas.md) | Off-chain (Zero) | Spot, perpetual | Levels |
+| **Based (Atlas)** | [✓](docs/venues/market-data/based.md) | [✓](docs/venues/order-entry/based.md) | Off-chain (Zero) | Spot, perpetual | Levels |
 | **Binance** | [✓](docs/venues/market-data/binance.md) | [✓](docs/venues/order-entry/binance.md) | Off-chain | Spot, perpetual | Levels |
 | **Bitget** | [✓](docs/venues/market-data/bitget.md) | | Off-chain | Spot, perpetual | Levels |
 | **Bybit** | [✓](docs/venues/market-data/bybit.md) | [✓](docs/venues/order-entry/bybit.md) | Off-chain | Spot, perpetual | Levels |
-| **Crypto.com (CDC)** | [✓](docs/venues/market-data/cdc.md) | | Off-chain | Spot, perpetual | Levels |
 | **Coinbase** | [✓](docs/venues/market-data/coinbase.md) | [✓](docs/venues/order-entry/coinbase.md) | Off-chain | Spot | Levels |
+| **Crypto.com (CDC)** | [✓](docs/venues/market-data/cdc.md) | | Off-chain | Spot, perpetual | Levels |
+| **Extended** | [✓](docs/venues/market-data/extended.md) | [✓](docs/venues/order-entry/extended.md) | Off-chain (Arc) | Spot, perpetual | Levels |
 | **Gate** | [✓](docs/venues/market-data/gate.md) | | Off-chain | Spot, perpetual | Levels |
+| **Hyperliquid** | [✓](docs/venues/market-data/hyperliquid.md) | [✓](docs/venues/order-entry/hyperliquid.md) | Hyperliquid | Perpetual, spot, prediction market | Levels |
 | **Kraken** | [✓](docs/venues/market-data/kraken.md) | [✓](docs/venues/order-entry/kraken.md) | Off-chain | Spot | Levels |
+| **KuCoin** | [✓](docs/venues/market-data/kucoin.md) | | Off-chain | Spot, perpetual | Levels |
+| **Lighter** | [✓](docs/venues/market-data/lighter.md) | [✓](docs/venues/order-entry/lighter.md) | Lighter | Perpetual | Levels |
 | **OKX** | [✓](docs/venues/market-data/okx.md) | [✓](docs/venues/order-entry/okx.md) | Off-chain | Spot, perpetual | Levels |
-| **Polymarket** | [✓](docs/venues/market-data/polymarket.md) | | Off-chain | Prediction market | Levels |
+| **Polymarket** | [✓](docs/venues/market-data/polymarket.md) | [✓](docs/venues/order-entry/polymarket.md) | Polygon | Prediction market | Levels |
+| **QFEX** | [✓](docs/venues/market-data/qfex.md) | [✓](docs/venues/order-entry/qfex.md) | Off-chain | Perpetual | Levels |
+| **Travix** | [✓](docs/venues/market-data/travix.md) | [✓](docs/venues/order-entry/travix.md) | Off-chain (Monad) | Perpetual | Levels |
+| **Uniswap v3 (UNIV3)** | [✓](docs/venues/market-data/univ3.md) | [✓](docs/venues/order-entry/univ3.md) | Ethereum, Monad, HyperEVM, Base, Arbitrum One, Elysium | Spot (AMM) | Levels (from pool) |
+| **Uniswap v4 (UNIV4)** | [✓](docs/venues/market-data/univ4.md) | [✓](docs/venues/order-entry/univ4.md) | Ethereum, Monad, HyperEVM, Base, Arbitrum One, Elysium | Spot (AMM) | Levels (from pool) |
 | **Upbit** | [✓](docs/venues/market-data/upbit.md) | | Off-chain | Spot | Levels |
 | **NASDAQ** | [✓](docs/venues/market-data/nasdaq.md) (Databento) | | Off-chain | US equities | Top of book, levels, order by order |
 | **NYSE** | [✓](docs/venues/market-data/nyse.md) (Databento) | | Off-chain | US equities | Levels, order by order |
@@ -87,6 +90,7 @@ See [System Overview](docs/architecture/overview.md) for the full packet lifecyc
 | **Cboe EDGX** | [✓](docs/venues/market-data/edgx.md) (Databento) | | Off-chain | US equities | Levels, order by order |
 | **IEX** | [✓](docs/venues/market-data/iex.md) (Databento) | | Off-chain | US equities | Top of book |
 | **Databento blended markets** (`EQUS.MINI`) | [✓](docs/venues/market-data/databento.md) | | Off-chain | US equities | Top of book |
+| **Tardis.dev backfill** (`trds` colo) | [✓](docs/venues/market-data/tardis.md) | | Off-chain | 13 crypto venues (spot, linear perps, prediction) | Levels (diffs + BBO) |
 | **Pyth Pro** (price feed) | [✓](docs/venues/market-data/pyth.md) | | Off-chain | Metals, FX, US equities, crypto | Top of book (aggregate, no sizes) |
 
 ---

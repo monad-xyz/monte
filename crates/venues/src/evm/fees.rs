@@ -50,7 +50,7 @@ pub fn rpc_url_from_env_named(env_name: &str) -> Result<String, EvmError> {
 
 /// The RPC endpoint for `chain_id`, resolved via its chain registry env var.
 pub fn rpc_url_for_chain_from_env(chain_id: u64) -> Result<String, EvmError> {
-    let chain = crate::clmm::require_chain("EVM", chain_id).map_err(EvmError::new)?;
+    let chain = super::chains::require_chain("EVM", chain_id).map_err(EvmError::new)?;
     rpc_url_from_env_named(chain.http_rpc_env)
 }
 

@@ -37,10 +37,10 @@ use serde_json::{Value, json};
 /// Perpl's production API.
 pub const MAINNET_API_URL: &str = "https://app.perpl.xyz/api";
 pub const MAINNET_WS_URL: &str = "wss://app.perpl.xyz";
-pub const MAINNET_CHAIN_ID: u64 = 143;
+pub const MAINNET_CHAIN_ID: u64 = crate::evm::chains::MONAD_CHAIN_ID;
 pub const TESTNET_API_URL: &str = "https://testnet.perpl.xyz/api";
 pub const TESTNET_WS_URL: &str = "wss://testnet.perpl.xyz";
-pub const TESTNET_CHAIN_ID: u64 = 10143;
+pub const TESTNET_CHAIN_ID: u64 = crate::evm::chains::MONAD_TESTNET_CHAIN_ID;
 
 /// The blocks past the head a request to market `perp_id` may execute in
 /// (`order_ttl_blocks`), from the API's public context. 20 on every market

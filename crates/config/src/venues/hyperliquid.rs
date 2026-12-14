@@ -68,13 +68,7 @@ impl HyperliquidVenueConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum HyperliquidNetworkConfig {
-    #[default]
-    Mainnet,
-    Testnet,
-}
+pub type HyperliquidNetworkConfig = super::NetworkConfig;
 
 fn is_valid_outcome_coin(coin: &str) -> bool {
     const OUTCOME_ASSET_ID_OFFSET: u32 = 100_000_000;

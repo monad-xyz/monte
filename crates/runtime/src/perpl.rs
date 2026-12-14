@@ -33,6 +33,28 @@ pub fn perpl_shutdown_grace(venue: &PerplVenueConfig) -> Duration {
     onchain::shutdown_grace(venue.shutdown_grace_secs)
 }
 
+/// The Monad chain the Perpl exchange is deployed on.
+fn perpl_chain_id(venue: &PerplVenueConfig) -> u64 {
+    match venue.network.unwrap_or_default() {
+        PerplNetworkConfig::Mainnet => forward::MAINNET_CHAIN_ID,
+        PerplNetworkConfig::Testnet => forward::TESTNET_CHAIN_ID,
+    }
+}
+
+/// Exchange contract address: defaults to mainnet's `DEFAULT_EXCHANGE`, and
+/// refuses testnet configs without an explicit override.
+pub(crate) fn perpl_exchange_address(venue: &PerplVenueConfig) -> Result<String, RuntimeBuildError> {
+    if let Some(address) = venue.exchange_address.clone() {
+        return Ok(address);
+    }
+    match venue.network.unwrap_or_default() {
+        PerplNetworkConfig::Mainnet => Ok(DEFAULT_EXCHANGE.to_owned()),
+        PerplNetworkConfig::Testnet => {
+            Err(RuntimeBuildError::MissingField("venue.exchange_address"))
+        }
+    }
+}
+
 /// Connect to Perpl and start the venue. Refuses an account that is missing,
 /// frozen, or has pending transactions, and cancels the orders it already
 /// rests on the perpetual before the strategy sends any. Returns the venue
@@ -59,10 +81,8 @@ pub fn build_perpl_live_venue(
             message: format!("{instrument} is not in Perpl's market list"),
         }
     })?;
-    let exchange_address = venue
-        .exchange_address
-        .clone()
-        .unwrap_or_else(|| DEFAULT_EXCHANGE.to_owned());
+    let chain_id = perpl_chain_id(venue);
+    let exchange_address = perpl_exchange_address(venue)?;
     if venue.forwarded() {
         return build_forwarded(
             venue,
@@ -75,8 +95,9 @@ pub fn build_perpl_live_venue(
     }
     let secrets = OnchainSecrets::claim("Perpl", venue_config.private_key_env())?;
 
-    let params = PerplMarketParams::fetch(&secrets.rpc_url, &exchange_address, perp_id, instrument)
-        .map_err(venue_error)?;
+    let params =
+        PerplMarketParams::fetch(&secrets.rpc_url, chain_id, &exchange_address, perp_id, instrument)
+            .map_err(venue_error)?;
     check_tick_size(&params, tick_size)?;
     let order_rules = crate::order_rules::perpl_order_rules(&params);
     warn_of_minimum_amounts(
@@ -87,6 +108,7 @@ pub fn build_perpl_live_venue(
         rpc_url: secrets.rpc_url,
         private_key_hex: secrets.private_key_hex,
         exchange_address,
+        chain_id,
         fees: secrets.fees,
         pending_timeout: onchain::pending_timeout(venue.pending_timeout_secs),
     };
@@ -124,8 +146,14 @@ fn build_forwarded(
     let fee_caps = FeeCaps::from_env().map_err(|e| secret_error(e.to_string()))?;
     let api = perpl_api_config(venue).map_err(secret_error)?;
     crate::wallet_lock::claim(&account_address)?;
-    let params = PerplMarketParams::fetch(&rpc_url, &exchange_address, perp_id, instrument)
-        .map_err(venue_error)?;
+    let params = PerplMarketParams::fetch(
+        &rpc_url,
+        api.chain_id,
+        &exchange_address,
+        perp_id,
+        instrument,
+    )
+    .map_err(venue_error)?;
     check_tick_size(&params, tick_size)?;
     let order_rules = crate::order_rules::perpl_order_rules(&params);
     warn_of_minimum_amounts(
@@ -254,5 +282,34 @@ mod tests {
         assert_eq!(leverage_hdths(2.5).unwrap(), 250);
         assert!(leverage_hdths(2.505).is_err());
         assert!(leverage_hdths(0.0).is_err());
+    }
+
+    #[test]
+    fn network_selects_monad_chain_and_requires_testnet_exchange() {
+        let venue = |body: serde_json::Value| -> PerplVenueConfig {
+            serde_json::from_value(body).unwrap()
+        };
+        assert_eq!(perpl_chain_id(&venue(serde_json::json!({}))), 143);
+        assert_eq!(
+            perpl_chain_id(&venue(serde_json::json!({"network": "mainnet"}))),
+            143
+        );
+        assert_eq!(
+            perpl_chain_id(&venue(serde_json::json!({"network": "testnet"}))),
+            10143
+        );
+        assert_eq!(
+            perpl_exchange_address(&venue(serde_json::json!({}))).unwrap(),
+            DEFAULT_EXCHANGE
+        );
+        assert!(perpl_exchange_address(&venue(serde_json::json!({"network": "testnet"}))).is_err());
+        assert_eq!(
+            perpl_exchange_address(&venue(serde_json::json!({
+                "network": "testnet",
+                "exchange_address": "0x2222222222222222222222222222222222222222"
+            })))
+            .unwrap(),
+            "0x2222222222222222222222222222222222222222"
+        );
     }
 }

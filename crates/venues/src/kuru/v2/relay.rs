@@ -36,8 +36,8 @@ pub(crate) fn base_url(configured: Option<String>, chain_id: u64) -> Result<Stri
         return Ok(url.trim().trim_end_matches('/').to_owned());
     }
     match chain_id {
-        143 => Ok(MAINNET_URL.to_owned()),
-        10_143 => Ok(TESTNET_URL.to_owned()),
+        crate::evm::chains::MONAD_CHAIN_ID => Ok(MAINNET_URL.to_owned()),
+        crate::evm::chains::MONAD_TESTNET_CHAIN_ID => Ok(TESTNET_URL.to_owned()),
         _ => Err(format!(
             "no Kuru Relay is known for chain {chain_id}; set KURU_RELAY_URL"
         )),

@@ -1551,7 +1551,7 @@ fn parses_a_forwarded_perpl_venue() {
     assert!(!config.venues[0].signs_with_key());
 
     let venue = format!(
-        "{PERPL_VENUE},\n    \"order_entry\": \"forwarded\",\n    \"account_address\": \"0x1234567890abcdef1234567890abcdef12345678\",\n    \"api_key_env\": \"P_KEY\",\n    \"api_secret_env\": \"P_SECRET\",\n    \"network\": \"testnet\""
+        "{PERPL_VENUE},\n    \"order_entry\": \"forwarded\",\n    \"account_address\": \"0x1234567890abcdef1234567890abcdef12345678\",\n    \"api_key_env\": \"P_KEY\",\n    \"api_secret_env\": \"P_SECRET\",\n    \"network\": \"testnet\",\n    \"exchange_address\": \"0x2222222222222222222222222222222222222222\""
     );
     let config = RuntimeConfig::from_json(&perpl_runtime_json(&venue)).unwrap();
     let perpl = config.venues[0].as_perpl().unwrap();
@@ -1559,6 +1559,15 @@ fn parses_a_forwarded_perpl_venue() {
         (perpl.api_key_env(), perpl.api_secret_env()),
         ("P_KEY", "P_SECRET")
     );
+    assert_eq!(perpl.network, Some(PerplNetworkConfig::Testnet));
+
+    // Direct mode also supports testnet when exchange_address is provided.
+    let direct_testnet = format!(
+        "{PERPL_VENUE},\n    \"network\": \"testnet\",\n    \"exchange_address\": \"0x2222222222222222222222222222222222222222\""
+    );
+    let config = RuntimeConfig::from_json(&perpl_runtime_json(&direct_testnet)).unwrap();
+    let perpl = config.venues[0].as_perpl().unwrap();
+    assert_eq!(perpl.order_entry(), PerplOrderEntry::Direct);
     assert_eq!(perpl.network, Some(PerplNetworkConfig::Testnet));
 
     // The default stays direct, with a wallet key.
@@ -1602,7 +1611,17 @@ fn a_forwarded_perpl_venue_needs_its_account_and_no_wallet_key() {
         ),
         (
             format!("{PERPL_VENUE},\n    \"network\": \"testnet\""),
-            "venue.network: only used with order_entry forwarded",
+            "venue.exchange_address: required with network testnet",
+        ),
+        (
+            format!("{PERPL_VENUE},\n    \"exchange_address\": \"0x1234\""),
+            "venue.exchange_address: must be a 0x-prefixed 20-byte address",
+        ),
+        (
+            format!(
+                "{forwarded},\n    \"account_address\": \"0x1234567890abcdef1234567890abcdef12345678\",\n    \"network\": \"testnet\""
+            ),
+            "venue.exchange_address: required with network testnet",
         ),
     ] {
         assert_validation_message_contains(

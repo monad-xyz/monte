@@ -145,7 +145,7 @@ impl PerplExecutionVenue<PerplRpcTransport> {
         // this venue's, and are ignored by request ID should a slow node show
         // them later.
         let (transport, account_id) =
-            rpc::connect_watching(rpc_url, fees, &exchange, &owner, &params)?;
+            rpc::connect_watching(rpc_url, api.chain_id, fees, &exchange, &owner, &params)?;
         if account_id != snapshot.account_id {
             return Err(error(format!(
                 "Perpl's API names account {} for {owner}, the exchange {account_id}",

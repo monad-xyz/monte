@@ -15,6 +15,18 @@ pub(crate) mod polymarket;
 pub(crate) mod qfex;
 pub(crate) mod travix;
 
+use serde::Deserialize;
+
+/// Which exchange deployment a venue connects to: production (`mainnet`, the
+/// default) or its public test/demo environment (`testnet`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NetworkConfig {
+    #[default]
+    Mainnet,
+    Testnet,
+}
+
 pub use binance::{
     BinanceCategoryConfig, BinanceNetworkConfig, BinanceVenueConfig, DEFAULT_BINANCE_API_KEY_ENV,
     DEFAULT_BINANCE_API_SECRET_ENV,

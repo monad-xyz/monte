@@ -174,6 +174,8 @@ each piece works underneath is in the internals sections below.
 - **Trade live**
   - [Running Live Strategies](operations/live-strategies.md): shadow mode,
     live mode, and pre-trade checks.
+  - [Using Testnets](operations/testnets.md): running order entry and recorders
+    against testnet/staging deployments instead of mainnet.
   - [Order Entry](venues/order-entry/README.md): how each venue's order
     entry behaves, and how to set it up.
   - [Use LiveViewer](core-workflow/live-viewer/README.md): live order-book

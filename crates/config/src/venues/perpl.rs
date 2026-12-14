@@ -1,6 +1,6 @@
 use crate::validation::{
     ValidationError, is_address, validate_env_names, validate_nonzero_options, validate_order_caps,
-    validate_positive_option, validate_required_string_option, validate_venue_instrument,
+    validate_positive_option, validate_venue_instrument,
 };
 use monte_core::InstrumentId;
 use serde::Deserialize;
@@ -57,8 +57,9 @@ pub struct PerplVenueConfig {
     /// Ed25519 secret, hex; defaults to `PERPL_API_SECRET`.
     #[serde(default)]
     pub api_secret_env: Option<String>,
-    /// `forwarded` only: which deployment of Perpl's API; defaults to
-    /// mainnet.
+    /// Which Monad network the exchange is deployed on; defaults to mainnet
+    /// (chain `143`). `testnet` (chain `10143`) requires `exchange_address`,
+    /// because the default exchange is the mainnet deployment.
     #[serde(default)]
     pub network: Option<PerplNetworkConfig>,
 }
@@ -74,13 +75,7 @@ pub enum PerplOrderEntry {
     Forwarded,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PerplNetworkConfig {
-    #[default]
-    Mainnet,
-    Testnet,
-}
+pub type PerplNetworkConfig = super::NetworkConfig;
 
 /// The environment variables a forwarded Perpl venue reads its API key from
 /// when its config names none.
@@ -122,8 +117,19 @@ pub(crate) fn validate_perpl_venue(venue: &PerplVenueConfig, errors: &mut Vec<Va
             "must be a whole number of hundredths, e.g. 5 or 2.5",
         ));
     }
-    if let Some(exchange) = venue.exchange_address.as_deref() {
-        validate_required_string_option(Some(exchange), "venue.exchange_address", errors);
+    match venue.exchange_address.as_deref() {
+        Some(exchange) if !is_address(exchange) => errors.push(ValidationError::new(
+            "venue.exchange_address",
+            "must be a 0x-prefixed 20-byte address",
+        )),
+        Some(_) => {}
+        None if venue.network == Some(PerplNetworkConfig::Testnet) => errors.push(
+            ValidationError::new(
+                "venue.exchange_address",
+                "required with network testnet: the default exchange is Perpl's mainnet deployment",
+            ),
+        ),
+        None => {}
     }
     validate_nonzero_options(
         &[
@@ -168,7 +174,6 @@ pub(crate) fn validate_perpl_venue(venue: &PerplVenueConfig, errors: &mut Vec<Va
             (venue.account_address.is_some(), "venue.account_address"),
             (venue.api_key_env.is_some(), "venue.api_key_env"),
             (venue.api_secret_env.is_some(), "venue.api_secret_env"),
-            (venue.network.is_some(), "venue.network"),
         ] {
             if set {
                 errors.push(ValidationError::new(

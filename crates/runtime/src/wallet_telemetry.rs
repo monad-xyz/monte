@@ -267,10 +267,8 @@ pub(crate) fn balance_reader(
                 .ok_or("Missing instrument")?
                 .to_string();
             BalanceSource::Perpl {
-                exchange: v
-                    .exchange_address
-                    .clone()
-                    .unwrap_or_else(|| monte_venues::perpl::DEFAULT_EXCHANGE.into()),
+                exchange: crate::perpl::perpl_exchange_address(v)
+                    .map_err(|e| e.to_string())?,
                 market_id: monte_market_data::perpl::market_id(&instrument)
                     .ok_or("Unknown Perpl instrument")?,
                 instrument,

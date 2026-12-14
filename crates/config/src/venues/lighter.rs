@@ -44,13 +44,7 @@ pub struct LighterVenueConfig {
     pub private_key_env: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LighterNetworkConfig {
-    #[default]
-    Mainnet,
-    Testnet,
-}
+pub type LighterNetworkConfig = super::NetworkConfig;
 
 pub(crate) fn validate_lighter_venue(
     venue: &LighterVenueConfig,

@@ -4,6 +4,7 @@
 //! and ABI decoding are public so market-data recording uses the same code.
 
 pub mod abi;
+pub mod chains;
 pub mod eip712;
 pub mod fees;
 pub mod gas_spent;

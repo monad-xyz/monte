@@ -3,8 +3,8 @@
 //! transaction used (see `fees`), so each fee is `gas_limit` times the
 //! receipt's `effectiveGasPrice`, whether the transaction succeeded or reverted.
 
+use super::chains::bills_gas_limit;
 use super::hex::{parse_hex_u64, parse_hex_u128};
-use crate::clmm::MONAD_CHAIN_ID;
 use std::sync::{Arc, Mutex};
 
 const WEI_PER_MON: f64 = 1e18;
@@ -25,9 +25,10 @@ impl GasSpent {
         *wei = wei.saturating_add(u128::from(gas_limit).saturating_mul(price));
     }
 
-    /// Add the fee of a receipt using Monad's `gas_limit` billing on Monad
-    /// (`143`) and standard EVM `gasUsed` billing on other chains (falling back
-    /// to `gas_limit` if `gasUsed` is absent or unparseable).
+    /// Add the fee of a receipt using Monad's `gas_limit` billing on
+    /// Monad-family chains (mainnet `143` and testnet `10143`) and standard EVM
+    /// `gasUsed` billing on other chains (falling back to `gas_limit` if
+    /// `gasUsed` is absent or unparseable).
     pub(crate) fn charge_for_chain(
         &self,
         chain_id: u64,
@@ -35,7 +36,7 @@ impl GasSpent {
         gas_used: Option<&str>,
         effective_gas_price: Option<&str>,
     ) {
-        let billed = if chain_id == MONAD_CHAIN_ID {
+        let billed = if bills_gas_limit(chain_id) {
             gas_limit
         } else {
             gas_used
@@ -57,6 +58,7 @@ impl GasSpent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evm::chains::{MONAD_CHAIN_ID, MONAD_TESTNET_CHAIN_ID};
 
     #[test]
     fn charges_the_gas_limit_at_the_effective_price() {
@@ -75,6 +77,15 @@ mod tests {
         // 450,000 limit, 150,000 used (0x249f0), 10 gwei (0x2540be400).
         monad.charge_for_chain(MONAD_CHAIN_ID, 450_000, Some("0x249f0"), Some("0x2540be400"));
         assert_eq!(monad.wei(), 450_000 * 10_000_000_000);
+
+        let testnet = GasSpent::default();
+        testnet.charge_for_chain(
+            MONAD_TESTNET_CHAIN_ID,
+            450_000,
+            Some("0x249f0"),
+            Some("0x2540be400"),
+        );
+        assert_eq!(testnet.wei(), 450_000 * 10_000_000_000);
 
         let base = GasSpent::default();
         base.charge_for_chain(8453, 450_000, Some("0x249f0"), Some("0x2540be400"));

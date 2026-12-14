@@ -50,13 +50,7 @@ pub struct HelloTradeVenueConfig {
     pub private_key_env: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum HelloTradeNetworkConfig {
-    #[default]
-    Mainnet,
-    Testnet,
-}
+pub type HelloTradeNetworkConfig = super::NetworkConfig;
 
 pub(crate) fn validate_hellotrade_venue(
     venue: &HelloTradeVenueConfig,

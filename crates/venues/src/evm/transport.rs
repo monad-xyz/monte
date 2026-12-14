@@ -34,7 +34,7 @@ fn error(message: impl Into<String>) -> ExecutionError {
     ExecutionError::new(message)
 }
 
-pub const MONAD_CHAIN_ID: u64 = 143;
+pub use super::chains::{MONAD_CHAIN_ID, MONAD_TESTNET_CHAIN_ID};
 
 pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often polling checks the account's confirmed nonce for another sender.
@@ -278,9 +278,7 @@ impl RpcTransport {
             .map_err(|_| error("invalid EVM signing key"))?;
         let topics = topics(&signer.address_hex())?;
         let mut client = Self::unchecked(venue, chain_id, config, Some(signer), contract, topics)?;
-        if client.number("eth_chainId", json!([]))? != chain_id {
-            return Err(error(format!("{venue} RPC is not chain {chain_id}")));
-        }
+        client.rpc.ensure_chain_id(venue, chain_id)?;
         let next_nonce = next_nonce_none_pending(&client.rpc, &client.address(), venue)?;
         client.sender.start_nonces_at(next_nonce);
         client.start_reading()?;
@@ -311,9 +309,7 @@ impl RpcTransport {
         };
         let mut client = Self::unchecked(venue, chain_id, config, None, contract, topics)?;
         client.address = address;
-        if client.number("eth_chainId", json!([]))? != chain_id {
-            return Err(error(format!("{venue} RPC is not chain {chain_id}")));
-        }
+        client.rpc.ensure_chain_id(venue, chain_id)?;
         client.start_reading()?;
         Ok(client)
     }

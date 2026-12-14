@@ -59,13 +59,7 @@ pub enum BasedCategoryConfig {
     Perp,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BasedNetworkConfig {
-    #[default]
-    Mainnet,
-    Testnet,
-}
+pub type BasedNetworkConfig = crate::NetworkConfig;
 
 pub const DEFAULT_BASED_API_KEY_ENV: &str = "BASED_API_KEY";
 pub const DEFAULT_BASED_API_SECRET_ENV: &str = "BASED_API_SECRET";

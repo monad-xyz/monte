@@ -125,10 +125,10 @@ Direct mode (`runtime.json`):
 | `leverage` | Yes | — | Whole number of hundredths (e.g. `5`, `2.5`); no default |
 | `order_entry` | No | `"direct"` | `"direct"` or `"forwarded"` |
 | `account_address` | Forwarded | — | Owner wallet address (refused in `direct`; claimed by wallet lock) |
-| `network` | No | `"mainnet"` | Forwarded only (`"mainnet"` or `"testnet"`) |
+| `network` | No | `"mainnet"` | `"mainnet"` (Monad chain `143`) or `"testnet"` (chain `10143`); works in both `direct` and `forwarded` modes |
 | `api_key_env` | No | `PERPL_API_KEY` | Forwarded only (`private_key_env` refused in `forwarded`) |
 | `api_secret_env` | No | `PERPL_API_SECRET` | Forwarded only |
-| `exchange_address` | No | Perpl mainnet | Optional contract override |
+| `exchange_address` | No | Perpl mainnet | Optional contract override; required with `network` `"testnet"` |
 | `pending_timeout_secs` | No | `30` | Must exceed `22` |
 | `shutdown_grace_secs` | No | `30` | Seconds to wait for shutdown cancels |
 | `max_order_quantity` | No | *(none)* | Optional per-order base size cap |

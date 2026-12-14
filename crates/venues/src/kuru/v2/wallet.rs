@@ -25,11 +25,11 @@ impl Deployment {
     /// required on a chain not listed here.
     pub(crate) fn for_chain(chain_id: u64) -> Result<Self, KuruClientError> {
         let known = match chain_id {
-            143 => Some((
+            crate::evm::chains::MONAD_CHAIN_ID => Some((
                 "0x264123a9B96Cc1193944cC25C188f1bD3dFa670e",
                 "0xa478b5a38aabDf8b31f0ec7443a274162214Cd18",
             )),
-            10_143 => Some((
+            crate::evm::chains::MONAD_TESTNET_CHAIN_ID => Some((
                 "0xe08573a1Ecc4aa507c9626071fA0c4513caf7906",
                 "0xC400874c327eD8f2d6933d77e98b3a358D79ab96",
             )),

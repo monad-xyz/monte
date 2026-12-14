@@ -167,6 +167,21 @@ impl JsonRpc {
         parse_hex_u64(&self.call::<String>(method, params)?)
     }
 
+    /// Verify that the endpoint serves `expected_chain_id` via `eth_chainId`.
+    pub(crate) fn ensure_chain_id(
+        &self,
+        venue: &str,
+        expected_chain_id: u64,
+    ) -> Result<(), EvmError> {
+        let actual = self.hex_u64("eth_chainId", json!([]))?;
+        if actual != expected_chain_id {
+            return Err(EvmError::new(format!(
+                "{venue} RPC is not chain {expected_chain_id} (got {actual})"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn hex_u128(&self, method: &str, params: Value) -> Result<u128, EvmError> {
         parse_hex_u128(&self.call::<String>(method, params)?)
     }
