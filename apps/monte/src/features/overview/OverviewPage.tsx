@@ -339,7 +339,7 @@ function StrategiesCard() {
   const filter = ui.healthFilter;
   const view = VIEWS[prefs.tableView] ?? VIEWS.overview;
   const shown = prefs.strategyView;
-  const rows = sortedStrategies(filter, shown);
+  const rows = sortedStrategies(filter, shown, ui.instrumentFilter);
   const mixedQuotes = new Set(Array.from(state.strategies.values()).map(s => quoteOf(tradedInstruments(s)))).size > 1;
   const listed = Array.from(state.strategies.values()).filter(s => inView(s, shown) && onChosenMarkets(s));
   const counts = countBySeverity(listed);

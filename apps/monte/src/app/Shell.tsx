@@ -1,8 +1,8 @@
 // The frame around every page: the navigation down the left, and a top bar
 // with search, fleet health and connection.
 
-import type { ReactNode } from "react";
-import { Button, cx, Icon, IconButton, KeyCombo, StatusDot, type IconName, EmptyState } from "../ds/index.ts";
+import { useState, type ReactNode } from "react";
+import { Button, Popover, cx, Icon, IconButton, KeyCombo, StatusDot, type IconName, EmptyState } from "../ds/index.ts";
 import * as f from "../lib/format.ts";
 import { controlsEnabled } from "../lib/api.ts";
 import { setArmed, trading } from "../lib/clickTrading.ts";
@@ -15,7 +15,7 @@ import { navigate, routeHref, type Route } from "./router.ts";
 import { BrandMark } from "./BrandMark.tsx";
 import { goBack, goForward, useHistoryReach } from "./history.ts";
 import { connectionActions } from "./connection.ts";
-import { refusalNote } from "./controls.tsx";
+import { refusalNote, recheckControls } from "./controls.tsx";
 import { healthUnknown } from "./tabSignal.ts";
 import { HealthButton } from "../features/health/Health.tsx";
 import "./shell.css";
@@ -210,23 +210,35 @@ export function TopBar({ onSearch }: { onSearch: () => void }) {
             <Icon name="close" size={12} />
           </button>
         ) : null}
-        {controlsEnabled ? (
-          state.controlsRefused ? (
-            <span className="status-pill status-pill--controls" data-tip={refusalNote(state.controlsRefused)}>
-              <Icon name="shield" size={14} />
-              <span className="status-pill__text">Controls refused</span>
-            </span>
-          ) : (
-            <span className="status-pill status-pill--controls" tabIndex={0} data-tip={state.access === "available" ? "The backend accepts controls" : "Waiting for backend verification"}>
-              <Icon name="bolt" size={14} />
-              <span className="status-pill__text">{state.access === "available" ? "Controls on" : state.access === "checking" ? "Checking" : "Unverified"}</span>
-            </span>
-          )
-        ) : null}
+        <ControlStatus />
         <ThemeToggle />
       </div>
     </header>
   );
+}
+
+function ControlStatus() {
+  const [open, setOpen] = useState(false);
+  const label = !controlsEnabled ? "Read only" : state.controlsRefused ? "Refused"
+    : state.access === "available" ? "Controls on" : state.access === "checking" ? "Checking" : "Unverified";
+  const detail = !controlsEnabled ? "Controls are disabled in this console."
+    : state.controlsRefused ? refusalNote(state.controlsRefused)
+    : state.access === "available" ? "Access verified. Each strategy also needs a current status."
+    : "Only Stop can be requested while access is unverified.";
+  return <Popover open={open} onClose={() => setOpen(false)} label="Execution and controls"
+    trigger={<button type="button" className="status-pill status-pill--controls" onClick={() => setOpen(!open)}
+      aria-label={["Execution", state.environment, label].join(" · ")}>
+      <Icon name={state.access === "available" ? "bolt" : "shield"} size={14} />
+      {state.environment}<span className="status-pill__text">· {label}</span>
+    </button>}>
+    <div className="control-status">
+      <b>Execution · {state.environment}</b>
+      <p>{state.environment === "Mock" ? "Synthetic strategies and controls." : state.environment === "Unknown"
+        ? "Execution mode was not reported. Treat controls as real." : "Check the strategy’s execution mode before sending a control."}</p>
+      <b>{label}</b><p>{detail}</p>
+      {controlsEnabled && state.access !== "available" ? <Button size="sm" disabled={state.access === "checking"} onClick={() => void recheckControls()}>Check again</Button> : null}
+    </div>
+  </Popover>;
 }
 
 /** Back and forward through the pages seen, as ⌘[ and ⌘] do. */

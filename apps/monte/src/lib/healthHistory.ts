@@ -4,6 +4,7 @@
 // it between launches so a restart does not empty the hour. Minutes it was
 // not running, or had no data, stay unknown: drawn hatched, never as healthy.
 
+import { sourceKey } from "./desktop.ts";
 import type { Severity } from "./types.ts";
 
 /** One bar per minute, this many of them. */
@@ -46,7 +47,7 @@ export function prune(minutes: Minutes, nowMinute: number, count = HEALTH_MINUTE
 }
 
 // What the console has recorded, kept in local storage.
-const STORE_KEY = "monte.health.v1";
+const STORE_KEY = "monte.health.v2." + sourceKey;
 const history = new Map<string, Minutes>();
 let loaded = false;
 let savedMinute = -1;

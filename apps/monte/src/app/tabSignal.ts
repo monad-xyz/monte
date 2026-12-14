@@ -9,7 +9,7 @@
 import * as desktop from "../lib/desktop.ts";
 import * as f from "../lib/format.ts";
 import { quoteOf } from "../lib/market.ts";
-import { dataFrozen, notConnected, openAlerts, severityOf, state, tradedInstruments } from "../lib/store.ts";
+import { alertIdentity, dataFrozen, notConnected, openAlerts, severityOf, state, tradedInstruments } from "../lib/store.ts";
 import type { Alert } from "../lib/types.ts";
 import { GLYPH_PATH, GLYPH_VIEWBOX } from "./BrandMark.tsx";
 import { navigate } from "./router.ts";
@@ -122,7 +122,7 @@ function updateNotifications(open: Alert[], frozen: boolean) {
   // What was already wrong when the console opened is on screen; only news is announced.
   if (!seeded) {
     if (state.strategies.size === 0) return;
-    for (const alert of critical) announced.add(alert.key);
+    for (const alert of critical) announced.add(alertIdentity(alert));
     seeded = true;
     return;
   }
@@ -138,11 +138,11 @@ function updateNotifications(open: Alert[], frozen: boolean) {
   }
   frozenSince = null;
   lostAnnounced = false;
-  const active = new Set(critical.map(alert => alert.key));
+  const active = new Set(critical.map(alertIdentity));
   for (const key of announced) if (!active.has(key)) announced.delete(key);
   for (const alert of critical) {
-    if (announced.has(alert.key)) continue;
-    announced.add(alert.key);
+    if (announced.has(alertIdentity(alert))) continue;
+    announced.add(alertIdentity(alert));
     if (away && canNotify()) notify(`${alert.title} · ${f.strategyName(alert.strategyId)}`, alert.detail, alert.key, alert.strategyId);
   }
 }

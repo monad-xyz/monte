@@ -36,7 +36,7 @@ export function canConfirm(before: Strategy, current: Strategy | undefined, comm
   if (!current || before.strategy_id !== current.strategy_id || before.session_id !== current.session_id) return false;
   if (!allows(command.command === "set_mode" ? command.mode : undefined)) return false;
   if (command.command === "set_mode" && command.mode === "Stopped") return true;
-  if (!sameConnection || before.mode !== current.mode) return false;
+  if (!sameConnection || before.execution_mode !== current.execution_mode || before.mode !== current.mode) return false;
   if (command.command === "set_mode") return true;
   if (before.drawdown_reduce !== current.drawdown_reduce || before.drawdown_shutdown !== current.drawdown_shutdown) return false;
   if (command.command === "reset_high_water_mark") return current.pnl_mark_valid !== false && finite(current.pnl) != null

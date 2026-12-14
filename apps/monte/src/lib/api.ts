@@ -1,5 +1,6 @@
 // Backend transport shared by the console and the connection step.
 
+import { isDesktop, generation } from "./desktop.ts";
 import type { ControlPayload, ControlRefusal, History, LogLine, SimulationDetail, SimulationList, Snapshot, Strategy } from "./types.ts";
 
 declare const __MONTE__: { controlsEnabled: boolean; clickTrading?: boolean; backendLabel: string; backendUrl: string };
@@ -7,7 +8,7 @@ declare const __MONTE__: { controlsEnabled: boolean; clickTrading?: boolean; bac
 const config = typeof __MONTE__ === "undefined"
   ? { controlsEnabled: false, backendLabel: "", backendUrl: "" }
   : __MONTE__;
-const base = String(config.backendUrl || "").replace(/\/+$/, "");
+const base = isDesktop ? "" : String(config.backendUrl || "").replace(/\/+$/, "");
 
 export const controlsEnabled = config.controlsEnabled === true;
 /**
@@ -17,11 +18,11 @@ export const controlsEnabled = config.controlsEnabled === true;
  * show and cancel.
  */
 export const clickTradingBuilt = controlsEnabled && config.clickTrading === true;
-export const backendLabel = config.backendLabel || window.location.host;
+export const backendLabel = isDesktop ? "Desktop connection" : config.backendLabel || "Local backend";
 
-const url = (path: string) => `${base}${path}`;
-/** Where an API path is fetched from: this origin, or the backend called directly. */
-export const apiUrl = url;
+const url = (path: string) => isDesktop
+  ? path + (path.includes("?") ? "&" : "?") + "monte_generation=" + generation
+  : base + path;
 
 export interface StreamHandlers {
   snapshot: (data: Snapshot) => void;
@@ -119,6 +120,7 @@ export function createStream(handlers: StreamHandlers) {
     const current = new EventSource(url(`/events?instruments=${encodeURIComponent(key ?? "")}`));
     source = current;
     const json = <T,>(handler: (data: T) => void) => (event: MessageEvent) => {
+      if (source !== current) return;
       lastEvent = Date.now();
       attempt = 0;
       try {
@@ -133,6 +135,7 @@ export function createStream(handlers: StreamHandlers) {
     current.addEventListener("strategy_log", json(handlers.log) as EventListener);
     current.addEventListener("instruments", json(handlers.instruments) as EventListener);
     current.addEventListener("open", () => {
+      if (source !== current) return;
       lastEvent = Date.now();
       const resumed = dropped;
       dropped = false;

@@ -13,7 +13,7 @@ import { AlertClock, ackId, countsAsError, emaStep, gasBalance, gasRunwayMs, par
 import * as f from "./format.ts";
 import type { Alert, Book, ControlPayload, ControlRefusal, Feed, History, HistoryPoint, LogLine, Order, Severity, Snapshot, Strategy } from "./types.ts";
 import { MarketHistory } from "./marketHistory.ts";
-import { isSecondaryWindow } from "./desktop.ts";
+import { isSecondaryWindow, sourceKey } from "./desktop.ts";
 
 // The preferences' vocabulary, for the modules that read them through the store.
 export { LEVELS, MARKET_VIEWS, MARKET_WINDOWS, RAIL_WIDTH, STRATEGY_TABS, STRATEGY_VIEWS, TABLE_VIEWS };
@@ -22,12 +22,12 @@ export type { MarketView, Prefs, StrategyTab, StrategyView, TableView };
 export type Topic =
   | "status" | "strategies" | "books" | "instruments" | "alerts" | "log" | "history" | "tick" | "prefs" | "trading";
 
-const ACKS_KEY = "monte.acks.v1";
+const ACKS_KEY = "monte.acks.v2." + sourceKey;
 
 // The console was first stored under another name: carry what was kept there
-// over once, so nobody loses their layout or acknowledgements.
+// over once, so nobody loses their layout.
 try {
-  for (const key of [PREFS_KEY, ACKS_KEY]) {
+  for (const key of [PREFS_KEY]) {
     const old = key.replace(/^monte\./, "whiterose.");
     const value = localStorage.getItem(old);
     if (value != null && localStorage.getItem(key) == null) localStorage.setItem(key, value);
@@ -111,6 +111,7 @@ export const state = {
     /** The backend itself reports it lost its market data connection. */
     backendDegraded: false,
   },
+  environment: "Unknown" as "Unknown" | "Mock" | "Live" | "Mixed" | "Shadow" | "Dry run" | "Validate",
   serverOffsetMs: 0,
   instruments: new Set<string>(),
   feeds: new Map<string, Feed>(),
@@ -118,6 +119,7 @@ export const state = {
   strategies: new Map<string, Strategy>(),
   samples: new Map<string, Sample[]>(),
   history: new Map<string, History & { loadedAt: number }>(),
+  logStatus: new Map<string, "loading" | "error" | "ready">(),
   logs: new Map<string, LogLine[]>(),
   unreadErrors: new Map<string, number>(),
   errorTimes: new Map<string, number[]>(),
@@ -318,7 +320,19 @@ export function setPref<K extends keyof Prefs>(key: K, value: Prefs[K]) {
 
 // ---------- backend updates ----------
 
+export function executionLabel(mode?: string) {
+  switch (mode) {
+    case "live": return "Live";
+    case "dry-run": return "Dry run";
+    case "shadow-live": return "Shadow";
+    case "validate-only": return "Validate";
+    default: return "Unknown";
+  }
+}
+
 export function applySnapshot(snapshot: Snapshot) {
+  // A health reply, partial update or open socket cannot establish a session.
+  if (!dataLive() && (!Array.isArray(snapshot.strategies) || !snapshot.status?.connection)) return;
   const topics: Topic[] = ["status", "alerts"];
   if (Number.isFinite(snapshot.now_unix_ms)) {
     state.serverOffsetMs = Date.now() - Number(snapshot.now_unix_ms);
@@ -364,6 +378,9 @@ export function applySnapshot(snapshot: Snapshot) {
     updateMidOffsets();
   }
   if (Array.isArray(snapshot.strategies)) {
+    const modes = new Set(snapshot.strategies.map(s => executionLabel(s.execution_mode)));
+    state.environment = snapshot.status?.environment === "mock" ? "Mock"
+      : modes.size > 1 ? "Mixed" : modes.values().next().value ?? "Unknown";
     for (const strategy of snapshot.strategies) {
       noticeSession(strategy);
       state.strategies.set(strategy.strategy_id, strategy);
@@ -454,6 +471,16 @@ function noticeSession(strategy: Strategy) {
     state.pending.delete(id);
     // What the old process logged about its mode no longer describes the new one.
     state.modeChanges.delete(id);
+    state.logStatus.delete(id);
+    state.logs.delete(id);
+    state.unreadErrors.delete(id);
+    state.errorTimes.delete(id);
+    state.samples.delete(id);
+    state.midOffset.delete(id);
+    state.fillTape.delete(id);
+    filledSeen.delete(id);
+    state.history.delete(id);
+    invalidate("history", "log");
   }
   state.sessions.set(id, session);
 }
@@ -520,19 +547,21 @@ export function applyLog(update: { strategy_id: string; lines?: LogLine[] }) {
   countLines(id, fresh);
 }
 
-/** Mode changes (from `modes`, in order) and errors in lines new to the console. */
+/** Resolve the latest mode in this session, counting errors only in new lines. */
 function countLines(id: string, fresh: LogLine[], modes = fresh) {
   let modeChanged = false;
-  for (const line of modes) {
-    const change = parseModeChange(line.text);
+  for (let i = modes.length - 1; i >= 0; i--) {
+    const text = modes[i].text;
+    if (/new session/.test(text ?? "")) {
+      modeChanged = state.modeChanges.delete(id);
+      break;
+    }
+    const change = parseModeChange(text);
     if (change) {
       state.modeChanges.set(id, change);
       modeChanged = true;
+      break;
     }
-  }
-  if (modeChanged) {
-    recomputeAlerts();
-    invalidate("alerts", "strategies");
   }
   const errorCount = fresh.filter(countsAsError).length;
   if (errorCount) {
@@ -541,6 +570,8 @@ function countLines(id: string, fresh: LogLine[], modes = fresh) {
     for (let i = 0; i < errorCount; i += 1) times.push(t);
     state.errorTimes.set(id, times);
     if (readingLogOf !== id) state.unreadErrors.set(id, (state.unreadErrors.get(id) ?? 0) + errorCount);
+  }
+  if (modeChanged || errorCount) {
     recomputeAlerts();
     invalidate("alerts", "strategies");
   }
@@ -555,32 +586,22 @@ function countLines(id: string, fresh: LogLine[], modes = fresh) {
  */
 export function replaceLog(strategyId: string, lines: LogLine[]) {
   const streamed = state.logs.get(strategyId) ?? [];
-  const firstStreamed = streamed.length ? streamed[0].id ?? Infinity : Infinity;
-  const older = lines.filter(line => line.id == null || line.id < firstStreamed);
+  const firstStreamed = streamed.find(line => line.id != null)?.id ?? Infinity;
   const known = new Set(streamed.map(line => line.id));
-  const missed = lines.filter(line => line.id != null && line.id > firstStreamed && !known.has(line.id));
-  const merged = missed.length
-    ? older.concat(streamed, missed).sort((a, b) => (a.id ?? -Infinity) - (b.id ?? -Infinity))
-    : older.concat(streamed);
-  state.logs.set(strategyId, merged.slice(-LOG_LIMIT));
-  if (missed.length) {
-    // A missed mode change counts only if nothing streamed since says otherwise.
-    const lastChange = streamed.reduce((at, line) => (parseModeChange(line.text) ? Math.max(at, line.id ?? -Infinity) : at), -Infinity);
-    countLines(strategyId, missed, missed.filter(line => line.id! > lastChange));
+  const byId = new Map<string, LogLine>();
+  // Live copies win when the fetched range overlaps the stream.
+  for (const line of [...lines, ...streamed]) {
+    const key = String(line.id ?? JSON.stringify([line.timestamp_ns, line.text]));
+    byId.set(key, line);
   }
-  // The stored log may hold a mode change from before the console opened.
-  if (!state.modeChanges.has(strategyId)) {
-    let change: ModeChange | null = null;
-    for (const line of older) {
-      // The viewer notes each new session; what an older process logged no longer holds.
-      if (/new session/.test(line.text ?? "")) change = null;
-      change = parseModeChange(line.text) ?? change;
-    }
-    if (change) state.modeChanges.set(strategyId, change);
-    recomputeAlerts();
-    invalidate("alerts", "strategies");
-  }
-  invalidate("log");
+  const merged = [...byId.values()].sort((a, b) => a.id != null && b.id != null
+    ? a.id - b.id : Number(a.timestamp_ns ?? 0) - Number(b.timestamp_ns ?? 0)).slice(-LOG_LIMIT);
+  state.logs.set(strategyId, merged);
+
+  // Earlier history explains the mode, but only gaps in this session can add unread errors.
+  const start = merged.findLastIndex(line => /new session/.test(line.text ?? ""));
+  const missed = merged.filter((line, i) => i > start && line.id != null && line.id > firstStreamed && !known.has(line.id));
+  countLines(strategyId, missed, merged);
 }
 
 export function markErrorsRead(strategyId: string) {
@@ -633,14 +654,12 @@ export function setHistory(strategyId: string, history: History) {
   invalidate("history");
 }
 
-/**
- * The stream is quiet but the backend answered: nothing changed, and what is
- * on screen is still current.
- */
+/** Health proves reachability, never the age of the last stream event. */
 export function backendAlive() {
-  const next = state.connection.backendDegraded ? "degraded" : "live";
-  setConnection(next, state.connection.message, { lastEventMs: Date.now(), retryAt: null });
-  invalidate("status");
+  if (!dataLive() && state.connection.state !== "degraded") {
+    setConnection("down", "Backend reachable. Waiting for a complete snapshot.");
+    invalidate("status");
+  }
 }
 
 /**
@@ -728,6 +747,10 @@ export function onAlerts(listener: () => void): () => void {
   };
 }
 
+export function alertIdentity(alert: Alert) {
+  return JSON.stringify([state.sessions.get(alert.strategyId) ?? "", ackId(alert)]);
+}
+
 function recomputeAlerts() {
   const t = dataNow();
   const all: Alert[] = [];
@@ -744,19 +767,20 @@ function recomputeAlerts() {
       modeChange: state.modeChanges.get(id) ?? null,
       restartedAt: state.restarts.get(id) ?? null,
     });
-    for (const alert of alerts) alert.acked = state.acks.has(ackId(alert));
+    for (const alert of alerts) alert.acked = state.acks.has(alertIdentity(alert));
     state.alertsByStrategy.set(id, alerts);
     all.push(...alerts);
   }
   alertClock.stamp(all, now());
-  // An acknowledgement lasts while its alert does. Only prune after a while
-  // on live data: right after a reload or a reconnect, rules that need a
-  // minute of history (error bursts, gas rate) have not fired yet.
-  if (dataLive() && state.strategies.size && Date.now() - state.connection.sinceMs > ACK_PRUNE_AFTER_MS) {
-    const active = new Set(all.map(ackId));
+  // Retire a known occurrence as soon as it resolves. Only acknowledgements
+  // restored before rules have enough local history need the warm-up grace.
+  if (dataLive() && state.acks.size && state.strategies.size) {
+    const active = new Set(all.map(alertIdentity));
+    const warmed = Date.now() - state.connection.sinceMs > ACK_PRUNE_AFTER_MS;
+    const previous = new Set(state.alerts.filter(alert => alert.acked).map(alertIdentity));
     let pruned = false;
     for (const id of state.acks) {
-      if (!active.has(id)) {
+      if (!active.has(id) && (warmed || previous.has(id))) {
         state.acks.delete(id);
         pruned = true;
       }
@@ -803,7 +827,7 @@ if (typeof window !== "undefined") {
 export function setAcked(alert: Alert, acked: boolean) {
   // The row leaves the open list: the rest close up over it.
   beforeLayout?.({ kind: "alerts" });
-  const id = ackId(alert);
+  const id = alertIdentity(alert);
   if (acked) state.acks.add(id);
   else state.acks.delete(id);
   saveAcks();

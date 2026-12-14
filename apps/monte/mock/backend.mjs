@@ -977,6 +977,7 @@ let snapshotSequence = 0;
 let version = 0;
 let lastChange = "status";
 const status = {
+  environment: "mock",
   connection: "connected",
   message: "mock data (synthetic) - not a live feed",
   nats_url: "mock://synthetic (no NATS)",

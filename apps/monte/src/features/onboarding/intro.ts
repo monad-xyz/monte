@@ -1,11 +1,12 @@
 // When the introduction opens, kept apart from it so the console loads the
 // introduction itself only when it is shown.
 
-import { isDesktop } from "../../lib/desktop.ts";
+import { isDesktop, generation } from "../../lib/desktop.ts";
 import { state } from "../../lib/store.ts";
 
 /** What the desktop app says of its tunnel (`/__desktop/status`). */
 export interface DesktopStatus {
+  generation: number;
   status: { phase: string; host: string; detail: string; retryIn?: number | null };
   settings: { sshHost: string; remotePort: number };
   direct: boolean;
@@ -13,7 +14,7 @@ export interface DesktopStatus {
 
 export async function desktopStatus(): Promise<DesktopStatus | null> {
   try {
-    const response = await fetch("/__desktop/status", { cache: "no-store" });
+    const response = await fetch("/__desktop/status", { cache: "no-store", signal: AbortSignal.timeout(5000) });
     return response.ok ? await response.json() : null;
   } catch {
     return null;
@@ -28,6 +29,7 @@ export async function desktopStatus(): Promise<DesktopStatus | null> {
  */
 export async function introNeeded(): Promise<number | null> {
   if (!isDesktop) return null;
+  if (resumeConnection) return 1;
   if (!state.prefs.introDone) return 0;
   const desktop = await desktopStatus();
   return desktop?.status.phase.toLowerCase() === "unset" ? 1 : null;
@@ -45,7 +47,7 @@ export interface SshHost {
 /** The aliases of ~/.ssh/config, the likeliest first; none outside the desktop app. */
 export async function sshHosts(port: number): Promise<SshHost[]> {
   try {
-    const response = await fetch(`/__desktop/ssh-hosts?port=${port}`, { cache: "no-store" });
+    const response = await fetch(`/__desktop/ssh-hosts?port=${port}`, { cache: "no-store", signal: AbortSignal.timeout(5000) });
     return response.ok ? await response.json() : [];
   } catch {
     return [];
@@ -70,4 +72,28 @@ export const INTRO_EVENT = "monte:intro";
 /** Asks the console to show the introduction again (from Settings). */
 export function showIntro() {
   window.dispatchEvent(new Event(INTRO_EVENT));
+}
+
+// Consume once per document, including a double mount in development.
+const resumeConnection = (() => {
+  if (!isDesktop) return false;
+  try {
+    const resume = sessionStorage.getItem("monte.connect") === "1";
+    sessionStorage.removeItem("monte.connect");
+    return resume;
+  } catch { return false; }
+})();
+
+export function watchConnection() {
+  if (!isDesktop) return;
+  let alive = true;
+  let timer: number;
+  async function check() {
+    const current = await desktopStatus();
+    if (!alive) return;
+    if (current && String(current.generation) !== generation) location.reload();
+    else timer = window.setTimeout(check, 3000);
+  }
+  void check();
+  return () => { alive = false; window.clearTimeout(timer); };
 }

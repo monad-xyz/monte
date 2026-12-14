@@ -92,6 +92,7 @@ export interface Wallet {
 }
 
 export interface Strategy {
+  execution_mode?: string;
   strategy_id: string;
   mode?: string;
   positions?: Position[];
@@ -155,7 +156,7 @@ export interface History {
 export interface Snapshot {
   now_unix_ms?: number;
   book_depth?: number;
-  status?: { connection?: string; message?: string };
+  status?: { environment?: string; connection?: string; message?: string };
   available_instruments?: string[];
   feeds?: Feed[];
   books?: Book[];

@@ -1,5 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useArrivals, Card, CardHeader, EmptyState, Icon, SearchField, Segmented, Switch, cx, useToast } from "../../ds/index.ts";
+import { loadLog } from "../../lib/log.ts";
+import { Button, useArrivals, Card, CardHeader, EmptyState, Icon, SearchField, Segmented, Switch, cx, useToast } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
 import { countsAsError } from "../../lib/health.ts";
 import { setReadingLog, state, useTopics } from "../../lib/store.ts";
@@ -33,6 +34,7 @@ const LEVEL_WORD: Record<string, string> = { error: "Error", race: "Race", warn:
 /** Re-renders when the log or its filters change, not on every tick of the page. */
 export const LogTab = memo(function LogTab({ strategyId }: { strategyId: string }) {
   useTopics("log");
+  const status = state.logStatus.get(strategyId);
   const toast = useToast();
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
@@ -97,9 +99,10 @@ export const LogTab = memo(function LogTab({ strategyId }: { strategyId: string 
           </>
         }
       />
+      {status === "error" ? <div role="alert">Stored log unavailable. Live lines may be incomplete. <Button size="sm" onClick={() => void loadLog(strategyId)}>Retry</Button></div> : null}
       {/* A busy strategy writes several lines a second: not read out as they arrive. */}
       <div className="log" ref={list} onScroll={onScroll} role="log" aria-live="off" aria-label="Strategy log">
-        {lines.length === 0 ? <EmptyState size="inline" title="No matching lines" /> : null}
+        {lines.length === 0 && status !== "error" ? <EmptyState size="inline" title={status !== "ready" ? "Loading log…" : query || filter !== "all" ? "No matching lines" : "No lines yet"} /> : null}
         {lines.map((line, index) => {
           const level = line.level === "error" ? (countsAsError(line) ? "error" : "race") : line.level ?? "info";
           // Order actions take the book's side colours; fills keep their own.

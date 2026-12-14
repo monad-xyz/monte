@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { Button, CompareTable, ModalNote, useConfirm, useToast, type ConfirmOptions } from "../ds/index.ts";
 import * as f from "../lib/format.ts";
 import { telemetry, isReduceMode } from "../lib/health.ts";
-import { dataLive, now, pendingDone, setPending, state, tradedInstruments, useTopics, type Pending } from "../lib/store.ts";
+import { dataLive, executionLabel, now, pendingDone, setPending, state, tradedInstruments, useTopics, type Pending } from "../lib/store.ts";
 import { quoteOf } from "../lib/market.ts";
 import { dispatchControl, validRequest } from "../lib/controlRequests.ts";
 import { limitEffect, type StrategyCommand } from "../lib/controlPolicy.ts";
@@ -39,6 +39,7 @@ function StatusAge({ strategy }: { strategy: Strategy }) {
   const age = telemetry(strategy, now()).ageMs;
   const live = dataLive();
   return <ModalNote tone={live ? "age" : "danger"}>
+    Execution · {state.environment === "Mock" ? "Mock" : executionLabel(strategy.execution_mode)}.{" "}
     {live ? "" : "Connection interrupted. Delivery is uncertain. "}
     {age == null ? "Status age unknown." : `Reviewed status from ${f.age(age)}.`}
   </ModalNote>;

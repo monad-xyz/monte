@@ -4,18 +4,17 @@
 // and how Stop is held, asks for notifications in context, and shows the keys
 // that matter. Each step's picture is printed in the way the wordmark is.
 
-import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { Button, Icon, KeyCombo, StatusDot, Switch, TextField, cx, reducedMotion, useToast, type StatusTone } from "../../ds/index.ts";
-import { runReveal, type Painter } from "../../ds/dither.ts";
-import { apiUrl, backendLabel, controlsEnabled } from "../../lib/api.ts";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Button, KeyCombo, StatusDot, Switch, cx, reducedMotion, useToast, type StatusTone } from "../../ds/index.ts";
+import { clickTradingBuilt, controlsEnabled } from "../../lib/api.ts";
 import { isDesktop } from "../../lib/desktop.ts";
-import { setPref, state, useStore } from "../../lib/store.ts";
+import { dataLive, setPref, state, useStore } from "../../lib/store.ts";
 import { preloadSounds } from "../../lib/sounds.ts";
 import { recheckControls, refusalNote } from "../../app/controls.tsx";
-import { toggleNotifications } from "../../app/notifications.ts";
-import { desktopStatus, probeHost, sshHosts, type DesktopStatus, type Found, type SshHost } from "./intro.ts";
-import { sshAdvice, silentBackendAdvice, type SshAdvice } from "../../lib/sshAdvice.ts";
-import { SCENE, alerts, connection, controls, keys, type Link } from "./scenes.ts";
+import { notificationDetail, toggleNotifications } from "../../app/notifications.ts";
+import { alerts, controls, keys } from "./scenes.ts";
+import { Card, Item, Scene, SceneDelay, Step, type HeadingRef } from "./Step.tsx";
+import { Connect } from "./Connect.tsx";
 import { GLYPH_PATH, REST_PATH, printIn } from "../../app/BrandMark.tsx";
 import type { IconName } from "../../ds/Icon.tsx";
 import GradientASCII from "./Backdrop.tsx";
@@ -28,7 +27,7 @@ const STEPS = ["Welcome", "Connect", "Controls", "Alerts", "Keys"] as const;
  * How long a step's picture waits before it is printed in: on the step after
  * the welcome, until the wordmark has flown up out of its way.
  */
-const SceneDelay = createContext(0);
+
 const AFTER_FLIGHT_MS = 450;
 /**
  * The backdrop: a glow rising from the floor, in the brand's colours from
@@ -85,15 +84,10 @@ export function Onboarding({ startAt = 0, onDone }: { startAt?: number; onDone: 
     else setLeaving(true);
   };
 
-  // Already connected (a later start, or shown again from Settings): any
-  // step can be passed from the first one.
+  const live = useStore(dataLive);
   useEffect(() => {
-    if (!isDesktop) return;
-    void desktopStatus().then(desktop => {
-      const phase = desktop?.status.phase.toLowerCase();
-      if (phase === "up" || phase === "direct") setLinked(true);
-    });
-  }, []);
+    if (step === 0 && isDesktop) setLinked(live);
+  }, [live, step]);
 
   const previous = useRef(startAt);
   const sceneDelay = previous.current === 0 && step !== 0 ? AFTER_FLIGHT_MS : 0;
@@ -293,284 +287,11 @@ function Floor({ rising, light }: { rising: boolean; light: boolean }) {
   );
 }
 
-function Scene({ paint, tone, label }: { paint: Painter; tone?: "ok" | "critical" | "warning"; label: string }) {
-  const canvas = useRef<HTMLCanvasElement>(null);
-  const painter = useRef(paint);
-  painter.current = paint;
-  const delayMs = useContext(SceneDelay);
-  useEffect(() => {
-    if (!canvas.current) return;
-    return runReveal(canvas.current, (ctx, t) => painter.current(ctx, t), { ...SCENE, cell: 2, arriveMs: 1000, delayMs, animate: true });
-  }, []);
-  return <canvas ref={canvas} className={cx("onboarding__scene", tone && `onboarding__scene--${tone}`)} role="img" aria-label={label} />;
-}
-
-function Step({ headingRef, title, subtitle, children, scene }: { headingRef: React.Ref<HTMLHeadingElement>; title: string; subtitle: ReactNode; children?: ReactNode; scene: ReactNode }) {
-  return (
-    <section className="onboarding__step">
-      <div className="onboarding__plate">{scene}</div>
-      <hgroup className="onboarding__heading">
-        <h1 id="onboarding-title" ref={headingRef} tabIndex={-1} className="onboarding__title">{title}</h1>
-        <p className="onboarding__subtitle">{subtitle}</p>
-      </hgroup>
-      <div className="onboarding__body">{children}</div>
-    </section>
-  );
-}
-
-type HeadingRef = { headingRef: React.Ref<HTMLHeadingElement> };
-
-/** The box every step after the welcome keeps its content in: sections, a line between each. */
-function Card({ children }: { children: ReactNode }) {
-  return <div className="onboarding__card">{children}</div>;
-}
-
-/** A line of a card: an icon, a name and what it means, and maybe a control at the end. */
-function Item({ icon, title, children, aside }: { icon: IconName; title: ReactNode; children?: ReactNode; aside?: ReactNode }) {
-  return (
-    <div className="onboarding__item">
-      <Icon name={icon} size={16} />
-      <span className="onboarding__item-text"><b>{title}</b>{children}</span>
-      {aside}
-    </div>
-  );
-}
-
 function Welcome({ headingRef, heroRef }: HeadingRef & { heroRef: React.Ref<HTMLDivElement> }) {
   // The wordmark itself is drawn over this place, so it can fly on from here.
   const scene = <div ref={heroRef} className="onboarding__hero" style={{ width: HERO_WIDTH, height: HERO_WIDTH / MARK_RATIO }} role="img" aria-label="monte" />;
   return (
     <Step headingRef={headingRef} title="The console for market making" subtitle="Watch your strategies live, and steer them." scene={scene} />
-  );
-}
-
-const MAX_OFFERED = 6;
-
-const PROBE_LABEL: Record<Found | "checking", string> = {
-  checking: "asking…",
-  backend: "backend here",
-  noBackend: "no backend on this port",
-  unreachable: "cannot log in",
-};
-
-const PHASE_LINK: Record<string, Link> = { unset: "unset", connecting: "connecting", up: "up", direct: "up", down: "down" };
-
-/**
- * The server to connect to, and the connection coming up as it really does:
- * the tunnel, the viewer answering through it, the first data arriving.
- */
-function Connect({ headingRef, onLinked }: HeadingRef & { onLinked: (linked: boolean) => void }) {
-  const [desktop, setDesktop] = useState<DesktopStatus | null>(null);
-  const [host, setHost] = useState("");
-  const [port, setPort] = useState("8787");
-  const [filled, setFilled] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-  const [answers, setAnswers] = useState(false);
-  const [hosts, setHosts] = useState<SshHost[]>([]);
-  // What each host answered when asked for the backend, by alias.
-  const [probes, setProbes] = useState<Record<string, Found | "checking">>({});
-  const [probeNotes, setProbeNotes] = useState<Record<string, string>>({});
-  // When the tunnel came up, to tell a backend still starting from one not there.
-  const [upSince, setUpSince] = useState<number | null>(null);
-  const [now, setNow] = useState(() => Date.now());
-  const data = useStore(() => state.connection.lastEventMs != null);
-
-  useEffect(() => {
-    let alive = true;
-    const poll = async () => {
-      const [status, health] = await Promise.all([
-        isDesktop ? desktopStatus() : Promise.resolve(null),
-        fetch(apiUrl("/healthz"), { cache: "no-store" }).then(r => r.ok, () => false),
-      ]);
-      if (!alive) return;
-      setDesktop(status);
-      setAnswers(health);
-      setNow(Date.now());
-    };
-    void poll();
-    const timer = window.setInterval(() => void poll(), 1000);
-    return () => { alive = false; window.clearInterval(timer); };
-  }, []);
-
-  // The aliases in ~/.ssh/config, read once: the likeliest first.
-  useEffect(() => {
-    if (!isDesktop) return;
-    let alive = true;
-    void sshHosts(Number(port) || 8787).then(found => { if (alive) setHosts(found); });
-    return () => { alive = false; };
-    // Read once: the ranking by port is a hint, not a filter.
-  }, []);
-
-  // What was saved; with nothing saved, the one host that already forwards
-  // the viewer, or the only host there is. Filled, never connected: Connect
-  // stays the operator's.
-  useEffect(() => {
-    if (!desktop || filled) return;
-    setFilled(true);
-    if (desktop.settings.remotePort) setPort(String(desktop.settings.remotePort));
-    if (desktop.settings.sshHost) setHost(desktop.settings.sshHost);
-  }, [desktop, filled]);
-  useEffect(() => {
-    if (!filled || host || desktop?.settings.sshHost) return;
-    const likely = hosts.filter(h => h.forwardsViewer);
-    const guess = likely.length === 1 ? likely[0] : hosts.length === 1 ? hosts[0] : null;
-    if (guess) setHost(guess.alias);
-    // Only when the list arrives or the saved settings are known.
-  }, [filled, hosts]);
-
-  const realPhase = (desktop?.status.phase ?? (isDesktop ? "unset" : "direct")).toLowerCase();
-  // A failure, or an attempt, for a host no longer in the field is no longer
-  // the news: the field is what the operator is about to connect to.
-  const tried = desktop?.status.host ?? "";
-  const stale = isDesktop && !desktop?.direct && tried !== "" && host.trim() !== tried && (realPhase === "down" || realPhase === "connecting");
-  const phase = stale ? "unset" : realPhase;
-  const link: Link = PHASE_LINK[phase] ?? "unset";
-  const tunnel = link === "up";
-  const linked = tunnel && answers;
-  useEffect(() => { onLinked(!isDesktop || linked); }, [linked, onLinked]);
-  useEffect(() => { setUpSince(tunnel ? Date.now() : null); }, [tunnel]);
-
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
-    setSaving(true);
-    setError("");
-    try {
-      const response = await fetch("/__desktop/connection", { method: "POST", body: new URLSearchParams({ host: host.trim(), port: port.trim() }) });
-      if (!response.ok) setError(await response.text());
-    } catch (failure) {
-      setError((failure as Error).message);
-    }
-    setSaving(false);
-  };
-
-  const staleNote = stale && realPhase === "down" ? `${tried} did not connect` : "";
-  const down = phase === "down" ? `${desktop?.status.detail || "ssh stopped"}${desktop?.status.retryIn ? ` · trying again in ${desktop.status.retryIn}s` : ""}` : "";
-  // What to do about it: from what ssh said, or a backend silent behind an open tunnel.
-  const advice: SshAdvice | null = phase === "down"
-    ? sshAdvice(desktop?.status.detail ?? "", desktop?.status.host || host)
-    : tunnel && !answers && upSince != null && now - upSince > 5000 ? silentBackendAdvice(port) : null;
-  // While typing, the hosts that match; once the field holds one, all of them.
-  const chosen = host.trim();
-  const typed = hosts.some(h => h.alias === chosen) ? "" : chosen.toLowerCase();
-  const offered = hosts.filter(h => !typed || h.alias.toLowerCase().includes(typed) || h.hostName?.toLowerCase().includes(typed)).slice(0, MAX_OFFERED);
-  const probing = Object.values(probes).includes("checking");
-  // What hosts answered was for the port asked about.
-  useEffect(() => { setProbes({}); setProbeNotes({}); }, [port]);
-
-  // Asked for: each host offered is asked, at once, whether the backend is
-  // behind it on this port. The one that has it, if only one, is filled in.
-  const findBackend = async () => {
-    const asked = offered.map(h => h.alias);
-    setProbes(Object.fromEntries(asked.map(alias => [alias, "checking" as const])));
-    setProbeNotes({});
-    const answers = await Promise.all(asked.map(async alias => {
-      const probe = await probeHost(alias, port.trim() || "8787");
-      setProbes(now => ({ ...now, [alias]: probe.found }));
-      setProbeNotes(now => ({ ...now, [alias]: probe.detail }));
-      return { alias, found: probe.found };
-    }));
-    const with_ = answers.filter(a => a.found === "backend");
-    if (with_.length === 1) setHost(with_[0].alias);
-  };
-  // Red when it failed; otherwise the plain ink, success included.
-  const tone = link === "down" ? "critical" : undefined;
-  return (
-    <Step
-      headingRef={headingRef}
-      title="Connect to the backend"
-      subtitle={isDesktop && !desktop?.direct ? "Through an SSH tunnel, with your own keys." : "Where the strategies report."}
-      scene={<Scene paint={connection(link, data)} tone={tone} label={`The link to the backend: ${link}`} />}
-    >
-      <Card>
-      {isDesktop && !desktop?.direct ? (
-        <div className="onboarding__section">
-          <form className="onboarding__form" onSubmit={submit}>
-            <TextField label="SSH host" placeholder="alias or user@machine" value={host} onChange={event => setHost(event.target.value)} autoComplete="off" spellCheck={false} autoCapitalize="off" required />
-            <TextField label="Remote port" inputMode="numeric" pattern="[0-9]+" value={port} onChange={event => setPort(event.target.value)} required />
-            <Button type="submit" variant={linked ? "secondary" : "primary"} disabled={saving || !host.trim()}>{saving ? "Saving…" : tunnel ? "Reconnect" : "Connect"}</Button>
-          </form>
-          {offered.length ? (
-            <div className="onboarding__hosts" role="group" aria-label="Hosts from ~/.ssh/config">
-              <span className="onboarding__hosts-label">
-                From your ~/.ssh/config
-                {offered.length > 1 ? (
-                  <button type="button" className="onboarding__find" disabled={probing || !port.trim()} onClick={() => void findBackend()}>
-                    <Icon name="search" size={11} />
-                    {probing ? "Looking…" : `Find the backend on port ${port.trim() || 8787}`}
-                  </button>
-                ) : null}
-              </span>
-              <div className="onboarding__host-list">
-                {offered.map(h => {
-                  const probe = probes[h.alias];
-                  const tag = probe ? PROBE_LABEL[probe] : h.forwardsViewer ? `forwards ${port || 8787}` : "";
-                  return (
-                    <button
-                      key={h.alias}
-                      type="button"
-                      className={cx("onboarding__host", h.alias === chosen && "is-selected", probe && `is-${probe}`)}
-                      aria-pressed={h.alias === chosen}
-                      title={probeNotes[h.alias] || undefined}
-                      onClick={() => setHost(h.alias)}
-                    >
-                      <span className="onboarding__host-alias">{h.alias}</span>
-                      {tag ? <span className="onboarding__host-tag">{tag}</span> : null}
-                      <span className="onboarding__host-meta">{h.hostName || h.user ? `${h.user ? `${h.user}@` : ""}${h.hostName ?? h.alias}` : ""}</span>
-                      <span className="onboarding__host-mark" aria-hidden="true">{h.alias === chosen ? <Icon name="check" size={11} /> : null}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          ) : hosts.length === 0 ? (
-            <p className="onboarding__muted">No hosts in ~/.ssh/config: type <code>user@machine</code>, as you would after <code>ssh</code>.</p>
-          ) : null}
-        </div>
-      ) : (
-        <div className="onboarding__items">
-          <Item icon="monitor" title={isDesktop ? "Started with a backend of its own" : "Served with its backend"}><code>{desktop?.status.detail || backendLabel}</code></Item>
-        </div>
-      )}
-      <ul className="onboarding__checks onboarding__foot" aria-live="polite">
-        {isDesktop ? <Check state={tunnel ? "done" : link === "down" ? "failed" : link === "connecting" ? "busy" : "idle"} label={desktop?.direct ? "Backend address set" : "SSH tunnel open"} detail={down} note={staleNote} /> : null}
-        <Check state={answers ? "done" : tunnel || !isDesktop ? "busy" : "idle"} label="The backend answers" />
-        <Check state={data ? "done" : answers ? "busy" : "idle"} label="Data arriving" />
-      </ul>
-      </Card>
-      {advice ? <Advice advice={advice} /> : null}
-      {error ? <p className="onboarding__error" role="alert">{error}</p> : null}
-    </Step>
-  );
-}
-
-/** What to do, with the command to run once offered to copy. */
-function Advice({ advice }: { advice: SshAdvice }) {
-  const [copied, setCopied] = useState(false);
-  const copy = () => {
-    if (!advice.command) return;
-    void navigator.clipboard?.writeText(advice.command).then(() => { setCopied(true); window.setTimeout(() => setCopied(false), 1500); }, () => {});
-  };
-  return (
-    <div className="onboarding__advice" role="status">
-      <p>{advice.text}</p>
-      {advice.command ? (
-        <div className="onboarding__command">
-          <code>{advice.command}</code>
-          <Button size="sm" variant="ghost" onClick={copy}>{copied ? "Copied" : "Copy"}</Button>
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function Check({ state: now, label, detail, note }: { state: "idle" | "busy" | "done" | "failed"; label: string; detail?: string; note?: string }) {
-  const icon = now === "done" ? "check" : now === "failed" ? "critical" : null;
-  return (
-    <li className={cx("onboarding__check", `is-${now}`)}>
-      <span className="onboarding__check-mark" aria-hidden="true">{icon ? <Icon name={icon} size={14} /> : null}</span>
-      <span>{label}<span className="sr-only">: {{ idle: "not yet", busy: "in progress", done: "done", failed: "failed" }[now]}</span>{detail ? <small>{detail}</small> : null}{note ? <small className="onboarding__check-note">{note}</small> : null}</span>
-    </li>
   );
 }
 
@@ -618,13 +339,13 @@ function Alerts({ headingRef }: HeadingRef) {
       <Card>
         <div className="onboarding__items">
           <Item icon="bell" title="System notifications" aside={<Switch checked={notify} onChange={() => void toggleNotifications(toast)}><span className="sr-only">System notifications</span></Switch>}>
-            The system asks for permission once.
+            Only while in the background. {notificationDetail(notify)}
           </Item>
-          <Item icon="bolt" title="Sounds for click trading" aside={<Switch checked={sounds} onChange={on => { if (on) preloadSounds(); setPref("sounds", on); }}><span className="sr-only">Sounds for click trading</span></Switch>}>
+          {clickTradingBuilt ? <Item icon="bolt" title="Sounds for click trading" aside={<Switch checked={sounds} onChange={on => { if (on) preloadSounds(); setPref("sounds", on); }}><span className="sr-only">Sounds for click trading</span></Switch>}>
             When it is armed or disarmed, and when an order is placed or not.
-          </Item>
+          </Item> : null}
         </div>
-        <p className="onboarding__foot onboarding__muted">Both stay in Settings → General.</p>
+        <p className="onboarding__foot onboarding__muted">Test delivery in Settings → General.</p>
       </Card>
     </Step>
   );

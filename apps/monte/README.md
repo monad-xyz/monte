@@ -203,6 +203,9 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
   says how old the status it is based on is, and new drawdown limits at or
   below the current drawdown are flagged as acting the moment they apply.
   The Controls tab lists what this console sent and how each one ended.
+  The top bar separates connection health from execution mode. The mock
+  identifies itself. Missing execution metadata displays Unknown and must
+  be treated as potentially real.
 - **The backend refuses controls** (started read-only, or it wants a
   control token the console was not given): the first refusal turns every
   control into a note that says which, in the panel and the Controls tab
@@ -380,14 +383,17 @@ pass the backend's origin check with no change on the server.
   sounds, and the keys that matter. The connection step asks for the SSH host
   and the backend port on that host. It offers the aliases of `~/.ssh/config`
   (read only, nothing is connected to until you choose), the one that already
-  forwards the backend's port first and filled in, and takes `user@machine`
+  forwards the backend's port first, and takes `user@machine`
   too. "Find the backend" asks each of those hosts, when you press it, whether
   the backend answers there on that port (ssh's own `-W` forwarding: nothing
-  runs on the server and no local port opens), and fills in the one that has
-  it. It shows the tunnel, the backend and the data coming up one by one, and
+  runs on the server and no local port opens), and marks each result without editing the form. It shows the tunnel, the backend and the data coming up one by one, and
   when ssh fails it says what to do (an unknown host key, a key not loaded, a
   name ssh does not know, a VPN to connect), with the command to copy. It is
-  the one step that waits for a connection. Host and port are saved in
+  the one step that waits for a connection, an exact health reply and a
+  complete connected snapshot. Saving restarts the console at this step.
+  Each window belongs to a connection generation. A previous generation
+  cannot send controls to a new destination. Acknowledgements are scoped
+  to the destination and strategy session, health history to the destination. Host and port are saved in
   `~/Library/Application Support/foundation.monad.monte/settings.json`, never
   in the repository. Connection → Connection… (⇧⌘,) reopens that step, with
   the tunnel's state and ssh's last error; Settings → General shows the whole
@@ -415,7 +421,8 @@ What the app adds to the console:
 
 - **System notifications.** The same alerts the tab announces (new critical
   alerts, a strategy acting by itself, a lost connection), as macOS
-  notifications, on from the first launch (macOS asks once). They come while
+  notifications, requested by default. Settings offers a delivery test.
+  A successful submission does not establish system permission. They come while
   monte is not in front, hidden or on another desktop. Clicking one brings
   monte forward on the view it was left on.
 - **Menu bar item and Dock badge.** The item shows the open alert count with

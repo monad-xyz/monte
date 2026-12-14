@@ -12,6 +12,11 @@
 export const isDesktop = typeof document !== "undefined" && document.querySelector('meta[name="monte-desktop"]') != null;
 
 /** Windows opened from the main one: they show a view but keep no preferences, so they never overwrite the main window's. */
+export const [generation, sourceKey] = isDesktop
+  ? (document.querySelector<HTMLMetaElement>('meta[name="monte-source"]')?.content ?? "").split(":")
+  : ["", typeof __MONTE__ === "undefined" ? "test" : __MONTE__.backendLabel];
+declare const __MONTE__: { backendLabel: string };
+
 export const isSecondaryWindow = isDesktop && new URLSearchParams(window.location.search).has("window");
 
 function post(path: string, body: unknown) {
@@ -22,8 +27,15 @@ function post(path: string, body: unknown) {
 }
 
 /** A system notification; clicking it brings the app forward, on whatever view it was left. */
-export function notify(title: string, body: string) {
-  post("notify", { title, body });
+export async function notify(title: string, body: string): Promise<boolean> {
+  if (!isDesktop) return false;
+  try {
+    const response = await fetch("/__desktop/notify", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title, body }), signal: AbortSignal.timeout(5000),
+    });
+    return response.ok && (await response.json()).submitted === true;
+  } catch { return false; }
 }
 
 export type SignalDot = "critical" | "warning" | "frozen" | null;

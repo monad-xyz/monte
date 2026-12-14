@@ -4,7 +4,7 @@ import { routeHref } from "../../app/router.ts";
 import { Icon, StatusDot, Tag, type IconName } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
 import { telemetry, modeTone } from "../../lib/health.ts";
-import { dataFrozen, dataNow, state } from "../../lib/store.ts";
+import { dataFrozen, dataNow, executionLabel, state } from "../../lib/store.ts";
 import type { Severity, Strategy } from "../../lib/types.ts";
 import { MarketStack } from "../assets/MarketIdentity.tsx";
 import { parseMarket } from "../../lib/market.ts";
@@ -72,7 +72,10 @@ export function ModeTag({ mode }: { mode: unknown }) {
 /** The strategy's mode, and the mode it is being switched to while that waits for confirmation. */
 export function ModeState({ strategy }: { strategy: Strategy }) {
   const pending = state.pending.get(strategy.strategy_id);
-  if (pending?.kind !== "mode") return <ModeTag mode={strategy.mode} />;
+  if (pending?.kind !== "mode") return <>
+    <ModeTag mode={strategy.mode} />
+    {state.environment === "Mixed" ? <Tag>{executionLabel(strategy.execution_mode)}</Tag> : null}
+  </>;
   return (
     <span className="mode-state" data-tip={pending.unknown ? "No reply. Check the strategy status before retrying." : "Accepted. Waiting for the strategy status."}>
       <ModeTag mode={strategy.mode} />

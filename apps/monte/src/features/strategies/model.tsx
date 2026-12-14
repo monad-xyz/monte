@@ -221,14 +221,14 @@ const sortCache = new Map<string, { key: string; filter: Set<string> | null; lis
  * per change of the strategies, alerts, preferences or second, and must not
  * be changed by the caller.
  */
-export function sortedStrategies(filter: string | null, view: StrategyView = "all"): readonly Strategy[] {
+export function sortedStrategies(filter: string | null, view: StrategyView = "all", markets: Set<string> | null = null): readonly Strategy[] {
   const cacheKey = `${filter ?? ""}|${view}`;
   const key = changeKey("strategies", "alerts", "prefs", "tick");
   const cached = sortCache.get(cacheKey);
-  if (cached && cached.key === key && cached.filter === ui.instrumentFilter) return cached.list;
+  if (cached && cached.key === key && cached.filter === markets) return cached.list;
   const { key: sortKey, dir } = state.prefs.sort;
   const rows = Array.from(state.strategies.values())
-    .filter(s => inView(s, view) && onChosenMarkets(s) && (!filter || severityOf(s.strategy_id) === filter))
+    .filter(s => inView(s, view) && onChosenMarkets(s, markets) && (!filter || severityOf(s.strategy_id) === filter))
     // Each value is worked out once, not once per comparison.
     .map(s => ({ s, value: sortValue(s, sortKey), name: f.strategyName(s.strategy_id) }));
   rows.sort((a, b) => {
@@ -239,7 +239,7 @@ export function sortedStrategies(filter: string | null, view: StrategyView = "al
     return cmp ? cmp * dir : a.name.localeCompare(b.name);
   });
   const list = rows.map(row => row.s);
-  sortCache.set(cacheKey, { key, filter: ui.instrumentFilter, list });
+  sortCache.set(cacheKey, { key, filter: markets, list });
   return list;
 }
 

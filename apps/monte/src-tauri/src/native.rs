@@ -35,9 +35,8 @@ pub fn handle(app: &AppHandle, call: NativeCall) -> Option<serde_json::Value> {
         NativeCall::DrawerPlace(place) => drawer::place(app, place),
         NativeCall::Drawer => drawer::toggle(app),
         NativeCall::Notify { title, body } => {
-            if let Err(error) = app.notification().builder().title(title).body(body).show() {
-                eprintln!("monte: notification not shown: {error}");
-            }
+            let result = app.notification().builder().title(title).body(body).show();
+            return Some(serde_json::json!({ "submitted": result.is_ok() }));
         }
         NativeCall::Signal(signal) => show_signal(app, &signal),
         NativeCall::Window { hash, title } => {

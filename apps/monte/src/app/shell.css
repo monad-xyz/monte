@@ -258,7 +258,11 @@
 .status-pill--down { color: var(--color-critical); }
 .status-pill--safe { color: var(--color-text-muted); }
 /* Controls on (or refused) is the console's standing setup, not news: neutral, so amber and red keep meaning alerts and armed click trading. */
-.status-pill--controls { color: var(--color-text-muted); }
+.status-pill--controls { color: var(--color-text); cursor: pointer; }
+.status-pill--controls:hover { background: var(--color-surface-active); }
+.status-pill--controls:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.control-status { display: grid; gap: var(--space-2); padding: var(--space-4); max-width: min(32ch, 84vw); }
+.control-status p { margin: 0; color: var(--color-text-muted); }
 /* Armed click trading: loud on purpose, and one click away from off. */
 .status-pill--trading { color: var(--color-critical); background: var(--color-critical-soft); cursor: pointer; font: inherit; font-size: var(--text-md); font-weight: var(--weight-medium); transition: background var(--duration-base) var(--ease-out); }
 .status-pill--trading:hover { background: color-mix(in srgb, var(--color-critical-soft), var(--color-critical) 12%); }
@@ -269,10 +273,10 @@
   .topbar--nav > .search-pill { padding: 0; justify-content: center; }
   .status-pill--controls .status-pill__text { display: none; }
   .status-pill--trading .status-pill__text { display: none; }
-  .status-pill--controls { width: 42px; padding: 0; justify-content: center; }
+  .status-pill--controls { padding: 0 var(--space-2); }
 }
 @container topbar (max-width: 560px) {
-  .pulse__item--zero { display: none; }
+  .pulse, .history-arrows { display: none; }
 }
 
 /* A narrow window has no room for the navigation's words: it folds. */

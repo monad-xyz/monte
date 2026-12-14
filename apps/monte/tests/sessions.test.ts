@@ -1,0 +1,86 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { applySnapshot, backendAlive, dataLive, setAcked, state, replaceLog, applyLog } from "../src/lib/store.ts";
+import { invalidateLogReads, loadLog } from "../src/lib/log.ts";
+
+Object.assign(globalThis, { requestAnimationFrame: () => 1 });
+const status = { connection: "connected" };
+const example = { strategy_id: "example", session_id: "one", mode: "Stopped", received_unix_ms: Date.now() };
+const modeAlert = () => state.alerts.find(a => a.key === "example|mode")!;
+
+test("reachability alone never makes the fleet live", () => {
+  backendAlive();
+  applySnapshot({ books: [] });
+  assert.equal(dataLive(), false);
+  assert.equal(state.connection.lastEventMs, null);
+  applySnapshot({ status: { ...status, environment: "mock" }, strategies: [example] });
+  assert.equal(dataLive(), true);
+  assert.equal(state.environment, "Mock");
+  applySnapshot({ status, strategies: [example] });
+  assert.equal(state.environment, "Unknown");
+});
+
+test("a resolved alert can recur immediately, also across restarts", () => {
+  setAcked(modeAlert(), true);
+  assert.ok(modeAlert().acked);
+  applySnapshot({ strategies: [{ ...example, mode: "Normal" }] });
+  applySnapshot({ strategies: [example] });
+  assert.equal(modeAlert().acked, false);
+  setAcked(modeAlert(), true);
+  applySnapshot({ strategies: [{ ...example, session_id: "two" }] });
+  assert.equal(modeAlert().acked, false);
+});
+
+test("log backfill fills gaps and retains overlapping streamed lines exactly once", () => {
+  applyLog({ strategy_id: "example", lines: [{ id: 2 }, { id: 4, text: "live" }] });
+  replaceLog("example", [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 5 }]);
+  assert.deepEqual(state.logs.get("example")?.map(line => line.id), [1, 2, 3, 4, 5]);
+  assert.equal(state.logs.get("example")?.[3].text, "live");
+});
+
+test("log recovery counts each missed error once and preserves the newest mode", () => {
+  const id = "recovered";
+  applyLog({ strategy_id: id, lines: [{ id: 2 }, { id: 6, text: "strategy mode Normal -> Stopped: latest" }] });
+  const lines = [
+    { id: 1, level: "error" }, { id: 3, level: "error" }, { id: 4, text: "new session" },
+    { id: 5, level: "error", text: "strategy mode Stopped -> Normal: older" }, { id: 6 },
+  ];
+  replaceLog(id, lines);
+  replaceLog(id, lines);
+  assert.equal(state.unreadErrors.get(id), 1);
+  assert.equal(state.errorTimes.get(id)?.length, 1);
+  assert.equal(state.modeChanges.get(id)?.reason, "latest");
+  replaceLog(id, [{ id: 7, text: "new session" }]);
+  assert.equal(state.modeChanges.has(id), false);
+});
+
+test("reopening books reuses a stored log but a dropped stream invalidates outstanding reads", async t => {
+  let reply!: (r: Response) => void;
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response('{"lines":[{"id":2}]}'));
+  fetch.mock.mockImplementationOnce(() => new Promise<Response>(resolve => { reply = resolve; }));
+  const old = loadLog("reconnect");
+  invalidateLogReads();
+  await loadLog("reconnect");
+  reply(new Response('{"lines":[{"id":8}]}'));
+  await old;
+  await loadLog("reconnect");
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.deepEqual(state.logs.get("reconnect")?.map(line => line.id), [2]);
+  assert.equal(state.logStatus.get("reconnect"), "ready");
+});
+
+test("old log responses are ignored and a failed fetch is retryable", async () => {
+  let reply!: (r: Response) => void;
+  globalThis.fetch = () => new Promise(resolve => { reply = resolve; });
+  const slow = loadLog("example");
+  applySnapshot({ strategies: [{ ...example, session_id: "three" }] });
+  reply(new Response('{"lines":[{"id":7}]}'));
+  await slow;
+  assert.equal(state.logs.has("example"), false);
+  globalThis.fetch = async () => new Response("offline", { status: 503 });
+  await loadLog("example");
+  assert.equal(state.logStatus.get("example"), "error");
+  globalThis.fetch = async () => new Response('{"lines":[]}');
+  await loadLog("example");
+  assert.equal(state.logStatus.get("example"), "ready");
+});

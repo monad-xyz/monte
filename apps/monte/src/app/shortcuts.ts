@@ -52,8 +52,14 @@ function cycle<T>(list: readonly T[], value: T, step: number): T {
   return list[((at < 0 ? 0 : at) + step + list.length) % list.length];
 }
 
+function visibleSelection() {
+  const selected = state.prefs.selected;
+  return sortedStrategies(ui.healthFilter, state.prefs.strategyView, ui.instrumentFilter)
+    .some(s => s.strategy_id === selected) ? selected : null;
+}
+
 export function moveOverviewSelection(step: number) {
-  const list = sortedStrategies(ui.healthFilter, state.prefs.strategyView);
+  const list = sortedStrategies(ui.healthFilter, state.prefs.strategyView, ui.instrumentFilter);
   if (!list.length) return;
   const index = list.findIndex(s => s.strategy_id === state.prefs.selected);
   const next = list[Math.min(list.length - 1, Math.max(0, index < 0 ? 0 : index + step))];
@@ -247,7 +253,7 @@ export function buildShortcuts(deps: ShortcutDeps): Shortcut[] {
     { id: "ov-up", keys: "k", also: ["ArrowUp"], label: "Previous strategy", group: "Strategies table", scope: "overview", run: () => moveOverviewSelection(-1) },
     {
       id: "ov-open", keys: "Enter", also: ["o"], label: "Open the selected strategy", group: "Strategies table", scope: "overview",
-      run: () => { if (!state.prefs.selected) return false; navigate({ page: "strategy", id: state.prefs.selected }); },
+      run: () => { const id = visibleSelection(); if (!id) return false; navigate({ page: "strategy", id }); },
     },
     {
       id: "ov-views", keys: "1", also: ["2", "3", "4"], label: `Columns: ${VIEW_KEYS.map(k => VIEWS[k].label).join(", ")}`, group: "Strategies table", scope: "overview",
@@ -262,8 +268,8 @@ export function buildShortcuts(deps: ShortcutDeps): Shortcut[] {
       when: () => ui.healthFilter != null || ui.instrumentFilter != null,
       run: () => { setHealthFilter(null); setInstrumentFilter(null); },
     },
-    { id: "ov-ack", keys: "e", label: "Acknowledge the selected strategy's non-critical alerts", group: "Strategies table", scope: "overview", run: () => acknowledge(state.prefs.selected, deps), command: { icon: "check" } },
-    { id: "ov-ack-all", keys: "shift+e", label: "Acknowledge all the selected strategy's alerts, critical too", group: "Strategies table", scope: "overview", run: () => acknowledge(state.prefs.selected, deps, true) },
+    { id: "ov-ack", keys: "e", label: "Acknowledge the selected strategy's non-critical alerts", group: "Strategies table", scope: "overview", run: () => acknowledge(visibleSelection(), deps), command: { icon: "check" } },
+    { id: "ov-ack-all", keys: "shift+e", label: "Acknowledge all the selected strategy's alerts, critical too", group: "Strategies table", scope: "overview", run: () => acknowledge(visibleSelection(), deps, true) },
 
     // Strategy
     {

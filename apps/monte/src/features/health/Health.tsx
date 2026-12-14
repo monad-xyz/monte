@@ -166,7 +166,7 @@ export function HealthButton() {
   const live = connection.state === "live";
   const badFeeds = feeds().filter(e => e.problems.length > 0 && !e.unseeded).length;
   const states: Record<string, string> = { degraded: "Degraded", down: "Disconnected", connecting: "Connecting" };
-  const label = live ? (badFeeds ? `${badFeeds} ${f.plural(badFeeds, "feed")}` : "Live") : states[connection.state] ?? connection.state;
+  const label = live ? (badFeeds ? `${badFeeds} ${f.plural(badFeeds, "feed")}` : "Connected") : states[connection.state] ?? connection.state;
   const tone = live ? (badFeeds ? "warning" : "ok") : connection.state === "connecting" ? "accent" : connection.state === "degraded" ? "warning" : "critical";
   return (
     <Popover

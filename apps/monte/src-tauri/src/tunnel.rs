@@ -97,8 +97,24 @@ impl Tunnel {
     }
 
     /// Where API requests go right now, if anywhere.
-    pub fn backend(&self) -> Option<SocketAddr> {
-        self.inner.0.lock().unwrap().backend
+    pub fn backend_for(&self, generation: u64) -> Option<SocketAddr> {
+        let inner = self.inner.0.lock().unwrap();
+        if generation == inner.generation { inner.backend } else { None }
+    }
+
+    /// The page and all its requests belong to one configuration. Only an
+    /// opaque storage partition crosses the boundary into the page.
+    pub fn identity(&self) -> (u64, u64) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let inner = self.inner.0.lock().unwrap();
+        let mut key = DefaultHasher::new();
+        if inner.status.phase == Phase::Direct {
+            inner.backend.hash(&mut key);
+        } else {
+            inner.settings.ssh_host.hash(&mut key);
+            inner.settings.remote_port.hash(&mut key);
+        }
+        (inner.generation, key.finish())
     }
 
     pub fn status(&self) -> Status {

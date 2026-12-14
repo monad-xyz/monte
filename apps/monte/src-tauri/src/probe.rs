@@ -86,16 +86,13 @@ fn probe_with(program: &str, host: &str, port: u16) -> Probe {
         });
     }
     let (sender, answer) = mpsc::channel();
-    if let Some(mut stdout) = child.stdout.take() {
+    if let Some(stdout) = child.stdout.take() {
         thread::spawn(move || {
             let mut head = Vec::new();
-            let mut chunk = [0u8; 256];
-            // The status line is enough.
-            while !head.contains(&b'\n') && head.len() < 512 {
-                match stdout.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => head.extend_from_slice(&chunk[..n]),
-                }
+            // The health endpoint closes the HTTP/1.0 connection. Cap the
+            // reply so an unrelated service cannot stream an unbounded page.
+            if stdout.take(8193).read_to_end(&mut head).is_err() {
+                head.clear();
             }
             let _ = sender.send(head);
         });
@@ -115,7 +112,9 @@ fn classify(head: &[u8], said: &str) -> Probe {
         .strip_prefix("HTTP/1.")
         .and_then(|rest| rest.get(2..5))
         .and_then(|code| code.parse::<u16>().ok())
-        .is_some_and(|code| (200..300).contains(&code));
+        .is_some_and(|code| (200..300).contains(&code))
+        && head.len() <= 8192
+        && status_line.split_once("\r\n\r\n").is_some_and(|(_, body)| body.trim() == "ok");
     let detail = said
         .lines()
         .map(str::trim)
@@ -142,10 +141,10 @@ mod tests {
 
     #[test]
     fn a_healthy_answer_is_the_backend() {
-        assert_eq!(classify(b"HTTP/1.1 200 OK\r\n", "").found, Found::Backend);
+        assert_eq!(classify(b"HTTP/1.1 200 OK\r\n\r\nok", "").found, Found::Backend);
         assert_eq!(
-            classify(b"HTTP/1.0 204 No Content\r\n", "").found,
-            Found::Backend
+            classify(b"HTTP/1.0 200 OK\r\n\r\n<html>", "").found,
+            Found::NoBackend
         );
     }
 

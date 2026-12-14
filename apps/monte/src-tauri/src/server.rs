@@ -206,14 +206,24 @@ impl Server {
             .iter()
             .any(|api| path == *api || path.starts_with(&format!("{api}/")))
         {
+            let generation = request.target.split_once('?')
+                .and_then(|(_, query)| parse_form(query).get("monte_generation")?.parse::<u64>().ok());
+            let current = self.tunnel.identity().0;
+            // Keep read-only diagnostics usable without a page. An old page
+            // must never follow a configuration change into a new backend.
+            if generation.is_some_and(|g| g != current)
+                || (path == CONTROL_PATH && generation != Some(current))
+            {
+                return respond(&mut client, "409 Conflict", "text/plain", b"connection changed", "");
+            }
             client.set_read_timeout(None)?;
             if path == CONTROL_PATH && self.own_origin(&request) {
-                return self.forward_control(client, &request, &head, rest);
+                return self.forward_control(client, &request, &head, rest, current);
             }
             if path == "/events" {
-                return self.forward_events(client, &head, &rest);
+                return self.forward_events(client, &head, &rest, current);
             }
-            return self.forward(client, &backend_head(&head, None), &rest);
+            return self.forward(client, &backend_head(&head, None), &rest, current);
         }
         match (request.method.as_str(), path) {
             ("GET", "/__desktop/drawer") => {
@@ -245,7 +255,7 @@ impl Server {
                 )
             }
             ("GET", STATUS_PATH) => {
-                let body = json!({ "status": self.tunnel.status(), "settings": self.tunnel.settings(), "direct": self.tunnel.is_direct() });
+                let body = json!({ "generation": self.tunnel.identity().0, "status": self.tunnel.status(), "settings": self.tunnel.settings(), "direct": self.tunnel.is_direct() });
                 respond(
                     &mut client,
                     "200 OK",
@@ -287,10 +297,10 @@ impl Server {
 
     /// Passes the request through, Host and Origin unchanged, and streams the
     /// answer back, so the event stream flows as it arrives.
-    fn forward(&self, mut client: TcpStream, head: &[u8], rest: &[u8]) -> io::Result<()> {
+    fn forward(&self, mut client: TcpStream, head: &[u8], rest: &[u8], generation: u64) -> io::Result<()> {
         let backend = self
             .tunnel
-            .backend()
+            .backend_for(generation)
             .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok());
         let Some(mut backend) = backend else {
             return respond(
@@ -321,10 +331,16 @@ impl Server {
     /// without this the backend falls back to gzip's 32 KB window. When the
     /// backend answers with `Content-Encoding: zstd`, this proxy decompresses
     /// each flushed block locally and streams plain SSE to the webview.
-    fn forward_events(&self, mut client: TcpStream, head: &[u8], rest: &[u8]) -> io::Result<()> {
+    fn forward_events(
+        &self,
+        mut client: TcpStream,
+        head: &[u8],
+        rest: &[u8],
+        generation: u64,
+    ) -> io::Result<()> {
         let backend = self
             .tunnel
-            .backend()
+            .backend_for(generation)
             .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok());
         let Some(mut backend) = backend else {
             return respond(
@@ -363,11 +379,12 @@ impl Server {
         request: &Request,
         head: &[u8],
         rest: Vec<u8>,
+        generation: u64,
     ) -> io::Result<()> {
         let Some(body) = self.own_body(&mut client, request, rest, MAX_CALL)? else {
             return Ok(());
         };
-        let Some(addr) = self.tunnel.backend() else {
+        let Some(addr) = self.tunnel.backend_for(generation) else {
             return respond(
                 &mut client,
                 "502 Bad Gateway",
@@ -378,12 +395,15 @@ impl Server {
         };
         let (token, from_page) = match &self.control_token.fixed {
             Some(fixed) => (Some(fixed.clone()), false),
-            None => (self.control_token.page(addr, false), true),
+            None => (self.control_token.page(addr, generation, false), true),
         };
+        if self.tunnel.backend_for(generation) != Some(addr) {
+            return respond(&mut client, "409 Conflict", "text/plain", b"connection changed", "");
+        }
         let mut answer = exchange(addr, &backend_head(head, token.as_deref()), &body);
         if from_page && answer.as_deref().ok().and_then(status_code) == Some(403) {
-            let fresh = self.control_token.page(addr, true);
-            if fresh.is_some() && fresh != token {
+            let fresh = self.control_token.page(addr, generation, true);
+            if fresh.is_some() && fresh != token && self.tunnel.backend_for(generation) == Some(addr) {
                 answer = exchange(addr, &backend_head(head, fresh.as_deref()), &body);
             }
         }
@@ -576,7 +596,7 @@ impl Server {
         }
         match (self.assets)(name) {
             Some((bytes, mime)) if name == "index.html" => {
-                respond(client, "200 OK", &mime, &mark_desktop(&bytes), "")
+                respond(client, "200 OK", &mime, &mark_desktop(&bytes, self.tunnel.identity()), "")
             }
             Some((bytes, mime)) => respond(client, "200 OK", &mime, &bytes, ""),
             None => respond(client, "404 Not Found", "text/plain", b"not found", ""),
@@ -585,10 +605,10 @@ impl Server {
 }
 
 /// Adds the meta tag that tells the console it runs in the app.
-fn mark_desktop(html: &[u8]) -> Vec<u8> {
+fn mark_desktop(html: &[u8], (generation, scope): (u64, u64)) -> Vec<u8> {
     let text = String::from_utf8_lossy(html);
     match text.find("<head>") {
-        Some(at) => format!("{}{DESKTOP_META}{}", &text[..at + 6], &text[at + 6..]).into_bytes(),
+        Some(at) => format!("{}{DESKTOP_META}<meta name=\"monte-source\" content=\"{generation}:{scope:x}\">{}", &text[..at + 6], &text[at + 6..]).into_bytes(),
         None => html.to_vec(),
     }
 }
@@ -799,7 +819,7 @@ pub struct ControlToken {
     fixed: Option<String>,
     /// The page's token as last read: `None` until read, `Some(None)` when
     /// the page had none (a fixed-token or read-only backend).
-    page: Mutex<Option<Option<String>>>,
+    page: Mutex<Option<(u64, SocketAddr, Option<String>)>>,
 }
 
 impl ControlToken {
@@ -812,12 +832,18 @@ impl ControlToken {
 
     /// The token in the backend's page: as last read, or read now when
     /// `again` or never read.
-    fn page(&self, addr: SocketAddr, again: bool) -> Option<String> {
+    fn page(&self, addr: SocketAddr, generation: u64, again: bool) -> Option<String> {
         let mut page = self.page.lock().unwrap();
-        if again || page.is_none() {
-            *page = Some(read_page_token(addr));
+        if !again {
+            if let Some((epoch, target, token)) = page.as_ref() {
+                if *epoch == generation && *target == addr {
+                    return token.clone();
+                }
+            }
         }
-        page.clone().flatten()
+        let token = read_page_token(addr);
+        *page = Some((generation, addr, token.clone()));
+        token
     }
 }
 
@@ -974,7 +1000,7 @@ mod tests {
 
     #[test]
     fn the_page_is_marked_as_running_in_the_app() {
-        let html = mark_desktop(b"<!doctype html><html><head><title>x</title></head></html>");
+        let html = mark_desktop(b"<!doctype html><html><head><title>x</title></head></html>", (3, 10));
         assert!(
             String::from_utf8(html)
                 .unwrap()

@@ -7,7 +7,7 @@ import { Button, KeyCombo, type IconName, Segmented, Select, Stepper, Switch, Ta
 import { backendLabel, clickTradingBuilt, controlsEnabled } from "../../lib/api.ts";
 import { isDesktop, toggleDrawer, toggleWatch } from "../../lib/desktop.ts";
 import { LEVELS, MARKET_WINDOWS, setPref, state, useTopics } from "../../lib/store.ts";
-import { toggleNotifications } from "../../app/notifications.ts";
+import { notificationDetail, testNotification, toggleNotifications } from "../../app/notifications.ts";
 import { refusalNote } from "../../app/controls.tsx";
 import { RANGES } from "../strategy/PerformanceTab.tsx";
 import { preloadSounds } from "../../lib/sounds.ts";
@@ -56,12 +56,13 @@ export function SettingsPage({ onShortcuts }: { onShortcuts: () => void }) {
               <Row icon="sun" title="Theme" detail={<>Light or dark; palettes and colours under Appearance. Also <KeyCombo keys="shift+t" /></>}>
                 <Select label="Theme" value={prefs.themeMode} onChange={value => setPref("themeMode", value)} options={[{ value: "dark", label: "Dark" }, { value: "light", label: "Light" }, { value: "system", label: "System" }]} />
               </Row>
-              <Row icon="bell" title="Desktop notifications" detail={`New critical alerts and a lost connection, while ${isDesktop ? "monte" : "this tab"} is not in front.`}>
+              <Row icon="bell" title="Desktop notifications" detail={<>Critical alerts, automatic mode changes and connection loss while in the background. {notificationDetail(prefs.notify)}</>}>
+                {prefs.notify ? <Button size="sm" onClick={() => void testNotification(toast)}>Test</Button> : null}
                 <Toggle label="Desktop notifications" checked={prefs.notify} onChange={() => void toggleNotifications(toast)} />
               </Row>
-              <Row icon="pulse" title="Sounds" detail="Click trading only: arming and disarming it, and an order placed or not.">
+              {clickTradingBuilt ? <Row icon="pulse" title="Sounds" detail="Click trading only: arming and disarming it, and an order placed or not.">
                 <Toggle label="Sounds" checked={prefs.sounds} onChange={on => { if (on) preloadSounds(); setPref("sounds", on); }} />
-              </Row>
+              </Row> : null}
               <Row icon="sidebar" title="Folded navigation" detail={<>Only icons and status dots down the left. Also <KeyCombo keys="mod+b" /></>}>
                 <Toggle label="Folded navigation" checked={prefs.navCollapsed} onChange={on => setPref("navCollapsed", on)} />
               </Row>
@@ -144,7 +145,7 @@ export function SettingsPage({ onShortcuts }: { onShortcuts: () => void }) {
                 </Row>
               ) : null}
               <Row icon="info" title="State" detail={state.connection.message || undefined}>
-                <span className="settings__value">{{ live: "Live", degraded: "Degraded", down: "Disconnected", connecting: "Connecting" }[state.connection.state]}</span>
+                <span className="settings__value">{{ live: "Connected", degraded: "Degraded", down: "Disconnected", connecting: "Connecting" }[state.connection.state]}</span>
               </Row>
             </>
           ) : null}

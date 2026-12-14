@@ -1,5 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CommandMenu, ConfirmProvider, ToastProvider, TooltipLayer, animateCards, animateLayout, cx, useToast, type Command, type ToastFn } from "../ds/index.ts";
+import { invalidateLogReads, loadLog } from "../lib/log.ts";
 import * as api from "../lib/api.ts";
 import { applyAppearance, resolveMode } from "../lib/appearance.ts";
 import { isDesktop, isSecondaryWindow } from "../lib/desktop.ts";
@@ -23,7 +24,7 @@ import { buildShortcuts, NARROW_RAIL } from "./shortcuts.ts";
 import { available, cancelPending, dispatch, type Scope, type Shortcut } from "./keys.ts";
 import { SequenceHint, ShortcutSheet } from "./ShortcutSheet.tsx";
 import { initSounds } from "../lib/sounds.ts";
-import { INTRO_EVENT, introNeeded } from "../features/onboarding/intro.ts";
+import { INTRO_EVENT, introNeeded, watchConnection } from "../features/onboarding/intro.ts";
 
 const ShellGlow = lazy(() => import("./ShellGlow.tsx"));
 const Onboarding = lazy(() => import("../features/onboarding/Onboarding.tsx").then(m => ({ default: m.Onboarding })));
@@ -72,14 +73,14 @@ function useBackend(route: Route) {
       api.createStream({
         snapshot: data => {
           store.applySnapshot(data);
-          explainModes();
+          if (data.strategies) explainModes();
           sync();
         },
         log: store.applyLog,
         instruments: store.applyInstruments,
         open: ({ resumed }) => {
           // Log lines broadcast while the stream was down were missed: read the logs again.
-          if (resumed) logRead.clear();
+          if (resumed) invalidateLogReads();
           // Also what failed before the backend could be reached; what was read is not read twice.
           if (focusedRef.current) load(focusedRef.current);
         },
@@ -135,6 +136,7 @@ function useBackend(route: Route) {
       store.sample();
       // History is fetched once per strategy and run, then kept current from the stream.
       const id = focusedRef.current;
+      if (id && !state.logStatus.has(id)) void loadLog(id);
       if (id && !state.history.has(id) && !historyLoading.has(id)) loadHistory(id);
     }, 1000);
     return () => clearInterval(timer);
@@ -146,29 +148,14 @@ async function loadHistory(id: string) {
   if (historyLoading.has(id)) return;
   historyLoading.add(id);
   try {
-    store.setHistory(id, await api.fetchHistory(id));
+    const session = state.sessions.get(id);
+    const history = await api.fetchHistory(id);
+    if (session === state.sessions.get(id) && (!history.session_id || !session || history.session_id === session)) store.setHistory(id, history);
   } catch (error) {
     console.warn(error);
   } finally {
     // A failed fetch is retried after a pause, not every second.
     setTimeout(() => historyLoading.delete(id), state.history.has(id) ? 0 : 10_000);
-  }
-}
-
-/**
- * Strategies whose stored log was read since the stream last dropped. Lines
- * after that arrive on the stream, so the log (up to 2,000 lines) is not
- * fetched again on every visit, only after the stream was down.
- */
-const logRead = new Set<string>();
-async function loadLog(id: string) {
-  if (logRead.has(id)) return;
-  logRead.add(id);
-  try {
-    store.replaceLog(id, (await api.fetchLog(id)).lines ?? []);
-  } catch (error) {
-    logRead.delete(id);
-    console.warn(error);
   }
 }
 
@@ -183,12 +170,10 @@ function load(id: string) {
  * console opened, its stored log is read once, so "stopped by itself" is
  * not reported as a plain stop after a reload.
  */
-const explained = new Set<string>();
 function explainModes() {
   for (const strategy of store.state.strategies.values()) {
     const id = strategy.strategy_id;
-    if (strategy.mode === "Normal" || explained.has(id) || store.state.modeChanges.has(id)) continue;
-    explained.add(id);
+    if (strategy.mode === "Normal" || state.logStatus.has(id) || store.state.modeChanges.has(id)) continue;
     void loadLog(id);
   }
 }
@@ -362,6 +347,7 @@ function Console() {
 
   // The introduction: by itself on the desktop app's first start (or with no
   // server chosen), and from Settings. Never in the secondary windows.
+  useEffect(watchConnection, []);
   const [intro, setIntro] = useState<number | null>(null);
   useEffect(() => {
     if (route.page === "drawer" || route.page === "watch" || isSecondaryWindow) return;
