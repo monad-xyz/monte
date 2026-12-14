@@ -2105,6 +2105,11 @@ fn polymarket_venue_validates_fields() {
         ),
         (
             POLYMARKET_INSTRUMENT,
+            format!("{POLYMARKET_VENUE},\n    \"builder_code\": \"   \""),
+            "venue.builder_code: must be a 0x-prefixed 64-hex-char bytes32 builder code",
+        ),
+        (
+            POLYMARKET_INSTRUMENT,
             format!(
                 "{POLYMARKET_VENUE},\n    \"builder_code\": \"0x1111111111111111111111111111111111111111\""
             ),

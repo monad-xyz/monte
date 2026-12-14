@@ -115,7 +115,7 @@ Shutdown:
 | `network` | No | `"mainnet"` | `"mainnet"` (Polygon 137) or `"amoy"` (80002) |
 | `signature_type` | No | `"eoa"` | `"eoa"`, `"proxy"`, `"gnosis_safe"`, or `"poly1271"` |
 | `funder_address` | Smart wallets | — | `0x...` funder/deposit wallet address; required when `signature_type != "eoa"` |
-| `builder_code` | No | `None` (`0x00…00`) | Optional `0x`-prefixed 64-hex-char `bytes32` builder attribution code included in signed V2/V3 orders (`Order.builder`) |
+| `builder_code` | No | *(none)* (`0x00…00`) | Optional `0x`-prefixed 64-hex-char `bytes32` builder attribution code included in signed V2/V3 orders (`Order.builder`) |
 | `use_exchange_v3` | No | `false` | Sign against Protocol V2 `ExchangeV3` (domain version `"3"`) instead of CTF Exchange V2 (`"2"`) |
 | `enable_heartbeats` | No | `false` | Send `POST /v1/heartbeats` every 5 s |
 | `api_key_env` | No | `"POLYMARKET_API_KEY"` | Env var holding `POLY_API_KEY` UUID |

@@ -44,6 +44,7 @@ struct FakeClobState {
     reject_post_order_with: Option<(u16, String)>,
     unmatched_next_order: bool,
     cancel_market_orders_calls: usize,
+    http_requests: usize,
     ws_connections: usize,
     submitted_orders: Vec<Value>,
 }
@@ -237,6 +238,7 @@ fn route_http(
     state: &Arc<Mutex<FakeClobState>>,
 ) -> (u16, String) {
     let mut st = state.lock().unwrap();
+    st.http_requests += 1;
     match (method, path) {
         ("GET", "/book") => (
             200,
@@ -920,15 +922,20 @@ fn default_order_uses_zero_builder_and_opt_in_builder_code_is_wired() {
 
 #[test]
 fn rejects_invalid_builder_code_at_startup() {
-    let server = FakeClobServer::start(FakeClobState::default());
-    let mut cfg = server.config();
-    cfg.builder_code = Some("0x1234".to_owned());
-    let err = match connect_polymarket_live_venue_with_limits(cfg, RecoveryLimits::default()) {
-        Ok(_) => panic!("expected invalid builder_code error"),
-        Err(err) => err,
-    };
-    assert!(
-        err.to_string().contains("builder_code"),
-        "unexpected error: {err}"
-    );
+    for bad in ["0x1234", "   "] {
+        let server = FakeClobServer::start(FakeClobState::default());
+        let mut cfg = server.config();
+        cfg.builder_code = Some(bad.to_owned());
+        let err = match connect_polymarket_live_venue_with_limits(cfg, RecoveryLimits::default()) {
+            Ok(_) => panic!("expected invalid builder_code error for {bad:?}"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("builder_code"),
+            "unexpected error for {bad:?}: {err}"
+        );
+        let st = server.state.lock().unwrap();
+        assert_eq!(st.http_requests, 0, "expected no HTTP calls for {bad:?}");
+        assert_eq!(st.ws_connections, 0, "expected no WS calls for {bad:?}");
+    }
 }

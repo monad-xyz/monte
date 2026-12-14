@@ -182,12 +182,7 @@ pub(crate) fn connect_polymarket_live_venue_with_limits(
                 .clone()
                 .unwrap_or_else(|| config.network.default_user_ws_url().to_owned());
 
-            let builder = match config
-                .builder_code
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            let builder = match config.builder_code.as_deref() {
                 Some(raw) => parse_builder_code(raw)?,
                 None => [0u8; 32],
             };

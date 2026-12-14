@@ -170,7 +170,6 @@ pub(crate) fn validate_polymarket_venue(
         ));
     }
     if let Some(code) = venue.builder_code.as_deref().map(str::trim)
-        && !code.is_empty()
         && !code
             .strip_prefix("0x")
             .or_else(|| code.strip_prefix("0X"))

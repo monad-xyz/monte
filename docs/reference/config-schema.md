@@ -167,8 +167,7 @@ Polymarket, QFEX, or Travix venue shares its key with nothing.
   `target_base_quantity` (required live), optional `network` (`mainnet` or
   `amoy`), `signature_type` (`eoa`, `proxy`, `gnosis_safe`, `poly1271`),
   `funder_address`, `builder_code`, `use_exchange_v3`, `enable_heartbeats`,
-  `api_key_env`,
-  `api_secret_env`, `api_passphrase_env`, `private_key_env`, and
+  `api_key_env`, `api_secret_env`, `api_passphrase_env`, `private_key_env`, and
   `shutdown_grace_secs`; see
   [Polymarket Order Entry](../venues/order-entry/polymarket.md).
 - `Okx`: `instrument`, `native_id` (`BTC-USDT` or `BTC-USDT-SWAP`),
