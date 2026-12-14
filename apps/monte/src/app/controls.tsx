@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { Button, CompareTable, ModalNote, useConfirm, useToast, type ConfirmOptions } from "../ds/index.ts";
 import * as f from "../lib/format.ts";
-import { telemetry, isReduceMode } from "../lib/health.ts";
+import { telemetry, sameMode } from "../lib/health.ts";
 import { dataLive, executionLabel, now, pendingDone, setPending, state, tradedInstruments, useTopics, type Pending } from "../lib/store.ts";
 import { quoteOf } from "../lib/market.ts";
 import { dispatchControl, validRequest } from "../lib/controlRequests.ts";
@@ -22,8 +22,7 @@ export const MODE_CHOICES = [
 
 /** The mode a control can set that matches the strategy's current mode. */
 export function settableMode(mode: unknown): string {
-  if (mode === "Stopped") return "Stopped";
-  return isReduceMode(mode) ? "ReducePosition" : "Normal";
+  return MODE_CHOICES.find(choice => sameMode(mode, choice.mode))?.mode ?? "";
 }
 
 function ConfirmAction({ valid, confirm, dialog }: { valid: () => boolean; confirm: () => void; dialog: ConfirmOptions }) {
@@ -53,7 +52,10 @@ export function useStrategyControl() {
   async function send(strategy: Strategy, what: string, payload: StrategyCommand, dialog: ConfirmOptions, held = false) {
     const name = f.strategyName(strategy.strategy_id);
     const valid = () => validRequest(strategy, payload, epoch);
-    if (!valid()) return false;
+    if (!valid()) {
+      toast("Status changed. Review the current strategy before trying again.", "error");
+      return false;
+    }
     if (!held && !(await confirm({
       ...dialog,
       renderAction: accept => <ConfirmAction valid={valid} confirm={accept} dialog={dialog} />,
@@ -135,6 +137,7 @@ export function useStrategyControl() {
 
 /** What a pending change says, for tags and notes. */
 export function pendingLabel(pending: Pending): string {
+  if (pending.unknown) return "No reply · checking status…";
   return pending.kind === "mode"
     ? `Switching to ${f.modeLabel(pending.mode)}…`
     : `Applying limits ${f.exactLimit(pending.reduce)} / ${f.exactLimit(pending.shutdown)}…`;

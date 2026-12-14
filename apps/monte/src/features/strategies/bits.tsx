@@ -4,7 +4,7 @@ import { routeHref } from "../../app/router.ts";
 import { Icon, StatusDot, Tag, type IconName } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
 import { telemetry, modeTone } from "../../lib/health.ts";
-import { dataFrozen, dataNow, executionLabel, state } from "../../lib/store.ts";
+import { dataLive, dataNow, executionLabel, state } from "../../lib/store.ts";
 import type { Severity, Strategy } from "../../lib/types.ts";
 import { MarketStack } from "../assets/MarketIdentity.tsx";
 import { parseMarket } from "../../lib/market.ts";
@@ -46,7 +46,7 @@ export function statusAsOf(strategy: Strategy): string | null {
 export function TelemetryLabel({ strategy }: { strategy: Strategy }) {
   // With the feed frozen the console cannot tell how the strategy is: saying
   // Online, with a live pulse, would be a guess dressed as a reading.
-  if (dataFrozen()) {
+  if (!dataLive()) {
     return (
       <span className="telemetry telemetry--unknown" data-tip={`No feed: the console is not receiving updates. Last status ${statusClock(strategy) ?? "never"}`}>
         <StatusDot tone="neutral" />

@@ -65,3 +65,13 @@ test("a missing reset reply stays unconfirmed even with zero drawdown", async ()
   assert.equal((await dispatchControl(fresh, reset, state.connectionEpoch, "Reset")).outcome, "unknown");
   assert.equal(state.actions.get("test")![0].outcome, "unconfirmed");
 });
+
+test("missing and unsupported modes allow only emergency Stop", () => {
+  for (const mode of [undefined, "Unexpected"]) {
+    const current = { ...strategy, mode };
+    applySnapshot({ status: { connection: "connected" }, strategies: [current] });
+    state.access = "available";
+    assert.equal(validRequest(current, normal, state.connectionEpoch), false);
+    assert.equal(validRequest(current, stop, state.connectionEpoch), true);
+  }
+});

@@ -1,4 +1,4 @@
-import { telemetry } from "./health.ts";
+import { sameMode, telemetry } from "./health.ts";
 import { finite } from "./format.ts";
 import type { ControlPayload, ControlRefusal, Strategy } from "./types.ts";
 
@@ -10,11 +10,13 @@ export function controlPolicy(strategy: Strategy, context: {
 }) {
   const { enabled, access, live, busy, stopping, now } = context;
   const refused = access === "token" || access === "read-only";
-  const fresh = live && telemetry(strategy, now).state === "online";
+  const known = ["Normal", "ReducePosition", "Stopped"].some(mode => sameMode(strategy.mode, mode));
+  const fresh = live && known && telemetry(strategy, now).state === "online";
   const stale = !fresh || access !== "available";
   const reason = !enabled ? "Read-only console"
     : refused ? refusalNote(access)
     : busy ? "A change is on its way"
+    : !known ? "Mode unknown. Only Stop can be requested"
     : !fresh ? "Data is not current. Only Stop can be requested"
     : stale ? "Control access unverified. Only Stop can be requested" : "";
   const allows = (mode?: string) => enabled && !refused && (mode === "Stopped" ? !stopping : !busy && !stale);

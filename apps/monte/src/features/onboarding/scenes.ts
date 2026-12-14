@@ -11,8 +11,9 @@ const CX = SCENE.w / 2;
 
 type Ctx = CanvasRenderingContext2D;
 
-const SANS = `"Allo", -apple-system, BlinkMacSystemFont, system-ui, sans-serif`;
-const MONO = `"Roboto Mono", "SF Mono", ui-monospace, Menlo, monospace`;
+const tokens = getComputedStyle(document.documentElement);
+const SANS = tokens.getPropertyValue("--font-sans").trim() || "system-ui";
+const MONO = tokens.getPropertyValue("--font-mono").trim() || "monospace";
 /** The levels of ink, as the console's own: an edge, a surface, quiet words, words. */
 const EDGE = 0.2;
 const SURFACE = 0.05;
@@ -466,7 +467,7 @@ export function keys(ctx: Ctx, t: number) {
   surface(ctx, x, y, w, h, 12, 0.06, 0.22);
   // The search, typed into.
   icon(ctx, "search", x + 22, y + 22, 15, QUIET);
-  const query = "stop mm";
+  const query = "demo";
   const typed = query.slice(0, Math.floor(clamp01((c - 1.3) / 0.8) * query.length));
   const tw = typed ? text(ctx, typed, x + 38, y + 22, { size: 13 }) : (text(ctx, "Search or run a command", x + 38, y + 22, { size: 13, level: 0.3 }), 0);
   if (Math.floor(c * 2.4) % 2 === 0) {
@@ -477,8 +478,8 @@ export function keys(ctx: Ctx, t: number) {
   ctx.fillRect(x, y + 42, w, 1);
   // What it finds, the first one picked.
   const rows: { icon: IconName; label: string }[] = typed.length >= 4
-    ? [{ icon: "stop", label: "Stop mm-btc-perp" }, { icon: "stop", label: "Stop mm-eth-perp" }, { icon: "minus", label: "Reduce mm-btc-perp" }]
-    : [{ icon: "overview", label: "Overview" }, { icon: "markets", label: "Markets" }, { icon: "log", label: "Log" }];
+    ? [{ icon: "strategy", label: "demo-quoter-1" }, { icon: "strategy", label: "demo-quoter-2" }, { icon: "strategy", label: "demo-aggressor-1" }]
+    : [{ icon: "overview", label: "Overview" }, { icon: "markets", label: "Instruments" }, { icon: "sliders", label: "Settings" }];
   rows.forEach((row, i) => {
     const ry = y + 62 + i * 24;
     if (i === 0) {

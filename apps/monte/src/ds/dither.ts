@@ -6,11 +6,11 @@
 import { reducedMotion } from "./motion.ts";
 
 /** The 4 × 4 Bayer matrix as thresholds between 0 and 1. */
-const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5].map(v => (v + 0.5) / 16);
+export const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5].map(v => (v + 0.5) / 16);
 
 /** Width of the arriving front, as a share of the picture. */
-const BAND = 0.45;
-const easeOut = (t: number) => 1 - Math.pow(1 - t, 3);
+export const BAND = 0.45;
+export const easeOut = (t: number) => 1 - Math.pow(1 - t, 3);
 
 /**
  * Paints the picture at `t` seconds on a canvas of `w` × `h` units: white is
@@ -33,8 +33,8 @@ export interface RevealOptions {
 
 /**
  * Runs a picture on `canvas`, revealed through the grain, until the returned
- * stop is called. The ink is the canvas's own CSS colour, read each frame, so
- * it follows the theme and a tone set by class. With reduced motion it is
+ * stop is called. The ink is the canvas's own CSS colour, sampled on each
+ * resize, theme or tone change. With reduced motion it is
  * shown at once and holds still.
  */
 export function runReveal(canvas: HTMLCanvasElement, paint: Painter, options: RevealOptions): () => void {
@@ -48,7 +48,8 @@ export function runReveal(canvas: HTMLCanvasElement, paint: Painter, options: Re
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   canvas.width = Math.round(cssW * dpr);
   canvas.height = Math.round(cssH * dpr);
-  const cols = Math.max(1, Math.round(cssW / options.cell));
+  const ink = getComputedStyle(canvas).color;
+  const cols = still ? 0 : Math.max(1, Math.round(cssW / options.cell));
   const rows = Math.max(1, Math.round(cssH / options.cell));
   const cellW = canvas.width / cols;
   const cellH = canvas.height / rows;
@@ -66,8 +67,14 @@ export function runReveal(canvas: HTMLCanvasElement, paint: Painter, options: Re
   const begin = performance.now();
   let frame = 0;
   let stopped = false;
+  let last = -Infinity;
   const draw = (now: number) => {
-    if (stopped) return;
+    if (stopped || document.hidden) return;
+    if (now - last < 1000 / 24 - 1) {
+      frame = requestAnimationFrame(draw);
+      return;
+    }
+    last = now;
     const elapsed = now - begin;
     const progress = arriveMs ? easeOut(Math.min(1, Math.max(0, elapsed - (options.delayMs ?? 0)) / arriveMs)) : 1;
     screen.globalCompositeOperation = "source-over";
@@ -78,7 +85,7 @@ export function runReveal(canvas: HTMLCanvasElement, paint: Painter, options: Re
     // The painter's white becomes the ink, keeping its alpha.
     screen.setTransform(1, 0, 0, 1, 0, 0);
     screen.globalCompositeOperation = "source-in";
-    screen.fillStyle = getComputedStyle(canvas).color;
+    screen.fillStyle = ink;
     screen.fillRect(0, 0, canvas.width, canvas.height);
     if (progress < 1) {
       // Cells the front has not switched on yet stay empty.
@@ -90,8 +97,14 @@ export function runReveal(canvas: HTMLCanvasElement, paint: Painter, options: Re
     screen.globalCompositeOperation = "source-over";
     if (!still && (options.animate || progress < 1)) frame = requestAnimationFrame(draw);
   };
-  frame = requestAnimationFrame(draw);
+  const resume = () => {
+    cancelAnimationFrame(frame);
+    if (!document.hidden) frame = requestAnimationFrame(draw);
+  };
+  document.addEventListener("visibilitychange", resume);
+  resume();
   return () => {
+    document.removeEventListener("visibilitychange", resume);
     stopped = true;
     cancelAnimationFrame(frame);
   };

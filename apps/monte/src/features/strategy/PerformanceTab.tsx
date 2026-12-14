@@ -1,17 +1,12 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Card, CardHeader, Legend, ScrollRow, Segmented, TimeChart, cx, type Series } from "../../ds/index.ts";
+import { Card, Notice, CardHeader, Legend, ScrollRow, Segmented, TimeChart, cx, type Series } from "../../ds/index.ts";
 import { HorizonChart } from "./HorizonChart.tsx";
 import { netMarkouts } from "../../lib/health.ts";
 import * as f from "../../lib/format.ts";
 import { setPref, state } from "../../lib/store.ts";
 import { useSortable } from "../../app/sortable.tsx";
 
-export const RANGES = [
-  { value: 15 * 60e3, label: "15m" },
-  { value: 60 * 60e3, label: "1H" },
-  { value: 4 * 60 * 60e3, label: "4H" },
-  { value: 0, label: "All" },
-];
+import { RANGES } from "./ranges.ts";
 
 const DEFAULT_HORIZONS = [0, 1, 2, 4, 8, 16];
 const RAMP_STEPS = 6;
@@ -218,6 +213,9 @@ export function PerformanceTab({ strategyId }: { strategyId: string }) {
   const cards: Record<string, (main: boolean) => ReactNode> = { pnl: pnlCard, markout: markoutCard, horizon: horizonCard };
   return (
     <div className="performance">
+      {state.historyErrors.has(strategyId)
+        ? <Notice live tone="warning">History unavailable. Charts may be incomplete. Retrying automatically.</Notice>
+        : !state.history.has(strategyId) ? <p role="status">Loading strategy history…</p> : null}
       <div ref={sortable.container} className="performance__cards">
         {sortable.order.map((id, index) => <div key={id} {...sortable.slot()}>{cards[id](index === 0)}</div>)}
       </div>

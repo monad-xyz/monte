@@ -118,7 +118,6 @@
   position: absolute;
   inset: 0 auto 0 0;
   width: calc(var(--risk-share) * 100%);
-  min-width: 10px;
   border-radius: inherit;
   background: var(--risk-fill);
   opacity: calc(0.35 + var(--risk-share) * 0.65);

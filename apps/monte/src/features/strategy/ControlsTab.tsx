@@ -27,10 +27,9 @@ export function ControlsTab({ strategy }: { strategy: Strategy }) {
   const control = useStrategyControl();
   const current = settableMode(strategy.mode);
   const pending = state.pending.get(strategy.strategy_id);
-  const { busy, stale, reason, allows } = controlState(strategy);
+  const { busy, reason, allows } = controlState(strategy);
   const actions = state.actions.get(strategy.strategy_id) ?? [];
-  // Stopping is always allowed; anything else needs a current status and no change on its way.
-  const locked = !controlsEnabled || busy || stale;
+  const locked = !allows();
   const [reduce, setReduce] = useState(String(strategy.drawdown_reduce ?? ""));
   const [shutdown, setShutdown] = useState(String(strategy.drawdown_shutdown ?? ""));
   const [errors, setErrors] = useState<{ reduce?: string; shutdown?: string }>({});
@@ -43,7 +42,7 @@ export function ControlsTab({ strategy }: { strategy: Strategy }) {
     setReduce(String(strategy.drawdown_reduce ?? ""));
     setShutdown(String(strategy.drawdown_shutdown ?? ""));
     setErrors({});
-  }, [strategy.strategy_id, strategy.drawdown_reduce, strategy.drawdown_shutdown]);
+  }, [strategy.strategy_id, strategy.session_id, strategy.drawdown_reduce, strategy.drawdown_shutdown]);
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -70,6 +69,9 @@ export function ControlsTab({ strategy }: { strategy: Strategy }) {
     mode: (
       <Card flush>
         <CardHeader reorder={sortable.reorder("mode")} title="Mode" subtitle={pending ? `Now ${f.modeLabel(strategy.mode)} · ${pendingLabel(pending)}` : `Now ${f.modeLabel(strategy.mode)}`} />
+        {current === "Stopped" && busy && allows("Stopped") ? (
+          <Button variant="danger" onClick={() => void control.setMode(strategy, "Stopped")}>Stop during pending change</Button>
+        ) : null}
         <RadioCards
           className="mode-options"
           label="Mode"

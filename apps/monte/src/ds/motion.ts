@@ -19,7 +19,7 @@
 // Everything runs on the Web Animations API and leaves no style behind.
 // With reduced motion asked for, nothing animates.
 
-import { useLayoutEffect, useRef, type RefObject } from "react";
+import { useSyncExternalStore, useLayoutEffect, useRef, type RefObject } from "react";
 
 export const EASE = "cubic-bezier(0.32, 0.72, 0, 1)";
 export const MOVE_MS = 320;
@@ -30,6 +30,16 @@ const FLIP_ID = "layout-flip";
 /** The person asked for less motion in their system settings. */
 export function prefersReducedMotion(): boolean {
   return typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+function subscribeMotion(change: () => void) {
+  const media = matchMedia("(prefers-reduced-motion: reduce)");
+  media.addEventListener("change", change);
+  return () => media.removeEventListener("change", change);
+}
+
+export function useReducedMotion() {
+  return useSyncExternalStore(subscribeMotion, reducedMotion, () => true);
 }
 
 /** Whether to skip an animation: less motion asked for, or nothing to animate with. */

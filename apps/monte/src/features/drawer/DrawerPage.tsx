@@ -4,7 +4,7 @@
 // limits stays in the main window, with its confirmations.
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Button, Icon, IconButton, RollingNumber, RollingText, Sparkline, cx, reducedMotion, useGlide, prefersReducedMotion, EmptyState } from "../../ds/index.ts";
+import { Button, Icon, IconButton, RollingNumber, RollingText, Sparkline, cx, reducedMotion, prefersReducedMotion, EmptyState } from "../../ds/index.ts";
 import { clamp01, riskInk } from "../strategies/riskInk.ts";
 import { focusMain, toggleDrawer } from "../../lib/desktop.ts";
 import * as f from "../../lib/format.ts";
@@ -213,14 +213,13 @@ function Total({ currency, amount }: { currency: string; amount: number }) {
 }
 
 /**
- * Drawdown against the shutdown limit, as in the side panel: the fill glides
- * to each value and its colour warms continuously towards each limit.
+ * Drawdown against the shutdown limit, as in the side panel: the fill updates
+ * immediately and its colour warms continuously towards each limit.
  */
 function Gauge({ strategy }: { strategy: Strategy }) {
   const gauge = drawdownGauge(strategy);
-  const shown = useGlide(gauge ? gauge.share : null);
   if (!gauge) return <span className="subtle">—</span>;
-  const share = shown == null ? null : clamp01(shown);
+  const share = gauge.share == null ? null : clamp01(gauge.share);
   return (
     <span
       className="drawer-gauge"
@@ -228,7 +227,7 @@ function Gauge({ strategy }: { strategy: Strategy }) {
       aria-label={gauge.label}
       aria-valuemin={0}
       aria-valuemax={1}
-      aria-valuenow={gauge.share ?? undefined}
+      aria-valuenow={share ?? undefined}
       aria-valuetext={gauge.label}
       style={{ ["--gauge-share" as string]: share ?? 0, ["--gauge-ink" as string]: riskInk(share, gauge.reduce, "var(--color-text-subtle)") }}
     >

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Button, Icon, TextField, cx } from "../../ds/index.ts";
 import { backendAnswers, backendLabel } from "../../lib/api.ts";
 import { isDesktop } from "../../lib/desktop.ts";
@@ -63,6 +63,7 @@ export function Connect({ headingRef, onLinked }: HeadingRef & { onLinked: (link
   // The aliases in ~/.ssh/config, ranked by the port in the form.
   useEffect(() => {
     if (!isDesktop) return;
+    setHosts([]);
     let alive = true;
     void sshHosts(Number(port) || 8787).then(found => { if (alive) setHosts(found); });
     return () => { alive = false; };
@@ -86,6 +87,7 @@ export function Connect({ headingRef, onLinked }: HeadingRef & { onLinked: (link
   const link: Link = PHASE_LINK[phase] ?? "unset";
   const tunnel = link === "up";
   const data = live && tunnel && !saving;
+  const paint = useMemo(() => connection(link, data), [link, data]);
   const linked = data && answers;
   useLayoutEffect(() => { onLinked(!isDesktop || linked); }, [linked, onLinked]);
   useEffect(() => { setUpSince(tunnel ? Date.now() : null); }, [tunnel]);
@@ -95,7 +97,7 @@ export function Connect({ headingRef, onLinked }: HeadingRef & { onLinked: (link
     setSaving(true);
     setError("");
     try {
-      const response = await fetch("/__desktop/connection", { method: "POST", body: new URLSearchParams({ host: host.trim(), port: port.trim() }) });
+      const response = await fetch("/__desktop/connection", { method: "POST", signal: AbortSignal.timeout(10000), body: new URLSearchParams({ host: host.trim(), port: port.trim() }) });
       if (!response.ok) setError(await response.text());
       else {
         try { sessionStorage.setItem("monte.connect", "1"); } catch { /* start from Welcome */ }
@@ -148,7 +150,7 @@ export function Connect({ headingRef, onLinked }: HeadingRef & { onLinked: (link
       headingRef={headingRef}
       title="Connect to the backend"
       subtitle={isDesktop && !desktop?.direct ? "Through an SSH tunnel, with your own keys." : "Where the strategies report."}
-      scene={<Scene paint={connection(link, data)} tone={tone} label={`The link to the backend: ${link}`} />}
+      scene={<Scene paint={paint} tone={tone} label={`The link to the backend: ${link}`} />}
     >
       <Card>
       {isDesktop && !desktop?.direct ? (
@@ -214,10 +216,18 @@ export function Connect({ headingRef, onLinked }: HeadingRef & { onLinked: (link
 
 /** What to do, with the command to run once offered to copy. */
 function Advice({ advice }: { advice: SshAdvice }) {
-  const [copied, setCopied] = useState(false);
+  const [result, setResult] = useState("Copy");
+  const timer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
   const copy = () => {
     if (!advice.command) return;
-    void navigator.clipboard?.writeText(advice.command).then(() => { setCopied(true); window.setTimeout(() => setCopied(false), 1500); }, () => {});
+    const feedback = (label: string) => {
+      window.clearTimeout(timer.current);
+      setResult(label);
+      timer.current = window.setTimeout(() => setResult("Copy"), 2000);
+    };
+    if (!navigator.clipboard) return feedback("Copy manually");
+    void navigator.clipboard.writeText(advice.command).then(() => feedback("Copied"), () => feedback("Copy manually"));
   };
   return (
     <div className="onboarding__advice" role="status">
@@ -225,7 +235,7 @@ function Advice({ advice }: { advice: SshAdvice }) {
       {advice.command ? (
         <div className="onboarding__command">
           <code>{advice.command}</code>
-          <Button size="sm" variant="ghost" onClick={copy}>{copied ? "Copied" : "Copy"}</Button>
+          <Button size="sm" variant="ghost" onClick={copy}><span role="status">{result}</span></Button>
         </div>
       ) : null}
     </div>

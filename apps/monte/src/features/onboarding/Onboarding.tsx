@@ -5,7 +5,8 @@
 // that matter. Each step's picture is printed in the way the wordmark is.
 
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Button, KeyCombo, StatusDot, Switch, cx, reducedMotion, useToast, type StatusTone } from "../../ds/index.ts";
+import { MOVE_MS, useReducedMotion } from "../../ds/motion.ts";
+import { Button, HoldButton, KeyCombo, StatusDot, Switch, cx, reducedMotion, useToast, type StatusTone } from "../../ds/index.ts";
 import { clickTradingBuilt, controlsEnabled } from "../../lib/api.ts";
 import { isDesktop } from "../../lib/desktop.ts";
 import { dataLive, setPref, state, useStore } from "../../lib/store.ts";
@@ -17,30 +18,12 @@ import { Card, Item, Scene, SceneDelay, Step, type HeadingRef } from "./Step.tsx
 import { Connect } from "./Connect.tsx";
 import { GLYPH_PATH, REST_PATH, printIn } from "../../app/BrandMark.tsx";
 import type { IconName } from "../../ds/Icon.tsx";
-import GradientASCII from "./Backdrop.tsx";
-import { GLOW_COLORS } from "../../app/ShellGlow.tsx";
+import GradientASCII, { GLOW_COLORS } from "../../ds/Backdrop.tsx";
 import "./onboarding.css";
 
 const STEPS = ["Welcome", "Connect", "Controls", "Alerts", "Keys"] as const;
 
-/**
- * How long a step's picture waits before it is printed in: on the step after
- * the welcome, until the wordmark has flown up out of its way.
- */
-
-const AFTER_FLIGHT_MS = 450;
-/**
- * The backdrop: a glow rising from the floor, in the brand's colours from
- * near-black to light, low enough that the words and pictures stay on black.
- */
-/**
- * How long opening monte takes: the floor's glow fills the page by about the
- * middle, when the page under it clears; by the end it has gone out of the top.
- */
-const OPEN_MS = 1700;
-const CLEAR_AT = 0.45;
-/** How long a step takes to go out before the next comes in. */
-const TURN_OUT_MS = 160;
+const AFTER_FLIGHT_MS = 120;
 
 /** The wordmark's width on the welcome step, and its height once it has flown to the top. */
 const HERO_WIDTH = 150;
@@ -52,41 +35,43 @@ export function Onboarding({ startAt = 0, onDone }: { startAt?: number; onDone: 
   const [linked, setLinked] = useState(!isDesktop);
   const [leaving, setLeaving] = useState(false);
   const theme = useStore(() => state.prefs.theme);
-  const [still] = useState(reducedMotion);
+  const still = useReducedMotion();
   const heading = useRef<HTMLHeadingElement>(null);
   const hero = useRef<HTMLDivElement>(null);
   const top = useRef<HTMLSpanElement>(null);
   const logo = useRef<HTMLDivElement>(null);
-  const root = useRef<HTMLDivElement>(null);
+  const root = useRef<HTMLDialogElement>(null);
   const last = STEPS.length - 1;
   // The connection step holds until there is one; every other can be passed.
   const blocked = step === 1 && !linked;
 
-  // Turning a page: the step goes out towards where it came from, then the
-  // next comes in from the side it lies on.
   const [dir, setDir] = useState(1);
-  const [turning, setTurning] = useState(false);
-  const turn = useRef<number | undefined>(undefined);
-  useEffect(() => () => window.clearTimeout(turn.current), []);
   const go = (to: number) => {
-    const next = Math.max(0, Math.min(last, to));
-    if (next === step) return;
-    setDir(next > step ? 1 : -1);
-    window.clearTimeout(turn.current);
-    if (reducedMotion()) { setStep(next); return; }
-    setTurning(true);
-    turn.current = window.setTimeout(() => { setTurning(false); setStep(next); }, TURN_OUT_MS);
+    if (leaving || to < 0 || to > last) return;
+    setDir(to > step ? 1 : -1);
+    setStep(to);
   };
-  const finish = () => {
-    if (!linked || leaving) return;
-    setPref("introDone", true);
-    if (reducedMotion()) onDone();
+  const finish = (skip = false) => {
+    if (leaving || (!linked && !state.prefs.introDone)) return;
+    if (linked) setPref("introDone", true);
+    if (skip || reducedMotion()) onDone();
     else setLeaving(true);
   };
 
+  // Make the rest of the console inert, including portalled menus.
+  useLayoutEffect(() => {
+    const dialog = root.current!;
+    const previous = document.activeElement;
+    dialog.showModal();
+    return () => {
+      dialog.close();
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
+    };
+  }, []);
+
   const live = useStore(dataLive);
   useEffect(() => {
-    if (step === 0 && isDesktop) setLinked(live);
+    if (step !== 1 && isDesktop) setLinked(live);
   }, [live, step]);
 
   const previous = useRef(startAt);
@@ -94,17 +79,38 @@ export function Onboarding({ startAt = 0, onDone }: { startAt?: number; onDone: 
   useEffect(() => { previous.current = step; }, [step]);
 
   // A new step: its heading takes the focus, for screen readers and the keys.
-  useEffect(() => { heading.current?.focus({ preventScroll: true }); }, [step]);
+  useLayoutEffect(() => {
+    root.current?.querySelector(".onboarding__main")?.scrollTo(0, 0);
+    heading.current?.focus({ preventScroll: true });
+  }, [step]);
 
   // ← → between steps (not while typing), Esc to the end.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (leaving) return;
+      if (leaving) { event.preventDefault(); return; }
+      if (event.altKey || event.ctrlKey || event.metaKey || event.defaultPrevented || event.repeat) return;
+      if (event.key === "Tab") {
+        const items = [...root.current!.querySelectorAll<HTMLElement>("button:enabled,input:enabled,[tabindex='0']")]
+          .filter(item => item.getClientRects().length);
+        const first = items[0], lastItem = items.at(-1);
+        if (event.shiftKey && event.target === first) {
+          event.preventDefault();
+          lastItem?.focus();
+        } else if (event.shiftKey && event.target === heading.current) {
+          event.preventDefault();
+          (items.find(el => el.closest("header")) ?? lastItem)?.focus();
+        } else if (!event.shiftKey && event.target === lastItem) {
+          event.preventDefault();
+          first?.focus();
+        }
+        return;
+      }
       const typing = event.target instanceof HTMLElement && event.target.matches("input, textarea, select");
       if (event.key === "Escape") {
+        if (root.current?.querySelector('[data-phase="holding"]')) return;
         event.preventDefault();
         if (typing) (event.target as HTMLElement).blur();
-        else finish();
+        else finish(true);
       } else if (!typing && event.key === "ArrowRight" && !blocked) {
         event.preventDefault();
         if (step === last) finish();
@@ -143,58 +149,30 @@ export function Onboarding({ startAt = 0, onDone }: { startAt?: number; onDone: 
   const svg = useRef<SVGSVGElement>(null);
   const maskId = `intro-mark-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   useLayoutEffect(() => {
-    if (!svg.current || !letters.current || reducedMotion()) return;
-    const run = printIn(svg.current, letters.current, maskId, { delayMs: 200, durationMs: 1200 });
+    if (!svg.current || !letters.current || still) return;
+    const run = printIn(svg.current, letters.current, maskId, { delayMs: 0, durationMs: MOVE_MS });
     return () => run.stop();
-  }, [maskId]);
+  }, [maskId, still]);
 
-  // The end: the glow on the floor rises until it fills the page, the page
-  // clears under it, and it goes on up and out, uncovering the console from the
-  // bottom; meanwhile the wordmark flies to its place there and settles.
-  useLayoutEffect(() => {
+  useEffect(() => {
     if (!leaving) return;
-    const mark = logo.current;
-
-    const home = document.querySelector<SVGSVGElement>(".sidenav__brand .brand__mark");
-    const homeBox = home?.getBoundingClientRect();
-    const word = home?.closest<HTMLElement>(".brand__word") ?? null;
-    if (mark && home && homeBox && homeBox.width > 0) {
-      // Folded to its "m", the console's mark shows the first letter only.
-      const rest = home.querySelector(".brand__rest");
-      mark.classList.toggle("is-folded", rest ? getComputedStyle(rest).opacity === "0" : false);
-      if (word) word.style.visibility = "hidden";
-      mark.classList.add("is-landing");
-      mark.style.transform = `translate(${homeBox.left}px, ${homeBox.top}px) scale(${homeBox.width / HERO_WIDTH})`;
-    } else if (mark) {
-      mark.classList.add("is-fading");
-    }
-
-    const timers = [
-      window.setTimeout(() => root.current?.classList.add("is-open"), OPEN_MS * CLEAR_AT),
-      window.setTimeout(() => {
-        if (word) word.style.visibility = "";
-        onDone();
-      }, OPEN_MS + 40),
-    ];
-    return () => {
-      timers.forEach(window.clearTimeout);
-      if (word) word.style.visibility = "";
-    };
+    const timer = window.setTimeout(onDone, MOVE_MS);
+    return () => window.clearTimeout(timer);
   }, [leaving, onDone]);
 
   return (
-    <div ref={root} className={cx("onboarding", isDesktop && "onboarding--desktop", leaving && "is-leaving")} role="dialog" aria-modal="true" aria-labelledby="onboarding-title">
-      {still ? null : <Floor rising={leaving} light={theme === "light"} />}
+    <dialog ref={root} onCancel={event => event.preventDefault()} className={cx("onboarding", isDesktop && "onboarding--desktop", leaving && "is-leaving")} aria-labelledby="onboarding-title">
+      {still ? null : <Floor light={theme === "light"} />}
       {/* The window moves by this bar, as by the console's title bar it covers. */}
       <header className="onboarding__top" data-tauri-drag-region="">
         <span className="onboarding__corner">
-          {step < last && linked ? <Button variant="ghost" size="sm" onClick={finish}>Skip</Button> : null}
+          {step < last && (linked || state.prefs.introDone) ? <Button variant="ghost" size="sm" onClick={() => finish(true)}>{linked ? "Skip" : "Close"}</Button> : null}
         </span>
         <span ref={top} className="onboarding__top-slot" style={{ width: TOP_HEIGHT * MARK_RATIO, height: TOP_HEIGHT }} aria-hidden="true" />
         <Progress step={step} />
       </header>
       <main className="onboarding__main">
-        <div className={cx("onboarding__inner", turning && "is-turning")} style={{ "--dir": dir } as React.CSSProperties}>
+        <div className="onboarding__inner" style={{ "--dir": dir } as React.CSSProperties}>
           <SceneDelay.Provider value={sceneDelay}>
           {step === 0 ? <Welcome headingRef={heading} heroRef={hero} /> : null}
           {step === 1 ? <Connect headingRef={heading} onLinked={setLinked} /> : null}
@@ -208,7 +186,7 @@ export function Onboarding({ startAt = 0, onDone }: { startAt?: number; onDone: 
         {step > 0 ? <Button variant="secondary" onClick={() => go(step - 1)}>Back</Button> : <span />}
         {step < last
           ? <Button variant="primary" disabled={blocked} onClick={() => go(step + 1)}>{step === 0 ? "Start" : "Next"}</Button>
-          : <Button variant="primary" disabled={!linked} onClick={finish}>Open monte</Button>}
+          : <Button variant="primary" disabled={!linked} onClick={() => finish()}>Open monte</Button>}
       </footer>
       <div ref={logo} className="onboarding__logo" style={{ width: HERO_WIDTH }} aria-hidden="true">
         <svg ref={svg} viewBox="0 0 1024 242" width={HERO_WIDTH} height={HERO_WIDTH / MARK_RATIO} fill="currentColor">
@@ -218,7 +196,7 @@ export function Onboarding({ startAt = 0, onDone }: { startAt?: number; onDone: 
           </g>
         </svg>
       </div>
-    </div>
+    </dialog>
   );
 }
 
@@ -235,53 +213,21 @@ function Progress({ step }: { step: number }) {
   );
 }
 
-/** A step's picture, printed in when the step opens. */
-/** A share of the way from a to b, eased at both ends; 0 before a, 1 after b. */
-function phase(p: number, a: number, b: number) {
-  const x = Math.max(0, Math.min(1, (p - a) / (b - a)));
-  return x < 0.5 ? 4 * x * x * x : 1 - (-2 * x + 2) ** 3 / 2;
-}
-
-/**
- * The glow on the floor, behind everything. When monte opens it rises in one
- * movement: it climbs, grows and brightens until it fills the page; the page
- * clears under it; and it goes on up and out of the top, its lower edge
- * uncovering the console from the bottom as it goes.
- */
-function Floor({ rising, light }: { rising: boolean; light: boolean }) {
-  const [p, setP] = useState(0);
-  useEffect(() => {
-    if (!rising) return;
-    const begin = performance.now();
-    let frame = 0;
-    const tick = (now: number) => {
-      const x = Math.min(1, (now - begin) / OPEN_MS);
-      setP(x);
-      if (x < 1) frame = requestAnimationFrame(tick);
-    };
-    frame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frame);
-  }, [rising]);
-  const up = phase(p, 0, 0.5);
-  const away = phase(p, 0.42, 1);
-  // The mask: clear below `tail`, full from 30% above it to 44% under `head`, clear above `head`.
-  const head = 62 + up * 200;
-  const tail = -40 + away * 170;
-  const mask = `linear-gradient(to top, transparent ${tail}%, #000 ${tail + 30}%, #000 ${head - 44}%, transparent ${head}%)`;
+function Floor({ light }: { light: boolean }) {
   return (
     <GradientASCII
       className="onboarding__backdrop"
       aria-hidden="true"
-      style={{ maskImage: mask, WebkitMaskImage: mask }}
+      fps={24}
+      dpr={1}
+      mouseInteraction={false}
+      clickEffect="none"
       shape="rise"
       colors={GLOW_COLORS}
       cellSize={11}
-      scale={1 + up * 1.5}
-      lift={up * 0.75 + away * 0.75}
-      gradientOpacity={0.55 + up * 0.45}
-      glyphOpacity={0.5 + up * 0.35}
+      gradientOpacity={0.55}
+      glyphOpacity={0.5}
       glow={0.12}
-      fontFamily={'"Roboto Mono", ui-monospace, monospace'}
       lightMode={light}
     />
   );
@@ -297,13 +243,14 @@ function Welcome({ headingRef, heroRef }: HeadingRef & { heroRef: React.Ref<HTML
 
 const RULES: { icon: IconName; title: string; text: string }[] = [
   { icon: "stop", title: "Confirm Stop", text: "Hold Stop in the side panel or confirm it in a dialog." },
-  { icon: "sliders", title: "Changes ask first", text: "Modes and limits show what changes before they go." },
+  { icon: "sliders", title: "Changes ask first", text: "Reduce can resume trading from Stopped. Review modes and limits before confirming." },
   { icon: "shield", title: "Check the reported mode", text: "With old data you can request Stop. Verify that it took effect." },
 ];
 
 function Controls({ headingRef }: HeadingRef) {
   const access = useStore(() => state.access);
   const refused = useStore(() => state.controlsRefused);
+  const [practice, setPractice] = useState("Practice only. No command is sent.");
   const [checking, setChecking] = useState(false);
   const verdict: { tone: StatusTone; label: string; text: ReactNode } = !controlsEnabled
     ? { tone: "neutral", label: "Read only", text: <>Start with <code>MONTE_CONTROLS=1</code> to send controls.</> }
@@ -318,10 +265,15 @@ function Controls({ headingRef }: HeadingRef) {
         <div className="onboarding__items">
           {RULES.map(rule => <Item key={rule.title} icon={rule.icon} title={rule.title}>{rule.text}</Item>)}
         </div>
+        <div className="onboarding__practice">
+          <HoldButton icon="stop" doneLabel="Practiced" onConfirm={() => { setPractice("Practice complete. Check the reported mode after a real Stop."); return true; }}
+            onKeyboard={() => setPractice("Keyboard practice. A real Stop opens a confirmation dialog.")}>Practice Stop</HoldButton>
+          <span role="status">{practice}</span>
+        </div>
         <div className="onboarding__foot onboarding__verdict">
           <StatusDot tone={verdict.tone} />
           <span className="onboarding__verdict-text"><b>{verdict.label}</b> {verdict.text}</span>
-          {controlsEnabled && refused ? (
+          {controlsEnabled && access !== "available" ? (
             <Button size="sm" variant="ghost" disabled={checking} onClick={async () => { setChecking(true); await recheckControls(); setChecking(false); }}>{checking ? "Checking…" : "Check again"}</Button>
           ) : null}
         </div>
@@ -356,16 +308,17 @@ const KEYS: { keys: string; label: string }[] = [
   { keys: "g o", label: "Back to the overview" },
   { keys: "n", label: "The next strategy that needs attention" },
   { keys: "j", label: "Next strategy (k, the previous one)" },
-  { keys: "c", label: "A strategy's controls" },
+  { keys: "c", label: "Open Controls on a strategy" },
   { keys: "?", label: "Every shortcut" },
 ];
 
 function Keys({ headingRef }: HeadingRef) {
+  const enabled = useStore(() => state.prefs.characterKeys);
   return (
-    <Step headingRef={headingRef} title="The keys that matter" subtitle="Six to start with; ? shows every one." scene={<Scene paint={keys} label="Command K opening the command palette" />}>
+    <Step headingRef={headingRef} title="The keys that matter" subtitle={enabled ? "On a strategy, m opens Change mode for review." : "Single-key shortcuts are off. Enable them in Settings → Keyboard."} scene={<Scene paint={keys} label="Command K opening the command palette" />}>
       <Card>
       <dl className="onboarding__keys onboarding__section">
-        {KEYS.map(key => (
+        {KEYS.filter(key => enabled || key.keys.includes("mod+")).map(key => (
           <div key={key.keys}>
             <dt><KeyCombo keys={key.keys} /></dt>
             <dd>{key.label}</dd>

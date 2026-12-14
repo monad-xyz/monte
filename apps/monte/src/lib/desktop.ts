@@ -11,12 +11,13 @@
 /** Whether the console runs inside the desktop app. */
 export const isDesktop = typeof document !== "undefined" && document.querySelector('meta[name="monte-desktop"]') != null;
 
-/** Windows opened from the main one: they show a view but keep no preferences, so they never overwrite the main window's. */
+/** Page generation and persistent partition for data tied to a destination. */
 export const [generation, sourceKey] = isDesktop
   ? (document.querySelector<HTMLMetaElement>('meta[name="monte-source"]')?.content ?? "").split(":")
   : ["", typeof __MONTE__ === "undefined" ? "test" : __MONTE__.backendLabel];
 declare const __MONTE__: { backendLabel: string };
 
+/** Views in secondary windows do not save preferences. */
 export const isSecondaryWindow = isDesktop && new URLSearchParams(window.location.search).has("window");
 
 function post(path: string, body: unknown) {

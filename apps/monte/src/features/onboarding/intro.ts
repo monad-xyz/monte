@@ -91,7 +91,7 @@ export function watchConnection() {
   async function check() {
     const current = await desktopStatus();
     if (!alive) return;
-    if (current && String(current.generation) !== generation) location.reload();
+    if (current && Number.isInteger(current.generation) && String(current.generation) !== generation) location.reload();
     else timer = window.setTimeout(check, 3000);
   }
   void check();

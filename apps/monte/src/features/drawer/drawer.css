@@ -289,7 +289,7 @@ html:has(.drawer) body { overflow: hidden; background: transparent; }
 .drawer-row__figures { display: flex; flex-direction: column; align-items: stretch; gap: 7px; }
 .drawer-row__pnl { align-self: flex-end; text-align: right; font-size: var(--text-md); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; letter-spacing: -0.01em; white-space: nowrap; }
 
-/* Drawdown against shutdown: the fill glides, its colour warms towards each limit. */
+/* Drawdown against shutdown: the colour warms towards each limit. */
 .drawer-gauge { position: relative; display: block; width: 100%; height: 3px; border-radius: var(--radius-pill); background: var(--color-surface-raised); }
 .drawer-gauge__fill {
   position: absolute;

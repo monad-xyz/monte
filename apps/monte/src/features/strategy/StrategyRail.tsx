@@ -3,7 +3,7 @@
 
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { clamp01, riskInk } from "../strategies/riskInk.ts";
-import { Badge, Button, FeedList, HoldButton, Icon, IconButton, Meter, ResizeHandle, RollingNumber, RollingText, Segmented, StatusDot, Tag, cx, reducedMotion, useGlide, type IconName, EmptyState } from "../../ds/index.ts";
+import { Badge, Button, FeedList, HoldButton, Icon, IconButton, Meter, ResizeHandle, RollingText, Segmented, StatusDot, Tag, cx, reducedMotion, type IconName, EmptyState } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
 import { drawdownLevel, gasBalance, gasLevel, gasRunwayMs, isStopped, modeTone, wallets } from "../../lib/health.ts";
 import { controlsEnabled } from "../../lib/api.ts";
@@ -45,9 +45,8 @@ function Risk({ strategy }: { strategy: Strategy }) {
   const shutdown = f.finite(strategy.drawdown_shutdown);
   const limited = shutdown != null && shutdown > 0;
   const room = limited && drawdown != null ? shutdown - drawdown : null;
-  // The fill and its colour glide; the number rolls to each value.
-  const shown = useGlide(drawdown);
-  const share = limited && shown != null ? shown / shutdown : null;
+  // Risk must reflect the current status even while other figures animate.
+  const share = limited && drawdown != null ? drawdown / shutdown : null;
   const reduceShare = limited && reduce != null && reduce > 0 ? clamp01(reduce / shutdown) : null;
   const level = drawdownLevel(strategy);
   const stale = statusAsOf(strategy);
@@ -62,17 +61,18 @@ function Risk({ strategy }: { strategy: Strategy }) {
         }}
       >
         <div className="risk__figure">
-          <RollingNumber className="risk__value" value={drawdown} />
+          <span className="risk__value">{f.fixed(drawdown, 2)}</span>
           <span className="risk__of">{limited ? <>of {f.limit(shutdown)}</> : "no stop limit"}</span>
         </div>
         <div
           className="risk__track"
-          role="meter"
+          role={limited && drawdown != null ? "meter" : undefined}
+          aria-hidden={!limited || drawdown == null}
           aria-label="Drawdown against the shutdown limit"
-          aria-valuemin={0}
+          aria-valuemin={limited ? 0 : undefined}
           aria-valuemax={limited ? shutdown : undefined}
-          aria-valuenow={drawdown ?? undefined}
-          aria-valuetext={drawdown == null ? "No drawdown reported" : limited ? `${f.fixed(drawdown, 2)} of ${f.limit(shutdown)}` : f.fixed(drawdown, 2)}
+          aria-valuenow={limited && drawdown != null ? Math.min(drawdown, shutdown) : undefined}
+          aria-valuetext={limited && drawdown != null ? [f.fixed(drawdown, 2), "of", f.limit(shutdown)].join(" ") : undefined}
         >
           <span className="risk__fill" />
           {reduceShare != null ? <span className="risk__tick" style={{ left: `${reduceShare * 100}%` }} /> : null}
@@ -216,7 +216,7 @@ function Mode({ strategy }: { strategy: Strategy }) {
       <PendingNote strategy={strategy} />
       {gate.stale ? <p className="rail__note rail__note--warning">{gate.reason}.</p> : null}
       <div className="rail__stop">
-        {isStopped(strategy.mode) ? null : (
+        {isStopped(strategy.mode) && !gate.busy ? null : (
           <HoldButton
             icon="stop"
             disabled={!gate.allows("Stopped")}

@@ -11,7 +11,7 @@ import {
   draftProblem, forgetUnanswered, parseAmount, place, placeRequest, postOnlyOnly, touch, tradeBlock, trading, type Draft,
 } from "../../lib/clickTrading.ts";
 import { parseMarket } from "../../lib/market.ts";
-import { useTopics } from "../../lib/store.ts";
+import { state, useTopics } from "../../lib/store.ts";
 import type { Book, Strategy } from "../../lib/types.ts";
 
 type Side = "buy" | "sell";
@@ -43,7 +43,8 @@ export function Ticket({ instrument, strategy, book, tick, tickGuessed, decimals
   onPrice: (price: number) => void;
   onClose: () => void;
 }) {
-  useTopics("trading");
+  useTopics("trading", "strategies", "status");
+  const [opened] = useState(() => ({ id: strategy?.strategy_id, session: strategy?.session_id, epoch: state.connectionEpoch }));
   const toast = useToast();
   const unanswered = trading.unanswered.get(instrument);
   const retry = unanswered?.request;
@@ -70,7 +71,11 @@ export function Ticket({ instrument, strategy, book, tick, tickGuessed, decimals
   const price = parseAmount(priceText);
   const quantity = parseAmount(sizeText);
   const draft: Draft | null = side ? { side, price, quantity, postOnly: amm || postOnly } : null;
-  const block = tradeBlock(instrument, strategy, book);
+  const block = opened.id !== strategy?.strategy_id || opened.session !== strategy?.session_id || opened.epoch !== state.connectionEpoch
+    ? "Target or connection changed. Reopen this ticket."
+    : unanswered && unanswered.session !== state.sessions.get(unanswered.strategyId)
+      ? "The original session ended. Check the log before placing another order."
+      : tradeBlock(instrument, strategy, book);
   const problem = block
     ?? (side ? null : "Buy or sell? This price is at the mid")
     ?? (sizeText.trim() === "" ? "Enter a size" : null)

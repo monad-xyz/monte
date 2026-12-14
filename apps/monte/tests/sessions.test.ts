@@ -84,3 +84,45 @@ test("old log responses are ignored and a failed fetch is retryable", async () =
   await loadLog("example");
   assert.equal(state.logStatus.get("example"), "ready");
 });
+
+test("repeated publications skip fleet invalidation without hiding nested changes", () => {
+  const snapshot = { status, strategies: [{ ...example, timestamp_ns: 123, feeds: [{ instrument: "test", valid: true }] }] };
+  assert.equal(applySnapshot(snapshot), true);
+  assert.equal(applySnapshot(structuredClone(snapshot)), false);
+  const changed = structuredClone(snapshot);
+  changed.strategies[0].feeds[0].valid = false;
+  assert.equal(applySnapshot(changed), true);
+  assert.equal(state.strategies.get("example")?.feeds?.[0].valid, false);
+  applySnapshot({ status, strategies: [] });
+  assert.equal(state.strategies.size, 0);
+});
+
+test("data transport ignores a retired event source", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const { createStream } = await import("../src/lib/api.ts");
+  const sources: EventTarget[] = [];
+  class Source extends EventTarget {
+    constructor() { super(); sources.push(this); }
+    close() {}
+  }
+  Object.assign(globalThis, { EventSource: Source, window: globalThis });
+  let calls = 0;
+  const stream = createStream({ snapshot() { calls++; }, log() {}, instruments() {} });
+  const receive = (source: EventTarget) => source.dispatchEvent(new MessageEvent("snapshot", { data: "{}" }));
+  try {
+    stream.open([]);
+    stream.open(["test"]);
+    // Switching books waits for the selection to settle before replacing the stream.
+    assert.equal(sources.length, 1);
+    t.mock.timers.tick(400);
+    assert.equal(sources.length, 2);
+    receive(sources[0]);
+    assert.equal(calls, 0);
+    receive(sources[1]);
+    assert.equal(calls, 1);
+  } finally {
+    stream.close();
+  }
+  receive(sources[1]);
+  assert.equal(calls, 1);
+});

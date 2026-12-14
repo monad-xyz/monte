@@ -21,7 +21,7 @@ import { COLUMNS, VIEWS, VIEW_KEYS, VIEW_LABEL, firstDirection, inView, onChosen
 import { MarketName } from "../assets/MarketIdentity.tsx";
 import { ModeState, SEVERITY_ICON, SEVERITY_LABEL, SeverityDot, StrategyTitle, TelemetryLabel } from "../strategies/bits.tsx";
 import { MODE_CHOICES, controlState, settableMode, useStrategyControl } from "../../app/controls.tsx";
-import { addPanels } from "../markets/MarketsPage.tsx";
+import { addPanels } from "../markets/panels.ts";
 import "./overview.css";
 
 function fleetTotals() {
@@ -125,7 +125,9 @@ function ModeCell({ strategy }: { strategy: Strategy }) {
   return (
     <span className="mode-cell" onClick={event => event.stopPropagation()} onKeyDown={event => event.stopPropagation()}>
       <ModeState strategy={strategy} />
-      <NativeSelect
+      {current === "Stopped" && gate.busy && gate.allows("Stopped")
+        ? <Button size="sm" variant="danger" onClick={() => void control.setMode(strategy, "Stopped")}>Stop</Button>
+        : <NativeSelect
         className="mode-cell__select"
         label={`Change mode of ${name}`}
         tip={gate.reason || undefined}
@@ -133,7 +135,7 @@ function ModeCell({ strategy }: { strategy: Strategy }) {
         disabled={!gate.allows("Stopped") && !gate.allows("Normal")}
         onChange={mode => { void control.setMode(strategy, mode); }}
         options={MODE_CHOICES.map(choice => ({ value: choice.mode, label: choice.label, disabled: choice.mode !== current && !gate.allows(choice.mode) }))}
-      />
+      />}
     </span>
   );
 }
@@ -196,7 +198,7 @@ function AlertsCard() {
   // Acknowledged alerts fold into one line, so open ones get the room.
   const listed = showAcked ? alerts : open;
   // No data is not the same as nothing wrong: say which it is.
-  const noData = state.connection.lastEventMs == null;
+  const noData = state.connection.lastEventMs == null || state.strategies.size === 0;
   const frozen = dataFrozen();
   const critical = open.filter(a => a.severity === "critical").length;
   const summary: ReactNode[] = [];
@@ -207,21 +209,21 @@ function AlertsCard() {
       <CardHeader
         id="alerts-title"
         title="Alerts"
-        subtitle={summary.length ? summary.join(" · ") : noData ? "Waiting for the backend" : frozen ? "None when the data froze" : "All clear"}
+        subtitle={summary.length ? summary.join(" · ") : noData ? "Waiting for strategy data" : frozen ? "None when the data froze" : "All clear"}
       />
       <div ref={listBox}>
       <ul className="alert-list">
         {open.length === 0 ? (
           noData ? (
-            <EmptyState as="li" size="inline" tone="unknown" icon="info" className="alert-list__clear" title="No data yet: alerts are worked out once the backend answers" />
+            <EmptyState as="li" size="inline" tone="unknown" icon="info" className="alert-list__clear" title="Waiting for strategy data to evaluate alerts" />
           ) : (
             <EmptyState
               as="li"
               size="inline"
-              tone={frozen ? "unknown" : "ok"}
-              icon={frozen ? "info" : "check"}
+              tone={frozen || acked ? "unknown" : "ok"}
+              icon={frozen || acked ? "info" : "check"}
               className={cx("alert-list__clear", acked > 0 && "alert-list__clear--short")}
-              title={frozen ? "Nothing needed attention when the data froze" : "Nothing needs attention"}
+              title={acked ? "All current alerts acknowledged" : frozen ? "No open alerts when data froze" : "Nothing needs attention"}
             />
           )
         ) : null}
@@ -333,6 +335,7 @@ function StrategyFilter({ shown, counts, total }: { shown: StrategyView; counts:
 }
 
 function StrategiesCard() {
+  useTopics(state.prefs.tableView === "risk" ? "books" : "strategies");
   const { prefs } = state;
   // A filter or another list changes the row count: the table eases to it.
   const tableBox = useAutoHeight();

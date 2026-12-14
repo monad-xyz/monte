@@ -14,7 +14,7 @@ import { navigate } from "../../app/router.ts";
 import { sortedStrategies } from "../strategies/model.tsx";
 import { SEVERITY_LABEL } from "../strategies/bits.tsx";
 import { MarketLogo } from "../assets/MarketIdentity.tsx";
-import { addPanels } from "../markets/MarketsPage.tsx";
+import { addPanels } from "../markets/panels.ts";
 import "./health.css";
 
 const MARK_LABEL: Record<Mark, string> = { ok: "Healthy", warning: "Warning", critical: "Critical", none: "No data" };

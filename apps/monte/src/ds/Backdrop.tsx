@@ -1,12 +1,13 @@
-'use client';
-
 import { useEffect, useRef, type CSSProperties, type HTMLAttributes } from 'react';
+
+export const GLOW_COLORS = ["#07081a", "#23277a", "#5f65d5", "#a4affd"];
 
 export type GradientASCIIShape = 'horizon' | 'pinch' | 'rise' | 'eclipse';
 
 export type GradientASCIIClickEffect = 'wave' | 'burst' | 'none';
 
 export interface GradientASCIIProps extends Omit<HTMLAttributes<HTMLDivElement>, 'style'> {
+  still?: boolean;
   colors?: string[];
   shape?: GradientASCIIShape;
   characters?: string;
@@ -497,6 +498,7 @@ const buildAtlas = (gl: WebGL2RenderingContext, characters: string, fontFamily: 
 };
 
 const GradientASCII = ({
+  still = false,
   colors = DEFAULT_COLORS,
   shape = 'horizon',
   characters = DEFAULT_CHARACTERS,
@@ -519,7 +521,7 @@ const GradientASCII = ({
   clickEffect = 'wave',
   intro = true,
   lightMode = false,
-  fontFamily = DEFAULT_FONT,
+  fontFamily,
   dpr,
   fps,
   className = '',
@@ -553,7 +555,7 @@ const GradientASCII = ({
     clickEffect: CLICK_EFFECTS[clickEffect] ?? 1,
     intro,
     lightMode,
-    fontFamily: fontFamily || DEFAULT_FONT,
+    fontFamily: fontFamily || getComputedStyle(document.documentElement).getPropertyValue("--font-mono").trim() || DEFAULT_FONT,
     dpr,
     fps
   };
@@ -607,7 +609,7 @@ const GradientASCII = ({
       return rgb;
     };
 
-    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+    const reduce = still || !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     const view = { width: 1, height: 1, ratio: 1 };
     const ramp = new Float32Array(MAX_COLORS * 3);
     const clickData = new Float32Array(MAX_CLICKS * 4);
@@ -916,8 +918,8 @@ const GradientASCII = ({
       }
     });
     intersection.observe(container);
-    window.addEventListener('pointermove', onPointerMove, { passive: true });
-    window.addEventListener('pointerdown', onPointerDown, { passive: true });
+    if (!reduce && mouseInteraction) window.addEventListener('pointermove', onPointerMove, { passive: true });
+    if (!reduce && clickEffect !== 'none') window.addEventListener('pointerdown', onPointerDown, { passive: true });
     document.addEventListener('visibilitychange', onVisibility);
     resize();
     wakeRef.current = wake;
@@ -947,7 +949,7 @@ const GradientASCII = ({
     };
 
     return dispose;
-  }, []);
+  }, [still, mouseInteraction, clickEffect]);
 
   useEffect(() => {
     wakeRef.current?.();

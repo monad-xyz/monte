@@ -9,7 +9,7 @@ import { isDesktop, toggleDrawer, toggleWatch } from "../../lib/desktop.ts";
 import { LEVELS, MARKET_WINDOWS, setPref, state, useTopics } from "../../lib/store.ts";
 import { notificationDetail, testNotification, toggleNotifications } from "../../app/notifications.ts";
 import { refusalNote } from "../../app/controls.tsx";
-import { RANGES } from "../strategy/PerformanceTab.tsx";
+import { RANGES } from "../strategy/ranges.ts";
 import { preloadSounds } from "../../lib/sounds.ts";
 import { IDLE_DISARM_MS, armable, setArmed, trading } from "../../lib/clickTrading.ts";
 import { AppearanceSettings } from "./Appearance.tsx";
@@ -67,7 +67,7 @@ export function SettingsPage({ onShortcuts }: { onShortcuts: () => void }) {
                 <Toggle label="Folded navigation" checked={prefs.navCollapsed} onChange={on => setPref("navCollapsed", on)} />
               </Row>
               <Row icon="info" title="Introduction" detail="The five steps of the first start again: connection, controls, alerts and keys.">
-                <Button size="sm" variant="secondary" onClick={showIntro}>Show the introduction</Button>
+                <Button size="sm" variant="secondary" onClick={event => { event.currentTarget.focus(); showIntro(); }}>Show the introduction</Button>
               </Row>
               <Row icon="grip" title="Card order" detail="Cards you dragged into another order, on every page, go back to their own.">
                 <Button size="sm" variant="secondary" disabled={Object.keys(prefs.layouts).length === 0} onClick={() => { setPref("layouts", {}); toast("Cards back in their own order", "ok"); }}>Reset</Button>

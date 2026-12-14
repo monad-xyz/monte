@@ -19,6 +19,7 @@ export const IDLE_DISARM_MS = 15 * 60_000;
 
 /** A request that got no answer: it may have been placed, so only it may go again. */
 export interface Unanswered {
+  session?: string;
   strategyId: string;
   request: Extract<OrderPayload, { command: "place_order" }>;
   message: string;
@@ -143,9 +144,17 @@ export function placeRequest(instrument: string, draft: Draft): Unanswered["requ
  * unanswered request; any answer, yes or no, settles it.
  */
 export async function place(strategyId: string, request: Unanswered["request"]): Promise<Sent> {
+  const strategy = state.strategies.get(strategyId);
+  const session = strategy?.session_id;
+  const prior = trading.unanswered.get(request.instrument);
+  if (prior && (prior.request !== request || prior.strategyId !== strategyId || prior.session !== session)) {
+    return { ok: false, unknown: true, message: "The original session changed. Check the log before placing another order." };
+  }
+  const block = tradeBlock(request.instrument, strategy, state.books.get(request.instrument));
+  if (block) return { ok: false, unknown: !!prior, message: block };
   const sent = await send(strategyId, request);
   cue(sent.ok ? "tonal-on" : "tonal-off");
-  if (sent.unknown) trading.unanswered.set(request.instrument, { strategyId, request, message: sent.message });
+  if (sent.unknown) trading.unanswered.set(request.instrument, { strategyId, session, request, message: sent.message });
   else trading.unanswered.delete(request.instrument);
   if (sent.ok) trading.sizes.set(request.instrument, String(request.quantity));
   invalidate("trading");

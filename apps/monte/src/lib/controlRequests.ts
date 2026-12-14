@@ -11,7 +11,8 @@ export async function recheckControls() {
   if (!state.controlsRefused) setControlAccess("checking");
   const refused = await backendRefusesControls();
   if (request !== probe || epoch !== state.connectionEpoch) return;
-  setControlAccess(refused === undefined ? state.controlsRefused ?? "unknown" : refused ?? "available");
+  if (refused === undefined) setControlAccess(state.controlsRefused ?? "unknown");
+  else setControlAccess(refused ?? "available");
 }
 
 export function controlState(strategy: Strategy) {

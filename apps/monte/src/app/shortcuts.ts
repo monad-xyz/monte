@@ -13,7 +13,7 @@ import {
   LEVELS, MARKET_VIEWS, MARKET_WINDOWS, STRATEGY_VIEWS, openAlerts, setAcked, setHealthFilter, setInstrumentFilter, setPref, state, ui,
 } from "../lib/store.ts";
 import * as f from "../lib/format.ts";
-import { STRATEGY_TABS, neighbour } from "../features/strategy/StrategyPage.tsx";
+import { STRATEGY_TABS, neighbour } from "../features/strategy/navigation.ts";
 import { openSection } from "../features/strategy/openSection.ts";
 import { VIEW_KEYS, VIEWS, sortedStrategies } from "../features/strategies/model.tsx";
 import { toggleExpanded } from "../features/books/Ladder.tsx";

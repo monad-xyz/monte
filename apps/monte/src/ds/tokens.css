@@ -174,7 +174,7 @@
   /* Subtle is used for the smallest labels (12px), so it still clears 4.5:1 on every surface;
      muted stays a clear step above it. */
   --color-text-muted: oklch(0.72 0 0);
-  --color-text-subtle: oklch(0.62 0 0);
+  --color-text-subtle: oklch(0.65 0 0);
   --color-text-inverse: var(--gray-950);
 
   /* The brand colour leads: active states, focus, the primary action, links. */
@@ -261,7 +261,7 @@
 
   --color-text: var(--gray-900);
   --color-text-muted: var(--gray-600);
-  --color-text-subtle: oklch(0.52 0 0);
+  --color-text-subtle: oklch(0.50 0 0);
   --color-text-inverse: var(--gray-0);
 
   /* On light surfaces the brand hue goes a step darker to stay legible:

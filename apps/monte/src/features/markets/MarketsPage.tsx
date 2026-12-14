@@ -16,6 +16,7 @@ import { midText } from "../books/marks.tsx";
 import { MarketCanvas } from "../books/MarketCanvas.tsx";
 import { MarketName, VenueLogo } from "../assets/MarketIdentity.tsx";
 import { venueName } from "../../lib/market.ts";
+import { addPanels } from "./panels.ts";
 import "./markets.css";
 
 const VIEWS: { value: MarketView; label: string; title: string }[] = [
@@ -67,13 +68,6 @@ function PriceTile({ instrument, actions, reorder }: {
       />
     </section>
   );
-}
-
-export function addPanels(instruments: string[]): number {
-  const existing = new Set(state.prefs.workspace.map(panel => panel.instrument));
-  const added = instruments.filter(i => !existing.has(i));
-  if (added.length) setPref("workspace", state.prefs.workspace.concat(added.map(instrument => ({ instrument }))));
-  return added.length;
 }
 
 function Catalog({ onDone }: { onDone: () => void }) {

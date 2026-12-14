@@ -118,6 +118,7 @@ export const state = {
   books: new Map<string, Book>(),
   strategies: new Map<string, Strategy>(),
   samples: new Map<string, Sample[]>(),
+  historyErrors: new Set<string>(),
   history: new Map<string, History & { loadedAt: number }>(),
   logStatus: new Map<string, "loading" | "error" | "ready">(),
   logs: new Map<string, LogLine[]>(),
@@ -330,10 +331,31 @@ export function executionLabel(mode?: string) {
   }
 }
 
+// Incoming values are JSON, with no cycles or custom prototypes.
+function sameSnapshotValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameSnapshotValue(a[i], b[i])) return false;
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  let count = 0;
+  for (const key in a) {
+    count++;
+    if (!sameSnapshotValue((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key])) return false;
+  }
+  for (const _key in b) count--;
+  return count === 0;
+}
+
 export function applySnapshot(snapshot: Snapshot) {
   // A health reply, partial update or open socket cannot establish a session.
   if (!dataLive() && (!Array.isArray(snapshot.strategies) || !snapshot.status?.connection)) return;
-  const topics: Topic[] = ["status", "alerts"];
+  const topics: Topic[] = [];
+  const previous = state.connection;
+  const environment = state.environment;
   if (Number.isFinite(snapshot.now_unix_ms)) {
     state.serverOffsetMs = Date.now() - Number(snapshot.now_unix_ms);
   }
@@ -349,6 +371,7 @@ export function applySnapshot(snapshot: Snapshot) {
     const next = state.connection.backendDegraded ? "degraded" : "live";
     setConnection(next, state.connection.message, { lastEventMs: Date.now(), retryAt: null });
   }
+  if (state.connection.state !== previous.state || state.connection.message !== previous.message) topics.push("status");
   for (const instrument of snapshot.available_instruments ?? []) {
     if (!state.instruments.has(instrument)) {
       state.instruments.add(instrument);
@@ -375,13 +398,32 @@ export function applySnapshot(snapshot: Snapshot) {
     }
     state.books = books;
     topics.push("books");
-    updateMidOffsets();
   }
   if (Array.isArray(snapshot.strategies)) {
     const modes = new Set(snapshot.strategies.map(s => executionLabel(s.execution_mode)));
     state.environment = snapshot.status?.environment === "mock" ? "Mock"
       : modes.size > 1 ? "Mixed" : modes.values().next().value ?? "Unknown";
+    let changed = false;
+    // A complete snapshot is authoritative even when the fleet is empty.
+    if (snapshot.status) {
+      const current = new Set(snapshot.strategies.map(s => s.strategy_id));
+      for (const id of state.strategies.keys()) {
+        if (current.has(id)) continue;
+        changed = true;
+        state.strategies.delete(id);
+        state.inflight.delete(id);
+        state.pending.get(id)?.settle?.("unconfirmed", "no longer reported");
+        state.pending.delete(id);
+        state.midOffset.delete(id);
+      }
+    }
     for (const strategy of snapshot.strategies) {
+      // A publication can appear in many book events. Never assume that
+      // matching timestamps imply equal payloads (including nested feeds).
+      const prev = state.strategies.get(strategy.strategy_id);
+      if (prev && prev.received_unix_ms === strategy.received_unix_ms
+          && prev.timestamp_ns === strategy.timestamp_ns && sameSnapshotValue(prev, strategy)) continue;
+      changed = true;
       noticeSession(strategy);
       state.strategies.set(strategy.strategy_id, strategy);
       recordFills(strategy);
@@ -391,11 +433,18 @@ export function applySnapshot(snapshot: Snapshot) {
     if (!state.prefs.selected && snapshot.strategies.length > 0) {
       setPref("selected", snapshot.strategies[0].strategy_id);
     }
-    topics.push("strategies");
+    if (changed || environment !== state.environment) topics.push("strategies");
   }
-  if (Array.isArray(snapshot.books) || Array.isArray(snapshot.strategies)) recordMarkets();
-  recomputeAlerts();
-  invalidate(...topics);
+  if (snapshot.books) updateMidOffsets();
+  if (snapshot.books || topics.includes("strategies")) recordMarkets();
+  // sample() ages alerts once a second even on a quiet stream.
+  const changed = topics.includes("status") || topics.includes("strategies");
+  if (changed) {
+    recomputeAlerts();
+    topics.push("alerts");
+  }
+  if (topics.length) invalidate(...topics);
+  return changed;
 }
 
 function recordMarkets() {
@@ -417,6 +466,10 @@ function updateMidOffsets() {
   const t = now();
   for (const strategy of state.strategies.values()) {
     const id = strategy.strategy_id;
+    if (!strategy.actors?.length) {
+      state.midOffset.delete(id);
+      continue;
+    }
     const previous = state.midOffset.get(id);
     const next = new Map<string, MidOffset>();
     if (telemetry(strategy, t).state === "online") {
@@ -480,6 +533,7 @@ function noticeSession(strategy: Strategy) {
     state.fillTape.delete(id);
     filledSeen.delete(id);
     state.history.delete(id);
+    state.historyErrors.delete(id);
     invalidate("history", "log");
   }
   state.sessions.set(id, session);
@@ -650,6 +704,7 @@ function appendHistory(strategy: Strategy) {
 }
 
 export function setHistory(strategyId: string, history: History) {
+  state.historyErrors.delete(strategyId);
   state.history.set(strategyId, { ...history, loadedAt: Date.now() });
   invalidate("history");
 }

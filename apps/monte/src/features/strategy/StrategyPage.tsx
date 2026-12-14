@@ -4,7 +4,7 @@
 import {
   Badge, Button, EmptyState, IconButton, PageHeader, Popover, SectionLabel, Stepper, Tabs, animateLayout, holdHeight, useAutoHeight, type TabItem,
 } from "../../ds/index.ts";
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { arrange, moved } from "../../lib/layout.ts";
 import * as f from "../../lib/format.ts";
 import { telemetry } from "../../lib/health.ts";
@@ -18,9 +18,9 @@ import { navigate } from "../../app/router.ts";
 import { canPopOut, popOut } from "../../app/popout.ts";
 import { LadderCard, toggleExpanded } from "../books/Ladder.tsx";
 import { ModeState, SeverityDot, TelemetryLabel, statusClock } from "../strategies/bits.tsx";
-import { sortedStrategies } from "../strategies/model.tsx";
+import { STRATEGY_TABS, neighbour } from "./navigation.ts";
 import { StatsStrip } from "./StrategyStats.tsx";
-import { PerformanceTab } from "./PerformanceTab.tsx";
+
 import { OrdersTab } from "./OrdersTab.tsx";
 import { LogTab } from "./LogTab.tsx";
 import { ControlsTab } from "./ControlsTab.tsx";
@@ -30,27 +30,7 @@ import { openSection } from "./openSection.ts";
 import { useSortable } from "../../app/sortable.tsx";
 import "./strategy.css";
 
-export const STRATEGY_TABS: { value: StrategyTab; label: string }[] = [
-  { value: "performance", label: "Performance" },
-  { value: "orders", label: "Orders" },
-  { value: "log", label: "Log" },
-  { value: "controls", label: "Controls" },
-];
-
-
-/** The strategies previous / next walks through: the table as the overview shows it. */
-function walkOrder() {
-  // The view the operator chose, not the overview's health filter, which is not on screen here.
-  return sortedStrategies(null, state.prefs.strategyView);
-}
-
-/** The strategy `step` places away in table order, for previous / next. */
-export function neighbour(id: string, step: number): string | null {
-  const list = walkOrder();
-  if (!list.length) return null;
-  const index = list.findIndex(s => s.strategy_id === id);
-  return list[Math.min(list.length - 1, Math.max(0, index < 0 ? 0 : index + step))].strategy_id;
-}
+const PerformanceTab = lazy(() => import("./PerformanceTab.tsx").then(m => ({ default: m.PerformanceTab })));
 
 /**
  * Which of the strategy's books are on screen: its traded ones, and any of
@@ -164,7 +144,7 @@ function SectionTabs({ strategy, move }: { strategy: Strategy; move?: ReactNode 
       <div className="strategy__tab" role="tabpanel" id="strategy-section" tabIndex={-1} aria-label={STRATEGY_TABS.find(item => item.value === tab)?.label as string | undefined} ref={panelBox}>
         {/* Keyed by tab: the new section fades in while the box eases to its height. */}
         <div key={tab} className="motion-enter">
-          {tab === "performance" ? <PerformanceTab strategyId={id} /> : null}
+          {tab === "performance" ? <Suspense fallback={<p role="status">Loading charts…</p>}><PerformanceTab strategyId={id} /></Suspense> : null}
           {tab === "orders" ? <OrdersTab strategy={strategy} /> : null}
           {tab === "log" ? <LogTab strategyId={id} /> : null}
           {tab === "controls" ? <ControlsTab strategy={strategy} /> : null}
