@@ -2,15 +2,17 @@
 // the market), then its figures, charts, orders, log and controls.
 
 import {
-  Badge, Button, EmptyState, IconButton, PageHeader, Stepper, Tabs, animateLayout, holdHeight, useAutoHeight, type TabItem,
+  Badge, Button, EmptyState, IconButton, PageHeader, Popover, SectionLabel, Stepper, Tabs, animateLayout, holdHeight, useAutoHeight, type TabItem,
 } from "../../ds/index.ts";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { arrange, moved } from "../../lib/layout.ts";
 import * as f from "../../lib/format.ts";
 import { telemetry } from "../../lib/health.ts";
 import {
-  LEVELS, dataFrozen, dataNow, now, setPref, severityOf, state, strategyInstruments, tradedInstruments, useTopics, type StrategyTab,
+  LEVELS, dataFrozen, dataNow, now, setBookShown, setPref, severityOf, shownBooks, state, strategyInstruments, tradedInstruments, useTopics, type StrategyTab,
 } from "../../lib/store.ts";
+import { parseMarket, venueName } from "../../lib/market.ts";
+import { MarketName } from "../assets/MarketIdentity.tsx";
 import type { Strategy } from "../../lib/types.ts";
 import { navigate } from "../../app/router.ts";
 import { canPopOut, popOut } from "../../app/popout.ts";
@@ -50,18 +52,61 @@ export function neighbour(id: string, step: number): string | null {
   return list[Math.min(list.length - 1, Math.max(0, index < 0 ? 0 : index + step))].strategy_id;
 }
 
+/**
+ * Which of the strategy's books are on screen: its traded ones, and any of
+ * the references it values them from. Only books on screen are streamed.
+ */
+function BookChooser({ strategy, shown }: { strategy: Strategy; shown: string[] }) {
+  const [open, setOpen] = useState(false);
+  const traded = tradedInstruments(strategy);
+  const references = strategyInstruments(strategy).filter(instrument => !traded.includes(instrument));
+  const option = (instrument: string) => (
+    <label key={instrument} className="book-chooser__option">
+      <input type="checkbox" checked={shown.includes(instrument)} onChange={event => setBookShown(strategy, instrument, event.target.checked)} />
+      <MarketName instrument={instrument} size="sm" />
+      <span className="book-chooser__venue">{venueName(parseMarket(instrument).venue)}</span>
+    </label>
+  );
+  const trigger = (
+    <Button size="sm" variant="ghost" icon="book" data-tip="Choose the books shown here: only those are streamed" onClick={() => setOpen(!open)}>
+      {shown.length} of {traded.length + references.length}
+    </Button>
+  );
+  return (
+    <Popover open={open} onClose={() => setOpen(false)} label="Books shown" trigger={trigger} align="end">
+      <div className="book-chooser">
+        <div role="group" aria-label="Traded">
+          <SectionLabel>Traded</SectionLabel>
+          {traded.map(option)}
+        </div>
+        {references.length ? (
+          <div role="group" aria-label="References">
+            <SectionLabel>References</SectionLabel>
+            {references.map(option)}
+          </div>
+        ) : null}
+      </div>
+    </Popover>
+  );
+}
+
 /** A strategy's books, every one the same width, in the order they were dragged into. */
 function Books({ strategy, move }: { strategy: Strategy; move?: ReactNode }) {
   useTopics("books", "prefs", "tick");
   const traded = new Set(tradedInstruments(strategy));
-  const instruments = strategyInstruments(strategy);
-  const references = instruments.length - traded.size;
+  const all = strategyInstruments(strategy);
+  const instruments = shownBooks(strategy);
+  const references = instruments.filter(instrument => !traded.has(instrument)).length;
   const sortable = useSortable(`books:${strategy.strategy_id}`, instruments, { label: instrument => instrument });
-  const subtitle = `${traded.size} traded · ${references} reference`;
+  const subtitle = `${instruments.length - references} traded · ${references} ${references === 1 ? "reference" : "references"}`;
   const stepper = <Stepper label="Levels" value={state.prefs.bookLevels} min={LEVELS.min} max={LEVELS.max} onChange={value => setPref("bookLevels", value)} />;
+  const stop = (event: { stopPropagation: () => void }) => event.stopPropagation();
   const grid = (
     <div ref={sortable.container} className="ladder-grid books">
-      {instruments.length === 0 ? <EmptyState icon="book" title="This strategy reports no instruments" /> : null}
+      {all.length === 0 ? <EmptyState icon="book" title="This strategy reports no instruments" /> : null}
+      {all.length > 0 && instruments.length === 0 ? (
+        <EmptyState icon="book" title="No books shown">Choose the ones to show from {all.length} of this strategy's.</EmptyState>
+      ) : null}
       {sortable.order.map(instrument => (
         <div key={instrument} {...sortable.slot()}>
           <LadderCard
@@ -72,6 +117,16 @@ function Books({ strategy, move }: { strategy: Strategy; move?: ReactNode }) {
             expanded={state.prefs.expanded.includes(instrument)}
             onToggleChart={() => toggleExpanded(instrument)}
             reorder={instruments.length > 1 ? sortable.reorder(instrument) : undefined}
+            actions={(
+              <IconButton
+                size="sm"
+                variant="ghost"
+                icon="close"
+                label={`Hide ${parseMarket(instrument).pair || instrument}`}
+                onClick={() => setBookShown(strategy, instrument, false)}
+                onPointerDown={stop}
+              />
+            )}
           />
         </div>
       ))}
@@ -83,7 +138,7 @@ function Books({ strategy, move }: { strategy: Strategy; move?: ReactNode }) {
       <header className="books-flat__head">
         <h2 id="books-title">Books</h2>
         <span className="muted">{subtitle}</span>
-        <span className="books-flat__actions">{stepper}{move}</span>
+        <span className="books-flat__actions">{all.length ? <BookChooser strategy={strategy} shown={instruments} /> : null}{stepper}{move}</span>
       </header>
       {grid}
     </section>

@@ -39,3 +39,16 @@ test("validPrefs reads booleans strictly where off is the default, loosely where
   assert.equal(out.overviewBooks, true);
   assert.equal(out.marketOrders, true);
 });
+
+test("validPrefs keeps each strategy's book choices and drops malformed ones", () => {
+  const out = prefs({
+    strategyBooks: {
+      s1: { hidden: ["A"], shown: ["B", 3] },
+      s2: { hidden: [], shown: [] },
+      s3: "nope",
+      s4: { shown: ["C"] },
+    },
+  });
+  assert.deepEqual(out.strategyBooks, { s1: { hidden: ["A"], shown: ["B"] }, s4: { hidden: [], shown: ["C"] } });
+  assert.deepEqual(prefs({ strategyBooks: ["x"] }).strategyBooks, {});
+});

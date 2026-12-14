@@ -9,7 +9,7 @@ import {
 import * as f from "../../lib/format.ts";
 import { feedProblems, telemetry } from "../../lib/health.ts";
 import {
-  countBySeverity, dataFrozen, dataNow, notConnected, now, setAcked, setHealthFilter, setInstrumentFilter, setPref, severityOf, state, strategyInstruments, tradedInstruments, ui, useTopics,
+  countBySeverity, dataFrozen, dataNow, notConnected, now, setAcked, setHealthFilter, setInstrumentFilter, setPref, severityOf, shownBooks, state, strategyInstruments, tradedInstruments, ui, useTopics,
   STRATEGY_VIEWS, type StrategyView, type TableView,
 } from "../../lib/store.ts";
 import { parseMarket, quoteOf, sumByCurrency, venueName } from "../../lib/market.ts";
@@ -436,7 +436,9 @@ function SelectedBooks() {
   const open = state.prefs.overviewBooks;
   const id = state.prefs.selected;
   const strategy = id ? state.strategies.get(id) : undefined;
-  const instruments = strategy ? tradedInstruments(strategy) : [];
+  // The books chosen on the strategy's page: by default its traded ones.
+  const instruments = shownBooks(strategy);
+  const traded = new Set(tradedInstruments(strategy));
   const choices = sortedStrategies(null);
   const picker = choices.length ? (
     <Select<string>
@@ -468,15 +470,15 @@ function SelectedBooks() {
         {open ? (
           <div key={id ?? "none"} className="motion-enter overview-books__body">
             {!strategy ? (
-              <EmptyState icon="book" title="Pick a strategy">Choose one above, or move through the table with j and k: its traded books open here.</EmptyState>
+              <EmptyState icon="book" title="Pick a strategy">Choose one above, or move through the table with j and k: its books open here.</EmptyState>
             ) : instruments.length ? (
               <div className="ladder-grid overview-books__grid">
                 {instruments.map(instrument => (
-                  <LadderCard key={instrument} instrument={instrument} strategyId={strategy.strategy_id} levels={OVERVIEW_LEVELS} role="traded" />
+                  <LadderCard key={instrument} instrument={instrument} strategyId={strategy.strategy_id} levels={OVERVIEW_LEVELS} role={traded.has(instrument) ? "traded" : "reference"} />
                 ))}
               </div>
             ) : (
-              <EmptyState icon="book" title="This strategy reports no traded instrument" />
+              <EmptyState icon="book" title={tradedInstruments(strategy).length ? "No books shown" : "This strategy reports no traded instrument"}>{tradedInstruments(strategy).length ? "Choose them on the strategy's page." : null}</EmptyState>
             )}
           </div>
         ) : <div />}

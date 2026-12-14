@@ -21,6 +21,7 @@ tauri-plugin-notification = "2"
 tauri-plugin-global-shortcut = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+zstd = "0.13"
 
 # Hides the small windows' traffic-light buttons, and measures and places
 # the drawer in screen points in one step (no Tauri API for either).

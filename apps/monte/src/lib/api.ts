@@ -27,7 +27,12 @@ export interface StreamHandlers {
   snapshot: (data: Snapshot) => void;
   log: (data: { strategy_id: string; lines?: LogLine[] }) => void;
   instruments: (data: { available_instruments?: string[] }) => void;
-  open?: () => void;
+  /**
+   * The stream (re)opened. `resumed` when it follows one that dropped, so
+   * what was broadcast meanwhile (log lines) was missed; not when it was only
+   * reopened for other books.
+   */
+  open?: (info: { resumed: boolean }) => void;
   /** The stream is quiet but the backend answered its health check. */
   alive?: () => void;
   /**
@@ -48,6 +53,12 @@ export const RETRY_DELAYS_MS = [1000, 2000, 5000, 10_000, 30_000];
  * is there, and the stream is reopened only if it does not answer.
  */
 const SILENCE_LIMIT_MS = 5000;
+/**
+ * A new set of books waits this long before the stream is reopened for it,
+ * so moving through strategies with j / k reopens it once, not per key: each
+ * reopen starts the backend's compression afresh and resends every book.
+ */
+const REOPEN_DELAY_MS = 300;
 const PROBE_TIMEOUT_MS = 5000;
 /** A stream quiet this long is reopened even if the backend answers, in case only the stream stalled. */
 const REOPEN_QUIET_MS = 60_000;
@@ -90,11 +101,19 @@ export function createStream(handlers: StreamHandlers) {
   let watchdog: number | undefined;
   let probing = false;
   let lastAlive = 0;
+  /** The instruments the open stream was opened with. */
+  let sourceKey: string | null = null;
+  let reopenTimer: number | undefined;
+  /** A stream dropped since the last one opened: events may have been missed. */
+  let dropped = false;
 
   function connect() {
     window.clearTimeout(retryTimer);
+    window.clearTimeout(reopenTimer);
     retryTimer = undefined;
+    reopenTimer = undefined;
     source?.close();
+    sourceKey = key;
     lastEvent = Date.now();
     lastAlive = lastEvent;
     const current = new EventSource(url(`/events?instruments=${encodeURIComponent(key ?? "")}`));
@@ -115,10 +134,13 @@ export function createStream(handlers: StreamHandlers) {
     current.addEventListener("instruments", json(handlers.instruments) as EventListener);
     current.addEventListener("open", () => {
       lastEvent = Date.now();
-      handlers.open?.();
+      const resumed = dropped;
+      dropped = false;
+      handlers.open?.({ resumed });
     });
     current.onerror = () => {
       if (source !== current) return;
+      dropped = true;
       if (current.readyState === EventSource.CLOSED) scheduleRetry();
       else handlers.error?.({ retryAt: null });
     };
@@ -135,7 +157,10 @@ export function createStream(handlers: StreamHandlers) {
             // Quiet but there: nothing changed. Keep the stream, unless it
             // has been quiet so long that the stream itself may have stalled.
             lastAlive = Date.now();
-            if (lastAlive - lastEvent > REOPEN_QUIET_MS) connect();
+            if (lastAlive - lastEvent > REOPEN_QUIET_MS) {
+              dropped = true;
+              connect();
+            }
             else handlers.alive?.();
             return;
           }
@@ -147,6 +172,7 @@ export function createStream(handlers: StreamHandlers) {
   }
 
   function scheduleRetry(silent = false) {
+    dropped = true;
     const wait = retryDelay(attempt);
     attempt += 1;
     window.clearTimeout(retryTimer);
@@ -156,11 +182,22 @@ export function createStream(handlers: StreamHandlers) {
 
   function open(instruments: Iterable<string>) {
     const next = Array.from(new Set(instruments)).sort().join(",");
-    // A closed or retrying stream is left to its retry; it opens with the new set.
-    if (next === key && source) return;
+    if (next === key && (source || reopenTimer != null)) return;
     key = next;
+    // A closed or retrying stream is left to its retry; it opens with the new set.
     if (retryTimer != null) return;
-    connect();
+    // Back to what the open stream already carries: nothing to reopen.
+    if (source && next === sourceKey) {
+      window.clearTimeout(reopenTimer);
+      reopenTimer = undefined;
+      return;
+    }
+    if (!source) {
+      connect();
+      return;
+    }
+    window.clearTimeout(reopenTimer);
+    reopenTimer = window.setTimeout(connect, REOPEN_DELAY_MS);
   }
 
   return {
@@ -173,6 +210,9 @@ export function createStream(handlers: StreamHandlers) {
     },
     close: () => {
       window.clearTimeout(retryTimer);
+      window.clearTimeout(reopenTimer);
+      reopenTimer = undefined;
+      sourceKey = null;
       window.clearInterval(watchdog);
       retryTimer = undefined;
       watchdog = undefined;

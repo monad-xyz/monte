@@ -49,6 +49,18 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
   and where each stands: how far behind the touch, its edge against fair
   value, how much size can sit ahead of it at its price, and how long it has
   rested. That is the place to work out why an order is not filling.
+  It shows the books the strategy trades; the references it values them
+  from are added from the **N of M** menu in the Books header, and any book
+  is taken off with its ✕. The choice is kept per strategy and the overview's
+  books follow it. Only books on screen are streamed: the backend sends
+  every page watching it the books any of them asks for, so a book asked
+  for and not shown costs them all.
+- **Price chart**: best bid and ask of a traded market, the strategy's fair
+  value, its orders and its fills. Lines move only flat and straight up or
+  down: a price holds from the snapshot that first carried it until the next
+  one replaces it, and the line stops where the data did (a book no longer
+  streamed, a lost connection) instead of being drawn on. 1, 5, 15 or 30
+  minutes (`w`), shared with the Instruments charts.
 - **Cards move.** Any card can be dragged by its header (six dots before
   its title) within its section, or from the keyboard: focus the dots,
   `Space`, arrows, `Space` (`Esc` puts it back). The page's sections move

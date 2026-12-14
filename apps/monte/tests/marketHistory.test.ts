@@ -81,3 +81,46 @@ test("a silent strategy's orders are not closed, and an old fill is not drawn at
   late.record(5_000_000, books, [{ strategy: strategy([], [old]), online: true }], clock);
   assert.equal(late.get(M)!.fills.length, 0);
 });
+
+test("a change is recorded at the snapshot that carried it, and a repeat is not recorded", () => {
+  const history = new MarketHistory();
+  const online = [{ strategy: strategy([]), online: true }];
+  history.record(1_000_000, new Map([[M, book(0.025, 0.0252)]]), online, clock);
+  history.record(1_000_100, new Map([[M, book(0.025, 0.0252)]]), online, clock);
+  history.record(1_000_200, new Map([[M, book(0.0251, 0.0252)]]), online, clock);
+  history.record(1_000_300, new Map([[M, book(0.0251, 0.0252)]]), online, clock);
+  const samples = history.get(M)!.samples;
+  // Two snapshots 200 ms apart, the second a new bid: its jump is at its own time, not the first's.
+  assert.deepEqual(samples.map(s => [s.t, s.bid]), [[1_000_000, 0.025], [1_000_200, 0.0251]]);
+});
+
+test("a book no longer sent, or a stream lost, stops the line until data comes back", () => {
+  const history = new MarketHistory();
+  const online = [{ strategy: strategy([]), online: true }];
+  history.record(1_000_000, new Map([[M, book(0.025, 0.0252)]]), online, clock);
+  history.record(1_001_000, new Map(), online, clock);
+  history.record(1_002_000, new Map(), online, clock);
+  history.record(1_003_000, new Map([[M, book(0.025, 0.0252)]]), online, clock);
+  history.pause(1_004_000);
+  history.pause(1_004_500);
+  history.record(1_005_000, new Map([[M, book(0.025, 0.0252)]]), online, clock);
+  const samples = history.get(M)!.samples;
+  assert.deepEqual(samples.map(s => [s.t, s.gap ?? false]), [
+    [1_000_000, false],
+    [1_001_000, true],
+    // The same prices after a gap are drawn again: nothing is known of the time between.
+    [1_003_000, false],
+    [1_004_000, true],
+    [1_005_000, false],
+  ]);
+});
+
+test("the window keeps the sample in force at its start", () => {
+  const history = new MarketHistory();
+  const online = [{ strategy: strategy([]), online: true }];
+  history.record(1_000_000, new Map([[M, book(0.025, 0.0252)]]), online, clock);
+  history.record(1_000_000 + 40 * 60_000, new Map([[M, book(0.025, 0.0253)]]), online, clock);
+  const samples = history.get(M)!.samples;
+  // The first is 40 minutes old, past the window, but it is still the price at the window's start.
+  assert.deepEqual(samples.map(s => s.ask), [0.0252, 0.0253]);
+});
