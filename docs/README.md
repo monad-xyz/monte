@@ -91,11 +91,12 @@ and process layout.
 ## Concepts
 
 - **Market data**
-  - [Market Data](concepts/market-data.md): what each venue sends, which
-    clock a packet runs on, the corrections applied to a book, and when a
-    feed is invalid.
-    - [Instruments](reference/instruments.md): canonical instrument IDs and
-      where to find which instruments exist.
+  - [Market Data](concepts/market-data.md): order books from first principles,
+    how venues stream books and trades, clocks, depth limits, feed validity,
+    and automatic book repairs.
+    - [Instruments](reference/instruments.md): what an instrument is, base vs.
+      quote units, product types, canonical `VENUE.SYMBOL` vs. native IDs,
+      contract multipliers, and how `monte` discovers markets.
     - [Market Data by Venue](venues/market-data/README.md): what each venue
       publishes, its data granularity, and how we record it.
   - How recorders, parsers, and feeds work underneath:
