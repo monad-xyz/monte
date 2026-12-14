@@ -225,6 +225,7 @@ const config = withMermaid({
       { text: "Quickstart", link: "/quickstart" },
       { text: "Architecture", link: "/architecture/overview" },
       { text: "Venues", link: "/venues/market-data/" },
+      { text: "Changelog", link: "/changelog" },
       {
         text: "Interactive Demos",
         items: [
@@ -238,6 +239,7 @@ const config = withMermaid({
         text: "Start Here",
         items: [
           { text: "Overview", link: "/" },
+          { text: "Changelog", link: "/changelog" },
           { text: "Trading Primer (New to Quant?)", link: "/trading-primer" },
           { text: "Quickstart (5-Min Local)", link: "/quickstart" },
           { text: "First Custom Experiment", link: "/core-workflow/first-experiment" },
