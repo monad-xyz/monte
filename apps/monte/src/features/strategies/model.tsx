@@ -1,0 +1,249 @@
+// The fleet table's columns. A few are always shown; the rest come in views,
+// so each question (risk, execution, markouts) has its own layout.
+
+import type { ReactNode } from "react";
+import { Meter, Sparkline } from "../../ds/index.ts";
+import * as f from "../../lib/format.ts";
+import { netMarkouts, telemetry, SEVERITY_RANK, DRAWDOWN_WARN_SHARE, isStopped } from "../../lib/health.ts";
+import { changeKey, dataNow, midOffsets, severityOf, state, onlyPosition, tradedInstruments, ui, type StrategyView, type TableView } from "../../lib/store.ts";
+import type { Strategy } from "../../lib/types.ts";
+import { parseMarket, quoteOf } from "../../lib/market.ts";
+
+export interface MetricColumn {
+  label: string;
+  title?: string;
+  align?: "left" | "right";
+  value: (s: Strategy) => number | string | null;
+  render: (s: Strategy) => ReactNode;
+}
+
+const HORIZONS = [0, 1, 2, 4, 8, 16];
+
+function drawdownShare(s: Strategy): number | null {
+  const drawdown = f.finite(s.drawdown);
+  const shutdown = f.finite(s.drawdown_shutdown);
+  if (drawdown == null || shutdown == null || shutdown <= 0) return null;
+  return Math.max(0, drawdown) / shutdown;
+}
+
+/** Drawdown as a share of the shutdown limit, the reduce limit's mark on that scale, and how worrying it is. */
+export function drawdownGauge(s: Strategy): { share: number; reduce: number | null; tone: "critical" | "warning" | ""; label: string } | null {
+  const share = drawdownShare(s);
+  if (share == null) return null;
+  const reduce = Number(s.drawdown_reduce) > 0 ? Number(s.drawdown_reduce) / Number(s.drawdown_shutdown) : NaN;
+  const tone = share >= DRAWDOWN_WARN_SHARE ? "critical" : Number.isFinite(reduce) && share >= reduce * DRAWDOWN_WARN_SHARE ? "warning" : "";
+  return { share, reduce: Number.isFinite(reduce) ? reduce : null, tone, label: `Drawdown ${f.fixed(s.drawdown, 2)} of ${f.fixed(s.drawdown_shutdown, 0)} stop limit` };
+}
+
+/** For sorting: the offset furthest from the mid among the strategy's actors. */
+function midOffsetBps(s: Strategy): number | null {
+  const values = midOffsets(s.strategy_id).map(group => group.value);
+  return values.length ? values.reduce((a, b) => (Math.abs(b) > Math.abs(a) ? b : a)) : null;
+}
+
+const numeric = (
+  label: string,
+  value: (s: Strategy) => number | null,
+  text: (v: number, s: Strategy) => ReactNode,
+  title?: string,
+  toneOf?: (v: number) => string,
+): MetricColumn => ({
+  label,
+  title,
+  align: "right",
+  value,
+  render: s => {
+    const v = value(s);
+    return v == null ? <span className="subtle">—</span> : <span className={toneOf?.(v)}>{text(v, s)}</span>;
+  },
+});
+
+const count = (v: number) => v.toLocaleString("en-US");
+
+export const COLUMNS: Record<string, MetricColumn> = {
+  position: {
+    label: "Position",
+    title: "Position in base units, one per instrument: positions are never added across instruments",
+    align: "right",
+    value: onlyPosition,
+    render: s => {
+      const positions = s.positions ?? [];
+      if (positions.length === 0) return <span className="subtle">—</span>;
+      if (positions.length === 1) return <>{f.compact(Number(positions[0].position))}</>;
+      // One line per instrument, as the LiveViewer shows them.
+      return (
+        <span className="position-list">
+          {positions.map(p => <span key={p.instrument}>{f.compact(Number(p.position))} <span className="subtle">{parseMarket(p.instrument).pair}</span></span>)}
+        </span>
+      );
+    },
+  },
+  drawdown: {
+    label: "Drawdown",
+    title: "Drawdown against the stop limit; the mark is the reduce limit",
+    // With no shutdown limit, any drawdown has nothing to stop it: it sorts as
+    // the worst, not last. Only an unknown drawdown (mark invalid) is missing.
+    value: s => {
+      const share = drawdownShare(s);
+      if (share != null) return share;
+      const drawdown = f.finite(s.drawdown);
+      return drawdown == null ? null : drawdown > 0 ? Infinity : 0;
+    },
+    render: s => {
+      const share = drawdownShare(s);
+      if (share == null) {
+        // No drawdown (mark invalid), or no shutdown limit to measure it against.
+        const drawdown = f.finite(s.drawdown);
+        return drawdown == null ? <span className="subtle">—</span> : <span className="meter-cell__text">{f.fixed(drawdown, 1)}</span>;
+      }
+      const reduce = Number(s.drawdown_reduce) > 0 ? Number(s.drawdown_reduce) / Number(s.drawdown_shutdown) : NaN;
+      const tone = share >= DRAWDOWN_WARN_SHARE ? "critical" : Number.isFinite(reduce) && share >= reduce * DRAWDOWN_WARN_SHARE ? "warning" : "";
+      return (
+        <span className="meter-cell">
+          <Meter value={share} mark={Number.isFinite(reduce) ? reduce : null} tone={tone} label={`${f.fixed(s.drawdown, 2)} of ${f.fixed(s.drawdown_shutdown, 0)} stop limit`} />
+          <span className="meter-cell__text">{f.fixed(s.drawdown, 1)}</span>
+        </span>
+      );
+    },
+  },
+  trend: {
+    label: "Last 5 min",
+    title: "PnL over the last five minutes",
+    value: s => {
+      const series = state.samples.get(s.strategy_id) ?? [];
+      return series.length > 1 ? series[series.length - 1].pnl - series[0].pnl : null;
+    },
+    render: s => {
+      const series = (state.samples.get(s.strategy_id) ?? []).map(p => p.pnl);
+      const delta = series.length > 1 ? series[series.length - 1] - series[0] : 0;
+      return <Sparkline values={series} width={88} height={24} tone={f.tone(delta)} />;
+    },
+  },
+  fills: numeric("Fills", s => f.finite(s.fills), count),
+  volume: numeric("Volume", s => f.finite(s.fill_volume_quote), (v, s) => f.money(v, quoteOf(tradedInstruments(s))), "Quote amount filled this run"),
+  fairValue: numeric("Fair value", s => f.finite(s.fair_value), (v, s) => (s.pnl_mark_valid === false ? <span className="warning-text">invalid</span> : f.price(v))),
+  midOffset: {
+    label: "Δ mid",
+    title: "Each actor's fair value against its book's midpoint, in bps, averaged over about 10 s (positive: above the mid). Sorts by the one furthest from the mid.",
+    align: "right",
+    value: midOffsetBps,
+    render: s => {
+      const groups = midOffsets(s.strategy_id);
+      if (!groups.length) return <span className="subtle">—</span>;
+      return (
+        <span className="mid-offsets">
+          {groups.map(group => (
+            <span key={`${group.instrument}|${group.value}`} data-tip={`${group.instrument}: ${group.actors.join(", ")}`}>
+              {f.signed(group.value, 2)}
+            </span>
+          ))}
+          {groups.length === 1 ? <span className="subtle"> bps</span> : null}
+        </span>
+      );
+    },
+  },
+  hwm: numeric("High water", s => f.finite(s.high_water_mark), v => f.fixed(v, 2)),
+  reduce: numeric("Reduce at", s => f.finite(s.drawdown_reduce), v => f.limit(v)),
+  shutdown: numeric("Stop at", s => f.finite(s.drawdown_shutdown), v => f.limit(v)),
+  orders: numeric("Open", s => (s.active_orders ?? []).length, count, "Open orders"),
+  submits: numeric("Submits", s => f.finite(s.submit_actions_sent), count),
+  cancels: numeric("Cancels", s => f.finite(s.cancel_actions_sent), count),
+  fillRatio: numeric("Fill rate", s => (Number(s.submit_actions_sent) ? Number(s.fills) / Number(s.submit_actions_sent) : null), v => f.percent(v, 1), "Fills per submitted order"),
+  rejects: numeric("Rejects", s => f.finite(s.rejects), count, "Orders the venue rejected"),
+  cancelRejects: numeric("Cxl rejects", s => f.finite(s.cancel_rejects), count, "Cancels the venue refused, mostly orders that filled first"),
+  errors: numeric("Unread errors", s => state.unreadErrors.get(s.strategy_id) ?? 0, v => (v ? <span className="warning-text">{v}</span> : <span className="subtle">—</span>), "Errors in the strategy log since you last read it"),
+  gas: numeric("Gas", s => f.finite(s.gas_spent_mon), v => `${f.fixed(v, 3)} MON`, "MON paid for gas this run"),
+  // Read at the fill (horizon 0); older bots send no horizon 0, then the shortest one.
+  fees: numeric("Fees", s => {
+    const markouts = (s.markouts ?? []).slice().sort((a, b) => a.horizon_seconds - b.horizon_seconds);
+    return f.finite((markouts.find(m => m.horizon_seconds === 0) ?? markouts[0])?.fee_quote);
+  }, v => f.fixed(v, 2), "Fees paid on fills"),
+  ...Object.fromEntries(HORIZONS.map(h => [`mo${h}`, numeric(
+    h === 0 ? "MO at fill" : `MO ${h}s`,
+    s => netMarkouts(s).get(h) ?? null,
+    v => f.signed(v, 2),
+    `Markout ${h === 0 ? "at the fill" : `${h} s after each fill`}, net of fees, marked to the strategy's PnL mark`,
+    v => f.tone(v),
+  )])),
+};
+
+export const VIEWS: Record<TableView, { label: string; hint: string; columns: string[] }> = {
+  overview: { label: "Overview", hint: "Position, drawdown, fills, trend", columns: ["position", "drawdown", "fills", "volume", "mo16", "trend"] },
+  risk: { label: "Risk", hint: "Limits, high water, fair value", columns: ["position", "drawdown", "hwm", "reduce", "shutdown", "fairValue", "midOffset"] },
+  execution: { label: "Execution", hint: "Orders, fills, rejects, gas", columns: ["orders", "submits", "cancels", "fills", "fillRatio", "rejects", "cancelRejects", "errors", "gas"] },
+  markouts: { label: "Markouts", hint: "Net markout by horizon", columns: ["mo0", "mo1", "mo2", "mo4", "mo8", "mo16", "fees"] },
+};
+
+export const VIEW_KEYS = Object.keys(VIEWS) as TableView[];
+
+const FIXED_SORTS: Record<string, (s: Strategy) => number | string | null> = {
+  severity: s => SEVERITY_RANK[severityOf(s.strategy_id)],
+  name: s => f.strategyName(s.strategy_id),
+  telemetry: s => ({ online: 0, stale: 1, offline: 2, unknown: 3 })[telemetry(s, dataNow()).state],
+  mode: s => s.mode ?? "",
+  pnl: s => f.finite(s.pnl),
+};
+
+function sortValue(s: Strategy, key: string) {
+  return FIXED_SORTS[key] ? FIXED_SORTS[key](s) : COLUMNS[key]?.value(s) ?? null;
+}
+
+export const VIEW_LABEL: Record<StrategyView, { label: string; hint: string }> = {
+  online: { label: "Online", hint: "Strategies reporting now, and any with an open alert" },
+  running: { label: "Running", hint: "Online and not in Stopped mode, and any with an open alert" },
+  all: { label: "All", hint: "Every strategy seen, including those that went quiet" },
+};
+
+/** Whether a strategy belongs in a view of the table. */
+export function inView(s: Strategy, view: StrategyView): boolean {
+  if (view === "all") return true;
+  // A strategy with an open alert is never hidden: the view trims the quiet ones.
+  if (severityOf(s.strategy_id) !== "ok") return true;
+  if (telemetry(s, dataNow()).state === "offline") return false;
+  return view === "online" || !isStopped(s.mode);
+}
+
+/** Whether a strategy trades one of the markets the table is narrowed to (any, with no filter). */
+export function onChosenMarkets(s: Strategy, chosen: Set<string> | null = ui.instrumentFilter): boolean {
+  return chosen == null || tradedInstruments(s).some(instrument => chosen.has(instrument));
+}
+
+function missing(value: number | string | null): boolean {
+  return value == null || (typeof value === "number" && Number.isNaN(value));
+}
+
+const sortCache = new Map<string, { key: string; filter: Set<string> | null; list: Strategy[] }>();
+
+/**
+ * Strategies in table order: optionally only those of one severity, and only
+ * those in one view (every one by default) on the markets chosen. Several
+ * parts of a page ask for the same list on one render: it is worked out once
+ * per change of the strategies, alerts, preferences or second, and must not
+ * be changed by the caller.
+ */
+export function sortedStrategies(filter: string | null, view: StrategyView = "all", markets: Set<string> | null = null): readonly Strategy[] {
+  const cacheKey = `${filter ?? ""}|${view}`;
+  const key = changeKey("strategies", "alerts", "prefs", "tick");
+  const cached = sortCache.get(cacheKey);
+  if (cached && cached.key === key && cached.filter === markets) return cached.list;
+  const { key: sortKey, dir } = state.prefs.sort;
+  const rows = Array.from(state.strategies.values())
+    .filter(s => inView(s, view) && onChosenMarkets(s, markets) && (!filter || severityOf(s.strategy_id) === filter))
+    // Each value is worked out once, not once per comparison.
+    .map(s => ({ s, value: sortValue(s, sortKey), name: f.strategyName(s.strategy_id) }));
+  rows.sort((a, b) => {
+    const missingA = missing(a.value);
+    const missingB = missing(b.value);
+    if (missingA !== missingB) return missingA ? 1 : -1;
+    const cmp = typeof a.value === "string" ? a.value.localeCompare(String(b.value)) : Number(a.value) - Number(b.value);
+    return cmp ? cmp * dir : a.name.localeCompare(b.name);
+  });
+  const list = rows.map(row => row.s);
+  sortCache.set(cacheKey, { key, filter: markets, list });
+  return list;
+}
+
+/** The direction a column sorts in when first chosen: names A→Z, figures high→low. */
+export function firstDirection(key: string): 1 | -1 {
+  return key === "name" || key === "severity" || key === "telemetry" || key === "mode" ? 1 : -1;
+}

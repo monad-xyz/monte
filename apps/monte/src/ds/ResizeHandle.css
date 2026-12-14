@@ -1,0 +1,62 @@
+/* ---- Resize handle: a hairline in a wider grab area ---- */
+.ds-resize {
+  --resize-line: var(--color-border);
+  --resize-active: var(--color-accent);
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -6px;
+  z-index: 2;
+  width: 12px;
+  cursor: col-resize;
+  touch-action: none;
+  outline: 0;
+}
+.ds-resize::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 5.5px;
+  width: 1px;
+  background: transparent;
+  transition: background var(--duration-fast) var(--ease-out), width var(--duration-fast) var(--ease-out), left var(--duration-fast) var(--ease-out);
+}
+/* The grip: a short pill in the middle, shown after the pointer settles. */
+.ds-resize::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 4px;
+  width: 4px;
+  height: 32px;
+  margin-top: -16px;
+  border-radius: var(--radius-pill);
+  background: var(--color-text-subtle);
+  opacity: 0;
+  transform: scaleY(0.6);
+  transition: opacity var(--duration-fast) var(--ease-out), transform var(--duration-base) var(--ease-out), background var(--duration-fast);
+}
+@media (hover: hover) and (pointer: fine) {
+  .ds-resize:hover::before { background: var(--resize-line); width: 2px; left: 5px; }
+  .ds-resize:hover::after { opacity: 1; transform: none; transition-delay: 60ms; }
+}
+.ds-resize:focus-visible::before,
+.ds-resize[data-dragging]::before { background: var(--resize-active); width: 2px; left: 5px; }
+.ds-resize:focus-visible::after,
+.ds-resize[data-dragging]::after { opacity: 1; transform: none; background: var(--resize-active); }
+/* Pulled far enough to fold: the line says so before the pointer is released. */
+.ds-resize[data-fold="true"]::before { background: var(--color-text-subtle); }
+.ds-resize[data-fold="true"]::after { background: var(--color-text-subtle); transform: scaleY(0.5); }
+
+/* Nothing else reacts to the pointer while a resize is under way. */
+:root[data-resizing] { cursor: col-resize; }
+:root[data-resizing] body { user-select: none; -webkit-user-select: none; }
+:root[data-resizing] body * { pointer-events: none; }
+:root[data-resizing] .ds-resize { pointer-events: auto; }
+
+@media (pointer: coarse) {
+  .ds-resize { left: -12px; width: 24px; }
+  .ds-resize::before { left: 11.5px; }
+  .ds-resize::after { left: 10px; opacity: 0.6; transform: none; }
+}

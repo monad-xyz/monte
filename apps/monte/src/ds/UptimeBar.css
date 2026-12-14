@@ -1,0 +1,27 @@
+.ds-uptime { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+.ds-uptime__head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); min-width: 0; }
+.ds-uptime__title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-md); font-weight: var(--weight-medium); }
+.ds-uptime__status { flex: none; display: inline-flex; align-items: center; gap: var(--space-1-5); font-size: var(--text-sm); color: var(--color-text-muted); }
+.ds-uptime__bars { display: flex; gap: var(--space-0-5); height: 28px; }
+.ds-uptime--compact .ds-uptime__bars { height: 20px; }
+.ds-uptime__bar {
+  flex: 1 1 0;
+  min-width: 2px;
+  border-radius: var(--radius-2xs);
+  background: color-mix(in srgb, var(--color-text) 16%, transparent);
+  transition: background-color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
+}
+/* Healthy minutes stay grey: a problem is the only colour in the run. */
+.ds-uptime__bar--warning { background: var(--color-warning); }
+.ds-uptime__bar--critical { background: var(--color-critical); }
+/* Minutes nobody saw: hatched, never shown as healthy. */
+.ds-uptime__bar--none {
+  background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--color-text) 9%, transparent) 0 2px, transparent 2px 4px);
+}
+@media (hover: hover) {
+  .ds-uptime__bar:hover { background-color: color-mix(in srgb, var(--color-text) 40%, transparent); transform: scaleY(1.08); }
+  .ds-uptime__bar--warning:hover { background-color: color-mix(in srgb, var(--color-warning), var(--color-text) 20%); }
+  .ds-uptime__bar--critical:hover { background-color: color-mix(in srgb, var(--color-critical), var(--color-text) 20%); }
+}
+.ds-uptime__foot { display: flex; align-items: center; gap: var(--space-3); font-size: var(--text-xs); color: var(--color-text-subtle); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ds-uptime__rule { flex: 1; height: 1px; background: var(--color-divider); }

@@ -1,0 +1,26 @@
+.telemetry { display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--text-md); }
+.telemetry--online { color: var(--color-text); }
+.telemetry--stale { color: var(--color-warning); }
+.telemetry--offline { color: var(--color-critical); }
+.telemetry--unknown { color: var(--color-text-muted); }
+
+.strategy-title { display: flex; align-items: center; gap: var(--space-3); min-width: 0; }
+.strategy-title__text { display: flex; flex-direction: column; gap: var(--space-0-5); min-width: 0; }
+.strategy-title__name { font-weight: var(--weight-medium); font-size: var(--text-base); color: var(--color-text); }
+.strategy-title__markets { color: var(--color-text-muted); font-size: var(--text-sm); max-width: 32ch; overflow: hidden; text-overflow: ellipsis; }
+
+.meter-cell { display: inline-flex; align-items: center; gap: var(--space-3); min-width: 140px; width: 100%; }
+.meter-cell .ds-meter { flex: 1; }
+.meter-cell__text { min-width: 4ch; text-align: right; font-variant-numeric: tabular-nums; }
+
+.pnl-cell { font-weight: var(--weight-medium); }
+.mode-state { display: inline-flex; align-items: center; gap: var(--space-2); }
+a.strategy-title__name { color: inherit; text-decoration: none; }
+@media (hover: hover) { a.strategy-title__name:hover { text-decoration: underline; text-underline-offset: 2px; } }
+a.strategy-title__name:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); border-radius: var(--radius-2xs); }
+.position-list { display: inline-flex; flex-direction: column; align-items: flex-end; white-space: nowrap; font-variant-numeric: tabular-nums; line-height: 1.3; }
+
+.severity-mark { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; }
+.severity-mark--critical { color: var(--color-critical); }
+.severity-mark--warning { color: var(--color-warning); }
+.severity-mark--ok { color: var(--color-ok); opacity: 0.7; }
