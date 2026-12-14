@@ -14,7 +14,8 @@ import {
 } from "../../lib/store.ts";
 import { parseMarket, quoteOf, sumByCurrency, venueName } from "../../lib/market.ts";
 import type { Alert, Severity, Strategy } from "../../lib/types.ts";
-import { backendLabel, controlsEnabled } from "../../lib/api.ts";
+import { backendLabel, checkStrategyCount, controlsEnabled } from "../../lib/api.ts";
+import { connectionActions } from "../../app/connection.ts";
 import { navigate, routeHref } from "../../app/router.ts";
 import { LadderCard } from "../books/Ladder.tsx";
 import { COLUMNS, VIEWS, VIEW_KEYS, VIEW_LABEL, firstDirection, inView, onChosenMarkets, sortedStrategies } from "../strategies/model.tsx";
@@ -73,8 +74,8 @@ function PerCurrency({ totals, format, toned }: { totals: Map<string, number>; f
 function FleetStats() {
   const t = fleetTotals();
   const attention = t.counts.critical + t.counts.warning;
-  // Before anything has arrived, zero would claim a fleet with nothing wrong.
-  const waiting = state.connection.lastEventMs == null;
+  // An empty snapshot cannot establish that the fleet has no alerts.
+  const waiting = state.strategies.size === 0;
   const single = t.pnl.size === 1 ? Array.from(t.pnl.values())[0] : null;
   return (
     <Card className="fleet-stats">
@@ -91,7 +92,8 @@ function FleetStats() {
           info="Strategies with at least one critical or warning alert not yet acknowledged"
           value={waiting ? "—" : attention}
           tone={waiting ? "" : t.counts.critical ? "critical" : attention ? "warning" : ""}
-          sub={waiting ? "Waiting for the backend" : <>{t.counts.critical} critical · {t.counts.warning} warning</>}
+          sub={waiting ? state.connection.state === "live" ? "Waiting for strategies" : "Waiting for the backend"
+            : <>{t.counts.critical} critical · {t.counts.warning} warning</>}
         />
         <Stat
           label="Feeds valid"
@@ -334,8 +336,36 @@ function StrategyFilter({ shown, counts, total }: { shown: StrategyView; counts:
   );
 }
 
+function EmptyStream() {
+  const [result, setResult] = useState<number | "idle" | "checking" | null>("idle");
+  const mismatch = typeof result === "number" && result > 0;
+  const check = async () => {
+    if (mismatch) {
+      connectionActions.retryNow();
+      setResult("idle");
+      return;
+    }
+    setResult("checking");
+    setResult(await checkStrategyCount());
+  };
+  return (
+    <EmptyState icon="pulse" title="No strategies in the stream" action={
+      <Button size="sm" variant="secondary" disabled={result === "checking"} onClick={check}>
+        {mismatch ? "Reconnect stream" : result === "checking" ? "Checking…" : "Check backend"}
+      </Button>
+    }>
+      <span role="status">
+        {result === null ? "Could not read a valid snapshot. Check the connection and try again."
+          : result === 0 ? "The backend also returned zero strategies. Verify the destination, strategy publishers and viewer subscriptions."
+          : mismatch ? `The backend returned ${result} ${f.plural(result, "strategy", "strategies")}. Reconnect to request a fresh snapshot.`
+          : "The backend is connected. Check its current strategy count against this stream."}
+      </span>
+    </EmptyState>
+  );
+}
+
 function StrategiesCard() {
-  useTopics(state.prefs.tableView === "risk" ? "books" : "strategies");
+  useTopics("status", state.prefs.tableView === "risk" ? "books" : "strategies");
   const { prefs } = state;
   // A filter or another list changes the row count: the table eases to it.
   const tableBox = useAutoHeight();
@@ -414,7 +444,8 @@ function StrategiesCard() {
               ? <EmptyState icon="pulse" title="Cannot reach the backend">Nothing has arrived from {backendLabel} yet. The console keeps trying; strategies appear as soon as it answers.</EmptyState>
               : state.connection.lastEventMs == null
                 ? <EmptyState icon="pulse" title={`Connecting to ${backendLabel}…`}>Strategies appear as soon as it answers.</EmptyState>
-                : <EmptyState icon="pulse" title="No strategies reporting">Strategies appear here as soon as they publish their status.</EmptyState>
+                : state.connection.state === "live" ? <EmptyStream key={state.connectionEpoch} />
+                  : <EmptyState icon="pulse" title="Waiting for the backend to reconnect" />
             : <EmptyState icon="check" title={`No ${filter ? SEVERITY_LABEL[filter].toLowerCase() : ""} strategies ${shown === "all" ? "" : VIEW_LABEL[shown].label.toLowerCase()}`.replace(/\s+/g, " ").trim()}>
                 {ui.instrumentFilter ? "Other instruments are filtered out. " : null}
                 {hidden ? `${hidden} more under All${ui.instrumentFilter ? " instruments" : ""}.` : null}

@@ -3,7 +3,25 @@ import assert from "node:assert/strict";
 
 // The module reads the page's host at load, for its label.
 (globalThis as { window?: unknown }).window ??= { location: { host: "test" } };
-const { controlRefusal, parseControlBody, retryDelay } = await import("../src/lib/api.ts");
+const { checkStrategyCount, controlRefusal, parseControlBody, retryDelay } = await import("../src/lib/api.ts");
+
+test("a one-off strategy check distinguishes zero from unreadable snapshots", async t => {
+  const status = { connection: "connected" };
+  let response = Response.json({ status, strategies: [] });
+  const request = t.mock.method(globalThis, "fetch", async () => response);
+  assert.equal(await checkStrategyCount(), 0);
+  const [path, options] = request.mock.calls[0].arguments;
+  assert.equal(path, "/state.json");
+  assert.ok(options);
+  assert.equal(options.cache, "no-store");
+  assert.equal(options.method ?? "GET", "GET");
+  response = Response.json({ status, strategies: [{ strategy_id: "example" }] });
+  assert.equal(await checkStrategyCount(), 1);
+  for (response of [Response.json({}), Response.json({ status, strategies: [null] }),
+    new Response("invalid"), Response.json({ status, strategies: [] }, { status: 503 })]) {
+    assert.equal(await checkStrategyCount(), null);
+  }
+});
 
 test("parseControlBody reads a JSON object as it is", () => {
   assert.deepEqual(parseControlBody('{"accepted":true,"message":"ok"}'), { accepted: true, message: "ok" });

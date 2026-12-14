@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applySnapshot, backendAlive, dataLive, setAcked, state, replaceLog, applyLog } from "../src/lib/store.ts";
+import { applySnapshot, backendAlive, dataLive, waitingForStrategies, setAcked, state, replaceLog, applyLog } from "../src/lib/store.ts";
 import { invalidateLogReads, loadLog } from "../src/lib/log.ts";
 
 Object.assign(globalThis, { requestAnimationFrame: () => 1 });
@@ -95,6 +95,17 @@ test("repeated publications skip fleet invalidation without hiding nested change
   assert.equal(state.strategies.get("example")?.feeds?.[0].valid, false);
   applySnapshot({ status, strategies: [] });
   assert.equal(state.strategies.size, 0);
+});
+
+test("a connected viewer can be empty until the first strategy arrives", () => {
+  applySnapshot({ status: { ...status, message: "waiting for open ladders" }, strategies: [] });
+  assert.equal(dataLive(), true);
+  assert.equal(waitingForStrategies(), true);
+  assert.equal(state.environment, "Unknown");
+  applySnapshot({ status, strategies: [example] });
+  assert.equal(waitingForStrategies(), false);
+  applySnapshot({ status: { connection: "disconnected" }, strategies: [] });
+  assert.equal(waitingForStrategies(), false);
 });
 
 test("data transport ignores a retired event source", async t => {

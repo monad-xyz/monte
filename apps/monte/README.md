@@ -181,6 +181,14 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
 
 ### When something goes wrong
 
+- **No strategies** in the top bar means the viewer reported a connected
+  backend with an empty strategy list. Strategy subscriptions run separately
+  from market data. The instrument count in Overview covers only instruments
+  used by those strategies. Choose **Check backend** in the empty table for a
+  one-time read of `/state.json`. If it lists strategies, **Reconnect stream**
+  requests a fresh snapshot. If it also returns zero, check the selected
+  destination, strategy publishers and viewer subscriptions. The check never
+  changes the live state or enables controls.
 - **The console loses the backend** (a tunnel drops, the laptop sleeps):
   after three seconds a banner says since when the data is frozen and when
   it tries again, and the page dims. Telemetry ages stop with the data, so
@@ -249,6 +257,31 @@ Needs Node 22.18 or newer. Install once:
 ```sh
 cd apps/monte && npm install
 ```
+
+### Desktop shortcuts for development
+
+On macOS, with the [desktop prerequisites](#desktop-app) installed, run
+`npm run setup` from `apps/monte`. It links `~/.local/bin/monte` to this
+checkout. It leaves existing commands and shell profiles alone. If needed,
+add `~/.local/bin` to your PATH as shown by setup. Keep the checkout in
+place and run these commands from any directory.
+
+```sh
+monte               # start the synthetic backend and open the desktop app
+monte live          # use the desktop SSH tunnel and saved connection
+monte --check       # start a temporary mock, verify synthetic strategies and exit
+monte live --check  # check local tools only, without opening SSH or the app
+monte --help
+```
+
+Both launch modes build the console with controls and click trading disabled.
+The mock uses a free local port and exits with the app. Quit with ⌘Q before
+switching modes. The first SSH launch opens the introduction even if you
+finished it with the mock. A saved SSH connection can start immediately.
+Choose **Monitor → Connection…** to open **Settings → Connection**. To remove the shortcut,
+unlink `~/.local/bin/monte` after confirming it still points to this checkout.
+
+### Browser development
 
 Against the synthetic backend, no server access needed:
 
@@ -378,8 +411,10 @@ pass the backend's origin check with no change on the server.
   after 1, 2, 5, 10 and then every 30 seconds if it drops. ssh runs with
   `BatchMode=yes`: the key must load without a prompt and the host key must
   already be known, so run `ssh <liveviewer-host>` once in a terminal first.
-- **Introduction.** The first launch opens five short steps: a welcome, the
-  connection, what controls can do and how Stop is held, notifications and
+- **Introduction.** Direct connections (including the mock) and SSH tunnels
+  remember completion separately. The first launch of each opens five short
+  steps covering a welcome, the connection, what controls can do and how Stop
+  is held, notifications and
   sounds, and the keys that matter. The connection step asks for the SSH host
   and the backend port on that host. It offers the aliases of `~/.ssh/config`
   (read only, nothing is connected to until you choose), the one that already
@@ -390,14 +425,15 @@ pass the backend's origin check with no change on the server.
   when ssh fails it says what to do (an unknown host key, a key not loaded, a
   name ssh does not know, a VPN to connect), with the command to copy. It is
   the one step that waits for a connection, an exact health reply and a
-  complete connected snapshot. Saving restarts the console at this step.
+  complete connected snapshot. Saving during setup resumes this step.
   Each window belongs to a connection generation. A previous generation
   cannot send controls to a new destination. Acknowledgements are scoped
   to the destination and strategy session, health history to the destination. Host and port are saved in
   `~/Library/Application Support/foundation.monad.monte/settings.json`, never
-  in the repository. Connection → Connection… (⇧⌘,) reopens that step, with
-  the tunnel's state and ssh's last error; Settings → General shows the whole
-  introduction again. The modal contains keyboard focus and returns it on
+  in the repository. Monitor → Connection… (⇧⌘,) opens Settings → Connection,
+  where you can edit the destination and check the tunnel and backend.
+  Saving there reloads the same tab. Direct connections show status only.
+  Settings → General replays the introduction. The modal contains keyboard focus and returns it on
   close. Skip and Open monte share an exit animation, skipped with reduced
   motion. The Controls step has a practice hold with no backend request.
   Illustrations pause in hidden windows and respect reduced
@@ -508,6 +544,7 @@ Rules the keys keep:
 | --- | --- | --- |
 | `⌘K`, `/` | Everywhere | Search or run a command |
 | `?` | Everywhere | Keyboard shortcuts |
+| `⇧⌘,` | Desktop | Open Settings → Connection |
 | `g` then `o` / `i` / `m` / `s` | Everywhere | Overview / Instruments / Simulations / the strategy list |
 | `g` then `1`–`9` | Everywhere | Strategy 1 to 9, in the list's order |
 | `n` / `Shift`+`n` | Everywhere | Next / previous strategy needing attention, worst first |

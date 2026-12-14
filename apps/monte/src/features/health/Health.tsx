@@ -8,7 +8,7 @@ import { backendLabel } from "../../lib/api.ts";
 import { BACKEND_KEY, HEALTH_MINUTES, MINUTE_MS, healthStrip, healthyShare, minuteOf, type Mark } from "../../lib/healthHistory.ts";
 import { feedProblems, feedUnseeded } from "../../lib/health.ts";
 import { parseMarket, venueName } from "../../lib/market.ts";
-import { botAgeMs, severityOf, state, useTopics } from "../../lib/store.ts";
+import { botAgeMs, severityOf, state, useTopics, waitingForStrategies } from "../../lib/store.ts";
 import type { Feed, Severity } from "../../lib/types.ts";
 import { navigate } from "../../app/router.ts";
 import { sortedStrategies } from "../strategies/model.tsx";
@@ -102,8 +102,9 @@ function Connections({ onLeave }: { onLeave: () => void }) {
         title="Backend"
         tags={<Tag className="health-item__tag">This console</Tag>}
         detail={<span className="health-item__mono">{backendLabel}</span>}
-        status={<><StatusDot tone={tone} /><span className={cx(tone !== "ok" && "health-item__problem")}>{connection.state === "live" ? `Live · updated ${f.age(since)}` : connection.message || capital(connection.state)}</span></>}
+        status={<><StatusDot tone={tone} /><span className={cx(tone !== "ok" && "health-item__problem")}>{connection.state === "live" ? `Last event ${f.age(since)}` : connection.message || capital(connection.state)}</span></>}
       />
+      {waitingForStrategies() ? <EmptyState as="li" size="inline" title="The backend is connected but has sent no strategies. Check the backend in Overview." /> : null}
       {list.map(entry => {
         const market = parseMarket(entry.feed.instrument);
         const bad = entry.problems.length > 0 && !entry.unseeded;
@@ -166,8 +167,10 @@ export function HealthButton() {
   const live = connection.state === "live";
   const badFeeds = feeds().filter(e => e.problems.length > 0 && !e.unseeded).length;
   const states: Record<string, string> = { degraded: "Degraded", down: "Disconnected", connecting: "Connecting" };
-  const label = live ? (badFeeds ? `${badFeeds} ${f.plural(badFeeds, "feed")}` : "Connected") : states[connection.state] ?? connection.state;
-  const tone = live ? (badFeeds ? "warning" : "ok") : connection.state === "connecting" ? "accent" : connection.state === "degraded" ? "warning" : "critical";
+  const waiting = waitingForStrategies();
+  const label = !live ? states[connection.state] ?? connection.state
+    : badFeeds ? `${badFeeds} ${f.plural(badFeeds, "feed")}` : waiting ? "No strategies" : "Connected";
+  const tone = live ? (badFeeds || waiting ? "warning" : "ok") : connection.state === "connecting" ? "accent" : connection.state === "degraded" ? "warning" : "critical";
   return (
     <Popover
       open={open}
@@ -176,9 +179,9 @@ export function HealthButton() {
       trigger={
         <button
           type="button"
-          className={cx("status-pill", "health-button", `status-pill--${connection.state}`, live && !badFeeds && "health-button--quiet")}
+          className={cx("status-pill", "health-button", `status-pill--${connection.state}`, tone === "ok" && "health-button--quiet")}
           onClick={() => setOpen(o => !o)}
-          data-tip={open ? undefined : `${connection.message || label}\nBackend: ${backendLabel}`}
+          data-tip={open ? undefined : waiting ? "Backend connected. Waiting for strategy reports." : `${connection.message || label}\nBackend: ${backendLabel}`}
           aria-label={`Health: ${label}`}
         >
           <span role="status" aria-live="polite" className="health-button__state">

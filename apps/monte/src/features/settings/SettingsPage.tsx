@@ -2,11 +2,13 @@
 // its own control where it is used (a shortcut, a command, a button on the
 // page); here they are together, with what each does.
 
-import { useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, type ReactNode } from "react";
 import { Button, KeyCombo, type IconName, Segmented, Select, Stepper, Switch, Tabs, useToast, ListItem, PageHeader, SectionLabel } from "../../ds/index.ts";
 import { backendLabel, clickTradingBuilt, controlsEnabled } from "../../lib/api.ts";
-import { isDesktop, toggleDrawer, toggleWatch } from "../../lib/desktop.ts";
-import { LEVELS, MARKET_WINDOWS, setPref, state, useTopics } from "../../lib/store.ts";
+import { isDesktop, isSecondaryWindow, toggleDrawer, toggleWatch } from "../../lib/desktop.ts";
+import { navigate, type SettingsTab } from "../../app/router.ts";
+import { ConnectionPanel } from "../connection/ConnectionPanel.tsx";
+import { LEVELS, MARKET_WINDOWS, setPref, state, useStore, useTopics, waitingForStrategies } from "../../lib/store.ts";
 import { notificationDetail, testNotification, toggleNotifications } from "../../app/notifications.ts";
 import { refusalNote } from "../../app/controls.tsx";
 import { RANGES } from "../strategy/ranges.ts";
@@ -15,8 +17,6 @@ import { IDLE_DISARM_MS, armable, setArmed, trading } from "../../lib/clickTradi
 import { AppearanceSettings } from "./Appearance.tsx";
 import { showIntro } from "../onboarding/intro.ts";
 import "./settings.css";
-
-type Tab = "general" | "appearance" | "keyboard" | "views" | "desktop" | "connection";
 
 /** One setting: what it is and what it does on the left, its control on the right. */
 function Row({ icon, title, detail, children }: { icon: IconName; title: string; detail?: ReactNode; children: ReactNode }) {
@@ -32,12 +32,20 @@ function Group({ children }: { children: ReactNode }) {
   return <SectionLabel as="h2" className="settings__group">{children}</SectionLabel>;
 }
 
-export function SettingsPage({ onShortcuts }: { onShortcuts: () => void }) {
+export function SettingsPage({ tab: requested = "general", onShortcuts }: { tab?: SettingsTab; onShortcuts: () => void }) {
   useTopics("prefs", "status", "trading");
+  const waiting = useStore(waitingForStrategies);
   const toast = useToast();
-  const [tab, setTab] = useState<Tab>("general");
+  const tab = requested === "desktop" && !isDesktop ? "general" : requested;
+  const tabBar = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (tab !== "connection") return;
+    const selected = tabBar.current?.querySelector<HTMLElement>('[aria-selected="true"]');
+    selected?.focus({ preventScroll: true });
+    selected?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [tab]);
   const prefs = state.prefs;
-  const tabs: { value: Tab; label: string }[] = [
+  const tabs: { value: SettingsTab; label: string }[] = [
     { value: "general", label: "General" },
     { value: "appearance", label: "Appearance" },
     { value: "keyboard", label: "Keyboard" },
@@ -49,7 +57,9 @@ export function SettingsPage({ onShortcuts }: { onShortcuts: () => void }) {
     <div className="page settings">
       <PageHeader title="Settings" />
       <div className="settings__panel">
-        <div className="settings__tabs"><Tabs label="Settings" items={tabs} value={tab} onChange={setTab} /></div>
+        <div className="settings__tabs" ref={tabBar}>
+          <Tabs label="Settings" items={tabs} value={tab} onChange={next => navigate({ page: "settings", tab: next })} />
+        </div>
         <div className="settings__rows" role="tabpanel" aria-label={tabs.find(t => t.value === tab)?.label}>
           {tab === "general" ? (
             <>
@@ -122,9 +132,12 @@ export function SettingsPage({ onShortcuts }: { onShortcuts: () => void }) {
           ) : null}
           {tab === "connection" ? (
             <>
-              <Row icon="pulse" title="Backend" detail="Where the console reads the fleet from.">
+              {isDesktop && !isSecondaryWindow ? <>
+                <Group>Backend connection</Group>
+                <ConnectionPanel />
+              </> : <Row icon="pulse" title="Backend" detail={isSecondaryWindow ? "Manage the connection in the main window." : "Where the console reads the fleet from."}>
                 <span className="settings__value">{backendLabel}</span>
-              </Row>
+              </Row>}
               {/* "status" re-renders this when the backend starts or stops refusing controls. */}
               <Row
                 icon="bolt"
@@ -145,7 +158,7 @@ export function SettingsPage({ onShortcuts }: { onShortcuts: () => void }) {
                 </Row>
               ) : null}
               <Row icon="info" title="State" detail={state.connection.message || undefined}>
-                <span className="settings__value">{{ live: "Connected", degraded: "Degraded", down: "Disconnected", connecting: "Connecting" }[state.connection.state]}</span>
+                <span className="settings__value">{{ live: waiting ? "Connected · No strategies" : "Connected", degraded: "Degraded", down: "Disconnected", connecting: "Connecting" }[state.connection.state]}</span>
               </Row>
             </>
           ) : null}

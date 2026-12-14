@@ -79,6 +79,23 @@ export async function backendAnswers(): Promise<boolean> {
   }
 }
 
+/** Compare the viewer's current inventory with an empty stream. Never merge
+ * this response into the live store or use it to authorize controls. */
+export async function checkStrategyCount(): Promise<number | null> {
+  try {
+    const response = await fetch(url("/state.json"), {
+      cache: "no-store", redirect: "error", signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+    });
+    if (!response.ok) return null;
+    const snapshot: Snapshot = await response.json();
+    if (!snapshot.status?.connection || !Array.isArray(snapshot.strategies)
+        || !snapshot.strategies.every(s => typeof s?.strategy_id === "string" && s.strategy_id.length)) return null;
+    return snapshot.strategies.length;
+  } catch {
+    return null;
+  }
+}
+
 /** The wait before attempt `attempt` (counted from 0). */
 export function retryDelay(attempt: number): number {
   return RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)];

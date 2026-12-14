@@ -4,6 +4,7 @@
 // the console draws: hairline edges, faint surfaces, real words in the app's
 // type, one thing at full ink. A short loop shows what the step is for.
 
+import type { Link } from "../connection/ConnectionPanel.tsx";
 import { iconPath, type IconName } from "../../ds/Icon.tsx";
 
 export const SCENE = { w: 560, h: 200 } as const;
@@ -133,7 +134,6 @@ function chip(ctx: Ctx, words: string, x: number, y: number, { level = 0.75, dot
   return w;
 }
 
-export type Link = "unset" | "connecting" | "up" | "down";
 
 /** A tile with an icon, and its name under it. */
 function node(ctx: Ctx, x: number, y: number, name: IconName, label: string) {

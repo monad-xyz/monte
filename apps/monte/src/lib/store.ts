@@ -235,9 +235,13 @@ export function botTimeMs(strategy: Strategy | undefined, timestampNs: unknown):
   return age == null ? null : now() - age;
 }
 
-/** Updates are arriving: what is on screen is current. */
+/** The stream reported a connected backend. Its strategy list may be empty. */
 export function dataLive(): boolean {
   return state.connection.state === "live";
+}
+
+export function waitingForStrategies(): boolean {
+  return dataLive() && state.strategies.size === 0;
 }
 
 /** How long a connection may hiccup before the data on screen counts as frozen. */

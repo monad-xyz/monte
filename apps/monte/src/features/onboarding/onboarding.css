@@ -88,35 +88,9 @@
 .onboarding__body { display: grid; align-content: start; gap: var(--space-4); padding-bottom: var(--space-1); color: var(--color-text-muted); font-size: var(--text-sm); line-height: 1.55; text-align: center; }
 .onboarding__body p { margin: 0; text-wrap: pretty; }
 .onboarding__body:empty { display: none; }
-/* Forms, lists and tables read from the left; only the prose is centred. */
-.onboarding__body > .onboarding__advice { text-align: left; }
 .onboarding__body b { color: var(--color-text); font-weight: var(--weight-medium); }
 .onboarding__body code { font-family: var(--font-mono); font-size: 0.92em; color: var(--color-text); }
 .onboarding__muted { color: var(--color-text-muted); font-size: var(--text-sm); }
-
-.onboarding__form { display: grid; grid-template-columns: minmax(0, 1fr) 112px auto; gap: var(--space-2); align-items: end; }
-.onboarding__form input { font-family: var(--font-mono); }
-/* Fields and the button the same height, a size down from the default fields. */
-.onboarding__form .ds-field { gap: var(--space-1); font-size: var(--text-xs); }
-.onboarding__form input { height: var(--control-height-md); padding: 0 var(--space-3); font-size: var(--text-sm); }
-@media (max-width: 520px) { .onboarding__form { grid-template-columns: 1fr; } }
-
-.onboarding__checks { display: flex; flex-wrap: wrap; justify-content: flex-start; gap: var(--space-2) var(--space-5); margin: var(--space-1) 0 0; padding: 0; list-style: none; }
-/* The checks: one centred row, each a mark and its name; a failure takes a line of its own. */
-.onboarding__check { display: inline-flex; gap: var(--space-1-5); align-items: center; color: var(--color-text-muted); font-size: var(--text-sm); }
-.onboarding__check small { display: block; margin-top: var(--space-1); font-family: var(--font-mono); font-size: var(--text-xs); color: var(--color-critical); word-break: break-word; }
-.onboarding__check-mark { flex: none; display: inline-grid; place-items: center; width: 14px; height: 14px; }
-/* Not yet: a hollow dot. Under way: a dot that breathes. */
-.onboarding__check.is-idle .onboarding__check-mark::before, .onboarding__check.is-busy .onboarding__check-mark::before { content: ""; width: 6px; height: 6px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px currentColor; }
-.onboarding__check.is-busy { color: var(--color-text-muted); }
-.onboarding__check.is-busy .onboarding__check-mark::before { background: currentColor; animation: onboarding-busy 0.9s var(--ease-out) infinite alternate; }
-.onboarding__check.is-done { color: var(--color-text); }
-.onboarding__check.is-done .onboarding__check-mark { color: var(--color-ok); }
-.onboarding__check.is-failed { flex-basis: 100%; justify-content: flex-start; align-items: flex-start; color: var(--color-text); }
-.onboarding__check.is-failed .onboarding__check-mark { color: var(--color-critical); margin-top: 3px; }
-@keyframes onboarding-busy { from { opacity: 0.35; } to { opacity: 1; } }
-
-.onboarding__error { color: var(--color-critical); font-size: var(--text-sm); }
 
 /* The card each step after the welcome keeps its content in: sections with a line between. */
 .onboarding__card { border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-surface); text-align: left; overflow: hidden; }
@@ -173,73 +147,9 @@
 .onboarding.is-leaving > * { pointer-events: none; }
 
 @media (prefers-reduced-motion: reduce) {
-  .onboarding__check.is-busy .onboarding__check-mark::before { animation: none; }
   .onboarding__cell { transition: none; }
   .onboarding__logo.is-flying, .onboarding__logo.is-landing { transition: none; }
 }
-
-/* The hosts of ~/.ssh/config: one list, a row each; a click fills the field. */
-.onboarding__hosts { display: grid; gap: var(--space-1-5); }
-.onboarding__hosts-label { color: var(--color-text-muted); font-size: var(--text-xs); }
-.onboarding__host-list {
-  display: grid;
-  border-radius: var(--radius-md);
-  box-shadow: inset 0 0 0 1px var(--color-border);
-  background: var(--color-surface-sunken);
-  overflow: hidden;
-}
-.onboarding__host {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  height: 34px;
-  padding: 0 var(--space-3);
-  border: 0;
-  border-top: 1px solid var(--color-border);
-  background: none;
-  color: var(--color-text-muted);
-  font: inherit;
-  font-size: var(--text-sm);
-  text-align: left;
-  cursor: pointer;
-  transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
-}
-.onboarding__host:first-child { border-top: 0; }
-.onboarding__host:active { background: var(--color-surface-active); }
-.onboarding__host:hover { background: var(--color-surface-active); color: var(--color-text); }
-.onboarding__host:focus-visible { outline: 2px solid var(--color-focus); outline-offset: -2px; }
-.onboarding__host.is-selected { background: var(--color-surface); color: var(--color-text); }
-.onboarding__host-alias { font-family: var(--font-mono); font-size: var(--text-xs); }
-.onboarding__host-meta { min-width: 0; margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
-.onboarding__host-tag { padding: 1px var(--space-1-5); border-radius: var(--radius-2xs); background: var(--color-surface-active); color: var(--color-text-muted); font-size: var(--text-xs); line-height: 1.5; }
-.onboarding__host-mark { flex: none; display: grid; place-items: center; width: 14px; color: var(--color-text); }
-
-/* What to do when the link does not come up. */
-.onboarding__advice { display: grid; gap: var(--space-2); padding: var(--space-3); border-radius: var(--radius-md); background: var(--color-surface); box-shadow: inset 2px 0 0 var(--color-warning); color: var(--color-text); font-size: var(--text-sm); }
-.onboarding__advice p { margin: 0; }
-.onboarding__command { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-1) var(--space-1) var(--space-1) var(--space-2-5); border-radius: var(--radius-sm); background: var(--color-bg); }
-.onboarding__command code { font-family: var(--font-mono); font-size: var(--text-xs); overflow-wrap: anywhere; }
-
-.onboarding__hosts-label { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
-.onboarding__find {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--color-text-muted);
-  font: inherit;
-  font-size: var(--text-xs);
-  cursor: pointer;
-}
-.onboarding__find:hover:not(:disabled) { color: var(--color-text); }
-.onboarding__find:disabled { cursor: default; opacity: var(--opacity-disabled); }
-.onboarding__find:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; border-radius: var(--radius-2xs); }
-.onboarding__host.is-backend .onboarding__host-tag { background: color-mix(in srgb, var(--color-ok) 18%, transparent); color: var(--color-ok); }
-.onboarding__host.is-noBackend .onboarding__host-alias,
-.onboarding__host.is-unreachable .onboarding__host-alias { color: var(--color-text-muted); }
-.onboarding__check small.onboarding__check-note { color: var(--color-text-muted); }
 
 /* The backdrop: behind everything, untouchable, gone as monte opens. */
 .onboarding__backdrop {

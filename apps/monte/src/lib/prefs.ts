@@ -67,8 +67,9 @@ export interface Prefs {
   overviewBooks: boolean;
   /** Sounds for click trading's moments: arming, disarming, an order placed or not. */
   sounds: boolean;
-  /** The introduction has been seen through (or skipped) on this install. */
+  /** Keep the existing completion flag for direct connections, including the mock. */
   introDone: boolean;
+  tunnelIntroDone: boolean;
 }
 
 export interface BookChoice {
@@ -121,6 +122,7 @@ export const DEFAULT_PREFS: Prefs = {
   overviewBooks: true,
   sounds: true,
   introDone: false,
+  tunnelIntroDone: false,
 };
 
 /** What is stored, over the defaults; not yet checked (see validPrefs). */
@@ -165,6 +167,7 @@ export function validPrefs(prefs: Prefs): Prefs {
   out.overviewBooks = out.overviewBooks !== false;
   out.sounds = out.sounds !== false;
   out.introDone = out.introDone === true;
+  out.tunnelIntroDone = out.tunnelIntroDone === true;
   const width = Number(out.railWidth);
   out.railWidth = Number.isFinite(width) ? Math.min(RAIL_WIDTH.max, Math.max(RAIL_WIDTH.min, width)) : RAIL_WIDTH.initial;
   return out;

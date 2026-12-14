@@ -18,6 +18,7 @@ import { NARROW_RAIL, openSection } from "../features/strategy/openSection.ts";
 import { VIEW_KEYS, VIEWS, sortedStrategies } from "../features/strategies/model.tsx";
 import { toggleExpanded } from "../features/books/Ladder.tsx";
 import { navigate, type Route } from "./router.ts";
+import { openConnectionSettings } from "./connection.ts";
 import { goBack, goForward } from "./history.ts";
 import { healthUnknown } from "./tabSignal.ts";
 import { canPopOut, popOut, popOutMarket } from "./popout.ts";
@@ -205,6 +206,9 @@ export function buildShortcuts(deps: ShortcutDeps): Shortcut[] {
     { id: "attention-prev", keys: "shift+n", label: "Previous strategy needing attention", group: "General", scope: "global", run: () => goToAttention(-1, deps) },
     { id: "region", keys: "F6", also: ["shift+F6"], label: "Move between top bar, page and side panel", group: "General", scope: "global", run: event => cycleRegion(event.shiftKey ? -1 : 1) },
     ...(canPopOut ? [{
+      id: "go-connection", keys: "mod+shift+,", label: "Connection settings", group: "Go to", scope: "global" as const,
+      run: openConnectionSettings, inFields: true, command: { icon: "sliders" as const },
+    }, {
       id: "window", keys: "mod+n", label: "Open this view in a new window (the focused book, on Instruments)", group: "General", scope: "global" as const,
       run: () => {
         const card = focusedSlot()?.querySelector<HTMLElement>("[data-instrument]");

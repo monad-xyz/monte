@@ -7,6 +7,7 @@
 .settings__tabs { padding: var(--space-2) var(--space-6) 0; }
 .settings__tabs .ds-tabs { border-bottom: 0; }
 .settings__rows { display: flex; flex-direction: column; border-top: 1px solid var(--color-divider); }
+.settings__rows > .connection-editor { max-width: 720px; margin: var(--space-3) var(--space-6) var(--space-5); }
 .settings__value { font-size: var(--text-md); color: var(--color-text-muted); font-variant-numeric: tabular-nums; }
 /* A tab holding settings for several pages names each page above its rows. */
 .settings__group { padding: var(--space-5) var(--space-6) var(--space-1); }

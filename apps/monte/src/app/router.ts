@@ -1,15 +1,18 @@
 // Hash routes, so the console works from any static host and inside a
 // desktop shell: #/overview, #/strategy/<id>, #/markets, #/simulations,
-// #/simulations/<case>, #/settings. What a page shows
+// #/simulations/<case>, #/settings, #/settings/connection. What a page shows
 // rides along as query parameters (#/overview?columns=risk&show=all), so a
 // link opens the same view for whoever follows it.
 
 import { useSyncExternalStore } from "react";
 
+const SETTINGS_TABS = ["general", "appearance", "keyboard", "views", "desktop", "connection"] as const;
+export type SettingsTab = typeof SETTINGS_TABS[number];
+
 export type Route =
   | { page: "overview" }
   | { page: "markets" }
-  | { page: "settings" }
+  | { page: "settings"; tab?: SettingsTab }
   | { page: "strategy"; id: string }
   /** Simulation results: every case, or one (`id`). */
   | { page: "simulations"; id?: string }
@@ -27,7 +30,10 @@ function splitHash(hash: string): { path: string; query: string } {
 export function parseRoute(hash: string): Route {
   const parts = splitHash(hash).path.split("/");
   if (parts[0] === "markets") return { page: "markets" };
-  if (parts[0] === "settings") return { page: "settings" };
+  if (parts[0] === "settings") {
+    const tab = SETTINGS_TABS.find(name => name === parts[1]);
+    return tab && tab !== "general" ? { page: "settings", tab } : { page: "settings" };
+  }
   if (parts[0] === "watch") return { page: "watch" };
   if (parts[0] === "drawer") return { page: "drawer" };
   if (parts[0] === "simulations") return parts[1] ? { page: "simulations", id: decodeURIComponent(parts.slice(1).join("/")) } : { page: "simulations" };
@@ -53,6 +59,7 @@ export function provideParams(provider: (route: Route) => URLSearchParams) {
 export function routeHref(route: Route, params: URLSearchParams | undefined = paramsNow?.(route)): string {
   const path = route.page === "strategy" ? `#/strategy/${encodeURIComponent(route.id)}`
     : route.page === "simulations" && route.id ? `#/simulations/${encodeURIComponent(route.id)}`
+    : route.page === "settings" && route.tab && route.tab !== "general" ? `#/settings/${route.tab}`
     : `#/${route.page}`;
   // Commas stay readable: they are safe in a query and lists of markets use them.
   const query = params?.toString().replace(/%2C/gi, ",");

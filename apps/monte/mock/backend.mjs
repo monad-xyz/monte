@@ -1114,7 +1114,7 @@ function refuseControl(res, cors, code, message) {
   return send(res, code, JSON_TYPE, JSON.stringify({ accepted: false, message }), cors);
 }
 
-const server = http.createServer((req, res) => {
+export const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://localhost");
   const cors = corsHeaders(req);
   if (cors === null) return send(res, 403, TEXT_TYPE, "forbidden\n");
@@ -1221,6 +1221,7 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
+  if (PORT === 0) return; // The desktop launcher reports the result of its readiness check.
   const base = `http://${HOST}:${PORT}/`;
   console.log(`Mock LiveViewer (synthetic data, ${CONTROL_TOKEN ? "controls need its token" : "read-only"}): ${base}`);
   console.log(`With every ladder open: ${base}?markets=${Array.from(markets.keys()).join(",")}&chart=demo-quoter-1&log=demo-quoter-1`);

@@ -5,6 +5,7 @@
   "type": "module",
   "description": "Operator console for live strategies",
   "scripts": {
+    "setup": "node scripts/setup.mjs",
     "dev": "vite",
     "mock": "node mock/backend.mjs",
     "build": "tsc --noEmit && vite build",
@@ -13,7 +14,7 @@
     "desktop:build": "tauri build",
     "desktop:test": "cargo test --manifest-path src-tauri/Cargo.toml",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/*.test.ts"
+    "test": "node --test tests/*.test.ts tests/*.test.mjs"
   },
   "engines": {
     "node": ">=22.18"

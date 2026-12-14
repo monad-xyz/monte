@@ -24,6 +24,14 @@ test("symbols match what they type, whatever it took to type them", () => {
   assert.equal(press("+"), "+");
 });
 
+test("the desktop connection shortcut keeps Shift on the comma key", () => {
+  const chord = { shiftKey: true, metaKey: true, code: "Comma" };
+  assert.equal(press("<", chord), "mod+shift+,");
+  assert.equal(press(",", chord), "mod+shift+,");
+  assert.equal(press(",", { code: "Comma", metaKey: true }), "mod+,");
+  assert.equal(press("<", { code: "Comma", shiftKey: true }), "<");
+});
+
 test("alt with arrows and letters is kept", () => {
   assert.equal(press("ArrowLeft", { altKey: true }), "alt+ArrowLeft");
   assert.equal(press("¬", { altKey: true, code: "KeyL" }), "alt+l");

@@ -17,7 +17,7 @@ import { toggleNotifications } from "./notifications.ts";
 import { RightPanel } from "../features/strategy/StrategyRail.tsx";
 import { navigate, useRoute, type Route } from "./router.ts";
 import { PendingWatcher, recheckControls } from "./controls.tsx";
-import { connectionActions } from "./connection.ts";
+import { connectionActions, openConnectionSettings } from "./connection.ts";
 import { setPageName, updateTabSignal } from "./tabSignal.ts";
 import { useUrlState } from "./urlState.ts";
 import { buildShortcuts } from "./shortcuts.ts";
@@ -25,7 +25,8 @@ import { NARROW_RAIL, openSection } from "../features/strategy/openSection.ts";
 import { available, cancelPending, dispatch, type Scope, type Shortcut } from "./keys.ts";
 import { SequenceHint, ShortcutSheet } from "./ShortcutSheet.tsx";
 import { initSounds } from "../lib/sounds.ts";
-import { INTRO_EVENT, introNeeded, watchConnection } from "../features/onboarding/intro.ts";
+import { desktopIntro, listenForSetup, type IntroKey } from "../features/onboarding/intro.ts";
+import { watchConnection } from "../features/connection/desktop.ts";
 
 const StrategyPage = lazy(() => import("../features/strategy/StrategyPage.tsx").then(m => ({ default: m.StrategyPage })));
 const MarketsPage = lazy(() => import("../features/markets/MarketsPage.tsx").then(m => ({ default: m.MarketsPage })));
@@ -354,17 +355,30 @@ function Console() {
     };
   }, [menuOpen, sheetOpen, shortcuts]);
 
-  // The introduction: by itself on the desktop app's first start (or with no
-  // server chosen), and from Settings. Never in the secondary windows.
-  useEffect(watchConnection, []);
+  // Secondary windows follow connection changes without opening the introduction.
   const [intro, setIntro] = useState<number | null>(null);
+  const [introKey, setIntroKey] = useState<IntroKey | null>(isDesktop ? null : "introDone");
   useEffect(() => {
-    if (route.page === "drawer" || route.page === "watch" || isSecondaryWindow) return;
-    let alive = true;
-    void introNeeded().then(step => { if (alive && step != null) setIntro(step); });
-    const reopen = (event: Event) => setIntro(typeof (event as CustomEvent).detail === "number" ? (event as CustomEvent).detail : 0);
-    window.addEventListener(INTRO_EVENT, reopen);
-    return () => { alive = false; window.removeEventListener(INTRO_EVENT, reopen); };
+    if (route.page === "drawer" || route.page === "watch" || isSecondaryWindow) return watchConnection();
+    let requested = false;
+    const stop = watchConnection(desktop => {
+      const { key, step } = desktopIntro(desktop, state.prefs);
+      setIntroKey(key);
+      const current = routeRef.current;
+      if (!requested && !(current.page === "settings" && current.tab === "connection")) setIntro(step);
+    });
+    const unsubscribe = listenForSetup(target => {
+      requested = true;
+      if (target === "connection") {
+        setMenuOpen(false);
+        setSheetOpen(false);
+        setIntro(null);
+        openConnectionSettings();
+      } else {
+        setIntro(0);
+      }
+    });
+    return () => { stop?.(); unsubscribe(); };
   }, []);
   const closeIntro = useCallback(() => setIntro(null), []);
 
@@ -410,7 +424,7 @@ function Console() {
               {route.page === "strategy" ? <StrategyPage key={route.id} id={route.id} /> : null}
               {route.page === "markets" ? <MarketsPage /> : null}
               {route.page === "simulations" ? (route.id ? <SimulationPage key={route.id} id={route.id} /> : <SimulationsPage />) : null}
-              {route.page === "settings" ? <SettingsPage onShortcuts={() => setSheetOpen(true)} /> : null}
+              {route.page === "settings" ? <SettingsPage tab={route.tab} onShortcuts={() => setSheetOpen(true)} /> : null}
             </Suspense>
           </main>
           {railId ? <RightPanel id={railId} /> : null}
@@ -422,7 +436,7 @@ function Console() {
       {menuOpen ? <CommandMenu commands={commands(toast, shortcuts, scope)} onClose={() => setMenuOpen(false)} /> : null}
       {sheetOpen ? <ShortcutSheet shortcuts={shortcuts} scope={scope} onClose={() => setSheetOpen(false)} /> : null}
       <SequenceHint shortcuts={shortcuts} scope={scope} />
-      {intro != null ? <Suspense fallback={null}><Onboarding startAt={intro} onDone={closeIntro} /></Suspense> : null}
+      {intro != null ? <Suspense fallback={null}><Onboarding startAt={intro} doneKey={introKey} onDone={closeIntro} /></Suspense> : null}
     </div>
   );
 }

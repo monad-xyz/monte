@@ -46,6 +46,8 @@
 /* The sheet: a border and rounded corners all round, inset from the window. */
 .frame {
   position: relative;
+  /* Keep sticky page headers and the side panel below the top bar's popovers. */
+  isolation: isolate;
   flex: 1;
   min-height: 0;
   display: grid;

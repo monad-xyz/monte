@@ -46,6 +46,8 @@ export function keyOf(event: KeyboardEvent): string | null {
   if (MODIFIERS.has(event.key)) return null;
   const mods: string[] = [];
   if (event.metaKey || event.ctrlKey) mods.push("mod");
+  // Match the native Connection menu accelerator even when Shift types "<".
+  if (mods.length && event.shiftKey && !event.altKey && event.code === "Comma") return "mod+shift+,";
   let key = event.key;
   // Option + a letter types a special character on a Mac: read the key itself.
   if (event.altKey && /^Key[A-Z]$/.test(event.code)) key = event.code.slice(3);

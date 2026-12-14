@@ -39,8 +39,9 @@ function readPageToken(): Promise<void> {
   }).finally(() => { reading = null; });
   return reading;
 }
-if (!controlToken) void readPageToken();
 const withControlToken: ProxyOptions["configure"] = server => {
+  // Only a running proxy needs a token. A build must never contact a backend.
+  if (!controlToken) void readPageToken();
   server.on("proxyReq", (proxyReq, req) => {
     proxyReq.removeHeader("x-control-token");
     const token = controlToken || pageToken;
