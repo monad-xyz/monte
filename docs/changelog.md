@@ -1,10 +1,10 @@
 # Changelog
 
-Daily summary of product, venue, signal, simulator, and runtime changes in **monte** since its public release on Tuesday, December 8, 2026. Dates follow Eastern Time (`UTC-5`).
+Daily summary of product, venue, signal, simulator, and runtime changes in **monte** since its public release on 2026-12-08.
 
 ---
 
-## Sunday, December 13, 2026
+## 2026-12-13
 
 ### New Venues
 - **ATLAS**: Added [market data](venues/market-data/atlas.md) (`0ms` 500-level diffs and trades) and [order entry](venues/order-entry/atlas.md) with delegated instruction keys, multi-writer nonce channels, and cursor-resumable `afterReportNo` execution-report replay ([#792](https://github.com/monad-xyz/monte/pull/792)).
@@ -27,7 +27,7 @@ Daily summary of product, venue, signal, simulator, and runtime changes in **mon
 
 ---
 
-## Saturday, December 12, 2026
+## 2026-12-12
 
 ### New Venues & Multi-Chain Support
 - **Extended**: Added [market data](venues/market-data/extended.md) (10 ms BBO merged over 100 ms full book) and [order entry](venues/order-entry/extended.md) with SNIP-12 Starknet signing, `massCancel`, and a 30 s dead-man's switch ([#769](https://github.com/monad-xyz/monte/pull/769)).
@@ -53,7 +53,7 @@ Daily summary of product, venue, signal, simulator, and runtime changes in **mon
 
 ---
 
-## Friday, December 11, 2026
+## 2026-12-11
 
 ### New Venues
 - **Travix**: Added [market data](venues/market-data/travix.md) (with FNV-1a checksums) and [order entry](venues/order-entry/travix.md) for Travix perpetuals ([#764](https://github.com/monad-xyz/monte/pull/764)).
@@ -66,7 +66,7 @@ Daily summary of product, venue, signal, simulator, and runtime changes in **mon
 
 ---
 
-## Thursday, December 10, 2026
+## 2026-12-10
 
 ### Execution & Live Paper Trading
 - **`--live-sim` mode**: Added `--live-sim` execution mode to run strategies against live NATS market data with the exchange simulator ([#721](https://github.com/monad-xyz/monte/pull/721)).
@@ -85,7 +85,7 @@ Daily summary of product, venue, signal, simulator, and runtime changes in **mon
 
 ---
 
-## Wednesday, December 9, 2026
+## 2026-12-09
 
 ### Venues, Signals & Simulation
 - **Uniswap v3 & v4 order entry**: Added on-chain CLMM order entry on Monad via `MonteClmmExecutor`, supporting single-sided LP range limits, atomic replaces, swaps, and `cancelAll` ([#692](https://github.com/monad-xyz/monte/pull/692)).
@@ -100,7 +100,7 @@ Daily summary of product, venue, signal, simulator, and runtime changes in **mon
 
 ---
 
-## Tuesday, December 8, 2026
+## 2026-12-08
 
 Public release of **monte**.
 
