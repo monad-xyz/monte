@@ -701,8 +701,13 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
     // ordering in production and another in research: the recorder's receive
     // time, for an on-chain venue too, whose recorder also archives it on each
     // row (see `replay::receive_time`). Block time is the fallback.
-    let onchain =
-        SourceExchange::from_instrument(&InstrumentId::from(instrument.as_str())).is_onchain();
+    let source_exchange = SourceExchange::from_instrument(&InstrumentId::from(instrument.as_str()));
+    let onchain = source_exchange.is_onchain();
+    let seq_gated = source_exchange.trades_lead_the_book_by_sequence();
+    let envelope_source_sequence = envelope.source.and_then(|source| source.source_sequence);
+    // Match `replay::venue_time`: a recorder writes `received_ts_ns` as
+    // `event_ts_ns` when the venue sent no timestamp (e.g. unseed snapshots).
+    let venue_ts_ns = event_ts_ns.filter(|ts| Some(*ts) != received_ts_ns);
     let timestamp_ns = received_ts_ns
         .or(normalized_ts_ns)
         .or(event_ts_ns)
@@ -758,17 +763,30 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
                 side,
                 price,
                 quantity,
-            }) => vec![MarketDataUpdate::trade_update(
-                meta.instrument.clone(),
-                TradeUpdate::new(timestamp_ns, side, price, quantity),
-            )],
+                trade_id_core_seq,
+            }) => {
+                let mut u = MarketDataUpdate::trade_update(
+                    meta.instrument.clone(),
+                    TradeUpdate::new(timestamp_ns, side, price, quantity),
+                );
+                if seq_gated {
+                    u.header.source_sequence = trade_id_core_seq.or(envelope_source_sequence);
+                    u.header.venue_timestamp_ns = venue_ts_ns;
+                }
+                vec![u]
+            }
             WireUpdate::Flat(FlatUpdate::BookSnapshot { bids, asks }) => {
-                vec![MarketDataUpdate::book_snapshot(BookSnapshot::new(
+                let mut u = MarketDataUpdate::book_snapshot(BookSnapshot::new(
                     timestamp_ns,
                     meta.instrument.clone(),
                     flat_levels(bids),
                     flat_levels(asks),
-                ))]
+                ));
+                if seq_gated {
+                    u.header.source_sequence = envelope_source_sequence;
+                    u.header.venue_timestamp_ns = venue_ts_ns;
+                }
+                vec![u]
             }
             WireUpdate::Flat(FlatUpdate::Status | FlatUpdate::RowBoundary) => Vec::new(),
             WireUpdate::Legacy(value) => {
@@ -776,7 +794,22 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
                     pending_book_updates.push(book_update_from_value(&value, timestamp_ns)?);
                     continue;
                 }
-                parse_normalized_update(&value, meta.instrument.clone(), timestamp_ns)?
+                let mut legacy = parse_normalized_update(&value, meta.instrument.clone(), timestamp_ns)?;
+                if seq_gated {
+                    let trade_seq = value
+                        .get("trade_id")
+                        .and_then(JsonValue::as_str)
+                        .and_then(crate::atlas::parse_trade_core_seq);
+                    for u in &mut legacy {
+                        if u.header.source_sequence.is_none() {
+                            u.header.source_sequence = trade_seq.or(envelope_source_sequence);
+                        }
+                        if u.header.venue_timestamp_ns.is_none() {
+                            u.header.venue_timestamp_ns = venue_ts_ns;
+                        }
+                    }
+                }
+                legacy
             }
         };
         flush_pending_book_updates(
@@ -784,6 +817,7 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
             &mut pending_book_updates,
             meta.instrument.clone(),
             timestamp_ns,
+            seq_gated.then_some((envelope_source_sequence, venue_ts_ns)),
         );
         if onchain {
             // An on-chain recorder publishes whole updates stamped with block
@@ -799,6 +833,7 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
         &mut pending_book_updates,
         meta.instrument.clone(),
         timestamp_ns,
+        seq_gated.then_some((envelope_source_sequence, venue_ts_ns)),
     );
 
     let packet = if parsed_updates.is_empty() {
@@ -825,14 +860,20 @@ fn flush_pending_book_updates(
     pending_book_updates: &mut Vec<BookUpdate>,
     instrument: InstrumentId,
     timestamp_ns: Timestamp,
+    seq_meta: Option<(Option<u64>, Option<Timestamp>)>,
 ) {
     if pending_book_updates.is_empty() {
         return;
     }
-    parsed_updates.push(MarketDataUpdate::multi_level_book_update(
+    let mut update = MarketDataUpdate::multi_level_book_update(
         instrument,
         MultiLevelBookUpdate::new(timestamp_ns, std::mem::take(pending_book_updates)),
-    ));
+    );
+    if let Some((source_sequence, venue_timestamp_ns)) = seq_meta {
+        update.header.source_sequence = source_sequence;
+        update.header.venue_timestamp_ns = venue_timestamp_ns;
+    }
+    parsed_updates.push(update);
 }
 
 fn parse_normalized_update(

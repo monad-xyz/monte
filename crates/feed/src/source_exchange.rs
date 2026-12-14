@@ -304,7 +304,8 @@ impl SourceExchange {
             | Self::Lighter
             | Self::Okx
             | Self::Qfex => true,
-            // Not measured yet for ATLAS or Based.
+            // ATLAS uses sequence-gated cleaning (`trades_lead_the_book_by_sequence`);
+            // Based is not measured yet.
             Self::AftermathPerps
             | Self::Atlas
             | Self::Based
@@ -326,5 +327,17 @@ impl SourceExchange {
             | Self::DatabentoMbo(_)
             | Self::Other(_) => false,
         }
+    }
+
+    /// Whether a public trade may be applied to the local book only when its
+    /// source sequence (and venue timestamp, when present) proves the book has
+    /// not yet reflected it.
+    ///
+    /// Used for ATLAS, where `trades` carries `core:<seq>:<idx>` in the same
+    /// sequence space as `order_book`'s `updateId` and usually leads the 50 ms
+    /// `order_book` flush (~88–90%), but trails on fills occurring within ~5–6 ms
+    /// before a flush tick (and trails real-time `bbo` updates).
+    pub fn trades_lead_the_book_by_sequence(&self) -> bool {
+        matches!(self, Self::Atlas)
     }
 }

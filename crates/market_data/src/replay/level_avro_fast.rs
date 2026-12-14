@@ -365,6 +365,7 @@ fn is_int_or_long(node: &Node) -> bool {
 enum LevelRootFieldOp {
     ReceivedTimestampNs,
     TimestampNs,
+    SourceSequence(NullableKind),
     Payload,
     Skip(SkipOp),
 }
@@ -373,6 +374,7 @@ enum LevelTradeFieldOp {
     Side(SideMap),
     Price,
     Size,
+    TradeId(NullableKind),
     TradeType(NullableKind),
     TakerOrderId(NullableKind),
     MakerOrderId(NullableKind),
@@ -421,6 +423,9 @@ impl LevelArchivePlan {
                     has_ts = true;
                     root_fields.push(LevelRootFieldOp::TimestampNs);
                 }
+                "sourceSequence" => root_fields.push(LevelRootFieldOp::SourceSequence(
+                    compile_nullable(plan, *field_node, is_int_or_long)?,
+                )),
                 "payload" => {
                     payload_node = Some(*field_node);
                     root_fields.push(LevelRootFieldOp::Payload);
@@ -456,11 +461,15 @@ impl LevelArchivePlan {
         let plan = &schema.plan;
         let mut received_timestamp_ns = 0i64;
         let mut timestamp_ns = 0i64;
+        let mut source_sequence = None;
         let mut payload = None;
         for op in &self.root_fields {
             match op {
                 LevelRootFieldOp::ReceivedTimestampNs => received_timestamp_ns = read_long(input)?,
                 LevelRootFieldOp::TimestampNs => timestamp_ns = read_long(input)?,
+                LevelRootFieldOp::SourceSequence(kind) => {
+                    source_sequence = read_nullable(*kind, input, read_long)?;
+                }
                 LevelRootFieldOp::Payload => payload = Some(self.decode_payload(plan, input)?),
                 LevelRootFieldOp::Skip(skip) => skip_op(*skip, plan, input)?,
             }
@@ -468,6 +477,7 @@ impl LevelArchivePlan {
         Ok(ArchivedRecord {
             received_timestamp_ns,
             timestamp_ns,
+            source_sequence,
             payload: payload.expect("compiled schema has payload field"),
         })
     }
@@ -514,6 +524,7 @@ impl LevelArchivePlan {
                 let mut side = ArchivedSide::Buy;
                 let mut price = 0.0;
                 let mut size = 0.0;
+                let mut trade_id_core_seq = None;
                 let mut trade_type = None;
                 let mut taker_order_id = None;
                 let mut maker_order_id = None;
@@ -531,6 +542,15 @@ impl LevelArchivePlan {
                         LevelTradeFieldOp::Side(map) => side = map.decode(input)?,
                         LevelTradeFieldOp::Price => price = read_double(input)?,
                         LevelTradeFieldOp::Size => size = read_double(input)?,
+                        LevelTradeFieldOp::TradeId(kind) => {
+                            trade_id_core_seq = read_nullable(*kind, input, |i| {
+                                Ok(
+                                    super::level_archive::ArchivedAtlasCoreSeq::from_str_inline(
+                                        read_str(i)?,
+                                    ),
+                                )
+                            })?;
+                        }
                         LevelTradeFieldOp::TradeType(kind) => {
                             trade_type = read_nullable(*kind, input, |i| {
                                 Ok(ArchivedTradeType::from_str_inline(read_str(i)?))
@@ -582,6 +602,7 @@ impl LevelArchivePlan {
                     side,
                     price,
                     size,
+                    trade_id_core_seq,
                     trade_type,
                     taker_order_id,
                     maker_order_id,
@@ -629,6 +650,11 @@ fn compile_level_trade_fields(plan: &[Node], node: usize) -> Option<Vec<LevelTra
                 has_size = true;
                 ops.push(LevelTradeFieldOp::Size);
             }
+            "tradeId" => ops.push(LevelTradeFieldOp::TradeId(compile_nullable(
+                plan,
+                *field_node,
+                |n| matches!(n, Node::String),
+            )?)),
             "tradeType" => ops.push(LevelTradeFieldOp::TradeType(compile_nullable(
                 plan,
                 *field_node,

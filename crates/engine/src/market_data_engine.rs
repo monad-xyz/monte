@@ -848,13 +848,17 @@ impl MarketDataEngine {
         };
         match update.payload {
             MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(snapshot)) => {
-                self.apply_book_snapshot(instrument, snapshot, out);
+                self.apply_book_snapshot(instrument, snapshot, Some(&update.header), out);
             }
-            MarketDataUpdatePayload::Level(LevelUpdate::BookUpdate(update)) => {
-                self.apply_book_update(instrument, update, out);
+            MarketDataUpdatePayload::Level(LevelUpdate::BookUpdate(book_update)) => {
+                self.feeds
+                    .note_book_update_header_at(instrument, Some(&update.header));
+                self.apply_book_update(instrument, book_update, out);
             }
-            MarketDataUpdatePayload::Level(LevelUpdate::MultiLevelBookUpdate(update)) => {
-                self.apply_multi_level_book_update(instrument, update, out);
+            MarketDataUpdatePayload::Level(LevelUpdate::MultiLevelBookUpdate(book_update)) => {
+                self.feeds
+                    .note_book_update_header_at(instrument, Some(&update.header));
+                self.apply_multi_level_book_update(instrument, book_update, out);
             }
             MarketDataUpdatePayload::Order(OrderUpdate::Add(AddOrderUpdate::Kuru(update))) => {
                 self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
@@ -886,29 +890,41 @@ impl MarketDataEngine {
             }
             MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::AftermathPerps(update)) => {
                 self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
-                self.apply_trade_update(instrument, update.trade_update, NO_EVIDENCE, out);
+                self.apply_trade_update(instrument, update.trade_update, None, NO_EVIDENCE, out);
             }
             MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Kuru(update)) => {
                 self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
-                self.apply_trade_update(instrument, update.trade_update, NO_EVIDENCE, out);
+                self.apply_trade_update(instrument, update.trade_update, None, NO_EVIDENCE, out);
             }
             MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Kuru2(update)) => {
                 self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
-                self.apply_trade_update(instrument, update.trade_update, NO_EVIDENCE, out);
+                self.apply_trade_update(instrument, update.trade_update, None, NO_EVIDENCE, out);
             }
             MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Perpl(update)) => {
                 self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
-                self.apply_trade_update(instrument, update.trade_update, NO_EVIDENCE, out);
+                self.apply_trade_update(instrument, update.trade_update, None, NO_EVIDENCE, out);
             }
             MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Crystal(update)) => {
                 self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
-                self.apply_trade_update(instrument, update.trade_update, NO_EVIDENCE, out);
+                self.apply_trade_update(instrument, update.trade_update, None, NO_EVIDENCE, out);
             }
-            MarketDataUpdatePayload::PublicTrade(update) => {
-                self.apply_trade_update(instrument, update.into_trade_update(), evidence, out);
+            MarketDataUpdatePayload::PublicTrade(trade) => {
+                self.apply_trade_update(
+                    instrument,
+                    trade.into_trade_update(),
+                    Some(&update.header),
+                    evidence,
+                    out,
+                );
             }
-            MarketDataUpdatePayload::AccountTrade(AccountTradeUpdate::TradeUpdate(update)) => {
-                self.apply_trade_update(instrument, update, evidence, out);
+            MarketDataUpdatePayload::AccountTrade(AccountTradeUpdate::TradeUpdate(trade)) => {
+                self.apply_trade_update(
+                    instrument,
+                    trade,
+                    Some(&update.header),
+                    evidence,
+                    out,
+                );
             }
             MarketDataUpdatePayload::OrderLifecycle(update) => match update {},
         }
@@ -947,13 +963,20 @@ impl MarketDataEngine {
             ],
             false => NO_EVIDENCE,
         };
-        self.apply_trade_update(instrument, update, evidence, &mut CycleSink::cycles(cycles));
+        self.apply_trade_update(
+            instrument,
+            update,
+            None,
+            evidence,
+            &mut CycleSink::cycles(cycles),
+        );
     }
 
     fn apply_trade_update(
         &mut self,
         instrument: FeedIndex,
         update: TradeUpdate,
+        header: Option<&crate::market_data::MarketUpdateHeader>,
         evidence: [Option<CrossingEvidence>; 2],
         out: &mut CycleSink<'_>,
     ) {
@@ -966,7 +989,9 @@ impl MarketDataEngine {
         #[cfg(feature = "profiling")]
         let mut feed_mutate_elapsed: Option<Duration> = None;
         let (book_cleaned, removals) = {
-            let clean_book = self.feeds.trades_lead_the_book_at(instrument);
+            let clean_book = self
+                .feeds
+                .should_apply_trade_impact_at(instrument, header);
             let feed = self.feeds.at_mut(instrument);
             #[cfg(feature = "profiling")]
             let mutate_start = profiling_enabled.then(Instant::now);
@@ -1062,13 +1087,14 @@ impl MarketDataEngine {
 
     pub fn on_book_snapshot(&mut self, snapshot: BookSnapshot) -> MarketDataEngineCycle {
         let instrument = self.feed_index(&snapshot.instrument);
-        self.one_cycle(|engine, out| engine.apply_book_snapshot(instrument, snapshot, out))
+        self.one_cycle(|engine, out| engine.apply_book_snapshot(instrument, snapshot, None, out))
     }
 
     fn apply_book_snapshot(
         &mut self,
         index: FeedIndex,
         snapshot: BookSnapshot,
+        header: Option<&crate::market_data::MarketUpdateHeader>,
         out: &mut CycleSink<'_>,
     ) {
         #[cfg(feature = "profiling")]
@@ -1086,12 +1112,15 @@ impl MarketDataEngine {
             .with_curves(snapshot.curves.as_deref())
             .with_max_book_depth_bps(max_book_depth_bps)
             .with_level_updates_seed(level_updates_seed(&instrument));
+        let seeded = feed.is_valid();
         self.signal_graph.apply_feed_subscriptions(&mut feed);
         #[cfg(feature = "profiling")]
         if let Some(mutate_start) = mutate_start {
             self.profile.feed_mutate.record(mutate_start.elapsed());
         }
         *self.feeds.at_mut(index) = feed;
+        self.feeds
+            .note_book_snapshot_header_at(index, seeded, header);
         #[cfg(feature = "profiling")]
         if let Some(feed_start) = feed_start {
             let elapsed = feed_start.elapsed();

@@ -1445,6 +1445,21 @@ mod tests {
         assert!(!pm.caps_book_depth());
         assert!(pm.feed_waits_for_a_snapshot());
         assert!(!pm.trades_lead_the_book());
+        assert!(!pm.trades_lead_the_book_by_sequence());
+    }
+
+    #[test]
+    fn atlas_uses_sequence_gated_trade_cleaning() {
+        for instrument in ["ATLAS.BTCUSDTP", "ATLAS.ZROUSDT"] {
+            let atlas = exchange(instrument);
+            assert_eq!(atlas, SourceExchange::Atlas);
+            assert!(!atlas.is_onchain());
+            assert!(!atlas.is_order_by_order());
+            assert!(atlas.caps_book_depth());
+            assert!(!atlas.feed_waits_for_a_snapshot());
+            assert!(!atlas.trades_lead_the_book());
+            assert!(atlas.trades_lead_the_book_by_sequence());
+        }
     }
 
     #[test]

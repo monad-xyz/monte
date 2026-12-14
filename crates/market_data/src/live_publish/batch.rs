@@ -119,6 +119,24 @@ impl LiveBatcher {
             .sequence
     }
 
+    /// Flushes the pending envelope if it already holds updates with a
+    /// different `(event_ts_ns, source_sequence)`. Used by sequence-gated
+    /// venues (ATLAS) so book, BBO, and trade frames arriving in one socket
+    /// read keep their individual venue timestamps and source sequences.
+    pub(crate) fn flush_if_metadata_differs(
+        &mut self,
+        event_ts_ns: i64,
+        source_sequence: Option<i64>,
+    ) {
+        if self.pending.as_ref().is_some_and(|pending| {
+            !pending.updates.is_empty()
+                && (pending.event_ts_ns != event_ts_ns
+                    || pending.source_sequence != source_sequence)
+        }) {
+            self.flush();
+        }
+    }
+
     /// Publishes the pending envelope, if any.
     pub(crate) fn flush(&mut self) {
         let Some(pending) = self.pending.take() else {

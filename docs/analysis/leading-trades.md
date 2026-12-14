@@ -29,6 +29,11 @@ refresh immediately from the cleaned `Feed`.
   and perpetual (see [CDC](#cdc)), and `QFEX`, where real-time `trade` prints
   arrive 167–497 ms before the next 500 ms pulsed `level2` snapshot (see
   [QFEX](../venues/market-data/qfex.md#trades-and-book-alignment)).
+- **Sequence-gated** for `ATLAS` (`trades_lead_the_book: false`,
+  `trades_lead_the_book_by_sequence: true`; see [ATLAS](#atlas)), where
+  `tradeId` (`core:<seq>:<idx>`) shares `order_book`'s `updateId` sequence
+  space, allowing the Engine to clean leading trades without double-subtracting
+  book-first or `bbo`-first fills.
 - **Leave disabled** for `COINBASE`, `EXTENDED` (see
   [Extended](../venues/market-data/extended.md#trades-and-book-alignment)),
   `GATE` (see [Gate](../venues/market-data/gate.md#trades-and-book-alignment)),
@@ -354,4 +359,37 @@ already reflects the fill ~22 ms before `last_trade_price` arrives, enabling
 local leading-trade subtraction would double-subtract resting liquidity on nearly
 every print. `SourceExchange::trades_lead_the_book` is therefore left disabled
 for `POLYMARKET`.
+
+### ATLAS
+
+ATLAS was measured on both the checked-in 5-minute `BTCUSDTP` test recording
+(2026-12-09, 620 `order_book` deltas, 1 trade) and live mainnet recordings across
+all 26 markets on `wss://ws.atlas.layerzero.network/market/ws` on 2026-12-14
+(90 s recording with 10,976 `order_book` deltas and 7 live trades, plus 20 s
+side-by-side `bbo` vs. `order_book` recordings on `BTCUSDT-PERP`).
+
+- **`order_book` `interval: "0ms"` is 50 ms-conflated:** `0ms`, `50ms`, and
+  omitted `interval` emit byte-for-byte identical frames on a fixed per-market
+  50 ms wall-clock phase (median `recv_wall - vts` = 80.9–81.5 ms).
+- **`bbo` is event-driven:** `bbo` publishes real-time top-of-book updates with
+  the same publish latency as `order_book` (median `recv_wall - T` = 81.6 ms),
+  arriving up to ~48 ms before the next 50 ms `order_book` flush.
+- **`trades` publish per fill with ~5–6 ms higher latency:** median
+  `recv_wall - vts` = 86.8 ms. Against 50 ms `order_book` alone, 7 of 8 observed
+  trades (test recording + live) arrived 2.1–26.1 ms before the next 50 ms book
+  flush, while 1 of 8 (`BTCUSDT-PERP` `core:724044047:0`, 5 ms before the `...008`
+  flush) arrived 3.76 ms *after* `order_book` `updateId=724044053` had already
+  reduced the ask level by the exact trade size.
+- **Shared sequence space:** `tradeId` has the format `core:<core_seq>:<fill_idx>`,
+  where `<core_seq>` lies in the same monotonic sequence space as `order_book`'s
+  `updateId` (`724044047 <= 724044053` on the book-first trade;
+  `prev_update_id < core_seq <= next_update_id` on every trade-first trade).
+
+Accordingly, `SourceExchange::trades_lead_the_book` stays `false`, and
+`SourceExchange::trades_lead_the_book_by_sequence` is `true`: the Engine applies
+an ATLAS trade locally only when `trade.source_sequence > book.source_sequence`
+and `trade.venue_timestamp_ns > book.venue_timestamp_ns` (which cleans stale
+50 ms books in pre-`bbo` archives or during `bbo` gaps, while never
+double-subtracting book-first or `bbo`-first fills).
+
 

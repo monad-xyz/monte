@@ -128,7 +128,7 @@ fn a_recording_carries_the_definition_and_drops_a_gapped_delta() {
         ),
         frame("trades", "t1", 2, false, json!([trade("core:1:2")])),
     ];
-    let socket = runtime.block_on(scripted_socket(2, messages));
+    let socket = runtime.block_on(scripted_socket(3, messages));
     with_recorder_env(
         &runtime,
         "atlas_definition",
@@ -149,14 +149,14 @@ fn a_recording_carries_the_definition_and_drops_a_gapped_delta() {
             assert_eq!(definition.market_id, 4294967297);
             assert_eq!(
                 segment_rows(&files[0]),
-                3,
-                "the snapshot, one delta, one trade"
+                4,
+                "the snapshot, one delta, unseed snapshot on gap, and one trade"
             );
 
             let packets = replay_recent(&root.join("market_data"), "ATLAS.BTCUSDTP").unwrap();
             let updates: usize = packets.iter().map(|packet| packet.updates().len()).sum();
-            // The snapshot, the delta (both its levels), and the trade.
-            assert_eq!(updates, 3, "{packets:?}");
+            // The snapshot, the delta, the empty unseed snapshot, and the trade.
+            assert_eq!(updates, 4, "{packets:?}");
         },
     );
 }
@@ -226,7 +226,7 @@ fn missing_prev_update_id_resubscribes_and_ignores_matching_stream_closed() {
         // Matching stream.closed for intentionally dropped b1 must be ignored.
         json!({"jsonrpc": "2.0", "method": "stream.closed", "params": {"subscriptionId": "b1"}}),
     ];
-    let socket = runtime.block_on(scripted_socket(2, messages));
+    let socket = runtime.block_on(scripted_socket(3, messages));
     with_recorder_env(
         &runtime,
         "atlas_missing_prev",
@@ -246,8 +246,8 @@ fn missing_prev_update_id_resubscribes_and_ignores_matching_stream_closed() {
             );
             let files = segment_files(&root.join("market_data/atlas/perp/events/BTCUSDTP"));
             assert_eq!(files.len(), 1, "{files:?}");
-            // Only the initial snapshot was archived; both post-gap deltas were dropped.
-            assert_eq!(segment_rows(&files[0]), 1);
+            // Initial snapshot + empty unseed snapshot on gap; both post-gap deltas were dropped.
+            assert_eq!(segment_rows(&files[0]), 2);
         },
     );
 }
@@ -367,3 +367,397 @@ fn handle_text_routes_fallback_frames_and_rejects_malformed_or_mismatched_stream
         assert_eq!(segment_rows(&files[0]), 3, "snapshot, delta, and trade");
     });
 }
+
+#[test]
+fn parse_trade_core_seq_extracts_core_sequence() {
+    assert_eq!(parse_trade_core_seq("core:724044047:0"), Some(724044047));
+    assert_eq!(parse_trade_core_seq("core:558607545:3"), Some(558607545));
+    assert_eq!(parse_trade_core_seq("core:0:0"), Some(0));
+    assert_eq!(parse_trade_core_seq("core:724044047"), None);
+    assert_eq!(parse_trade_core_seq("98765"), None);
+    assert_eq!(parse_trade_core_seq("core:abc:0"), None);
+    assert_eq!(parse_trade_core_seq("null"), None);
+}
+
+/// Real-time `bbo` updates arbitrate over 50 ms `order_book` frames, including
+/// multiple `bbo` updates within the same millisecond and clearing swept touch
+/// levels; the next 50 ms `order_book` flush reconciles cleanly; and a `bbo`
+/// gap falls back to `order_book` without unseeding.
+#[test]
+fn bbo_arbitrates_over_order_book_and_reconciles_on_50ms_flush() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    with_recorder_env(&runtime, "atlas_bbo_arbitration", &[4294967297], &[], |root| {
+        let config = runtime.block_on(Config::from_env()).unwrap();
+        let schema = Box::leak(Box::new(
+            Schema::parse_str(include_str!("../schemas/atlas_market_event.avsc")).unwrap(),
+        ));
+        let mut app = App::from_config(config, schema).unwrap();
+        app.subscriptions.insert(
+            "b1".to_owned(),
+            Subscription {
+                market_id: 4294967297,
+                stream: Stream::OrderBook,
+                seq: None,
+            },
+        );
+        app.subscriptions.insert(
+            "q1".to_owned(),
+            Subscription {
+                market_id: 4294967297,
+                stream: Stream::Bbo,
+                seq: None,
+            },
+        );
+        let t0_ns = now_ms * 1_000_000;
+
+        // 1. Initial 50 ms order_book snapshot at now_ms.
+        let snap = format!(
+            r#"{{"jsonrpc":"2.0","method":"stream.order_book","params":{{"subscriptionId":"b1","seq":1,"snapshot":true,"data":{{"updateId":"100","timestamp":{now_ms},"bids":[["70200","1.0"],["70190","2.0"]],"asks":[["70210","0.5"],["70220","3.0"]]}}}}}}"#
+        );
+        assert!(app.handle_text(&snap, t0_ns).unwrap().is_none());
+
+        // 2. Two real-time bbo updates within the SAME millisecond (now_ms + 12):
+        //    first reduces best ask size; second sweeps 70210 away and lifts ask to 70220.
+        let bbo1 = format!(
+            r#"{{"jsonrpc":"2.0","method":"stream.bbo","params":{{"subscriptionId":"q1","seq":1,"snapshot":false,"data":{{"b":"70200","B":"1.0","a":"70210","A":"0.2","T":{}}}}}}}"#,
+            now_ms + 12
+        );
+        let bbo2 = format!(
+            r#"{{"jsonrpc":"2.0","method":"stream.bbo","params":{{"subscriptionId":"q1","seq":2,"snapshot":false,"data":{{"b":"70200","B":"1.0","a":"70220","A":"2.5","T":{}}}}}}}"#,
+            now_ms + 12
+        );
+        assert!(app.handle_text(&bbo1, t0_ns + 12_000_000).unwrap().is_none());
+        assert!(app.handle_text(&bbo2, t0_ns + 12_500_000).unwrap().is_none());
+
+        // 3. Next 50 ms order_book flush at now_ms + 50 confirms the sweep and adds deeper bid.
+        let delta = format!(
+            r#"{{"jsonrpc":"2.0","method":"stream.order_book","params":{{"subscriptionId":"b1","seq":2,"snapshot":false,"data":{{"updateId":"140","prevUpdateId":"100","timestamp":{},"bids":[["70180","4.0"]],"asks":[["70210","0"],["70220","2.5"]]}}}}}}"#,
+            now_ms + 50
+        );
+        assert!(app.handle_text(&delta, t0_ns + 50_000_000).unwrap().is_none());
+
+        // 4. Lost bbo frame (seq jumps 2 -> 4): drops bbo and falls back to order_book without unseeding.
+        let bbo_gap = format!(
+            r#"{{"jsonrpc":"2.0","method":"stream.bbo","params":{{"subscriptionId":"q1","seq":4,"snapshot":false,"data":{{"b":"70200","B":"1.0","a":"70220","A":"2.5","T":{}}}}}}}"#,
+            now_ms + 60
+        );
+        let lost = app.handle_text(&bbo_gap, t0_ns + 60_000_000).unwrap();
+        assert_eq!(lost, Some(("q1".to_owned(), 4294967297, Stream::Bbo)));
+
+        app.flush_live().unwrap();
+        app.close_writers().unwrap();
+
+        // Replay through MarketDataEngine and check the book at each step.
+        let packets = replay_recent(&root.join("market_data"), "ATLAS.BTCUSDTP").unwrap();
+        let instrument = monte_core::InstrumentId::from("ATLAS.BTCUSDTP");
+        let mut engine = monte_engine::MarketDataEngine::from_signal_configs(
+            &[],
+            vec![instrument.clone()],
+            &monte_signals::SignalRegistry::new(),
+        )
+        .unwrap();
+
+        // Packet 0: snapshot -> ask 70210 @ 0.5
+        for u in packets[0].updates().iter().cloned() {
+            engine.on_update(u);
+        }
+        assert_eq!(engine.feeds[&instrument].sell_book().quantity_at(70210.0), 0.5);
+
+        // Packet 1: bbo1 (same ms) -> ask 70210 reduced to 0.2
+        for u in packets[1].updates().iter().cloned() {
+            engine.on_update(u);
+        }
+        assert_eq!(engine.feeds[&instrument].sell_book().quantity_at(70210.0), 0.2);
+
+        // Packet 2: bbo2 (same ms!) -> ask 70210 cleared, best ask now 70220 @ 2.5
+        for u in packets[2].updates().iter().cloned() {
+            engine.on_update(u);
+        }
+        assert_eq!(engine.feeds[&instrument].sell_book().quantity_at(70210.0), 0.0);
+        assert_eq!(engine.feeds[&instrument].sell_book().quantity_at(70220.0), 2.5);
+
+        // Remaining packets: 50 ms flush adds 70180 @ 4.0 and book stays valid after bbo gap.
+        for packet in &packets[3..] {
+            for u in packet.updates().iter().cloned() {
+                engine.on_update(u);
+            }
+        }
+        assert!(engine.feeds[&instrument].is_valid());
+        assert_eq!(engine.feeds[&instrument].buy_book().quantity_at(70180.0), 4.0);
+        assert_eq!(engine.feeds[&instrument].sell_book().quantity_at(70220.0), 2.5);
+    });
+}
+
+/// Sequence-gated trade cleaning on ATLAS:
+/// - A leading trade (`core_seq > book.updateId` and `trade_ts > book_ts`)
+///   cleans the stale 50 ms book immediately.
+/// - A book-first trade (`core_seq <= book.updateId`) is NOT double-subtracted.
+/// - A trade arriving after a real-time `bbo` update (`bbo_ts >= trade_ts`)
+///   is NOT double-subtracted even though `bbo` has no `updateId`.
+#[test]
+fn sequence_gated_trade_cleaning_cleans_leading_and_skips_book_first_and_bbo_first() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    with_recorder_env(&runtime, "atlas_seq_gated_trades", &[4294967297], &[], |root| {
+        let config = runtime.block_on(Config::from_env()).unwrap();
+        let schema = Box::leak(Box::new(
+            Schema::parse_str(include_str!("../schemas/atlas_market_event.avsc")).unwrap(),
+        ));
+        let mut app = App::from_config(config, schema).unwrap();
+        app.subscriptions.insert(
+            "b1".to_owned(),
+            Subscription {
+                market_id: 4294967297,
+                stream: Stream::OrderBook,
+                seq: None,
+            },
+        );
+        app.subscriptions.insert(
+            "t1".to_owned(),
+            Subscription {
+                market_id: 4294967297,
+                stream: Stream::Trades,
+                seq: None,
+            },
+        );
+        app.subscriptions.insert(
+            "q1".to_owned(),
+            Subscription {
+                market_id: 4294967297,
+                stream: Stream::Bbo,
+                seq: None,
+            },
+        );
+        let t0_ns = now_ms * 1_000_000;
+
+        // 1. Book snapshot at uid=100, ts=now_ms: ask 70300 @ 1.0, bid 70200 @ 2.0.
+        let snap = format!(
+            r#"{{"jsonrpc":"2.0","method":"stream.order_book","params":{{"subscriptionId":"b1","seq":1,"snapshot":true,"data":{{"updateId":"100","timestamp":{now_ms},"bids":[["70200","2.0"]],"asks":[["70300","1.0"]]}}}}}}"#
+        );
+        app.handle_text(&snap, t0_ns + 80_000_000).unwrap();
+
+        // 2. Leading trade: core:105:0 at now_ms+20 (uid 105 > 100, ts > now_ms) -> should subtract 0.3 from ask 70300 -> 0.7.
+        let tr_lead = format!(
+            r#"{{"jsonrpc":"2.0","method":"stream.trades","params":{{"subscriptionId":"t1","seq":1,"snapshot":false,"data":[{{"price":"70300","size":"0.3","side":"buy","timestamp":{},"tradeId":"core:105:0"}}]}}}}"#,
+            now_ms + 20
+        );
+        app.handle_text(&tr_lead, t0_ns + 105_000_000).unwrap();
+
+        // 3. 50 ms book flush at uid=120, ts=now_ms+50 ALREADY reflects both trade 105 (-0.3) and trade 118 (-0.2) -> ask 70300 @ 0.5.
+        let flush = format!(
+            r#"{{"jsonrpc":"2.0","method":"stream.order_book","params":{{"subscriptionId":"b1","seq":2,"snapshot":false,"data":{{"updateId":"120","prevUpdateId":"100","timestamp":{},"bids":[],"asks":[["70300","0.5"]]}}}}}}"#,
+            now_ms + 50
+        );
+        app.handle_text(&flush, t0_ns + 130_000_000).unwrap();
+
+        // 4. Book-first trade: core:118:0 at now_ms+47 arrives AFTER uid=120 -> must NOT double-subtract!
+        let tr_late = format!(
+            r#"{{"jsonrpc":"2.0","method":"stream.trades","params":{{"subscriptionId":"t1","seq":2,"snapshot":false,"data":[{{"price":"70300","size":"0.2","side":"buy","timestamp":{},"tradeId":"core:118:0"}}]}}}}"#,
+            now_ms + 47
+        );
+        app.handle_text(&tr_late, t0_ns + 134_000_000).unwrap();
+
+        // 5. Real-time bbo at now_ms+70 ALREADY reflects a sell of 0.4 against bid 70200 (2.0 -> 1.6).
+        let bbo = format!(
+            r#"{{"jsonrpc":"2.0","method":"stream.bbo","params":{{"subscriptionId":"q1","seq":1,"snapshot":false,"data":{{"b":"70200","B":"1.6","a":"70300","A":"0.5","T":{}}}}}}}"#,
+            now_ms + 70
+        );
+        app.handle_text(&bbo, t0_ns + 151_000_000).unwrap();
+
+        // 6. Trade core:130:0 at now_ms+70 arrives 5 ms after bbo (uid 130 > 120, but trade_ts <= bbo_ts) -> must NOT double-subtract!
+        let tr_after_bbo = format!(
+            r#"{{"jsonrpc":"2.0","method":"stream.trades","params":{{"subscriptionId":"t1","seq":3,"snapshot":false,"data":[{{"price":"70200","size":"0.4","side":"sell","timestamp":{},"tradeId":"core:130:0"}}]}}}}"#,
+            now_ms + 70
+        );
+        app.handle_text(&tr_after_bbo, t0_ns + 156_000_000).unwrap();
+
+        app.flush_live().unwrap();
+        app.close_writers().unwrap();
+
+        let packets = replay_recent(&root.join("market_data"), "ATLAS.BTCUSDTP").unwrap();
+        assert_eq!(packets.len(), 6, "{packets:?}");
+        let instrument = monte_core::InstrumentId::from("ATLAS.BTCUSDTP");
+        let mut engine = monte_engine::MarketDataEngine::from_signal_configs(
+            &[],
+            vec![instrument.clone()],
+            &monte_signals::SignalRegistry::new(),
+        )
+        .unwrap();
+
+        // After snapshot: ask 70300 = 1.0
+        for u in packets[0].updates().iter().cloned() {
+            engine.on_update(u);
+        }
+        assert!((engine.feeds[&instrument].sell_book().quantity_at(70300.0) - 1.0).abs() < 1e-9);
+
+        // After leading trade (105 > 100): ask 70300 cleaned to 0.7
+        for u in packets[1].updates().iter().cloned() {
+            engine.on_update(u);
+        }
+        assert!((engine.feeds[&instrument].sell_book().quantity_at(70300.0) - 0.7).abs() < 1e-9);
+
+        // After 50 ms flush (uid=120): ask 70300 = 0.5
+        for u in packets[2].updates().iter().cloned() {
+            engine.on_update(u);
+        }
+        assert!((engine.feeds[&instrument].sell_book().quantity_at(70300.0) - 0.5).abs() < 1e-9);
+
+        // After book-first trade (118 <= 120): ask 70300 STILL 0.5 (not 0.3!)
+        for u in packets[3].updates().iter().cloned() {
+            engine.on_update(u);
+        }
+        assert!((engine.feeds[&instrument].sell_book().quantity_at(70300.0) - 0.5).abs() < 1e-9);
+
+        // After real-time bbo (T=now_ms+70): bid 70200 = 1.6
+        for u in packets[4].updates().iter().cloned() {
+            engine.on_update(u);
+        }
+        assert!((engine.feeds[&instrument].buy_book().quantity_at(70200.0) - 1.6).abs() < 1e-9);
+
+        // After trade arriving behind bbo (ts=now_ms+70 <= bbo_ts): bid 70200 STILL 1.6 (not 1.2!)
+        for u in packets[5].updates().iter().cloned() {
+            engine.on_update(u);
+        }
+        assert!((engine.feeds[&instrument].buy_book().quantity_at(70200.0) - 1.6).abs() < 1e-9);
+    });
+}
+
+/// Edge cases:
+/// - `bbo` arriving before `order_book` snapshot seeds depth 1, and a slightly
+///   older `order_book` snapshot preserves `bbo`'s fresher top-of-book and
+///   fresher venue timestamp.
+/// - `order_book` gap while `bbo` stays synced does NOT unseed the book; a
+///   subsequent `bbo` gap then emits the empty unseed snapshot.
+/// - `parse_bbo_side` ignores missing/empty/zero sides, `stream.bbo` routes
+///   via `WsRoute` fallback, and `LiveBatcher` flushes between events with
+///   distinct `(event_ts_ns, source_sequence)` in the same socket read.
+#[test]
+fn bbo_edge_cases_gap_fallback_and_same_read_live_batcher_isolation() {
+    assert!(parse_bbo_side(None, Some("1.0")).unwrap().is_empty());
+    assert!(parse_bbo_side(Some(""), Some("1.0")).unwrap().is_empty());
+    assert!(parse_bbo_side(Some("70000"), Some("0")).unwrap().is_empty());
+    assert_eq!(
+        parse_bbo_side(Some("70000"), Some("1.5")).unwrap(),
+        vec![Level {
+            price: 70_000.0,
+            size: 1.5
+        }]
+    );
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    with_recorder_env(&runtime, "atlas_bbo_edges", &[4294967297], &[], |root| {
+        let config = runtime.block_on(Config::from_env()).unwrap();
+        let schema = Box::leak(Box::new(
+            Schema::parse_str(include_str!("../schemas/atlas_market_event.avsc")).unwrap(),
+        ));
+        let mut app = App::from_config(config, schema).unwrap();
+        app.subscriptions.insert(
+            "b1".to_owned(),
+            Subscription {
+                market_id: 4294967297,
+                stream: Stream::OrderBook,
+                seq: None,
+            },
+        );
+        app.subscriptions.insert(
+            "q1".to_owned(),
+            Subscription {
+                market_id: 4294967297,
+                stream: Stream::Bbo,
+                seq: None,
+            },
+        );
+        app.subscriptions.insert(
+            "t1".to_owned(),
+            Subscription {
+                market_id: 4294967297,
+                stream: Stream::Trades,
+                seq: None,
+            },
+        );
+        let t0_ns = now_ms * 1_000_000;
+
+        // 1. bbo arrives BEFORE order_book snapshot, via WsRoute fallback (reordered keys), at T = now_ms + 25.
+        let bbo_first = format!(
+            r#"{{"params":{{"subscriptionId":"q1","seq":"1","snapshot":true,"data":{{"b":"70205","B":"1.5","a":"70215","A":"0.8","T":{}}}}},"method":"stream.bbo","jsonrpc":"2.0"}}"#,
+            now_ms + 25
+        );
+        assert!(app.handle_text(&bbo_first, t0_ns + 100_000_000).unwrap().is_none());
+
+        // 2. Older order_book snapshot (T = now_ms, uid=100) arrives in the SAME socket read (same received_ns!).
+        //    LiveBatcher must flush before adding so bbo and order_book get separate sequences/envelopes.
+        let book_snap = format!(
+            r#"{{"jsonrpc":"2.0","method":"stream.order_book","params":{{"subscriptionId":"b1","seq":1,"snapshot":true,"data":{{"updateId":"100","timestamp":{now_ms},"bids":[["70200","1.0"],["70190","2.0"]],"asks":[["70210","0.5"],["70220","3.0"]]}}}}}}"#
+        );
+        assert!(app.handle_text(&book_snap, t0_ns + 100_000_000).unwrap().is_none());
+        assert_eq!(
+            app.markets[&4294967297].live.sequences_taken(),
+            2,
+            "distinct metadata in same read must open separate live envelopes"
+        );
+
+        // 3. order_book gaps while bbo is still synced -> removes deeper levels, keeps bbo live (no unseed).
+        let book_gap = format!(
+            r#"{{"jsonrpc":"2.0","method":"stream.order_book","params":{{"subscriptionId":"b1","seq":3,"snapshot":false,"data":{{"updateId":"150","prevUpdateId":"140","timestamp":{},"bids":[],"asks":[]}}}}}}"#,
+            now_ms + 50
+        );
+        assert_eq!(
+            app.handle_text(&book_gap, t0_ns + 150_000_000).unwrap(),
+            Some(("b1".to_owned(), 4294967297, Stream::OrderBook))
+        );
+
+        // 4. bbo also gaps -> now neither depth is synced, emitting an empty unseed Snapshot.
+        let bbo_gap = format!(
+            r#"{{"jsonrpc":"2.0","method":"stream.bbo","params":{{"subscriptionId":"q1","seq":3,"snapshot":false,"data":{{"b":"70205","B":"1.5","a":"70215","A":"0.8","T":{}}}}}}}"#,
+            now_ms + 60
+        );
+        assert_eq!(
+            app.handle_text(&bbo_gap, t0_ns + 160_000_000).unwrap(),
+            Some(("q1".to_owned(), 4294967297, Stream::Bbo))
+        );
+
+        app.flush_live().unwrap();
+        app.close_writers().unwrap();
+
+        let packets = replay_recent(&root.join("market_data"), "ATLAS.BTCUSDTP").unwrap();
+        let instrument = monte_core::InstrumentId::from("ATLAS.BTCUSDTP");
+        let mut engine = monte_engine::MarketDataEngine::from_signal_configs(
+            &[],
+            vec![instrument.clone()],
+            &monte_signals::SignalRegistry::new(),
+        )
+        .unwrap();
+
+        // Packet 0 holds bbo_first + book_snap (same received_ns): merged snapshot keeps bbo's fresher
+        // touch (70205 / 70215) AND stamps venue_timestamp_ns with max(book_ts, bbo_ts) = now_ms + 25.
+        let snap_update = packets[0].updates().last().unwrap();
+        assert_eq!(
+            snap_update.header.venue_timestamp_ns,
+            Some(((now_ms + 25) * 1_000_000) as u64)
+        );
+        for u in packets[0].updates().iter().cloned() {
+            engine.on_update(u);
+        }
+        assert!(engine.feeds[&instrument].is_valid());
+        assert_eq!(engine.feeds[&instrument].buy_book().quantity_at(70205.0), 1.5);
+        assert_eq!(engine.feeds[&instrument].sell_book().quantity_at(70215.0), 0.8);
+
+        // Packet 1 (order_book gap): deeper levels removed, bbo still valid.
+        for u in packets[1].updates().iter().cloned() {
+            engine.on_update(u);
+        }
+        assert!(engine.feeds[&instrument].is_valid());
+        assert_eq!(engine.feeds[&instrument].buy_book().quantity_at(70190.0), 0.0);
+        assert_eq!(engine.feeds[&instrument].buy_book().quantity_at(70205.0), 1.5);
+
+        // Packet 2 (bbo gap): empty Snapshot unseeds the feed.
+        for u in packets[2].updates().iter().cloned() {
+            engine.on_update(u);
+        }
+        assert!(!engine.feeds[&instrument].is_valid());
+    });
+}
+
+

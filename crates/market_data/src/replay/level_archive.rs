@@ -207,6 +207,9 @@ pub(crate) struct LevelEvent {
     pub(crate) timestamp_ns: i64,
     /// See [`super::venue_time`].
     pub(crate) venue_timestamp_ns: Option<i64>,
+    /// Venue-supplied monotonic sequence (e.g. ATLAS `updateId` on books and
+    /// `core:<seq>:<idx>` on trades), propagated onto `MarketUpdateHeader`.
+    pub(crate) source_sequence: Option<u64>,
     pub(crate) kind: LevelEventKind,
 }
 
@@ -253,8 +256,18 @@ impl LevelEvent {
         let timestamp =
             Timestamp::try_from(self.timestamp_ns).context("market-data timestamp is negative")?;
         let venue_timestamp_ns = self.venue_timestamp_ns;
+        let source_sequence = self.source_sequence;
         let mut updates = self.updates(timestamp, instrument)?;
         super::mark_venue_time(&mut updates, venue_timestamp_ns);
+        if let Some(source_sequence) = source_sequence
+            && updates
+                .first()
+                .is_some_and(|u| u.header.source_exchange.trades_lead_the_book_by_sequence())
+        {
+            for update in &mut updates {
+                update.header.source_sequence = Some(source_sequence);
+            }
+        }
         Ok(updates)
     }
 
@@ -345,6 +358,8 @@ pub(super) struct ArchivedRecord {
     pub(super) received_timestamp_ns: i64,
     /// The venue's time for the event; see [`super::venue_time`].
     pub(super) timestamp_ns: i64,
+    #[serde(default)]
+    pub(super) source_sequence: Option<i64>,
     pub(super) payload: ArchivedPayload,
 }
 
@@ -362,6 +377,8 @@ pub(super) enum ArchivedPayload {
         side: ArchivedSide,
         price: f64,
         size: f64,
+        #[serde(rename = "tradeId", default)]
+        trade_id_core_seq: Option<ArchivedAtlasCoreSeq>,
         /// The venue's own trade type, which only
         /// [`LevelArchive::book_trade_type`] gives a meaning.
         #[serde(rename = "tradeType", default)]
@@ -389,6 +406,35 @@ pub(super) enum ArchivedPayload {
         #[serde(rename = "bidOrderId", default)]
         bid_order_id: Option<i64>,
     },
+}
+
+/// An ATLAS `tradeId` (`core:<seq>:<idx>`), parsed inline without allocating a
+/// `String`. Non-matching trade IDs from other venues return `None` after a
+/// prefix check.
+#[derive(Clone, Copy)]
+pub(super) struct ArchivedAtlasCoreSeq(pub(super) Option<u64>);
+
+impl ArchivedAtlasCoreSeq {
+    #[inline]
+    pub(super) fn from_str_inline(value: &str) -> Self {
+        Self(crate::atlas::parse_trade_core_seq(value))
+    }
+}
+
+impl<'de> Deserialize<'de> for ArchivedAtlasCoreSeq {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CoreSeqVisitor;
+        impl serde::de::Visitor<'_> for CoreSeqVisitor {
+            type Value = ArchivedAtlasCoreSeq;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an archived tradeId string")
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(ArchivedAtlasCoreSeq::from_str_inline(value))
+            }
+        }
+        deserializer.deserialize_str(CoreSeqVisitor)
+    }
 }
 
 /// How much of an archived `tradeType` is held inline. Every value a venue
@@ -522,9 +568,19 @@ fn read_events(
         if timestamp_ns < start_ns || timestamp_ns >= end_ns {
             continue;
         }
+        let source_sequence = record
+            .source_sequence
+            .and_then(|seq| u64::try_from(seq).ok())
+            .or_else(|| match &record.payload {
+                ArchivedPayload::Trade {
+                    trade_id_core_seq, ..
+                } => trade_id_core_seq.and_then(|seq| seq.0),
+                _ => None,
+            });
         events.push(LevelEvent {
             timestamp_ns,
             venue_timestamp_ns: super::venue_time(record.timestamp_ns, timestamp_ns),
+            source_sequence,
             kind: event_kind(archive, &record.payload),
         });
     }
@@ -550,6 +606,7 @@ fn event_kind(archive: &LevelArchive, payload: &ArchivedPayload) -> LevelEventKi
             side,
             price,
             size,
+            trade_id_core_seq: _,
             trade_type,
             taker_order_id,
             maker_order_id,

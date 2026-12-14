@@ -8,6 +8,7 @@ fn updates(kind: LevelEventKind) -> Vec<MarketDataUpdate> {
     LevelEvent {
         timestamp_ns: 1,
         venue_timestamp_ns: None,
+        source_sequence: None,
         kind,
     }
     .into_updates(InstrumentId::from("TEST.MONUSD"))
@@ -109,6 +110,7 @@ fn empty_archived_trade(side: ArchivedSide, trade_type: Option<ArchivedTradeType
         side,
         price: 101.0,
         size: 3.0,
+        trade_id_core_seq: None,
         trade_type,
         taker_order_id: None,
         maker_order_id: None,
@@ -240,6 +242,7 @@ fn updates_carry_the_venue_time_of_their_row() {
     let updates = LevelEvent {
         timestamp_ns: 10,
         venue_timestamp_ns: Some(7),
+        source_sequence: None,
         kind: LevelEventKind::L2Update {
             changes: vec![LevelChange {
                 side: Side::Buy,
@@ -270,6 +273,7 @@ fn archived_coinbase_and_lighter_trade_metadata_decode_into_venue_variants() {
         side: ArchivedSide::Buy,
         price: 0.04,
         size: 100.0,
+        trade_id_core_seq: None,
         trade_type: None,
         taker_order_id: Some(ArchivedUuidU128::from_str_inline(
             "550e8400-e29b-41d4-a716-446655440000",
@@ -291,6 +295,7 @@ fn archived_coinbase_and_lighter_trade_metadata_decode_into_venue_variants() {
     let cb_updates = LevelEvent {
         timestamp_ns: 10,
         venue_timestamp_ns: None,
+        source_sequence: None,
         kind: cb_kind,
     }
     .into_updates(InstrumentId::from("COINBASE.MONUSD"))
@@ -317,6 +322,7 @@ fn archived_coinbase_and_lighter_trade_metadata_decode_into_venue_variants() {
         side: ArchivedSide::Sell,
         price: 0.04,
         size: 50.0,
+        trade_id_core_seq: None,
         trade_type: None,
         taker_order_id: None,
         maker_order_id: None,
@@ -334,6 +340,7 @@ fn archived_coinbase_and_lighter_trade_metadata_decode_into_venue_variants() {
     let lt_updates = LevelEvent {
         timestamp_ns: 20,
         venue_timestamp_ns: None,
+        source_sequence: None,
         kind: lt_kind,
     }
     .into_updates(InstrumentId::from("LIGHTER.MONUSDCP"))
@@ -363,6 +370,7 @@ fn archived_bybit_and_okx_trade_metadata_decode_into_venue_variants() {
         side: ArchivedSide::Buy,
         price: 0.04,
         size: 120.0,
+        trade_id_core_seq: None,
         trade_type: None,
         taker_order_id: None,
         maker_order_id: None,
@@ -380,6 +388,7 @@ fn archived_bybit_and_okx_trade_metadata_decode_into_venue_variants() {
     let bybit_updates = LevelEvent {
         timestamp_ns: 30,
         venue_timestamp_ns: None,
+        source_sequence: None,
         kind: bybit_kind,
     }
     .into_updates(InstrumentId::from("BYBIT.MONUSDTP"))
@@ -399,6 +408,7 @@ fn archived_bybit_and_okx_trade_metadata_decode_into_venue_variants() {
         side: ArchivedSide::Sell,
         price: 0.04,
         size: 80.0,
+        trade_id_core_seq: None,
         trade_type: None,
         taker_order_id: None,
         maker_order_id: None,
@@ -416,6 +426,7 @@ fn archived_bybit_and_okx_trade_metadata_decode_into_venue_variants() {
     let okx_updates = LevelEvent {
         timestamp_ns: 40,
         venue_timestamp_ns: None,
+        source_sequence: None,
         kind: okx_kind,
     }
     .into_updates(InstrumentId::from("OKX.MONUSDTP"))
@@ -427,4 +438,158 @@ fn archived_bybit_and_okx_trade_metadata_decode_into_venue_variants() {
         }
         other => panic!("expected OKX public trade, got {other:?}"),
     }
+}
+
+#[test]
+fn atlas_source_sequence_and_legacy_trade_id_fallback_match_between_fast_and_serde_decoders() {
+    use apache_avro::{Codec, Schema, Writer, types::Value};
+
+    let schema = Schema::parse_str(include_str!("../../schemas/atlas_market_event.avsc")).unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "monte_atlas_level_archive_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let day = root.join("1970/01/01");
+    std::fs::create_dir_all(&day).unwrap();
+    let seg_path = day.join("1000_2000.avro");
+
+    let make_row = |event_type: &str,
+                    seq_num: i64,
+                    source_seq: Option<i64>,
+                    ts_ns: i64,
+                    recv_ns: i64,
+                    payload: Value| {
+        let event_idx = match event_type {
+            "Snapshot" => 1,
+            "L2Update" => 2,
+            "Trade" => 3,
+            _ => unreachable!(),
+        };
+        Value::Record(vec![
+            (
+                "eventType".into(),
+                Value::Enum(event_idx, event_type.into()),
+            ),
+            ("sequenceNumber".into(), Value::Long(seq_num)),
+            (
+                "sourceSequence".into(),
+                match source_seq {
+                    Some(v) => Value::Union(1, Box::new(Value::Long(v))),
+                    None => Value::Union(0, Box::new(Value::Null)),
+                },
+            ),
+            ("prevUpdateId".into(), Value::Union(0, Box::new(Value::Null))),
+            ("streamSeq".into(), Value::Union(0, Box::new(Value::Null))),
+            ("timestampNs".into(), Value::Long(ts_ns)),
+            ("receivedTimestampNs".into(), Value::Long(recv_ns)),
+            ("marketType".into(), Value::String("perp".into())),
+            ("symbol".into(), Value::String("BTCUSDTP".into())),
+            ("marketId".into(), Value::Long(4_294_967_297)),
+            ("payload".into(), payload),
+        ])
+    };
+    let make_trade = |trade_id: &str| {
+        Value::Union(
+            2,
+            Box::new(Value::Record(vec![
+                ("side".into(), Value::Enum(1, "Buy".into())),
+                ("price".into(), Value::Double(70_000.0)),
+                ("size".into(), Value::Double(0.25)),
+                ("tradeId".into(), Value::String(trade_id.into())),
+                ("liquidation".into(), Value::Boolean(false)),
+            ])),
+        )
+    };
+
+    {
+        let mut writer = Writer::with_codec(&schema, Vec::new(), Codec::Null);
+        writer
+            .append(make_row(
+                "Snapshot",
+                0,
+                Some(100),
+                1000,
+                1050,
+                Value::Union(
+                    0,
+                    Box::new(Value::Record(vec![
+                        (
+                            "bids".into(),
+                            Value::Array(vec![Value::Record(vec![
+                                ("price".into(), Value::Double(69_999.0)),
+                                ("size".into(), Value::Double(1.0)),
+                            ])]),
+                        ),
+                        (
+                            "asks".into(),
+                            Value::Array(vec![Value::Record(vec![
+                                ("price".into(), Value::Double(70_000.0)),
+                                ("size".into(), Value::Double(1.0)),
+                            ])]),
+                        ),
+                    ])),
+                ),
+            ))
+            .unwrap();
+        // New-format trade with explicit sourceSequence
+        writer
+            .append(make_row(
+                "Trade",
+                1,
+                Some(105),
+                1010,
+                1060,
+                make_trade("core:105:0"),
+            ))
+            .unwrap();
+        // Legacy trade with sourceSequence: null and tradeId: "core:108:1"
+        writer
+            .append(make_row(
+                "Trade",
+                2,
+                None,
+                1020,
+                1070,
+                make_trade("core:108:1"),
+            ))
+            .unwrap();
+        std::fs::write(&seg_path, writer.into_inner().unwrap()).unwrap();
+    }
+
+    let archive = LevelArchive {
+        trade_side: ArchivedTradeSide::Aggressor,
+        book_trade_type: None,
+        seeds_from_snapshot: false,
+    };
+    let instrument = InstrumentId::from("ATLAS.BTCUSDTP");
+    let fast_packets = load_level_packets(
+        &archive,
+        &root,
+        &instrument,
+        1000,
+        2000,
+        false,
+        None,
+        #[cfg(feature = "profiling")]
+        None,
+    )
+    .unwrap();
+    let fast_updates: Vec<_> = fast_packets
+        .into_iter()
+        .flat_map(|p| p.into_updates())
+        .collect();
+    let serde_updates = replay_archive_file(&archive, &seg_path, &instrument).unwrap();
+    assert_eq!(fast_updates, serde_updates);
+    let seqs: Vec<_> = fast_updates
+        .iter()
+        .map(|u| u.header.source_sequence)
+        .collect();
+    assert_eq!(seqs, vec![Some(100), Some(105), Some(108)]);
+
+    // Non-ATLAS instruments keep header.source_sequence == None.
+    let non_atlas = replay_archive_file(&archive, &seg_path, &InstrumentId::from("BYBIT.BTCUSDTP"))
+        .unwrap();
+    assert!(non_atlas.iter().all(|u| u.header.source_sequence.is_none()));
+    let _ = std::fs::remove_dir_all(&root);
 }

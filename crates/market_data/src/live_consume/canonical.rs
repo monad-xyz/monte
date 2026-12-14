@@ -191,6 +191,7 @@ impl<'a> Reader<'a> {
         let mut received_ts_ns = None;
         let mut normalized_ts_ns = None;
         let mut published_ts_ns = None;
+        let mut source = None;
         let mut updates = None;
         loop {
             let key = self.string()?;
@@ -244,6 +245,10 @@ impl<'a> Reader<'a> {
                     mark_seen(&mut seen, 1 << 11)?;
                     published_ts_ns = self.loose_u64()?;
                 }
+                b"source" => {
+                    mark_seen(&mut seen, 1 << 12)?;
+                    source = self.opt_source()?;
+                }
                 _ => self.skip_value(0)?,
             }
             if self.eat(b",").is_none() {
@@ -265,8 +270,49 @@ impl<'a> Reader<'a> {
             received_ts_ns,
             normalized_ts_ns,
             published_ts_ns,
+            source,
             updates,
         })
+    }
+
+    fn opt_source(&mut self) -> Option<Option<super::wire::WireSource>> {
+        if self.eat(b"null").is_some() {
+            return Some(None);
+        }
+        self.eat(b"{")?;
+        if self.eat(b"}").is_some() {
+            return Some(Some(super::wire::WireSource {
+                source_sequence: None,
+            }));
+        }
+        let mut seen_seq = false;
+        let mut source_sequence = None;
+        loop {
+            let key = self.string()?;
+            self.eat(b":")?;
+            match key {
+                b"source_sequence" => {
+                    if seen_seq {
+                        return None;
+                    }
+                    seen_seq = true;
+                    if self.eat(b"null").is_some() {
+                        source_sequence = None;
+                    } else if self.peek() == Some(b'-') {
+                        // Fall back to serde for negative integers (rare).
+                        return None;
+                    } else {
+                        source_sequence = self.loose_u64()?;
+                    }
+                }
+                _ => self.skip_value(0)?,
+            }
+            if self.eat(b",").is_none() {
+                self.eat(b"}")?;
+                break;
+            }
+        }
+        Some(Some(super::wire::WireSource { source_sequence }))
     }
 
     fn opt_ascii_string(&mut self) -> Option<Option<String>> {
@@ -477,10 +523,14 @@ impl<'a> Reader<'a> {
         self.eat(b",\"quantity\":")?;
         let quantity = self.number()?;
         let side = self.side()?;
+        let mut trade_id_core_seq = None;
         if self.eat(b",\"trade_id\":").is_some() {
             match self.peek()? {
                 b'"' => {
-                    self.string()?;
+                    let bytes = self.string()?;
+                    trade_id_core_seq = std::str::from_utf8(bytes)
+                        .ok()
+                        .and_then(crate::atlas::parse_trade_core_seq);
                 }
                 b'0'..=b'9' => {
                     self.number()?;
@@ -493,6 +543,7 @@ impl<'a> Reader<'a> {
             side,
             price,
             quantity,
+            trade_id_core_seq,
         })
     }
 
