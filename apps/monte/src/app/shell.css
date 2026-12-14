@@ -10,7 +10,24 @@
   height: 100dvh;
   overflow: hidden;
   background: var(--color-chrome);
+  position: relative;
+  isolation: isolate;
 }
+/* The glow in the top left corner, under everything in the window: its
+   heart sits on the corner itself, the box centred on it. */
+.shell__glow {
+  position: absolute;
+  top: 0;
+  left: -360px;
+  width: 720px;
+  height: 360px;
+  z-index: -1;
+  pointer-events: none;
+  opacity: 1;
+  -webkit-mask-image: radial-gradient(ellipse 50% 90% at 50% 0, #000, rgb(0 0 0 / 0.5) 40%, transparent 80%);
+  mask-image: radial-gradient(ellipse 50% 90% at 50% 0, #000, rgb(0 0 0 / 0.5) 40%, transparent 80%);
+}
+.shell__glow canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .shell--nav-folded { --nav-width: 84px; }
 .shell--rail-open { --right: var(--rail-width); }
 .shell--rail-folded { --right: var(--rail-width-folded); }

@@ -25,6 +25,7 @@ import { SequenceHint, ShortcutSheet } from "./ShortcutSheet.tsx";
 import { initSounds } from "../lib/sounds.ts";
 import { INTRO_EVENT, introNeeded } from "../features/onboarding/intro.ts";
 
+const ShellGlow = lazy(() => import("./ShellGlow.tsx"));
 const Onboarding = lazy(() => import("../features/onboarding/Onboarding.tsx").then(m => ({ default: m.Onboarding })));
 
 // Pages that are not on screen when the console opens load when first shown:
@@ -385,6 +386,7 @@ function Console() {
       )}
       style={{ ["--rail-width" as string]: `${state.prefs.railWidth}px` }}
     >
+      <Suspense fallback={null}><ShellGlow light={state.prefs.theme === "light"} /></Suspense>
       <SideNav route={route} />
       <div className="main">
         <TopBar onSearch={openMenu} />

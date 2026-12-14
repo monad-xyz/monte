@@ -1,5 +1,5 @@
 /* The introduction: one quiet screen at a time over the page colour, the
-   picture in the wordmark's grain, the words under it. */
+   picture printed in the way the wordmark is, the words under it. */
 
 .onboarding {
   position: fixed;
@@ -7,33 +7,38 @@
   /* Over the console and its dialogs; under the toasts, which answer its switches. */
   z-index: calc(var(--z-toast) - 1);
   display: grid;
-  place-items: center;
-  overflow: auto;
+  grid-template-rows: auto minmax(0, 1fr) auto;
   background: var(--color-bg);
   color: var(--color-text);
 }
-.onboarding__titlebar { position: fixed; top: 0; left: 0; right: 0; height: 46px; z-index: 1; }
 
-/* The grain behind, in the faintest ink: atmosphere, not a picture. */
-.onboarding__field { position: fixed; inset: 0; width: 100vw; height: 100vh; color: var(--color-text-subtle); pointer-events: none; }
+/* The corners: Skip and the steps on top, Back and the way on below. */
+.onboarding__top {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  height: 46px;
+  padding: 0 var(--space-5);
+}
+/* Clear of the window's own buttons. */
+.onboarding--desktop .onboarding__top { padding-left: 88px; }
+.onboarding__corner { display: flex; align-items: center; min-width: 1px; }
+.onboarding__top-slot { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); pointer-events: none; }
+.onboarding__bottom { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-5) var(--space-6) var(--space-6); }
 
-/* Leaving: only the grain is left, and the console shows through it. */
-.onboarding--leaving { background: transparent; pointer-events: none; }
-.onboarding__veil { position: fixed; inset: 0; width: 100vw; height: 100vh; }
-
-/* A fixed frame: the progress on top, the plate, the words, and the actions
-   at the bottom, all in the same place on every step. Only the words scroll. */
+/* The step in the middle: the picture, the title, the card. */
+/* Centred both ways; a margin, not place-items, so a tall step still scrolls from its top. */
+.onboarding__main { display: grid; min-height: 0; overflow: auto; padding: var(--space-4) var(--space-6); }
 .onboarding__inner {
   display: flex;
   flex-direction: column;
-  gap: var(--space-6);
-  width: min(560px, calc(100vw - var(--space-12)));
-  position: relative;
-  height: min(720px, calc(100vh - var(--space-12)));
-  padding: var(--space-8) 0 var(--space-6);
+  width: min(440px, 100%);
+  margin: auto;
 }
 
-.onboarding__progress { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
+.onboarding__progress { display: flex; align-items: center; gap: var(--space-3); }
 .onboarding__cells { display: flex; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
 .onboarding__cell {
   width: 24px;
@@ -42,20 +47,34 @@
   transition: background var(--duration-base) var(--ease-out);
 }
 .onboarding__cell.is-done { background: var(--color-text-muted); }
-/* The current step in grain: a 2 px checker, the dither at its coarsest. */
-.onboarding__cell.is-current {
-  background: repeating-conic-gradient(var(--color-text) 0 25%, transparent 0 50%) 0 0 / 4px 4px;
-}
-.onboarding__count { color: var(--color-text); font-size: var(--text-sm); font-weight: var(--weight-medium); }
-.onboarding__count span { color: var(--color-text-subtle); font-weight: normal; }
+.onboarding__cell.is-current { background: var(--color-text); }
 
-.onboarding__step { display: flex; flex-direction: column; gap: var(--space-5); flex: 1; min-height: 0; }
+.onboarding__step { display: flex; flex-direction: column; gap: var(--space-5); }
+
+/*
+ * Between steps: the words go out towards the side they came from, blurring,
+ * and the next come in from the other, the heading a beat before the rest.
+ * The picture is not moved: it prints itself in, and the wordmark is measured
+ * from it on the first step.
+ */
+.onboarding__step > .onboarding__heading, .onboarding__step > .onboarding__body { animation: onboarding-in 460ms var(--ease-out) both; }
+.onboarding__step > .onboarding__body { animation-delay: 70ms; }
+.onboarding__step { transition: opacity 160ms ease-in, filter 160ms ease-in, transform 160ms ease-in; }
+.onboarding__inner.is-turning .onboarding__step { opacity: 0; filter: blur(4px); transform: translateX(calc(var(--dir, 1) * -16px)); }
+@keyframes onboarding-in {
+  from { opacity: 0; filter: blur(6px); transform: translateX(calc(var(--dir, 1) * 28px)); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .onboarding__step > .onboarding__heading, .onboarding__step > .onboarding__body { animation: none; }
+  .onboarding__step { transition: none; }
+}
 /* The picture's place: the same size on every step. */
-.onboarding__plate { flex: none; height: 120px; }
+.onboarding__plate { flex: none; display: flex; align-items: center; justify-content: center; height: 160px; }
 .onboarding__scene {
   display: block;
-  width: 336px;
-  height: 120px;
+  width: 448px;
+  max-width: 100%;
+  height: 160px;
   color: var(--color-text);
   transition: color var(--duration-slow) var(--ease-out);
 }
@@ -63,9 +82,16 @@
 .onboarding__scene--critical { color: var(--color-critical); }
 .onboarding__scene--warning { color: var(--color-warning); }
 
+.onboarding__heading { display: grid; gap: var(--space-1-5); margin: 0; text-align: center; }
 .onboarding__title { margin: 0; font-size: var(--text-xl); font-weight: var(--weight-semibold); letter-spacing: -0.015em; outline: none; }
-.onboarding__body { display: grid; align-content: start; gap: var(--space-4); flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; margin-top: calc(-1 * var(--space-2)); padding-bottom: var(--space-1); color: var(--color-text-muted); font-size: var(--text-base); line-height: 1.55; }
-.onboarding__body p { margin: 0; }
+/* One line: every subtitle is written to fit the frame; a narrow window may still wrap it. */
+.onboarding__subtitle { margin: 0; color: var(--color-text-muted); font-size: var(--text-base); text-wrap: balance; }
+.onboarding__subtitle code { font-family: var(--font-mono); font-size: 0.92em; color: var(--color-text); }
+.onboarding__body { display: grid; align-content: start; gap: var(--space-4); padding-bottom: var(--space-1); color: var(--color-text-muted); font-size: var(--text-sm); line-height: 1.55; text-align: center; }
+.onboarding__body p { margin: 0; text-wrap: pretty; }
+.onboarding__body:empty { display: none; }
+/* Forms, lists and tables read from the left; only the prose is centred. */
+.onboarding__body > .onboarding__advice { text-align: left; }
 .onboarding__body b { color: var(--color-text); font-weight: var(--weight-medium); }
 .onboarding__body code { font-family: var(--font-mono); font-size: 0.92em; color: var(--color-text); }
 .onboarding__muted { color: var(--color-text-subtle); font-size: var(--text-sm); }
@@ -77,54 +103,82 @@
 .onboarding__form input { height: var(--control-height-md); padding: 0 var(--space-3); font-size: var(--text-sm); }
 @media (max-width: 520px) { .onboarding__form { grid-template-columns: 1fr; } }
 
-.onboarding__checks { display: grid; gap: var(--space-2); margin: var(--space-1) 0 0; padding: 0; list-style: none; }
-.onboarding__check { display: flex; gap: var(--space-2-5); align-items: flex-start; color: var(--color-text-subtle); font-size: var(--text-sm); }
-.onboarding__check small { display: block; margin-top: 2px; font-family: var(--font-mono); font-size: var(--text-xs); color: var(--color-critical); word-break: break-word; }
-.onboarding__check-mark {
-  flex: none;
-  display: inline-grid;
-  place-items: center;
-  width: 14px;
-  height: 14px;
-  margin-top: 3px;
-  border-radius: var(--radius-2xs);
-  box-shadow: inset 0 0 0 1px var(--color-border);
-}
+.onboarding__checks { display: flex; flex-wrap: wrap; justify-content: flex-start; gap: var(--space-2) var(--space-5); margin: var(--space-1) 0 0; padding: 0; list-style: none; }
+/* The checks: one centred row, each a mark and its name; a failure takes a line of its own. */
+.onboarding__check { display: inline-flex; gap: var(--space-1-5); align-items: center; color: var(--color-text-subtle); font-size: var(--text-sm); }
+.onboarding__check small { display: block; margin-top: var(--space-1); font-family: var(--font-mono); font-size: var(--text-xs); color: var(--color-critical); word-break: break-word; }
+.onboarding__check-mark { flex: none; display: inline-grid; place-items: center; width: 14px; height: 14px; }
+/* Not yet: a hollow dot. Under way: a dot that breathes. */
+.onboarding__check.is-idle .onboarding__check-mark::before, .onboarding__check.is-busy .onboarding__check-mark::before { content: ""; width: 6px; height: 6px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px currentColor; }
 .onboarding__check.is-busy { color: var(--color-text-muted); }
-/* In progress: the mark fills with a moving grain. */
-.onboarding__check.is-busy .onboarding__check-mark {
-  background: repeating-conic-gradient(var(--color-text-muted) 0 25%, transparent 0 50%) 0 0 / 4px 4px;
-  animation: onboarding-grain 0.6s steps(2) infinite;
-}
+.onboarding__check.is-busy .onboarding__check-mark::before { background: currentColor; animation: onboarding-busy 0.9s var(--ease-in-out, ease-in-out) infinite alternate; }
 .onboarding__check.is-done { color: var(--color-text); }
-.onboarding__check.is-done .onboarding__check-mark { background: var(--color-ok); box-shadow: none; color: var(--color-bg); }
-.onboarding__check.is-failed { color: var(--color-text); }
-.onboarding__check.is-failed .onboarding__check-mark { color: var(--color-critical); box-shadow: inset 0 0 0 1px var(--color-critical); }
-@keyframes onboarding-grain { to { background-position: 2px 0; } }
+.onboarding__check.is-done .onboarding__check-mark { color: var(--color-ok); }
+.onboarding__check.is-failed { flex-basis: 100%; justify-content: flex-start; align-items: flex-start; color: var(--color-text); }
+.onboarding__check.is-failed .onboarding__check-mark { color: var(--color-critical); margin-top: 3px; }
+@keyframes onboarding-busy { from { opacity: 0.35; } to { opacity: 1; } }
 
 .onboarding__error { color: var(--color-critical); font-size: var(--text-sm); }
 
-.onboarding__verdict { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2-5) var(--space-3); border-radius: var(--radius-md); background: var(--color-surface); color: var(--color-text); }
-.onboarding__verdict.is-ok { box-shadow: inset 2px 0 0 var(--color-ok); }
-.onboarding__verdict.is-warning { box-shadow: inset 2px 0 0 var(--color-warning); }
-.onboarding__verdict.is-neutral { box-shadow: inset 2px 0 0 var(--color-border-strong); }
+/* The card each step after the welcome keeps its content in: sections with a line between. */
+.onboarding__card { border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-surface); text-align: left; overflow: hidden; }
+.onboarding__card > * { margin: 0; padding: var(--space-4); }
+.onboarding__card > * + * { border-top: 1px solid var(--color-divider); }
+.onboarding__card > .onboarding__foot { padding-block: var(--space-3); }
+.onboarding__section { display: grid; gap: var(--space-3); }
+.onboarding__items { display: grid; gap: var(--space-4); }
+.onboarding__item { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; column-gap: var(--space-4); align-items: start; }
+.onboarding__item > svg { margin-top: 2px; color: var(--color-text-muted); }
+.onboarding__item-text { display: grid; gap: 2px; }
+.onboarding__item-text b { color: var(--color-text); font-weight: var(--weight-medium); }
+.onboarding__item-text code { word-break: break-all; }
+.onboarding__item > .ds-switch { margin-top: 1px; }
+/* Whether controls are on, at the foot. */
+.onboarding__verdict { display: flex; align-items: center; gap: var(--space-3); }
+.onboarding__verdict-text { flex: 1; min-width: 0; }
+.onboarding__verdict-text b { color: var(--color-text); font-weight: var(--weight-medium); }
 
-.onboarding__list { display: grid; gap: var(--space-2); margin: 0; padding-left: var(--space-4); }
-
-.onboarding__toggles { display: grid; gap: var(--space-2-5); padding: var(--space-3); border-radius: var(--radius-md); background: var(--color-surface); color: var(--color-text); }
 
 .onboarding__keys { display: grid; margin: 0; }
 .onboarding__keys div { display: grid; grid-template-columns: 132px minmax(0, 1fr); gap: var(--space-4); align-items: center; padding: var(--space-1-5) 0; border-bottom: 1px solid var(--color-border); }
 .onboarding__keys div:last-child { border-bottom: 0; }
+.onboarding__card > .onboarding__keys { gap: 0; padding-block: var(--space-2); }
+.onboarding__keys div { border-bottom-color: var(--color-divider); }
 .onboarding__keys dt { display: flex; }
 .onboarding__keys dd { margin: 0; color: var(--color-text); }
 
-.onboarding__actions { flex: none; display: flex; justify-content: space-between; align-items: center; gap: var(--space-2); }
-.onboarding__skip { display: inline-flex; gap: var(--space-2); }
+
+/* The wordmark, one object over every step: large on the welcome, then at the
+   top centre, and at the end in its place in the console. Placed by transform. */
+.onboarding__logo {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 2;
+  transform-origin: 0 0;
+  color: var(--color-text);
+  pointer-events: none;
+}
+.onboarding__logo svg { display: block; }
+.onboarding__logo.is-flying { transition: transform 700ms cubic-bezier(0.65, 0, 0.35, 1); }
+/* Landing: it slows into its place and settles there, a touch past and back. */
+.onboarding__logo.is-landing { transition: transform 1100ms cubic-bezier(0.22, 1.12, 0.36, 1) 120ms; }
+.onboarding__logo-rest { transition: opacity 500ms var(--ease-out) 500ms; }
+.onboarding__logo.is-folded .onboarding__logo-rest { opacity: 0; }
+.onboarding__logo.is-fading { transition: opacity 400ms var(--ease-out); opacity: 0; }
+.onboarding__hero { display: block; }
+
+/* Leaving: the words go first, then the floor's glow rises over the page. */
+.onboarding > .onboarding__top, .onboarding > .onboarding__main, .onboarding > .onboarding__bottom { transition: opacity 180ms var(--ease-out); }
+.onboarding.is-leaving { pointer-events: none; }
+.onboarding.is-leaving > .onboarding__top, .onboarding.is-leaving > .onboarding__main, .onboarding.is-leaving > .onboarding__bottom { opacity: 0; }
+/* Once the glow fills it, the page clears to the console under it. */
+.onboarding.is-open { background: transparent; transition: background-color 300ms var(--ease-out); }
 
 @media (prefers-reduced-motion: reduce) {
-  .onboarding__check.is-busy .onboarding__check-mark { animation: none; }
+  .onboarding__check.is-busy .onboarding__check-mark::before { animation: none; }
   .onboarding__cell { transition: none; }
+  .onboarding__logo.is-flying, .onboarding__logo.is-landing { transition: none; }
 }
 
 /* The hosts of ~/.ssh/config: one list, a row each; a click fills the field. */
@@ -188,3 +242,12 @@
 .onboarding__host.is-noBackend .onboarding__host-alias,
 .onboarding__host.is-unreachable .onboarding__host-alias { color: var(--color-text-subtle); }
 .onboarding__check small.onboarding__check-note { color: var(--color-text-subtle); }
+
+/* The backdrop: behind everything, untouchable, gone as monte opens. */
+.onboarding__backdrop {
+  position: absolute; inset: 0; z-index: 0; overflow: hidden; pointer-events: none;
+  /* Its mask (only the lower part, so the words stay on the plain page) is set
+     by the component, frame by frame as monte opens. */
+}
+.onboarding__backdrop canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
+.onboarding > .onboarding__top, .onboarding > .onboarding__main, .onboarding > .onboarding__bottom { position: relative; z-index: 1; }

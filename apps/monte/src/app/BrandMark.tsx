@@ -65,69 +65,83 @@ function useIntro(svgRef: RefObject<SVGSVGElement | null>, lettersRef: RefObject
     const letters = lettersRef.current;
     if (!svg || !letters || introPlayed || reducedMotion()) return;
     introPlayed = true;
-    const box = svg.getBoundingClientRect();
-    if (!box.width || !box.height) return;
-    const cols = Math.ceil(box.width / CELL_PX);
-    const rows = Math.ceil(box.height / CELL_PX);
-    const cellW = VIEW.w / cols;
-    const cellH = VIEW.h / rows;
-
-    // Every cell, with the point of the sweep at which it switches on: the
-    // front reaches its column, then its own share of the band.
-    const mask = document.createElementNS(SVG_NS, "mask");
-    mask.setAttribute("id", maskId);
-    mask.setAttribute("maskUnits", "userSpaceOnUse");
-    mask.setAttribute("x", "0");
-    mask.setAttribute("y", "0");
-    mask.setAttribute("width", String(VIEW.w));
-    mask.setAttribute("height", String(VIEW.h));
-    const cells: { el: SVGRectElement; at: number }[] = [];
-    for (let c = 0; c < cols; c++) {
-      for (let r = 0; r < rows; r++) {
-        const rect = document.createElementNS(SVG_NS, "rect");
-        // A hair of overlap, so neighbouring cells leave no seam once all are on.
-        rect.setAttribute("x", (c * cellW - 0.25).toFixed(2));
-        rect.setAttribute("y", (r * cellH - 0.25).toFixed(2));
-        rect.setAttribute("width", (cellW + 0.5).toFixed(2));
-        rect.setAttribute("height", (cellH + 0.5).toFixed(2));
-        rect.setAttribute("fill", "#fff");
-        rect.setAttribute("visibility", "hidden");
-        mask.appendChild(rect);
-        cells.push({ el: rect, at: (c + 0.5) / cols + BAND * BAYER[(r % 4) * 4 + (c % 4)] });
-      }
-    }
-    // Switched on in order, so each frame only touches the cells it adds.
-    cells.sort((a, b) => a.at - b.at);
-    const defs = document.createElementNS(SVG_NS, "defs");
-    defs.appendChild(mask);
-    svg.insertBefore(defs, svg.firstChild);
-    // Hidden until the first frame, so the finished mark never shows first.
-    letters.setAttribute("mask", `url(#${maskId})`);
-
-    let next = 0;
-    let frame = 0;
-    let done = false;
-    const finish = () => {
-      done = true;
-      letters.removeAttribute("mask");
-      defs.remove();
-    };
-    const start = performance.now() + DELAY_MS;
-    const draw = (now: number) => {
-      const progress = easeOut(Math.min(1, Math.max(0, (now - start) / DURATION_MS)));
-      // The front starts off the left edge and leaves past the right one.
-      const front = progress * (1 + BAND);
-      while (next < cells.length && cells[next].at <= front) cells[next++].el.removeAttribute("visibility");
-      if (progress < 1) frame = requestAnimationFrame(draw);
-      else finish();
-    };
-    frame = requestAnimationFrame(draw);
+    const run = printIn(svg, letters, maskId);
     return () => {
-      cancelAnimationFrame(frame);
       // Unmounted before it finished (React runs effects twice in development):
       // the next mount plays it instead.
-      if (!done) introPlayed = false;
-      finish();
+      if (!run.done()) introPlayed = false;
+      run.stop();
     };
   }, [svgRef, lettersRef, maskId]);
+}
+
+/**
+ * Prints `letters` (inside `svg`, whose box is the wordmark's 1024 × 242) in
+ * through the grain, left to right, as the console's wordmark arrives. Ends
+ * with the plain mark; `stop` ends it there at once.
+ */
+export function printIn(svg: SVGSVGElement, letters: SVGGElement, maskId: string, { delayMs = DELAY_MS, durationMs = DURATION_MS } = {}) {
+  let finished = false;
+  let frame = 0;
+  let defs: SVGDefsElement | null = null;
+  const finish = () => {
+    finished = true;
+    letters.removeAttribute("mask");
+    defs?.remove();
+  };
+  const run = { done: () => finished, stop: () => { cancelAnimationFrame(frame); finish(); } };
+  const box = svg.getBoundingClientRect();
+  if (!box.width || !box.height) {
+    finished = true;
+    return run;
+  }
+  const cols = Math.ceil(box.width / CELL_PX);
+  const rows = Math.ceil(box.height / CELL_PX);
+  const cellW = VIEW.w / cols;
+  const cellH = VIEW.h / rows;
+
+  // Every cell, with the point of the sweep at which it switches on: the
+  // front reaches its column, then its own share of the band.
+  const mask = document.createElementNS(SVG_NS, "mask");
+  mask.setAttribute("id", maskId);
+  mask.setAttribute("maskUnits", "userSpaceOnUse");
+  mask.setAttribute("x", "0");
+  mask.setAttribute("y", "0");
+  mask.setAttribute("width", String(VIEW.w));
+  mask.setAttribute("height", String(VIEW.h));
+  const cells: { el: SVGRectElement; at: number }[] = [];
+  for (let c = 0; c < cols; c++) {
+    for (let r = 0; r < rows; r++) {
+      const rect = document.createElementNS(SVG_NS, "rect");
+      // A hair of overlap, so neighbouring cells leave no seam once all are on.
+      rect.setAttribute("x", (c * cellW - 0.25).toFixed(2));
+      rect.setAttribute("y", (r * cellH - 0.25).toFixed(2));
+      rect.setAttribute("width", (cellW + 0.5).toFixed(2));
+      rect.setAttribute("height", (cellH + 0.5).toFixed(2));
+      rect.setAttribute("fill", "#fff");
+      rect.setAttribute("visibility", "hidden");
+      mask.appendChild(rect);
+      cells.push({ el: rect, at: (c + 0.5) / cols + BAND * BAYER[(r % 4) * 4 + (c % 4)] });
+    }
+  }
+  // Switched on in order, so each frame only touches the cells it adds.
+  cells.sort((a, b) => a.at - b.at);
+  defs = document.createElementNS(SVG_NS, "defs");
+  defs.appendChild(mask);
+  svg.insertBefore(defs, svg.firstChild);
+  // Hidden until the first frame, so the finished mark never shows first.
+  letters.setAttribute("mask", `url(#${maskId})`);
+
+  let next = 0;
+  const start = performance.now() + delayMs;
+  const draw = (now: number) => {
+    const progress = easeOut(Math.min(1, Math.max(0, (now - start) / durationMs)));
+    // The front starts off the left edge and leaves past the right one.
+    const front = progress * (1 + BAND);
+    while (next < cells.length && cells[next].at <= front) cells[next++].el.removeAttribute("visibility");
+    if (progress < 1) frame = requestAnimationFrame(draw);
+    else finish();
+  };
+  frame = requestAnimationFrame(draw);
+  return run;
 }

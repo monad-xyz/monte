@@ -378,9 +378,13 @@ pass the backend's origin check with no change on the server.
   `~/Library/Application Support/foundation.monad.monte/settings.json`, never
   in the repository. Connection → Connection… (⇧⌘,) reopens that step, with
   the tunnel's state and ssh's last error; Settings → General shows the whole
-  introduction again. Each step's picture is drawn in the wordmark's dither
-  grain, and the console arrives through it at the end (none of that with
-  reduced motion).
+  introduction again. Skip and the steps sit in the top corners, Back and
+  the way on in the bottom ones. The wordmark is printed in large on the
+  first step, flies to the top centre for the others, and at the end flies
+  to its place in the console and settles there, while the glow of
+  characters on the floor of every step rises to fill the page and clears
+  to the console. Each step's picture is printed in the way the wordmark
+  is, then keeps a short loop. None of the motion with reduced motion.
 - **Local origin.** The console is served on `http://127.0.0.1:18790` (another
   free port if that one is taken; preferences are kept per port). Requests
   whose Host is not that address, and connection changes posted from any
