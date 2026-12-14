@@ -714,8 +714,8 @@ impl Rest {
     ) -> Result<(OrderUnits, f64), String> {
         let coin = config.coin.as_str();
         let coins = [coin.to_owned()];
-        let (spot, perps) = fetch_metas(&self.client, &self.info_url(), &coins).await?;
-        let definition = resolve(&coins, &spot, &perps)?.remove(0);
+        let (spot, perps, outcomes) = fetch_metas(&self.client, &self.info_url(), &coins).await?;
+        let definition = resolve(&coins, &spot, &perps, outcomes.as_ref())?.remove(0);
         if definition.kind != MarketKind::Perp || definition.dex.is_some() {
             return Err(format!(
                 "Hyperliquid {coin} is not a main-dex perp; order entry trades only those"

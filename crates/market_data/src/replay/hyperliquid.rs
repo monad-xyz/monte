@@ -292,6 +292,11 @@ impl HyperliquidBookState {
         instrument: &str,
         mut deltas: Option<&mut Vec<BboDelta>>,
     ) -> bool {
+        // HIP-4 `bbo` reports only direct-side orders while `l2` carries the
+        // merged/complemented book, so overlaying `bbo` strips tighter levels.
+        if instrument.starts_with("HYPERLIQUID.OUTCOME.") {
+            return false;
+        }
         if let (Some(ts), Some(last)) = (venue_timestamp_ns, self.last_book_venue_ts)
             && ts < last
         {

@@ -1746,6 +1746,14 @@ fn hyperliquid_venue_trades_one_main_dex_perp() {
             "venue.native_id: must be a perp on Hyperliquid's main dex",
         ),
         (
+            HYPERLIQUID_VENUE.replace("\"BTC\"", "\"#538920\""),
+            "venue.native_id: must be a perp on Hyperliquid's main dex",
+        ),
+        (
+            HYPERLIQUID_VENUE.replace("\"BTC\"", "\" #538920\""),
+            "venue.native_id: must be a perp on Hyperliquid's main dex",
+        ),
+        (
             HYPERLIQUID_VENUE.replace("HYPERLIQUID.BTCUSDCP", "OTHER.BTCUSDCP"),
             "venue.instrument: Hyperliquid instruments start with HYPERLIQUID.",
         ),

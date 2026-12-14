@@ -1026,6 +1026,7 @@ mod tests {
             "GATE.BTCUSDT",
             "GATE.BTCUSDTP",
             "HYPERLIQUID.BTCUSDCP",
+            "HYPERLIQUID.OUTCOME.53892_YES",
             "KRAKEN.BTCUSD",
             "LIGHTER.BTCUSDCP",
             "OKX.BTCUSDT",

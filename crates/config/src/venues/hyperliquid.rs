@@ -67,10 +67,14 @@ pub(crate) fn validate_hyperliquid_venue(
     );
     validate_positive_option(venue.tick_size, "venue.tick_size", errors);
     validate_required_string_option(venue.native_id.as_deref(), "venue.native_id", errors);
-    // Order entry trades main-dex perps only: a spot pair (`@107`,
-    // `PURR/USDC`) or a builder-dex perp (`xyz:TSLA`) has other asset IDs.
-    if let Some(coin) = venue.native_id.as_deref()
-        && (coin.starts_with('@') || coin.contains('/') || coin.contains(':'))
+    // Order entry trades main-dex perps only: spot pairs (`@107`,
+    // `PURR/USDC`), builder-dex perps (`xyz:TSLA`), and HIP-4 outcome markets
+    // (`#538920`) use different asset IDs and margin/settlement rules.
+    if let Some(coin) = venue.native_id.as_deref().map(str::trim)
+        && (coin.starts_with('@')
+            || coin.starts_with('#')
+            || coin.contains('/')
+            || coin.contains(':'))
     {
         errors.push(ValidationError::new(
             "venue.native_id",

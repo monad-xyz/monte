@@ -46,14 +46,18 @@ const SPOT_QUOTES_ENDING_IN_P: &[&str] = &["GBP"];
 /// (`BTCUSDTP` in `BINANCE.BTCUSDTP`), names a perp. Naming rules end a
 /// perp's symbol in `P`, but on a venue that names spot by the raw pair
 /// (Binance, Bybit) a spot pair quoted in a currency ending in `P` does too;
-/// those are spot. If a full `POLYMARKET.` instrument ID is passed, it always
-/// returns `false` because Polymarket lists only prediction-market tokens.
+/// those are spot. `POLYMARKET.` instruments and `OUTCOME.` symbols/instruments
+/// (such as Hyperliquid HIP-4 outcomes) always return `false`.
 pub fn is_perp_symbol(symbol: &str) -> bool {
-    if symbol
-        .split_once('.')
-        .is_some_and(|(venue, _)| venue.eq_ignore_ascii_case("POLYMARKET"))
-    {
-        return false;
+    if let Some((first, tail)) = symbol.split_once('.') {
+        if first.eq_ignore_ascii_case("POLYMARKET")
+            || first.eq_ignore_ascii_case("OUTCOME")
+            || tail
+                .split_once('.')
+                .is_some_and(|(ns, _)| ns.eq_ignore_ascii_case("OUTCOME"))
+        {
+            return false;
+        }
     }
     symbol.ends_with('P')
         && !SPOT_QUOTES_ENDING_IN_P
@@ -395,6 +399,9 @@ mod is_perp_symbol_tests {
             ("BTCGBP", false),
             ("POLYMARKET.BTC-UPDOWN-5M-1796977800_UP", false),
             ("POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172", false),
+            ("OUTCOME.53892_YES", false),
+            ("OUTCOME.70373_NOP", false),
+            ("HYPERLIQUID.OUTCOME.70373_NOP", false),
         ] {
             assert_eq!(is_perp_symbol(symbol), perp, "{symbol}");
         }
@@ -406,6 +413,8 @@ mod is_perp_symbol_tests {
             ("BINANCE.BTCUSDTP", true),
             ("BINANCE.BTCGBP", false),
             ("HYPERLIQUID.XYZ.TSLAUSDCP", true),
+            ("HYPERLIQUID.OUTCOME.53892_YES", false),
+            ("HYPERLIQUID.OUTCOME.70373_NOP", false),
             ("POLYMARKET.BTC-UPDOWN-5M-1796977800_UP", false),
             ("POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172", false),
         ] {

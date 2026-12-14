@@ -691,6 +691,33 @@ mod tests {
             Some(RecordedSizeRules::default())
         );
         let _ = fs::remove_dir_all(&root);
+        // A HIP-4 outcome definition sizes in whole shares (`sz_decimals: 0`).
+        let root = scratch("hyperliquid_outcome_size_rules");
+        write_segment(
+            &root.join("hyperliquid/events/#713380/2026/12/14/1_2.avro"),
+            &json!({
+                "schema_version": 1,
+                "instrument": "HYPERLIQUID.OUTCOME.71338_YES",
+                "coin": "#713380",
+                "kind": "outcome",
+                "dex": null,
+                "base": "YES",
+                "quote": "USDC",
+                "sz_decimals": 0,
+                "max_price_decimals": 5,
+                "outcome_id": 71338,
+                "outcome_side": 0,
+            }),
+        );
+        assert_eq!(
+            recorded_size_rules(&root, "HYPERLIQUID.OUTCOME.71338_YES").unwrap(),
+            Some(RecordedSizeRules {
+                size_units: Some(1.0),
+                min_notional: None,
+                min_quantity: None,
+            })
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

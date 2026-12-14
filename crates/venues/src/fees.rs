@@ -145,6 +145,10 @@ fn clmm_pool_fees(symbol: &str) -> Option<FeeBps> {
 /// A builder dex's perps (`XYZ.TSLAUSDCP`) pay twice the main dex's at the
 /// standard fee scale; one in growth mode pays a tenth of that, which this
 /// cannot tell, so give its fees in the simulation spec.
+/// HIP-4 outcome markets (`OUTCOME.<ID>_<SIDE>`) follow the spot tier (4/7 bps
+/// at VIP 0) on closing/settling legs (0 bps on opening/minting; deployer
+/// markets with `deployerFeeScale: "1.0"` pay 2x), so give custom fees in the
+/// simulation spec when modeling deployer markets or closing-only asymmetry.
 fn hyperliquid_fees(symbol: &str, perp: bool) -> Option<FeeBps> {
     let builder_dex = symbol.contains('.');
     match (perp, builder_dex) {
@@ -193,6 +197,8 @@ mod tests {
             ("HYPERLIQUID.BTCUSDCP", (1.5, 4.5)),
             ("HYPERLIQUID.HYPEUSDC", (4.0, 7.0)),
             ("HYPERLIQUID.XYZ.TSLAUSDCP", (3.0, 9.0)),
+            ("HYPERLIQUID.OUTCOME.53892_YES", (4.0, 7.0)),
+            ("HYPERLIQUID.OUTCOME.70373_NOP", (4.0, 7.0)),
             ("LIGHTER.BTCUSDCP", (0.4, 2.8)),
             ("KURU2.MONUSDC", (1.0, 2.0)),
             ("CRYSTAL.MONUSDC", (-0.5, 3.5)),

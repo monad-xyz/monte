@@ -55,7 +55,16 @@ impl QueueModel {
             // real time (167-497 ms before the next L2 image that reflects it),
             // so `images: true` and `book_lead_ns: 0`.
             SourceExchange::Qfex => levels(true, 0),
-            SourceExchange::Hyperliquid => levels(true, HYPERLIQUID_BOOK_LEAD_NS),
+            SourceExchange::Hyperliquid => {
+                if instrument.as_str().starts_with("HYPERLIQUID.OUTCOME.") {
+                    // HIP-4 outcomes record l2 (~540 ms images) + per-block
+                    // trades without `bbo`, so trades are not led by a per-block
+                    // book update.
+                    levels(true, 0)
+                } else {
+                    levels(true, HYPERLIQUID_BOOK_LEAD_NS)
+                }
+            }
             // Measured 2026-12-11 on live BTC-USD (7-min recording, 9 seeded trades):
             // 7/9 trades arrived 5.6-13.2 ms before the 10 ms BBO update, while 2/9
             // arrived 0.7-3.2 ms after the BBO update that already reflected them.
