@@ -6,10 +6,10 @@
 use crate::RuntimeBuildError;
 use crate::onchain::{self, OnchainSecrets};
 use crate::worker_venue::{WorkerLiveExecutionVenue, guard};
-use monte_config::{CrystalVenueConfig, VenueConfig};
+use monte_config::{CrystalNetworkConfig, CrystalVenueConfig, VenueConfig};
 use monte_venues::crystal::{
     CrystalExecutionVenue, CrystalLiveSettings, CrystalMarketParams, CrystalRpcConfig,
-    DEFAULT_ROUTER, spawn_crystal_live_venue,
+    DEFAULT_ROUTER, MONAD_CHAIN_ID, MONAD_TESTNET_CHAIN_ID, spawn_crystal_live_venue,
 };
 use std::time::Duration;
 
@@ -19,6 +19,14 @@ pub fn crystal_venue_config(venue: &VenueConfig) -> Result<&CrystalVenueConfig, 
         other => Err(RuntimeBuildError::UnsupportedVenue(
             other.venue_type().to_owned(),
         )),
+    }
+}
+
+/// The Monad chain the venue's router is deployed on.
+fn crystal_chain_id(venue: &CrystalVenueConfig) -> u64 {
+    match venue.network.unwrap_or_default() {
+        CrystalNetworkConfig::Mainnet => MONAD_CHAIN_ID,
+        CrystalNetworkConfig::Testnet => MONAD_TESTNET_CHAIN_ID,
     }
 }
 
@@ -65,6 +73,7 @@ pub fn build_crystal_live_venue(
         rpc_url: secrets.rpc_url,
         private_key_hex: secrets.private_key_hex,
         router_address,
+        chain_id: crystal_chain_id(venue),
         fees: secrets.fees,
         pending_timeout: onchain::pending_timeout(venue.pending_timeout_secs),
     };
@@ -118,6 +127,23 @@ mod tests {
             min_size: 5_000_000,
             market_type: 1,
         }
+    }
+
+    fn venue(body: serde_json::Value) -> CrystalVenueConfig {
+        serde_json::from_value(body).unwrap()
+    }
+
+    #[test]
+    fn network_selects_the_monad_chain() {
+        assert_eq!(crystal_chain_id(&venue(serde_json::json!({}))), 143);
+        assert_eq!(
+            crystal_chain_id(&venue(serde_json::json!({"network": "mainnet"}))),
+            143
+        );
+        assert_eq!(
+            crystal_chain_id(&venue(serde_json::json!({"network": "testnet"}))),
+            10143
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use super::abi::{address, call, read_uint, signature, uint};
 use super::definition::get_market;
 use super::events::{FILL, ORDERS, TRADE};
-use super::{CrystalCall, CrystalMarketParams, MONAD_CHAIN_ID, Result, error};
+use super::{CrystalCall, CrystalMarketParams, Result, error};
 use crate::evm::fees::FeeCaps;
 use crate::evm::transport::{
     JsonRpc, LogTopics, RPC_TIMEOUT, RpcTransport, RpcTransportConfig, address_topic,
@@ -20,6 +20,9 @@ pub struct CrystalRpcConfig {
     pub rpc_url: String,
     pub private_key_hex: String,
     pub router_address: String,
+    /// The chain the router is deployed on; startup refuses an RPC serving
+    /// another.
+    pub chain_id: u64,
     pub fees: FeeCaps,
     pub pending_timeout: Duration,
 }
@@ -114,13 +117,14 @@ pub(super) fn connect(
         rpc_url,
         private_key_hex,
         router_address,
+        chain_id,
         fees,
         pending_timeout,
     } = config;
     let market = params.market_address.clone();
     let transport = RpcTransport::connect(
         "Crystal",
-        MONAD_CHAIN_ID,
+        chain_id,
         RpcTransportConfig {
             rpc_url,
             private_key_hex,

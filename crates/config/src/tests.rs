@@ -579,6 +579,18 @@ fn rejects_invalid_runtime_and_venue_configs() {
             crystal.replace("\"post_only\": true", "\"post_only\": false"),
             Validation("actors[0].post_only: CRYSTAL only accepts post-only resting orders"),
         ),
+        // The default router is the mainnet deployment, which is not on
+        // testnet.
+        (
+            "crystal_testnet_venue_requires_router",
+            crystal_runtime_json(&format!("{CRYSTAL_VENUE},\n    \"network\": \"testnet\"")),
+            Validation("venue.router_address: required with network testnet"),
+        ),
+        (
+            "crystal_venue_rejects_unknown_networks",
+            crystal_runtime_json(&format!("{CRYSTAL_VENUE},\n    \"network\": \"devnet\"")),
+            Json("unknown variant `devnet`"),
+        ),
         // A misspelt safety parameter must fail loudly, not fall back to a
         // default.
         (
@@ -1483,6 +1495,22 @@ fn parses_crystal_venue() {
     assert_eq!(venue.deposited_balances, Some(true));
     assert_eq!(venue.max_order_quantity, Some(500.0));
     assert_eq!(venue.router_address, None);
+    assert_eq!(venue.network, None);
+}
+
+#[test]
+fn parses_crystal_testnet_venue() {
+    let venue = format!(
+        "{CRYSTAL_VENUE},\n    \"network\": \"testnet\",\n    \"router_address\": \"0x2222222222222222222222222222222222222222\""
+    );
+    let config = RuntimeConfig::from_json(&crystal_runtime_json(&venue)).unwrap();
+
+    let venue = config.venues[0].as_crystal().unwrap();
+    assert_eq!(venue.network, Some(CrystalNetworkConfig::Testnet));
+    assert_eq!(
+        venue.router_address.as_deref(),
+        Some("0x2222222222222222222222222222222222222222")
+    );
 }
 
 /// The valid runtime JSON trading Perpl instead of Kuru, with `venue` as the

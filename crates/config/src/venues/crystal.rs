@@ -21,6 +21,11 @@ pub struct CrystalVenueConfig {
     /// Defaults to Crystal's mainnet router.
     #[serde(default)]
     pub router_address: Option<String>,
+    /// Which Monad network the router is deployed on; defaults to mainnet.
+    /// The default router is the mainnet deployment, so `testnet` needs
+    /// `router_address`.
+    #[serde(default)]
+    pub network: Option<CrystalNetworkConfig>,
     /// Settle from Crystal deposited balances (true) or the wallet through a
     /// router approval (false). Required: the two need different funding.
     #[serde(default)]
@@ -49,6 +54,14 @@ pub struct CrystalVenueConfig {
     pub private_key_env: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CrystalNetworkConfig {
+    #[default]
+    Mainnet,
+    Testnet,
+}
+
 pub(crate) fn validate_crystal_venue(
     venue: &CrystalVenueConfig,
     errors: &mut Vec<ValidationError>,
@@ -62,6 +75,11 @@ pub(crate) fn validate_crystal_venue(
     );
     if let Some(router) = venue.router_address.as_deref() {
         validate_required_string_option(Some(router), "venue.router_address", errors);
+    } else if venue.network == Some(CrystalNetworkConfig::Testnet) {
+        errors.push(ValidationError::new(
+            "venue.router_address",
+            "required with network testnet: the default router is Crystal's mainnet deployment",
+        ));
     }
     if venue.deposited_balances.is_none() {
         errors.push(ValidationError::new(

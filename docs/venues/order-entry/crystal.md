@@ -115,7 +115,8 @@ Shutdown:
 | `tick_size` | Yes | — | Must land on market's price grid |
 | `deposited_balances` | Yes | — | `true` = Crystal deposits; `false` = wallet via router approval |
 | `target_base_quantity` | Yes | — | Base balance held when flat |
-| `router_address` | No | Crystal mainnet router | Optional contract override |
+| `router_address` | No | Crystal mainnet router | Optional contract override; required with `network` `"testnet"` |
+| `network` | No | `"mainnet"` | `"mainnet"` (Monad chain `143`) or `"testnet"` (chain `10143`); startup refuses an `RPC_URL` serving another chain |
 | `pending_timeout_secs` | No | `30` | Must exceed `22` (longest send duration) |
 | `shutdown_grace_secs` | No | `30` | Seconds to wait for shutdown cancels |
 | `max_order_quantity` | No | *(none)* | Optional per-order base size cap |

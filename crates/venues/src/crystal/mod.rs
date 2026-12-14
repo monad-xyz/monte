@@ -15,7 +15,7 @@ pub use venue::CrystalExecutionVenue;
 
 #[cfg(test)]
 use crate::evm::transport::ChainLog;
-pub use crate::evm::transport::MONAD_CHAIN_ID;
+pub use crate::evm::transport::{MONAD_CHAIN_ID, MONAD_TESTNET_CHAIN_ID};
 use crate::evm::transport::{ChainReceipt, ChainTransport};
 use crate::resting_at_startup::{cancel_resting, cancel_resting_at_startup};
 use monte_execution::{ExecutionError, RejectReason};
