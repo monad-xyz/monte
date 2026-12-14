@@ -7,7 +7,7 @@ import * as f from "../lib/format.ts";
 import { controlsEnabled } from "../lib/api.ts";
 import { setArmed, trading } from "../lib/clickTrading.ts";
 import { isDesktop } from "../lib/desktop.ts";
-import { countBySeverity, dataFrozen, setHealthFilter, setInstrumentFilter, setPref, severityOf, state, useStore, useTopics } from "../lib/store.ts";
+import { countBySeverity, dataFrozen, setHealthFilter, setInstrumentFilter, workspace, setPref, severityOf, state, useStore, useTopics } from "../lib/store.ts";
 import type { Severity } from "../lib/types.ts";
 import { sortedStrategies } from "../features/strategies/model.tsx";
 import { SEVERITY_ICON, SEVERITY_LABEL } from "../features/strategies/bits.tsx";
@@ -89,7 +89,7 @@ export function SideNav({ route }: { route: Route }) {
         {isDesktop ? brand : null}
         <NavLink route={route} to={{ page: "overview" }} icon="overview" label="Overview" kbd="g o" />
         <NavLink route={route} to={{ page: "markets" }} icon="markets" label="Instruments" kbd="g i">
-          {state.prefs.workspace.length ? <span className="sidenav__count">{state.prefs.workspace.length}</span> : null}
+          {workspace().length ? <span className="sidenav__count">{workspace().length}</span> : null}
         </NavLink>
         <NavLink route={route} to={{ page: "simulations" }} icon="flask" label="Simulations" kbd="g m" />
         <div className="sidenav__section" id="sidenav-strategies">

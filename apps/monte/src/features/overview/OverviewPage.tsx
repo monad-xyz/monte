@@ -9,7 +9,7 @@ import {
 import * as f from "../../lib/format.ts";
 import { feedProblems, telemetry } from "../../lib/health.ts";
 import {
-  countBySeverity, dataFrozen, dataNow, notConnected, now, setAcked, setHealthFilter, setInstrumentFilter, setPref, severityOf, shownBooks, state, strategyInstruments, tradedInstruments, ui, useTopics,
+  countBySeverity, dataFrozen, dataNow, notConnected, now, setAcked, setHealthFilter, setInstrumentFilter, workspace, setPref, severityOf, shownBooks, state, strategyInstruments, tradedInstruments, ui, useTopics,
   STRATEGY_VIEWS, type StrategyView, type TableView,
 } from "../../lib/store.ts";
 import { parseMarket, quoteOf, sumByCurrency, venueName } from "../../lib/market.ts";
@@ -146,7 +146,7 @@ function ModeCell({ strategy }: { strategy: Strategy }) {
 function LadderButton({ strategy }: { strategy: Strategy }) {
   const instruments = strategyInstruments(strategy);
   if (!instruments.length) return null;
-  const open = instruments.every(i => state.prefs.workspace.some(panel => panel.instrument === i));
+  const open = instruments.every(i => workspace().some(panel => panel.instrument === i));
   const name = f.strategyName(strategy.strategy_id);
   return (
     <IconButton

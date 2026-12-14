@@ -61,3 +61,38 @@
 /* A card reached with the arrow keys: the ring sits just outside it. */
 .markets__slot:focus { outline: none; }
 .markets__slot:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
+
+.instrument-views { display: flex; align-items: center; gap: var(--space-2); margin-bottom: var(--space-4); }
+.instrument-views .ds-tabs { flex: 1; min-width: 0; }
+.instrument-views .ds-tab { flex: none; }
+.instrument-views__name { max-width: min(24ch, 30vw); overflow: hidden; text-overflow: ellipsis; }
+.instrument-views__form { display: flex; flex-direction: column; min-height: 0; }
+
+/* Keep the first-visit tip and its action together as the tabs wrap. */
+.instrument-views:has(.view-tip) { container-type: inline-size; flex-wrap: wrap; }
+.view-tip {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1-5) var(--space-1-5) var(--space-1-5) var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+}
+.view-tip p {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-inline-end: var(--space-3);
+  color: var(--color-text-muted);
+  font-size: var(--text-md);
+}
+.view-tip .ds-icon, .view-tip .ds-button { flex: none; }
+@container (max-width: 39rem) {
+  .instrument-views:has(.view-tip) .ds-tabs { flex-basis: 100%; }
+  .view-tip, .view-tip p { flex: 1; }
+}
+@container (max-width: 29rem) {
+  .view-tip { display: grid; grid-template-columns: minmax(0, 1fr) auto; justify-items: start; }
+  .view-tip p { margin-inline-end: 0; }
+  .view-tip .ds-button--icon { grid-area: 1 / 2; }
+}

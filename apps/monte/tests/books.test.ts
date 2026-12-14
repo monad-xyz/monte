@@ -9,6 +9,7 @@ g.cancelAnimationFrame ??= () => {};
 g.localStorage ??= { getItem: () => null, setItem() {}, removeItem() {} };
 const store = await import("../src/lib/store.ts");
 const { state } = store;
+import { nameView } from "../src/lib/instrumentViews.ts";
 import type { Strategy } from "../src/lib/types.ts";
 
 const strategy = {
@@ -32,7 +33,7 @@ test("a strategy shows its traded books, and references only once added", () => 
 });
 
 test("the stream asks only for the books on screen", () => {
-  state.prefs = { ...state.prefs, workspace: [{ instrument: "BINANCE.BTCUSDT" }] };
+  store.setWorkspace([{ instrument: "BINANCE.BTCUSDT" }]);
   const wanted = (needs: Parameters<typeof store.wantedInstruments>[0]) => [...store.wantedInstruments(needs)].sort();
   assert.deepEqual(wanted({ strategy: null }), [], "a page without books asks for none, workspace included");
   assert.deepEqual(wanted({ strategy: null, workspace: true }), ["BINANCE.BTCUSDT"]);
@@ -55,4 +56,23 @@ test("a log read after a drop fills the lines the stream missed, once", () => {
   store.replaceLog("s1", [line(5), line(6), line(7), line(8), line(9)]);
   store.applyLog({ strategy_id: "s1", lines: [line(9), line(10)] });
   assert.deepEqual(state.logs.get("s1")!.map(l => l.id), [3, 4, 5, 6, 7, 8, 9, 10]);
+});
+
+test("switching instrument views subscribes only to the active list", () => {
+  const previous = state.prefs;
+  try {
+    store.setWorkspace([{ instrument: "A" }]);
+    const original = state.prefs.instrumentViews.active;
+    store.setPref("instrumentViews", nameView(state.prefs.instrumentViews, "new", "Second"));
+    const wanted = () => [...store.wantedInstruments({ strategy: null, workspace: true })];
+    assert.deepEqual(wanted(), []);
+    store.setWorkspace([{ instrument: "B" }]);
+    assert.deepEqual(wanted(), ["B"]);
+    store.switchInstrumentView(original);
+    assert.deepEqual(wanted(), ["A"]);
+    store.switchInstrumentView("Second");
+    assert.deepEqual(wanted(), ["B"]);
+  } finally {
+    state.prefs = previous;
+  }
 });

@@ -10,7 +10,7 @@
  */
 import type { ToastFn } from "../ds/index.ts";
 import {
-  LEVELS, MARKET_VIEWS, MARKET_WINDOWS, STRATEGY_VIEWS, openAlerts, setAcked, setHealthFilter, setInstrumentFilter, setPref, state, ui,
+  LEVELS, MARKET_VIEWS, MARKET_WINDOWS, STRATEGY_VIEWS, openAlerts, setAcked, setHealthFilter, setInstrumentFilter, workspace, setWorkspace, switchInstrumentView, setPref, state, ui,
 } from "../lib/store.ts";
 import * as f from "../lib/format.ts";
 import { STRATEGY_TABS, neighbour } from "../features/strategy/navigation.ts";
@@ -169,13 +169,13 @@ function moveCard(step: number): void | false {
   const slot = focusedSlot();
   const instrument = slot?.dataset.instrument;
   if (!instrument) return false;
-  const list = state.prefs.workspace.slice();
+  const list = workspace().slice();
   const at = list.findIndex(p => p.instrument === instrument);
   const to = at + step;
   if (at < 0 || to < 0 || to >= list.length) return;
   const [item] = list.splice(at, 1);
   list.splice(to, 0, item);
-  setPref("workspace", list);
+  setWorkspace(list);
   requestAnimationFrame(() => page()?.querySelector<HTMLElement>(`.markets__slot[data-instrument="${CSS.escape(instrument)}"]`)?.focus());
 }
 
@@ -185,7 +185,7 @@ function removeCard(deps: ShortcutDeps): void | false {
   if (!instrument) return false;
   const all = slots();
   const at = all.indexOf(slot!);
-  setPref("workspace", state.prefs.workspace.filter(p => p.instrument !== instrument));
+  setWorkspace(workspace().filter(p => p.instrument !== instrument));
   deps.toast(`Removed ${instrument}`, "info", 1800);
   requestAnimationFrame(() => {
     const rest = slots();
@@ -336,7 +336,17 @@ export function buildShortcuts(deps: ShortcutDeps): Shortcut[] {
       run: () => { const instrument = focusedSlot()?.dataset.instrument; if (!instrument) return false; toggleExpanded(instrument); },
     },
     { id: "mk-add", keys: "a", label: "Add an instrument", group: "Instruments", scope: "markets", run: () => { if (!press("[data-shortcut='add']")) return false; }, command: { icon: "plus" } },
-    { id: "mk-view", keys: "v", label: "Next view: ladders, price, both", group: "Instruments", scope: "markets", run: () => setPref("marketView", cycle(MARKET_VIEWS, state.prefs.marketView, 1)) },
+    ...([-1, 1] as const).map(step => ({
+      id: step === 1 ? "mk-next" : "mk-prev", keys: step === 1 ? "]" : "[",
+      label: step === 1 ? "Next instrument view" : "Previous instrument view", group: "Instruments", scope: "markets" as const,
+      when: () => state.prefs.instrumentViews.items.length > 1,
+      run: () => {
+        if (document.documentElement.dataset.reordering || document.querySelector('[data-reorder-grip][aria-pressed="true"]')) return false;
+        const { active, items } = state.prefs.instrumentViews;
+        switchInstrumentView(cycle(items.map(item => item.name), active, step));
+      },
+    })),
+    { id: "mk-view", keys: "v", label: "Next display mode: ladders, price, both", group: "Instruments", scope: "markets", run: () => setPref("marketView", cycle(MARKET_VIEWS, state.prefs.marketView, 1)) },
     {
       id: "mk-window", keys: "w", label: "Next chart window", group: "Instruments", scope: "markets",
       run: () => {

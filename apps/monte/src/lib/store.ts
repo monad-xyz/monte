@@ -4,6 +4,7 @@
 // Updates are grouped by topic and flushed once per animation frame; a
 // component re-renders only when a topic it reads has changed (`useTopics`).
 
+import { activePanels, editPanels, selectView, type Panel } from "./instrumentViews.ts";
 import type { Access } from "./controlPolicy.ts";
 import { resolveMode, type ThemeMode } from "./appearance.ts";
 import { LEVELS, MARKET_VIEWS, MARKET_WINDOWS, PREFS_KEY, RAIL_WIDTH, STRATEGY_TABS, STRATEGY_VIEWS, TABLE_VIEWS, loadPrefs, validPrefs, type MarketView, type Prefs, type StrategyTab, type StrategyView, type TableView } from "./prefs.ts";
@@ -301,10 +302,10 @@ export function onLayoutChange(hook: ((change: LayoutChange) => void) | null) {
 }
 
 /** Preferences that rearrange cards: the cards travel to their new places. */
-const LAYOUT_PREFS = new Set<keyof Prefs>(["workspace", "levels", "bookLevels", "layouts", "marketView", "expanded", "strategyBooks"]);
+const LAYOUT_PREFS = new Set<keyof Prefs>(["instrumentViews", "levels", "bookLevels", "layouts", "marketView", "expanded", "strategyBooks"]);
 
 export function setPref<K extends keyof Prefs>(key: K, value: Prefs[K]) {
-  if (LAYOUT_PREFS.has(key) && value !== state.prefs[key]) beforeLayout?.({ kind: "cards", exits: key === "workspace" });
+  if (LAYOUT_PREFS.has(key) && value !== state.prefs[key]) beforeLayout?.({ kind: "cards", exits: key === "instrumentViews" });
   state.prefs = { ...state.prefs, [key]: value };
   // Choosing light or dark (the toggle, Shift+T) stops following the system.
   if (key === "theme") state.prefs.themeMode = value as Prefs["theme"];
@@ -321,6 +322,20 @@ export function setPref<K extends keyof Prefs>(key: K, value: Prefs[K]) {
     }
   }
   invalidate("prefs");
+}
+
+export function workspace() {
+  return activePanels(state.prefs.instrumentViews);
+}
+
+export function setWorkspace(panels: Panel[]) {
+  setPref("instrumentViews", editPanels(state.prefs.instrumentViews, panels));
+}
+
+export function switchInstrumentView(name: string) {
+  const views = state.prefs.instrumentViews;
+  const next = selectView(views, name);
+  if (next !== views) setPref("instrumentViews", next);
 }
 
 // ---------- backend updates ----------
@@ -1039,7 +1054,7 @@ export interface BookNeeds {
  * for and not shown costs every page watching this backend, not just this one.
  */
 export function wantedInstruments(needs: BookNeeds): Set<string> {
-  const wanted = new Set(needs.workspace ? state.prefs.workspace.map(panel => panel.instrument) : []);
+  const wanted = new Set(needs.workspace ? workspace().map(panel => panel.instrument) : []);
   const strategy = needs.strategy ? state.strategies.get(needs.strategy) : null;
   for (const instrument of shownBooks(strategy)) wanted.add(instrument);
   if (needs.traded) for (const instrument of tradedInstruments(strategy)) wanted.add(instrument);

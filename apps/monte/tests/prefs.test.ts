@@ -20,14 +20,14 @@ test("validPrefs puts back unknown choices", () => {
 test("validPrefs clamps numbers and drops malformed lists", () => {
   const out = prefs({
     levels: 9999, bookLevels: "abc", railWidth: 10,
-    workspace: [{ instrument: "a" }, null, { instrument: 3 }],
+    instrumentViews: { active: "A", items: [{ name: "A", panels: [{ instrument: "a" }, null, { instrument: 3 }] }] },
     layouts: { ok: ["x", "y"], bad: [1], worse: "z" },
     expanded: "no",
   });
   assert.equal(out.levels, LEVELS.max);
   assert.equal(out.bookLevels, DEFAULT_PREFS.bookLevels);
   assert.equal(out.railWidth, RAIL_WIDTH.min);
-  assert.deepEqual(out.workspace, [{ instrument: "a" }]);
+  assert.deepEqual(out.instrumentViews.items[0].panels, [{ instrument: "a" }]);
   assert.deepEqual(out.layouts, { ok: ["x", "y"] });
   assert.deepEqual(out.expanded, []);
 });

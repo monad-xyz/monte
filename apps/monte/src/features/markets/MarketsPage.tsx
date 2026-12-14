@@ -9,13 +9,14 @@ import {
   Button, EmptyState, MenuItem, MenuLabel, Grip, IconButton, cx, PageHeader, Popover, ScrollRow, SearchField, Segmented, Stepper, useConfirm, useReorder, useToast, type Reorderable,
 } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
-import { LEVELS, MARKET_WINDOWS, now, setPref, state, strategyInstruments, useTopics, type MarketView } from "../../lib/store.ts";
+import { LEVELS, MARKET_WINDOWS, now, workspace, setWorkspace, setPref, state, strategyInstruments, useTopics, type MarketView } from "../../lib/store.ts";
 import { strategiesOn } from "../../lib/ownOrders.ts";
 import { LadderCard, bookDecimals, cardStrategy, toggleExpanded } from "../books/Ladder.tsx";
 import { midText } from "../books/marks.tsx";
 import { MarketCanvas } from "../books/MarketCanvas.tsx";
 import { MarketName, VenueLogo } from "../assets/MarketIdentity.tsx";
 import { venueName } from "../../lib/market.ts";
+import { InstrumentViews } from "./InstrumentViews.tsx";
 import { addPanels } from "./panels.ts";
 import "./markets.css";
 
@@ -74,7 +75,7 @@ function Catalog({ onDone }: { onDone: () => void }) {
   useTopics("instruments", "books");
   const toast = useToast();
   const [query, setQuery] = useState("");
-  const inWorkspace = new Set(state.prefs.workspace.map(panel => panel.instrument));
+  const inWorkspace = new Set(workspace().map(panel => panel.instrument));
   const groups = new Map<string, string[]>();
   for (const instrument of Array.from(state.instruments).sort()) {
     if (query && !instrument.toLowerCase().includes(query.trim().toLowerCase())) continue;
@@ -124,16 +125,18 @@ export function MarketsPage() {
   useTopics("books", "prefs", "strategies", "tick");
   const [catalogOpen, setCatalogOpen] = useState(false);
   const toast = useToast();
-  const panels = state.prefs.workspace;
+  const panels = workspace();
 
   const reorder = useReorder<HTMLDivElement>({
     count: panels.length,
     label: index => panels[index]?.instrument ?? "",
     onMove: (from, to) => {
-      const next = state.prefs.workspace.slice();
+      // A drop can finish after the operator has switched views.
+      if (workspace() !== panels) return;
+      const next = panels.slice();
       const [moved] = next.splice(from, 1);
       next.splice(to, 0, moved);
-      setPref("workspace", next);
+      setWorkspace(next);
     },
   });
 
@@ -141,7 +144,7 @@ export function MarketsPage() {
   const charts = view !== "ladders";
   const reorderTo = (next: { instrument: string }[]) => {
     const changed = next.some((panel, i) => panel.instrument !== panels[i]?.instrument);
-    if (changed) setPref("workspace", next);
+    if (changed) setWorkspace(next);
     toast(changed ? "Reordered" : "Already in that order", "info", 1500);
   };
   const confirm = useConfirm();
@@ -163,12 +166,12 @@ export function MarketsPage() {
                 onClick={async () => {
                   // The workspace took a while to arrange and there is no undo.
                   const ok = await confirm({
-                    title: `Remove all ${panels.length} ${f.plural(panels.length, "instrument")}?`,
-                    body: "The workspace is emptied, with its order. Instruments can be added again from Add instrument.",
+                    title: `Clear “${state.prefs.instrumentViews.active}”?`,
+                    body: `Remove all ${panels.length} ${f.plural(panels.length, "instrument")} from this view? Other views stay unchanged.`,
                     confirmLabel: "Remove all",
                   });
-                  if (!ok) return;
-                  setPref("workspace", []);
+                  if (!ok || workspace() !== panels) return;
+                  setWorkspace([]);
                   toast(`Cleared ${panels.length} ${f.plural(panels.length, "book")}`, "info", 2500);
                 }}
               >
@@ -181,9 +184,10 @@ export function MarketsPage() {
           </>
         }
       />
+      <InstrumentViews views={state.prefs.instrumentViews} />
       {panels.length ? (
         <ScrollRow className="markets-toolbar" role="toolbar" aria-label="Markets view">
-          <Segmented label="View" value={view} onChange={value => setPref("marketView", value)} options={VIEWS} />
+          <Segmented label="Display mode" value={view} onChange={value => setPref("marketView", value)} options={VIEWS} />
           <span className="markets-toolbar__sep" aria-hidden="true" />
           <Segmented label="Chart window" value={state.prefs.marketWindow} onChange={value => setPref("marketWindow", value)} options={MARKET_WINDOWS.map(w => ({ ...w, title: `The last ${w.label.replace("m", " min")}` }))} />
           <span className="markets-toolbar__sep" aria-hidden="true" />
@@ -211,7 +215,7 @@ export function MarketsPage() {
             title="Build your instrument view"
             action={<Button variant="primary" icon="plus" onClick={() => setCatalogOpen(true)}>Add instrument</Button>}
           >
-            Add the books you want to watch. Cards can be reordered by dragging their header, and the layout is kept between sessions.
+            Add instruments to this view, then drag their headers to reorder them.
           </EmptyState>
         </div>
       ) : (
@@ -226,7 +230,7 @@ export function MarketsPage() {
                 variant="ghost"
                 label={`Remove ${panel.instrument}`}
                 onPointerDown={event => event.stopPropagation()}
-                onClick={() => setPref("workspace", state.prefs.workspace.filter(p => p.instrument !== panel.instrument))}
+                onClick={() => setWorkspace(workspace().filter(p => p.instrument !== panel.instrument))}
               />
             );
             const handles = { handle: reorder.handle(index), grip: reorder.grip(index) };

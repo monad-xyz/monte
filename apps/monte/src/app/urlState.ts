@@ -4,9 +4,10 @@
 
 import { useEffect, useRef } from "react";
 import {
-  LEVELS, MARKET_VIEWS, MARKET_WINDOWS, STRATEGY_TABS, TABLE_VIEWS, setHealthFilter, setInstrumentFilter, setPref, state, ui, useTopics, STRATEGY_VIEWS,
+  LEVELS, MARKET_VIEWS, MARKET_WINDOWS, STRATEGY_TABS, TABLE_VIEWS, setHealthFilter, setInstrumentFilter, workspace, setPref, state, ui, useTopics, STRATEGY_VIEWS,
   type StrategyView,
 } from "../lib/store.ts";
+import { openLinkedView } from "../lib/instrumentViews.ts";
 import { DEFAULT_PREFS } from "../lib/prefs.ts";
 import { COMPARE_VIEWS, SIM_TABS, setCompare, setCompareView, setSimTab, simView, useSimView } from "../lib/simulations.ts";
 import type { Severity } from "../lib/types.ts";
@@ -52,9 +53,8 @@ function applyFromUrl(hash: string) {
     const list = (name: string) => (params.get(name) ?? "").split(",").map(item => item.trim()).filter(Boolean);
     if (params.has("markets")) {
       const markets = Array.from(new Set(list("markets")));
-      if (markets.join(",") !== state.prefs.workspace.map(panel => panel.instrument).join(",")) {
-        setPref("workspace", markets.map(instrument => ({ instrument })));
-      }
+      const next = openLinkedView(state.prefs.instrumentViews, markets);
+      if (next !== state.prefs.instrumentViews) setPref("instrumentViews", next);
     }
     const view = pick(params.get("view"), MARKET_VIEWS);
     if (view && view !== state.prefs.marketView) setPref("marketView", view);
@@ -91,13 +91,14 @@ function currentParams(hash: string): URLSearchParams {
       if (simView().compareView !== "table") params.set("figures", simView().compareView);
     }
   } else if (route.page === "markets") {
-    if (state.prefs.workspace.length) params.set("markets", state.prefs.workspace.map(panel => panel.instrument).join(","));
+    const instruments = workspace().map(panel => panel.instrument);
+    if (instruments.length) params.set("markets", instruments.join(","));
     if (state.prefs.marketView !== DEFAULT_PREFS.marketView) params.set("view", state.prefs.marketView);
     const chartWindow = MARKET_WINDOWS.find(w => w.value === state.prefs.marketWindow);
     if (chartWindow && chartWindow.value !== DEFAULT_PREFS.marketWindow) params.set("window", chartWindow.label);
     if (!state.prefs.marketOrders) params.set("orders", "0");
     params.set("levels", String(state.prefs.levels));
-    const open = state.prefs.expanded.filter(i => state.prefs.workspace.some(panel => panel.instrument === i));
+    const open = state.prefs.expanded.filter(i => instruments.includes(i));
     if (open.length && state.prefs.marketView === "ladders") params.set("expanded", open.join(","));
   }
   return params;

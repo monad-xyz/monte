@@ -1,8 +1,8 @@
-import { state, setPref } from "../../lib/store.ts";
+import { workspace, setWorkspace } from "../../lib/store.ts";
 
 export function addPanels(instruments: string[]): number {
-  const existing = new Set(state.prefs.workspace.map(panel => panel.instrument));
-  const added = instruments.filter(i => !existing.has(i));
-  if (added.length) setPref("workspace", state.prefs.workspace.concat(added.map(instrument => ({ instrument }))));
+  const existing = new Set(workspace().map(panel => panel.instrument));
+  const added = [...new Set(instruments)].filter(i => !existing.has(i));
+  if (added.length) setWorkspace(workspace().concat(added.map(instrument => ({ instrument }))));
   return added.length;
 }

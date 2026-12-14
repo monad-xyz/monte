@@ -85,7 +85,16 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
   arrows, `Space` to drop, `Esc` to undo; the figures under the title can
   be selected and copied instead), sorted by name or with the
   instruments a trading strategy uses first, kept between sessions. Each
-  strategy row of the overview opens its instruments here. Three views:
+  strategy row of the overview adds its instruments to the active view.
+  Your existing list becomes **Main**. On the first visit with only this
+  default view, a dismissible tip explains how tabs work.
+  Choose **New view** to start empty,
+  or use the view options (…) to duplicate, rename or delete the current view.
+  Click a tab or press `[` or `]` to switch. Each view automatically saves
+  its instruments and their order locally. Chart settings and levels are
+  shared. Links carry the ordered instruments without local view names.
+  An unfamiliar list opens in a separate **Shared** view.
+  Three display modes:
   **Ladders** (level lists; any card can open its chart), **Price** (every
   instrument as a chart) and **Both** (every card with its chart). Charts show
   1, 5, 15 or 30 minutes; **Orders** turns our orders and fills on them on
@@ -570,11 +579,12 @@ Rules the keys keep:
 | `w` | Strategy | Next price chart window |
 | `+` / `-` | Strategy, Instruments | More / fewer book levels |
 | `Esc` | Strategy | Fold the floating panel, then back to Overview |
+| `[` / `]` | Instruments | Previous / next instrument view |
 | Arrows | Instruments | Move between cards |
 | `Alt`+arrows | Instruments | Move the focused card |
 | `x`, `Delete` | Instruments | Remove the focused card |
 | `Enter` | Instruments | Show or hide the focused card's chart (ladders view) |
-| `a` / `v` / `w` / `o` | Instruments | Add an instrument / next view / next window / our orders on charts |
+| `a` / `v` / `w` / `o` | Instruments | Add an instrument / next display mode / next window / our orders on charts |
 | `←` / `→` on the panel edge | Strategy | Resize the side panel (`Shift` for bigger steps, `Enter` resets) |
 
 `Enter`, `Space` and the arrows on a focused button, menu or set of options
