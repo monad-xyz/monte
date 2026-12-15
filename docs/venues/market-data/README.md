@@ -14,7 +14,6 @@ recorder.
 | [Kuru (KURU2)](kuru2.md) | Monad | N/A | Order by order | Atomic | Yes (RPC / ClickHouse) | Yes (OrderByOrder) | [Yes](../order-entry/kuru2.md) |
 | [HelloTrade](hellotrade.md) | Off-chain (Monad) | Tokyo | Levels (images) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/hellotrade.md) |
 | [Crystal](crystal.md) | Monad | N/A | Order by order | Atomic | Yes (RPC) | Yes (OrderByOrder) | [Yes](../order-entry/crystal.md) |
-| [Perpl](perpl.md) | Monad | N/A | Order by order | Atomic | Yes (RPC) | Yes (OrderByOrder) | [Yes](../order-entry/perpl.md) |
 | [Aero Slipstream](slipstream.md) | Base, Elysium | N/A | Levels (AMM curve) | Atomic | Yes (RPC) | Signals only | No |
 | [Aftermath Perps](aftermath-perps.md) | Sui | N/A | Order by order | Atomic | Yes (gRPC / GraphQL) | Yes (OrderByOrder) | [Yes](../order-entry/aftermath-perps.md) |
 | [ATLAS](atlas.md) | Off-chain (Zero) | Tokyo | Levels (diffs + BBO) | Sequence-gated | Live-only | Signals only | [Yes](../order-entry/atlas.md) |

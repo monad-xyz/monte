@@ -2,7 +2,7 @@
 
 - Read `docs/architecture/prod-strategy-architecture.md` and
   `docs/concepts/order-management.md` first. Hyperliquid (#320, then #411)
-  is the reference for an off-chain venue, Perpl or Crystal for an on-chain
+  is the reference for an off-chain venue, Crystal for an on-chain
   one.
 - Record the venue first (see [New Market Data Sources](new-market-data-source.md)).
   A strategy trades from its live stream, and simulation replays its recordings.

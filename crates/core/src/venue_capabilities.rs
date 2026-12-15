@@ -165,13 +165,6 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             requires_post_only: true,
             ..NO_ADAPTER
         },
-        // `Change` names the exchange's order ID, which only the ack provides.
-        // No cancel-all: `execOrders` takes a `Cancel` per order.
-        "PERPL" => VenueCapabilities {
-            client_order_ids: false,
-            requires_post_only: true,
-            ..NO_ADAPTER
-        },
         // The trader order ID is assigned before sending; no modify. A signed
         // `cancelAll` with `targetScope` `Instrument` cancels the instrument,
         // and each order it removes gets its own `Cancelled` report (measured
@@ -487,16 +480,6 @@ mod tests {
             (
                 "CRYSTAL",
                 true,
-                ModifySupport::Supported,
-                true,
-                ModifyPipelining::None,
-                true,
-                true,
-                false,
-            ),
-            (
-                "PERPL",
-                false,
                 ModifySupport::Supported,
                 true,
                 ModifyPipelining::None,

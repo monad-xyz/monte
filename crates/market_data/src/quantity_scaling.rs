@@ -89,14 +89,6 @@ pub(crate) fn scale_update(update: &mut MarketDataUpdate, multiplier: f64) {
             update.notional *= multiplier;
             update.maker_fee_quote *= multiplier;
         }
-        MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Perpl(update)) => {
-            scale_order(&mut update.order_book_update, multiplier);
-            update.trade_update.size *= multiplier;
-            update.filled_lot *= multiplier;
-            if let Some(size) = &mut update.remaining_lot {
-                *size *= multiplier;
-            }
-        }
         MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Crystal(update)) => {
             scale_order(&mut update.order_book_update, multiplier);
             update.trade_update.size *= multiplier;

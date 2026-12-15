@@ -73,10 +73,9 @@ The glossary separates two things that share `tests/fixtures/`:
 - **Fixture**: a checked-in expected output a test compares against: a
   sample table, or a simulation's actions, responses, states, and result.
 - **Test data**: checked-in inputs a test reads: segments under
-  `tests/fixtures/market_data/<venue>/`, raw venue messages
+  `tests/fixtures/market_data/<venue>/` and raw venue messages
   (`tests/fixtures/kraken/messages*.jsonl`,
-  `tests/fixtures/hellotrade/messages.jsonl`), and fake RPC servers
-  (`tests/perpl_rpc_fixture.py`).
+  `tests/fixtures/hellotrade/messages.jsonl`).
 
 Test data from venues whose data may not be redistributed is synthetic. The
 Binance, Bybit, OKX, Coinbase, Kraken, Hyperliquid, and Lighter segments
@@ -96,13 +95,12 @@ regenerate a fixture to make a test pass without explaining every change.
 through the production API (`SignalSampling.run` in
 `monte.signal_sampling`), which builds the `signal_sampling` binary
 with cargo, and compares the sample table to a CSV fixture. Tests that
-exercise a venue parser end to end (HelloTrade, Perpl) first run that
+exercise a venue parser end to end (HelloTrade) first run that
 venue's recorder over test data to produce segments.
 
 Fixtures are named
 `tests/fixtures/<venue>_<symbol>_<what>_<date>_<start>_<end>.csv`, with a
-few in subdirectories (`hellotrade/`, `perpl_book/`,
-`perpl_position_closed/`) that have their own READMEs.
+few in subdirectories (`hellotrade/`) that have their own READMEs.
 
 What a signal sampling test must contain is in
 [Write a New Signal](writing-a-new-signal.md): at least 200 rows, a sampler
@@ -164,23 +162,22 @@ one subdirectory per strategy instead.
 | --- | --- |
 | `every_update_round_trips_through_the_live_envelope` (`crates/market_data/src/live_publish.rs`) | Every `MarketDataUpdate` variant survives the live stream unchanged. A new field or variant needs a case with every optional field set. |
 | `markets_recorded_before_the_rule_keep_their_names` (each resolver in `crates/venues`) | The instrument names already recorded for each venue. |
-| Venue parser tests in `crates/market_data` | Parsing of checked-in raw messages and archives (Kraken, HelloTrade, Crystal, Perpl). |
+| Venue parser tests in `crates/market_data` | Parsing of checked-in raw messages and archives (Kraken, HelloTrade, Crystal). |
 | `crates/market_data/tests/simple_strategy_replay.rs` | A small replay that drives orders from a valuation, end to end in Rust. |
 
 Feed replay has unit tests only, no fixtures.
 
 ## Making Test Data
 
-On-chain test data for `PERPL` (and the retired `KURU1` venue, via
-`--exchange kuru`) comes from `scripts/market_data/fixture.py`, which writes
-the seed book snapshot from the minute before the window and the events through
-60 seconds after it, as `SEGMENT_SECONDS=900` segments. Run it with `plan`
-first, then `run`; the full example is in
-[Data Backfill](../operations/data-backfill/fixtures.md). Test data for
-`KURU2` (the active Kuru protocol) and other on-chain venues (`CRYSTAL`,
-`UNIV3`, `UNIV4`, `SLIPSTREAM`) is recorded directly by their recorders under
-`tests/fixtures/market_data/<venue>/`. Keep windows short: every segment is
-checked in.
+On-chain test data for the retired `KURU1` venue (via `--exchange kuru`) comes
+from `scripts/market_data/fixture.py`, which writes the seed book snapshot from
+the minute before the window and the events through 60 seconds after it, as
+`SEGMENT_SECONDS=900` segments. Run it with `plan` first, then `run`; the full
+example is in [Data Backfill](../operations/data-backfill/fixtures.md). Test
+data for `KURU2` (the active Kuru protocol) and other on-chain venues
+(`CRYSTAL`, `UNIV3`, `UNIV4`, `SLIPSTREAM`) is recorded directly by their
+recorders under `tests/fixtures/market_data/<venue>/`. Keep windows short:
+every segment is checked in.
 
 ## Reviewing A Fixture Diff
 

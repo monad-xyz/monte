@@ -1,10 +1,10 @@
-//! Live venues whose order entry runs on a worker thread (Crystal, Perpl,
+//! Live venues whose order entry runs on a worker thread (Crystal,
 //! HelloTrade, Hyperliquid, Lighter, ATLAS): the one type the live runner drives for all of
 //! them, and the size limits each sits behind.
 
 use crate::{
     RuntimeBuildError, aftermath_perps, atlas, based, binance, bybit, coinbase, crystal, hellotrade,
-    hyperliquid, kraken, lighter, okx, perpl, univ3, univ4,
+    hyperliquid, kraken, lighter, okx, univ3, univ4,
 };
 use monte_config::VenueConfig;
 use monte_execution::{ExecutionLimits, GuardedExecutionVenue};
@@ -53,10 +53,6 @@ pub fn build_worker_live_venue(
             univ4::univ4_shutdown_grace(venue),
             OrderSizeRules::default(),
         )),
-        VenueConfig::Perpl(venue) => {
-            let (live, order_rules) = perpl::build_perpl_live_venue(config)?;
-            Ok((live, perpl::perpl_shutdown_grace(venue), order_rules))
-        }
         VenueConfig::HelloTrade(venue) => {
             let (live, order_rules) = hellotrade::build_hellotrade_live_venue(config)?;
             Ok((

@@ -531,7 +531,7 @@ Venues also deliver trades and book updates in different orders (see
    `on_trade_update`, fires a synthetic book callback (`is_synthetic = true`),
    and 5–80 ms later the venue sends the real book update showing the same
    reduced depth.
-2. **Order-by-order venues (`KURU2`, `PERPL`, `CRYSTAL`):** a
+2. **Order-by-order venues (`KURU2`, `CRYSTAL`):** a
    `TradeOrderUpdate` runs `on_book_update` (removing the filled order) and
    `on_trade_update` in the same packet.
 3. **Non-leading-trade aggregate venues (`COINBASE`):** `apply_trade_impact`

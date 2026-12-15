@@ -79,7 +79,7 @@ A feed seeds in one of two ways:
   subscription reaches (Databento's `MBP-1`/`CMBP-1` is the best bid and ask
   alone, `MBP-10` is 10 levels, and `MBO` is order-by-order). Either a venue
   snapshot, or a recorder's book snapshot for an order-by-order venue (Kuru,
-  KURU2, Perpl, Crystal, Databento MBO), which a live strategy waits up to
+  KURU2, Crystal, Databento MBO), which a live strategy waits up to
   about a minute for. After seeding, the live runtime ignores a recorder's
   later book snapshots. Venue snapshots are applied, except on a seeded
   order-by-order feed: its recorder sends its own, so a venue snapshot there
@@ -170,7 +170,7 @@ stale when **no envelope has arrived for it** for longer than its limit:
 | Feed | Default limit | Why |
 | --- | --- | --- |
 | Off-chain venue (Binance, Bitget, Bybit, CDC, Coinbase, Extended, Gate, KuCoin, OKX, Kraken, Hyperliquid, Lighter, Polymarket, QFEX, Travix, Upbit, Databento, HelloTrade, Pyth Pro) | 30 s | Each recorder publishes every venue stream message it receives, and a venue stream keeps sending while its market trades. The same 30 s that makes arriving data stale. |
-| On chain (Kuru, KURU2, Perpl, Crystal, SLIPSTREAM, UNIV3, UNIV4) | 90 s | The recorder publishes only blocks that touch the market, so a quiet market can send no update for minutes. It also publishes the whole book every minute of block time, which is the signal a healthy quiet feed always sends: one minute, plus the same 30 s. |
+| On chain (Kuru, KURU2, Crystal, SLIPSTREAM, UNIV3, UNIV4) | 90 s | The recorder publishes only blocks that touch the market, so a quiet market can send no update for minutes. It also publishes the whole book every minute of block time, which is the signal a healthy quiet feed always sends: one minute, plus the same 30 s. |
 
 In the committed fixture recordings, no off-chain venue feed goes longer than about
 11 s without an envelope (Binance and Coinbase MON), and a quiet Crystal MON

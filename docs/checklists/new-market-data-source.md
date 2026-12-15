@@ -63,8 +63,7 @@
   Dashboard.
 - No recorder reads a checked-in market config, and none may be added.
   `crates/market_data/config/` holds only `instrument-metadata.json`
-  (quantity multipliers that are not 1) and `perpl-market-ids.json` (the
-  Perpl market ID order entry trades for each instrument).
+  (quantity multipliers that are not 1).
 - Every recorder records only its recorded instruments, from the file
   `MARKET_DATA_RECORDED_INSTRUMENTS` names (each unit's `instruments` in the
   production services config); there is no "all". The host lists the venue's

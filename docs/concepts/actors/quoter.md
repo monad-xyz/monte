@@ -11,7 +11,7 @@
   side, but wider** by `prop_skew_entry_widen` (default `0`: no widening). At
   `iterations_max` that side stops.
 - **`price_change_mode` sequences a reprice** (default `cancel_and_submit`).
-  `modify` needs a venue with a native modify (Crystal, Perpl, Hyperliquid,
+  `modify` needs a venue with a native modify (Crystal, Hyperliquid,
   OKX, Binance), or KURU2 with `post_only`, and a single level.
 - **`num_levels > 1` rests a ladder** spaced by `level_spacing`. The band
   applies to the innermost order; while it holds, the ladder holds.
@@ -146,7 +146,7 @@ entry side, but wider:
 | `submit_then_cancel` | Submit the new order first. The old one stays resting, and no other replacement is sent while the new one is pending. Once it is accepted, cancel stale same-side orders by internal order ID. | Continuous quoting with no gap even if the new order rejects, at the cost of higher double-fill risk while both orders rest. |
 | `modify` | One request cancels the old order and submits the new price and size as a new order. Until the venue answers, the old order cannot be canceled or modified again. | Atomic single request with no double-fill gap, saving venue rate-limit budget and on-chain gas where supported. |
 
-`modify` needs a venue with a native modify: Crystal, Perpl, Hyperliquid,
+`modify` needs a venue with a native modify: Crystal, Hyperliquid,
 OKX, and Binance. On KURU2 it needs `post_only: true`: the venue then sends each modify as one
 in-place `replaceBySlotPacked`, one transaction where a cancel-then-submit
 reprice costs two. Strategy validation, live and in simulation, rejects a

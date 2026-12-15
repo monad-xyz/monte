@@ -61,7 +61,6 @@ pub use size_rules::{RecordedSizeRules, recorded_base_asset, recorded_size_rules
 use crate::aftermath_perps::replay::AftermathPerpsHistoricalSource;
 use crate::crystal::replay::CrystalHistoricalSource;
 use crate::kuru2::replay::Kuru2HistoricalSource;
-use crate::perpl::replay::PerplHistoricalSource;
 use crate::recorder_common::env_var_any;
 use monte_core::{InstrumentId, Side, Timestamp};
 use monte_engine::{MarketDataPacket, MarketDataUpdate, SourceExchange};
@@ -902,16 +901,6 @@ impl HistoricalMarketDataReader {
                 profile.as_deref_mut(),
             ),
             "UPBIT" => UpbitHistoricalSource.load_packets(
-                &self.market_data_root,
-                instrument,
-                start_ns,
-                end_ns,
-                require_end_coverage,
-                continuation.as_deref_mut(),
-                #[cfg(feature = "profiling")]
-                profile.as_deref_mut(),
-            ),
-            "PERPL" => PerplHistoricalSource.load_packets(
                 &self.market_data_root,
                 instrument,
                 start_ns,

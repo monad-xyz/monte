@@ -1,4 +1,4 @@
-//! What the on-chain worker venues (Crystal, Perpl) take from the environment
+//! What the on-chain worker venues (Crystal, Univ3, Univ4) take from the environment
 //! (the `--secrets-env` file):
 //!
 //! - `RPC_URL`

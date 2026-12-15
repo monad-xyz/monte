@@ -60,7 +60,7 @@ practice:
 | Product type | Plain-English meaning | Naming pattern | Real examples |
 | --- | --- | --- | --- |
 | **Spot** | Direct exchange of actual tokens or assets. To sell spot, your account must hold the base asset. | `VENUE.<BASE><QUOTE>` | `BINANCE.BTCUSDT`, `COINBASE.MONUSD`, `KURU2.MONUSDC` |
-| **Perpetual ("perp")** | A margin-backed derivative with no expiry date that tracks an asset's price. Lets you go long or short easily using collateral. | Symbol ends in **`P`** | `BINANCE.BTCUSDTP`, `HYPERLIQUID.BTCUSDCP`, `PERPL.MONAUSDP`, `OKX.XAUUSDTP` |
+| **Perpetual ("perp")** | A margin-backed derivative with no expiry date that tracks an asset's price. Lets you go long or short easily using collateral. | Symbol ends in **`P`** | `BINANCE.BTCUSDTP`, `HYPERLIQUID.BTCUSDCP`, `OKX.XAUUSDTP` |
 | **AMM pool** | An on-chain Automated Market Maker (no resting orders; liquidity sits on a price curve). `monte` turns the curve into price levels. | `VENUE.<chain_id>.<BASE><QUOTE>_<fee_or_tick>` | `UNIV4.143.MONUSDC_500`, `UNIV3.143.WETHUSDC_500`, `SLIPSTREAM.8453.ETHUSDC_100` |
 | **US equities (via Databento)** | Stock market feeds. One stock recorded under multiple feeds/schemas is multiple instruments. | `DB.EQUSM.<TICKER>` (composite) or `<MIC>.<SCHEMA>.<TICKER>` | `DB.EQUSM.SPY`, `XNAS.DBMBP10.SPY`, `XNAS.DBMBO.SPY` |
 | **Prediction market** | Binary outcome shares priced between `$0.00` and `$1.00` (representing implied probability). | `POLYMARKET.<SLUG>_<OUTCOME>_<HASH8>` · `HYPERLIQUID.OUTCOME.<ID>_<SIDE>` | `POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172`, `HYPERLIQUID.OUTCOME.71338_YES`, `HYPERLIQUID.OUTCOME.67562_LONG`, `HYPERLIQUID.OUTCOME.70373_NOP` |
@@ -112,7 +112,6 @@ or integer ID.
 | Venue | Native ID (in recorder config) | Canonical Instrument ID (everywhere else) |
 | --- | --- | --- |
 | KURU2 | `{"market_address": "0x..."}` | `KURU2.MONUSDC` |
-| Perpl | `{"market_id": 31}` | `PERPL.SOLAUSDP` |
 | Binance | `{"category": "perp", "symbol": "BTCUSDT"}` | `BINANCE.BTCUSDTP` |
 | Coinbase | `{"product_id": "MON-USD"}` | `COINBASE.MONUSD` |
 | Hyperliquid (perp) | `{"coin": "xyz:TSLA"}` | `HYPERLIQUID.XYZ.TSLAUSDCP` |

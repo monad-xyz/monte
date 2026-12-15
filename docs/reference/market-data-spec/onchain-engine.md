@@ -1,6 +1,6 @@
 # On-chain Recording Engine
 
-- **One shared loop for all on-chain venues** (Crystal, Kuru, KURU2, Perpl,
+- **One shared loop for all on-chain venues** (Crystal, Kuru, KURU2,
   SLIPSTREAM, UNIV3, UNIV4) in
   [`src/onchain/engine.rs`](../../../crates/market_data/src/onchain/engine.rs).
 - **`END_BLOCK` selects bounded backfill vs. live follow mode:** bounded runs
@@ -76,10 +76,8 @@ example from a watcher on its recorded instruments file. Kuru does, so markets c
 - **The window is also the backfill unit.**
 - **Follow mode writes closed windows on a background thread**, one per
   recorder at nice 10, so compressing 15 minutes of rows does not hold up the
-  live stream at each boundary. Windows are written in the order they closed,
-  and what a venue persists for a window (`OnchainVenue::persisted`, Perpl's
-  expired orders) is taken as of the window's end and written after its
-  files. A failed write stops the recorder at its next block. A window still
+  live stream at each boundary. Windows are written in the order they closed.
+  A failed write stops the recorder at its next block. A window still
   queued when the process is killed is missing on disk, and the next run
   records it again, as it does one a kill interrupted mid-write. Bounded runs
   write inline.
@@ -133,7 +131,6 @@ How each venue seeds:
 | --- | --- |
 | Kuru, KURU2 | The archive only. KURU2's first run must therefore start at market deployment. |
 | Crystal | Always walks the chain: each market at its own newest snapshot block, or every market at the block before `START_BLOCK` for a backfill. |
-| Perpl | Walks the chain by default, falling back to the archive. Also keeps expired-order metadata (`perpl/checkpoint/expired_orders.json`), which no snapshot carries. |
 | SLIPSTREAM | Always reads each pool's state from its chain-specific storage layout (`(6, 16, 17, 18)` on Base, `(6, 13, 14, 15)` on Elysium) plus instantaneous `fee()` and `unstakedFee()`. |
 | UNIV3 | Always reads each pool's state from its storage: at its own newest snapshot block, at the block before `START_BLOCK` for a backfill, or at the finalized head with nothing archived. |
 | UNIV4 | Always reads each pool's state from the pool manager's storage: at its own newest snapshot block, at the block before `START_BLOCK` for a backfill, or at the finalized head with nothing archived. |
@@ -226,7 +223,7 @@ Every on-chain venue writes the same OCF metadata keys:
 | --- | --- |
 | `exchange` | The venue, such as `KURU2` |
 | `instrument` | Canonical instrument ID, such as `KURU2.MONUSDC` |
-| `market` | The market's directory name: a lowercase hex address, or Perpl's numeric market id |
+| `market` | The market's directory name: a lowercase hex address (or pool ID) |
 | `schema_version` | `v1` |
 | `window_start_ns` | Inclusive file start, epoch nanoseconds |
 | `window_end_ns` | Exclusive file end, epoch nanoseconds |

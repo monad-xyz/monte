@@ -566,10 +566,7 @@ mod tests {
     use crate::live_consume::parse_market_data_envelope;
     use monte_core::InstrumentId;
     use monte_engine::BookSnapshot;
-    use monte_engine::{
-        Kuru2TradeOrderUpdate, KuruTradeOrderUpdate, MarketDataUpdate, MarketDataUpdatePayload,
-        PerplSourceEventType, TradeOrderUpdate,
-    };
+    use monte_engine::{Kuru2TradeOrderUpdate, KuruTradeOrderUpdate, MarketDataUpdate};
     use monte_feed::{
         BlockchainAttrs, BookCurves, BookOrder, BookUpdate, CurveRange, FeedBookLevel, LevelCurve,
         MultiLevelBookUpdate, OrderBookUpdate, TradeUpdate,
@@ -733,12 +730,9 @@ mod tests {
         TradeUpdate::new(T, side, price, size)
     }
 
-    /// Kuru, KURU2 trade, and Perpl updates for the round trip below.
+    /// Kuru and KURU2 trade updates for the round trip below.
     fn typed_cases() -> Vec<(&'static str, &'static str, MarketDataUpdate)> {
-        use monte_engine::{
-            KuruAddOrderUpdate, KuruCancelOrderUpdate, KuruSourceEventType,
-            PerplMakerOrderFilledUpdate,
-        };
+        use monte_engine::{KuruAddOrderUpdate, KuruCancelOrderUpdate, KuruSourceEventType};
         vec![
             (
                 "kuru",
@@ -824,35 +818,6 @@ mod tests {
                         notional: 0.05375,
                         maker_fee_pps: 12,
                         maker_fee_quote: 0.0001,
-                    },
-                ),
-            ),
-            (
-                "perpl",
-                "BTCAUSDP",
-                MarketDataUpdate::perpl_order_update(
-                    "PERPL.BTCAUSDP",
-                    PerplSourceEventType::OrderChanged,
-                    order(Side::Buy, 81252.6, "8:42", 4.0),
-                ),
-            ),
-            (
-                "perpl",
-                "BTCAUSDP",
-                MarketDataUpdate::perpl_maker_order_filled(
-                    "PERPL.BTCAUSDP",
-                    PerplMakerOrderFilledUpdate {
-                        order_book_update: order(Side::Buy, 81252.6, "8:42", 1.5),
-                        trade_update: trade(Side::Sell, 81252.6, 2.5),
-                        order_id: 42,
-                        account_id: 8,
-                        maker_side: Side::Buy,
-                        taker_side: Side::Sell,
-                        price_raw: "812526".into(),
-                        price: 81252.6,
-                        filled_lot_raw: "250000".into(),
-                        filled_lot: 2.5,
-                        remaining_lot: Some(1.5),
                     },
                 ),
             ),
@@ -1089,25 +1054,6 @@ mod tests {
                 ),
             ),
             (
-                "perpl",
-                "MONAUSDP",
-                MarketDataUpdate::perpl_order_update(
-                    "PERPL.MONAUSDP",
-                    PerplSourceEventType::OrderCancelledByAuthority,
-                    order(Side::Sell, 0.031, "25:14", 0.0),
-                ),
-            ),
-            // An expiry removes depth, so it must not arrive as a change.
-            (
-                "perpl",
-                "MONAUSDP",
-                MarketDataUpdate::perpl_order_update(
-                    "PERPL.MONAUSDP",
-                    PerplSourceEventType::OrderExpired,
-                    order(Side::Buy, 0.031, "25:15", 0.0),
-                ),
-            ),
-            (
                 "hellotrade",
                 "BTCUSDCP",
                 MarketDataUpdate::book_snapshot(BookSnapshot::new(
@@ -1254,123 +1200,6 @@ mod tests {
 
         let cex = MarketDataUpdate::trade_update("HELLOTRADE.BTCUSDCP", trade(Side::Buy, 1.0, 0.5));
         assert_eq!(deliver("hellotrade", "BTCUSDCP", cex.clone()), [cex]);
-    }
-
-    fn perpl_envelope(updates: Vec<MarketDataUpdate>, sequence: i64) -> JsonValue {
-        let timestamp = 1_792_783_860_000_000_000_i64;
-        market_data_envelope(
-            LiveEnvelopeMeta::new(
-                "perpl",
-                "BTCAUSDP",
-                sequence,
-                "session-1",
-                timestamp,
-                timestamp,
-            ),
-            live_updates_from_market_data_updates(updates),
-        )
-    }
-
-    /// Account 8's bid, exchange order 42, after a fill of `filled` from 0.00123.
-    fn perpl_maker_fill(filled: f64) -> MarketDataUpdate {
-        let left = 0.00123 - filled;
-        MarketDataUpdate::perpl_maker_order_filled(
-            "PERPL.BTCAUSDP",
-            monte_engine::PerplMakerOrderFilledUpdate {
-                order_book_update: OrderBookUpdate::new(
-                    BookUpdate::new(1_792_783_860_000_000_000, Side::Buy, 81252.6, 0.00123, left),
-                    "8:42",
-                    left,
-                ),
-                trade_update: TradeUpdate::new(
-                    1_792_783_860_000_000_000,
-                    Side::Sell,
-                    81252.6,
-                    filled,
-                ),
-                order_id: 42,
-                account_id: 8,
-                maker_side: Side::Buy,
-                taker_side: Side::Sell,
-                price_raw: "812526".into(),
-                price: 81252.6,
-                filled_lot_raw: format!("{}", (filled * 1e5).round()),
-                filled_lot: filled,
-                remaining_lot: Some(left),
-            },
-        )
-    }
-
-    /// The live feed must shrink and then drop a resting Perpl order as it
-    /// fills. Before the fix it kept the order at full size, the fill landed on
-    /// an order `42` no book held, and the stale order stayed until a trade
-    /// through it was taken as proof it had gone.
-    #[test]
-    fn perpl_maker_fills_from_the_live_envelope_fill_the_resting_order() {
-        let instrument = InstrumentId::from("PERPL.BTCAUSDP");
-        let mut engine = monte_engine::MarketDataEngine::from_signal_configs(
-            &[],
-            vec![instrument.clone()],
-            &monte_signals::SignalRegistry::new(),
-        )
-        .unwrap();
-        let placed = MarketDataUpdate::perpl_order_update(
-            "PERPL.BTCAUSDP",
-            PerplSourceEventType::OrderPlaced,
-            OrderBookUpdate::new(
-                BookUpdate::new(1_792_783_859_000_000_000, Side::Buy, 81252.6, 0.0, 0.00123),
-                "8:42",
-                0.00123,
-            ),
-        );
-        let mut partial = perpl_maker_fill(0.0005);
-        let mut full = perpl_maker_fill(0.00123);
-        if let MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Perpl(fill)) =
-            &mut full.payload
-        {
-            fill.order_book_update.book_update.qty_before = 0.00073;
-            fill.order_book_update.book_update.qty_after = 0.0;
-            fill.order_book_update.order_qty_after = 0.0;
-            fill.trade_update.size = 0.00073;
-        }
-        if let MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Perpl(fill)) =
-            &mut partial.payload
-        {
-            fill.remaining_lot = Some(0.00073);
-        }
-        let resting = |engine: &monte_engine::MarketDataEngine| -> Vec<(String, f64)> {
-            engine.feeds[&instrument]
-                .buy_book()
-                .levels()
-                .iter()
-                .flat_map(|level| {
-                    level.orders().iter().map(|order| {
-                        (
-                            order.order_id.as_ref().unwrap().to_string(),
-                            (order.quantity * 1e5).round() / 1e5,
-                        )
-                    })
-                })
-                .collect()
-        };
-        for (sequence, update) in [(1, placed), (2, partial)] {
-            let envelope = perpl_envelope(vec![update], sequence);
-            let parsed = parse_market_data_envelope(envelope.to_string().as_bytes())
-                .unwrap()
-                .unwrap();
-            for update in parsed.packet.unwrap().into_updates() {
-                engine.on_update(update);
-            }
-        }
-        assert_eq!(resting(&engine), [("8:42".to_owned(), 0.00073)]);
-        let envelope = perpl_envelope(vec![full], 3);
-        let parsed = parse_market_data_envelope(envelope.to_string().as_bytes())
-            .unwrap()
-            .unwrap();
-        for update in parsed.packet.unwrap().into_updates() {
-            engine.on_update(update);
-        }
-        assert!(resting(&engine).is_empty(), "{:?}", resting(&engine));
     }
 
     #[test]

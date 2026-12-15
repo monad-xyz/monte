@@ -80,12 +80,7 @@ impl RpcTransport {
         if calls.is_empty() {
             return Ok(());
         }
-        let Some(signer) = &self.signer else {
-            return Err(error(format!(
-                "{} transport only watches {}; it sends nothing",
-                self.venue, self.address
-            )));
-        };
+        let signer = &self.signer;
         let to = parse_contract_address(&self.contract)?;
         let (max_fee_per_gas, max_priority_fee_per_gas) = self.fees.current();
         let sender = SyncSender::new(self.venue, self.rpc.url(), NonceSequence::default())?;
@@ -270,9 +265,7 @@ impl RpcTransport {
                 "not replacing while another sender is using this account",
             ));
         }
-        let Some(signer) = &self.signer else {
-            return Err(error("transport has no signer to replace pending nonce"));
-        };
+        let signer = &self.signer;
         let to = parse_contract_address(&self.address)?;
         let (cur_max, cur_prio) = self.fees.current();
         let replacement_ceiling = bump_fee(self.fees.max_fee_ceiling());
@@ -490,7 +483,7 @@ mod tests {
             "Crystal",
             MONAD_CHAIN_ID,
             config,
-            Some(signer),
+            signer,
             CONTRACT.into(),
             topics,
         )
@@ -869,7 +862,7 @@ mod tests {
             "Crystal",
             MONAD_CHAIN_ID,
             config,
-            Some(signer),
+            signer,
             CONTRACT.into(),
             topics,
         )

@@ -4,7 +4,7 @@ use monte_core::{
     ActorId, InstrumentId, InternalOrderId, OrderId, OrderType, Side, TimeInForce, Timestamp,
     VenueOrderId,
 };
-use monte_engine::{BookSnapshot, KuruTradeOrderUpdate, MarketDataUpdate, PerplSourceEventType};
+use monte_engine::{BookSnapshot, CrystalSourceEventType, KuruTradeOrderUpdate, MarketDataUpdate};
 use monte_execution::{
     CancelOrderRequest, ExecutionVenue, FillLiquidity, Gateway, GenericCancel, GenericOrder,
     GenericReplace, ORDER_ALREADY_FILLED_REASON, OrderEvent, OrderRequest,
@@ -23,7 +23,7 @@ fn multi_instrument_simulator_routes_requests_by_instrument() {
             OrderBookExchangeSimulatorConfig::new(1, 0),
         ),
         (
-            InstrumentId::from("PERPL.MONAUSDP"),
+            InstrumentId::from("CRYSTAL.MONUSDC"),
             OrderBookExchangeSimulatorConfig::new(0, 0),
         ),
     ])
@@ -33,7 +33,7 @@ fn multi_instrument_simulator_routes_requests_by_instrument() {
         .submit(submit_request("kuru-1", "KURU1.MONUSDC", Side::Buy))
         .unwrap();
     simulator
-        .submit(submit_request("perpl-1", "PERPL.MONAUSDP", Side::Sell))
+        .submit(submit_request("crystal-1", "CRYSTAL.MONUSDC", Side::Sell))
         .unwrap();
     simulator.advance_to(1_000_001);
 
@@ -53,7 +53,7 @@ fn multi_instrument_simulator_routes_requests_by_instrument() {
         OrderEvent::Accepted {
             internal_order_id,
             ..
-        } if internal_order_id == &InternalOrderId::from("perpl-1")
+        } if internal_order_id == &InternalOrderId::from("crystal-1")
     )));
     assert_eq!(
         simulator
@@ -484,7 +484,7 @@ fn a_metered_instrument_pays_gas_for_its_own_requests_in_each_batch() {
     let mut simulator = MultiInstrumentOrderBookExchangeSimulator::new(vec![
         (kuru.clone(), OrderBookExchangeSimulatorConfig::new(0, 0)),
         (
-            InstrumentId::from("PERPL.MONAUSDP"),
+            InstrumentId::from("CRYSTAL.MONUSDC"),
             OrderBookExchangeSimulatorConfig::new(0, 0),
         ),
     ])
@@ -499,12 +499,12 @@ fn a_metered_instrument_pays_gas_for_its_own_requests_in_each_batch() {
     simulator
         .send_batch(&[
             OrderRequest::Submit(submit_request("kuru-1", "KURU1.MONUSDC", Side::Buy)),
-            OrderRequest::Submit(submit_request("perpl-1", "PERPL.MONAUSDP", Side::Sell)),
+            OrderRequest::Submit(submit_request("crystal-1", "CRYSTAL.MONUSDC", Side::Sell)),
             OrderRequest::Submit(submit_request("kuru-2", "KURU1.MONUSDC", Side::Sell)),
         ])
         .unwrap();
 
-    // The Perpl request is neither metered nor counted toward Kuru's batch.
+    // The Crystal request is neither metered nor counted toward Kuru's batch.
     assert_eq!(simulator.gas()[&kuru], SimulatedGas { calls: 2, gas: 400 });
     assert_eq!(simulator.gas().len(), 1);
     assert_eq!(simulator.submitted_order_count(), 3);
@@ -525,7 +525,7 @@ fn a_metered_instrument_pays_gas_for_its_own_requests_in_each_batch() {
             OrderBookExchangeSimulatorConfig::new(0, 0)
         )])
         .unwrap()
-        .with_gas_limits(InstrumentId::from("PERPL.MONAUSDP"), Box::new(|_| vec![]))
+        .with_gas_limits(InstrumentId::from("CRYSTAL.MONUSDC"), Box::new(|_| vec![]))
         .is_err()
     );
 }
@@ -539,7 +539,7 @@ fn only_a_supported_instrument_simulates_on_venue_time() {
         )])
     };
     assert!(on_venue_time("HYPERLIQUID.BTCUSDCP").is_ok());
-    for instrument in ["BINANCE.BTCUSDT", "PERPL.MONAUSDP", "KURU2.MONUSDC"] {
+    for instrument in ["BINANCE.BTCUSDT", "CRYSTAL.MONUSDC", "KURU2.MONUSDC"] {
         assert!(
             on_venue_time(instrument)
                 .err()
@@ -831,10 +831,10 @@ fn trade_removes_stale_real_orders_so_post_only_bids_rest() {
     // at 50 under a market trading near 100. The strategy's feed drops it at
     // the first trade, so the simulator must too, or every post-only bid above
     // 50 is rejected for crossing it.
-    let mut simulator = perpl_simulator();
+    let mut simulator = crystal_simulator();
     simulator.on_book_snapshot(&BookSnapshot::new(
         0,
-        PERPL,
+        CRYSTAL,
         vec![FeedBookLevel::new(99.0, vec![BookOrder::new("bid", 1.0)])],
         vec![
             FeedBookLevel::new(50.0, vec![BookOrder::new("stale-ask", 1.0)]),
@@ -856,7 +856,7 @@ fn trade_removes_stale_real_orders_so_post_only_bids_rest() {
     );
 
     simulator.on_market_data_update(&MarketDataUpdate::trade_update(
-        PERPL,
+        CRYSTAL,
         TradeUpdate::new(2, Side::Buy, 101.0, 0.5),
     ));
     assert!(simulator.real_queue(Side::Sell, 50.0).is_empty());
@@ -886,19 +886,19 @@ fn trade_removes_stale_real_orders_so_post_only_bids_rest() {
 
 #[test]
 fn resting_order_removes_stale_real_orders_on_the_other_side() {
-    let mut simulator = perpl_simulator();
+    let mut simulator = crystal_simulator();
     simulator.on_book_snapshot(&BookSnapshot::new(
         0,
-        PERPL,
+        CRYSTAL,
         vec![
             FeedBookLevel::new(150.0, vec![BookOrder::new("stale-bid", 1.0)]),
             FeedBookLevel::new(99.0, vec![BookOrder::new("bid", 1.0)]),
         ],
         vec![FeedBookLevel::new(101.0, vec![BookOrder::new("ask", 1.0)])],
     ));
-    simulator.on_market_data_update(&MarketDataUpdate::perpl_order_update(
-        PERPL,
-        PerplSourceEventType::OrderPlaced,
+    simulator.on_market_data_update(&MarketDataUpdate::crystal_order_update(
+        CRYSTAL,
+        CrystalSourceEventType::OrderPlaced,
         OrderBookUpdate::new(
             BookUpdate::new(2, Side::Sell, 102.0, 0.0, 2.0),
             "new-ask",
@@ -923,11 +923,11 @@ fn resting_order_removes_stale_real_orders_on_the_other_side() {
 /// below positive ones, and nothing crosses a NaN.
 #[test]
 fn crossed_order_lookup_matches_a_full_scan() {
-    let mut simulator = perpl_simulator();
+    let mut simulator = crystal_simulator();
     let level = |price: f64, id: &str| FeedBookLevel::new(price, vec![BookOrder::new(id, 1.0)]);
     simulator.on_book_snapshot(&BookSnapshot::new(
         0,
-        PERPL,
+        CRYSTAL,
         vec![
             level(150.0, "b150"),
             level(100.0, "b100"),
@@ -1431,10 +1431,10 @@ fn cancel_of_the_new_order_before_its_replace_arrives_cancels_both() {
     );
 }
 
-const PERPL: &str = "PERPL.BTCAUSDP";
+const CRYSTAL: &str = "CRYSTAL.WBTCUSDC";
 
-fn perpl_simulator() -> OrderBookExchangeSimulator {
-    OrderBookExchangeSimulator::new(PERPL, OrderBookExchangeSimulatorConfig::new(0, 0))
+fn crystal_simulator() -> OrderBookExchangeSimulator {
+    OrderBookExchangeSimulator::new(CRYSTAL, OrderBookExchangeSimulatorConfig::new(0, 0))
 }
 
 fn post_only_bid(internal_order_id: &str, timestamp: Timestamp, price: f64) -> SubmitOrderRequest {
@@ -1442,7 +1442,7 @@ fn post_only_bid(internal_order_id: &str, timestamp: Timestamp, price: f64) -> S
         timestamp,
         post_only: true,
         price,
-        ..submit_request(internal_order_id, PERPL, Side::Buy)
+        ..submit_request(internal_order_id, CRYSTAL, Side::Buy)
     }
 }
 

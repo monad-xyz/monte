@@ -76,7 +76,6 @@ RECORDER_NATS_VENUES: dict[str, str] = {
     "aftermath_perps_recorder": "afperps",
     "lighter_recorder": "lighter",
     "okx_recorder": "okx",
-    "perpl_recorder": "perpl",
     "polymarket_recorder": "polymarket",
     "pyth_recorder": "pyth",
     "qfex_recorder": "qfex",

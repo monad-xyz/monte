@@ -512,7 +512,6 @@ pub(super) fn live_runtime(
             VenueConfig::AftermathPerps(_)
             | VenueConfig::Atlas(_)
             | VenueConfig::Crystal(_)
-            | VenueConfig::Perpl(_)
             | VenueConfig::HelloTrade(_)
             | VenueConfig::Hyperliquid(_)
             | VenueConfig::Extended(_)
@@ -574,7 +573,7 @@ pub(super) fn live_runtime(
 }
 
 /// Venues signing with one key must not collide on its nonces: two that send
-/// their own transactions would take each other's nonces, and Perpl stops when
+/// their own transactions would take each other's nonces, and Crystal stops when
 /// that happens. Config validation applies the rule to key names; this
 /// applies it to the keys they hold, before any venue claims a wallet or
 /// reads the chain. A KURU2 venue through Relay sends no transaction, so it

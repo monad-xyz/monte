@@ -7,7 +7,7 @@
 //! startup cancels have left nothing resting, so no fill can move it before
 //! the first quote, and the strategy starts from it:
 //!
-//! - a perpetual (Perpl, HelloTrade, Hyperliquid, Lighter, ATLAS) from the account's
+//! - a perpetual (HelloTrade, Hyperliquid, Lighter, ATLAS) from the account's
 //!   position;
 //! - a spot venue (KURU2, Crystal) from its base balance minus the venue's
 //!   `target_base_quantity`, the balance it holds when flat. A fill moves the
@@ -30,7 +30,6 @@ pub fn venue_starting_positions(
     let read = match config {
         VenueConfig::AftermathPerps(_)
         | VenueConfig::Atlas(_)
-        | VenueConfig::Perpl(_)
         | VenueConfig::HelloTrade(_)
         | VenueConfig::Lighter(_)
         | VenueConfig::Qfex(_)
@@ -93,17 +92,6 @@ pub fn venue_starting_positions(
 pub(crate) fn account_address(config: &VenueConfig) -> Result<String, String> {
     if let VenueConfig::AftermathPerps(venue) = config {
         return crate::aftermath_perps::aftermath_perps_account(venue);
-    }
-    if let VenueConfig::Perpl(venue) = config
-        && venue.forwarded()
-    {
-        return venue
-            .account_address
-            .clone()
-            .map(|address| address.to_ascii_lowercase())
-            .ok_or_else(|| {
-                "venue.account_address is required with order_entry forwarded".to_owned()
-            });
     }
     if let VenueConfig::Extended(venue) = config {
         return crate::extended::extended_account_label(venue);

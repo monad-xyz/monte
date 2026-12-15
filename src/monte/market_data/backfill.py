@@ -143,12 +143,6 @@ EXCHANGES: dict[str, ExchangeBackfillDefinition] = {
         data_subdir="kuru",
         extra_env={},
     ),
-    "perpl": ExchangeBackfillDefinition(
-        exchange="perpl",
-        binary="perpl_recorder",
-        data_subdir="perpl",
-        extra_env={},
-    ),
 }
 
 # Which DATABENTO_DATASET values record into each Databento-backed exchange tree.

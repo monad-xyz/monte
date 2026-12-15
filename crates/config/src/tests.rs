@@ -605,28 +605,6 @@ fn rejects_invalid_runtime_and_venue_configs() {
             crystal_runtime_json(&format!("{CRYSTAL_VENUE},\n    \"max_order_qty\": 1")),
             Json("unknown field `max_order_qty`"),
         ),
-        // Leverage sets the collateral each order locks, and the exchange
-        // reads zero as its maximum, so it has no safe default.
-        (
-            "perpl_venue_requires_leverage",
-            perpl_runtime_json(&PERPL_VENUE.replace("    \"leverage\": 5,\n", "")),
-            Validation("venue.leverage: missing numeric field"),
-        ),
-        (
-            "perpl_venue_rejects_foreign_instruments",
-            perpl_runtime_json(&PERPL_VENUE.replace("PERPL.MONAUSDP", "HYPERLIQUID.MONUSDC")),
-            Validation("venue.instrument: Perpl instruments start with PERPL."),
-        ),
-        (
-            "perpl_quoters_must_be_post_only",
-            perpl_runtime_json(PERPL_VENUE).replace("\"post_only\": true", "\"post_only\": false"),
-            Validation("actors[0].post_only: PERPL only accepts post-only resting orders"),
-        ),
-        (
-            "perpl_venue_rejects_unknown_fields",
-            perpl_runtime_json(&format!("{PERPL_VENUE},\n    \"native_id\": 10")),
-            Json("unknown field `native_id`"),
-        ),
         (
             "hellotrade_venue_requires_its_native_id_and_instruments (native_id)",
             hellotrade_runtime_json(&HELLOTRADE_VENUE.replace("    \"native_id\": \"BTC\",\n", "")),
@@ -954,7 +932,7 @@ fn runtime_config_names_the_strategy_in_its_errors() {
         "\"prop_maintain\": 0.3",
         "\"prop_maintain\": 0.3, \"postOnly\": true",
     );
-    let json = format!(r#"{{"venue": {{"type": "Perpl"}}, "strategy": {strategy}}}"#);
+    let json = format!(r#"{{"venue": {{"type": "Crystal"}}, "strategy": {strategy}}}"#);
 
     assert_json_error_contains(
         RuntimeConfig::from_json(&json),
@@ -1517,158 +1495,6 @@ fn parses_crystal_testnet_venue() {
     assert_eq!(
         venue.router_address.as_deref(),
         Some("0x2222222222222222222222222222222222222222")
-    );
-}
-
-/// The valid runtime JSON trading Perpl instead of Kuru, with `venue` as the
-/// body of the venue object.
-fn perpl_runtime_json(venue: &str) -> String {
-    valid_runtime_json()
-        .replace(
-            DEFAULT_VENUE,
-            &format!("\"venue\": {{\n    \"type\": \"Perpl\",\n{venue}\n  }}"),
-        )
-        .replace("KURU2.MONUSDC", "PERPL.MONAUSDP")
-        // Perpl only accepts post-only resting orders.
-        .replace(
-            "\"prop_maintain\": 0.3",
-            "\"prop_maintain\": 0.3,\n          \"post_only\": true",
-        )
-}
-
-const PERPL_VENUE: &str = r#"    "instrument": "PERPL.MONAUSDP",
-    "tick_size": 0.000001,
-    "leverage": 5,
-    "max_order_quantity": 10000"#;
-
-#[test]
-fn parses_perpl_venue() {
-    let config = RuntimeConfig::from_json(&perpl_runtime_json(PERPL_VENUE)).unwrap();
-
-    assert_eq!(config.venues[0].venue_type(), "Perpl");
-    assert!(config.venues[0].as_crystal().is_none());
-    assert_eq!(
-        config.venues[0].instrument(),
-        Some(&InstrumentId::from("PERPL.MONAUSDP"))
-    );
-    assert_eq!(config.venues[0].tick_size(), Some(0.000001));
-    let venue = config.venues[0].as_perpl().unwrap();
-    assert_eq!(venue.leverage, Some(5.0));
-    assert_eq!(venue.exchange_address, None);
-    assert_eq!(venue.max_order_quantity, Some(10000.0));
-}
-
-#[test]
-fn perpl_leverage_is_whole_hundredths() {
-    let venue = PERPL_VENUE.replace("\"leverage\": 5", "\"leverage\": 2.505");
-    assert_validation_message_contains(
-        RuntimeConfig::from_json(&perpl_runtime_json(&venue)),
-        "venue.leverage: must be a whole number of hundredths",
-    );
-    let venue = PERPL_VENUE.replace("\"leverage\": 5", "\"leverage\": 2.5");
-    assert!(RuntimeConfig::from_json(&perpl_runtime_json(&venue)).is_ok());
-}
-
-/// `order_entry` `forwarded`: the account's wallet, and the API key's
-/// environment variables, which default.
-#[test]
-fn parses_a_forwarded_perpl_venue() {
-    let venue = format!(
-        "{PERPL_VENUE},\n    \"order_entry\": \"forwarded\",\n    \"account_address\": \"0x1234567890ABCDEF1234567890abcdef12345678\""
-    );
-    let config = RuntimeConfig::from_json(&perpl_runtime_json(&venue)).unwrap();
-    let perpl = config.venues[0].as_perpl().unwrap();
-    assert!(perpl.forwarded());
-    assert_eq!(perpl.api_key_env(), "PERPL_API_KEY");
-    assert_eq!(perpl.api_secret_env(), "PERPL_API_SECRET");
-    assert_eq!(perpl.network, None);
-    // It signs nothing, so it holds no wallet key.
-    assert!(!config.venues[0].signs_with_key());
-
-    let venue = format!(
-        "{PERPL_VENUE},\n    \"order_entry\": \"forwarded\",\n    \"account_address\": \"0x1234567890abcdef1234567890abcdef12345678\",\n    \"api_key_env\": \"P_KEY\",\n    \"api_secret_env\": \"P_SECRET\",\n    \"network\": \"testnet\",\n    \"exchange_address\": \"0x2222222222222222222222222222222222222222\""
-    );
-    let config = RuntimeConfig::from_json(&perpl_runtime_json(&venue)).unwrap();
-    let perpl = config.venues[0].as_perpl().unwrap();
-    assert_eq!(
-        (perpl.api_key_env(), perpl.api_secret_env()),
-        ("P_KEY", "P_SECRET")
-    );
-    assert_eq!(perpl.network, Some(PerplNetworkConfig::Testnet));
-
-    // Direct mode also supports testnet when exchange_address is provided.
-    let direct_testnet = format!(
-        "{PERPL_VENUE},\n    \"network\": \"testnet\",\n    \"exchange_address\": \"0x2222222222222222222222222222222222222222\""
-    );
-    let config = RuntimeConfig::from_json(&perpl_runtime_json(&direct_testnet)).unwrap();
-    let perpl = config.venues[0].as_perpl().unwrap();
-    assert_eq!(perpl.order_entry(), PerplOrderEntry::Direct);
-    assert_eq!(perpl.network, Some(PerplNetworkConfig::Testnet));
-
-    // The default stays direct, with a wallet key.
-    let config = RuntimeConfig::from_json(&perpl_runtime_json(PERPL_VENUE)).unwrap();
-    assert_eq!(
-        config.venues[0].as_perpl().unwrap().order_entry(),
-        PerplOrderEntry::Direct
-    );
-    assert!(config.venues[0].signs_with_key());
-}
-
-#[test]
-fn a_forwarded_perpl_venue_needs_its_account_and_no_wallet_key() {
-    let forwarded = format!("{PERPL_VENUE},\n    \"order_entry\": \"forwarded\"");
-    for (venue, expected) in [
-        (
-            forwarded.clone(),
-            "venue.account_address: required with order_entry forwarded",
-        ),
-        (
-            format!("{forwarded},\n    \"account_address\": \"0x12\""),
-            "venue.account_address: must be a 0x-prefixed 20-byte address",
-        ),
-        (
-            format!(
-                "{forwarded},\n    \"account_address\": \"0x1234567890abcdef1234567890abcdef12345678\",\n    \"private_key_env\": \"PERPL_KEY\""
-            ),
-            "venue.private_key_env: not used with order_entry forwarded",
-        ),
-        (
-            format!(
-                "{forwarded},\n    \"account_address\": \"0x1234567890abcdef1234567890abcdef12345678\",\n    \"api_key_env\": \"1BAD\""
-            ),
-            "venue.api_key_env: must name an environment variable",
-        ),
-        (
-            format!(
-                "{PERPL_VENUE},\n    \"account_address\": \"0x1234567890abcdef1234567890abcdef12345678\""
-            ),
-            "venue.account_address: only used with order_entry forwarded",
-        ),
-        (
-            format!("{PERPL_VENUE},\n    \"network\": \"testnet\""),
-            "venue.exchange_address: required with network testnet",
-        ),
-        (
-            format!("{PERPL_VENUE},\n    \"exchange_address\": \"0x1234\""),
-            "venue.exchange_address: must be a 0x-prefixed 20-byte address",
-        ),
-        (
-            format!(
-                "{forwarded},\n    \"account_address\": \"0x1234567890abcdef1234567890abcdef12345678\",\n    \"network\": \"testnet\""
-            ),
-            "venue.exchange_address: required with network testnet",
-        ),
-    ] {
-        assert_validation_message_contains(
-            RuntimeConfig::from_json(&perpl_runtime_json(&venue)),
-            expected,
-        );
-    }
-    assert!(
-        RuntimeConfig::from_json(&perpl_runtime_json(&format!(
-            "{PERPL_VENUE},\n    \"order_entry\": \"sponsored\""
-        )))
-        .is_err()
     );
 }
 
@@ -2459,7 +2285,6 @@ fn modify_quoters_need_a_venue_with_a_native_modify() {
     };
     for json in [
         crystal_runtime_json(CRYSTAL_VENUE),
-        perpl_runtime_json(PERPL_VENUE),
         hyperliquid_runtime_json(HYPERLIQUID_VENUE),
     ] {
         RuntimeConfig::from_json(&with_modify(json)).unwrap();
@@ -2512,10 +2337,10 @@ fn strategy_validation_applies_each_actors_venue_rules() {
         "actors[0].price_change_mode: KURU1 has no native modify",
     );
     assert_validation_message_contains(
-        StrategyConfig::from_json(&on("PERPL.MONAUSDP", "")),
-        "actors[0].post_only: PERPL only accepts post-only resting orders",
+        StrategyConfig::from_json(&on("CRYSTAL.MONUSDC", "")),
+        "actors[0].post_only: CRYSTAL only accepts post-only resting orders",
     );
-    StrategyConfig::from_json(&on("PERPL.MONAUSDP", ", \"post_only\": true")).unwrap();
+    StrategyConfig::from_json(&on("CRYSTAL.MONUSDC", ", \"post_only\": true")).unwrap();
 }
 
 /// The error a rejected config must report: which path (validation or JSON
@@ -2718,8 +2543,8 @@ fn kuru2_order_entry_is_relay_or_direct_and_relay_needs_an_account() {
     );
 }
 
-/// A strategy quoting KURU2 cbBTC and the Perpl BTC perpetual: a KURU2
-/// Quoter replacing by cancel-and-submit, a Perpl Quoter modifying in place.
+/// A strategy quoting KURU2 cbBTC and Crystal WBTC: a KURU2
+/// Quoter replacing by cancel-and-submit, a Crystal Quoter modifying in place.
 fn two_venue_runtime() -> Value {
     serde_json::json!({
         "strategy_id": "Strategy:test",
@@ -2733,11 +2558,12 @@ fn two_venue_runtime() -> Value {
                 "private_key_env": "KURU2_PRIVATE_KEY"
             },
             {
-                "type": "Perpl",
-                "instrument": "PERPL.BTCAUSDP",
+                "type": "Crystal",
+                "instrument": "CRYSTAL.WBTCUSDC",
                 "tick_size": 0.1,
-                "leverage": 10,
-                "private_key_env": "PERPL_PRIVATE_KEY"
+                "market_address": "0xcrystal",
+                "deposited_balances": false,
+                "private_key_env": "CRYSTAL_PRIVATE_KEY"
             }
         ],
         "strategy": {
@@ -2750,8 +2576,8 @@ fn two_venue_runtime() -> Value {
                     "post_only": true, "price_change_mode": "cancel_and_submit"
                 },
                 {
-                    "id": "Quoter:perpl", "type": "Quoter", "valuation": "Midpoint:fair",
-                    "instrument": "PERPL.BTCAUSDP", "quantity": 0.0002,
+                    "id": "Quoter:crystal", "type": "Quoter", "valuation": "Midpoint:fair",
+                    "instrument": "CRYSTAL.WBTCUSDC", "quantity": 0.0002,
                     "iterations_widen": 4, "iterations_max": 6, "baseline_edge_bps": 5,
                     "prop_skew_entry": 0.15, "prop_skew_exit": 0.075, "prop_maintain": 0.2,
                     "post_only": true, "price_change_mode": "modify"
@@ -2762,7 +2588,7 @@ fn two_venue_runtime() -> Value {
             ],
             "feeds": [
                 {"instrument": "KURU2.CBBTCUSDC"},
-                {"instrument": "PERPL.BTCAUSDP"},
+                {"instrument": "CRYSTAL.WBTCUSDC"},
                 {"instrument": "COINBASE.BTCUSD"}
             ],
             "pnl_monitor_params": {"drawdown_reduce": 10, "drawdown_shutdown": 20}
@@ -2781,15 +2607,15 @@ fn runtime_error_paths(json: &Value) -> Vec<(String, String)> {
 }
 
 /// Each actor is checked against its own venue's rules: a cancel-and-submit
-/// Quoter on KURU2 and a modify Quoter on Perpl both pass.
+/// Quoter on KURU2 and a modify Quoter on Crystal both pass.
 #[test]
 fn parses_a_strategy_trading_two_venues() {
     let config = RuntimeConfig::from_json(&two_venue_runtime().to_string()).unwrap();
 
     let types: Vec<_> = config.venues.iter().map(VenueConfig::venue_type).collect();
-    assert_eq!(types, ["Kuru2", "Perpl"]);
-    let perpl = InstrumentId::from("PERPL.BTCAUSDP");
-    assert_eq!(config.venue_for(&perpl).unwrap().venue_type(), "Perpl");
+    assert_eq!(types, ["Kuru2", "Crystal"]);
+    let crystal = InstrumentId::from("CRYSTAL.WBTCUSDC");
+    assert_eq!(config.venue_for(&crystal).unwrap().venue_type(), "Crystal");
     assert_eq!(config.venues[0].private_key_env(), "KURU2_PRIVATE_KEY");
     assert_eq!(config.venue_path(1), "venues[1]");
 }
@@ -2847,7 +2673,7 @@ fn a_listed_venues_errors_name_it_by_index() {
 /// send their own transactions cannot, while KURU2 through Relay sends none.
 #[test]
 fn venues_share_a_key_only_where_their_nonces_cannot_collide() {
-    // KURU2 direct and Perpl both send transactions from the key's nonce.
+    // KURU2 direct and Crystal both send transactions from the key's nonce.
     let mut direct = two_venue_runtime();
     direct["venues"][1]["private_key_env"] = Value::from("KURU2_PRIVATE_KEY");
     assert!(
@@ -2869,7 +2695,7 @@ fn venues_share_a_key_only_where_their_nonces_cannot_collide() {
                 && message.contains("STRATEGY_PRIVATE_KEY")),
     );
 
-    // Through Relay, KURU2 only signs intents, so it may share Perpl's key.
+    // Through Relay, KURU2 only signs intents, so it may share Crystal's key.
     let mut relay = defaulted.clone();
     relay["venues"][0]["order_entry"] = Value::from("relay");
     relay["venues"][0]["account_id"] = Value::from(12);
@@ -2915,15 +2741,15 @@ fn actors_and_venues_match_one_to_one_by_instrument() {
         runtime_error_paths(&untraded)
             .iter()
             .any(|(path, message)| path == "venues[1].instrument"
-                && message.contains("no actor trades PERPL.BTCAUSDP")),
+                && message.contains("no actor trades CRYSTAL.WBTCUSDC")),
     );
 
     let mut orphan = two_venue_runtime();
-    orphan["strategy"]["actors"][1]["instrument"] = Value::from("PERPL.ETHAUSDP");
+    orphan["strategy"]["actors"][1]["instrument"] = Value::from("CRYSTAL.WETHUSDC");
     orphan["strategy"]["feeds"]
         .as_array_mut()
         .unwrap()
-        .push(serde_json::json!({"instrument": "PERPL.ETHAUSDP"}));
+        .push(serde_json::json!({"instrument": "CRYSTAL.WETHUSDC"}));
     assert!(
         runtime_error_paths(&orphan)
             .iter()
@@ -2954,7 +2780,7 @@ fn actors_and_venues_match_one_to_one_by_instrument() {
 fn venue_rules_apply_to_the_actors_on_that_venue() {
     let mut json = two_venue_runtime();
     // A modify Quoter that is not post-only: KURU2 refuses it, while the
-    // same on Perpl is refused only for not being post-only.
+    // same on Crystal is refused only for not being post-only.
     json["strategy"]["actors"][0]["price_change_mode"] = Value::from("modify");
     json["strategy"]["actors"][0]["post_only"] = Value::from(false);
     json["strategy"]["actors"][1]["post_only"] = Value::from(false);

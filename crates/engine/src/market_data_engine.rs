@@ -900,10 +900,6 @@ impl MarketDataEngine {
                 self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
                 self.apply_trade_update(instrument, update.trade_update, None, NO_EVIDENCE, out);
             }
-            MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Perpl(update)) => {
-                self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
-                self.apply_trade_update(instrument, update.trade_update, None, NO_EVIDENCE, out);
-            }
             MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Crystal(update)) => {
                 self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
                 self.apply_trade_update(instrument, update.trade_update, None, NO_EVIDENCE, out);

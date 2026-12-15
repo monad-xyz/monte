@@ -40,8 +40,8 @@ commit messages. Use these terms; do not introduce synonyms.
     and `-perp` for those six) listed under `recorders` in the deployment
     config.
   - Replaces: listener, capture writer, capture service, market data writer,
-    feed writer, `*_market_data_writer`, and, for Kuru and Perpl,
-    `kuru_historical_market_data_writer` and `perpl_backfill`
+    feed writer, `*_market_data_writer`, and, for Kuru,
+    `kuru_historical_market_data_writer`
     (production runs these as recorders), the `market_data_archive` crate, the
     `capture_services` deployment key, and `monte-capture-<venue>` units.
     Retire "capture" entirely; it also named the research tool now called
@@ -66,7 +66,7 @@ commit messages. Use these terms; do not introduce synonyms.
 - **Partition**: a catalog day: venue, symbol, and UTC date. Use it for nothing
   else.
 - **Market directory**: the directory holding one market's segments for one
-  stream, such as `perpl/order_events/31/`, under which the date directories and
+  stream, such as `crystal/incremental/0x.../`, under which the date directories and
   segments sit. Not a partition, which is a catalog day.
   - Replaces: partition (for this directory).
 - **Stream**: one kind of data a recorder writes for an instrument. Each venue
@@ -177,7 +177,7 @@ commit messages. Use these terms; do not introduce synonyms.
   (`TSLAUSDCP`) can name a different market. Print the whole instrument ID.
   - Replaces: sub-exchange, sub-venue.
 - **Native ID**: the venue's own identifier for an instrument: a contract
-  address (Kuru, Crystal), `market_id` (Perpl), `product_id` (Coinbase),
+  address (Kuru, KURU2, Crystal), `product_id` (Coinbase),
   `coin` (Hyperliquid), `inst_id` (OKX), `pair` (Kraken), and so on. Binance,
   Bitget, Bybit, Gate, and KuCoin need two fields, `category` and the venue's
   own `symbol` (`{"category": "perp", "symbol": "BTCUSDT"}`), since each lists

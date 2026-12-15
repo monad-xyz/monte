@@ -71,9 +71,6 @@ impl LogSource for BenchSource {
 /// what a clone-per-row would actually cost.
 struct BenchVenue {
     markets: Vec<MarketKey>,
-    /// Blocks between order expiries, like Perpl's resting-order book. `None`
-    /// is every other on-chain venue: no block matters unless it has logs.
-    expiry_every: Option<u64>,
     /// Whether each row also goes out live as a trade.
     live: bool,
 }
@@ -115,10 +112,6 @@ impl OnchainVenue for BenchVenue {
         _at: Option<&BlockRef>,
     ) -> Result<Option<Seed<i64>>> {
         Ok(None)
-    }
-    fn next_scheduled_block(&self, _state: &i64, after: u64) -> Option<u64> {
-        let every = self.expiry_every?;
-        Some((after / every + 1) * every)
     }
     fn apply_block(
         &mut self,
@@ -206,7 +199,6 @@ async fn engine_row_throughput() {
     let mut engine = Engine::open(
         BenchVenue {
             markets,
-            expiry_every: None,
             live: false,
         },
         &source,
@@ -277,7 +269,6 @@ fn engine_live_latency() {
             let source = BenchSource;
             let venue = BenchVenue {
                 markets,
-                expiry_every: None,
                 live: true,
             };
             let mut engine = Engine::open(venue, &source, &settings, 1_000)
@@ -300,10 +291,6 @@ fn engine_live_latency() {
     drop(sink);
 }
 
-/// Blocks between order expiries. Production Perpl shows roughly one scheduled
-/// block per four once the book is full, which is what makes it the slowest
-/// on-chain backfill despite the same engine.
-const EXPIRY_EVERY: u64 = 4;
 /// Four 900s windows at 0.4s per block.
 const RT_BLOCKS: u64 = 9_000;
 const RT_LOGS_PER_BLOCK: usize = 4;
@@ -368,12 +355,8 @@ impl LogSource for CountingSource {
     }
 }
 
-async fn round_trips(expiry_every: Option<u64>) -> (usize, usize) {
-    let root = std::env::temp_dir().join(format!(
-        "onchain_rt_{}_{}",
-        std::process::id(),
-        expiry_every.unwrap_or(0)
-    ));
+async fn round_trips() -> (usize, usize) {
+    let root = std::env::temp_dir().join(format!("onchain_rt_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let markets = (0..MARKETS)
         .map(|n| MarketKey {
@@ -396,7 +379,6 @@ async fn round_trips(expiry_every: Option<u64>) -> (usize, usize) {
     let source = CountingSource::default();
     let venue = BenchVenue {
         markets,
-        expiry_every,
         live: false,
     };
     let mut engine = Engine::open(venue, &source, &settings, 1_000)
@@ -414,16 +396,12 @@ async fn round_trips(expiry_every: Option<u64>) -> (usize, usize) {
 #[tokio::test]
 #[ignore]
 async fn engine_block_round_trips() {
-    for (label, expiry_every) in [
-        ("expiries (perpl-like)", Some(EXPIRY_EVERY)),
-        ("no expiries (kuru/crystal)", None),
-    ] {
-        let (logs, headers) = round_trips(expiry_every).await;
-        println!(
-            "BENCH {label:<34} blocks={RT_BLOCKS} round_trips={} (logs={logs} headers={headers}) \
-             per_1k_blocks={:.1}",
-            logs + headers,
-            (logs + headers) as f64 * 1_000.0 / RT_BLOCKS as f64,
-        );
-    }
+    let (logs, headers) = round_trips().await;
+    println!(
+        "BENCH {:<34} blocks={RT_BLOCKS} round_trips={} (logs={logs} headers={headers}) \
+         per_1k_blocks={:.1}",
+        "kuru/crystal",
+        logs + headers,
+        (logs + headers) as f64 * 1_000.0 / RT_BLOCKS as f64,
+    );
 }

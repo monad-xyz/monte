@@ -33,7 +33,7 @@ Related docs:
 | Venues | Missed data |
 | --- | --- |
 | ATLAS, Based, Binance, Bitget, Bybit, CDC, Coinbase, Extended, Gate, HelloTrade, Hyperliquid, Kraken, KuCoin, Lighter, OKX, Polymarket, QFEX, Travix, Upbit *(live-only)* | Any downtime leaves a permanent gap unless an independent recording covers it. Treat every restart as a data-gap event. |
-| Aftermath Perps, Crystal, KURU2, Perpl, SLIPSTREAM, UNIV3, UNIV4 *(on-chain)* | Backfillable from chain RPC (blocks on EVM; checkpoints on Sui for Aftermath Perps); see [market data spec](../../reference/market-data-spec/README.md). |
+| Aftermath Perps, Crystal, KURU2, SLIPSTREAM, UNIV3, UNIV4 *(on-chain)* | Backfillable from chain RPC (blocks on EVM; checkpoints on Sui for Aftermath Perps); see [market data spec](../../reference/market-data-spec/README.md). |
 | Databento | Backfillable from Databento's historical API. |
 | Pyth Pro | Backfillable from Pyth Pro's REST history (`price/range`). |
 
@@ -102,7 +102,6 @@ segments fall back to `legacy-market.json`; see
 | [KURU2](../../venues/market-data/kuru2.md) | `kuru2_recorder` | `market_address` |
 | [HelloTrade](../../venues/market-data/hellotrade.md) | `hellotrade_recorder` | `native_id` |
 | [Crystal](../../venues/market-data/crystal.md) | `crystal_recorder` | `market_address` |
-| [Perpl](../../venues/market-data/perpl.md) | `perpl_recorder` | `market_id` |
 | [Aero Slipstream](../../venues/market-data/slipstream.md) | `slipstream_recorder` | `chain_id`, `pool_address` |
 | [Aftermath Perps](../../venues/market-data/aftermath-perps.md) | `aftermath_perps_recorder` | `clearing_house_id` |
 | [ATLAS](../../venues/market-data/atlas.md) | `atlas_recorder` | `market_id` |

@@ -34,7 +34,7 @@ quantities across every venue without hardcoding venue quirks.
     is 1 without an entry. Hyperliquid, Binance spot and USD-M perpetuals,
     Bybit spot and linear perpetuals, CDC spot and perpetuals, Coinbase,
     Kraken, Lighter, Polymarket, Upbit, HelloTrade, Databento, Pyth, Kuru, KURU2, Crystal,
-    Perpl, SLIPSTREAM, UNIV3, and UNIV4; each resolver refuses the markets that would size
+    SLIPSTREAM, UNIV3, and UNIV4; each resolver refuses the markets that would size
     otherwise.
   - `CONTRACT_SIZED_VENUES`: instruments that can size in contracts, each of
     which needs an entry. Gate USDT perpetuals, KuCoin linear perpetuals, and
@@ -58,7 +58,7 @@ quantities across every venue without hardcoding venue quirks.
   underlying units. Apply it after integer/decimal decoding, not to the wire
   integer. Prices are unchanged, so quote notional is
   `decoded_quantity * quantity_multiplier * price`.
-- Wire encodings (Perpl's `size_decimals` and others)
+- Wire encodings (such as `size_precision` or `size_decimals`)
   stay in their venues' market definitions; this factor does not replace
   them.
 

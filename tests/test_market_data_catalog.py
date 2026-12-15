@@ -302,7 +302,7 @@ class MarketDataCatalogTests(unittest.TestCase):
             self._write_sidecars(market_data_root)
             for name in ("100_200.avro", "200_300.avro"):
                 self._write_avro(
-                    market_data_root / "perpl" / "order_events" / "99" / "2026" / "06" / "02" / name,
+                    market_data_root / "crystal" / "incremental" / "0x99" / "2026" / "06" / "02" / name,
                     b"unresolved",
                 )
             self._write_avro(
@@ -317,7 +317,7 @@ class MarketDataCatalogTests(unittest.TestCase):
             self.assertEqual(summary.skipped_files, 2)
             # Once per market directory, not per segment.
             self.assertEqual(len(logs.output), 1)
-            self.assertIn("perpl/order_events/99", logs.output[0])
+            self.assertIn("crystal/incremental/0x99", logs.output[0])
             self.assertTrue(
                 (catalog_root / "COINBASE" / "MONUSD" / "default" / "2026-06-02" / "manifest.json").exists()
             )
@@ -410,7 +410,6 @@ class MarketDataCatalogTests(unittest.TestCase):
         partitions = [
             (("kuru2", "incremental", "0x1111111111111111111111111111111111111111"), "KURU2", "FOOUSDC"),
             (("crystal", "snapshot", "0x2222222222222222222222222222222222222222"), "CRYSTAL", "FOOUSDC"),
-            (("perpl", "order_events", "120"), "PERPL", "ARBAUSDP"),
             (
                 ("univ3", "snapshot", "0x659bd0bc4167ba25c62e05656f78043e7ed4a9da"),
                 "UNIV3",
@@ -512,7 +511,6 @@ class MarketDataCatalogTests(unittest.TestCase):
             "okx/swap/events/MON-USDT-SWAP": "OKX.MONUSDTP",
             "lighter/perp/events/BTC": "LIGHTER.BTCUSDCP",
             "binance/usdm/events/XAUTUSDT": "BINANCE.XAUTUSDTP",
-            "perpl/orderbook_snapshots/10": "PERPL.MONAUSDP",
             "slipstream/99901/incremental/0x97796d80b6a1db78632f7451196b04f307329eb6": "SLIPSTREAM.99901.HYPEUSDC_100",
             "slipstream/99901/snapshot/0x97796d80b6a1db78632f7451196b04f307329eb6": "SLIPSTREAM.99901.HYPEUSDC_100",
         }

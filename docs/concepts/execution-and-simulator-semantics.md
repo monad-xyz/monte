@@ -236,7 +236,7 @@ The other venues are refused:
   venue time disagrees with our clock.
 - **Lighter:** some trades' venue time is seconds before they arrive (p99
   3.4 s on `LIGHTER.BTCUSDCP`), not when they matched.
-- **On chain (Kuru, KURU2, Perpl, Crystal, SLIPSTREAM, UNIV3, UNIV4) and HelloTrade:** an
+- **On chain (Kuru, KURU2, Crystal, SLIPSTREAM, UNIV3, UNIV4) and HelloTrade:** an
   on-chain event's time is its block's whole second and its place in the block
   decides its order, and HelloTrade's replay does not read its venue time.
 - **Extended:** deferred until multi-hour live recordings characterize clock
@@ -283,7 +283,7 @@ Cancels:
 - Arriving before a pending submit is visible: the submit is removed and
   `CancelAccepted` is emitted.
   The simulator takes such a cancel on any instrument. Strategy simulation
-  never sends one on a Kuru, KURU2, Perpl, or Coinbase instrument, because its
+  never sends one on a Kuru, KURU2, or Coinbase instrument, because its
   runtime options give each simulated instrument its live venue's cancel rule
   (see [Order Management](order-management.md#one-cancel-in-flight)). Another
   harness gets the same rule only when it sets it.
@@ -303,7 +303,7 @@ table (`monte_core::venue_capabilities`):
   new one rests at the back of its price level (`Accepted`). A crossing
   replacement can match immediately.
 - A post-only replacement that would cross is rejected. Where the venue does
-  both or neither (Crystal, Perpl, OKX, and venues without an order adapter)
+  both or neither (Crystal, OKX, and venues without an order adapter)
   the old order stays resting: `CancelRejected` with the batch rollback reason,
   then `Rejected`. On KURU2, Hyperliquid, and Binance the old order is
   canceled anyway: `CancelAccepted`, then `Rejected`.
@@ -321,7 +321,7 @@ Fills are driven by market data:
   limit price fill eligible simulated orders.
 - Trades at the order's price fill it once its queue attachment is no longer
   ahead of it.
-- Order-by-order venues (Kuru, KURU2, Perpl, Crystal): the simulated
+- Order-by-order venues (Kuru, KURU2, Crystal): the simulated
   order queues behind the venue's named orders.
 - Level venues (Binance, Bitget, Bybit, Coinbase, Gate, HelloTrade, Hyperliquid,
   Kraken, Lighter, OKX) send levels, as images of every level or as changes to

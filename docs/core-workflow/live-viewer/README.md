@@ -259,7 +259,6 @@ account balances on each venue (with a Monadscan link for on-chain wallets):
 | KURU2 | Deposits including funds reserved for orders. |
 | HelloTrade | Deposited collateral, excluding unrealized PnL, and the signed base-asset position. |
 | Crystal | Deposits or wallet balances, as the strategy config selects. No total deposit value for wallet balances. |
-| Perpl | Deposited collateral, including margin held in open positions, and the signed base-asset position. |
 | Binance | Spot wallet base/quote balances or USD-M Futures margin balance and signed base-asset position. |
 | Bybit | Unified Trading Account base/quote balances (spot) or collateral and signed base-asset position (linear perpetual). |
 | Coinbase | Portfolio spot base and quote balances. |
@@ -429,7 +428,7 @@ Hover a total for its trade count.
   the same row. The row is always there, empty when nothing has traded inside
   the spread, so the ladder does not shift.
 - A trade past the worst bid or ask the ladder shows does not display.
-- Fills that carry their maker's book change (on-chain venues, Perpl) show at
+- Fills that carry their maker's book change (on-chain venues) show at
   the maker's resting price (the price row they traded against) rather than the
   reported trade print price.
 - The viewer server keeps the totals, so every tab shows the same ones and a

@@ -38,11 +38,6 @@ pub enum BalanceSource {
         router: String,
         deposited: bool,
     },
-    Perpl {
-        exchange: String,
-        market_id: u64,
-        instrument: String,
-    },
     Clmm(crate::clmm::balances::ClmmBalanceSource),
     HelloTrade {
         api_url: String,
@@ -312,11 +307,6 @@ impl BalanceReader {
                     .ok_or_else(|| EvmError::new("Balance RPC is not configured"))?;
                 crate::clmm::balances::read_clmm_executor_balances(rpc, clmm)
             }
-            BalanceSource::Perpl {
-                exchange,
-                market_id,
-                instrument,
-            } => self.read_perpl_balances(&self.owner, exchange, *market_id, instrument),
         }
     }
 

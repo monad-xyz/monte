@@ -461,7 +461,6 @@ vs. perpetual-futures categories:
 | --- | --- | --- | --- |
 | Kuru, KURU2, Crystal | `kuru_recorder`, `kuru2_recorder`, `crystal_recorder` | `{"market_address": "0x...", "comment": "KURU2.MONUSDC"}` | `"comment"` is optional and ignored |
 | HelloTrade | `hellotrade_recorder` | `{"native_id": "BTC"}` | Same name used in strategy venue config |
-| Perpl | `perpl_recorder` | `{"market_id": 10, "comment": "PERPL.BTCP"}` | `"comment"` is optional and ignored |
 | SLIPSTREAM | `slipstream_recorder` | `{"chain_id": 99901, "pool_address": "0x...", "factory_address": "0x...", "expected_instrument": "SLIPSTREAM.99901.KNTQHYPE_200", "comment": "..."}` | Optional `factory_address`, `expected_instrument`, and ignored `"comment"` |
 | Aftermath Perps | `aftermath_perps_recorder` | `{"clearing_house_id": "0x...", "comment": "..."}` | `"comment"` is optional and ignored |
 | ATLAS | `atlas_recorder` | `{"market_id": 4294967297}` | Read at startup; restart to add/remove markets |

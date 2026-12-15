@@ -1,9 +1,9 @@
-//! Hex and ABI-word decoding the EVM log venues (Kuru, Perpl) share.
+//! Hex and ABI-word decoding the EVM log venues share.
 //! The hex and word parsing is `monte_venues::evm`, the same code order
 //! entry uses; what remains here is recording-only.
 //!
-//! Integer word decoders stay with each venue: they differ on purpose, for
-//! example Perpl saturates caller-chosen fields rather than halting recording.
+//! Integer word decoders stay with each venue, as overflow handling differs by
+//! venue.
 
 pub(crate) use monte_venues::evm::abi::abi_words;
 pub(crate) use monte_venues::evm::hex::{
@@ -53,14 +53,6 @@ pub(crate) fn decimal_value_from_biguint(value: &BigUint) -> Value {
 
 pub(crate) fn decimal_value_from_bigint(value: &BigInt) -> Value {
     Value::Decimal(Decimal::from(value.to_signed_bytes_be()))
-}
-
-/// A nullable Avro `decimal`: `["null", decimal]`.
-pub(crate) fn optional_biguint_decimal(value: &Option<BigUint>) -> Value {
-    value
-        .as_ref()
-        .map(|value| Value::Union(1, Box::new(decimal_value_from_biguint(value))))
-        .unwrap_or_else(|| Value::Union(0, Box::new(Value::Null)))
 }
 
 /// `raw / scale`, in millionths, rounded half up; `raw` millionths when

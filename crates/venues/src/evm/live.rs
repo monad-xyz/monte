@@ -1,4 +1,4 @@
-//! On-chain order entry off the strategy thread, shared by Crystal and Perpl.
+//! On-chain order entry off the strategy thread, used by Crystal.
 //!
 //! An on-chain venue signs on the calling thread, sends each transaction on
 //! its own thread, and makes several blocking RPC calls per poll. A live venue
@@ -319,7 +319,9 @@ impl<V: PolledVenue> Worker<V> {
 mod tests {
     use super::*;
     use crate::evm::fees::FeeCaps;
-    use crate::evm::transport::{ChainTransport, LogTopics, MONAD_CHAIN_ID, RpcTransport};
+    use crate::evm::transport::{
+        ChainTransport, LogTopics, MONAD_CHAIN_ID, RpcTransport, RpcTransportConfig,
+    };
     use crate::mock_rpc::mock_rpc;
     use monte_execution::{
         CancelOrderRequest, OrderEvent, RejectReason, ReplaceOrderRequest, SubmitOrderRequest,
@@ -330,7 +332,7 @@ mod tests {
     use std::thread;
 
     const CONTRACT: &str = "0x508254c838B2e936B0631440c5C6E3AB3a4a98BD";
-    const ACCOUNT: &str = "0x1111111111111111111111111111111111111111";
+    const TEST_KEY: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 
     struct TransportVenue {
         transport: RpcTransport,
@@ -395,16 +397,20 @@ mod tests {
         let anchor_hash = format!("0x{:064x}", 0xb009);
         let parent_hash = format!("0x{:064x}", 0xb008);
         let (url, server) = mock_rpc(vec![
-            // Startup checks for `connect_watching`.
+            // Startup checks for `connect`.
             (
                 "eth_chainId",
                 json!({"result": format!("0x{MONAD_CHAIN_ID:x}")}),
             ),
+            ("eth_getTransactionCount", json!({"result": "0x0"})),
+            ("eth_getTransactionCount", json!({"result": "0x0"})),
             ("eth_blockNumber", json!({"result": "0x9"})),
             (
                 "eth_getBlockByNumber",
                 json!({"result": {"hash": anchor_hash, "parentHash": parent_hash, "timestamp": "0x64"}}),
             ),
+            // First poll runs the throttled outside-sender check once.
+            ("eth_getTransactionCount", json!({"result": "0x0"})),
             // Three consecutive failed polls: anchor header read succeeds,
             // eth_blockNumber fails (interleaved with waiting-Ok runs).
             (
@@ -432,13 +438,16 @@ mod tests {
                 json!({"error": {"code": -32000, "message": "rpc down"}}),
             ),
         ]);
-        let transport = RpcTransport::connect_watching(
+        let transport = RpcTransport::connect(
             "Test",
             MONAD_CHAIN_ID,
-            url,
-            FeeCaps::fixed(10, 1),
+            RpcTransportConfig {
+                rpc_url: url,
+                private_key_hex: TEST_KEY.into(),
+                fees: FeeCaps::fixed(10, 1),
+                pending_timeout: Duration::from_secs(60),
+            },
             CONTRACT.into(),
-            ACCOUNT,
             |_| Ok(LogTopics(Vec::new())),
         )
         .unwrap();
@@ -552,8 +561,8 @@ mod tests {
         })
     }
 
-    /// Even if a waiting poll emits non-chain events (such as Perpl forwarded
-    /// API refusals), it must still emit them without resetting the chain poll
+    /// Even if a waiting poll emits non-chain events (such as local API
+    /// refusals), it must still emit them without resetting the chain poll
     /// failure streak.
     #[test]
     fn waiting_poll_with_events_does_not_reset_failure_streak() {

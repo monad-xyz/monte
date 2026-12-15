@@ -100,9 +100,7 @@ struct FakeVenue {
     /// Market dirs a test wants configured, standing in for a config watcher.
     /// Empty means the list never changes.
     desired: Rc<RefCell<Vec<String>>>,
-    /// Blocks the venue must act on even with no logs, like an order expiry.
-    scheduled: Rc<RefCell<Vec<u64>>>,
-    /// Every block `apply_block` saw, so a test can check the ones with no logs.
+    /// Every block `apply_block` saw.
     applied: Rc<RefCell<Vec<u64>>>,
 }
 
@@ -115,7 +113,6 @@ fn venue() -> FakeVenue {
         verify_error: false,
         verified: Rc::new(RefCell::new(Vec::new())),
         desired: Rc::new(RefCell::new(Vec::new())),
-        scheduled: Rc::new(RefCell::new(Vec::new())),
         applied: Rc::new(RefCell::new(Vec::new())),
     }
 }
@@ -237,14 +234,6 @@ impl OnchainVenue for FakeVenue {
         let trade = TradeUpdate::new(timestamp_ns as u64, Side::Sell, 0.0, 0.0);
         let instrument = self.markets[market].instrument.clone();
         Some(MarketDataUpdate::trade_update(instrument, trade))
-    }
-    fn next_scheduled_block(&self, _state: &Self::State, after: u64) -> Option<u64> {
-        self.scheduled
-            .borrow()
-            .iter()
-            .copied()
-            .filter(|block| *block > after)
-            .min()
     }
     async fn poll_markets(&mut self, _state: &mut Self::State, _at: &BlockRef) -> Result<bool> {
         let desired = self.desired.borrow().clone();
@@ -1196,40 +1185,6 @@ async fn a_market_added_while_live_is_announced_with_a_snapshot() {
     let _ = fs::remove_dir_all(&root);
 }
 
-#[tokio::test]
-async fn a_venue_is_applied_at_blocks_it_schedules_even_with_no_logs() {
-    let root = temp_root("scheduled");
-    let source = FakeSource { quiet: 0..0 };
-    let settings = settings(&root, false);
-    // 1001 and 1002 carry no logs; the fake emits only on every fifth block.
-    let scheduled = Rc::new(RefCell::new(vec![1_001, 1_002]));
-    let applied = Rc::new(RefCell::new(Vec::new()));
-    let venue = FakeVenue {
-        scheduled: scheduled.clone(),
-        applied: applied.clone(),
-        ..venue()
-    };
-    let mut engine = Engine::open(venue, &source, &settings, 1_000)
-        .await
-        .unwrap();
-    engine
-        .record_to(&source, &settings, &mut RecordingSink::default(), 1_020)
-        .await
-        .unwrap();
-
-    let applied = applied.borrow();
-    assert!(
-        applied.contains(&1_001) && applied.contains(&1_002),
-        "scheduled blocks applied: {applied:?}"
-    );
-    assert!(applied.contains(&1_005), "blocks with logs still applied");
-    assert!(
-        applied.windows(2).all(|pair| pair[0] < pair[1]),
-        "blocks stay in chain order: {applied:?}"
-    );
-    let _ = fs::remove_dir_all(&root);
-}
-
 /// A book that stops short of `START_BLOCK` is carried forward by replaying
 /// the gap, not by starting at `START_BLOCK` from a stale or empty one. The
 /// blocks between were never recorded, so record them now.
@@ -1323,18 +1278,13 @@ impl LogSource for PrefetchedSource {
 #[tokio::test]
 async fn prefetched_headers_archive_exactly_what_fetching_them_one_at_a_time_does() {
     let last = 1_000 + 2 * WINDOW_BLOCKS - 1;
-    // Expiries land on blocks with no logs, the case that needs a header.
-    let expiries: Vec<u64> = (1_001..=last).step_by(4).collect();
 
     let mut written = Vec::new();
     let mut singly = Vec::new();
     for (name, prefetched) in [("one_at_a_time", false), ("prefetched", true)] {
         let root = temp_root(name);
         let settings = settings(&root, false);
-        let venue = FakeVenue {
-            scheduled: Rc::new(RefCell::new(expiries.clone())),
-            ..venue()
-        };
+        let venue = venue();
         let source = PrefetchedSource {
             inner: FakeSource { quiet: 0..0 },
             cached: RefCell::new(BTreeMap::new()),

@@ -492,9 +492,9 @@ mod id_tests {
 
     #[test]
     fn equal_instrument_ids_share_one_allocation_however_they_are_made() {
-        let parsed: InstrumentId = serde_json::from_str("\"PERPL.BTCAUSDP\"").unwrap();
-        let from_string = InstrumentId::from(String::from("PERPL.BTCAUSDP"));
-        let from_str = InstrumentId::from("PERPL.BTCAUSDP");
+        let parsed: InstrumentId = serde_json::from_str("\"KURU2.MONUSDC\"").unwrap();
+        let from_string = InstrumentId::from(String::from("KURU2.MONUSDC"));
+        let from_str = InstrumentId::from("KURU2.MONUSDC");
         assert!(Arc::ptr_eq(&parsed.0, &from_string.0));
         assert!(Arc::ptr_eq(&parsed.0, &from_str.0));
         // A renamed venue's old name lands on the current name's allocation.

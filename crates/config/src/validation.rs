@@ -470,7 +470,7 @@ pub(crate) fn validate_actors(
 ///   each requote then stacks another order. KURU2 sends a post-only Quoter's
 ///   modify as one in-place `replaceBySlotPacked` op, so it takes a post-only
 ///   `modify` Quoter only.
-/// - Crystal and Perpl refuse resting orders that could take liquidity, so a
+/// - Crystal, Univ3, and Univ4 refuse resting orders that could take liquidity, so a
 ///   Quoter left at the default `post_only: false` would have every order
 ///   rejected.
 fn validate_quoter_venue_rules(
@@ -1018,7 +1018,7 @@ fn validate_private_key_env(venue: &VenueConfig, errors: &mut Vec<ValidationErro
 
 /// Venues signing with one key must not collide on its nonces (see
 /// [`crate::KeyUse::can_share`]): a KURU2 venue through Relay can share a key
-/// with a Perpl or Crystal venue, but two venues that each send their own
+/// with a Crystal venue, but two venues that each send their own
 /// transactions cannot. A venue that sets no `private_key_env` signs with
 /// `STRATEGY_PRIVATE_KEY`. Two names holding the same key are refused at
 /// startup, when the keys are read.
@@ -1053,7 +1053,7 @@ fn validate_separate_signing_keys(
             format!("{}.private_key_env", paths[paths.len() - 1]),
             format!(
                 "{} all sign with {name}, and their nonces would collide; give each venue \
-                 that sends its own transactions (Perpl, Crystal, Kuru2 direct, Univ3, Univ4) or trades \
+                 that sends its own transactions (Crystal, Kuru2 direct, Univ3, Univ4) or trades \
                  HelloTrade, Hyperliquid, Kraken, Lighter, Atlas, Extended, Coinbase, Travix, or Polymarket its own key. A Kuru2 venue through Relay may share \
                  one",
                 paths.join(", ")
@@ -1218,7 +1218,6 @@ pub(crate) fn validate_venue(venue: &VenueConfig, errors: &mut Vec<ValidationErr
         VenueConfig::Coinbase(config) => {
             crate::venues::coinbase::validate_coinbase_venue(config, errors)
         }
-        VenueConfig::Perpl(config) => crate::venues::perpl::validate_perpl_venue(config, errors),
         VenueConfig::Binance(config) => {
             crate::venues::binance::validate_binance_venue(config, errors)
         }

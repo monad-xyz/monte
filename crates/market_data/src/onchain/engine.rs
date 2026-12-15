@@ -509,9 +509,8 @@ impl<V: OnchainVenue> Engine<V> {
                 self.next_block,
                 end.min(self.next_block + settings.batch - 1),
             );
-            // Warm the headers this batch will ask for -- scheduled blocks and
-            // the boundary search -- so they cost one request rather than one
-            // each.
+            // Warm the headers this batch will ask for (e.g., boundary
+            // search) so they cost one request rather than one each.
             source.prefetch_blocks(from, to).await?;
             let mut blocks = group_by_block(source.logs(&filters, from, to).await?);
             let to_block = source.block(to).await?;
@@ -520,13 +519,8 @@ impl<V: OnchainVenue> Engine<V> {
                 let boundary =
                     first_block_at_or_after(source, lo, to, self.next_boundary_ns).await?;
                 let later = blocks.split_off(&boundary);
-                self.apply(
-                    source,
-                    sink,
-                    std::mem::replace(&mut blocks, later),
-                    boundary - 1,
-                )
-                .await?;
+                self.apply(source, sink, std::mem::replace(&mut blocks, later))
+                    .await?;
                 self.last_block = source.block(boundary - 1).await?;
                 if self.next_boundary_ns == self.window.start_ns + settings.segment_ns {
                     // Verify before publishing: the window's rows are already
@@ -595,7 +589,7 @@ impl<V: OnchainVenue> Engine<V> {
                 }
                 lo = boundary;
             }
-            self.apply(source, sink, blocks, to).await?;
+            self.apply(source, sink, blocks).await?;
             self.last_block = to_block;
             self.next_block = to + 1;
         }
@@ -635,16 +629,6 @@ impl<V: OnchainVenue> Engine<V> {
             );
         }
         Ok(())
-    }
-
-    /// Publish the open window as it stands, its files ending at the last
-    /// applied block. Only for tests that pin a venue's archive over a
-    /// recorded chain too short to close a window; recording never writes a
-    /// partial last window (see `finish`).
-    #[cfg(test)]
-    pub(crate) fn publish_open_window(&mut self, settings: &EngineSettings<'_>) -> Result<()> {
-        let end_ns = self.last_block.timestamp_ns;
-        self.publish_window(settings, end_ns)
     }
 
     /// Snapshot every market at `timestamp_ns` into the open window and
@@ -705,21 +689,9 @@ impl<V: OnchainVenue> Engine<V> {
         &mut self,
         source: &impl LogSource,
         sink: &mut impl LiveSink,
-        mut blocks: BTreeMap<u64, Vec<RpcLog>>,
-        through: u64,
+        blocks: BTreeMap<u64, Vec<RpcLog>>,
     ) -> Result<()> {
-        loop {
-            // A venue may need a block it has no logs in. Re-ask after each
-            // one, since applying a block can schedule a later one.
-            let scheduled = self
-                .venue
-                .next_scheduled_block(&self.state, self.last_block.number)
-                .filter(|block| *block <= through);
-            let next = blocks.keys().next().copied();
-            let Some(number) = next.into_iter().chain(scheduled).min() else {
-                break;
-            };
-            let logs = blocks.remove(&number).unwrap_or_default();
+        for (number, logs) in blocks {
             let block = match block_ref_from_logs(number, &logs) {
                 Some(block) => block,
                 None => source.block(number).await?,
@@ -818,11 +790,9 @@ impl<V: OnchainVenue> Engine<V> {
         if closed.is_empty() {
             return Ok(());
         }
-        // Taken now, as of this window's end, and written after its files.
-        let persisted = self.venue.persisted(settings.root, &self.state);
         match &mut self.writer {
-            Some(writer) => writer.submit(closed, persisted),
-            None => write_window(&closed, persisted, settings.codec, settings.spool),
+            Some(writer) => writer.submit(closed),
+            None => write_window(&closed, settings.codec, settings.spool),
         }
     }
 }

@@ -224,7 +224,6 @@ pub enum VenueConfig {
     Lighter(LighterVenueConfig),
     Okx(OkxVenueConfig),
     Coinbase(CoinbaseVenueConfig),
-    Perpl(PerplVenueConfig),
     Based(BasedVenueConfig),
     Binance(BinanceVenueConfig),
     Bybit(BybitVenueConfig),
@@ -265,7 +264,6 @@ impl<'de> Deserialize<'de> for VenueConfig {
             "Lighter" => serde_json::from_value(body).map(Self::Lighter),
             "Okx" => serde_json::from_value(body).map(Self::Okx),
             "Coinbase" => serde_json::from_value(body).map(Self::Coinbase),
-            "Perpl" => serde_json::from_value(body).map(Self::Perpl),
             "Binance" => serde_json::from_value(body).map(Self::Binance),
             "Bybit" => serde_json::from_value(body).map(Self::Bybit),
             "Qfex" => serde_json::from_value(body).map(Self::Qfex),
@@ -330,7 +328,6 @@ impl VenueConfig {
             Self::Lighter(_) => "Lighter",
             Self::Okx(_) => "Okx",
             Self::Coinbase(_) => "Coinbase",
-            Self::Perpl(_) => "Perpl",
             Self::Based(_) => "Based",
             Self::Binance(_) => "Binance",
             Self::Bybit(_) => "Bybit",
@@ -355,7 +352,6 @@ impl VenueConfig {
             Self::Lighter(config) => config.instrument.as_ref(),
             Self::Okx(config) => config.instrument.as_ref(),
             Self::Coinbase(config) => config.instrument.as_ref(),
-            Self::Perpl(config) => config.instrument.as_ref(),
             Self::Based(config) => config.instrument.as_ref(),
             Self::Binance(config) => config.instrument.as_ref(),
             Self::Bybit(config) => config.instrument.as_ref(),
@@ -393,7 +389,6 @@ impl VenueConfig {
             | Self::HelloTrade(_)
             | Self::Hyperliquid(_)
             | Self::Lighter(_)
-            | Self::Perpl(_)
             | Self::Qfex(_)
             | Self::Travix(_) => None,
         }
@@ -409,13 +404,13 @@ impl VenueConfig {
     }
 
     /// Whether the venue signs with `private_key_env` (`STRATEGY_PRIVATE_KEY`):
-    /// a Perpl venue whose orders are forwarded, or an OKX, Based, Binance, Bybit, or
-    /// QFEX venue (which sign with API keys and secrets), holds none.
+    /// an OKX, Based, Binance, Bybit, or QFEX venue (which sign with API keys
+    /// and secrets) holds none.
     pub fn signs_with_key(&self) -> bool {
         !matches!(
             self,
             Self::Okx(_) | Self::Based(_) | Self::Binance(_) | Self::Bybit(_) | Self::Qfex(_)
-        ) && !matches!(self, Self::Perpl(config) if config.forwarded())
+        )
     }
 
     /// How the venue uses its signing key; see [`KeyUse`].
@@ -425,9 +420,7 @@ impl VenueConfig {
                 Some("direct") => KeyUse::AccountNonce,
                 _ => KeyUse::RelayIntents,
             },
-            Self::Crystal(_) | Self::Perpl(_) | Self::Univ3(_) | Self::Univ4(_) => {
-                KeyUse::AccountNonce
-            }
+            Self::Crystal(_) | Self::Univ3(_) | Self::Univ4(_) => KeyUse::AccountNonce,
             Self::AftermathPerps(_)
             | Self::Atlas(_)
             | Self::Extended(_)
@@ -462,7 +455,6 @@ impl VenueConfig {
                 None
             }
             Self::Coinbase(config) => config.private_key_env.as_deref(),
-            Self::Perpl(config) => config.private_key_env.as_deref(),
             Self::Travix(config) => config.private_key_env.as_deref(),
             Self::Polymarket(config) => config.private_key_env.as_deref(),
             Self::Univ3(config) => config.private_key_env.as_deref(),
@@ -483,7 +475,6 @@ impl VenueConfig {
             Self::Lighter(config) => config.tick_size,
             Self::Okx(config) => config.tick_size,
             Self::Coinbase(config) => config.tick_size,
-            Self::Perpl(config) => config.tick_size,
             Self::Based(config) => config.tick_size,
             Self::Binance(config) => config.tick_size,
             Self::Bybit(config) => config.tick_size,
@@ -529,14 +520,6 @@ impl VenueConfig {
             _ => None,
         }
     }
-
-    pub fn as_perpl(&self) -> Option<&PerplVenueConfig> {
-        match self {
-            Self::Perpl(config) => Some(config),
-            _ => None,
-        }
-    }
-
     pub fn as_hellotrade(&self) -> Option<&HelloTradeVenueConfig> {
         match self {
             Self::HelloTrade(config) => Some(config),

@@ -6,10 +6,6 @@ use crate::evm::{
     hex::{address_hex, parse_address},
     market_definition::{self, NATIVE_DECIMALS, NATIVE_SYMBOL, decode_string},
 };
-use crate::perpl::definition::{
-    EXCHANGE_INFO_COLLATERAL_DECIMALS, EXCHANGE_INFO_COLLATERAL_TOKEN, GET_EXCHANGE_INFO,
-    GET_PERPETUAL_INFO, decode_perpetual_info,
-};
 use num_bigint::BigUint;
 
 impl BalanceReader {
@@ -81,71 +77,6 @@ impl BalanceReader {
         Ok(balances)
     }
 
-    pub(super) fn read_perpl_balances(
-        &self,
-        owner: &str,
-        exchange: &str,
-        market_id: u64,
-        instrument: &str,
-    ) -> Result<Vec<WalletBalance>> {
-        self.rpc
-            .as_ref()
-            .ok_or_else(|| EvmError::new("Balance RPC is not configured"))?;
-        let owner = address_word(&parse_address(owner)?);
-        let account = self.call(exchange, "getAccountByAddr(address)", &[owner])?;
-        let account_id: Word = word(&account, 0)?.try_into().unwrap();
-        let info = self.call(exchange, GET_EXCHANGE_INFO, &[])?;
-        let token = word_address(&info, EXCHANGE_INFO_COLLATERAL_TOKEN)?;
-        let decimals = small_uint(word(&info, EXCHANGE_INFO_COLLATERAL_DECIMALS)?)?;
-        let mut collateral = BigUint::from_bytes_be(word(&account, 1)?);
-        let mut position = None;
-        // AccountInfo carries the position bitmap in four static ABI words.
-        for id in position_ids(&account)? {
-            let data = self.call(
-                exchange,
-                "getPosition(uint256,uint256)",
-                &[uint_word(id.into()), account_id],
-            )?;
-            collateral += BigUint::from_bytes_be(word(&data, 4)?);
-            if id == market_id {
-                position = Some(data);
-            }
-        }
-        let params = self.call(exchange, GET_PERPETUAL_INFO, &[uint_word(market_id.into())])?;
-        let lot_decimals = decode_perpetual_info(&params)
-            .map_err(|error| EvmError::new(format!("Invalid perpetual parameters: {error}")))?
-            .lot_decimals;
-        let (size, negative) = match position {
-            Some(data) => (
-                BigUint::from_bytes_be(word(&data, 6)?),
-                small_uint(word(&data, 3)?)? == 1,
-            ),
-            None => (BigUint::from(0u8), false),
-        };
-        let amount = decimal_amount(size, lot_decimals)?;
-        let base = crate::market_rest::instrument_symbol(instrument)
-            .split("AUSDP")
-            .next()
-            .unwrap_or(instrument)
-            .to_owned();
-        Ok(vec![
-            WalletBalance {
-                asset: self.symbol(&token)?,
-                amount: decimal_amount(collateral, decimals)?,
-                kind: "deposited collateral".into(),
-            },
-            WalletBalance {
-                asset: base,
-                amount: if negative && amount != "0" {
-                    format!("-{amount}")
-                } else {
-                    amount
-                },
-                kind: "position".into(),
-            },
-        ])
-    }
-
     fn call(&self, contract: &str, signature: &str, args: &[Word]) -> Result<Vec<u8>> {
         self.rpc
             .as_ref()
@@ -196,17 +127,4 @@ pub(super) fn small_uint(word: &[u8]) -> Result<u32> {
         return Err(EvmError::new("Balance response integer out of range"));
     }
     Ok(u32::from_be_bytes(word[28..].try_into().unwrap()))
-}
-
-pub(super) fn position_ids(account: &[u8]) -> Result<Vec<u64>> {
-    let mut ids = Vec::new();
-    for (bank, offset, count) in [(5, 0, 253), (6, 253, 256), (7, 509, 256), (8, 765, 256)] {
-        let bytes = word(account, bank)?;
-        for bit in 0..count {
-            if bytes[31 - bit / 8] & (1 << (bit % 8)) != 0 {
-                ids.push((offset + bit) as u64);
-            }
-        }
-    }
-    Ok(ids)
 }

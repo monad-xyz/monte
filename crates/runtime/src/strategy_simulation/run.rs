@@ -594,7 +594,7 @@ fn runtime_options(
         options = options.with_order_rules(instrument.clone(), *rules);
     }
     // Cancel each simulated instrument the way its live venue does: Kuru,
-    // KURU2 and Perpl only by the venue order ID an ack carries.
+    // KURU2 and Coinbase only by the venue order ID an ack carries.
     for simulator in &spec.simulators {
         options = options.with_cancel_identifier_for_instrument(
             simulator.instrument.clone(),

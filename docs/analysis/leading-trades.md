@@ -44,7 +44,7 @@ refresh immediately from the cleaned `Feed`.
   relationship is less consistently a clean leading-trade pattern (or the book
   already leads trades, risking double-subtraction).
 - **Not needed** for order-by-order venues such as `KURU1`, `KURU2`, `CRYSTAL`,
-  and `PERPL`, where normalized order events already carry the book-state
+  and `AFPERPS`, where normalized order events already carry the book-state
   changes from the source event.
 
 ## Observed Trade And Book Timing

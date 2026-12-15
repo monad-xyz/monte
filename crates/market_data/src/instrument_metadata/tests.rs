@@ -52,7 +52,6 @@ fn venues_resolving_base_unit_markets_need_no_entry() {
         "KURU1.FOOUSDC",
         "KURU2.FOOUSDC",
         "CRYSTAL.FOOUSDC",
-        "PERPL.FOOAUSDP",
         "POLYMARKET.FED-JAN-2027_YES_01234567",
         "UNIV3.143.MONUSDC_3000",
         "UNIV4.143.MONUSDC_500",
@@ -186,7 +185,6 @@ fn the_checked_in_catalog_lists_only_what_needs_an_entry() {
         ("OKX.SOLUSDTP", 1.0),
         ("OKX.MONUSDT", 1.0),
         ("BINANCE.XAUTUSDTP", 1.0),
-        ("PERPL.BTCAUSDP", 1.0),
         ("KURU1.MONUSDC", 1.0),
     ] {
         assert_eq!(
@@ -229,7 +227,7 @@ fn scales_snapshots_deltas_and_trades_but_not_prices() {
 #[test]
 fn identity_multiplier_leaves_the_packet_untouched() {
     let packet = MarketDataPacket::trade_update(
-        "PERPL.BTCAUSDP",
+        "CRYSTAL.WBTCUSDC",
         TradeUpdate::new(TIMESTAMP, Side::Buy, 50000.0, 3.0),
     );
     assert_eq!(scale_packet(packet.clone(), 1.0), packet);
@@ -263,11 +261,11 @@ fn live_okx_snapshot_delta_and_trade_use_same_units() {
 
 #[test]
 fn typed_order_fill_scales_all_decoded_quantities_but_preserves_raw_fields() {
-    use monte_engine::{MarketDataUpdatePayload, PerplMakerOrderFilledUpdate, TradeOrderUpdate};
+    use monte_engine::{CrystalTradeOrderUpdate, MarketDataUpdatePayload, TradeOrderUpdate};
     use monte_feed::OrderBookUpdate;
-    let mut update = MarketDataUpdate::perpl_maker_order_filled(
-        "PERPL.BTCAUSDP",
-        PerplMakerOrderFilledUpdate {
+    let mut update = MarketDataUpdate::crystal_maker_order_filled(
+        "CRYSTAL.WBTCUSDC",
+        CrystalTradeOrderUpdate {
             order_book_update: OrderBookUpdate::new(
                 BookUpdate::new(TIMESTAMP, Side::Sell, 50000.0, 4.0, 3.0),
                 "1:2",
@@ -275,28 +273,34 @@ fn typed_order_fill_scales_all_decoded_quantities_but_preserves_raw_fields() {
             ),
             trade_update: TradeUpdate::new(TIMESTAMP, Side::Buy, 50000.0, 1.0),
             order_id: 2,
-            account_id: 1,
+            maker: "0xmaker".into(),
             maker_side: Side::Sell,
             taker_side: Side::Buy,
-            price_raw: "500000".into(),
+            price_raw: 500000,
             price: 50000.0,
-            filled_lot_raw: "100000".into(),
-            filled_lot: 1.0,
-            remaining_lot: Some(3.0),
+            filled_size_raw: 100000,
+            filled_size: 1.0,
+            remaining_size_raw: 300000,
+            remaining_size: 3.0,
+            notional: 50000.0,
+            received_size_raw: None,
+            fee_quote: Some(5.0),
         },
     );
     crate::quantity_scaling::scale_update(&mut update, 0.1);
-    let MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Perpl(fill)) = update.payload else {
+    let MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Crystal(fill)) = update.payload
+    else {
         panic!()
     };
     assert_eq!(fill.order_book_update.book_update.qty_before, 0.4);
     assert_eq!(fill.order_book_update.book_update.qty_after, 3.0 * 0.1);
     assert_eq!(fill.order_book_update.order_qty_after, 3.0 * 0.1);
     assert_eq!(fill.trade_update.size, 0.1);
-    assert_eq!(fill.filled_lot, 0.1);
-    assert_eq!(fill.remaining_lot, Some(3.0 * 0.1));
-    assert_eq!(fill.filled_lot_raw, "100000");
-    assert_eq!(fill.price_raw, "500000");
+    assert_eq!(fill.filled_size, 0.1);
+    assert_eq!(fill.remaining_size, 3.0 * 0.1);
+    assert_eq!(fill.filled_size_raw, 100000);
+    assert_eq!(fill.price_raw, 500000);
     assert_eq!(fill.price, 50000.0);
+    assert_eq!(fill.fee_quote, Some(0.5));
     assert_eq!(fill.trade_update.price, 50000.0);
 }

@@ -9,7 +9,7 @@
   backfilled directly into live colos (`fal`/`tok`), but can be backfilled into
   colo `trds` via `--exchange tardis`.
 - **On-chain backfills run by block; Databento, Pyth Pro, and Tardis by timestamp.**
-  `backfill.py` covers Databento, Pyth Pro, Tardis, Kuru, and Perpl; KURU2,
+  `backfill.py` covers Databento, Pyth Pro, Tardis, and Kuru; KURU2,
   Crystal, SLIPSTREAM, UNIV3, and UNIV4 run their recorder with `END_BLOCK`
   (and Aftermath Perps on Sui runs with `END_CHECKPOINT`).
 - **Every run needs `MARKET_DATA_RECORDED_INSTRUMENTS`,** listing markets by
@@ -18,14 +18,14 @@
   and inspect, then promote into `MARKET_DATA_ROOT`; run `backfill.py plan`
   before `run`.
 - **A bounded on-chain run needs a starting book** because block logs only
-  record incremental diffs rather than full book state. Perpl and Crystal walk
+  record incremental diffs rather than full book state. Crystal walks
   the chain at `START_BLOCK - 1`; SLIPSTREAM, UNIV3, and UNIV4 read each pool's
   storage there (and Aftermath Perps walks its on-chain B+ tree on Sui). KURU2
   has no walkable on-chain book, so a bounded run must start at market
   deployment or seed from an archived book snapshot.
 
 Read [Recording](../../architecture/recording.md) first. Fixtures:
-[Fixture Data](fixtures.md). Perpl repairs: [Perpl](perpl.md). Crystal:
+[Fixture Data](fixtures.md). Crystal:
 [Crystal](crystal.md).
 
 ## Contents
@@ -43,7 +43,7 @@ Read [Recording](../../architecture/recording.md) first. Fixtures:
 
 | Task | Entry point |
 | --- | --- |
-| Backfill Databento, Pyth Pro, Tardis, Kuru, or Perpl | `scripts/market_data/backfill.py` |
+| Backfill Databento, Pyth Pro, Tardis, or Kuru | `scripts/market_data/backfill.py` |
 | Backfill or record Crystal | `crystal_recorder`; see [Crystal](crystal.md) |
 | Generate checked-in fixtures | `scripts/market_data/fixture.py` |
 | Refresh the catalog | `scripts/market_data/catalog.py` |
@@ -63,7 +63,6 @@ markets to record, by native ID. There is no "all".
 | Venue | Entry shape |
 | --- | --- |
 | Kuru, KURU2, Crystal | `{"instruments": [{"market_address": "0x..."}]}` |
-| Perpl | `{"instruments": [{"market_id": 10}]}` |
 | SLIPSTREAM | `{"instruments": [{"chain_id": 99901, "pool_address": "0x..."}]}` |
 | Aftermath Perps | `{"instruments": [{"clearing_house_id": "0x..."}]}` |
 | UNIV3 | `{"instruments": [{"chain_id": 143, "pool_address": "0x..."}]}` |
@@ -95,7 +94,6 @@ command to inspect paths before `run`.
 | Venue | Entry point | Range given by | Book seed for a bounded run | Repair procedures |
 | --- | --- | --- | --- | --- |
 | Crystal | `crystal_recorder` with `END_BLOCK` | Blocks | Chain walk at `START_BLOCK - 1` | None |
-| Perpl | `backfill.py --exchange perpl` | Blocks | Chain walk at `START_BLOCK - 1` | [Closing orders; V1/V2 and expiry](perpl.md#repairing-recorded-history) |
 | Databento | `backfill.py --exchange db\|xnas\|arcx\|bats\|xnys\|iexg\|edgx` | Timestamps | None for `mbp-1`/`cmbp-1`/`mbp-10`; most recent `20:30 America/New_York` (or `DATABENTO_MBO_SEED_START_NS`) for `mbo` | None |
 | Pyth Pro | `backfill.py --exchange pyth` | Timestamps | None: every fresh quote is a full image | None |
 | Tardis (13 crypto venues, colo `trds`) | `backfill.py --exchange tardis` | Timestamps | Streams `incremental_book_L2` from `00:00 UTC` and writes a seed snapshot at `WRITE_START_NS` + 1-minute periodic snapshots | None |

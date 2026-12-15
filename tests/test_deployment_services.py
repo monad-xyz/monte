@@ -57,7 +57,7 @@ class DeploymentServicesTests(unittest.TestCase):
                     "enabled": True,
                     "output_root": "/data/hourly-stats",
                     "on_calendar": "*-*-* 02:30:00 UTC",
-                    "instruments": ["KURU1.MONUSDC", "PERPL.MONAUSDP"],
+                    "instruments": ["KURU1.MONUSDC", "CRYSTAL.MONUSDC"],
                     "fetch": True,
                     "refresh_manifest": True,
                     "database_upload": True,
@@ -197,7 +197,7 @@ class DeploymentServicesTests(unittest.TestCase):
             self.assertIn("--fetch", stats_script)
             self.assertIn("--refresh-manifest", stats_script)
             self.assertIn("--instrument KURU1.MONUSDC", stats_script)
-            self.assertIn("--instrument PERPL.MONAUSDP", stats_script)
+            self.assertIn("--instrument CRYSTAL.MONUSDC", stats_script)
             self.assertIn("scripts/market_data/hourly_market_stats_db.py upsert", stats_script)
             self.assertIn("--database-url-env MARKET_STATS_DATABASE_URL", stats_script)
             self.assertIn("--table-name analytics.hourly_market_stats", stats_script)
@@ -360,7 +360,6 @@ class DeploymentServicesTests(unittest.TestCase):
     def test_config_rejects_recorder_binaries_by_their_old_names(self) -> None:
         for old, new in (
             ("coinbase_market_data_writer", "coinbase_recorder"),
-            ("perpl_backfill", "perpl_recorder"),
             ("kuru_historical_market_data_writer", "kuru_recorder"),
         ):
             with self.assertRaisesRegex(ValueError, f"{old} was renamed to {new}"):
@@ -671,7 +670,6 @@ class DeploymentServicesTests(unittest.TestCase):
             ("kuru_recorder", {"market_address": "0x065c"}, {"address": "0x065c"}),
             ("kuru2_recorder", {"market_address": "0xc9de"}, {"market_id": 1}),
             ("crystal_recorder", {"market_address": "0x39fa"}, {"market_address": ""}),
-            ("perpl_recorder", {"market_id": 10}, {"market_id": "10"}),
             ("univ3_recorder", {"chain_id": 143, "pool_address": "0x659b"}, {"pool_address": "0x659b"}),
             ("slipstream_recorder", {"chain_id": 99901, "pool_address": "0x5ecb73050f35d8bd67231512c3bef91ad0b3dcc7"}, {"pool_address": "0x5ecb73050f35d8bd67231512c3bef91ad0b3dcc7"}),
             ("univ4_recorder", UNIV4_MON_USDC, {**UNIV4_MON_USDC, "chain_id": "143"}),

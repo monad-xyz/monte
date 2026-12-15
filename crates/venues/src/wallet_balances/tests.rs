@@ -26,20 +26,6 @@ fn token_amounts_keep_precision_and_reject_invalid_decimals() {
 }
 
 #[test]
-fn perpl_bitmap_accounts_for_bank_boundaries_and_reserved_bits() {
-    let mut account = vec![0; 9 * 32];
-    account[5 * 32 + 31] = 2; // perp 1
-    account[5 * 32] = 0xf0; // perp 252; upper three bits are not IDs
-    account[6 * 32 + 31] = 1; // perp 253
-    account[7 * 32 + 31] = 1; // perp 509
-    account[8 * 32 + 31] = 1; // perp 765
-    assert_eq!(
-        evm::position_ids(&account).unwrap(),
-        vec![1, 252, 253, 509, 765]
-    );
-}
-
-#[test]
 fn hello_uses_deposited_collateral_not_equity_or_withdrawable() {
     let data = json!({
         "marginSummary": {"totalRawUsd":"10600.00","accountValue":"10650.00"},
@@ -395,11 +381,6 @@ mod live_tests {
                 market: "0x39fAE95717cfD4bdA22317F1c124660A166b6BEc".into(),
                 router: crate::crystal::DEFAULT_ROUTER.into(),
                 deposited: true,
-            },
-            BalanceSource::Perpl {
-                exchange: crate::perpl::DEFAULT_EXCHANGE.into(),
-                market_id: 10,
-                instrument: "PERPL.MONAUSDP".into(),
             },
         ];
         for (index, source) in sources.into_iter().enumerate() {

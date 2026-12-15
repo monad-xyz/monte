@@ -35,8 +35,7 @@ struct MetadataFile {
 /// only US equity datasets, which size in shares. QFEX perpetuals state sizes
 /// directly in the base underlying unit. KURU1, KURU2, and Crystal decode a
 /// size by the base token's own precision (`size_precision`, a divisor of
-/// `10^base_decimals`), and Perpl by the perpetual's lot decimals, which count
-/// the asset.
+/// `10^base_decimals`).
 const BASE_UNIT_VENUES: &[&str] = &[
     monte_venues::aftermath_perps::definition::VENUE,
     monte_venues::atlas::VENUE,
@@ -54,7 +53,6 @@ const BASE_UNIT_VENUES: &[&str] = &[
     monte_venues::kuru::definition::CURRENT_VENUE,
     monte_venues::kuru2::definition::VENUE,
     monte_venues::crystal::definition::VENUE,
-    monte_venues::perpl::definition::VENUE,
     monte_venues::polymarket::VENUE,
     monte_venues::univ3::definition::VENUE,
     monte_venues::univ4::definition::VENUE,

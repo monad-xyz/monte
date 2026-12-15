@@ -227,7 +227,7 @@ See also [Data Backfill](../operations/data-backfill/README.md).
 
 ### Backfill and recorders
 
-Plan a bounded Databento, Kuru, or Perpl backfill (change `plan` to
+Plan a bounded Databento or Kuru backfill (change `plan` to
 `run` to execute; add `--skip-upload` and `--skip-catalog` for local-only
 work). Kuru is retired and nothing records it now; the example below is kept
 because it reproduces the checked-in Kuru fixtures:

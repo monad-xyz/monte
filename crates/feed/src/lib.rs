@@ -2220,7 +2220,7 @@ mod tests {
 
     fn stale_order_book() -> Feed {
         Feed::from_levels(
-            "PERPL.MONUSDP",
+            "CRYSTAL.MONUSDC",
             vec![
                 FeedBookLevel::new(0.0215, vec![BookOrder::new("b1", 10.0)]),
                 FeedBookLevel::new(
@@ -2248,7 +2248,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(removal.timestamp, 7);
-        assert_eq!(removal.instrument, InstrumentId::from("PERPL.MONUSDP"));
+        assert_eq!(removal.instrument, InstrumentId::from("CRYSTAL.MONUSDC"));
         assert_eq!(
             removal.bids.iter().map(|l| l.price).collect::<Vec<_>>(),
             vec![0.0215, 0.0214]
@@ -2261,7 +2261,7 @@ mod tests {
         assert_eq!(feed.best_ask().unwrap().price, 0.0213);
         assert_eq!(
             removal.message(),
-            "feed PERPL.MONUSDP removed 3 stale bids (35 at 0.0215, 0.0214) and 1 stale ask (3 at 0.0211) crossed by a trade at 0.0213"
+            "feed CRYSTAL.MONUSDC removed 3 stale bids (35 at 0.0215, 0.0214) and 1 stale ask (3 at 0.0211) crossed by a trade at 0.0213"
         );
     }
 
@@ -2303,7 +2303,7 @@ mod tests {
         );
         assert_eq!(
             removal.message(),
-            "feed PERPL.MONUSDP removed 2 stale asks (7 at 0.0211, 0.0213) crossed by a bid resting at 0.0214"
+            "feed CRYSTAL.MONUSDC removed 2 stale asks (7 at 0.0211, 0.0213) crossed by a bid resting at 0.0214"
         );
         assert!(!feed.is_crossed());
     }

@@ -274,13 +274,8 @@ impl<V: OnchainVenue, S: LiveSink> Speculator<V, S> {
             hash: block.hash.clone(),
             timestamp_ns: block.timestamp_ns,
         };
-        // As the engine does: a block with none of the venue's logs matters
-        // only if the venue scheduled work there, such as an order expiry.
-        let scheduled = venue
-            .next_scheduled_block(&book.state, block.number - 1)
-            .is_some_and(|due| due <= block.number);
         let mut published = Vec::new();
-        if !logs.is_empty() || scheduled {
+        if !logs.is_empty() {
             let live = venue.apply_block_live(&mut book.state, &header, logs)?;
             let mut by_market: BTreeMap<usize, Vec<MarketDataUpdate>> = BTreeMap::new();
             for (index, update) in live {

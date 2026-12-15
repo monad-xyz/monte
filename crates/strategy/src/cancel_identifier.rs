@@ -6,7 +6,7 @@ use monte_execution::CancelOrderIdentifier;
 /// How a venue's orders are cancelled, from the venue capability table
 /// (`monte_core::venue_capabilities`). The live runtime and strategy
 /// simulation both read it, so a simulated order waits for its ack exactly
-/// when a live order on its venue does: Kuru, KURU2, and Perpl cancel by an ID
+/// when a live order on its venue does: Kuru, KURU2, and Coinbase cancel by an ID
 /// only the ack provides; Crystal, HelloTrade, Hyperliquid, and Lighter by one
 /// the adapter assigns before sending.
 pub fn cancel_identifier_for_exchange(exchange: &SourceExchange) -> CancelOrderIdentifier {
@@ -28,7 +28,6 @@ pub fn cancel_identifier_for_exchange(exchange: &SourceExchange) -> CancelOrderI
         SourceExchange::Kuru2 => "KURU2",
         SourceExchange::Lighter => "LIGHTER",
         SourceExchange::Okx => "OKX",
-        SourceExchange::Perpl => "PERPL",
         SourceExchange::Polymarket => "POLYMARKET",
         SourceExchange::Qfex => "QFEX",
         SourceExchange::Travix => "TRAVIX",
@@ -67,7 +66,6 @@ mod tests {
             "AFPERPS.BTCUSDCP",
             "KURU1.MONUSDC",
             "KURU2.MONUSDC",
-            "PERPL.MONAUSDP",
             "COINBASE.BTCUSD",
             "TRAVIX.MONUSDCP",
             "POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172",

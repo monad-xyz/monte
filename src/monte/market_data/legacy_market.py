@@ -1,7 +1,7 @@
 """Read a market directory's sidecar, `legacy-market.json`.
 
 A market directory holds one market's segments for one stream, such as
-`perpl/order_events/31/`, each under `YYYY/MM/DD/`. Segments recorded before
+`crystal/incremental/0x.../`, each under `YYYY/MM/DD/`. Segments recorded before
 their venue wrote a `market_definition` into each segment's header say
 nothing about their market. A one-time migration, since removed, wrote what
 the venue's old checked-in config said about each such market into a sidecar
@@ -28,8 +28,8 @@ class InvalidSidecarError(ValueError):
 def sidecar_payload(
     *, venue: str, instrument: str, market: dict[str, Any], venue_config: dict[str, Any]
 ) -> dict[str, Any]:
-    """The sidecar for `instrument` (`PERPL.SOLAUSDP`), recorded under the
-    archive's top-level directory `venue` (`perpl`): its entry in the retired
+    """The sidecar for `instrument` (`CRYSTAL.MONUSDC`), recorded under the
+    archive's top-level directory `venue` (`crystal`): its entry in the retired
     config, and the config's venue-level keys."""
     return {
         "schema_version": LEGACY_MARKET_SCHEMA_VERSION,

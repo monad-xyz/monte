@@ -3,7 +3,7 @@ use super::live::{between_messages, tests::quoting_strategy_runtime};
 use std::sync::{Arc, Mutex};
 
 const KURU2: &str = "KURU2.CBBTCUSDC";
-const PERPL: &str = "PERPL.BTCAUSDP";
+const CRYSTAL: &str = "CRYSTAL.WBTCUSDC";
 
 /// A venue that records each batch it is sent and answers from outside the
 /// loop, as a worker thread does.
@@ -119,10 +119,10 @@ fn ids(values: &[&str]) -> Vec<InternalOrderId> {
     values.iter().map(|id| InternalOrderId::from(*id)).collect()
 }
 
-fn two_venues(kuru2: &FakeVenue, perpl: &FakeVenue) -> MultiLiveVenue {
+fn two_venues(kuru2: &FakeVenue, crystal: &FakeVenue) -> MultiLiveVenue {
     MultiLiveVenue::new(vec![
         (InstrumentId::from(KURU2), kuru2.slot("kuru")),
-        (InstrumentId::from(PERPL), perpl.slot("perpl")),
+        (InstrumentId::from(CRYSTAL), crystal.slot("crystal")),
     ])
     .unwrap()
 }
@@ -131,25 +131,25 @@ fn two_venues(kuru2: &FakeVenue, perpl: &FakeVenue) -> MultiLiveVenue {
 /// strategy made them, so KURU2 can still pack a cycle into one transaction.
 #[test]
 fn a_batch_reaches_each_venue_as_its_own_batch_in_order() {
-    let (kuru2, perpl) = (FakeVenue::default(), FakeVenue::default());
-    let mut venue = two_venues(&kuru2, &perpl);
+    let (kuru2, crystal) = (FakeVenue::default(), FakeVenue::default());
+    let mut venue = two_venues(&kuru2, &crystal);
 
     venue
         .send_batch(&[
             submit(KURU2, "k1"),
-            submit(PERPL, "p1"),
+            submit(CRYSTAL, "p1"),
             submit(KURU2, "k2"),
-            submit(PERPL, "p2"),
+            submit(CRYSTAL, "p2"),
         ])
         .unwrap();
-    venue.send_batch(&[submit(PERPL, "p3")]).unwrap();
+    venue.send_batch(&[submit(CRYSTAL, "p3")]).unwrap();
 
     assert_eq!(kuru2.state().batches, vec![ids(&["k1", "k2"])]);
     assert_eq!(
-        perpl.state().batches,
+        crystal.state().batches,
         vec![ids(&["p1", "p2"]), ids(&["p3"])]
     );
-    assert_eq!(venue.venue_label(), "kuru+perpl");
+    assert_eq!(venue.venue_label(), "kuru+crystal");
 }
 
 /// One venue refusing its batch does not keep the other's from going out,
@@ -157,17 +157,17 @@ fn a_batch_reaches_each_venue_as_its_own_batch_in_order() {
 /// records.
 #[test]
 fn a_refused_batch_still_sends_the_other_venues_requests() {
-    let (kuru2, perpl) = (FakeVenue::default(), FakeVenue::default());
+    let (kuru2, crystal) = (FakeVenue::default(), FakeVenue::default());
     kuru2.state().refuse_batches = true;
-    let mut venue = two_venues(&kuru2, &perpl);
+    let mut venue = two_venues(&kuru2, &crystal);
 
     let error = venue
-        .send_batch(&[submit(KURU2, "k1"), submit(PERPL, "p1")])
+        .send_batch(&[submit(KURU2, "k1"), submit(CRYSTAL, "p1")])
         .unwrap_err();
 
     assert_eq!(error.error.message(), "rpc down");
     assert_eq!(error.sent_internal_order_ids, ids(&["p1"]));
-    assert_eq!(perpl.state().batches, vec![ids(&["p1"])]);
+    assert_eq!(crystal.state().batches, vec![ids(&["p1"])]);
 }
 
 /// A cycle on one instrument reaches its venue as it came, and the other
@@ -175,19 +175,19 @@ fn a_refused_batch_still_sends_the_other_venues_requests() {
 /// the venue's own account of what went out.
 #[test]
 fn a_one_instrument_cycle_reaches_only_its_venue() {
-    let (kuru2, perpl) = (FakeVenue::default(), FakeVenue::default());
-    let mut venue = two_venues(&kuru2, &perpl);
+    let (kuru2, crystal) = (FakeVenue::default(), FakeVenue::default());
+    let mut venue = two_venues(&kuru2, &crystal);
 
     venue
-        .send_batch(&[submit(PERPL, "p1"), submit(PERPL, "p2")])
+        .send_batch(&[submit(CRYSTAL, "p1"), submit(CRYSTAL, "p2")])
         .unwrap();
     venue.send_batch(&[]).unwrap();
 
-    assert_eq!(perpl.state().batches, vec![ids(&["p1", "p2"])]);
+    assert_eq!(crystal.state().batches, vec![ids(&["p1", "p2"])]);
     assert!(kuru2.state().batches.is_empty());
 
-    perpl.state().refuse_batches = true;
-    let error = venue.send_batch(&[submit(PERPL, "p3")]).unwrap_err();
+    crystal.state().refuse_batches = true;
+    let error = venue.send_batch(&[submit(CRYSTAL, "p3")]).unwrap_err();
     assert_eq!(error.error.message(), "rpc down");
     assert!(error.sent_internal_order_ids.is_empty());
 }
@@ -196,13 +196,13 @@ fn a_one_instrument_cycle_reaches_only_its_venue() {
 /// venue's requests are still named as sent.
 #[test]
 fn a_later_venues_failure_names_the_earlier_venues_requests_as_sent() {
-    let (kuru2, perpl) = (FakeVenue::default(), FakeVenue::default());
-    perpl.state().refuse_batches = true;
-    let mut venue = two_venues(&kuru2, &perpl);
+    let (kuru2, crystal) = (FakeVenue::default(), FakeVenue::default());
+    crystal.state().refuse_batches = true;
+    let mut venue = two_venues(&kuru2, &crystal);
 
     let error = venue
         .send_batch(&[
-            submit(PERPL, "p1"),
+            submit(CRYSTAL, "p1"),
             submit(KURU2, "k1"),
             submit(KURU2, "k2"),
         ])
@@ -214,8 +214,8 @@ fn a_later_venues_failure_names_the_earlier_venues_requests_as_sent() {
 /// A request for an instrument no venue trades is refused, not guessed at.
 #[test]
 fn a_request_for_an_untraded_instrument_is_refused() {
-    let (kuru2, perpl) = (FakeVenue::default(), FakeVenue::default());
-    let mut venue = two_venues(&kuru2, &perpl);
+    let (kuru2, crystal) = (FakeVenue::default(), FakeVenue::default());
+    let mut venue = two_venues(&kuru2, &crystal);
 
     let error = venue
         .send_batch(&[submit(KURU2, "k1"), submit("CRYSTAL.MONUSDC", "c1")])
@@ -247,7 +247,7 @@ fn each_instrument_has_one_venue_and_venues_agree_on_action_timing() {
     b.state().defers = true;
     let error = MultiLiveVenue::new(vec![
         (InstrumentId::from(KURU2), a.slot("a")),
-        (InstrumentId::from(PERPL), b.slot("b")),
+        (InstrumentId::from(CRYSTAL), b.slot("b")),
     ])
     .err()
     .unwrap();
@@ -257,13 +257,13 @@ fn each_instrument_has_one_venue_and_venues_agree_on_action_timing() {
 /// A failed venue is named, so the operator knows which one stopped the run.
 #[test]
 fn a_venue_failure_names_the_venue() {
-    let (kuru2, perpl) = (FakeVenue::default(), FakeVenue::default());
-    perpl.state().failure = Some(ExecutionError::new("nonce moved under the venue"));
-    let mut venue = two_venues(&kuru2, &perpl);
+    let (kuru2, crystal) = (FakeVenue::default(), FakeVenue::default());
+    crystal.state().failure = Some(ExecutionError::new("nonce moved under the venue"));
+    let mut venue = two_venues(&kuru2, &crystal);
 
     let error = venue.check_health().unwrap_err();
 
-    assert_eq!(error.message(), "perpl: nonce moved under the venue");
+    assert_eq!(error.message(), "crystal: nonce moved under the venue");
 }
 
 /// One venue alone fails its shutdown as it always has: nothing else is left
@@ -286,29 +286,29 @@ fn one_venue_alone_still_fails_its_shutdown() {
 /// naming the venue that left its orders resting.
 #[test]
 fn a_failed_venue_does_not_keep_the_others_quotes_resting_at_shutdown() {
-    let (kuru2, perpl) = (FakeVenue::default(), FakeVenue::default());
+    let (kuru2, crystal) = (FakeVenue::default(), FakeVenue::default());
     let mut runtime = quoting_strategy_runtime(
         two_venue_config_json(),
-        two_venues(&kuru2, &perpl),
-        &[KURU2, PERPL, "COINBASE.BTCUSD"],
+        two_venues(&kuru2, &crystal),
+        &[KURU2, CRYSTAL, "COINBASE.BTCUSD"],
     );
     let comms = strategy_control::StrategyComms::offline("Strategy:test");
     let mut stats = ShadowLiveStats::default();
     let kuru2_quotes = kuru2.state().submitted.clone();
-    let perpl_quotes = perpl.state().submitted.clone();
+    let crystal_quotes = crystal.state().submitted.clone();
     assert!(
-        !kuru2_quotes.is_empty() && !perpl_quotes.is_empty(),
+        !kuru2_quotes.is_empty() && !crystal_quotes.is_empty(),
         "both venues quote"
     );
     kuru2.accept_all();
-    perpl.accept_all();
+    crystal.accept_all();
     between_messages(&mut runtime, &comms, &mut stats).unwrap();
     assert_eq!(
         runtime.open_order_count(),
-        kuru2_quotes.len() + perpl_quotes.len()
+        kuru2_quotes.len() + crystal_quotes.len()
     );
 
-    perpl.state().failure = Some(ExecutionError::new("nonce moved under the venue"));
+    crystal.state().failure = Some(ExecutionError::new("nonce moved under the venue"));
     let error = between_messages(&mut runtime, &comms, &mut stats).unwrap_err();
 
     let mut canceled = kuru2.state().canceled.clone();
@@ -317,18 +317,18 @@ fn a_failed_venue_does_not_keep_the_others_quotes_resting_at_shutdown() {
     expected.sort();
     assert_eq!(canceled, expected, "every KURU2 quote is canceled");
     assert!(
-        perpl.state().canceled.is_empty(),
+        crystal.state().canceled.is_empty(),
         "the failed venue is sent nothing"
     );
-    assert_eq!(runtime.open_order_count(), perpl_quotes.len());
+    assert_eq!(runtime.open_order_count(), crystal_quotes.len());
     let message = error.to_string();
     assert!(
-        message.contains("perpl: nonce moved under the venue"),
+        message.contains("crystal: nonce moved under the venue"),
         "{message}"
     );
     assert!(
         message.contains("graceful shutdown failed")
-            && message.contains("failed_venues=[perpl(nonce moved under the venue)]"),
+            && message.contains("failed_venues=[crystal(nonce moved under the venue)]"),
         "{message}"
     );
 }
@@ -349,11 +349,12 @@ fn two_venue_config_json() -> &'static str {
           "private_key_env": "KURU2_PRIVATE_KEY"
         },
         {
-          "type": "Perpl",
-          "instrument": "PERPL.BTCAUSDP",
+          "type": "Crystal",
+          "instrument": "CRYSTAL.WBTCUSDC",
           "tick_size": 0.1,
-          "leverage": 10,
-          "private_key_env": "PERPL_PRIVATE_KEY"
+          "market_address": "0xcrystal",
+          "deposited_balances": false,
+          "private_key_env": "CRYSTAL_PRIVATE_KEY"
         }
       ],
       "strategy": {
@@ -374,10 +375,10 @@ fn two_venue_config_json() -> &'static str {
             "price_change_mode": "cancel_and_submit"
           },
           {
-            "id": "Quoter:perpl",
+            "id": "Quoter:crystal",
             "type": "Quoter",
             "valuation": "Midpoint:fair",
-            "instrument": "PERPL.BTCAUSDP",
+            "instrument": "CRYSTAL.WBTCUSDC",
             "quantity": 0.0002,
             "iterations_widen": 4,
             "iterations_max": 6,
@@ -394,7 +395,7 @@ fn two_venue_config_json() -> &'static str {
         ],
         "feeds": [
           {"instrument": "KURU2.CBBTCUSDC"},
-          {"instrument": "PERPL.BTCAUSDP"},
+          {"instrument": "CRYSTAL.WBTCUSDC"},
           {"instrument": "COINBASE.BTCUSD"}
         ],
         "pnl_mark_signal": "Midpoint:fair",
@@ -434,8 +435,8 @@ fn a_two_venue_config_validates_and_dry_runs_offline() {
 }
 
 /// Two key names holding one key are judged as one key: a KURU2 venue
-/// through Relay sends no transaction, so it may share Perpl's key, while a
-/// direct one would take Perpl's nonces and is refused before startup.
+/// through Relay sends no transaction, so it may share Crystal's key, while a
+/// direct one would take Crystal's nonces and is refused before startup.
 #[test]
 fn venues_sharing_a_key_are_refused_only_where_their_nonces_collide() {
     // A well-known test key, never funded.
@@ -448,7 +449,7 @@ fn venues_sharing_a_key_are_refused_only_where_their_nonces_collide() {
     let config = |order_entry: &str| {
         let json = two_venue_config_json()
             .replace("KURU2_PRIVATE_KEY", "MULTI_VENUE_TEST_KEY_A")
-            .replace("PERPL_PRIVATE_KEY", "MULTI_VENUE_TEST_KEY_B")
+            .replace("CRYSTAL_PRIVATE_KEY", "MULTI_VENUE_TEST_KEY_B")
             .replace(
                 r#""order_entry": "direct""#,
                 &format!(r#""order_entry": "{order_entry}", "account_id": 12"#),
@@ -463,7 +464,7 @@ fn venues_sharing_a_key_are_refused_only_where_their_nonces_collide() {
 
     assert!(
         error.contains(
-            "Kuru2 (MULTI_VENUE_TEST_KEY_A) and Perpl (MULTI_VENUE_TEST_KEY_B) sign with the \
+            "Kuru2 (MULTI_VENUE_TEST_KEY_A) and Crystal (MULTI_VENUE_TEST_KEY_B) sign with the \
              same key"
         ),
         "{error}"

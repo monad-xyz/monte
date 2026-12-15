@@ -45,7 +45,7 @@ first for the simulation loop and latency. Level venues:
 
 | Venue kind | Venues | Queue position |
 | --- | --- | --- |
-| Order-by-order | Kuru, KURU2, Perpl, Crystal | Behind the named resting orders ([Queue Model](#queue-model)) |
+| Order-by-order | Kuru, KURU2, Crystal | Behind the named resting orders ([Queue Model](#queue-model)) |
 | Level | Binance, Bitget, Bybit, Coinbase, Extended, Gate, HelloTrade, Hyperliquid, Kraken, Lighter, OKX, Polymarket, QFEX | Estimated from the levels ([Level Venues](level-venues.md)) |
 
 Strategy simulation rejects a simulator on any other instrument, including
@@ -112,9 +112,9 @@ Rules:
 A trade at our price fills our order only when queue position says it reached
 it.
 
-- **Order-identified trades** (such as Kuru and Perpl maker-fill events, which
-  name the specific resting order that was hit): the simulator walks a
-  synthetic queue of:
+- **Order-identified trades** (such as Kuru, KURU2, and Crystal maker-fill
+  events, which name the specific resting order that was hit): the simulator
+  walks a synthetic queue of:
   1. simulated front-of-level orders.
   2. each real source order.
   3. simulated orders attached behind each real source order.

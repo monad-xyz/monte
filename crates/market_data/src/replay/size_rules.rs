@@ -30,7 +30,6 @@ pub struct RecordedSizeRules {
 /// no recording:
 ///
 /// - KURU2: its size grid, and its minimum order value;
-/// - Perpl: its lot size;
 /// - Kuru: its size grid, and its minimum order size;
 /// - Crystal: its minimum order value;
 /// - HelloTrade: its quantity step (else `10^-quantity_precision`) and
@@ -93,7 +92,6 @@ fn recorded(market_data_root: &Path, instrument: &str) -> Result<Option<Recorded
     let (stream, read): (&str, ReadRules) = match venue {
         "AFPERPS" => ("afperps/order_events", afperps_rules),
         "KURU2" => ("kuru2/incremental", kuru2_rules),
-        "PERPL" => ("perpl/order_events", perpl_rules),
         "KURU1" | "KURU" => ("kuru/incremental", kuru_rules),
         "CRYSTAL" => ("crystal/incremental", crystal_rules),
         "HELLOTRADE" => ("hellotrade/events", hellotrade_rules),
@@ -165,18 +163,6 @@ fn afperps_rules(definition: &Value) -> Result<RecordedSizeRules> {
         size_units: units_per_step(step),
         min_notional: None,
         min_quantity: Some(step),
-    })
-}
-
-/// Whole lots of `10^-size_decimals`.
-fn perpl_rules(market: &Value) -> Result<RecordedSizeRules> {
-    let decimals = market["size_decimals"]
-        .as_u64()
-        .context("has no size_decimals")?;
-    Ok(RecordedSizeRules {
-        size_units: Some(10f64.powi(i32::try_from(decimals)?)),
-        min_notional: None,
-        min_quantity: None,
     })
 }
 
@@ -529,7 +515,7 @@ mod tests {
     }
 
     /// The checked-in recordings: a KURU2 segment's header with its minimum
-    /// notional, and a Perpl sidecar.
+    /// notional.
     #[test]
     fn checked_in_recordings_give_their_markets_rules() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/market_data");
@@ -538,14 +524,6 @@ mod tests {
             Some(RecordedSizeRules {
                 size_units: Some(1e10),
                 min_notional: Some(10.0),
-                min_quantity: None,
-            })
-        );
-        assert_eq!(
-            recorded_size_rules(&root, "PERPL.MONAUSDP").unwrap(),
-            Some(RecordedSizeRules {
-                size_units: Some(1.0),
-                min_notional: None,
                 min_quantity: None,
             })
         );
@@ -567,21 +545,15 @@ mod tests {
             base_asset(&RecordedMarket::Definition(definition)).as_deref(),
             Some("MON")
         );
-        // The checked-in KURU2, PERPL.MONAUSDP, and QFEX.AAPLUSDP headers name
-        // their base asset; PERPL.BTCAUSDP is a legacy sidecar with no header definition.
+        // The checked-in KURU2 and QFEX.AAPLUSDP headers name their base asset.
         assert_eq!(
             recorded_base_asset(&root, "KURU2.MONUSDC").unwrap().as_deref(),
-            Some("MON")
-        );
-        assert_eq!(
-            recorded_base_asset(&root, "PERPL.MONAUSDP").unwrap().as_deref(),
             Some("MON")
         );
         assert_eq!(
             recorded_base_asset(&root, "QFEX.AAPLUSDP").unwrap().as_deref(),
             Some("AAPL")
         );
-        assert_eq!(recorded_base_asset(&root, "PERPL.BTCAUSDP").unwrap(), None);
         assert_eq!(recorded_base_asset(&root, "KURU2.NONEUSDC").unwrap(), None);
     }
 
@@ -782,39 +754,6 @@ mod tests {
             eprintln!("{instrument}: {rules:?}");
             assert!(rules.is_some(), "{instrument} has no recording");
         }
-    }
-
-    #[test]
-    fn a_perpl_sidecar_gives_its_lot_size() {
-        let root = scratch("perpl_size_rules");
-        let stream = root.join("perpl/order_events");
-        write_legacy_market(
-            &stream.join("10"),
-            "perpl",
-            "PERPL.MONAUSDP",
-            json!({"id": 10, "price_decimals": 6, "size_decimals": 0, "symbol": "MONAUSDP"}),
-            json!({}),
-        );
-        write_legacy_market(
-            &stream.join("1"),
-            "perpl",
-            "PERPL.BTCAUSDP",
-            json!({"id": 1, "price_decimals": 1, "size_decimals": 5, "symbol": "BTCAUSDP"}),
-            json!({}),
-        );
-        let rules = |instrument| recorded_size_rules(&root, instrument).unwrap();
-        assert_eq!(
-            rules("PERPL.MONAUSDP"),
-            Some(RecordedSizeRules {
-                size_units: Some(1.0),
-                min_notional: None,
-                min_quantity: None,
-            })
-        );
-        assert_eq!(rules("PERPL.BTCAUSDP").unwrap().size_units, Some(1e5));
-        // No recording, or a venue whose recordings carry no rules.
-        assert_eq!(rules("PERPL.SOLAUSDP"), None);
-        assert_eq!(rules("KRAKEN.BTCUSD"), None);
     }
 
     #[test]

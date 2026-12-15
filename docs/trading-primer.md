@@ -55,7 +55,7 @@ sorted priority queues for a single market — for example `MON/USDC`:
 - **Level (L2) vs. Order-by-Order (L3) books:**
   - Centralized exchanges (Binance, Coinbase, OKX, etc.) usually stream **L2**
     books: aggregated total size at each price level.
-  - On-chain order books (KURU2, Crystal, Perpl) emit **L3** events: every
+  - On-chain order books (KURU2, Crystal) emit **L3** events: every
     individual order create, cancel, and fill, so you know your exact **queue
     position** ahead of and behind other orders at the same price.
 
@@ -73,7 +73,7 @@ Every instrument trades one asset (**base**) priced in another (**quote**):
 - **Spot vs. Perpetual (`perp`):**
   - **Spot** markets trade the actual tokens (`BINANCE.MONUSDT`). To sell spot,
     your account must hold the base token.
-  - **Perpetual** markets (`BINANCE.MONUSDTP`, `PERPL.BTCAUSDP`) are
+  - **Perpetual** markets (`BINANCE.MONUSDTP`, `HYPERLIQUID.BTCUSDCP`) are
     margin-backed derivatives with no expiry date; you can go long or short
     easily using collateral.
 - **PnL (Profit and Loss)** is tracked in the **quote** currency (e.g. USDC):

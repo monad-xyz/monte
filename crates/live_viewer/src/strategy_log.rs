@@ -356,7 +356,7 @@ mod tests {
         assert_eq!(split("KURU1.MONUSDC"), ("MON".into(), "USDC".into()));
         assert_eq!(split("KURU1.AUSDUSDC"), ("AUSD".into(), "USDC".into()));
         assert_eq!(split("KURU1.XAUT0USDC"), ("XAUT0".into(), "USDC".into()));
-        assert_eq!(split("PERPL.BTCAUSDP"), ("BTC".into(), "AUSD".into()));
+        assert_eq!(split("HYPERLIQUID.BTCUSDCP"), ("BTC".into(), "USDC".into()));
         assert_eq!(split("BINANCE.ETHUSDTP"), ("ETH".into(), "USDT".into()));
         assert_eq!(split("COINBASE.BTCUSD"), ("BTC".into(), "USD".into()));
         assert_eq!(split("DB.EQUSM.SPY"), ("SPY".into(), String::new()));

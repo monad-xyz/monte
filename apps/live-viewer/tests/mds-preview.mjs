@@ -6,7 +6,7 @@ const ui = new URL('../../../crates/live_viewer/src/ui/', import.meta.url);
 const shared = new URL('../', import.meta.url);
 const read = (base, path) => readFileSync(new URL(path, base), 'utf8');
 const styles = () => ['fonts.css', 'viewer.css'].map(name => read(ui, name)).join('\n') + read(shared, 'market-filters.css');
-const instruments = ['CRYSTAL.MONUSDC', 'HELLOTRADE.BTCUSDCP', 'KURU2.WETHUSDC', 'PERPL.BTCAUSDP'];
+const instruments = ['CRYSTAL.MONUSDC', 'HELLOTRADE.BTCUSDCP', 'KURU2.WETHUSDC', 'HYPERLIQUID.BTCUSDCP'];
 const modes = ['Normal', 'ReducePosition', 'Stopped', 'Normal'];
 const ages = [0, 5000, 12000, null];
 function snapshot() {

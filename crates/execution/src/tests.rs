@@ -2207,7 +2207,7 @@ fn shutdown_cancels_use_the_venue_cancel_all_where_it_has_one() {
 #[test]
 fn apply_intents_rolls_back_earlier_mutations_when_later_intent_fails() {
     let mut manager = OrderManager::new("Strategy:test");
-    let instrument = InstrumentId::from("PERPL.MONUSDCP");
+    let instrument = InstrumentId::from("CRYSTAL.MONUSDC");
     let actor = ActorId::from("Quoter:q1");
 
     // Seed one Resting buy and one PendingSubmit sell.
@@ -2515,7 +2515,7 @@ fn revert_unsent_requests_unwinds_submit_cancel_and_replace() {
 #[test]
 fn rolled_back_and_reverted_orders_are_not_treated_as_pruned() {
     let mut manager = OrderManager::new("Strategy:test");
-    let instrument = InstrumentId::from("PERPL.MONUSDCP");
+    let instrument = InstrumentId::from("CRYSTAL.MONUSDC");
     let actor = ActorId::from("Quoter:q1");
 
     // Aborted apply_intents restores next_nonce so the rolled-back ID is not pruned.

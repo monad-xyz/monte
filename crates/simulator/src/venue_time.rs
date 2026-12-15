@@ -81,7 +81,6 @@ pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
         | SourceExchange::Lighter
         | SourceExchange::Kuru
         | SourceExchange::Kuru2
-        | SourceExchange::Perpl
         | SourceExchange::Polymarket
         | SourceExchange::Qfex
         | SourceExchange::Crystal
@@ -193,7 +192,6 @@ mod tests {
             "TRAVIX.BTCUSDCP",
             "HELLOTRADE.BTCUSDCP",
             "AFPERPS.BTCUSDCP",
-            "PERPL.MONAUSDP",
             "POLYMARKET.FED-JAN-2027_YES_01234567",
             "KURU2.MONUSDC",
             "CRYSTAL.MONUSDC",

@@ -57,7 +57,7 @@ that do not, it falls back to grouping consecutive prints that share
   across both `TradeOrder` and `PublicTrade` unheld trades)**:
   `(transaction_hash, taker, side)` or `(block_number, transaction_index, taker, side)`
   (fallback: `(venue_timestamp_ns, taker, side)`)
-- **On-chain `TradeOrder` venues without taker identity (`Perpl`, `Crystal`)**:
+- **On-chain `TradeOrder` venues without taker identity (`Crystal`)**:
   `(transaction_hash, side)` or `(block_number, transaction_index, side)`
   (fallback: `(venue_timestamp_ns, side)`)
 - **Binance, Bybit, OKX, Gate, Bitget, Upbit, and other venues**:

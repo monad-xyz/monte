@@ -51,7 +51,7 @@ and OKX, and one per Databento `(dataset, schema)` subscription).
 | Websocket, level-based | HelloTrade | Its own archive writer | No |
 | Market-data API | Databento | `RotatingAvroWriter`; `databento_backfill` for history | Yes, through the historical API |
 | Market-data API, quotes only | [Pyth Pro](../venues/market-data/pyth.md) | `RotatingAvroWriter`; `pyth_backfill` for history | Yes, through the REST history API |
-| On-chain, order-by-order | Crystal, KURU2, Perpl | The shared on-chain engine (`OnchainVenue`) | Yes, from chain logs |
+| On-chain, order-by-order | Crystal, KURU2 | The shared on-chain engine (`OnchainVenue`) | Yes, from chain logs |
 | On-chain, levels drawn from a pool | SLIPSTREAM, UNIV3, UNIV4 | The shared on-chain engine (`OnchainVenue`) | Yes, from chain logs |
 
 In this table and below, **level-based** feeds report aggregated quantity per
@@ -178,7 +178,7 @@ stop recorders with SIGINT and allow 60 seconds before killing them.
   from the segment names, re-seeds each book from its newest book snapshot
   (from the archive, or by walking the chain at that snapshot's block), and
   re-records the open window into its single segment. There is no checkpoint
-  file, except Perpl's expired-order metadata. Details are under "Resume" in
+  file. Details are under "Resume" in
   the [on-chain engine spec](../reference/market-data-spec/onchain-engine.md).
 
 ## Connections

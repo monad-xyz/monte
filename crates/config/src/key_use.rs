@@ -3,9 +3,9 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyUse {
     /// Sends its own transactions, numbered from the key's account nonce:
-    /// Crystal, Perpl, and KURU2 with `order_entry` `direct`. A second sender
-    /// on the key would take its nonces, and Perpl and Crystal stop when the
-    /// nonce moves under them.
+    /// Crystal and KURU2 with `order_entry` `direct`. A second sender
+    /// on the key would take its nonces, and Crystal stops when the
+    /// nonce moves under it.
     AccountNonce,
     /// Signs Kuru Relay intents, numbered by the key's own intent nonce on
     /// the trading wallet, and sends no transaction: KURU2 through Relay. Its

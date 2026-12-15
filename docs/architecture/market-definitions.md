@@ -53,7 +53,7 @@ Recorder contract: [Recording](recording.md). Multipliers:
    catalog names a market directory's segments from them
    (`catalog.header_instrument`), so a market any installation recorded
    replays and registers without a commit. A market directory holds one
-   market's segments for one stream, such as `perpl/order_events/31/`.
+   market's segments for one stream, such as `crystal/incremental/0x.../`.
 
 Every definition has `schema_version` and `instrument` (the full instrument
 ID). The rest is the venue's, with `deny_unknown_fields`, and at least what
@@ -115,7 +115,6 @@ Venues that resolve their own markets, and the entry each lists:
 | KURU2 | `{"market_address": "0x..."}` |
 | HelloTrade | `{"native_id": "BTC"}` |
 | Crystal | `{"market_address": "0x..."}` |
-| Perpl | `{"market_id": 31}` |
 | SLIPSTREAM | `{"chain_id": 99901, "pool_address": "0x..."}`; named `SLIPSTREAM.<chain ID>.<BASE><QUOTE>_<tick_spacing>` |
 | Based (Atlas) | `{"category": "spot" \| "perp", "symbol": "BTCUSDT"}` |
 | Binance | `{"category": "spot" \| "perp", "symbol": "BTCUSDT"}` |
@@ -148,7 +147,7 @@ market the recorder resolves, so keep it in step with the ID beside it.
 Every venue resolves its own markets: no recorder reads a checked-in config,
 and the deployment config refuses an instrument ID as an entry.
 
-The on-chain venues (Kuru, KURU2, Crystal, Perpl, SLIPSTREAM, UNIV3, UNIV4) resolve from
+The on-chain venues (Kuru, KURU2, Crystal, SLIPSTREAM, UNIV3, UNIV4) resolve from
 contract views; UNIV4 first checks each listed pool key hashes to its pool
 ID. Their resolvers share `evm::market_definition` in `crates/venues`
 (view calls, tokens, name parts), the shared engine writes the header from
@@ -184,24 +183,24 @@ A sidecar is JSON, schema version 1, with exactly these fields:
 ```json
 {
   "schema_version": 1,
-  "venue": "perpl",
-  "instrument": "PERPL.SOLAUSDP",
-  "market": {"id": 31, "symbol": "SOLAUSDP", "price_decimals": 3, "size_decimals": 3},
-  "venue_config": {"chain_id": 143, "instance_address": "0x34b6...2a6f"}
+  "venue": "crystal",
+  "instrument": "CRYSTAL.MONUSDC",
+  "market": {"address": "0x...", "symbol": "MONUSDC", "price_decimals": 6, "size_decimals": 18},
+  "venue_config": {"chain_id": 143, "router_address": "0x..."}
 }
 ```
 
 | Field | Meaning |
 | --- | --- |
 | `schema_version` | `1`. A reader refuses any other. |
-| `venue` | The archive's top-level directory for the venue (`perpl`). |
+| `venue` | The archive's top-level directory for the venue (`crystal`). |
 | `instrument` | The full instrument ID the market's segments are named by. |
 | `market` | The market's entry in the retired config, verbatim. For a market directory no config named whose segments carry only the `market_symbol` header some recorders wrote before definitions, `{"market_symbol": ...}`. |
-| `venue_config` | The retired config's venue-level keys, verbatim (Crystal's `router_address`, Perpl's `instance_address`); `{}` for most venues. |
+| `venue_config` | The retired config's venue-level keys, verbatim (Crystal's `router_address`); `{}` for most venues. |
 
 It is not a full market definition: the old configs never held tick sizes and
 the like, so a sidecar holds only what they did. Replay reads the units it
-needs from `market` where the venue needs any (KURU2, Crystal, and Perpl
+needs from `market` where the venue needs any (KURU2 and Crystal
 precisions); every other venue needs only the market directory's name.
 
 A copy of the archive needs the sidecars too. Prefetch

@@ -28,7 +28,7 @@ fn client(url: String) -> RpcTransport {
         "Test",
         MONAD_CHAIN_ID,
         config,
-        Some(signer),
+        signer,
         CONTRACT.into(),
         topics,
     )
@@ -521,7 +521,7 @@ fn log_topics_match_as_get_logs_filters() {
     assert!(topics.matches(&json!([EVENT_B, "0x01", upper])));
     assert!(!topics.matches(&json!([EVENT_B, "0x01", EVENT_A])));
     assert!(!topics.matches(&json!([EVENT_B])));
-    // Topic-0 alone, as Perpl filters.
+    // Topic-0 alone.
     assert!(LogTopics(vec![vec![EVENT_A.into()]]).matches(&json!([EVENT_A, MARKET])));
 }
 
@@ -541,12 +541,7 @@ fn first_send_hash(data: Vec<u8>, gas_limit: u64) -> String {
         data,
     };
     SignedTransaction::new(
-        client
-            .signer
-            .as_ref()
-            .unwrap()
-            .sign_eip1559(&transaction)
-            .unwrap(),
+        client.signer.sign_eip1559(&transaction).unwrap(),
         0,
         gas_limit,
     )
@@ -706,12 +701,7 @@ fn signed_hex(nonce: u64, data: Vec<u8>, gas_limit: u64) -> String {
         value: 0,
         data,
     };
-    let raw = client
-        .signer
-        .as_ref()
-        .unwrap()
-        .sign_eip1559(&transaction)
-        .unwrap();
+    let raw = client.signer.sign_eip1559(&transaction).unwrap();
     format!("0x{}", hex::encode(raw))
 }
 
@@ -821,30 +811,6 @@ fn sweep_sends_after_outside_sender_fault_reseed_from_chain() {
     let params = server.join().unwrap();
     assert_eq!(params[1][1], "pending");
     assert_eq!(params[2][0], signed_hex(9, vec![1], 250_000));
-}
-
-/// A watch-only transport has no signing key and still refuses sweep sends.
-#[test]
-fn sweep_sends_refuse_watch_only_transport() {
-    let config = RpcTransportConfig {
-        rpc_url: "http://127.0.0.1:1".into(),
-        private_key_hex: String::new(),
-        fees: FeeCaps::fixed(10, 1),
-        pending_timeout: Duration::from_secs(60),
-    };
-    let mut client = RpcTransport::unchecked(
-        "Test",
-        MONAD_CHAIN_ID,
-        config,
-        None,
-        CONTRACT.into(),
-        LogTopics(vec![]),
-    )
-    .unwrap();
-    let error = client
-        .send_sweep_and_await_receipts(vec![(vec![1], 250_000)])
-        .unwrap_err();
-    assert!(error.to_string().contains("watches"), "{error}");
 }
 
 /// When the main sender hits `MAX_IN_FLIGHT_SENDS`, `send` latches a fault and

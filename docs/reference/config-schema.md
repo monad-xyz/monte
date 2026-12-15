@@ -100,7 +100,7 @@ must not contain `strategy` or `strategy_path`.
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `strategy_id` | yes | Strategy identifier in `StrategyName:identifier` form. |
-| `venue` | one of `venue`, `venues` | Venue config, tagged by `type`: `Kuru2`, `Crystal`, `Perpl`, `AftermathPerps`, `HelloTrade`, `Hyperliquid`, `Kraken`, `Lighter`, `Atlas`, `Based`, `Extended`, `Okx`, `Binance`, `Bybit`, `Coinbase`, `Polymarket`, `Qfex`, `Travix`, `Univ3`, or `Univ4`. |
+| `venue` | one of `venue`, `venues` | Venue config, tagged by `type`: `Kuru2`, `Crystal`, `AftermathPerps`, `HelloTrade`, `Hyperliquid`, `Kraken`, `Lighter`, `Atlas`, `Based`, `Extended`, `Okx`, `Binance`, `Bybit`, `Coinbase`, `Polymarket`, `Qfex`, `Travix`, `Univ3`, or `Univ4`. |
 | `venues` | one of `venue`, `venues` | A list of venue configs, for a strategy trading several venues: one per instrument its actors trade. Errors name each as `venues[i]`. See [Several Venues](../operations/live-strategies.md#several-venues). |
 | `onchain_blocks` | no | Which blocks on-chain feeds follow: `finalized` (the default) or `proposed`, on the live stream's proposed channel. See [Proposed Channel](market-data-spec/onchain-engine.md#proposed-channel). |
 | `post_trade` | no | Post-trade writer settings: `async_queue_capacity`. Output paths are not config; `monte_bot` writes to `--output-dir` (see [Output Files](../operations/live-strategies.md#output-files)), and `jsonl_path`, `actions_csv_path`, and `responses_csv_path` are rejected. |
@@ -108,10 +108,10 @@ must not contain `strategy` or `strategy_path`.
 
 Every venue type also takes `private_key_env`, the environment variable its
 signing key is read from (default `STRATEGY_PRIVATE_KEY`), except `Okx`,
-`Based`, `Binance`, `Bybit`, `Qfex`, and a Perpl venue with `order_entry` `forwarded`,
+`Based`, `Binance`, `Bybit`, and `Qfex`,
 which use API credentials instead of a wallet key. Venues may share a
 key only where their nonces cannot collide: at most one venue per key sends
-its own transactions (Perpl, Crystal, `Kuru2` with `order_entry` `direct`),
+its own transactions (Crystal, `Kuru2` with `order_entry` `direct`),
 at most one signs Kuru Relay intents (`Kuru2` through Relay), and an
 AftermathPerps, HelloTrade, Hyperliquid, Kraken, Lighter, Atlas, Extended, Coinbase,
 Polymarket, QFEX, or Travix venue shares its key with nothing.
@@ -124,14 +124,6 @@ Polymarket, QFEX, or Travix venue shares its key with nothing.
   its own transactions pay: `gas` (`packed_base`, `packed_per_op`, `ioc`
   limits) and `max_fee_per_gas_gwei` / `max_priority_fee_per_gas_gwei`; see
   [Gas](../venues/order-entry/kuru2.md#gas).
-- `Perpl`: `instrument` (its market ID comes from
-  `crates/market_data/config/perpl-market-ids.json`), `tick_size`,
-  `leverage`, and limits, plus `order_entry` (`direct`, the default, or
-  `forwarded`: Perpl's API submits orders and pays gas). `forwarded` requires
-  `account_address` and takes optional `api_key_env` (default
-  `PERPL_API_KEY`), `api_secret_env` (default `PERPL_API_SECRET`), and
-  `network` (`mainnet` or `testnet`); see
-  [Perpl Live](../venues/order-entry/perpl.md#forwarded-order-entry).
 - `AftermathPerps`: `instrument`, `tick_size`, `grpc_url`, `market_id`,
   `account_id`, `capability_id`, optional `capability_role` (`"admin"` or
   `"assistant"`; omit to accept either wallet role), `ioc_order_type` (`"ioc"`,
@@ -325,7 +317,7 @@ Top-level simulation fields:
 | `init_ns` | no | Warmup timestamp. Must be less than or equal to `start_ns`. |
 | `default_tick_size` | yes | Positive default tick size. |
 | `tick_sizes` | no | Instrument-specific tick-size overrides. |
-| `size_steps` | no | Instrument-specific size steps: every size a reducing actor sends is a whole number of one. Defaults to the instrument's recording (KURU2 and Kuru `size_precision`, Perpl `size_decimals`, Aftermath Perps `lot_size`, HelloTrade `quantity_increment` or else `quantity_precision`, Hyperliquid `sz_decimals`, Lighter `size_decimals`, Extended `size_step`, Kraken `qty_precision`, OKX `lot_size * contract_value`, Binance and Based `step_size`, Bybit `qty_step`, Coinbase `base_increment`, Polymarket 0.01-share lot, QFEX `quantity_step`, Travix `quantity_step`). |
+| `size_steps` | no | Instrument-specific size steps: every size a reducing actor sends is a whole number of one. Defaults to the instrument's recording (KURU2 and Kuru `size_precision`, Aftermath Perps `lot_size`, HelloTrade `quantity_increment` or else `quantity_precision`, Hyperliquid `sz_decimals`, Lighter `size_decimals`, Extended `size_step`, Kraken `qty_precision`, OKX `lot_size * contract_value`, Binance and Based `step_size`, Bybit `qty_step`, Coinbase `base_increment`, Polymarket 0.01-share lot, QFEX `quantity_step`, Travix `quantity_step`). |
 | `min_order_notionals` | no | Instrument-specific minimum order values, in quote currency (`notional = price × quantity`). Defaults to the instrument's recording (KURU2 `min_quote_notional`, Crystal `min_size`, Lighter `min_quote_amount`, Kraken `min_quote_amount`, Binance and Based `min_notional`, Bybit `min_notional`, Coinbase `quote_min_size`, Travix `min_notional`), where its segments carry it, and for Hyperliquid to the live order entry minimum (10 USDC for main-dex perps, 1 USDC for HIP-4 outcomes). |
 | `fees_bps` | no | Instrument-to-fees map, in bps of notional (`price × quantity`), e.g. `{"KURU2.MONUSDC": {"maker": 0, "taker": 1}}` (`maker` = passive resting fill, `taker` = aggressive crossing fill); a negative fee is a rebate (the venue pays you). Each simulated instrument's fees default to its venue's lowest-volume tier (`default_fee_bps` in `crates/venues/src/fees.rs`, or the selected `account_type` tier on Lighter); a side given replaces that side's default. An instrument with no default must give both. Each must be below 100 bps in magnitude, and name a simulated instrument. |
 | `gas` | no | KURU2 instrument-to-gas map, for `direct` order entry. An instrument not listed pays no gas. See [Gas](#gas). |
@@ -363,7 +355,7 @@ are split into calls as live KURU2 order entry splits them.
 | `response_latency_ms` | `0` | With `clock: "venue"` only: delay from the venue stamping any response to the Strategy receiving it. |
 | `account_type` | `"premium"` (Lighter only) | Lighter account tier (`"premium"`, `"standard"`, or `"plus"`). Simulations assume `"premium"` by default; set `submit_latency_to_md_ms` and `cancel_latency_to_md_ms` to base latencies without speed bumps (artificial venue-enforced delays on aggressive/taker orders to protect passive makers), and the simulator adds the tier's speed bump as an offset (`+140 ms` non-post-only/IOC on `"premium"`; `+300 ms` cancel and non-post-only/IOC on `"standard"`/`"plus"`), enforces single-key FIFO ordering, and sets Lighter's default fee tier unless `fees_bps` overrides it. Refused on other venues. |
 
-`instrument` must be on an order-by-order venue (Kuru, KURU2, Perpl,
+`instrument` must be on an order-by-order venue (Kuru, KURU2,
 Crystal, Aftermath Perps) or a level venue (Binance, Bitget, Bybit, Coinbase, Extended, Gate,
 HelloTrade, Hyperliquid, Kraken, Lighter, OKX, Polymarket, QFEX; see
 [Level Venues](../concepts/simulator-fill-model/level-venues.md)); strategy

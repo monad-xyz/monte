@@ -10,7 +10,6 @@ pub(crate) mod kraken;
 pub(crate) mod kuru;
 pub(crate) mod lighter;
 pub(crate) mod okx;
-pub(crate) mod perpl;
 pub(crate) mod polymarket;
 pub(crate) mod qfex;
 pub(crate) mod travix;
@@ -47,10 +46,6 @@ pub use lighter::{LighterNetworkConfig, LighterVenueConfig};
 pub use okx::{
     DEFAULT_OKX_API_KEY_ENV, DEFAULT_OKX_API_PASSPHRASE_ENV, DEFAULT_OKX_API_SECRET_ENV,
     OkxNetworkConfig, OkxVenueConfig,
-};
-pub use perpl::{
-    DEFAULT_PERPL_API_KEY_ENV, DEFAULT_PERPL_API_SECRET_ENV, PerplNetworkConfig, PerplOrderEntry,
-    PerplVenueConfig,
 };
 pub use polymarket::{
     DEFAULT_POLYMARKET_API_KEY_ENV, DEFAULT_POLYMARKET_API_PASSPHRASE_ENV,

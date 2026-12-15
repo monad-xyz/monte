@@ -115,7 +115,7 @@ class MarketDataBackfillTests(unittest.TestCase):
             self.assertEqual(plan.writer_env["SEGMENT_SECONDS"], "900")
 
     def test_onchain_plans_run_their_recorder_without_a_config(self) -> None:
-        for exchange in ["perpl"]:
+        for exchange in ["kuru"]:
             with self.subTest(exchange=exchange), TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 request = BackfillRequest(
@@ -426,7 +426,7 @@ class MarketDataBackfillTests(unittest.TestCase):
                     [
                         "plan",
                         "--exchange",
-                        "perpl",
+                        "kuru",
                         "--start",
                         "2026-06-20T00:00:00Z",
                         "--end",
@@ -442,7 +442,7 @@ class MarketDataBackfillTests(unittest.TestCase):
 
             self.assertEqual(rc, 0)
             payload = json.loads(stdout.getvalue())
-            self.assertEqual(payload["exchange"], "perpl")
+            self.assertEqual(payload["exchange"], "kuru")
             self.assertEqual(payload["replay_start_block"], 100)
             self.assertEqual(payload["end_block"], 200)
 

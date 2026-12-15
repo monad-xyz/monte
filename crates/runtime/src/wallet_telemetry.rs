@@ -101,7 +101,6 @@ impl WalletMonitor {
             VenueConfig::Kuru2(v) => v.instrument.clone(),
             VenueConfig::Crystal(v) => v.instrument.clone(),
             VenueConfig::Extended(v) => v.instrument.clone(),
-            VenueConfig::Perpl(v) => v.instrument.clone(),
             VenueConfig::HelloTrade(v) => v.instrument.clone(),
             VenueConfig::Hyperliquid(v) => v.instrument.clone(),
             VenueConfig::Kraken(v) => v.instrument.clone(),
@@ -260,20 +259,6 @@ pub(crate) fn balance_reader(
                     .clone()
                     .ok_or_else(|| "Missing executor address".to_owned())?,
             })
-        }
-        VenueConfig::Perpl(v) => {
-            let instrument = v
-                .instrument
-                .as_ref()
-                .ok_or("Missing instrument")?
-                .to_string();
-            BalanceSource::Perpl {
-                exchange: crate::perpl::perpl_exchange_address(v)
-                    .map_err(|e| e.to_string())?,
-                market_id: monte_market_data::perpl::market_id(&instrument)
-                    .ok_or("Unknown Perpl instrument")?,
-                instrument,
-            }
         }
         VenueConfig::HelloTrade(v) => BalanceSource::HelloTrade {
             api_url: match v.network.unwrap_or_default() {

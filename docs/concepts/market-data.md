@@ -137,7 +137,7 @@ trades relate in time:
 | **Book vs. trades** | Separate streams — a trade can arrive before the book update it caused | Atomic — fills carry the order change they caused | Atomic — swap level changes follow the trade in the same packet |
 | **Cadence** | Fixed throttle (e.g. 10–500 ms) or per-change | Block time (on-chain) or event time (equity MBO) | Block time |
 | **Book repair** | [Adjust books for trades](#adjusting-books-for-trades) (where trades lead) | [Remove stale orders](#removing-stale-orders-in-order-by-order-sources) | Pool state rebuilt from chain events + minute snapshots |
-| **Venues** | ATLAS, Based, Binance, Bitget, Bybit, CDC, Coinbase, Databento (`MBP-1`, `CMBP-1`, `MBP-10`), Extended, Gate, HelloTrade, Hyperliquid, Kraken, KuCoin, Lighter, OKX, Polymarket, Pyth Pro, QFEX, Travix, Upbit | Aftermath Perps (`AFPERPS`), Crystal, KURU2, Perpl, Databento MBO (`XNAS.DBMBO.*`, `ARCX.DBMBO.*`, `BATS.DBMBO.*`, `XNYS.DBMBO.*`, `EDGX.DBMBO.*`), and Kuru (`KURU1`, retired; archived data only) | `SLIPSTREAM`, `UNIV3`, `UNIV4` |
+| **Venues** | ATLAS, Based, Binance, Bitget, Bybit, CDC, Coinbase, Databento (`MBP-1`, `CMBP-1`, `MBP-10`), Extended, Gate, HelloTrade, Hyperliquid, Kraken, KuCoin, Lighter, OKX, Polymarket, Pyth Pro, QFEX, Travix, Upbit | Aftermath Perps (`AFPERPS`), Crystal, KURU2, Databento MBO (`XNAS.DBMBO.*`, `ARCX.DBMBO.*`, `BATS.DBMBO.*`, `XNYS.DBMBO.*`, `EDGX.DBMBO.*`), and Kuru (`KURU1`, retired; archived data only) | `SLIPSTREAM`, `UNIV3`, `UNIV4` |
 
 Three venue quirks worth knowing up front:
 
@@ -201,7 +201,7 @@ raise it if a depth Signal like `PriceForNotional` walks further):
 | --- | --- | --- |
 | **Capped at `max_book_depth_bps`** (default 200 bps; never trims if ≤20 levels, one-sided, or crossed) | ATLAS, Based, Binance, Bitget, Bybit, CDC, Coinbase, Extended, Gate, Kraken, KuCoin, Lighter, OKX, Travix, `SLIPSTREAM`, `UNIV3`, `UNIV4` | Deep level streams and drawn AMM books can carry hundreds to thousands of distant levels. |
 | **Not capped (waits for a book image)** | HelloTrade, Hyperliquid, Polymarket, QFEX, Upbit | Books are already shallow or bounded in price range (e.g. Polymarket `[0, 1]`). |
-| **Not capped (order-by-order)** | `AFPERPS`, Crystal, KURU2, Perpl, Databento MBO, Kuru (retired) | Every level holds individual order IDs needed for queue-accurate simulation; waits for a snapshot. |
+| **Not capped (order-by-order)** | `AFPERPS`, Crystal, KURU2, Databento MBO, Kuru (retired) | Every level holds individual order IDs needed for queue-accurate simulation; waits for a snapshot. |
 | **Not capped (no snapshot wait)** | Non-MBO Databento (`MBP-1`, `CMBP-1`, `MBP-10`), Pyth Pro | Resolve to `SourceExchange::Other`; every message is already a fresh top-of-book or shallow image, and trades are not applied to the book. |
 
 See [How far a book reaches](../architecture/venue-book-messages.md#how-far-a-book-reaches)
@@ -291,7 +291,7 @@ trade callback:
 | **Off** | Based, Coinbase, Extended, Gate, Hyperliquid, KuCoin, Polymarket, Travix, Upbit | Book leads trades (e.g. Hyperliquid, Gate, Polymarket), leading-trade timing is inconsistent, or not yet measured. |
 | **Off** | Pyth Pro | Resolves to `SourceExchange::Other`, and publishes no trades. |
 | **Off** | Databento | Non-MBO (`Other`) and MBO (`DatabentoMbo`) do not apply trades to the book. |
-| **Not needed** | `AFPERPS`, Crystal, KURU2, Perpl, Kuru (retired) | Order-by-order updates already carry the book change with each fill. |
+| **Not needed** | `AFPERPS`, Crystal, KURU2, Kuru (retired) | Order-by-order updates already carry the book change with each fill. |
 | **Not needed** | `SLIPSTREAM`, `UNIV3`, `UNIV4` | Each swap's level changes follow its trade in the same packet. |
 
 Timing measurements per venue are in
@@ -300,7 +300,7 @@ Timing measurements per venue are in
 ## Removing Stale Orders in Order-by-Order Sources
 
 **The event-sourcing problem.** Order-by-order venues (`AFPERPS`, Crystal,
-KURU2, Perpl, Databento MBO, retired Kuru) rebuild the book from incremental
+KURU2, Databento MBO, retired Kuru) rebuild the book from incremental
 order events. Because the venue never resends its full book, a single missed
 cancel (from a dropped message or parser edge case) would leave a **phantom
 order** resting on the book forever.

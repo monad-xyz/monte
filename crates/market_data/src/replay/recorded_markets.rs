@@ -2,7 +2,7 @@
 //! what the archive itself says.
 //!
 //! A market directory holds one market's segments for one stream, e.g.
-//! `perpl/order_events/31/`, each under `YYYY/MM/DD/`. Readers look in two
+//! `crystal/incremental/0x.../`, each under `YYYY/MM/DD/`. Readers look in two
 //! places, in order:
 //!
 //! 1. The newest segment's header. A recorder that resolves its own markets
@@ -42,17 +42,17 @@ pub(crate) const LEGACY_MARKET_SCHEMA_VERSION: u32 = 1;
 #[serde(deny_unknown_fields)]
 pub(crate) struct LegacyMarket<M> {
     pub schema_version: u32,
-    /// The venue, as the archive's top-level directory names it (`perpl`).
+    /// The venue, as the archive's top-level directory names it (`crystal`).
     #[allow(dead_code)]
     pub venue: String,
-    /// The full instrument ID, `PERPL.SOLAUSDP`. Lookups match it on the
+    /// The full instrument ID, `CRYSTAL.MONUSDC`. Lookups match it on the
     /// raw JSON, before parsing the rest.
     #[allow(dead_code)]
     pub instrument: String,
     /// The market's entry in the old config, verbatim.
     pub market: M,
-    /// The old config's venue-level keys replay read (Perpl's
-    /// `instance_address`), verbatim; empty for most venues.
+    /// The old config's venue-level keys replay read, verbatim; empty for most
+    /// venues.
     #[serde(default)]
     #[allow(dead_code)]
     pub venue_config: serde_json::Map<String, serde_json::Value>,
@@ -358,19 +358,19 @@ mod tests {
         let root = scratch("legacy_market_lookup");
         write_legacy_market(
             &root.join("1"),
-            "perpl",
-            "PERPL.BTCAUSDP",
+            "crystal",
+            "CRYSTAL.WBTCUSDC",
             json!({"id": 1}),
             json!({}),
         );
         write_legacy_market(
             &root.join("10"),
-            "perpl",
-            "PERPL.MONAUSDP",
+            "crystal",
+            "CRYSTAL.MONUSDC",
             json!({"id": 10}),
             json!({}),
         );
-        let (dir, found) = recorded_market::<serde_json::Value, Entry>(&root, "PERPL.MONAUSDP")
+        let (dir, found) = recorded_market::<serde_json::Value, Entry>(&root, "CRYSTAL.MONUSDC")
             .unwrap()
             .unwrap();
         assert_eq!(dir, "10");
@@ -379,11 +379,11 @@ mod tests {
         };
         assert_eq!(legacy.market, Entry { id: 10 });
         assert!(
-            recorded_market::<serde_json::Value, Entry>(&root, "PERPL.ETHAUSDP")
+            recorded_market::<serde_json::Value, Entry>(&root, "CRYSTAL.WETHUSDC")
                 .unwrap()
                 .is_none()
         );
-        let found = recorded_market::<serde_json::Value, Entry>(&root, "PERPL.BTCAUSDP")
+        let found = recorded_market::<serde_json::Value, Entry>(&root, "CRYSTAL.WBTCUSDC")
             .unwrap()
             .unwrap();
         assert_eq!(found.0, "1");
@@ -502,12 +502,12 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join(LEGACY_MARKET_FILE),
-            json!({"schema_version": 2, "venue": "perpl", "instrument": "PERPL.BTCAUSDP",
+            json!({"schema_version": 2, "venue": "crystal", "instrument": "CRYSTAL.WBTCUSDC",
                    "market": {"id": 1}, "venue_config": {}})
             .to_string(),
         )
         .unwrap();
-        let error = recorded_market::<serde_json::Value, Entry>(&root, "PERPL.BTCAUSDP")
+        let error = recorded_market::<serde_json::Value, Entry>(&root, "CRYSTAL.WBTCUSDC")
             .expect_err("an unknown schema version is refused");
         assert!(error.to_string().contains("schema_version 2"), "{error}");
         let _ = fs::remove_dir_all(&root);

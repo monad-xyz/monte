@@ -58,7 +58,7 @@ Actor <--ActorOrderEvent-- OrderManager <--OrderEvent-- ExecutionVenue
 | Name | Whose ID | Example |
 | --- | --- | --- |
 | Internal order ID (`internal_order_id`) | Ours, assigned by the order manager. Venues never see it. | `Strategy:s\|Quoter:q\|buy\|2` |
-| Venue order ID (`venue_order_id`) | The venue's ID for one of our orders, from its ack. | A Kuru order ID, a Crystal client order ID (cloid), a Perpl order ID, `sim-3` |
+| Venue order ID (`venue_order_id`) | The venue's ID for one of our orders, from its ack. | A Kuru order ID, a Crystal client order ID (cloid), `sim-3` |
 | Order ID (`order_id`) | Any order in market data, ours or anyone's. | A book order in a Kuru update |
 
 Every order has its own internal order ID, including the new order a modify
@@ -154,7 +154,7 @@ what it wants. The one exception is a venue that pipelines modifies; see
 Whether a `PendingSubmit` order can be cancelled depends on how the venue
 cancels:
 
-- Kuru, KURU2, Perpl, and Coinbase cancel by venue order ID, which only the ack
+- Kuru, KURU2, and Coinbase cancel by venue order ID, which only the ack
   provides. Their Actors see `can_cancel_pending_submit = false`, leave pending
   orders alone, and reconsider once the ack arrives.
 - Crystal, HelloTrade, Hyperliquid, Lighter, Kraken, OKX, Binance, and Bybit
@@ -171,7 +171,7 @@ cancels:
   `monte_strategy::cancel_identifier_for_exchange` turns them into a
   `CancelOrderIdentifier`. The live runtime reads it for each venue config, and
   strategy simulation reads it for each simulated instrument
-  (`cancel_identifier_for_instrument`). So a simulated Kuru, KURU2, Perpl, or
+  (`cancel_identifier_for_instrument`). So a simulated Kuru, KURU2, or
   Coinbase order waits for its ack before it can be cancelled, and any other
   simulated order can be cancelled before the ack, including the new order of a
   modify still in flight. `RuntimeBuildOptions` without a rule for an
@@ -208,7 +208,6 @@ requote stacks another order.
 | Simulator | One modify, visible after `modify_latency_to_md_ms`, answered as the instrument's venue answers (the capability table). |
 | KURU2 | Post-only Quoter only: one `replaceBySlotPacked` transaction that cancels the parent and rests the new order in its slot. If the parent already left the book, its cancel is answered as already filled (it waits in `PendingFill` for its fill) and the new order still rests. If the new order would cross, the parent is still cancelled and nothing rests. Not post-only: rejected at startup, since the cancel and submit would go out as separate transactions. |
 | Crystal | One `replaceOrder` transaction. The new order keeps the parent's cloid and takes it over when the replace executes: fills before then are the parent's, fills after are the new order's. |
-| Perpl | One `Change` request. The new order keeps the parent's exchange order ID and takes it over when the change executes, as on Crystal. |
 | Binance | Spot: `order.cancelReplace` (`STOP_ON_FAILURE`); USD-M perps: `order.modify` (same order ID and cloid). On both, a post-only replacement that would cross cancels the parent and rests nothing. See [Binance Order Entry](../venues/order-entry/binance.md#orders). |
 | Hyperliquid | One `batchModify` by cloid; the new order takes its own cloid and a new `oid`. A post-only new order that would cross is refused after the old order is cancelled. See [Hyperliquid Live](../venues/order-entry/hyperliquid.md#orders). |
 | OKX | One in-place `batch-amend-orders` (`cxlOnFail: false`), keeping the same `ordId` and `clOrdId`. A refused amend leaves the parent resting. See [OKX Order Entry](../venues/order-entry/okx.md#orders). |

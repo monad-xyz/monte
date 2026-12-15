@@ -33,7 +33,6 @@ pub mod okx;
 mod onchain;
 pub mod order_rules;
 pub mod output_access;
-pub mod perpl;
 pub mod polymarket;
 pub mod qfex;
 pub mod secrets_env;
@@ -415,7 +414,6 @@ fn cancel_identifier_for_venue(venue: &VenueConfig) -> CancelOrderIdentifier {
         VenueConfig::AftermathPerps(_) => SourceExchange::AftermathPerps,
         VenueConfig::Atlas(_) => SourceExchange::Atlas,
         VenueConfig::Kuru2(_) => SourceExchange::Kuru2,
-        VenueConfig::Perpl(_) => SourceExchange::Perpl,
         VenueConfig::Crystal(_) => SourceExchange::Crystal,
         VenueConfig::Extended(_) => SourceExchange::Extended,
         VenueConfig::HelloTrade(_) => SourceExchange::HelloTrade,

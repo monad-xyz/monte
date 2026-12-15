@@ -28,7 +28,6 @@ Every venue defaults to **mainnet** when `network` (or URL override) is omitted.
 | `HelloTrade` | `"network": "testnet"` | Switches to HelloTrade's staging environment. |
 | `Travix` | `"network": "staging"` | Switches to Travix's staging environment. |
 | `Polymarket` | `"network": "amoy"` | Switches to Polygon Amoy testnet signing domain. |
-| `Perpl` | `"network": "testnet"` | Works in both `direct` and `forwarded` modes on Monad testnet (chain `10143`). Requires `exchange_address` (the default exchange is mainnet). |
 | `Kuru2` | Determined by `RPC_URL` | Reads `eth_chainId` from `RPC_URL`. Chain `10143` automatically selects `relay.testnet.kuru.io` and Kuru's Monad testnet `AccountCore`/`KuruTradingWallet` deployments (overrideable via `KURU_RELAY_URL`, `KURU_ACCOUNT_CORE`, `KURU_TRADING_WALLET_DELEGATE`). |
 | `Crystal` | `"network": "testnet"` | Monad testnet (chain `10143`). Requires `router_address` (the default router is mainnet); the recorder reads `RPC_URL` and `CRYSTAL_ROUTER_ADDRESS` (see [Crystal order entry](../venues/order-entry/crystal.md)). |
 | `Univ3`, `Univ4` | `"chain_id": <id>` | Multi-chain EVM registry (`KNOWN_CHAINS` in `monte_venues::evm::chains`). Monad testnet (`10143`) is registered with `MONAD_TESTNET_RPC_URL` and Monad `gas_limit` billing; CLMM factory/pool-manager addresses must be configured or registered for the target chain. |
@@ -77,23 +76,7 @@ Validate before running live:
 monte_bot --config runtime.testnet.json --strategy strategy.json --validate-only
 ```
 
-### 2. On-Chain Monad Venues (`Perpl`, `Crystal`, `Kuru2`)
-
-For **`Perpl`** on Monad testnet (chain `10143`), set `"network": "testnet"`
-and provide the testnet `exchange_address` in `runtime.json` (both `direct` and
-`forwarded` modes require `exchange_address` on testnet so a config cannot
-accidentally target the mainnet exchange contract):
-
-```json
-"venue": {
-  "type": "Perpl",
-  "instrument": "PERPL.MONAUSDP",
-  "tick_size": 0.0001,
-  "leverage": 5,
-  "network": "testnet",
-  "exchange_address": "0x..."
-}
-```
+### 2. On-Chain Monad Venues (`Crystal`, `Kuru2`)
 
 For **`Crystal`** on Monad testnet (chain `10143`), set `"network": "testnet"`
 and provide the testnet `router_address` and `market_address` in `runtime.json`
@@ -137,7 +120,7 @@ STRATEGY_PRIVATE_KEY=0x<dedicated-testnet-key>
 ## Chain ID & Gas Safety Checks
 
 - **Fail-fast `eth_chainId` verification:** Venues that declare a target chain
-  (such as `Perpl` with `"network": "mainnet"` vs. `"testnet"`) verify
+  (such as `Crystal` with `"network": "mainnet"` vs. `"testnet"`) verify
   `eth_chainId` against the configured RPC *before* reading market parameters
   or sending transactions. If `RPC_URL` serves chain `143` (Monad mainnet)
   while the config says `"network": "testnet"` (`10143`), startup aborts
@@ -160,7 +143,7 @@ simulations:
 
 1. **Isolate the output directory:** Set a dedicated `MARKET_DATA_ROOT` (or
    `DATA_DIR` for off-chain recorders) and a separate NATS server/subject from
-   mainnet recordings. On-chain venues like `KURU2`, `CRYSTAL`, and `PERPL` use
+   mainnet recordings. On-chain venues like `KURU2` and `CRYSTAL` use
    the same `VENUE.SYMBOL` instrument ID format on mainnet and testnet, so
    writing testnet segments into a mainnet archive directory would mix the two.
 2. **Point the recorder at the testnet RPC and contracts:** Set `RPC_URL` (and

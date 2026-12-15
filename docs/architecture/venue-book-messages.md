@@ -131,7 +131,6 @@ starts, when a market joins, and on every UTC minute:
 | --- | --- | --- |
 | KURU2 | `BookUpdatesPacked`, `TradesPacked`, and `PassiveBandUpdated` logs | Order updates for orders placed and removed, maker fills as combined trade and order updates, and each passive liquidity band (KURU2's built-in on-chain AMM liquidity range alongside the order book) as a bid at its low price and an ask a fixed spread above it. The contract has no per-order book view, so with no archived book snapshot to resume from, the recorder rebuilds the book from the market's deployment |
 | Crystal | `OrdersUpdated` and `Fill` logs | Order updates for place, cancel, and decrease, and a combined trade and order update for each `Fill`; the aggregate `Trade` log is dropped. With no archived book snapshot to resume from, the recorder builds its book by walking the chain's FIFO order lists |
-| Perpl | Order lifecycle events | Order updates for placement, change, cancellation, authority cancel, and expiry, plus maker fills as combined trade and order updates. `OrderExpired` comes from the venue, unlike the inferred [stale-order removal](../concepts/market-data.md#removing-stale-orders-in-order-by-order-sources) |
 
 SLIPSTREAM, UNIV3, and UNIV4 are on chain but have no orders: as
 concentrated-liquidity AMMs, they hold continuous liquidity curves across

@@ -58,7 +58,7 @@ cargo run -q -p monte-market-data --bin feed_replay -- \
 
 ```sh
 cargo run -q -p monte-market-data --bin feed_replay -- \
-  --instrument PERPL.MONAUSDP \
+  --instrument KURU2.MONUSDC \
   --date 2026-06-03 \
   --start-time 12:00:00 \
   --stop-time 12:00:10
@@ -138,7 +138,7 @@ book instrument=KURU2.MONUSDC top_10:
   Order-by-order (L3) venues can also show individual resting orders as
   `orders=[order_id:quantity, ...]`.
 - Venue-specific fields:
-  - Kuru order updates, and Kuru, KURU2, Perpl, and Crystal trades, print
+  - Kuru order updates, and Kuru, KURU2, and Crystal trades, print
     fields such as owner, maker, or account id, and
     raw prices and sizes.
   - KURU2 trades also print `trade_id` and `maker_fee_quote`.

@@ -11,7 +11,7 @@ Every recorder resolves its own market definitions, so each lists the
 venue's native IDs and names the market itself: Hyperliquid takes
 ``{"coin": "xyz:ANT"}``, Lighter ``{"market_index": 91}``, ATLAS
 ``{"market_id": 4294967297}``, Kuru, KURU2, and
-Crystal ``{"market_address": "0x..."}``, Perpl ``{"market_id": 10}``,
+Crystal ``{"market_address": "0x..."}``,
 Uniswap v3 ``{"chain_id": 143, "pool_address": "0x..."}``, Aerodrome / Aero
 Slipstream ``{"chain_id": 99901, "pool_address": "0x..."}``, Uniswap v4 the
 pool ID and the key it hashes from (``chain_id``, ``pool_id``, ``currency0``,
@@ -64,7 +64,6 @@ NATIVE_ID_RECORDERS: dict[str, dict[str, type]] = {
     "aftermath_perps_recorder": {"clearing_house_id": str},
     "kuru2_recorder": {"market_address": str},
     "crystal_recorder": {"market_address": str},
-    "perpl_recorder": {"market_id": int},
     # A pool is named within its chain, so the chain is part of its native ID.
     "univ3_recorder": {"chain_id": int, "pool_address": str},
     "slipstream_recorder": {"chain_id": int, "pool_address": str},

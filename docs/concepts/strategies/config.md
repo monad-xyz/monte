@@ -68,13 +68,13 @@ from monte.signals import Midpoint
 from monte.strategy import LinearProjector, Quoter, Strategy
 
 KURU2_INSTRUMENT = "KURU2.MONUSDC"
-PERPL_INSTRUMENT = "PERPL.MONAUSDP"
+CRYSTAL_INSTRUMENT = "CRYSTAL.MONUSDC"
 FIT_INSTRUMENT = "COINBASE.MONUSD"
 
 fair_value = Midpoint(FIT_INSTRUMENT)
 
 global_position_projector = LinearProjector(
-    instruments=[KURU2_INSTRUMENT, PERPL_INSTRUMENT],
+    instruments=[KURU2_INSTRUMENT, CRYSTAL_INSTRUMENT],
     weights=[1, 1],
 )
 
@@ -101,18 +101,18 @@ kuru2_quoter = Quoter(
     **common_quoter_params,
 )
 
-perpl_quoter = Quoter(
-    instrument=PERPL_INSTRUMENT,
+crystal_quoter = Quoter(
+    instrument=CRYSTAL_INSTRUMENT,
     baseline_edge_bps=5,
     global_position_projector_output_index=1,
     **common_quoter_params,
 )
 
 strategy = Strategy(
-    actors=[kuru2_quoter, perpl_quoter],
+    actors=[kuru2_quoter, crystal_quoter],
     pnl_mark_signal={
         KURU2_INSTRUMENT: fair_value,
-        PERPL_INSTRUMENT: fair_value,
+        CRYSTAL_INSTRUMENT: fair_value,
     },
     pnl_monitor_params={
         "drawdown_reduce": 500,
