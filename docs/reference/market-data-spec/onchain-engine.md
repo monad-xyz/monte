@@ -216,7 +216,8 @@ the archive and the `default` channel are unchanged by it.
   mainnet), when a proposal's updates differ from its finalized block's, when
   applying a proposal fails, or when the market list changes.
   It takes the engine's book, starts a new publisher session, and publishes a
-  book snapshot of every market; a consumer re-seeds a feed from the first
+  book snapshot of every market, then replays the proposals it already holds
+  above that book; a consumer re-seeds a feed from the first
   book snapshot of a new session (see
   [Feed Validity](../../architecture/feed-validity.md#gapped)). Each resync
   is logged with its reason and count.
@@ -225,9 +226,9 @@ the archive and the `default` channel are unchanged by it.
     retracts one. Until the snapshot lands they also saw its book.
   - The finalized blocks a resync replaces are not published: the snapshot
     carries their book changes, but their trades never reach the channel.
-  - A resync for a market-list change or a failed apply, with a proposal
-    already applied past the finalized block, publishes that block again
-    when it finalizes, so its trades appear twice.
+  - The proposals a resync replays were already published, so their trades
+    appear twice. On Base, with finalization 20 to 60 minutes behind, that
+    can be many blocks.
   - Between resyncs the channel carries exactly the updates replay builds,
     about 0.55 s sooner, and the per-block comparison holds it to that.
 - **It snapshots every market each minute** of block time, from its own book,

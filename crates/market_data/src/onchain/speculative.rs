@@ -155,7 +155,8 @@ struct Book<St> {
 pub(crate) struct Speculator<V: OnchainVenue, S: LiveSink> {
     sink: S,
     book: Option<Book<V::State>>,
-    /// Proposals not applied yet, by height; competing ones share a height.
+    /// Proposals above the base, kept for replay after a resync; competing
+    /// ones share a height.
     pending: BTreeMap<u64, Vec<ProposedBlock>>,
     snapshot_ns: i64,
     last_received_ns: i64,
@@ -275,8 +276,8 @@ impl<V: OnchainVenue, S: LiveSink> Speculator<V, S> {
         if generation != self.generation || self.next_fetch().as_ref() != Some(&block) {
             return;
         }
-        self.give_up(&block);
         if let Err(error) = self.apply(engine.venue_mut(), &block, &logs) {
+            self.give_up(&block);
             let reason = format!("applying proposed block {} failed: {error:#}", block.number);
             self.resync(engine, &reason);
             return;

@@ -529,6 +529,26 @@ async fn a_market_list_change_resyncs_the_channel() {
     );
 }
 
+/// A resync replays proposals already applied instead of waiting for them
+/// to be announced again.
+#[tokio::test]
+async fn a_resync_replays_previously_applied_proposals() {
+    let mut harness = Harness::new("replay_after_resync", chain(&[(101, 2)])).await;
+    for number in 101..=103 {
+        harness.propose(number, &canonical_hash(number), &canonical_hash(number - 1));
+        harness.apply_next(1);
+    }
+    harness.finalize(101).await;
+    let sent = harness.proposed_sent().len();
+    assert_eq!(harness.apply_next(1).number, 102);
+    assert_eq!(harness.apply_next(1).number, 103);
+    assert_eq!(
+        &harness.proposed_sent()[sent..],
+        ["trade a 3", "trade b 3", "trade a 4", "trade b 4"]
+    );
+    assert!(harness.speculator.next_fetch().is_none(), "no duplicate replay");
+}
+
 /// A consumer that subscribes partway through seeds from these.
 #[tokio::test]
 async fn every_market_is_snapshotted_once_a_minute() {
