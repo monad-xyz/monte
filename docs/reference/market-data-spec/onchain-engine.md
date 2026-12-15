@@ -143,7 +143,7 @@ How each venue seeds:
 Monad announces each block as `Proposed`, `Voted`, `Finalized` (about 0.65 s
 after proposal), and `Verified`. The shared tracker
 ([src/monad_blocks.rs](../../../crates/market_data/src/monad_blocks.rs)) is
-used by every recorder on the engine.
+used by every recorder on the engine except on Base.
 
 - **It subscribes to `monadNewHeads`.** Each `Finalized` notification lets a
   recorder record through that block with its usual `eth_getLogs` requests.
@@ -153,6 +153,18 @@ used by every recorder on the engine.
   polls `eth_getBlockByNumber("finalized")`.
 - **Replaced proposals** (a competing block at the same height) are logged as
   abandoned.
+
+Base uses its own tracker
+([src/rollup_blocks.rs](../../../crates/market_data/src/rollup_blocks.rs)),
+chosen by `eth_chainId`:
+
+- **Proposed blocks come from `receivedBlocks`** (the sequencer's block before
+  the node executes it) where the RPC serves it, and from `newHeads`
+  otherwise.
+- **The finalized head is polled** every 500 ms. Base finalizes with L1,
+  20 to 60 minutes behind the tip, so on Base the `default` channel runs that
+  far behind and a live strategy reads the `proposed` channel
+  (`"onchain_blocks": "proposed"`).
 
 ## Reorg Handling
 
@@ -180,6 +192,13 @@ the archive and the `default` channel are unchanged by it.
   Never `eth_getLogs`: for a proposal a load-balanced node has not executed
   yet, it returns `[]` with no error, indistinguishable from a block with none
   of the venue's logs (6-17% of proposed blocks when probed).
+- **On Base, logs come from `stateUpdates`** where the RPC serves it: its
+  `blockExecuted` item carries the watched pools' logs as soon as the block
+  executes, and the raw transactions in `receivedBlocks` give them their
+  transaction hashes. Watching the `L1Block` predeploy, which every block
+  writes, makes every block report, so a block without the venue's logs is
+  known at once. A block the subscriptions miss falls back to receipts; a
+  missing proposal is filled from block headers.
 - **It keeps its own book**: the engine's as of the last finalized block,
   with the proposals since applied on top, each built on the one before.
   Applying a proposal publishes its updates at once; its finalization then
@@ -189,7 +208,9 @@ the archive and the `default` channel are unchanged by it.
   this comparison does, and a difference resyncs.
 - **A block it never applied** (its proposal missed, or its receipts late)
   goes out on the channel when it finalizes, with the updates the engine
-  published for it. The channel then takes the engine's book.
+  published for it. The channel then takes the engine's book. On Base the
+  channel retries a missing proposal from block headers each second,
+  since finalization there is 20 to 60 minutes away.
 - **A resync** replaces the channel's book when a block other than the one it
   applied finalizes (an abandoned proposal, about once every 2.4 days on
   mainnet), when a proposal's updates differ from its finalized block's, when
@@ -213,6 +234,15 @@ the archive and the `default` channel are unchanged by it.
   so a consumer that subscribes partway through can seed.
 - **Without `monadNewHeads`** (a polling tracker) there are no proposals, and
   the channel carries the finalized updates.
+- **On Base, `stateUpdates` beat the receipts path** in a 10-minute run
+  (3,000 blocks, one GCP us-east4 VM, Base mainnet, December 2026) against a
+  paid RPC's `newHeads` and `eth_getBlockReceipts`. "Lead" is the receipts
+  path's publish time minus the subscriptions' for the same block:
+
+  | Pool | Updates | Lead p50 | Lead p99 | Published before the next block's cutoff (subscriptions / receipts) |
+  | --- | ---: | ---: | ---: | --- |
+  | `UNIV3.8453.ETHUSDC_500` | 211 | 81.7 ms | 133.9 ms | 93% / 8% |
+  | `SLIPSTREAM.8453.ETHUSDC_100` | 136 | 82.4 ms | 129.4 ms | 90% / 9% |
 - **A Crystal `verify` repair** of the engine's book reaches the channel's
   book when it next takes the engine's. No consumer is re-seeded for the
   repair itself, as on the `default` channel, unless a later block's updates
