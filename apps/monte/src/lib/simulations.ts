@@ -4,15 +4,21 @@
 
 import { useSyncExternalStore } from "react";
 import { signed } from "./format.ts";
-import { quoteOf } from "./market.ts";
+import { parseMarket, quoteOf } from "./market.ts";
 import type { SimulationCase, SimulationDetail, SimulationFill, SimulationInstrumentStats } from "./types.ts";
 
 export const SIM_TABS = ["performance", "fills", "activity", "live"] as const;
 export type SimTab = (typeof SIM_TABS)[number];
 
+/** Reserved for imports. These ids never go to the simulation API. */
+export function isImported(id: string) {
+  return /^local-[a-f0-9]{24}--[0-9]+$/.test(id);
+}
+
 /** The tab's title on the simulations pages: the case's name on its own page. */
 export function simulationPageName(id: string | undefined): string {
   if (!id) return "Simulations";
+  if (isImported(id)) return "Imported simulation";
   const name = id.split("--").pop() || id;
   return `${name} · Simulation`;
 }
@@ -28,7 +34,8 @@ export interface CaseFigures {
   gas: number | null;
   maxDrawdown: number | null;
   fills: number;
-  volume: number;
+  /** Base quantity for imports, quote amount for backend runs. */
+  volume: number | null;
   /** Share of the volume that rested on the book. */
   passiveShare: number | null;
   /** Share of submits the venue refused. */
@@ -62,6 +69,9 @@ function totals(stats: SimulationInstrumentStats[]) {
 export function caseFigures(sim: SimulationCase): CaseFigures {
   const stats = Object.values(sim.summary?.instr_stats ?? {});
   const t = totals(stats);
+  const local = isImported(sim.id);
+  const quotes = local ? new Set(sim.instruments.map(name => parseMarket(name).quote)) : null;
+  const distinctUnits = local && stats.length > 1;
   const pnl = num(sim.summary?.pnl);
   const gas = num(sim.summary?.gas_quote);
   const afterGas = num(sim.summary?.pnl_after_gas);
@@ -71,12 +81,12 @@ export function caseFigures(sim: SimulationCase): CaseFigures {
     gas,
     maxDrawdown: num(sim.max_drawdown),
     fills: t.fills,
-    volume: t.volume,
-    passiveShare: t.volume > 0 ? t.passive / t.volume : null,
+    volume: distinctUnits ? null : t.volume,
+    passiveShare: !distinctUnits && t.volume > 0 ? t.passive / t.volume : null,
     rejectRate: t.submits > 0 ? t.rejects / t.submits : null,
     // Positions in different instruments do not add up; one instrument's is the figure.
-    maxExposure: stats.length === 1 ? t.exposure : null,
-    quote: quoteOf(sim.instruments ?? []),
+    maxExposure: stats.length === 1 && (!local || (stats[0].min_position != null && stats[0].max_position != null)) ? t.exposure : null,
+    quote: quotes ? (quotes.size === 1 ? [...quotes][0] : "") : quoteOf(sim.instruments ?? []),
   };
 }
 
@@ -98,6 +108,39 @@ export function sinceStart(ms: number): string {
 export function quoted(value: number | null, quote: string): string {
   const text = signed(value, 2);
   return value == null || !Number.isFinite(value) || !quote ? text : `${text} ${quote}`;
+}
+
+const precise = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 8, signDisplay: "exceptZero" });
+
+export function caseAmount(value: number | null, quote: string, local: boolean) {
+  if (!local || value == null) return quoted(value, quote);
+  const amount = value && Math.abs(value) < 1e-8 ? value.toExponential(3) : precise.format(value);
+  return `${amount.replace(/^-/, "−")} ${quote || "· Unit unavailable"}`;
+}
+
+/** Empty means the imported cases have comparable declared conditions. */
+export function comparisonWarning(cases: SimulationCase[]): string {
+  const first = cases[0];
+  if (!first) return "";
+  if (!isImported(first.id)) {
+    if (cases.some(sim => sim.run_id !== first.run_id || sim.instruments.join(",") !== first.instruments.join(","))) {
+      return "Different backend runs or instruments.";
+    }
+    return "";
+  }
+  if (cases.some(sim => !sim.replay)) return "Reimport these cases to verify replay conditions.";
+  if (cases.some(sim => (sim.replay?.phase ?? "unspecified") !== (first.replay?.phase ?? "unspecified"))) {
+    return "Different research phases. Keep training and evaluation results separate.";
+  }
+  if (cases.some(sim => sim.instruments.join(",") !== first.instruments.join(","))) return "Different instruments.";
+  if (cases.some(sim => sim.replay!.start !== first.replay!.start || sim.replay!.end !== first.replay!.end)) {
+    return "Different time windows.";
+  }
+  if (!caseFigures(first).quote) return "The PnL unit is mixed or unknown.";
+  if (cases.some(sim => sim.replay!.conditions !== first.replay!.conditions)) {
+    return "Different replay conditions. Check fees, data, simulator settings and starting positions.";
+  }
+  return "";
 }
 
 /** The position after each fill, from flat: the states do not carry it. */
@@ -149,7 +192,13 @@ export function tabsFor(sim: Pick<SimulationDetail, "live" | "has_live"> | undef
 export const COMPARE_VIEWS = ["table", "bars"] as const;
 export type CompareView = (typeof COMPARE_VIEWS)[number];
 
+export type SimulationSource = "local" | "backend";
+
 interface SimView {
+  source?: SimulationSource;
+  baseline?: string;
+  /** Undefined for recent runs, null for the index, otherwise a hypothesis key. */
+  history?: string | null;
   /** Cases ticked for comparison, in the order they were ticked. */
   compare: string[];
   /** The figures as a table, or as bars to read sizes at a glance. */
@@ -187,8 +236,15 @@ export function simView(): Readonly<SimView> {
  */
 const slots = new Map<string, number>();
 
+export function setSimulationSource(source: SimulationSource) {
+  if (view.source === source) return;
+  view.source = source;
+  if (view.compare.length) setCompare([]);
+  else changed();
+}
+
 export function setCompare(ids: string[]) {
-  const next = Array.from(new Set(ids)).slice(0, COMPARE_LIMIT);
+  const next = Array.from(new Set(ids)).filter(id => isImported(id) === isImported(ids[0])).slice(0, COMPARE_LIMIT);
   if (next.join(",") === view.compare.join(",")) return;
   for (const id of Array.from(slots.keys())) if (!next.includes(id)) slots.delete(id);
   for (const id of next) {
@@ -198,7 +254,22 @@ export function setCompare(ids: string[]) {
     while (taken.has(slot)) slot += 1;
     slots.set(id, slot);
   }
+  if (next.length) view.source = isImported(next[0]) ? "local" : "backend";
+  if (view.baseline && !next.includes(view.baseline)) view.baseline = undefined;
   view.compare = next;
+  changed();
+}
+
+export function setBaseline(id?: string) {
+  const next = id && view.compare.includes(id) ? id : undefined;
+  if (next === view.baseline) return;
+  view.baseline = next;
+  changed();
+}
+
+export function setHistory(key?: string | null) {
+  if (key === view.history) return;
+  view.history = key;
   changed();
 }
 
@@ -222,6 +293,10 @@ export function compareDashed(id: string): boolean {
 export function toggleCompare(id: string): boolean {
   if (view.compare.includes(id)) {
     setCompare(view.compare.filter(other => other !== id));
+    return true;
+  }
+  if (view.compare.length && isImported(id) !== isImported(view.compare[0])) {
+    setCompare([id]);
     return true;
   }
   if (view.compare.length >= COMPARE_LIMIT) return false;

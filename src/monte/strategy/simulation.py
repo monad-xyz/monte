@@ -14,6 +14,7 @@ from monte._cargo import (
     prebuilt_binary_override,
 )
 from monte.market_data.venue_names import canonicalize_payload
+from monte.simulation_research import SimulationResearch
 from .strategies import Strategy
 
 JsonObject = dict[str, Any]
@@ -311,9 +312,13 @@ class StrategySimulationBatch:
         *,
         cargo: str = "cargo",
         env: Mapping[str, str] | None = None,
+        research: SimulationResearch | None = None,
     ) -> SimulationBatchResult:
         if not self.cases:
             raise ValueError("simulation batch requires at least one case")
+        config_json = self.to_json()
+        if research is not None:
+            research.validate(json.loads(config_json), *(case.output.directory for case in self.cases))
         for case in self.cases:
             case.output.prepare()
             case.strategy_json_path.parent.mkdir(parents=True, exist_ok=True)
@@ -323,7 +328,7 @@ class StrategySimulationBatch:
             )
         config_path = self.config_json_path
         config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_path.write_text(self.to_json(), encoding="utf-8")
+        config_path.write_text(config_json, encoding="utf-8")
 
         completed = run_strategy_simulation_binary(
             config_path, repo_root, cargo=cargo, env=env
@@ -335,8 +340,11 @@ class StrategySimulationBatch:
                 f"stderr:\n{completed.stderr}"
             )
 
+        summary = json.loads(completed.stdout)
+        if research is not None:
+            research.publish(json.loads(config_json), summary)
         return SimulationBatchResult(
-            summary=json.loads(completed.stdout),
+            summary=summary,
             outputs={case.name: case.output for case in self.cases},
             stdout=completed.stdout,
             stderr=completed.stderr,
@@ -435,7 +443,11 @@ class StrategySimulation:
         *,
         cargo: str = "cargo",
         env: Mapping[str, str] | None = None,
+        research: SimulationResearch | None = None,
     ) -> SimulationResult:
+        config_json = self.to_json()
+        if research is not None:
+            research.validate(json.loads(config_json), self.output.directory)
         self.output.prepare()
         config_path = self.output.directory / "simulation.json"
         self.strategy_json_path.parent.mkdir(parents=True, exist_ok=True)
@@ -443,7 +455,7 @@ class StrategySimulation:
             self.strategy.to_json(),
             encoding="utf-8",
         )
-        config_path.write_text(self.to_json(), encoding="utf-8")
+        config_path.write_text(config_json, encoding="utf-8")
 
         completed = run_strategy_simulation_binary(
             config_path, repo_root, cargo=cargo, env=env
@@ -455,8 +467,11 @@ class StrategySimulation:
                 f"stderr:\n{completed.stderr}"
             )
 
+        summary = json.loads(completed.stdout)
+        if research is not None:
+            research.publish(json.loads(config_json), summary)
         return SimulationResult(
-            summary=json.loads(completed.stdout),
+            summary=summary,
             output=self.output,
             stdout=completed.stdout,
             stderr=completed.stderr,

@@ -161,11 +161,11 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
   the current rate, and every balance, with a link to the explorer. The
   strategy reads balances every 30 s; one that failed or is older than 90 s
   shows as unavailable, not as a number that may no longer hold.
-- **Simulations** (`#/simulations`, `g` then `m`): what `strategy_simulation`
-  wrote, a card per run and a row per case, judged by the same figures: PnL
+- **Simulations** (`#/simulations`, `g` then `m`) lets you [import local results](#import-simulation-results)
+  or browse backend runs. Backend runs have a card per run and a row per case with PnL
   (and after gas, when the spec counts it), max drawdown, fills, volume, the
   passive share, the reject rate and the furthest position. Ticking two to
-  four cases compares them: their figures side by side, the best of each in
+  four cases shows their figures side by side, the best comparable values in
   bold, and their PnL on one clock (each from its own start when their days
   differ). A case opens as a strategy does, with its figures and four tabs:
   PnL with its drawdown and position, where it came from (spread captured,
@@ -258,6 +258,125 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
 Markouts are shown as the strategy reports them: each fill marked to its
 instrument's markout mark (the microprice without our own orders, see
 `docs/glossary.md`) at each horizon, net of fees.
+
+## Import simulation results
+
+Open **Simulations → Import results** and choose a single output folder from
+`strategy_simulation`. To try the comparison with recorded test outputs, choose
+`tests/fixtures/simulations/kuru2_monusdc_20261204_multi_strategy` from the
+repository root. Tick two to four rows, then open a case by name for the
+per-instrument figures, UTC window and spec fingerprint.
+
+For a synthetic walkthrough, run this from the repository root.
+
+```sh
+PYTHONPATH=src python3 apps/monte/scripts/research-demo.py
+```
+
+Import each of the four subfolders separately. In **01-training**, select
+**Variant** then **Control**. The suggested baseline is Control. The variant
+has +3 USDC PnL, +20 fills, +5 percentage points of passive volume and −1
+percentage point of rejects relative to Control. Change **Baseline** to
+reverse the comparison. **Table** and **Bars** use the same differences.
+Add a case from **03-out-of-sample** to see how mixed phases are handled.
+The demonstration uses synthetic figures and runs no simulation.
+
+- **Runs** lists recent imports by recording time, falling back to import
+  time. **By hypothesis** groups experiments across pages, ignoring case
+  and extra whitespace. Open a group to review its runs. Selected cases
+  stay in the comparison while browsing other groups.
+- The baseline defaults to the only suggested case in the selection, or
+  the first case selected. A manual choice takes precedence and travels
+  with the comparison link. Rate changes use percentage points (pp).
+- Include one `simulation.json`. If it declares `output.summary_json`, include
+  that exact `summary.json` inside the selected folder. For a batch, select
+  the common folder containing all the declared case outputs. Preserve the
+  directory structure. A missing or ambiguous output rejects the entire run.
+  Only older specs without declared summary paths can use an adjacent
+  `summary.json` or `result.json`, including a combined `strategies` summary.
+- Imported summaries count volume in base units. Monte keeps quantities for
+  different instruments separate and checks positions, fills, volume and PnL
+  for consistency. Sparse state records cannot establish a PnL curve or
+  maximum drawdown.
+- Rankings, deltas and bars require the same phase, instruments, exact time window, a
+  known common quote and matching declared replay conditions. These include
+  fees, gas, simulator settings, data source, initial positions and any
+  declared dataset, revision and training cutoff. The check cannot verify recording contents
+  or determine whether the experiment is statistically meaningful.
+- The picker reads up to 256 cases and 8 MiB of relevant JSON. Monte saves
+  the selected metrics, names, notes, time window and spec hash in local
+  browser storage for this origin. It skips strategy files and CSVs. No files
+  are uploaded. Reimporting the same experiment refreshes the title
+  and notes in place. **Remove** deletes the local copy. Links require the
+  same import on the receiving device. Older imports without validation
+  metadata require reimporting from the original folder.
+- The library loads ten runs at a time plus linked comparisons. Opening a
+  case reads just its run. When local storage is unavailable, the page warns
+  that imports will last only until reload.
+- Switch between **Imported** and **Backend** to change sources. Switching
+  clears the comparison. Importing results never starts or deploys a strategy.
+
+An optional `research.json` beside the spec or at the selected folder root
+adds context from a researcher or agent. All fields are optional strings.
+Keep the title within 120 characters and each note within 4,000. Monte shows
+the notes as unverified text and reads metrics only from the simulator summary.
+The spec hash identifies the exact spec file. Keep the strategy files and
+recorded data separately to reproduce the experiment.
+
+Use `phase` values `training`, `validation`, `out_of_sample` or `unspecified`
+(default). A batch can name a case in `baseline`. Supply `training_end_ns`
+as a decimal string for the exclusive training cutoff. Monte rejects training
+past the cutoff and evaluation starting before it. Phase labels come from
+the author. Without a cutoff, overlap cannot be checked. A different
+`recorded_at` timestamp (ISO 8601 with timezone, millisecond precision)
+preserves repeated trials with identical results.
+
+```json
+{
+  "title": "Quote width sweep",
+  "hypothesis": "Wider quotes may reduce adverse selection.",
+  "phase": "training",
+  "findings": "Compare fill counts and net PnL across widths.",
+  "limitations": "Short replay window. No out-of-sample validation.",
+  "dataset": "Recorded test window",
+  "revision": "Source revision used for the replay",
+  "parameters": "Only the quote width varies."
+}
+```
+
+### Export a research review
+
+Pass the optional `research` argument to `StrategySimulation.run`,
+`StrategySimulationBatch.run`, or the remote client's `run_simulation`
+or `run_simulation_batch`. For example, given an existing batch with a case
+named `control` and a known training cutoff, use the following.
+
+```python
+from pathlib import Path
+from monte.simulation_research import SimulationResearch
+
+review = SimulationResearch(
+    directory=Path("reviews/width-01"),
+    title="Quote width sweep",
+    hypothesis="Wider quotes may reduce adverse selection.",
+    phase="validation",
+    training_end_ns=training_end_ns,
+    baseline="control",
+    parameters="Only the quote width varies.",
+)
+result = batch.run(repo_root, research=review)
+```
+
+Choose a new local directory separate from the simulation outputs. After a
+successful run the runner writes `simulation.json` with the replay settings,
+`summary.json` with the returned metrics and `research.json` with the supplied
+context, recording time and SHA-256 digests of the two files. Import this
+directory. A digest mismatch rejects the import. The digests detect file
+mix-ups and do not authenticate the author. The review spec omits strategy
+files and output paths and cannot rerun the experiment. Keep the originals.
+Include only shareable names and notes. Add findings after reviewing the
+results. The exporter never generates conclusions. Omitting `research`
+leaves the runner's output unchanged.
 
 ## Run
 
@@ -696,6 +815,12 @@ The mock repeats the backend's JSON shapes by hand. When `crates/live_viewer`
 changes what it sends, update the mock and `src/lib/types.ts` too.
 
 ## Test
+
+For the browser integration check, open `/tests/simulationLibrary.html` on
+the development server. The page supplies synthetic files to the folder
+input, reloads once, and checks repeat imports, paging, direct links and
+removal in an isolated IndexedDB database. The native folder dialog still
+needs a manual check.
 
 ```sh
 npm test            # unit tests: alert rules, formatting, markets, price grid, market history, preferences, search, api replies

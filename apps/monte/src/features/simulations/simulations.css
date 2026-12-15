@@ -27,7 +27,7 @@
 }
 
 .sims__case { display: flex; flex-direction: column; gap: var(--space-0-5); min-width: 0; }
-.sims__name { width: fit-content; color: inherit; font-weight: var(--weight-medium); text-decoration: none; }
+.sims__name { width: fit-content; max-width: 32ch; white-space: normal; overflow-wrap: anywhere; color: inherit; font-weight: var(--weight-medium); text-decoration: none; }
 @media (hover: hover) { .sims__name:hover { text-decoration: underline; text-underline-offset: 3px; } }
 .sims__name:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); border-radius: var(--radius-2xs); }
 .sims__case .muted { font-size: var(--text-xs); }
@@ -73,23 +73,65 @@
 .sims__dock-bar--hint { padding-right: var(--space-5); color: var(--color-text-muted); }
 .sims__dock-bar--hint .ds-icon { color: var(--color-accent); }
 .sims__dock-swatches { display: inline-flex; gap: var(--space-1); }
+@container main (max-width: 520px) {
+  .sims__dock-swatches { display: none; }
+  .sims__dock-bar { gap: var(--space-1); font-size: var(--text-sm); }
+  .sims__compare .ds-card__actions { margin-left: 0; min-width: 0; }
+  .sims__compare .ds-menu__trigger-label { font-size: var(--text-sm); }
+}
 
 /* ---- The comparison: PnL across the top, the figures beneath ---- */
 .sims__compare:focus { outline: none; }
 .sims__compare:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
 .sims__compare-body { display: flex; flex-direction: column; gap: var(--space-5); padding: 0 var(--space-5) var(--space-5); }
 .sims__compare-chart { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
-.sims__compare-head { display: inline-flex; align-items: center; gap: var(--space-1-5); }
+.sims__label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.sims__compare-head { max-width: 100%; display: inline-flex; align-items: center; gap: var(--space-1-5); }
 /* A case whose results did not come: said under the legend, with the way to ask again. */
 .sims__failed { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin: 0; color: var(--color-text-muted); font-size: var(--text-sm); }
 
-/* Table: every case gets the same width, so the figures line up and nothing scrolls. */
-.sims__figures-table table { table-layout: fixed; width: 100%; }
-.sims__figures-table th[data-col="metric"] { width: 30%; }
+/* Keep the metric in view when several cases need horizontal space. */
+.sims__figures-table table { width: 100%; }
+.sims__figures-table [data-col="metric"] { position: sticky; left: 0; background: var(--color-surface); z-index: 1; }
+.sims__figures-table th[data-col="metric"] { z-index: 2; }
+.sims__figures-table th:not([data-col="metric"]) { min-width: 10rem; }
+.sims__figures-table .sims__label { max-width: 22ch; }
+.sims__figures-table .ds-table--dense td { height: 58px; }
+.sims__delta { display: block; color: var(--color-text-muted); font-size: var(--text-xs); line-height: 1.5; }
+.sims__explain, .sims__hypothesis { color: var(--color-text-muted); margin: 0 0 var(--space-3); font-size: var(--text-sm); overflow-wrap: anywhere; }
+.sims__hypothesis { padding: 0 var(--space-6); white-space: pre-wrap; }
+.sims__baseline-name { display: block; max-width: min(22ch, 36vw); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.sims__compare .ds-popover { max-width: min(86vw, 22rem); }
+.sims__compare .ds-menu__item .sims__baseline-name { white-space: normal; overflow-wrap: anywhere; }
+.sims__phase { display: inline-flex; gap: var(--space-2); align-items: center; overflow-wrap: anywhere; }
+.sims__history-nav { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+.sims__question { font-size: var(--text-md); font-weight: var(--weight-medium); overflow-wrap: anywhere; }
+.sims__history-nav h2 { margin: 0; flex: 1 1 18rem; }
+.sims__group {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  display: flex;
+  width: 100%;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  align-items: center;
+  padding: var(--space-4) var(--space-6);
+  text-align: left;
+  border-top: 1px solid var(--color-divider);
+  transition: background var(--duration-fast);
+}
+.sims__group:last-child { border-radius: 0 0 var(--radius-lg) var(--radius-lg); }
+.sims__group:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset-inset); }
+@media (hover: hover) { .sims__group:hover { background: var(--color-surface-hover); } }
+.sims__group-copy { flex: 1 1 18rem; min-width: 0; display: grid; gap: var(--space-1); }
+.sims__group-copy .muted { font-size: var(--text-sm); }
+.sims__group > .ds-icon { margin-left: auto; color: var(--color-text-subtle); }
 .sims__figures-table td { font-variant-numeric: tabular-nums; }
 
 /* Bars: a tile per figure, a bar per case, sized against the largest. */
-.sims__bars { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: var(--space-3); }
+.sims__bars { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: var(--space-3); }
 .sims__bar-tile { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3) var(--space-4) var(--space-4); border-radius: var(--radius-sm); background: var(--color-surface-sunken); }
 .sims__bar-title { margin: 0 0 var(--space-1); font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--color-text-muted); }
 .sims__bar { display: grid; grid-template-columns: minmax(64px, 0.8fr) minmax(0, 1.4fr) auto; align-items: center; gap: var(--space-2); font-size: var(--text-sm); }
@@ -116,7 +158,7 @@
 .sims__bar--signed.sims__bar--neg .sims__bar-fill { left: auto; right: 50%; }
 /* The fourth colour is the closest to another: hatched as well, as its line is dashed. */
 .sims__bar--hatched .sims__bar-fill { background: repeating-linear-gradient(135deg, var(--bar) 0 3px, color-mix(in srgb, var(--bar) 45%, transparent) 3px 5px); }
-.sims__bar-value { min-width: 72px; text-align: right; font-variant-numeric: tabular-nums; }
+.sims__bar-value { min-width: 72px; max-width: 18ch; overflow-wrap: anywhere; text-align: right; font-variant-numeric: tabular-nums; }
 
 /* ---- One case ---- */
 .sim__badge { margin-left: var(--space-2); vertical-align: middle; }
@@ -175,3 +217,10 @@
 .sim-days__day--partial .sim-days__bar--neg { --bar-ink: var(--color-neg); }
 .sim-days__day--partial .sim-days__bar--zero { --bar-ink: var(--color-text-subtle); }
 .sim-days__label { text-align: center; color: var(--color-text-subtle); font-size: var(--text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.sims__title, .page--simulation h1, .page--simulation a { overflow-wrap: anywhere; }
+.sim__notes { display: grid; gap: var(--space-3); margin: 0; }
+.sim__notes > div { display: grid; grid-template-columns: min(32%, 10rem) minmax(0, 1fr); gap: var(--space-2); }
+.sim__notes dt { color: var(--color-text-muted); }
+.sim__notes dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+.sim__notes code { font: var(--text-sm) var(--font-mono); }

@@ -19,6 +19,7 @@ from monte.signal_sampling.historical_research import (
     _run_checked,
     partitions_for_range,
 )
+from monte.simulation_research import SimulationResearch
 from monte.signals import Midpoint
 from monte.strategy import (
     Quoter,
@@ -515,7 +516,12 @@ class HistoricalResearchTests(unittest.TestCase):
             for name in ("actions.csv", "responses.csv"):
                 (root / name).write_text("stale\n", encoding="utf-8")
             with contextlib.redirect_stdout(stdout):
-                result = client.run_simulation(simulation, runner=fake_runner)
+                review = SimulationResearch(root / "review", "Test export", "Remote replay")
+                result = client.run_simulation(simulation, runner=fake_runner, research=review)
+
+            self.assertEqual(json.loads((review.directory / "summary.json").read_text()), result.summary)
+            self.assertTrue((review.directory / "research.json").is_file())
+            self.assertNotIn("strategy_path", (review.directory / "simulation.json").read_text())
 
             self.assertEqual(
                 result.summary["instr_stats"]["KURU1.MONUSDC"]["num_submit_attempts"],
@@ -755,7 +761,12 @@ class HistoricalResearchTests(unittest.TestCase):
                 (root / "edge_2" / name).write_text("stale\n", encoding="utf-8")
             stdout = io.StringIO()
             with contextlib.redirect_stdout(stdout):
-                result = client.run_simulation_batch(batch, runner=fake_runner)
+                review = SimulationResearch(root / "review", "Test export", "Remote replay", baseline="edge_1")
+                result = client.run_simulation_batch(batch, runner=fake_runner, research=review)
+
+            self.assertEqual(json.loads((review.directory / "summary.json").read_text()), result.summary)
+            self.assertTrue((review.directory / "research.json").is_file())
+            self.assertNotIn("strategy_path", (review.directory / "simulation.json").read_text())
 
             self.assertEqual(result.summary, summary)
             self.assertEqual(

@@ -11,14 +11,18 @@ import {
 import * as f from "../../lib/format.ts";
 import { parseMarket, quoteOf, venueName } from "../../lib/market.ts";
 import {
-  COMPARE_LIMIT, caseFigures, dailyPnl, fillsBetween, pnlParts, positionPath, quoted, reasonLabel, setSimTab, tabsFor, useSimView, windowAround, type SimTab,
+  COMPARE_LIMIT, caseAmount, caseFigures, dailyPnl, fillsBetween, isImported, pnlParts, positionPath, quoted, reasonLabel, setSimTab, tabsFor, useSimView, windowAround, type SimTab,
 } from "../../lib/simulations.ts";
 import { dayLabel, dayTimeLabel } from "../../lib/timeTicks.ts";
-import type { SimulationDetail, SimulationFill } from "../../lib/types.ts";
+import type { SimulationCase, SimulationDetail, SimulationFill } from "../../lib/types.ts";
 import { navigate, routeHref } from "../../app/router.ts";
 import { MarketName } from "../assets/MarketIdentity.tsx";
 import { loadDetail, reloadList, useSimulation, useSimulationList } from "./data.ts";
 import { toggleOrSay, windowLabel } from "./SimulationsPage.tsx";
+import { ImportedResults, baseQuantity } from "./ImportedResults.tsx";
+import { PhaseTag } from "./ResearchHistory.tsx";
+import { useImportedRun } from "./library.ts";
+import type { ImportedRun } from "./importResults.ts";
 import "./simulations.css";
 
 const MS_PER_NS = 1e-6;
@@ -39,28 +43,29 @@ const moneyOf = (sim: SimulationDetail) => {
   return (v: number | null) => quoted(v, quote);
 };
 
-function Figures({ sim }: { sim: SimulationDetail }) {
+function Figures({ sim }: { sim: SimulationCase & { fills?: SimulationFill[] } }) {
+  const local = isImported(sim.id);
   const fig = caseFigures(sim);
   const stats = Object.values(sim.summary.instr_stats ?? {});
   const submits = stats.reduce((sum, s) => sum + (Number(s.num_submit_attempts) || 0), 0);
   const rejects = stats.reduce((sum, s) => sum + (Number(s.num_submit_rejects) || 0), 0);
-  const markouts = sim.fills.map(fill => fill.markout_16s).filter((v): v is number => v != null && Number.isFinite(v));
+  const markouts = (sim.fills ?? []).map(fill => fill.markout_16s).filter((v): v is number => v != null && Number.isFinite(v));
   const meanMarkout = markouts.length ? markouts.reduce((a, b) => a + b, 0) / markouts.length : null;
   return (
     <Card className="sim__figures">
       <StatGroup label="Case figures" min={150}>
         <Stat
           label="PnL"
-          info="Net of fees, marked to the fair value at the end of the run"
-          value={quoted(fig.pnl, fig.quote)}
+          info={local ? "PnL at the end of the simulation" : "Net of fees, marked to the fair value at the end of the run"}
+          value={caseAmount(fig.pnl, fig.quote, local)}
           tone={f.tone(fig.pnl)}
-          sub={fig.gas != null ? `${quoted(fig.net, fig.quote)} after ${f.fixed(fig.gas, 2)} gas` : undefined}
+          sub={fig.gas != null ? `${caseAmount(fig.net, fig.quote, local)} after ${local ? baseQuantity(fig.gas) : f.fixed(fig.gas, 2)} gas` : undefined}
         />
-        <Stat label="Max drawdown" info="The deepest fall from the high water mark" value={fig.maxDrawdown == null ? "—" : `${f.fixed(fig.maxDrawdown, 2)}${fig.quote ? ` ${fig.quote}` : ""}`} sub={fig.pnl != null && fig.maxDrawdown ? `${f.fixed(fig.pnl / fig.maxDrawdown, 2)} PnL per drawdown` : undefined} />
-        <Stat label="Fills" value={fig.fills.toLocaleString("en-US")} sub={`${f.money(fig.volume, fig.quote)} filled`} />
+        {!local && <Stat label="Max drawdown" info="The deepest fall from the high water mark" value={fig.maxDrawdown == null ? "—" : `${f.fixed(fig.maxDrawdown, 2)}${fig.quote ? ` ${fig.quote}` : ""}`} sub={fig.pnl != null && fig.maxDrawdown ? `${f.fixed(fig.pnl / fig.maxDrawdown, 2)} PnL per drawdown` : undefined} />}
+        <Stat label="Fills" value={fig.fills.toLocaleString("en-US")} sub={local ? undefined : `${f.money(fig.volume, fig.quote)} filled`} />
         <Stat label="Passive" info="Share of the volume that rested on the book rather than crossed the spread" value={f.percent(fig.passiveShare, 0)} sub={meanMarkout != null ? `Markout 16s ${f.signed(meanMarkout, 3)} a fill` : undefined} />
         <Stat label="Rejects" info="Share of submits the venue refused" value={f.percent(fig.rejectRate, 1)} tone={fig.rejectRate != null && fig.rejectRate > 0.01 ? "warning" : ""} sub={`${rejects.toLocaleString("en-US")} of ${submits.toLocaleString("en-US")} submits`} />
-        <Stat label="Max position" info="The furthest from flat the case went, either side" value={f.compact(fig.maxExposure)} sub={stats.length === 1 ? `Ended at ${f.compact(stats[0].ending_position)}` : undefined} />
+        <Stat label="Max position" info="The furthest from flat the case went, either side" value={local ? baseQuantity(fig.maxExposure) : f.compact(fig.maxExposure)} sub={stats.length === 1 ? `Ended at ${local ? baseQuantity(stats[0].ending_position) : f.compact(stats[0].ending_position)}` : undefined} />
       </StatGroup>
     </Card>
   );
@@ -453,44 +458,25 @@ function LiveTab({ sim }: { sim: SimulationDetail }) {
   );
 }
 
-export function SimulationPage({ id }: { id: string }) {
-  const entry = useSimulation(id);
-  const list = useSimulationList();
-  const { tab, compare } = useSimView();
-  const toast = useToast();
-  const panelBox = useAutoHeight();
-  useEffect(() => {
-    loadDetail(id);
-    if (list.status !== "ready") void reloadList();
-  }, [id]);
+const back = <Button variant="ghost" icon="chevronLeft" onClick={() => navigate({ page: "simulations" })}>All simulations</Button>;
 
-  const back = <Button variant="ghost" icon="chevronLeft" onClick={() => navigate({ page: "simulations" })}>All simulations</Button>;
-  if (entry.status !== "ready") {
-    return (
-      <div className="page">
-        <PageHeader compact title={id.split("--").pop() ?? id} subtitle={<Tag outline>Simulation</Tag>} actions={back} />
-        {entry.status === "loading"
-          ? <EmptyState icon="flask" title="Reading the case…" />
-          : <EmptyState icon="alert" title="Could not read this case" action={<Button onClick={() => loadDetail(id, true)}>Try again</Button>}>{entry.status === "error" ? entry.message : "This backend serves no simulations."}</EmptyState>}
-      </div>
-    );
-  }
-  const sim = entry.data;
-  const tabs = tabsFor(sim);
-  const current = tabs.includes(tab) ? tab : "performance";
-  const items: TabItem<SimTab>[] = tabs.map(value => ({ value, label: TAB_LABEL[value] }));
+function CaseHeader({ sim, run }: { sim: SimulationCase; run?: ImportedRun }) {
+  const { compare } = useSimView();
+  const toast = useToast();
   const compared = compare.includes(sim.id);
   // Full, the button stays focusable (aria-disabled): its tip is reachable, and a press says why.
-  const full = !compared && compare.length >= COMPARE_LIMIT;
+  const full = !compared && isImported(compare[0]) === Boolean(run) && compare.length >= COMPARE_LIMIT;
   return (
-    <div className="page page--simulation">
+    <>
       <PageHeader
         compact
-        title={<>{sim.name}<Tag outline className="sim__badge">Simulation</Tag></>}
+        title={<>{sim.name}<Tag outline className="sim__badge">{run ? "Imported · Not live" : "Simulation"}</Tag></>}
         subtitle={
           <>
-            <a href={routeHref({ page: "simulations" })}>{sim.run_id}</a>
-            <span>{windowLabel(sim.start_ns, sim.end_ns)}</span>
+            {run && <PhaseTag phase={run.study?.phase} />}
+            {run && <code className="sims__spec" title="Import ID">{run.id.slice(-6)}</code>}
+            {run?.title !== sim.name && <a href={routeHref({ page: "simulations" })}>{run?.title ?? sim.run_id}</a>}
+            <span>{windowLabel(sim.start_ns, sim.end_ns, run ? sim.replay : undefined)}</span>
             {sim.instruments.map(instrument => <MarketName key={instrument} instrument={instrument} size="sm" />)}
             {sim.strategy ? <span>Simulates {sim.strategy}</span> : null}
           </>
@@ -509,6 +495,57 @@ export function SimulationPage({ id }: { id: string }) {
         }
       />
       <Figures sim={sim} />
+    </>
+  );
+}
+
+export function SimulationPage({ id }: { id: string }) {
+  return isImported(id) ? <LocalPage id={id} /> : <BackendPage id={id} />;
+}
+
+function LocalPage({ id }: { id: string }) {
+  const entry = useImportedRun(id);
+  const run = entry?.run;
+  const sim = run?.cases.find(item => item.id === id);
+  return (
+    <div className="page page--simulation">
+      {run && sim?.replay ? <>
+        <CaseHeader sim={sim} run={run} />
+        <ImportedResults sim={sim} run={run} />
+      </> : <EmptyState icon="flask" title={entry?.failed ? "Could not read local storage" : entry ? "This case is unavailable on this device" : "Reading imported results…"} action={back}>
+        {entry && !entry.failed && "Import the original run folder from All simulations."}
+      </EmptyState>}
+    </div>
+  );
+}
+
+function BackendPage({ id }: { id: string }) {
+  const entry = useSimulation(id);
+  const list = useSimulationList();
+  const { tab } = useSimView();
+  const panelBox = useAutoHeight();
+  useEffect(() => {
+    loadDetail(id);
+    if (list.status !== "ready") void reloadList();
+  }, [id]);
+
+  if (entry.status !== "ready") {
+    return (
+      <div className="page">
+        <PageHeader compact title={id.split("--").pop() ?? id} subtitle={<Tag outline>Simulation</Tag>} actions={back} />
+        {entry.status === "loading"
+          ? <EmptyState icon="flask" title="Reading the case…" />
+          : <EmptyState icon="alert" title="Could not read this case" action={<Button onClick={() => loadDetail(id, true)}>Try again</Button>}>{entry.status === "error" ? entry.message : "This backend serves no simulations."}</EmptyState>}
+      </div>
+    );
+  }
+  const sim = entry.data;
+  const tabs = tabsFor(sim);
+  const current = tabs.includes(tab) ? tab : "performance";
+  const items: TabItem<SimTab>[] = tabs.map(value => ({ value, label: TAB_LABEL[value] }));
+  return (
+    <div className="page page--simulation">
+      <CaseHeader sim={sim} />
       <section className="strategy__sections" aria-label="Simulation sections">
         <div className="strategy__tabs-bar">
           <Tabs label="Simulation sections" items={items} value={current} onChange={value => { holdHeight(panelBox.current); setSimTab(value); }} />

@@ -206,7 +206,7 @@ export type ControlRefusal = "read-only" | "token";
 export interface SimulationInstrumentStats {
   ending_position?: number;
   num_fills?: number;
-  /** Quote amount filled, all of it, passively and by crossing. */
+  /** Imported summaries count base units. The backend reports quote amounts. */
   volume?: number;
   pass_volume?: number;
   aggr_volume?: number;
@@ -239,6 +239,8 @@ export interface SimulationCase {
   start_ns: number;
   end_ns: number;
   summary: SimulationSummary;
+  /** Exact nanoseconds and a digest of the declared replay conditions for local comparisons. */
+  replay?: { start: string; end: string; conditions: string; phase?: string; baseline?: boolean };
   /** The deepest fall from the high water mark, from the states. */
   max_drawdown?: number;
   /** PnL at a few dozen even steps, for a trend line. */

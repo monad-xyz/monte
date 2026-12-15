@@ -9,7 +9,7 @@ import {
 } from "../lib/store.ts";
 import { openLinkedView } from "../lib/instrumentViews.ts";
 import { DEFAULT_PREFS } from "../lib/prefs.ts";
-import { COMPARE_VIEWS, SIM_TABS, setCompare, setCompareView, setSimTab, simView, useSimView } from "../lib/simulations.ts";
+import { COMPARE_VIEWS, SIM_TABS, isImported, setBaseline, setCompare, setCompareView, setSimTab, simView, useSimView } from "../lib/simulations.ts";
 import type { Severity } from "../lib/types.ts";
 import { hashParams, parseRoute, provideParams, replaceParams, routeHref, useHash, type Route } from "./router.ts";
 
@@ -43,10 +43,11 @@ function applyFromUrl(hash: string) {
   } else if (route.page === "simulations") {
     if (route.id) {
       const tab = pick(params.get("tab"), SIM_TABS);
-      if (tab) setSimTab(tab);
+      if (tab && !isImported(route.id)) setSimTab(tab);
     } else {
       // The cases to compare are part of the address, as the overview's filters are.
       setCompare((params.get("compare") ?? "").split(",").map(item => item.trim()).filter(Boolean));
+      setBaseline(params.get("baseline") ?? undefined);
       setCompareView(pick(params.get("figures"), COMPARE_VIEWS) ?? "table");
     }
   } else if (route.page === "markets") {
@@ -85,9 +86,12 @@ function currentParams(hash: string): URLSearchParams {
   } else if (route.page === "strategy") {
     params.set("tab", state.prefs.strategyTab);
   } else if (route.page === "simulations") {
-    if (route.id) params.set("tab", simView().tab);
-    else if (simView().compare.length) {
+    if (route.id) {
+      if (!isImported(route.id)) params.set("tab", simView().tab);
+    } else if (simView().compare.length) {
       params.set("compare", simView().compare.join(","));
+      const baseline = simView().baseline;
+      if (baseline) params.set("baseline", baseline);
       if (simView().compareView !== "table") params.set("figures", simView().compareView);
     }
   } else if (route.page === "markets") {

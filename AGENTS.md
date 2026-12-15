@@ -111,6 +111,12 @@
 
 ## Research Runs
 
+- For strategy simulation results intended for review in monte, pass
+  `research=SimulationResearch(...)` to the Python runner as shown in
+  [Export a research review](apps/monte/README.md#export-a-research-review).
+  Use a fresh local directory per run and the same hypothesis across trials.
+  Record the actual phase, cutoff and baseline when known. Leave unknowns
+  unspecified and keep sensitive information out of names and notes.
 - Run signal sampling and strategy simulations over real market data with
   `MONTE_CARGO_PROFILE=release`, so the Python wrappers build and run
   release binaries: identical output, 5-7x faster.
