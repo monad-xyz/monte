@@ -593,6 +593,10 @@ impl LevelBook {
                 }
             }
         }
+        if !self.refresh_raw_touch_crosses() {
+            self.debug_check_bounds();
+            return;
+        }
         let evidence = changes
             .iter()
             .filter(|change| {
@@ -867,8 +871,47 @@ impl LevelBook {
             .last()
     }
 
+    #[inline]
+    fn touch_may_cross(&self) -> bool {
+        matches!(
+            (self.best_bid_bound, self.best_ask_bound),
+            (Some(bid), Some(ask)) if bid >= ask
+        )
+    }
+
+    /// Whether raw `quantities` currently has a bid at or above an ask,
+    /// tightening stale `best_bid_bound` / `best_ask_bound` only when the
+    /// cached bounds overlap.
+    fn refresh_raw_touch_crosses(&mut self) -> bool {
+        if !self.touch_may_cross() {
+            return false;
+        }
+        let best_bid = self
+            .quantities
+            .range(LevelKey::range(
+                Side::Buy,
+                (Bound::Unbounded, Bound::Unbounded),
+            ))
+            .next_back()
+            .map(|(key, _)| key.price());
+        let best_ask = self
+            .quantities
+            .range(LevelKey::range(
+                Side::Sell,
+                (Bound::Unbounded, Bound::Unbounded),
+            ))
+            .next()
+            .map(|(key, _)| key.price());
+        self.best_bid_bound = best_bid;
+        self.best_ask_bound = best_ask;
+        self.touch_may_cross()
+    }
+
     /// Whether the venue's own best bid is at or above its best ask.
     pub(super) fn crosses_itself(&self) -> bool {
+        if !self.touch_may_cross() {
+            return false;
+        }
         let best_bid = self
             .quantities
             .range(LevelKey::range(

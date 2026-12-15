@@ -1143,3 +1143,180 @@ fn numbers_keep_fifteen_significant_digits_without_arithmetic_noise() {
         );
     }
 }
+
+#[test]
+fn volume_lookahead_handles_multiple_thresholds_non_positive_qty_and_rebasing() {
+    let json = r#"{
+          "samplers": [
+            {
+              "id": "TradeSampler:any",
+              "type": "TradeSampler",
+              "instrument": "KURU1.MONUSDC"
+            }
+          ],
+          "signals": [
+            {
+              "id": "TradeAttrImpulse:price",
+              "type": "TradeAttrImpulse",
+              "instrument": "KURU1.MONUSDC",
+              "attr": "price"
+            }
+          ],
+          "lookaheads": [
+            {
+              "id": "VolumeLookahead:small",
+              "type": "VolumeLookahead",
+              "signal": "TradeAttrImpulse:price",
+              "instrument": "KURU1.MONUSDC",
+              "volume": 1.0
+            },
+            {
+              "id": "VolumeLookahead:large",
+              "type": "VolumeLookahead",
+              "signal": "TradeAttrImpulse:price",
+              "instrument": "KURU1.MONUSDC",
+              "volume": 10000000.0
+            }
+          ],
+          "output_signals": ["TradeAttrImpulse:price"],
+          "feeds": [{ "instrument": "KURU1.MONUSDC" }],
+          "start_ts": 0,
+          "end_ts": 10000,
+          "output_format": "csv"
+        }"#;
+    let config = SignalSamplingConfig::from_json(json).unwrap();
+    let mut market_data = MarketDataEngine::from_signal_configs(
+        &config.signals,
+        BTreeSet::from([InstrumentId::from("KURU1.MONUSDC")]),
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+    let mut signal_sampling = SignalSamplingProcess::new(&config, 0, 10000).unwrap();
+
+    // Row 0 at ts=100 opens both VolumeLookahead:small (1.0) and VolumeLookahead:large (1e7).
+    // Trade at ts=200 (size=5e6) fulfills VolumeLookahead:small (1.0) with price=20.0 and triggers
+    // rebasing because cumulative_volume (5e6) >= min_threshold (1.0) * 1e6 while
+    // VolumeLookahead:large is still pending (remaining 5e6).
+    // Non-positive / NaN sizes at ts=250 must be ignored.
+    // Trade at ts=300 (size=0.5) must NOT prematurely fulfill ts=200's VolumeLookahead:small (1.0).
+    // Trade at ts=400 (size=0.5) fulfills ts=200's VolumeLookahead:small with price=40.0.
+    // Trade at ts=500 (size=5e6) fulfills row 0's VolumeLookahead:large (remaining 5e6 -> 5e6 + 1.0 >= 5e6).
+    let trades = [
+        (100, 10.0, 1.0),
+        (200, 20.0, 5_000_000.0),
+        (250, 25.0, 0.0),
+        (260, 26.0, -5.0),
+        (270, 27.0, f64::NAN),
+        (300, 30.0, 0.5),
+        (400, 40.0, 0.5),
+        (500, 50.0, 5_000_000.0),
+    ];
+    for (ts, price, size) in trades {
+        apply_packet_to_sampling(
+            MarketDataPacket::new(vec![MarketDataUpdate::trade_update(
+                "KURU1.MONUSDC",
+                TradeUpdate::new(ts, Side::Buy, price, size),
+            )]),
+            &mut market_data,
+            &mut signal_sampling,
+        );
+        finish_packet_sampling(ts, &mut market_data, &mut signal_sampling);
+    }
+
+    let csv = signal_sampling.to_csv();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(
+        lines[0],
+        "timestamp,TradeSampler:any,trade_price,VolumeLookahead:small,VolumeLookahead:large"
+    );
+    // Row 0 (ts=100): VolumeLookahead:small fulfilled at ts=200 (price=20), VolumeLookahead:large at ts=500 (price=50).
+    assert_eq!(lines[1], "100,1,10,20,50");
+    // Row 1 (ts=200): VolumeLookahead:small fulfilled at ts=400 (price=40, NOT prematurely at ts=300).
+    assert_eq!(lines[2], "200,1,20,40,");
+}
+
+#[test]
+fn signal_lookahead_min_heap_handles_out_of_order_and_equal_targets_with_streaming() {
+    let json = r#"{
+          "samplers": [
+            {
+              "id": "TradeSampler:any",
+              "type": "TradeSampler",
+              "instrument": "KURU1.MONUSDC"
+            }
+          ],
+          "signals": [
+            {
+              "id": "TradeAttrImpulse:price",
+              "type": "TradeAttrImpulse",
+              "instrument": "KURU1.MONUSDC",
+              "attr": "price"
+            },
+            {
+              "id": "TradeAttrImpulse:qty",
+              "type": "TradeAttrImpulse",
+              "instrument": "KURU1.MONUSDC",
+              "attr": "quantity"
+            }
+          ],
+          "lookaheads": [
+            {
+              "id": "SignalLookahead:sig_la",
+              "type": "SignalLookahead",
+              "observation_signal": "TradeAttrImpulse:price",
+              "clock_signal": "TradeAttrImpulse:price",
+              "threshold_signal": "TradeAttrImpulse:qty"
+            }
+          ],
+          "output_signals": ["TradeAttrImpulse:price"],
+          "feeds": [{ "instrument": "KURU1.MONUSDC" }],
+          "start_ts": 0,
+          "end_ts": 10000,
+          "output_format": "csv"
+        }"#;
+    let config = SignalSamplingConfig::from_json(json).unwrap();
+    let mut market_data = MarketDataEngine::from_signal_configs(
+        &config.signals,
+        BTreeSet::from([InstrumentId::from("KURU1.MONUSDC")]),
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+    let mut signal_sampling = SignalSamplingProcess::new(&config, 0, 10000).unwrap();
+
+    // Row 0 (ts=100): price=10.0, qty=10.0 -> target=20.0.
+    // Row 1 (ts=200): price=12.0, qty=3.0  -> target=15.0 (earlier target than Row 0).
+    // Row 2 (ts=300): price=15.0, qty=5.0  -> fulfills Row 1 (15 >= 15), opens target=20.0 (ties Row 0).
+    // Row 3 (ts=400): price=14.0, qty=10.0 -> non-monotonic dip, fulfills nothing, opens target=24.0.
+    // Row 4 (ts=500): price=21.0, qty=1.0  -> fulfills both Row 0 and Row 2 (21 >= 20), opens target=22.0.
+    for (ts, price, qty) in [
+        (100, 10.0, 10.0),
+        (200, 12.0, 3.0),
+        (300, 15.0, 5.0),
+        (400, 14.0, 10.0),
+        (500, 21.0, 1.0),
+    ] {
+        apply_packet_to_sampling(
+            MarketDataPacket::new(vec![MarketDataUpdate::trade_update(
+                "KURU1.MONUSDC",
+                TradeUpdate::new(ts, Side::Buy, price, qty),
+            )]),
+            &mut market_data,
+            &mut signal_sampling,
+        );
+        finish_packet_sampling(ts, &mut market_data, &mut signal_sampling);
+    }
+
+    // Stream with finished=false: Rows 0, 1, 2 are fulfilled and must flush; Row 3 (target=24) blocks Row 3 & 4.
+    let mut streamed = Vec::new();
+    signal_sampling.write_ready_csv(&mut streamed, false).unwrap();
+    let streamed_str = String::from_utf8(streamed).unwrap();
+    assert_eq!(
+        streamed_str,
+        concat!(
+            "timestamp,TradeSampler:any,trade_price,SignalLookahead:sig_la\n",
+            "100,1,10,21\n",
+            "200,1,12,15\n",
+            "300,1,15,21\n",
+        )
+    );
+}

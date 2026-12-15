@@ -181,8 +181,9 @@ struct ArchivedChange {
     size: f64,
 }
 
+/// The Tardis Avro payload union, read by branch index in declaration order:
+/// 0 = Snapshot, 1 = L2Update, 2 = Trade, 3 = Bbo.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(untagged)]
 enum ArchivedPayload {
     Snapshot {
         bids: Vec<ArchivedLevel>,
@@ -192,9 +193,6 @@ enum ArchivedPayload {
         changes: Vec<ArchivedChange>,
     },
     Trade {
-        #[serde(rename = "tradeId", default)]
-        #[allow(dead_code)]
-        trade_id: Option<String>,
         side: ArchivedSide,
         price: f64,
         size: f64,
@@ -330,9 +328,7 @@ impl TardisBookState {
                 let deltas = self.apply_bbo(record.timestamp_ns, bid, ask);
                 deltas_replay_direct(timestamp, instrument, &deltas)
             }
-            ArchivedPayload::Trade {
-                side, price, size, ..
-            } => {
+            ArchivedPayload::Trade { side, price, size } => {
                 let Some(side) = side.to_side() else {
                     return Ok(Vec::new());
                 };

@@ -704,8 +704,14 @@ def build_fetch_partition_plan(
         relative_path = validate_relative_segment_path(str(segment["path"]))
         local_path = resolve_contained_path(market_data_root, relative_path)
         expected_hash = str(segment.get("sha256") or "")
-        if local_path.exists() and (not expected_hash or file_sha256(local_path) == expected_hash):
-            continue
+        expected_size = segment.get("byte_size")
+        if local_path.exists():
+            size_matches = (
+                not isinstance(expected_size, int)
+                or local_path.stat().st_size == expected_size
+            )
+            if size_matches and (not expected_hash or file_sha256(local_path) == expected_hash):
+                continue
         market_dir = segment_market_dir_relative(relative_path)
         sidecar_local_path = resolve_contained_path(
             market_data_root, f"{market_dir}/{LEGACY_MARKET_FILE}"

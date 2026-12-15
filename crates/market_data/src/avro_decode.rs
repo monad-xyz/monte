@@ -345,8 +345,7 @@ impl Header {
         match self.codec {
             Codec::Null => Ok((count, Some(raw))),
             Codec::Zstandard(_) => {
-                block.clear();
-                zstd::stream::copy_decode(raw, &mut *block)
+                decompress_zstd_block(raw, block)
                     .context("failed to decompress zstd Avro block")?;
                 Ok((count, None))
             }
@@ -358,6 +357,54 @@ impl Header {
             }
         }
     }
+}
+
+fn decompress_zstd_block(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    use std::cell::RefCell;
+    use zstd::stream::raw::{Decoder as ZstdDecoder, InBuffer, Operation, OutBuffer};
+
+    thread_local! {
+        static ZSTD_DECODER: RefCell<Option<ZstdDecoder<'static>>> = const { RefCell::new(None) };
+    }
+
+    out.clear();
+    if raw.is_empty() {
+        return Ok(());
+    }
+    ZSTD_DECODER.with(|cell| -> Result<()> {
+        let mut guard = cell.borrow_mut();
+        let decoder = match guard.as_mut() {
+            Some(dec) => {
+                dec.reinit()?;
+                dec
+            }
+            None => guard.insert(ZstdDecoder::new()?),
+        };
+        let mut in_buf = InBuffer::around(raw);
+        loop {
+            if out.capacity() - out.len() < 4096 {
+                out.reserve(64 * 1024);
+            }
+            let prev_in = in_buf.pos;
+            let prev_out = out.len();
+            let mut out_buf = OutBuffer::around_pos(&mut *out, prev_out);
+            let remaining_hint = decoder.run(&mut in_buf, &mut out_buf)?;
+            let made_progress = in_buf.pos > prev_in || out.len() > prev_out;
+            if remaining_hint == 0 {
+                if in_buf.pos >= raw.len() {
+                    return Ok(());
+                }
+                decoder.reinit()?;
+                continue;
+            }
+            if !made_progress {
+                if in_buf.pos >= raw.len() {
+                    anyhow::bail!("truncated zstd Avro block");
+                }
+                anyhow::bail!("zstd decoder made no progress");
+            }
+        }
+    })
 }
 
 /// A writer schema compiled to what decoding needs: named references resolved

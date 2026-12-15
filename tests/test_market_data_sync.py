@@ -9,6 +9,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from typing import Callable
 import unittest
+from unittest.mock import patch
 
 from monte.market_data.fetch_batch import segment_batches
 from monte.market_data.sync import (
@@ -708,6 +709,67 @@ class MarketDataSyncTests(unittest.TestCase):
                 partition="COINBASE/MONUSD/default/2026-06-20",
             )
             self.assertEqual(plan.actions, ())
+
+    def test_fetch_partition_plan_short_circuits_on_byte_size_mismatch(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            market_data_root = root / "market_data"
+            catalog_root = root / "catalog"
+            relative = "coinbase/events/MON-USD/2026/06/20/100_200.avro"
+            manifest = catalog_root / "COINBASE" / "MONUSD" / "default" / "2026-06-20" / "manifest.json"
+            self._write_file(market_data_root / "coinbase/events/MON-USD/legacy-market.json", b"{}")
+            self._write_file(market_data_root / relative, b"short")
+            self._write_manifest(
+                manifest,
+                [
+                    {
+                        "path": relative,
+                        "source_stream": "events",
+                        "start_ns": 100,
+                        "end_ns": 200,
+                        "closed": True,
+                        "byte_size": 10,
+                        "sha256": hashlib.sha256(b"ten-bytes!").hexdigest(),
+                    }
+                ],
+            )
+
+            with patch("monte.market_data.sync.file_sha256") as mock_sha256:
+                plan = build_fetch_partition_plan(
+                    market_data_root=market_data_root,
+                    catalog_root=catalog_root,
+                    store=ObjectStore.for_colo("hetzner:team-bucket", "fal"),
+                    partition="COINBASE/MONUSD/default/2026-06-20",
+                )
+            self.assertEqual([action.kind for action in plan.actions], ["download_segment"])
+            mock_sha256.assert_not_called()
+
+            # Missing byte_size still falls through to file_sha256.
+            self._write_manifest(
+                manifest,
+                [
+                    {
+                        "path": relative,
+                        "source_stream": "events",
+                        "start_ns": 100,
+                        "end_ns": 200,
+                        "closed": True,
+                        "sha256": hashlib.sha256(b"short").hexdigest(),
+                    }
+                ],
+            )
+            with patch(
+                "monte.market_data.sync.file_sha256",
+                return_value=hashlib.sha256(b"short").hexdigest(),
+            ) as mock_sha256:
+                plan = build_fetch_partition_plan(
+                    market_data_root=market_data_root,
+                    catalog_root=catalog_root,
+                    store=ObjectStore.for_colo("hetzner:team-bucket", "fal"),
+                    partition="COINBASE/MONUSD/default/2026-06-20",
+                )
+            self.assertEqual(plan.actions, ())
+            mock_sha256.assert_called_once()
 
     def test_fetch_partition_without_local_manifest_only_fetches_manifest(self) -> None:
         with TemporaryDirectory() as tmp:

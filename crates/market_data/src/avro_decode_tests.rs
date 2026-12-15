@@ -524,3 +524,41 @@ fn read_header_metadata_reads_key_and_rejects_incomplete_headers() {
     fs::write(&corrupt_val_len, &bytes).unwrap();
     assert!(read_header_metadata(&corrupt_val_len, "market_definition").is_err());
 }
+
+#[test]
+fn decompress_zstd_block_handles_edge_cases() {
+    let mut out = Vec::new();
+
+    // Empty input clears `out` and succeeds.
+    out.extend_from_slice(b"stale");
+    decompress_zstd_block(&[], &mut out).unwrap();
+    assert!(out.is_empty());
+
+    // Multi-frame (concatenated) zstd block.
+    let part1 = b"first zstd frame payload";
+    let part2 = b" - second zstd frame payload";
+    let mut multi_frame = zstd::bulk::compress(part1, 1).unwrap();
+    multi_frame.extend_from_slice(&zstd::bulk::compress(part2, 1).unwrap());
+    decompress_zstd_block(&multi_frame, &mut out).unwrap();
+    let mut expected_multi = Vec::new();
+    expected_multi.extend_from_slice(part1);
+    expected_multi.extend_from_slice(part2);
+    assert_eq!(out, expected_multi);
+
+    // Output larger than the 64 KiB reserve step spans multiple loop iterations.
+    let large_plain: Vec<u8> = (0..(200 * 1024)).map(|i| (i % 251) as u8).collect();
+    let large_compressed = zstd::bulk::compress(&large_plain, 1).unwrap();
+    decompress_zstd_block(&large_compressed, &mut out).unwrap();
+    assert_eq!(out, large_plain);
+
+    // Truncated zstd frame returns an error.
+    let valid_compressed = zstd::bulk::compress(b"hello world zstd recovery", 1).unwrap();
+    let truncated = &valid_compressed[..valid_compressed.len() - 1];
+    assert!(decompress_zstd_block(truncated, &mut out).is_err());
+
+    // Corrupt frame returns an error, and the thread-local decoder recovers cleanly
+    // for a subsequent valid block on the same thread.
+    assert!(decompress_zstd_block(b"not a valid zstd frame", &mut out).is_err());
+    decompress_zstd_block(&valid_compressed, &mut out).unwrap();
+    assert_eq!(out, b"hello world zstd recovery");
+}
