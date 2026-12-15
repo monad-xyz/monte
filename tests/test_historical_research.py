@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
+import threading
 import unittest
 
 from monte.signal_sampling import BookSampler, SignalSamplingSpec
@@ -507,6 +508,214 @@ class HistoricalResearchTests(unittest.TestCase):
                     ),
                 ],
             )
+
+    def test_remote_sampling_sharded_parallel_prefetches_once_runs_concurrently_and_preserves_order(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output_path = root / "samples.csv"
+            instrument = "COINBASE.MONUSD"
+            mid = Midpoint(instrument)
+            spec = SignalSamplingSpec(
+                name="coinbase_parallel",
+                signals=[mid],
+                output_signals=[mid],
+                samplers=[BookSampler(instrument, bbo_price_only=True)],
+                start_ts=10_000_000_000,
+                end_ts=20_000_000_000,
+            )
+            client = RemoteHistoricalResearchClient(
+                RemoteHistoricalResearchConfig(
+                    host="hetzner",
+                    user="monte",
+                    repo_path="/srv/monte",
+                    colo="fal",
+                    remote_output_root="/data/historical_outputs",
+                )
+            )
+            prefetch_cmds: list[str] = []
+            sampling_cmds: list[str] = []
+            lock = threading.Lock()
+            barrier = threading.Barrier(3, timeout=5.0)
+            barrier_hit = threading.Event()
+
+            def fake_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+                if argv[0] == "ssh":
+                    cmd = argv[-1]
+                    if "historical_research.py prefetch" in cmd:
+                        with lock:
+                            prefetch_cmds.append(cmd)
+                    elif "target/release/signal_sampling" in cmd:
+                        with lock:
+                            sampling_cmds.append(cmd)
+                        barrier.wait()
+                        barrier_hit.set()
+                elif argv[0] == "scp" and not str(argv[-1]).startswith("monte@"):
+                    shard_name = Path(argv[-1]).name
+                    rows_by_shard = {
+                        "shard-0000.csv": "timestamp,mid\n10000000000,10\n13000000000,13\n14000000000,14\n",
+                        "shard-0001.csv": "timestamp,mid\n14000000000,24\n17000000000,27\n18000000000,28\n",
+                        "shard-0002.csv": "timestamp,mid\n18000000000,38\n19000000000,39\n20000000000,40\n",
+                    }
+                    Path(argv[-1]).write_text(rows_by_shard[shard_name], encoding="utf-8")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                result = client.sample_signals_sharded(
+                    spec,
+                    output_path=output_path,
+                    shard_duration_seconds=4,
+                    lookahead_padding_seconds=1,
+                    init_lookback_seconds=2,
+                    prefetch=True,
+                    refresh_manifest=True,
+                    runner=fake_runner,
+                    max_workers=3,
+                )
+
+            self.assertEqual(result.returncode, 0)
+            self.assertTrue(barrier_hit.is_set())
+            self.assertEqual(len(prefetch_cmds), 1)
+            self.assertIn("--start 8000000000", prefetch_cmds[0])
+            self.assertIn("--end 20000000000", prefetch_cmds[0])
+            self.assertIn("--refresh-manifest", prefetch_cmds[0])
+            self.assertEqual(len(sampling_cmds), 3)
+            self.assertEqual(
+                output_path.read_text(encoding="utf-8"),
+                "timestamp,mid\n"
+                "10000000000,10\n"
+                "13000000000,13\n"
+                "14000000000,24\n"
+                "17000000000,27\n"
+                "18000000000,38\n"
+                "19000000000,39\n",
+            )
+
+            # prefetch=False skips upfront prefetch too.
+            prefetch_cmds.clear()
+            sampling_cmds.clear()
+            barrier.reset()
+            barrier_hit.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                client.sample_signals_sharded(
+                    spec,
+                    output_path=output_path,
+                    shard_duration_seconds=4,
+                    prefetch=False,
+                    runner=fake_runner,
+                    max_workers=3,
+                )
+            self.assertEqual(len(prefetch_cmds), 0)
+            self.assertTrue(barrier_hit.is_set())
+
+    def test_remote_sampling_sharded_parallel_cancels_queued_shards_on_error(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output_path = root / "samples.csv"
+            instrument = "COINBASE.MONUSD"
+            mid = Midpoint(instrument)
+            spec = SignalSamplingSpec(
+                name="coinbase_fail",
+                signals=[mid],
+                output_signals=[mid],
+                samplers=[BookSampler(instrument, bbo_price_only=True)],
+                start_ts=0,
+                end_ts=6_000_000_000,
+            )
+            client = RemoteHistoricalResearchClient(
+                RemoteHistoricalResearchConfig(
+                    host="hetzner",
+                    user="monte",
+                    repo_path="/srv/monte",
+                    colo="fal",
+                    remote_output_root="/data/historical_outputs",
+                )
+            )
+            started_shards: list[str] = []
+            lock = threading.Lock()
+            failed_event = threading.Event()
+            gate = threading.Event()
+
+            def fake_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+                if argv[0] == "ssh" and "target/release/signal_sampling" in argv[-1]:
+                    cmd = argv[-1]
+                    with lock:
+                        started_shards.append(cmd)
+                    if "shard_0001" in cmd:
+                        failed_event.set()
+                        raise subprocess.CalledProcessError(1, argv)
+                    if "shard_0000" in cmd:
+                        failed_event.wait(timeout=5.0)
+                    gate.wait(timeout=0.05)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    client.sample_signals_sharded(
+                        spec,
+                        output_path=output_path,
+                        shard_duration_seconds=1,
+                        prefetch=False,
+                        runner=fake_runner,
+                        max_workers=2,
+                    )
+
+            self.assertLess(len(started_shards), 6)
+            self.assertFalse(output_path.exists())
+
+    def test_remote_sampling_sharded_parallel_rejects_invalid_max_workers_and_cargo_run(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing_dir_output = root / "never_created" / "samples.csv"
+            spec = {
+                "name": "validation_test",
+                "start_ts": 1_000_000_000_000,
+                "end_ts": 1_003_000_000_000,
+                "feeds": [{"instrument": "COINBASE.MONUSD"}],
+                "samplers": [{"type": "TimeSampler", "interval_seconds": 1.0}],
+                "signals": [
+                    {"type": "Midpoint", "instrument": "COINBASE.MONUSD", "id": "mid"}
+                ],
+                "lookaheads": [],
+            }
+            client = RemoteHistoricalResearchClient(
+                RemoteHistoricalResearchConfig(host="hetzner", colo="fal")
+            )
+            for bad_workers in (0, -1, True, False, 2.5):
+                with self.subTest(bad_workers=bad_workers):
+                    with self.assertRaises(ValueError):
+                        client.sample_signals_sharded(
+                            spec,
+                            output_path=missing_dir_output,
+                            shard_duration_seconds=1.0,
+                            max_workers=bad_workers,  # type: ignore[arg-type]
+                        )
+
+            for bad_cmd in (
+                "cargo run --release -p monte-signal-sampling --bin signal_sampling --",
+                "/usr/bin/cargo +nightly run --release --bin signal_sampling --",
+                "cargo build --release && target/release/signal_sampling",
+            ):
+                with self.subTest(bad_cmd=bad_cmd):
+                    cargo_client = RemoteHistoricalResearchClient(
+                        RemoteHistoricalResearchConfig(
+                            host="hetzner",
+                            colo="fal",
+                            signal_sampling_command=bad_cmd,
+                        )
+                    )
+                    with self.assertRaisesRegex(ValueError, "prebuilt signal_sampling_command"):
+                        cargo_client.sample_signals_sharded(
+                            spec,
+                            output_path=missing_dir_output,
+                            shard_duration_seconds=1.0,
+                            max_workers=2,
+                        )
+            self.assertFalse(missing_dir_output.parent.exists())
 
     def test_remote_simulation_runs_on_host_and_copies_archive_back(self) -> None:
         with TemporaryDirectory() as tmp:

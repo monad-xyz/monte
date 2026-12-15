@@ -4,12 +4,21 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
+import threading
 import unittest
+from unittest import mock
 
 from monte.signal_sampling.historical_dispatch import (
     DispatchConfig,
+    DispatchPlan,
+    DispatchShard,
+    HistoricalServer,
+    PartitionKey,
     build_signal_sampling_plan,
+    command_uses_cargo_run,
+    execute_plan,
     main,
     parse_timestamp_ns,
 )
@@ -278,6 +287,295 @@ class HistoricalDispatchTests(unittest.TestCase):
             self.assertEqual(payload["shards"][0]["server"], "local-historical")
             self.assertEqual(payload["shards"][0]["partition"]["exchange"], "COINBASE")
             self.assertEqual(payload["shards"][0]["partition"]["instrument"], "MONUSD")
+
+    def test_execute_plan_parallel_runs_concurrently_and_preserves_shard_order(
+        self,
+    ) -> None:
+        server = HistoricalServer(name="s1", host="fal1", repo_path="/srv/monte")
+        shards = tuple(
+            DispatchShard(
+                partition=PartitionKey("COINBASE", "MONUSD", "default", f"2026-06-0{i + 1}"),
+                server=server,
+                cached_on_server=True,
+                start_ns=i * 1000,
+                end_ns=(i + 1) * 1000,
+                init_ns=0,
+                output_path=f"/tmp/out_{i}.csv",
+                argv=("target/release/signal_sampling", str(i)),
+                stdin_spec={"shard": i},
+            )
+            for i in range(4)
+        )
+        plan = DispatchPlan(kind="signal_sampling", job_id="job", shards=shards)
+
+        for bad_workers in (0, -1, True, False, 2.5):
+            with self.subTest(bad_workers=bad_workers):
+                with self.assertRaises(ValueError):
+                    execute_plan(plan, max_workers=bad_workers)  # type: ignore[arg-type]
+
+        barrier = threading.Barrier(3, timeout=5.0)
+        barrier_hit = threading.Event()
+        active = 0
+        max_active = 0
+        lock = threading.Lock()
+
+        def fake_run(argv, **kwargs):
+            nonlocal active, max_active
+            idx = int(argv[1])
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            try:
+                if idx < 3:
+                    barrier.wait()
+                    barrier_hit.set()
+                return subprocess.CompletedProcess(
+                    args=argv, returncode=0, stdout=f"shard-{idx}", stderr=""
+                )
+            finally:
+                with lock:
+                    active -= 1
+
+        with mock.patch("monte.signal_sampling.historical_dispatch.subprocess.run", side_effect=fake_run):
+            results = execute_plan(plan, max_workers=3)
+
+        self.assertTrue(barrier_hit.is_set())
+        self.assertEqual(max_active, 3)
+        self.assertEqual([r.stdout for r in results], ["shard-0", "shard-1", "shard-2", "shard-3"])
+
+    def test_execute_plan_parallel_cancels_queued_shards_on_error(self) -> None:
+        server = HistoricalServer(name="s1", host="fal1", repo_path="/srv/monte")
+        shards = tuple(
+            DispatchShard(
+                partition=PartitionKey("COINBASE", "MONUSD", "default", f"2026-06-0{i + 1}"),
+                server=server,
+                cached_on_server=True,
+                start_ns=i * 1000,
+                end_ns=(i + 1) * 1000,
+                init_ns=0,
+                output_path=f"/tmp/out_{i}.csv",
+                argv=("target/release/signal_sampling", str(i)),
+                stdin_spec={"shard": i},
+            )
+            for i in range(6)
+        )
+        plan = DispatchPlan(kind="signal_sampling", job_id="job", shards=shards)
+
+        started: list[int] = []
+        lock = threading.Lock()
+        shard0_gate = threading.Event()
+        shard1_failed = threading.Event()
+
+        def fake_run(argv, **kwargs):
+            idx = int(argv[1])
+            with lock:
+                started.append(idx)
+            if idx == 1:
+                shard1_failed.set()
+                raise subprocess.CalledProcessError(1, argv)
+            if idx == 0:
+                shard1_failed.wait(timeout=5.0)
+            shard0_gate.wait(timeout=0.05)
+            return subprocess.CompletedProcess(args=argv, returncode=0, stdout="", stderr="")
+
+        with mock.patch("monte.signal_sampling.historical_dispatch.subprocess.run", side_effect=fake_run):
+            with self.assertRaises(subprocess.CalledProcessError):
+                execute_plan(plan, max_workers=2)
+
+        self.assertLess(len(started), len(shards))
+
+    def test_execute_plan_cargo_run_guard_groups_by_host_and_repo(self) -> None:
+        for cmd in (
+            "cargo run --release --bin signal_sampling --",
+            "/usr/bin/cargo run --release --bin signal_sampling --",
+            "$HOME/.cargo/bin/cargo run --release --bin signal_sampling --",
+            "cargo +nightly --offline run --release --bin signal_sampling --",
+            "sudo -u monte -H sh -c 'cargo run --release --bin signal_sampling --'",
+            "cargo build --release && target/release/signal_sampling",
+        ):
+            with self.subTest(cargo_cmd=cmd):
+                self.assertTrue(command_uses_cargo_run(cmd))
+
+        for cmd in (
+            "target/release/signal_sampling --spec foo.json",
+            "/srv/monte/target/release/signal_sampling",
+            "mycargo run --spec foo.json",
+        ):
+            with self.subTest(prebuilt_cmd=cmd):
+                self.assertFalse(command_uses_cargo_run(cmd))
+
+        # Two different server names pointing to the same (host, repo_path) must be rejected.
+        alias_a = HistoricalServer(name="fal1-a", host="fal1", repo_path="/srv/monte")
+        alias_b = HistoricalServer(name="fal1-b", host="fal1", repo_path="/srv/monte")
+        alias_shards = (
+            DispatchShard(
+                partition=PartitionKey("COINBASE", "MONUSD", "default", "2026-06-01"),
+                server=alias_a,
+                cached_on_server=True,
+                start_ns=0,
+                end_ns=1000,
+                init_ns=0,
+                output_path="/tmp/out_0.csv",
+                argv=("ssh", "fal1", "sudo -u monte -H sh -c 'cargo run --release --'"),
+                stdin_spec={"shard": 0},
+            ),
+            DispatchShard(
+                partition=PartitionKey("COINBASE", "MONUSD", "default", "2026-06-02"),
+                server=alias_b,
+                cached_on_server=True,
+                start_ns=1000,
+                end_ns=2000,
+                init_ns=0,
+                output_path="/tmp/out_1.csv",
+                argv=("ssh", "fal1", "sudo -u monte -H sh -c 'cargo run --release --'"),
+                stdin_spec={"shard": 1},
+            ),
+        )
+        with self.assertRaisesRegex(ValueError, "prebuilt signal_sampling binary"):
+            execute_plan(
+                DispatchPlan(kind="signal_sampling", job_id="job", shards=alias_shards),
+                max_workers=2,
+            )
+
+        # Real build_signal_sampling_plan SSH/as_service_user argv on 1 host with 2 shards.
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_manifest(root, "COINBASE", "MONUSD", "default", "2026-06-01")
+            self._write_manifest(root, "COINBASE", "MONUSD", "default", "2026-06-02")
+            config = DispatchConfig.from_dict(
+                {
+                    "colo": "fal",
+                    "catalog_root": str(root),
+                    "servers": [
+                        {
+                            "name": "fal1",
+                            "host": "fal1.example",
+                            "repo_path": "/srv/monte",
+                            "market_data_root": "/data/market_data",
+                        }
+                    ],
+                }
+            )
+            real_plan = build_signal_sampling_plan(
+                config=config,
+                spec={"signals": [], "samplers": [], "lookaheads": []},
+                instrument="COINBASE.MONUSD",
+                start="2026-06-01T00:00:00Z",
+                end="2026-06-03T00:00:00Z",
+            )
+            with self.assertRaisesRegex(ValueError, "prebuilt signal_sampling binary"):
+                execute_plan(real_plan, max_workers=2)
+
+        # Distinct hosts with 1 shard each are allowed even with cargo run.
+        host_a = HistoricalServer(name="fal1", host="fal1", repo_path="/srv/monte")
+        host_b = HistoricalServer(name="fal2", host="fal2", repo_path="/srv/monte")
+        distinct_shards = (
+            DispatchShard(
+                partition=PartitionKey("COINBASE", "MONUSD", "default", "2026-06-01"),
+                server=host_a,
+                cached_on_server=True,
+                start_ns=0,
+                end_ns=1000,
+                init_ns=0,
+                output_path="/tmp/out_0.csv",
+                argv=("ssh", "fal1", "cargo run --release --"),
+                stdin_spec={"shard": 0},
+            ),
+            DispatchShard(
+                partition=PartitionKey("COINBASE", "MONUSD", "default", "2026-06-02"),
+                server=host_b,
+                cached_on_server=True,
+                start_ns=1000,
+                end_ns=2000,
+                init_ns=0,
+                output_path="/tmp/out_1.csv",
+                argv=("ssh", "fal2", "cargo run --release --"),
+                stdin_spec={"shard": 1},
+            ),
+        )
+        with mock.patch(
+            "monte.signal_sampling.historical_dispatch.subprocess.run",
+            side_effect=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "ok", ""),
+        ):
+            results = execute_plan(
+                DispatchPlan(kind="signal_sampling", job_id="job", shards=distinct_shards),
+                max_workers=2,
+            )
+        self.assertEqual(len(results), 2)
+
+    def test_cli_max_workers_validation_and_execute_wiring(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_manifest(root, "COINBASE", "MONUSD", "default", "2026-06-01")
+            config_path = root / "dispatch.json"
+            spec_path = root / "spec.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "colo": "fal",
+                        "catalog_root": str(root),
+                        "signal_sampling_command": "target/release/signal_sampling",
+                        "servers": [
+                            {
+                                "name": "local-historical",
+                                "market_data_root": str(root / "market_data"),
+                                "output_root": str(root / "outputs"),
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            spec_path.write_text(
+                json.dumps(
+                    {
+                        "start_ts": "2026-06-01T00:00:00Z",
+                        "end_ts": "2026-06-01T01:00:00Z",
+                        "feeds": [{"instrument": "COINBASE.MONUSD"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as ctx:
+                    main(
+                        [
+                            "signal-sampling",
+                            "--config",
+                            str(config_path),
+                            "--spec",
+                            str(spec_path),
+                            "--max-workers",
+                            "0",
+                        ]
+                    )
+            self.assertEqual(ctx.exception.code, 2)
+
+            stdout = io.StringIO()
+            with (
+                mock.patch(
+                    "monte.signal_sampling.historical_dispatch.execute_plan",
+                    return_value=[subprocess.CompletedProcess(["ok"], 0, "", "")],
+                ) as mock_exec,
+                contextlib.redirect_stdout(stdout),
+            ):
+                rc = main(
+                    [
+                        "signal-sampling",
+                        "--config",
+                        str(config_path),
+                        "--spec",
+                        str(spec_path),
+                        "--execute",
+                        "--max-workers",
+                        "2",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            mock_exec.assert_called_once()
+            self.assertEqual(mock_exec.call_args.kwargs["max_workers"], 2)
 
     @staticmethod
     def _write_manifest(

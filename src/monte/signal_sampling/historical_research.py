@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -39,7 +40,11 @@ from monte.market_data.sync import (
     FetchPlan,
     ObjectStore,
 )
-from monte.signal_sampling.historical_dispatch import parse_timestamp_ns
+from monte.signal_sampling.historical_dispatch import (
+    command_uses_cargo_run,
+    parse_timestamp_ns,
+    validate_max_workers,
+)
 from monte.strategy import (
     SIMULATION_CSVS,
     SimulationBatchResult,
@@ -575,10 +580,11 @@ class RemoteHistoricalResearchClient:
         prefetch: bool = True,
         refresh_manifest: bool = True,
         runner: Runner | None = None,
+        max_workers: int = 1,
     ) -> subprocess.CompletedProcess[str]:
+        validate_max_workers(max_workers)
         payload = signal_sampling_spec_dict(spec)
         local_output_path = _local_output_path(spec, payload, output_path)
-        local_output_path.parent.mkdir(parents=True, exist_ok=True)
 
         start = payload.get("start_ts")
         end = payload.get("end_ts")
@@ -604,12 +610,22 @@ class RemoteHistoricalResearchClient:
             allow_zero=True,
         )
 
+        shard_ranges = _split_range_ns(start_ns, end_ns, shard_duration_ns)
+        if max_workers > 1 and len(shard_ranges) > 1 and command_uses_cargo_run(
+            self.config.signal_sampling_command
+        ):
+            raise ValueError(
+                "max_workers > 1 requires a prebuilt signal_sampling_command "
+                "(e.g. target/release/signal_sampling) instead of `cargo run`/`cargo build`, "
+                "which contends on Cargo's target/ lock"
+            )
+
+        local_output_path.parent.mkdir(parents=True, exist_ok=True)
+
         with tempfile.TemporaryDirectory(prefix="monte-remote-sampling-shards-") as tmpdir:
             tmp_path = Path(tmpdir)
-            shard_outputs: list[tuple[Path, int, int]] = []
-            for shard_index, (shard_start_ns, shard_end_ns) in enumerate(
-                _split_range_ns(start_ns, end_ns, shard_duration_ns)
-            ):
+            shard_jobs: list[tuple[JsonObject, Path, int, int]] = []
+            for shard_index, (shard_start_ns, shard_end_ns) in enumerate(shard_ranges):
                 shard_payload = json.loads(json.dumps(payload))
                 shard_payload["start_ts"] = shard_start_ns
                 shard_payload["end_ts"] = min(
@@ -624,15 +640,71 @@ class RemoteHistoricalResearchClient:
                     )
 
                 shard_output_path = tmp_path / f"shard-{shard_index:04d}.csv"
-                self.sample_signals(
-                    shard_payload,
-                    output_path=shard_output_path,
-                    channel=channel,
-                    prefetch=prefetch,
-                    refresh_manifest=refresh_manifest,
-                    runner=runner,
+                shard_jobs.append(
+                    (shard_payload, shard_output_path, shard_start_ns, shard_end_ns)
                 )
-                shard_outputs.append((shard_output_path, shard_start_ns, shard_end_ns))
+
+            if max_workers == 1 or len(shard_jobs) <= 1:
+                for shard_payload, shard_output_path, _, _ in shard_jobs:
+                    self.sample_signals(
+                        shard_payload,
+                        output_path=shard_output_path,
+                        channel=channel,
+                        prefetch=prefetch,
+                        refresh_manifest=refresh_manifest,
+                        runner=runner,
+                    )
+            else:
+                if prefetch:
+                    effective_runner = runner or _run_checked
+                    prefetch_start_ns = min(
+                        _sampling_prefetch_start(shard_payload)
+                        for shard_payload, _, _, _ in shard_jobs
+                    )
+                    effective_runner(
+                        self._ssh_argv(
+                            _join_remote_commands_in_dir(
+                                str(self.config.repo_path),
+                                [
+                                    self._remote_prefetch_command(
+                                        instruments=instruments_from_spec(payload),
+                                        start=str(prefetch_start_ns),
+                                        end=str(end_ns),
+                                        channel=channel,
+                                        refresh_manifest=refresh_manifest,
+                                    )
+                                ],
+                            )
+                        )
+                    )
+
+                def _run_shard(job: tuple[JsonObject, Path, int, int]) -> None:
+                    shard_payload, shard_output_path, _, _ = job
+                    self.sample_signals(
+                        shard_payload,
+                        output_path=shard_output_path,
+                        channel=channel,
+                        prefetch=False,
+                        refresh_manifest=False,
+                        runner=runner,
+                    )
+
+                worker_count = min(max_workers, len(shard_jobs))
+                pool = ThreadPoolExecutor(max_workers=worker_count)
+                try:
+                    futures = [pool.submit(_run_shard, job) for job in shard_jobs]
+                    for future in as_completed(futures):
+                        future.result()
+                except BaseException:
+                    pool.shutdown(wait=True, cancel_futures=True)
+                    raise
+                else:
+                    pool.shutdown(wait=True)
+
+            shard_outputs = [
+                (shard_output_path, shard_start_ns, shard_end_ns)
+                for _, shard_output_path, shard_start_ns, shard_end_ns in shard_jobs
+            ]
 
             rows_written = _concatenate_csv_shards(
                 shard_outputs,
