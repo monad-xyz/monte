@@ -139,11 +139,78 @@ pub(crate) enum HyperliquidRawEventKind {
         side: Side,
         price: f64,
         size: f64,
-        #[serde(default)]
-        hash: Option<String>,
-        #[serde(default)]
-        users: Option<Vec<String>>,
+        #[serde(default, deserialize_with = "deserialize_opt_hex_32")]
+        hash: Option<[u8; 32]>,
+        #[serde(default, deserialize_with = "deserialize_trade_users")]
+        users: TradeUsers,
     },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TradeUsers {
+    pub(crate) buyer: Option<[u8; 20]>,
+    pub(crate) seller: Option<[u8; 20]>,
+}
+
+struct HexBytes<const N: usize>(Option<[u8; N]>);
+
+impl<'de, const N: usize> Deserialize<'de> for HexBytes<N> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct HexVisitor<const M: usize>;
+        impl<const M: usize> serde::de::Visitor<'_> for HexVisitor<M> {
+            type Value = HexBytes<M>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a hex string")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(HexBytes(super::parse_hex_bytes::<M>(v)))
+            }
+        }
+        deserializer.deserialize_str(HexVisitor::<N>)
+    }
+}
+
+impl<'de> Deserialize<'de> for TradeUsers {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct UsersSeqVisitor;
+        impl<'de> serde::de::Visitor<'de> for UsersSeqVisitor {
+            type Value = TradeUsers;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a sequence of user hex strings")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let Some(HexBytes(buyer)) = seq.next_element::<HexBytes<20>>()? else {
+                    return Ok(TradeUsers::default());
+                };
+                let Some(HexBytes(seller)) = seq.next_element::<HexBytes<20>>()? else {
+                    return Ok(TradeUsers {
+                        buyer,
+                        seller: None,
+                    });
+                };
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(TradeUsers { buyer, seller })
+            }
+        }
+        deserializer.deserialize_seq(UsersSeqVisitor)
+    }
+}
+
+fn deserialize_opt_hex_32<'de, D>(deserializer: D) -> std::result::Result<Option<[u8; 32]>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<HexBytes<32>>::deserialize(deserializer)?.and_then(|h| h.0))
+}
+
+fn deserialize_trade_users<'de, D>(deserializer: D) -> std::result::Result<TradeUsers, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<TradeUsers>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 use crate::live_publish::{LiveBookLevel, LiveMarketDataUpdate, LiveSide};
@@ -407,15 +474,8 @@ impl HyperliquidBookState {
                 hash,
                 users,
             } => {
-                let tx_hash = hash.as_deref().and_then(super::parse_hex_bytes::<32>);
-                let buyer = users
-                    .as_ref()
-                    .and_then(|u| u.first())
-                    .and_then(|s| super::parse_hex_bytes::<20>(s));
-                let seller = users
-                    .as_ref()
-                    .and_then(|u| u.get(1))
-                    .and_then(|s| super::parse_hex_bytes::<20>(s));
+                let tx_hash = hash;
+                let TradeUsers { buyer, seller } = users;
                 Ok(vec![MarketDataUpdate::public_trade_update(
                     instrument,
                     monte_feed::PublicTradeUpdate::Hyperliquid(monte_feed::HyperliquidTradeUpdate {
