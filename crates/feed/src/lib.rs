@@ -2499,6 +2499,136 @@ mod tests {
         assert!(feed.has_book_data());
         assert!(!feed.is_valid());
     }
+
+    #[test]
+    fn set_order_quantity_returns_before_and_after_totals() {
+        let mut book = BuyBook::new(vec![FeedBookLevel::aggregate(99.0, 10.0)]);
+
+        // Canceling a missing price is a no-op returning (0.0, 0.0).
+        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("a"), 0.0), (0.0, 0.0));
+        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("a"), -1.0), (0.0, 0.0));
+        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("a"), f64::NAN), (0.0, 0.0));
+
+        // Inserting into a missing level creates it and returns (0.0, qty).
+        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("a"), 2.5), (0.0, 2.5));
+        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("b"), 3.5), (2.5, 6.0));
+        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("a"), 4.0), (6.0, 7.5));
+
+        // Removing individual orders updates totals (including NaN and negative as 0.0)
+        // and drops the level when empty.
+        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("a"), f64::NAN), (7.5, 3.5));
+        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("b"), -2.0), (3.5, 0.0));
+        assert_eq!(book.quantity_at(100.0), 0.0);
+
+        // Named order update on an aggregate level replaces unnamed liquidity.
+        assert_eq!(book.set_order_quantity(99.0, &OrderId::from("x"), 1.5), (10.0, 1.5));
+        assert_eq!(book.set_order_quantity(99.0, &OrderId::from("x"), 0.0), (1.5, 0.0));
+        assert!(book.levels().is_empty());
+    }
+
+    #[test]
+    fn apply_order_book_update_handles_queue_sequence_ordering_and_transitions() {
+        let mut feed = Feed::new("XNAS.DBMBO.SPY");
+
+        // Insert an order with queue_sequence = None, then assign Some(seq) later.
+        let add_unsequenced =
+            OrderBookUpdate::new(BookUpdate::new(0, Side::Buy, 100.0, 0.0, 2.0), "ord-b", 2.0);
+        feed.apply_order_book_update(&add_unsequenced);
+
+        let mut assign_seq =
+            OrderBookUpdate::new(BookUpdate::new(1, Side::Buy, 100.0, 2.0, 2.0), "ord-b", 2.0);
+        assign_seq.queue_sequence = Some(10);
+        feed.apply_order_book_update(&assign_seq);
+
+        // Second order with lexicographically smaller order_id but larger queue_sequence stays behind.
+        let mut add_second =
+            OrderBookUpdate::new(BookUpdate::new(2, Side::Buy, 100.0, 2.0, 5.0), "ord-a", 3.0);
+        add_second.queue_sequence = Some(20);
+        feed.apply_order_book_update(&add_second);
+
+        let ids_and_seqs = |feed: &Feed, price: f64| -> Vec<(Option<OrderId>, f64, Option<u64>)> {
+            feed.buy_book()
+                .levels()
+                .iter()
+                .find(|l| l.price == price)
+                .map(|l| {
+                    l.orders()
+                        .iter()
+                        .map(|o| (o.order_id.clone(), o.quantity, o.queue_sequence))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        assert_eq!(
+            ids_and_seqs(&feed, 100.0),
+            vec![
+                (Some(OrderId::from("ord-b")), 2.0, Some(10)),
+                (Some(OrderId::from("ord-a")), 3.0, Some(20)),
+            ]
+        );
+
+        // Quantity edit with queue_sequence = None preserves the existing sequence.
+        let edit_preserve =
+            OrderBookUpdate::new(BookUpdate::new(3, Side::Buy, 100.0, 5.0, 4.0), "ord-b", 1.0);
+        feed.apply_order_book_update(&edit_preserve);
+        assert_eq!(
+            ids_and_seqs(&feed, 100.0),
+            vec![
+                (Some(OrderId::from("ord-b")), 1.0, Some(10)),
+                (Some(OrderId::from("ord-a")), 3.0, Some(20)),
+            ]
+        );
+
+        // Quantity edit with unchanged queue_sequence keeps order position.
+        let mut edit_same_seq =
+            OrderBookUpdate::new(BookUpdate::new(4, Side::Buy, 100.0, 4.0, 4.5), "ord-b", 1.5);
+        edit_same_seq.queue_sequence = Some(10);
+        feed.apply_order_book_update(&edit_same_seq);
+        assert_eq!(
+            ids_and_seqs(&feed, 100.0),
+            vec![
+                (Some(OrderId::from("ord-b")), 1.5, Some(10)),
+                (Some(OrderId::from("ord-a")), 3.0, Some(20)),
+            ]
+        );
+
+        // Losing queue priority (higher queue_sequence) re-sorts ord-b behind ord-a.
+        let mut lose_priority =
+            OrderBookUpdate::new(BookUpdate::new(5, Side::Buy, 100.0, 4.5, 6.0), "ord-b", 3.0);
+        lose_priority.queue_sequence = Some(30);
+        feed.apply_order_book_update(&lose_priority);
+        assert_eq!(
+            ids_and_seqs(&feed, 100.0),
+            vec![
+                (Some(OrderId::from("ord-a")), 3.0, Some(20)),
+                (Some(OrderId::from("ord-b")), 3.0, Some(30)),
+            ]
+        );
+
+        // Relocating an order carries its new queue_sequence to the destination level.
+        let mut relocate =
+            OrderBookUpdate::new(BookUpdate::new(6, Side::Buy, 101.0, 0.0, 3.0), "ord-b", 3.0)
+                .with_previous_order_location(Side::Buy, 100.0);
+        relocate.queue_sequence = Some(40);
+        feed.apply_order_book_update(&relocate);
+        assert_eq!(
+            ids_and_seqs(&feed, 100.0),
+            vec![(Some(OrderId::from("ord-a")), 3.0, Some(20))]
+        );
+        assert_eq!(
+            ids_and_seqs(&feed, 101.0),
+            vec![(Some(OrderId::from("ord-b")), 3.0, Some(40))]
+        );
+
+        // Canceling with queue_sequence = Some(...) removes the order and empty level cleanly.
+        let mut cancel_a =
+            OrderBookUpdate::new(BookUpdate::new(7, Side::Buy, 100.0, 3.0, 0.0), "ord-a", 0.0);
+        cancel_a.queue_sequence = Some(20);
+        feed.apply_order_book_update(&cancel_a);
+        assert_eq!(feed.buy_book().quantity_at(100.0), 0.0);
+        assert_eq!(ids_and_seqs(&feed, 100.0), vec![]);
+    }
 }
 
 fn sort_orders(orders: &mut [BookOrder]) {
