@@ -1,12 +1,13 @@
 use super::super::DEFAULT_ROUTER;
 use super::super::tests::{
-    OWNER, PRICE, QUOTE, full_fill, order_log, params, receipt, replace, submit,
+    BASE, OWNER, PRICE, QUOTE, batch_log, full_fill, named, order_log, params, receipt, replace,
+    submit, update,
 };
 use super::*;
 use crate::evm::transport::mock::Shared;
 use monte_core::{ActionLifecycleTimestamps, Side, VenueOrderId};
 use monte_execution::{
-    CANCEL_BATCH_ROLLBACK_REASON, CancelOrderRequest, ExecutionVenue, OrderEvent,
+    CANCEL_BATCH_ROLLBACK_REASON, CancelOrderRequest, ExecutionVenue, OrderEvent, OrderRequest,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -281,4 +282,119 @@ fn a_fatal_error_sweeps_the_resting_orders_once() {
     assert!(venue.submit(submit(Side::Buy)).is_err());
     thread::sleep(Duration::from_millis(50));
     assert_eq!(sweeps.load(Ordering::SeqCst), 1);
+}
+
+/// Wait for `count` action timings: each request's order and send start.
+fn timed(venue: &mut CrystalLiveVenue, count: usize) -> Vec<(String, Option<u64>)> {
+    let mut timings = Vec::new();
+    wait_for(venue, |_, venue| {
+        timings.extend(venue.poll_action_lifecycle_timestamps());
+        timings.len() >= count
+    });
+    let mut timed: Vec<_> = timings
+        .iter()
+        .map(|timed| {
+            (
+                timed.internal_order_id.as_str().to_owned(),
+                timed.timing.send_start_ts,
+            )
+        })
+        .collect();
+    timed.sort();
+    timed
+}
+
+/// A strategy cycle reaches Crystal as one transaction.
+#[test]
+fn a_cycle_goes_out_in_one_batch() {
+    let (mut venue, transport) = spawn(fast());
+    venue
+        .send_batch(&[
+            OrderRequest::Submit(named("a", Side::Buy)),
+            OrderRequest::Submit(named("b", Side::Sell)),
+        ])
+        .unwrap();
+    // Each request is timed by the one send.
+    assert_eq!(
+        timed(&mut venue, 2),
+        [("a".to_owned(), Some(1)), ("b".to_owned(), Some(1))]
+    );
+    assert_eq!(transport.0.lock().unwrap().gas_limits, [580_000]);
+    transport.0.lock().unwrap().receipts.push_back(receipt(
+        1,
+        vec![batch_log(&[
+            update(1, 2, PRICE, QUOTE),
+            update(2, 3, PRICE, BASE),
+        ])],
+    ));
+    let events = wait_for(&mut venue, |events, _| events.len() == 2);
+    assert!(matches!(
+        events.as_slice(),
+        [OrderEvent::Accepted { .. }, OrderEvent::Accepted { .. }]
+    ));
+    assert!(venue.check_health().is_ok());
+}
+
+/// A request the venue refuses out of a cycle is rejected on its own, and
+/// the others go out.
+#[test]
+fn a_request_refused_out_of_a_cycle_is_rejected_alone() {
+    let (mut venue, transport) = spawn(fast());
+    let mut below_minimum = named("b", Side::Buy);
+    below_minimum.quantity = 1.0;
+    venue
+        .send_batch(&[
+            OrderRequest::Submit(named("a", Side::Buy)),
+            OrderRequest::Submit(below_minimum),
+            OrderRequest::Submit(named("c", Side::Sell)),
+        ])
+        .unwrap();
+    let events = wait_for(&mut venue, |events, _| !events.is_empty());
+    assert!(matches!(
+        events.as_slice(),
+        [OrderEvent::Rejected { internal_order_id, transaction_hash: None, .. }] if internal_order_id.as_str() == "b"
+    ));
+    assert_eq!(transport.0.lock().unwrap().gas_limits, [580_000]);
+    // The refused request is timed too, with nothing sent for it.
+    assert_eq!(
+        timed(&mut venue, 3),
+        [
+            ("a".to_owned(), Some(1)),
+            ("b".to_owned(), None),
+            ("c".to_owned(), Some(1))
+        ]
+    );
+    assert!(venue.check_health().is_ok());
+}
+
+/// A cycle the venue cannot batch is handled one request at a time, as if
+/// each had been sent on its own.
+#[test]
+fn a_cycle_with_a_replace_goes_out_one_request_at_a_time() {
+    let (mut venue, transport) = spawn(fast());
+    venue.submit(submit(Side::Buy)).unwrap();
+    wait_for(&mut venue, |_, _| {
+        !transport.0.lock().unwrap().sent.is_empty()
+    });
+    transport
+        .0
+        .lock()
+        .unwrap()
+        .receipts
+        .push_back(receipt(1, vec![order_log(2, PRICE, QUOTE, 0)]));
+    wait_for(&mut venue, |events, _| !events.is_empty());
+    venue
+        .send_batch(&[
+            OrderRequest::Replace(replace(0.021, 300.0)),
+            OrderRequest::Submit(named("b", Side::Sell)),
+        ])
+        .unwrap();
+    wait_for(&mut venue, |_, _| {
+        transport.0.lock().unwrap().sent.len() == 3
+    });
+    assert_eq!(
+        transport.0.lock().unwrap().gas_limits,
+        [350_000, 350_000, 350_000]
+    );
+    assert!(venue.check_health().is_ok());
 }

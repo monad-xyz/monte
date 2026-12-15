@@ -7,7 +7,7 @@ use crate::evm::live::{PolledVenue, spawn_live_venue};
 use crate::evm::transport::SendWaker;
 use crate::worker::{VenueEvent, WorkerVenue};
 use monte_core::InternalOrderId;
-use monte_execution::{ExecutionError, TimedActionLifecycle};
+use monte_execution::{ExecutionError, OrderRequest, TimedActionLifecycle};
 
 pub use crate::evm::live::LiveSettings as CrystalLiveSettings;
 
@@ -60,6 +60,17 @@ impl<T: ChainTransport> PolledVenue for CrystalExecutionVenue<T> {
 
     fn gas_spent(&self) -> GasSpent {
         self.transport().gas_spent()
+    }
+
+    fn sends_cycles_together(&self) -> bool {
+        true
+    }
+
+    fn send_together(
+        &mut self,
+        requests: &[OrderRequest],
+    ) -> Option<Vec<Result<(), ExecutionError>>> {
+        CrystalExecutionVenue::send_together(self, requests)
     }
 
     fn sweep_after_fatal(&mut self) -> Result<Option<usize>, ExecutionError> {

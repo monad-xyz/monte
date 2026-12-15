@@ -10,6 +10,9 @@
 //! an interval for other users' fills. It times every
 //! request, so the strategy's action records carry the send times.
 //!
+//! A venue with a call for several orders (Crystal's `batchOrders`) takes
+//! each strategy cycle's requests whole and sends them in one transaction.
+//!
 //! A request the venue refuses before sending (off tick, below minimum size,
 //! order not live) comes back as a rejection event, not an error (for a
 //! replace, a rejected new order and a parent left resting): the transport
@@ -24,7 +27,7 @@ use crate::worker::{
     WorkerVenue, now_timestamp_ns,
 };
 use monte_core::InternalOrderId;
-use monte_execution::{ExecutionError, ExecutionVenue, TimedActionLifecycle};
+use monte_execution::{ExecutionError, ExecutionVenue, OrderRequest, TimedActionLifecycle};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -85,6 +88,23 @@ pub trait PolledVenue: ExecutionVenue {
     fn sweep_after_fatal(&mut self) -> Result<Option<usize>, ExecutionError> {
         Ok(None)
     }
+    /// Whether the venue sends a strategy cycle's requests in one transaction
+    /// ([`Self::send_together`]). The worker then takes each cycle from the
+    /// strategy whole; from any other venue its requests arrive one at a
+    /// time.
+    fn sends_cycles_together(&self) -> bool {
+        false
+    }
+    /// Send a strategy cycle's requests in one transaction (Crystal's
+    /// `batchOrders`) and say for each whether it went out: a request refused
+    /// here is rejected on its own, as one sent alone is. `None`, with
+    /// nothing sent, for requests the venue has to send one at a time.
+    fn send_together(
+        &mut self,
+        _requests: &[OrderRequest],
+    ) -> Option<Vec<Result<(), ExecutionError>>> {
+        None
+    }
     /// Whether this venue implements a native single-transaction `cancel_all`
     /// (such as `MonteClmmExecutor.v3CancelAll` / `v4CancelAll`). When `false`,
     /// the worker splits `WorkerCommand::CancelAll` into individual cancels.
@@ -117,7 +137,11 @@ where
         }
     }));
     venue.read_off_thread()?;
-    WorkerVenue::spawn(name, thread_name, Inbox(inputs), move |output| {
+    let inbox = Inbox {
+        inputs,
+        cycles: venue.sends_cycles_together(),
+    };
+    WorkerVenue::spawn(name, thread_name, inbox, move |output| {
         Worker {
             name,
             venue,
@@ -132,21 +156,36 @@ where
 
 enum Input {
     Command(Box<WorkerCommand>),
+    /// One strategy cycle's requests, for a venue that sends them together.
+    Cycle(Vec<OrderRequest>),
     /// A send returned; its receipt may be ready to apply.
     SendDone,
 }
 
 /// The strategy's end of the worker's queue.
-struct Inbox(Arc<SyncSender<Input>>);
+struct Inbox {
+    inputs: Arc<SyncSender<Input>>,
+    /// The venue sends a cycle's requests together.
+    cycles: bool,
+}
+
+impl Inbox {
+    fn try_send(&self, input: Input) -> Result<(), QueueError> {
+        self.inputs.try_send(input).map_err(|error| match error {
+            TrySendError::Full(_) => QueueError::Full,
+            TrySendError::Disconnected(_) => QueueError::Disconnected,
+        })
+    }
+}
 
 impl CommandQueue for Inbox {
     fn try_push(&self, command: WorkerCommand) -> Result<(), QueueError> {
-        self.0
-            .try_send(Input::Command(Box::new(command)))
-            .map_err(|error| match error {
-                TrySendError::Full(_) => QueueError::Full,
-                TrySendError::Disconnected(_) => QueueError::Disconnected,
-            })
+        self.try_send(Input::Command(Box::new(command)))
+    }
+
+    fn try_push_cycle(&self, requests: &[OrderRequest]) -> Option<Result<(), QueueError>> {
+        self.cycles
+            .then(|| self.try_send(Input::Cycle(requests.to_vec())))
     }
 }
 
@@ -166,6 +205,7 @@ impl<V: PolledVenue> Worker<V> {
             match inputs.recv_timeout(wait) {
                 Err(RecvTimeoutError::Disconnected) => return,
                 Ok(Input::Command(command)) => self.handle(*command),
+                Ok(Input::Cycle(requests)) => self.handle_cycle(requests),
                 Ok(Input::SendDone) => next_poll = Instant::now(),
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -210,6 +250,46 @@ impl<V: PolledVenue> Worker<V> {
     /// action record.
     fn answered_locally(&self, command: &WorkerCommand) {
         self.output.answered_locally(command);
+    }
+
+    /// Send a strategy cycle's requests together, or handle them one at a
+    /// time when the venue has to send them so.
+    fn handle_cycle(&mut self, requests: Vec<OrderRequest>) {
+        let sent = if self.output.is_stopped() {
+            None
+        } else {
+            self.venue.send_together(&requests)
+        };
+        let commands = requests.into_iter().map(|request| match request {
+            OrderRequest::Submit(request) => WorkerCommand::Submit(request),
+            OrderRequest::Replace(request) => WorkerCommand::Replace(request),
+            OrderRequest::Cancel(request) => WorkerCommand::Cancel(request),
+        });
+        match sent {
+            None => commands.for_each(|command| self.handle(command)),
+            Some(results) => {
+                for (command, result) in commands.zip(results) {
+                    if let Err(reason) = result {
+                        self.refused(&command, reason);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Answer a request the venue did not send: with a rejection, or by
+    /// stopping when the venue is no longer healthy.
+    fn refused(&mut self, command: &WorkerCommand, reason: ExecutionError) {
+        if self.output.is_stopped() {
+            // An earlier request of the same cycle already stopped the venue.
+        } else if let Err(fatal) = self.venue.check_health() {
+            self.stop(fatal);
+        } else {
+            self.output
+                .emit_all(command.rejected(now_timestamp_ns(), reason.reject_reason()));
+        }
+        // Nothing was sent either way.
+        self.answered_locally(command);
     }
 
     fn handle(&mut self, command: WorkerCommand) {
@@ -264,17 +344,9 @@ impl<V: PolledVenue> Worker<V> {
             WorkerCommand::Cancel(request) => self.venue.cancel(request.clone()),
             WorkerCommand::CancelAll(_) => unreachable!("split into cancels above"),
         };
-        let Err(reason) = result else {
-            return;
-        };
-        if let Err(fatal) = self.venue.check_health() {
-            self.stop(fatal);
-        } else {
-            self.output
-                .emit_all(command.rejected(now_timestamp_ns(), reason.reject_reason()));
+        if let Err(reason) = result {
+            self.refused(&command, reason);
         }
-        // Nothing was sent either way.
-        self.answered_locally(&command);
     }
 
     fn poll(&mut self) {

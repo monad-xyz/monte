@@ -20,9 +20,9 @@ use monte_core::{
     ActionLifecycleTimestamps, InternalOrderId, ResponseLifecycleTimestamps, Timestamp,
 };
 use monte_execution::{
-    BatchSendError, CancelOrderRequest, ExecutionError, ExecutionVenue, OrderEvent, RejectReason,
-    ReplaceOrderRequest, SubmitOrderRequest, TimedActionLifecycle, TimedOrderEvent, VenueTime,
-    live_wake,
+    BatchSendError, CancelOrderRequest, ExecutionError, ExecutionVenue, OrderEvent, OrderRequest,
+    RejectReason, ReplaceOrderRequest, SubmitOrderRequest, TimedActionLifecycle, TimedOrderEvent,
+    VenueTime, live_wake,
 };
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
@@ -126,6 +126,12 @@ pub(crate) enum QueueError {
 /// for a blocking worker, a tokio channel for an async one.
 pub(crate) trait CommandQueue: Send {
     fn try_push(&self, command: WorkerCommand) -> Result<(), QueueError>;
+    /// Queue one strategy cycle's requests as a whole, for a worker whose
+    /// venue sends them together. `None`, with nothing queued, from a queue
+    /// whose worker takes one request at a time.
+    fn try_push_cycle(&self, _requests: &[OrderRequest]) -> Option<Result<(), QueueError>> {
+        None
+    }
 }
 
 impl CommandQueue for SyncSender<WorkerCommand> {
@@ -491,10 +497,16 @@ impl WorkerVenue {
         let Some(commands) = &self.commands else {
             return Err(self.error("venue thread has stopped"));
         };
-        commands.try_push(command).map_err(|error| match error {
+        commands
+            .try_push(command)
+            .map_err(|error| self.queue_error(error))
+    }
+
+    fn queue_error(&self, error: QueueError) -> ExecutionError {
+        match error {
             QueueError::Full => self.error("request queue is full"),
             QueueError::Disconnected => self.error("venue thread has stopped"),
-        })
+        }
     }
 
     fn error(&self, message: &str) -> ExecutionError {
@@ -523,6 +535,32 @@ impl ExecutionVenue for WorkerVenue {
         }
         self.enqueue(WorkerCommand::CancelAll(cancels))
             .map_err(BatchSendError::from)
+    }
+
+    /// One queue entry for the cycle, where the worker's venue sends a cycle
+    /// together; otherwise each request on its own, as by default.
+    fn send_batch(&mut self, requests: &[OrderRequest]) -> Result<(), BatchSendError> {
+        if requests.len() > 1 {
+            self.check_health()?;
+            let pushed = self
+                .commands
+                .as_ref()
+                .and_then(|commands| commands.try_push_cycle(requests));
+            if let Some(pushed) = pushed {
+                return pushed.map_err(|error| self.queue_error(error).into());
+            }
+        }
+        let mut sent_internal_order_ids = Vec::new();
+        for request in requests {
+            if let Err(error) = self.send(request.clone()) {
+                return Err(BatchSendError {
+                    error,
+                    sent_internal_order_ids,
+                });
+            }
+            sent_internal_order_ids.push(request.internal_order_id().clone());
+        }
+        Ok(())
     }
 
     fn poll(&mut self) -> Vec<OrderEvent> {

@@ -5,13 +5,13 @@ use monte_core::{
     ActorId, InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, VenueOrderId,
 };
 use monte_execution::{
-    CANCEL_BATCH_ROLLBACK_REASON, CancelOrderRequest, ExecutionVenue, OrderEvent,
-    REPLACED_ORDER_GONE_REASON, ReplaceOrderRequest, SubmitOrderRequest,
+    CANCEL_BATCH_ROLLBACK_REASON, CancelOrderRequest, ExecutionVenue, OrderEvent, OrderRequest,
+    REPLACED_ORDER_GONE_REASON, RejectReason, ReplaceOrderRequest, SubmitOrderRequest,
 };
 
 pub(super) const OWNER: &str = "0x1111111111111111111111111111111111111111";
 pub(super) const PRICE: u128 = 20_000_000;
-const BASE: u128 = 300_000_000_000_000_000_000;
+pub(super) const BASE: u128 = 300_000_000_000_000_000_000;
 pub(super) const QUOTE: u128 = 6_000_000;
 
 pub(super) use crate::evm::transport::mock::Mock;
@@ -798,4 +798,368 @@ fn cancel_after_full_fill_with_no_events_accepts_and_stays_healthy() {
         [("filled", "test-order"), ("cancel_accepted", "test-order")]
     );
     assert!(v.check_health().is_ok());
+}
+
+/// `submit(side)` under another internal order ID.
+pub(super) fn named(internal_order_id: &str, side: Side) -> SubmitOrderRequest {
+    SubmitOrderRequest {
+        internal_order_id: InternalOrderId::from(internal_order_id),
+        ..submit(side)
+    }
+}
+fn cancel_named(internal_order_id: &str, side: Side) -> CancelOrderRequest {
+    CancelOrderRequest {
+        side,
+        ..cancel_before_ack(internal_order_id)
+    }
+}
+/// An order update for the order under `cloid`.
+pub(super) fn update(cloid: u16, kind: u8, price: u128, size: u128) -> [u8; 32] {
+    let mut word = packed(kind, price, size);
+    word[11..18].copy_from_slice(&((u64::from(cloid) << 41) | 42).to_be_bytes()[1..]);
+    word
+}
+/// The one `OrdersUpdated` log a batch emits for all of its `updates`.
+pub(super) fn batch_log(updates: &[[u8; 32]]) -> ChainLog {
+    log(
+        ORDERS,
+        [
+            uint(32).to_vec(),
+            uint(32 * updates.len() as u128).to_vec(),
+            updates.concat(),
+        ]
+        .concat(),
+        0,
+    )
+}
+/// Send `requests` together and say which went out.
+fn together(v: &mut CrystalExecutionVenue<Mock>, requests: &[OrderRequest]) -> Vec<bool> {
+    v.send_together(requests)
+        .expect("a batch")
+        .iter()
+        .map(Result::is_ok)
+        .collect()
+}
+/// The `index`th ABI word of a call's arguments.
+fn word(data: &[u8], index: usize) -> u128 {
+    read_uint(&data[4 + index * 32..4 + (index + 1) * 32]).unwrap()
+}
+/// The five words of a batch call's `index`th action.
+fn action(data: &[u8], index: usize) -> [u128; 5] {
+    std::array::from_fn(|i| word(data, 7 + index * 5 + i))
+}
+
+#[test]
+fn a_cycle_of_limits_and_cancels_goes_out_as_one_batch() {
+    let mut v = venue();
+    let cycle = [
+        OrderRequest::Submit(named("a", Side::Buy)),
+        OrderRequest::Submit(named("b", Side::Sell)),
+    ];
+    assert_eq!(together(&mut v, &cycle), [true, true]);
+    assert_eq!(v.transport().sent.len(), 1);
+    let data = v.transport().sent[0].clone();
+    // batchOrders(market, actions, options, deadline, referrer, user): the
+    // array follows the six head words.
+    assert_eq!(data[..4], [0x5f, 0x0e, 0x47, 0x0e]);
+    assert_eq!(data.len(), 4 + (7 + 2 * 5) * 32);
+    assert_eq!(
+        [
+            word(&data, 1),
+            word(&data, 2),
+            word(&data, 4),
+            word(&data, 5)
+        ],
+        [192, 0, 0, 0]
+    );
+    assert_eq!(word(&data, 3), u128::from(u64::MAX));
+    assert_eq!(word(&data, 6), 2);
+    // (isRequireSuccess, action, price, size, cloid): a bid is sized in
+    // quote, an ask in base.
+    assert_eq!(action(&data, 0), [0, 2, PRICE, QUOTE, 1]);
+    assert_eq!(action(&data, 1), [0, 3, PRICE, BASE, 2]);
+    assert_eq!(v.transport().gas_limits, [580_000]);
+    // Both requests are timed by the one send.
+    assert_eq!(v.take_action_timings().len(), 2);
+    assert!(v.poll().is_empty());
+
+    v.transport_mut().receipts.push_back(receipt(
+        1,
+        vec![batch_log(&[
+            update(1, 2, PRICE, QUOTE),
+            update(2, 3, PRICE, BASE),
+        ])],
+    ));
+    assert_eq!(ids(&v.poll()), [("accepted", "a"), ("accepted", "b")]);
+
+    let cycle = [
+        OrderRequest::Cancel(cancel_named("a", Side::Buy)),
+        OrderRequest::Submit(named("c", Side::Buy)),
+    ];
+    assert_eq!(together(&mut v, &cycle), [true, true]);
+    let data = v.transport().sent[1].clone();
+    assert_eq!(action(&data, 0), [0, 1, 0, 0, 1]);
+    assert_eq!(action(&data, 1), [0, 2, PRICE, QUOTE, 3]);
+    assert_eq!(v.transport().gas_limits[1], 480_000);
+    v.transport_mut().receipts.push_back(receipt(
+        2,
+        vec![batch_log(&[
+            update(1, 0, PRICE, QUOTE),
+            update(3, 2, PRICE, QUOTE),
+        ])],
+    ));
+    assert_eq!(
+        ids(&v.poll()),
+        [("cancel_accepted", "a"), ("accepted", "c")]
+    );
+    assert!(v.check_health().is_ok());
+}
+
+#[test]
+fn a_batch_uses_deposited_balances_when_the_venue_does() {
+    let call = CrystalCall::Batch(vec![BatchAction::Cancel { cloid: 7 }]);
+    let data = call.encode(MON_USDC_MARKET, true).unwrap();
+    assert_eq!(word(&data, 2), 1 << 52);
+    assert_eq!(call.gas_limit(), 340_000);
+    assert!(
+        CrystalCall::Batch(Vec::new())
+            .encode(MON_USDC_MARKET, false)
+            .is_err()
+    );
+}
+
+#[test]
+fn single_requests_replaces_and_iocs_are_not_batched() {
+    let mut v = venue();
+    let one = OrderRequest::Submit(named("a", Side::Buy));
+    assert!(v.send_together(std::slice::from_ref(&one)).is_none());
+    let mut ioc = named("b", Side::Buy);
+    ioc.order_type = OrderType::Ioc;
+    ioc.time_in_force = TimeInForce::Ioc;
+    ioc.post_only = false;
+    assert!(
+        v.send_together(&[one.clone(), OrderRequest::Submit(ioc)])
+            .is_none()
+    );
+    assert!(
+        v.send_together(&[one, OrderRequest::Replace(replace(0.021, 300.0))])
+            .is_none()
+    );
+    assert!(v.transport().sent.is_empty());
+    // Nothing was reserved: the same order still goes out on its own.
+    v.submit(named("a", Side::Buy)).unwrap();
+}
+
+#[test]
+fn a_request_refused_before_sending_does_not_hold_back_the_batch() {
+    let mut v = venue();
+    let mut below_minimum = named("b", Side::Buy);
+    below_minimum.quantity = 1.0;
+    let cycle = [
+        OrderRequest::Submit(named("a", Side::Buy)),
+        OrderRequest::Submit(below_minimum),
+        OrderRequest::Cancel(cancel_named("unknown", Side::Buy)),
+        OrderRequest::Submit(named("c", Side::Sell)),
+    ];
+    assert_eq!(together(&mut v, &cycle), [true, false, false, true]);
+    let data = v.transport().sent[0].clone();
+    assert_eq!(word(&data, 6), 2);
+    // The refused order took no cloid.
+    assert_eq!(action(&data, 0), [0, 2, PRICE, QUOTE, 1]);
+    assert_eq!(action(&data, 1), [0, 3, PRICE, BASE, 2]);
+}
+
+#[test]
+fn a_batch_limit_that_does_not_rest_is_rejected_alone() {
+    let mut v = venue();
+    let cycle = [
+        OrderRequest::Submit(named("a", Side::Buy)),
+        OrderRequest::Submit(named("b", Side::Sell)),
+    ];
+    assert_eq!(together(&mut v, &cycle), [true, true]);
+    // Crystal skips a limit that would cross instead of reverting the batch.
+    v.transport_mut()
+        .receipts
+        .push_back(receipt(1, vec![batch_log(&[update(1, 2, PRICE, QUOTE)])]));
+    let events = v.poll();
+    assert_eq!(ids(&events), [("accepted", "a"), ("rejected", "b")]);
+    assert!(matches!(
+        &events[1],
+        OrderEvent::Rejected {
+            reason: RejectReason::PostOnlyWouldCross(_),
+            transaction_hash: Some(_),
+            ..
+        }
+    ));
+    assert!(v.check_health().is_ok());
+}
+
+#[test]
+fn a_reverted_batch_rejects_every_action_and_leaves_resting_orders_live() {
+    let mut v = venue();
+    accept(&mut v, Side::Buy);
+    let cycle = [
+        OrderRequest::Cancel(cancel("test-order")),
+        OrderRequest::Submit(named("b", Side::Sell)),
+    ];
+    assert_eq!(together(&mut v, &cycle), [true, true]);
+    let mut reverted = receipt(2, vec![]);
+    reverted.success = false;
+    v.transport_mut().receipts.push_back(reverted);
+    let events = v.poll();
+    assert_eq!(
+        ids(&events),
+        [("cancel_rejected", "test-order"), ("rejected", "b")]
+    );
+    // The cancel was rolled back with the batch, which cancel recovery
+    // answers with a cancel of its own; the limit reverted.
+    assert!(matches!(
+        events.as_slice(),
+        [
+            OrderEvent::CancelRejected {
+                reason: RejectReason::BatchRolledBack,
+                ..
+            },
+            OrderEvent::Rejected {
+                reason: RejectReason::Reverted(_),
+                ..
+            }
+        ]
+    ));
+    // The order still rests, so it can be canceled again.
+    v.cancel(cancel("test-order")).unwrap();
+    assert!(v.check_health().is_ok());
+}
+
+#[test]
+fn a_batch_that_cannot_be_sent_reserves_nothing() {
+    let mut v = venue();
+    let cycle = [
+        OrderRequest::Submit(named("a", Side::Buy)),
+        OrderRequest::Submit(named("b", Side::Sell)),
+    ];
+    v.transport_mut().fail_send = true;
+    assert_eq!(together(&mut v, &cycle), [false, false]);
+    v.transport_mut().fail_send = false;
+    assert_eq!(together(&mut v, &cycle), [true, true]);
+    let data = v.transport().sent[0].clone();
+    assert_eq!(action(&data, 0)[4], 1);
+    assert_eq!(action(&data, 1)[4], 2);
+}
+
+#[test]
+fn a_batch_cancel_of_an_order_filled_first_is_accepted() {
+    let mut v = venue();
+    accept(&mut v, Side::Buy);
+    let cycle = [
+        OrderRequest::Cancel(cancel("test-order")),
+        OrderRequest::Submit(named("b", Side::Sell)),
+    ];
+    assert_eq!(together(&mut v, &cycle), [true, true]);
+    // The fill lands first, so Crystal finds nothing to cancel and skips it.
+    v.transport_mut().receipts.extend([
+        full_fill(),
+        receipt(2, vec![batch_log(&[update(2, 3, PRICE, BASE)])]),
+    ]);
+    assert_eq!(
+        ids(&v.poll()),
+        [
+            ("filled", "test-order"),
+            ("accepted", "b"),
+            ("cancel_accepted", "test-order")
+        ]
+    );
+    assert!(v.check_health().is_ok());
+}
+
+#[test]
+fn a_batch_can_cancel_an_order_it_rests() {
+    let mut v = venue();
+    let cycle = [
+        OrderRequest::Submit(named("a", Side::Buy)),
+        OrderRequest::Cancel(cancel_named("a", Side::Buy)),
+        // The order is already being canceled.
+        OrderRequest::Cancel(cancel_named("a", Side::Buy)),
+    ];
+    assert_eq!(together(&mut v, &cycle), [true, true, false]);
+    v.transport_mut().receipts.push_back(receipt(
+        1,
+        vec![batch_log(&[
+            update(1, 2, PRICE, QUOTE),
+            update(1, 0, PRICE, QUOTE),
+        ])],
+    ));
+    assert_eq!(
+        ids(&v.poll()),
+        [("accepted", "a"), ("cancel_accepted", "a")]
+    );
+    assert!(v.check_health().is_ok());
+}
+
+#[test]
+fn a_batch_receipt_that_does_not_match_its_actions_is_fatal() {
+    for updates in [
+        // A placement at another price.
+        vec![update(1, 2, PRICE + 1, QUOTE), update(2, 3, PRICE, BASE)],
+        // An update for an order the batch did not name.
+        vec![update(1, 2, PRICE, QUOTE), update(9, 3, PRICE, BASE)],
+        // The same placement twice.
+        vec![update(1, 2, PRICE, QUOTE), update(1, 2, PRICE, QUOTE)],
+    ] {
+        let mut v = venue();
+        let cycle = [
+            OrderRequest::Submit(named("a", Side::Buy)),
+            OrderRequest::Submit(named("b", Side::Sell)),
+        ];
+        assert_eq!(together(&mut v, &cycle), [true, true]);
+        v.transport_mut()
+            .receipts
+            .push_back(receipt(1, vec![batch_log(&updates)]));
+        assert!(v.poll().is_empty());
+        assert!(v.check_health().is_err());
+    }
+}
+
+#[test]
+fn a_successful_batch_cancel_of_a_live_order_with_no_update_is_fatal() {
+    let mut v = venue();
+    accept(&mut v, Side::Buy);
+    let cycle = [
+        OrderRequest::Cancel(cancel("test-order")),
+        OrderRequest::Submit(named("b", Side::Sell)),
+    ];
+    assert_eq!(together(&mut v, &cycle), [true, true]);
+    v.transport_mut()
+        .receipts
+        .push_back(receipt(2, vec![batch_log(&[update(2, 3, PRICE, BASE)])]));
+    assert!(v.poll().is_empty());
+    assert!(v.check_health().is_err());
+}
+
+#[test]
+fn a_long_cycle_that_cannot_be_sent_reserves_nothing() {
+    let mut v = venue();
+    let cycle: Vec<OrderRequest> = (0..101)
+        .map(|i| OrderRequest::Submit(named(&format!("order-{i}"), Side::Buy)))
+        .collect();
+    v.transport_mut().fail_send = true;
+    assert_eq!(together(&mut v, &cycle), [false; 101]);
+    assert!(v.transport().sent.is_empty());
+    v.transport_mut().fail_send = false;
+    assert_eq!(together(&mut v, &cycle), [true; 101]);
+    assert_eq!(action(&v.transport().sent[0], 0)[4], 1);
+}
+
+#[test]
+fn a_long_cycle_is_split_into_batches_of_a_hundred() {
+    let mut v = venue();
+    let cycle: Vec<OrderRequest> = (0..101)
+        .map(|i| OrderRequest::Submit(named(&format!("order-{i}"), Side::Buy)))
+        .collect();
+    assert_eq!(together(&mut v, &cycle), [true; 101]);
+    let sent = &v.transport().sent;
+    assert_eq!(sent.len(), 2);
+    assert_eq!([word(&sent[0], 6), word(&sent[1], 6)], [100, 1]);
+    assert_eq!(action(&sent[1], 0)[4], 101);
+    assert_eq!(v.transport().gas_limits, [14_300_000, 440_000]);
 }
