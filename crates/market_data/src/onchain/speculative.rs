@@ -38,10 +38,9 @@ use monte_engine::MarketDataUpdate;
 use anyhow::Result;
 use std::collections::BTreeMap;
 
-/// Heights of proposals kept waiting to apply. Proposals arrive about 2.5 a
-/// second and are applied or dropped within one or two, so this only bounds
-/// a backlog while finalized blocks stop arriving.
-const PENDING_HEIGHTS: usize = 64;
+/// Heights of proposals kept. Must outlast the finalized path's lag: Base
+/// finalizes with L1, 20 to 60 minutes behind at 5 blocks a second.
+const PENDING_HEIGHTS: usize = 32_768;
 
 /// One packet the finalized path published for a block, kept for the
 /// proposed channel to check its own against, or to forward if it never
@@ -239,7 +238,25 @@ impl<V: OnchainVenue, S: LiveSink> Speculator<V, S> {
             .cloned()
     }
 
-    /// Its receipts never arrived in time: the finalized path supplies it.
+    /// Heights to catch up from headers: from the next height the book needs,
+    /// when it has no proposal, to the newest proposal waiting.
+    pub(crate) fn catch_up(&self) -> Option<std::ops::RangeInclusive<u64>> {
+        let book = self.book.as_ref()?;
+        let next = book.chain.last().map_or(book.base.number, |tip| tip.number) + 1;
+        if self.pending.get(&next).is_some_and(|competing| !competing.is_empty()) {
+            return None;
+        }
+        let newest = self
+            .pending
+            .range(next..)
+            .rev()
+            .find(|(_, competing)| !competing.is_empty())
+            .map(|(&number, _)| number)?;
+        Some(next..=newest)
+    }
+
+    /// Its receipts never arrived in time: catch-up retries it, and failing
+    /// that the finalized path supplies it.
     pub(crate) fn give_up(&mut self, block: &ProposedBlock) {
         if let Some(competing) = self.pending.get_mut(&block.number) {
             competing.retain(|seen| seen.hash != block.hash);
