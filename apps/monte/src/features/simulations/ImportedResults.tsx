@@ -5,6 +5,7 @@ import { setCompare, simView } from "../../lib/simulations.ts";
 import type { SimulationCase, SimulationInstrumentStats } from "../../lib/types.ts";
 import { MarketName } from "../assets/MarketIdentity.tsx";
 import { importResults, noteLabels, type ImportedRun } from "./importResults.ts";
+import { replayUtc } from "./research.ts";
 import { removeRun, saveRun } from "./library.ts";
 
 export function ImportButton({ onImported, onError }: { onImported: () => void; onError: (message: string) => void }) {
@@ -77,12 +78,6 @@ const columns: Column<InstrumentRow>[] = [
   { key: "mark", header: "End mark", align: "right", render: row => f.price(row.ending_mark_price) },
 ];
 
-function utc(ns: string) {
-  const seconds = new Date(Number(BigInt(ns) / 1_000_000n)).toISOString().slice(0, 19).replace("T", " ");
-  const fraction = ns.padStart(9, "0").slice(-9).replace(/0+$/, "");
-  return fraction ? `${seconds}.${fraction}` : seconds;
-}
-
 export function ImportedResults({ run, sim }: { run: ImportedRun; sim: SimulationCase }) {
   const rows = sim.instruments.map(instrument => ({ instrument, ...sim.summary.instr_stats![instrument] }));
   const keys = Object.keys(noteLabels) as (keyof typeof noteLabels)[];
@@ -103,10 +98,10 @@ export function ImportedResults({ run, sim }: { run: ImportedRun; sim: Simulatio
       <Card>
         <CardHeader title="Run details" subtitle="Imported on this device" />
         <CardBody><dl className="sim__notes">
-          <div><dt>Window (UTC)</dt><dd>{sim.replay ? `${utc(sim.replay.start)} → ${utc(sim.replay.end)}` : "Reimport to verify this window."}</dd></div>
+          <div><dt>Window (UTC)</dt><dd>{sim.replay ? `${replayUtc(sim.replay.start)} → ${replayUtc(sim.replay.end)}` : "Reimport to verify this window."}</dd></div>
           {!run.study?.cutoff && (run.study?.phase === "out_of_sample" || run.study?.phase === "validation") &&
             <div><dt>Training end (UTC)</dt><dd>Not provided. Training overlap cannot be checked.</dd></div>}
-          {run.study?.cutoff && <div><dt>Training end (UTC)</dt><dd>{utc(run.study.cutoff)}</dd></div>}
+          {run.study?.cutoff && <div><dt>Training end (UTC)</dt><dd>{replayUtc(run.study.cutoff)}</dd></div>}
           {run.study?.baseline && <div><dt>Suggested baseline</dt><dd>{run.study.baseline}</dd></div>}
           {run.study?.recordedAt != null && <div><dt>Recorded (UTC)</dt><dd>{new Date(run.study.recordedAt).toISOString()}</dd></div>}
           <div><dt>Spec SHA-256</dt><dd><code>{run.specHash}</code></dd></div>

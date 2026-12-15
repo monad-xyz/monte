@@ -19,6 +19,7 @@ import type { SimulationCase, SimulationDetail, SimulationRun } from "../../lib/
 import { ImportButton, RemoveRun, baseQuantity } from "./ImportedResults.tsx";
 import { HistoryNav, PhaseTag } from "./ResearchHistory.tsx";
 import { baselineOf, deltaText, PHASES, type Phase } from "./research.ts";
+import { SimulationJobs } from "./SimulationJobs.tsx";
 import { useLibrary } from "./library.ts";
 import type { ImportedRun } from "./importResults.ts";
 import { navigate, routeHref } from "../../app/router.ts";
@@ -504,6 +505,7 @@ function CompareDock({ chosen }: { chosen: string[] }) {
 }
 
 export function SimulationsPage() {
+  const [review, setReview] = useState<string[]>();
   const backend = useSimulationList();
   const [error, setError] = useState("");
   const reload = useListReload();
@@ -532,6 +534,14 @@ export function SimulationsPage() {
       setCompare(chosen);
     }
   }, [local, library.loadedComparison, compare, chosen]);
+  // Wait for the library read before moving focus from Save & review.
+  useEffect(() => {
+    if (!review) return;
+    if (compare.join() !== review.join() || library.failed) return setReview(undefined);
+    if (!library.loadedComparison) return;
+    document.getElementById("sims-compare")?.focus();
+    setReview(undefined);
+  }, [review, compare, library.failed, library.loadedComparison]);
   // While nothing is picked, the first boxes pulse a few times, one after another.
   const pulse = new Map<string, number>(chosen.length ? [] : cases.slice(0, PULSING).map((sim, i) => [sim.id, i]));
   // A comparison that appears is not scrolled to: the page stays where the
@@ -605,6 +615,7 @@ export function SimulationsPage() {
         {error && <Notice live tone="warning">{error}</Notice>}
         {library.failed && <Notice tone="warning">Could not read the local library. Reload to try again.</Notice>}
         {library.temporary && <Notice tone="warning">Local storage is unavailable. Imports will last until you reload.</Notice>}
+        <SimulationJobs onCompare={setReview} />
         {body}
       </div>
     </div>

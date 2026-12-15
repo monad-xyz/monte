@@ -1,4 +1,4 @@
-"""Write a local, self-contained review of a completed strategy simulation."""
+"""Prepare offline simulation plans and export completed runs for review."""
 
 from __future__ import annotations
 
@@ -7,7 +7,10 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .strategy.simulation import StrategySimulation, StrategySimulationBatch
 
 _PHASES = ("training", "validation", "out_of_sample", "unspecified")
 _SETTINGS = (
@@ -82,11 +85,49 @@ class SimulationResearch:
             raise ValueError("The baseline must name a case in this batch")
         return names
 
-    def publish(self, spec: dict[str, Any], summary: dict[str, Any]) -> None:
-        """Publish the review after success. No strategy files or output paths are copied."""
+    def _metadata(self) -> dict[str, Any]:
+        metadata = {
+            field.name: getattr(self, field.name) for field in fields(SimulationResearch)
+            if field.name not in ("directory", "training_end_ns") and getattr(self, field.name) is not None
+        }
+        if self.training_end_ns is not None:
+            metadata["training_end_ns"] = str(self.training_end_ns)
+        return metadata
+
+    def prepare_plan(self, simulation: StrategySimulation | StrategySimulationBatch) -> Path:
+        """Package a replay for local approval without preparing outputs or running it."""
+        from .strategy.simulation import StrategySimulationBatch
+
+        if self.findings is not None:
+            raise ValueError("A plan cannot include findings from a completed run")
+        batch = isinstance(simulation, StrategySimulationBatch)
+        if batch and not simulation.cases:
+            raise ValueError("A simulation batch requires at least one case")
+        spec = simulation.to_dict()
+        cases = simulation.cases if batch else [simulation]
+        self.validate(spec, *(case.output.directory for case in cases))
+        rows = spec["strategy_cases"] if batch else [spec]
+        inputs = {}
+        for i, (row, case) in enumerate(zip(rows, cases, strict=True)):
+            # Use generated filenames even when a case label contains separators.
+            name = f"case-{i}.json"
+            row.pop("output", None)
+            row["strategy_path"] = name
+            inputs[name] = case.strategy.to_json().encode()
+        if sum(map(len, inputs.values())) > 8 * 1024 * 1024:
+            raise ValueError("The plan exceeds the 8 MiB strategy limit")
+        inputs["research.json"] = _encode(self._metadata())
+        inputs["simulation.json"] = _encode(spec)
+        if len(inputs["simulation.json"]) > 8 * 1024 * 1024:
+            raise ValueError("The simulation spec exceeds 8 MiB")
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+        for name, data in inputs.items():
+            (self.directory / name).write_bytes(data)
+        return self.directory
+
+    def _review_spec(self, spec: dict[str, Any]) -> dict[str, Any]:
         names = self.validate(spec)
         rows = spec.get("strategy_cases") or []
-        cutoff = self.training_end_ns
         review = {key: spec[key] for key in _SETTINGS if key in spec}
         # Preserve source differences for comparison without retaining the path.
         if spec.get("market_data_root"):
@@ -97,7 +138,17 @@ class SimulationResearch:
                                   if row.get("starting_positions") is not None else {})}
                 for name, row in zip(names, rows)
             ]
-        if len(rows) > 1 or "strategies" in summary:
+        return review
+
+    def spec_fingerprint(self, spec: dict[str, Any]) -> str:
+        """Bind a launch preview to the exact replay settings in its eventual review."""
+        return sha256(_encode(self._review_spec(spec))).hexdigest()
+
+    def publish(self, spec: dict[str, Any], summary: dict[str, Any]) -> None:
+        """Publish the review after success. No strategy files or output paths are copied."""
+        review = self._review_spec(spec)
+        names = [row["name"] for row in review.get("strategy_cases", [])]
+        if len(names) > 1 or "strategies" in summary:
             results = summary.get("strategies")
             if not names or not isinstance(results, dict) or set(results) != set(names):
                 raise ValueError("Summary cases differ from the simulation spec")
@@ -110,12 +161,7 @@ class SimulationResearch:
 
         spec_bytes = _encode(review)
         summary_bytes = _encode(summary)
-        metadata = {
-            field.name: getattr(self, field.name) for field in fields(SimulationResearch)
-            if field.name not in ("directory", "training_end_ns") and getattr(self, field.name) is not None
-        }
-        if cutoff is not None:
-            metadata["training_end_ns"] = str(cutoff)
+        metadata = self._metadata()
         metadata.update(
             recorded_at=datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
             spec_sha256=sha256(spec_bytes).hexdigest(),

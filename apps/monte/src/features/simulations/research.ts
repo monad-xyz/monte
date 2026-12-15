@@ -7,6 +7,12 @@ export const PHASES = {
 };
 export type Phase = keyof typeof PHASES;
 
+export function replayUtc(ns: string) {
+  const seconds = new Date(Number(BigInt(ns) / 1_000_000n)).toISOString().slice(0, 19).replace("T", " ");
+  const fraction = ns.padStart(9, "0").slice(-9).replace(/0+$/, "");
+  return fraction ? `${seconds}.${fraction}` : seconds;
+}
+
 export interface Study {
   phase: Phase;
   baseline?: string;

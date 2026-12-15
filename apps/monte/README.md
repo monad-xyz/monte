@@ -161,8 +161,8 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
   the current rate, and every balance, with a link to the explorer. The
   strategy reads balances every 30 s; one that failed or is older than 90 s
   shows as unavailable, not as a number that may no longer hold.
-- **Simulations** (`#/simulations`, `g` then `m`) lets you [import local results](#import-simulation-results)
-  or browse backend runs. Backend runs have a card per run and a row per case with PnL
+- **Simulations** (`#/simulations`, `g` then `m`) lets you [run offline simulations](#run-an-offline-simulation),
+  [import local results](#import-simulation-results) or browse backend runs. Backend runs have a card per run and a row per case with PnL
   (and after gas, when the spec counts it), max drawdown, fills, volume, the
   passive share, the reject rate and the furthest position. Ticking two to
   four cases shows their figures side by side, the best comparable values in
@@ -258,6 +258,111 @@ in the LiveViewer's own embedded faces, Inter and Roboto Mono
 Markouts are shown as the strategy reports them: each fill marked to its
 instrument's markout mark (the microprice without our own orders, see
 `docs/glossary.md`) at each horizon, net of fees.
+
+## Run an offline simulation
+
+Use the local mock with `monte` or the mock and development server. Open
+**Simulations → Run simulation**. The launcher appears only with a connected
+mock through the same-origin proxy. It needs Python 3.10+ and does not
+require trading controls. Live connections have no launcher.
+
+1. Choose a prepared plan and check the hypothesis, data, UTC window,
+   instruments, cases and suggested baseline. The built-in **Demo · Fee
+   comparison** uses synthetic fills and needs no simulator binary.
+2. Select **Start demo** or **Start simulation**. The local worker prepares
+   inputs, runs the replay and writes the report. The demo counts processed
+   fills. Recorded replays show the current stage and elapsed time because
+   the simulator does not report a completion percentage.
+3. You can leave Simulations or reload the page while the mock keeps
+   running. **Cancel run** asks for confirmation. A cancelled or failed
+   run cannot be imported. Only one run can be active at a time.
+4. **Save & review** verifies the report and saves it to **Imported**.
+   A single case opens directly. A batch replaces the current comparison
+   with the first four cases, including the suggested baseline if necessary.
+   The demo should show 24 fills per case and a PnL difference of +0.2544 USDC.
+   The mock keeps only the last five runs in memory. Save reports before
+   closing the mock or starting enough runs to evict them.
+
+### Prepare a recorded replay
+
+With a prebuilt release `strategy_simulation` in the repository's
+`target/release` directory, the launcher also offers a five-case example
+using recorded test data. To use a different installation, set
+`MONTE_STRATEGY_SIMULATION_BINARY` to the absolute path of a trusted release
+binary before starting the mock. The worker never builds a binary.
+
+To review a plan before running it, point the mock at a private directory
+outside the repository. This replaces the recorded example. The synthetic
+demo stays available. You can preview plans even without the simulator.
+
+```sh
+export MONTE_SIMULATION_PLANS="$HOME/.monte/plans"
+monte
+```
+
+Give the research agent the same directory and a hypothesis. Ask it to
+check the available recording window and prepare a local plan for review.
+For example, given a Python `StrategySimulationBatch` named `batch` with
+a case named `control`, the agent can use the following code.
+
+```python
+import os
+from pathlib import Path
+from monte.simulation_research import SimulationResearch
+
+plans = Path(os.environ["MONTE_SIMULATION_PLANS"])
+study = SimulationResearch(
+    plans / "width-01",
+    title="Width comparison",
+    hypothesis="Do wider quotes reduce rejects?",
+    baseline="control",
+    parameters="Only quote width varies.",
+)
+study.prepare_plan(batch)
+```
+
+Use a fresh folder for each plan. For a single `StrategySimulation`, omit
+`baseline`. Preparing a plan writes the inputs without creating simulation
+outputs or launching a process. Include dataset coverage and assumptions
+in `dataset`, `parameters` and `limitations`. Keep the plan private because it
+contains the full strategies. Completed reviews omit strategy definitions
+and cannot serve as plans.
+
+Open **Simulations → Run simulation** and choose the plan. Reopen the
+dialog to pick up new plans. Restart the mock only if you change the
+configured directory or binary path.
+
+For manual preparation, each of the 1–32 plan folders needs these files.
+
+- A runnable `simulation.json` for one strategy or a batch, with recorded
+  data available locally. Relative data roots resolve from the repository.
+  Keep strategy JSON files inside the plan folder. Each `strategy_path`
+  resolves relative to that folder. Existing output paths are discarded.
+- A `research.json` with a title and hypothesis. Optional inputs are
+  `phase`, `training_end_ns` (decimal string), `baseline` (case name),
+  `dataset`, `revision`, `parameters` and `limitations`. Use the same hypothesis
+  for related trials. Leave findings and the recording timestamp out.
+  For example, for a batch containing a case named `control` use the following.
+
+```json
+{
+  "title": "Width comparison",
+  "hypothesis": "Do wider quotes reduce rejects?",
+  "phase": "training",
+  "baseline": "control",
+  "parameters": "Only quote width varies."
+}
+```
+
+The worker checks the selected input fingerprint again before launch,
+runs from temporary copies
+and uses `SimulationResearch` to package the returned summary. The page
+submits only a plan ID and a single-use ticket. It cannot supply commands,
+executable paths or simulation files to the runner.
+
+Runs time out after one hour. If the connection drops, check the latest
+status before retrying. Restarting the mock clears the session. Previously
+saved reports remain in the local library for that origin.
 
 ## Import simulation results
 
@@ -728,6 +833,7 @@ act on that control, not on the page.
 | `src/lib/priceGrid.ts` | A book on a fixed price grid: rows, zoom, recentring, price to height (pure, tested) |
 | `src/app/` | Shell, routes and URL state, keyboard, command menu, confirmed controls, tab title and notifications |
 | `mock/backend.mjs` | Synthetic backend for development |
+| `mock/simulationJobs.mjs`, `scripts/simulation-worker.py` | Local job tracking, offline replay and review export |
 
 ### Design system
 

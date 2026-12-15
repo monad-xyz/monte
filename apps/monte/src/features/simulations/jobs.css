@@ -1,0 +1,31 @@
+.sim-jobs__row, .sim-jobs__line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.sim-jobs__row {
+  justify-content: space-between;
+  padding: var(--space-4) var(--space-6);
+  gap: var(--space-3);
+}
+.sim-jobs__row + .sim-jobs__row, .sim-jobs details { border-top: 1px solid var(--color-divider); }
+.sim-jobs__copy { display: grid; flex: 1 1 16rem; min-width: 0; gap: var(--space-1); overflow-wrap: anywhere; }
+.sim-jobs__copy h2 { margin: 0; font-size: var(--text-lg); font-weight: var(--weight-semibold); }
+.sim-jobs__copy strong, .sim-launch strong { font-weight: var(--weight-medium); }
+.sim-jobs__copy p { color: var(--color-critical); margin: 0; }
+.sim-jobs__meta, .sim-jobs summary { color: var(--color-text-muted); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+.sim-jobs summary { cursor: pointer; padding: var(--space-3) var(--space-6); }
+.sim-jobs__row:focus-visible, .sim-jobs summary:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset-inset); }
+.sim-jobs summary:hover { color: var(--color-text); }
+.sim-launch__plan {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-sunken);
+  overflow-wrap: anywhere;
+}
+.sim-launch__plan p { margin: 0; }
+.sim-launch__plan .sim__notes { font-size: var(--text-sm); }
+.sim-launch .ds-native-select { max-width: 100%; width: 100%; }

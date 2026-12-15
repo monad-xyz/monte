@@ -34,6 +34,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { createSimulationJobs } from "./simulationJobs.mjs";
 import { simulationDetail, simulationList } from "./simulations.mjs";
 
 const PORT = Number(process.env.PORT || 8787);
@@ -1114,8 +1115,13 @@ function refuseControl(res, cors, code, message) {
   return send(res, code, JSON_TYPE, JSON.stringify({ accepted: false, message }), cors);
 }
 
+const jobs = LOOPBACK_HOST.test(HOST) ? createSimulationJobs() : null;
 export const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://localhost");
+  if (jobs && (url.pathname === "/simulations/jobs" || url.pathname.startsWith("/simulations/jobs/"))) {
+    void jobs.handle(req, res, url.pathname).catch(() => res.destroy());
+    return;
+  }
   const cors = corsHeaders(req);
   if (cors === null) return send(res, 403, TEXT_TYPE, "forbidden\n");
   if (req.method === "OPTIONS") {
@@ -1220,6 +1226,7 @@ export const server = http.createServer((req, res) => {
   }
 });
 
+server.once("close", () => jobs?.close());
 server.listen(PORT, HOST, () => {
   if (PORT === 0) return; // The desktop launcher reports the result of its readiness check.
   const base = `http://${HOST}:${PORT}/`;
