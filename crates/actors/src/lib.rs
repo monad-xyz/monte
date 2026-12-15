@@ -1384,6 +1384,55 @@ mod tests {
     }
 
     #[test]
+    fn quoter_modify_mode_skips_noop_same_quote_reprice() {
+        let mut params = sample_actor_params("Quoter:q1");
+        params.baseline_edge_bps = 1.0;
+        let quoter = Quoter::with_price_change_mode(
+            params,
+            0.0, // cancel_outward_edge_bps == submit_edge_bps == 1.0 bps
+            QuoterPriceChangeMode::Modify,
+        );
+        // Fair value 100.00000000001 -> raw sell = 100.01000000001, which
+        // snap_to_grid_index snaps down to tick 100.01 (same as resting).
+        // Meanwhile resting_edge_bps ~= 0.9999999999 < 1.0 (outward band).
+        // Must not emit a no-op ModifyLimit at the identical price and quantity.
+        let mut context = ctx(
+            0.0,
+            StrategyMode::Normal,
+            true,
+            vec![
+                resting_order(Side::Buy, 99.99, 1000.0),
+                resting_order(Side::Sell, 100.01, 1000.0),
+            ],
+        );
+        context.fair_value.value = SignalValue::Number(100.00000000001);
+
+        let sell_intents: Vec<_> = quoter
+            .on_signal_update(&context)
+            .into_iter()
+            .filter(|intent| {
+                matches!(
+                    intent,
+                    OrderIntent::ModifyLimit {
+                        side: Side::Sell,
+                        ..
+                    } | OrderIntent::Cancel {
+                        side: Side::Sell,
+                        ..
+                    } | OrderIntent::SubmitLimit {
+                        side: Side::Sell,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert!(
+            sell_intents.is_empty(),
+            "must not emit a no-op ModifyLimit at the same price and quantity: {sell_intents:?}"
+        );
+    }
+
+    #[test]
     fn quoter_keeps_quotes_inside_prop_improve_band() {
         let quoter = Quoter::with_price_change_mode_prop_improve_and_post_only(
             sample_actor_params("Quoter:q1"),

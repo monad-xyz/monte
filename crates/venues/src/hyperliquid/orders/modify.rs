@@ -4,8 +4,8 @@
 
 use super::replies::StatusView;
 use super::{
-    Batch, CancelState, Cloid, HyperliquidOrders, MAX_POSTS_IN_FLIGHT, MODIFY_PLACEMENT_FAILED,
-    MODIFY_TARGET_GONE, Post, cloid_text,
+    Batch, CancelState, Cloid, HyperliquidOrders, MAX_BATCH_SIZE, MAX_POSTS_IN_FLIGHT,
+    MODIFY_PLACEMENT_FAILED, MODIFY_TARGET_GONE, Post, cloid_text,
 };
 use crate::hyperliquid::wire::Wire;
 use crate::worker::{Stamp, VenueEvent};
@@ -15,6 +15,11 @@ use monte_execution::{ExecutionError, OrderEvent, RejectReason, ReplaceOrderRequ
 impl HyperliquidOrders {
     /// Queue a modify that cancels `request.cancel`'s order and rests
     /// `request.submit` under its own cloid, or say why it cannot be sent.
+    ///
+    /// The parent's placement or modify must already have been posted
+    /// (`placement_sent`): chaining onto an unsent order still sitting in
+    /// `queued_places` or `queued_modifies` (for example while `in_flight` is
+    /// full) would build an unbounded unsent queue.
     pub(crate) fn replace(
         &mut self,
         request: &ReplaceOrderRequest,
@@ -33,6 +38,12 @@ impl HyperliquidOrders {
                 old.internal_order_id
             )));
         }
+        if !old.placement_sent {
+            return Err(RejectReason::OrderNotLive(format!(
+                "Hyperliquid order {} has not been sent yet",
+                old.internal_order_id
+            )));
+        }
         if !matches!(
             (request.submit.order_type, request.submit.time_in_force),
             (OrderType::Limit, TimeInForce::Gtc)
@@ -48,44 +59,47 @@ impl HyperliquidOrders {
         Ok(())
     }
 
-    /// The queued modifies as one signed post, or `None` when there are none
-    /// or too many posts are in flight.
-    pub(super) fn modify_post(&mut self, now: Timestamp) -> Result<Option<Post>, String> {
-        let modifies: Vec<(Cloid, Cloid)> = std::mem::take(&mut self.queued_modifies)
+    /// Sign queued modifies into `batchModify` posts of at most
+    /// [`MAX_BATCH_SIZE`] entries each, stopping once [`MAX_POSTS_IN_FLIGHT`]
+    /// are outstanding and leaving any remainder queued.
+    pub(super) fn modify_posts(
+        &mut self,
+        now: Timestamp,
+        posts: &mut Vec<Post>,
+    ) -> Result<(), String> {
+        let mut modifies: Vec<(Cloid, Cloid)> = std::mem::take(&mut self.queued_modifies)
             .into_iter()
             .filter(|(_, child)| self.orders.contains_key(child))
             .collect();
-        if modifies.is_empty() {
-            return Ok(None);
-        }
-        if self.in_flight.len() >= MAX_POSTS_IN_FLIGHT {
-            self.queued_modifies = modifies;
-            return Ok(None);
-        }
-        let entries = modifies
-            .iter()
-            .map(|(parent, child)| {
-                Wire::Map(vec![
-                    ("oid", Wire::Str(cloid_text(*parent))),
-                    ("order", self.order_wire(*child)),
-                ])
-            })
-            .collect();
-        let action = Wire::Map(vec![
-            ("type", Wire::StaticStr("batchModify")),
-            ("modifies", Wire::Array(entries)),
-        ]);
-        for (parent, child) in &modifies {
-            if let Some(order) = self.orders.get_mut(parent) {
-                order.cancel_early = order.placing;
+        while !modifies.is_empty() && self.in_flight.len() < MAX_POSTS_IN_FLIGHT {
+            let take = modifies.len().min(MAX_BATCH_SIZE);
+            let chunk: Vec<(Cloid, Cloid)> = modifies.drain(..take).collect();
+            let entries = chunk
+                .iter()
+                .map(|(parent, child)| {
+                    Wire::Map(vec![
+                        ("oid", Wire::Str(cloid_text(*parent))),
+                        ("order", self.order_wire(*child)),
+                    ])
+                })
+                .collect();
+            let action = Wire::Map(vec![
+                ("type", Wire::StaticStr("batchModify")),
+                ("modifies", Wire::Array(entries)),
+            ]);
+            for (parent, child) in &chunk {
+                if let Some(order) = self.orders.get_mut(parent) {
+                    order.cancel_early = order.placing;
+                }
+                self.orders
+                    .get_mut(child)
+                    .expect("filtered open")
+                    .placement_sent = true;
             }
-            self.orders
-                .get_mut(child)
-                .expect("filtered open")
-                .placement_sent = true;
+            posts.push(self.post(action, Some(Batch::Modify(chunk)), now)?);
         }
-        self.post(action, Some(Batch::Modify(modifies)), now)
-            .map(Some)
+        self.queued_modifies = modifies;
+        Ok(())
     }
 
     /// One modify's status. Accepted, it answers the new order as a placement

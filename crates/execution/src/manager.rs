@@ -20,6 +20,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// pruned, or a long run would keep every order it ever placed.
 pub const PRUNED_ORDER_RETENTION_NS: Timestamp = 120 * 1_000_000_000;
 
+/// Maximum unanswered modifies allowed in one pipelined chain on a venue that
+/// supports `ModifyPipelining`. Caps worst-case `replaced_order_gone` reject
+/// cascades if the resting parent fills or an earlier modify is overtaken in
+/// flight, well below submit-reject circuit breakers and adapter in-flight caps.
+pub const MAX_PIPELINED_MODIFY_DEPTH: usize = 8;
+
 pub struct OrderManager {
     strategy_id: StrategyId,
     next_nonce: u64,
@@ -116,8 +122,24 @@ impl OrderManager {
     ) -> Vec<RestingOrder> {
         self.resting_order_ids(actor_id, instrument)
             .filter_map(|internal_order_id| self.orders.get(internal_order_id))
-            .map(resting_order_from_live_order)
+            .map(|order| self.resting_order_for_actor(order))
             .collect()
+    }
+
+    fn resting_order_for_actor(&self, order: &LiveOrder) -> RestingOrder {
+        let mut resting = resting_order_from_live_order(order);
+        // A pending modify child whose chain no longer reaches an order on the
+        // book (for example, an earlier modify rejected out of order and rolled
+        // back its parent while this descendant is still in flight) is doomed
+        // to fail; report it as `PendingCancel` so Actors do not mistake it for
+        // the active quote over a newer live chain.
+        if order.status == OrderStatus::PendingSubmit
+            && order.parent_internal_order_id.is_some()
+            && !self.chain_reaches_the_book(order)
+        {
+            resting.status = ActorOrderStatus::PendingCancel;
+        }
+        resting
     }
 
     /// This strategy's orders on `instrument` that the venue's book shows:
@@ -818,22 +840,32 @@ impl OrderManager {
     /// On a venue that pipelines modifies (the venue capability table), the
     /// new order of a modify can be modified again before the venue answers:
     /// the venue applies the second modify to whichever order the first one
-    /// left, as long as that chain still leads to an order on the book (see
-    /// [`Self::chain_reaches_the_book`]). Any other order must be resting.
+    /// left, as long as that chain still leads to an order on the book and has
+    /// not reached [`MAX_PIPELINED_MODIFY_DEPTH`] unanswered modifies (see
+    /// [`Self::pipelined_chain_depth`]). Any other order must be resting.
     fn is_replaceable(&self, order: &LiveOrder) -> bool {
         let modifiable = order.is_modifiable()
             || (order.status == OrderStatus::PendingSubmit
                 && order.order_type == OrderType::Limit
                 && order.time_in_force == TimeInForce::Gtc
                 && venue_capabilities_for_instrument(&order.instrument).pipelines_modifies()
-                && self.chain_reaches_the_book(order));
+                && self
+                    .pipelined_chain_depth(order)
+                    .is_some_and(|depth| depth < MAX_PIPELINED_MODIFY_DEPTH));
         modifiable && self.is_cancelable(order)
     }
 
     /// Whether the unanswered modifies `order` ends still lead to an order on
-    /// the book: walking up through parents the venue has not answered, the
-    /// first answered one is still resting (with its own modify in flight, or
-    /// not).
+    /// the book.
+    fn chain_reaches_the_book(&self, order: &LiveOrder) -> bool {
+        self.pipelined_chain_depth(order).is_some()
+    }
+
+    /// The number of unanswered modifies in the chain `order` ends (`1` when
+    /// `order`'s direct parent is on the book), or `None` if the chain does
+    /// not lead to an order on the book: walking up through parents the venue
+    /// has not answered, the first answered one must still be resting (with
+    /// its own modify in flight, or not).
     ///
     /// Once that order has filled, been rejected, or otherwise left the book,
     /// the modify naming it fails, and so does every modify chained on that
@@ -842,25 +874,25 @@ impl OrderManager {
     /// requoting on every update can extend such a chain until the strategy
     /// stops on its reject limit. So the chain is left to fail; once its
     /// rejects arrive the Actor has no order and submits a fresh one.
-    fn chain_reaches_the_book(&self, order: &LiveOrder) -> bool {
+    fn pipelined_chain_depth(&self, order: &LiveOrder) -> Option<usize> {
+        let mut depth = 1usize;
         let mut parent = order.parent_internal_order_id.as_ref();
         while let Some(internal_order_id) = parent {
-            let Some(ancestor) = self.orders.get(internal_order_id) else {
-                return false;
-            };
+            let ancestor = self.orders.get(internal_order_id)?;
             match ancestor.status {
                 OrderStatus::PendingSubmit | OrderStatus::PendingSubmitAndCancel => {
+                    depth += 1;
                     parent = ancestor.parent_internal_order_id.as_ref();
                 }
-                OrderStatus::Resting | OrderStatus::PendingCancel => return true,
+                OrderStatus::Resting | OrderStatus::PendingCancel => return Some(depth),
                 OrderStatus::Filled
                 | OrderStatus::PendingFill
                 | OrderStatus::Canceled
                 | OrderStatus::Rejected
-                | OrderStatus::Expired => return false,
+                | OrderStatus::Expired => return None,
             }
         }
-        false
+        None
     }
 
     fn is_cancelable(&self, order: &LiveOrder) -> bool {

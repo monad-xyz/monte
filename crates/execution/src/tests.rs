@@ -598,6 +598,123 @@ fn a_pipelined_chain_on_a_rejected_order_is_not_extended() {
     );
 }
 
+/// When an intermediate modify in a 3-step pipelined chain (`A -> B -> C -> D`)
+/// overtakes its parent and rolls back `B` while `D` is still in flight, `D`
+/// is doomed (its parent `C` is `Rejected`). `OrderManager` reports `D` to
+/// Actors as `PendingCancel` so `preferred_resting_order` selects a newer live
+/// chain (`B -> E -> F`) instead of looping on `D`'s stale price.
+#[test]
+fn doomed_pipelined_modify_descendant_is_reported_as_pending_cancel() {
+    let instrument = "HYPERLIQUID.MONUSDCP";
+    let mut manager = live_bid_on(instrument);
+    let [_a, b, c, d, e, f] =
+        [1, 2, 3, 4, 5, 6].map(|n| InternalOrderId::from(format!("Strategy:test|Quoter:q1|buy|{n}")));
+
+    // A -> B (99.4) -> C (99.3) -> D (99.2)
+    manager
+        .apply_intents([modify_bid_on(instrument, 99.4)], 120)
+        .unwrap();
+    manager
+        .apply_intents([modify_bid_on(instrument, 99.3)], 121)
+        .unwrap();
+    manager
+        .apply_intents([modify_bid_on(instrument, 99.2)], 122)
+        .unwrap();
+
+    // C overtakes B: B rolls back (`BatchRolledBack`) and C is `Rejected`,
+    // while D is still `PendingSubmit` in flight.
+    for event in (Replacement {
+        parent: b.clone(),
+        child: c.clone(),
+    })
+    .rejected(125, RejectReason::ReplacedOrderGone, None)
+    {
+        manager.apply_order_event(event).unwrap();
+    }
+    assert_eq!(status(&manager, &b), OrderStatus::PendingSubmit);
+    assert_eq!(status(&manager, &c), OrderStatus::Rejected);
+    assert_eq!(status(&manager, &d), OrderStatus::PendingSubmit);
+
+    // Start a live chain off B: B -> E (99.3) -> F (99.5).
+    manager
+        .apply_intents([modify_bid_on(instrument, 99.3)], 126)
+        .unwrap();
+    manager
+        .apply_intents([modify_bid_on(instrument, 99.5)], 127)
+        .unwrap();
+    assert_eq!(status(&manager, &e), OrderStatus::PendingSubmitAndCancel);
+    assert_eq!(status(&manager, &f), OrderStatus::PendingSubmit);
+
+    let resting =
+        manager.resting_orders_for(&ActorId::from("Quoter:q1"), &InstrumentId::from(instrument));
+    let d_view = resting
+        .iter()
+        .find(|o| o.internal_order_id == d)
+        .expect("doomed D still tracked until its reject arrives");
+    assert_eq!(d_view.status, monte_actors::ActorOrderStatus::PendingCancel);
+    let f_view = resting
+        .iter()
+        .find(|o| o.internal_order_id == f)
+        .expect("live F present");
+    assert_eq!(f_view.status, monte_actors::ActorOrderStatus::PendingSubmit);
+
+    let preferred = monte_actors::preferred_resting_order(&resting, Side::Buy)
+        .expect("preferred buy order");
+    assert_eq!(
+        preferred.internal_order_id, f,
+        "Quoter must see live F, not doomed D"
+    );
+}
+
+/// Pipelined modify chains stop once `MAX_PIPELINED_MODIFY_DEPTH` unanswered
+/// modifies are in flight, preventing unbounded cascades during volatile moves,
+/// and resume as soon as an earlier modify is acknowledged.
+#[test]
+fn pipelined_modify_chain_stops_at_max_depth() {
+    use crate::manager::MAX_PIPELINED_MODIFY_DEPTH;
+    let instrument = "HYPERLIQUID.MONUSDCP";
+    let mut manager = live_bid_on(instrument);
+    let parent = InternalOrderId::from("Strategy:test|Quoter:q1|buy|1");
+
+    // Chain MAX_PIPELINED_MODIFY_DEPTH modifies without any acks.
+    let mut first_child = None;
+    for step in 0..MAX_PIPELINED_MODIFY_DEPTH {
+        let price = 99.4 - step as f64 * 0.01;
+        let reqs = manager
+            .apply_intents([modify_bid_on(instrument, price)], 120 + step as u64)
+            .unwrap();
+        assert_eq!(reqs.len(), 1, "step {step} should pipeline");
+        if first_child.is_none() {
+            first_child = Some(reqs[0].internal_order_id().clone());
+        }
+    }
+
+    // One more modify exceeds MAX_PIPELINED_MODIFY_DEPTH and is held back.
+    assert!(
+        manager
+            .apply_intents([modify_bid_on(instrument, 98.0)], 200)
+            .unwrap()
+            .is_empty(),
+        "must not exceed MAX_PIPELINED_MODIFY_DEPTH"
+    );
+
+    // Once the first modify is acknowledged, chain depth drops by 1 and another
+    // modify can be pipelined.
+    let first_child = first_child.unwrap();
+    for event in (Replacement {
+        parent,
+        child: first_child,
+    })
+    .accepted(205, VenueOrderId::from("venue-2"), None)
+    {
+        manager.apply_order_event(event).unwrap();
+    }
+    let reqs = manager
+        .apply_intents([modify_bid_on(instrument, 98.0)], 206)
+        .unwrap();
+    assert_eq!(reqs.len(), 1, "should resume pipelining after ack");
+}
+
 /// Elsewhere a modify waits for its answer, even where a pending order could
 /// be cancelled, and nowhere does a modify name a fresh unacknowledged submit.
 #[test]

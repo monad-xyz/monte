@@ -48,21 +48,23 @@ impl HyperliquidOrders {
         events
     }
 
-    /// A websocket post cancelling every open order by cloid, with its ID,
-    /// or `None` when nothing is open. Its caller reads the reply. Each order
+    /// Websocket posts cancelling every open order by cloid, chunked to at most
+    /// [`super::MAX_BATCH_SIZE`] cancels per signed action, with each post's
+    /// ID. Empty when nothing is open. Its caller reads each reply. Each order
     /// still ends by its own update: cancelled as requested if the strategy
     /// asked, expired if not.
-    pub(crate) fn cancel_all_post(
+    pub(crate) fn cancel_all_posts(
         &mut self,
         now: Timestamp,
-    ) -> Result<Option<(u64, String)>, String> {
+    ) -> Result<Vec<(u64, String)>, String> {
         let cloids = self.open_orders();
-        if cloids.is_empty() {
-            return Ok(None);
+        let mut posts = Vec::new();
+        for chunk in cloids.chunks(super::MAX_BATCH_SIZE) {
+            let action = self.cancel_action(chunk);
+            let id = self.next_post_id;
+            posts.push((id, self.post(action, None, now)?.text));
         }
-        let action = self.cancel_action(&cloids);
-        let id = self.next_post_id;
-        Ok(Some((id, self.post(action, None, now)?.text)))
+        Ok(posts)
     }
 
     /// Every open order, oldest first.

@@ -299,7 +299,14 @@ impl Quoter {
                 && improves_quote(side, resting.price, desired_price))
             || resting.quantity > desired_quantity
         {
-            self.reprice_side(ctx, side, desired_price, desired_quantity, intents);
+            self.reprice_side(
+                ctx,
+                side,
+                resting,
+                desired_price,
+                desired_quantity,
+                intents,
+            );
         }
     }
 
@@ -352,6 +359,7 @@ impl Quoter {
         &self,
         ctx: &ActorContext,
         side: Side,
+        resting: &RestingOrder,
         desired_price: f64,
         desired_quantity: f64,
         intents: &mut Vec<OrderIntent>,
@@ -396,7 +404,7 @@ impl Quoter {
                         instrument: self.params.instrument.clone(),
                         side,
                     });
-                } else {
+                } else if !same_quote(resting, desired_price, desired_quantity) {
                     intents.push(OrderIntent::ModifyLimit {
                         actor_id: self.params.id.clone(),
                         instrument: self.params.instrument.clone(),

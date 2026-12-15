@@ -40,8 +40,9 @@
 //!
 //! A replace is one `batchModify` entry: it names the old order by cloid and
 //! gives the new order its own cloid, so the venue cancels the one and rests
-//! the other, the order manager's parent and child. It goes out at once, even
-//! while the old order's own placement or modify is unanswered: the venue
+//! the other, the order manager's parent and child. It can go out while the
+//! old order's own placement or modify is already posted and unanswered (but
+//! not while the old order is still unsent in a local queue): the venue
 //! applies it to whichever order holds that cloid when it arrives. A modify
 //! that overtakes the placement it names finds no order and is refused, which
 //! reads as a rollback that leaves the old order to arrive and rest. A new
@@ -70,6 +71,11 @@ use std::collections::{HashMap, HashSet};
 
 /// Posts awaiting a reply, below the venue's limit of 100 per connection.
 pub(crate) const MAX_POSTS_IN_FLIGHT: usize = 64;
+
+/// Maximum entries in a single signed `order`, `cancelByCloid`, `cancel`, or
+/// `batchModify` action, keeping every signed action safely below Hyperliquid's
+/// per-action weight limit of 200 (`Signed action over weight limit of 200.`).
+pub(crate) const MAX_BATCH_SIZE: usize = 50;
 
 /// The venue's reply to a cancel whose order already left the book.
 const ORDER_GONE: &str = "never placed, already canceled, or filled";
@@ -443,13 +449,14 @@ impl HyperliquidOrders {
     }
 
     /// Sign the queued requests into websocket posts: cancels of placements
-    /// already sent, modifies, then placements. Cancels of unsent placements
-    /// are short-circuited locally before reaching here. Requests past the
-    /// in-flight limit wait for replies. An error is fatal: the signer refused
-    /// to sign.
+    /// already sent, modifies, then placements, chunked to at most
+    /// [`MAX_BATCH_SIZE`] entries per signed action. Cancels of unsent
+    /// placements are short-circuited locally before reaching here. Requests
+    /// past the in-flight limit wait for replies. An error is fatal: the signer
+    /// refused to sign.
     pub(crate) fn take_posts(&mut self, now: Timestamp) -> Result<Vec<Post>, String> {
         let mut posts = Vec::new();
-        let ready: Vec<Cloid> = std::mem::take(&mut self.queued_cancels)
+        let mut ready: Vec<Cloid> = std::mem::take(&mut self.queued_cancels)
             .into_iter()
             .filter(|cloid| {
                 self.orders
@@ -457,51 +464,48 @@ impl HyperliquidOrders {
                     .is_some_and(|order| order.cancel == CancelState::Queued)
             })
             .collect();
-        if let Some(post) = self.cancel_post(ready, now)? {
-            posts.push(post);
+        while !ready.is_empty() && self.in_flight.len() < MAX_POSTS_IN_FLIGHT {
+            let take = ready.len().min(MAX_BATCH_SIZE);
+            let chunk: Vec<Cloid> = ready.drain(..take).collect();
+            posts.push(self.cancel_post(chunk, now)?);
         }
-        if let Some(post) = self.modify_post(now)? {
-            posts.push(post);
+        if !ready.is_empty() {
+            self.queued_cancels.extend(ready);
         }
+        self.modify_posts(now, &mut posts)?;
         for tif in ["Alo", "Gtc", "Ioc"] {
             if self.in_flight.len() >= MAX_POSTS_IN_FLIGHT {
                 break;
             }
-            let (batch, rest): (Vec<Cloid>, Vec<Cloid>) = std::mem::take(&mut self.queued_places)
+            let (mut batch, rest): (Vec<Cloid>, Vec<Cloid>) = std::mem::take(&mut self.queued_places)
                 .into_iter()
                 .filter(|cloid| self.orders.contains_key(cloid))
                 .partition(|cloid| self.orders[cloid].tif == tif);
-            self.queued_places = rest;
-            if batch.is_empty() {
-                continue;
+            while !batch.is_empty() && self.in_flight.len() < MAX_POSTS_IN_FLIGHT {
+                let take = batch.len().min(MAX_BATCH_SIZE);
+                let chunk: Vec<Cloid> = batch.drain(..take).collect();
+                let orders = chunk.iter().map(|cloid| self.order_wire(*cloid)).collect();
+                let action = Wire::Map(vec![
+                    ("type", Wire::StaticStr("order")),
+                    ("orders", Wire::Array(orders)),
+                    ("grouping", Wire::StaticStr("na")),
+                ]);
+                for cloid in &chunk {
+                    self.orders
+                        .get_mut(cloid)
+                        .expect("filtered open")
+                        .placement_sent = true;
+                }
+                posts.push(self.post(action, Some(Batch::Place(chunk)), now)?);
             }
-            let orders = batch.iter().map(|cloid| self.order_wire(*cloid)).collect();
-            let action = Wire::Map(vec![
-                ("type", Wire::StaticStr("order")),
-                ("orders", Wire::Array(orders)),
-                ("grouping", Wire::StaticStr("na")),
-            ]);
-            for cloid in &batch {
-                self.orders
-                    .get_mut(cloid)
-                    .expect("filtered open")
-                    .placement_sent = true;
-            }
-            posts.push(self.post(action, Some(Batch::Place(batch)), now)?);
+            batch.extend(rest);
+            self.queued_places = batch;
         }
         Ok(posts)
     }
 
-    /// `cancels` as one signed post, or `None` when there are none; past the
-    /// in-flight limit they stay queued.
-    fn cancel_post(&mut self, cancels: Vec<Cloid>, now: Timestamp) -> Result<Option<Post>, String> {
-        if cancels.is_empty() {
-            return Ok(None);
-        }
-        if self.in_flight.len() >= MAX_POSTS_IN_FLIGHT {
-            self.queued_cancels.extend(cancels);
-            return Ok(None);
-        }
+    /// Sign a non-empty chunk of cancels into one websocket post.
+    fn cancel_post(&mut self, cancels: Vec<Cloid>, now: Timestamp) -> Result<Post, String> {
         for cloid in &cancels {
             let order = self.orders.get_mut(cloid).expect("filtered open");
             order.cancel = CancelState::Sent;
@@ -509,7 +513,6 @@ impl HyperliquidOrders {
         }
         let action = self.cancel_action(&cancels);
         self.post(action, Some(Batch::Cancel(cancels)), now)
-            .map(Some)
     }
 
     fn order_wire(&self, cloid: Cloid) -> Wire {

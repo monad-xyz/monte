@@ -568,15 +568,14 @@ impl Session {
         }
     }
 
-    /// Cancel every open order over the socket and wait for the reply.
+    /// Cancel every open order over the socket and wait for each reply.
     async fn cancel_all_on_socket(&mut self) -> Result<(), String> {
-        let Some((id, post)) = self.orders.cancel_all_post(now_timestamp_ns())? else {
-            return Ok(());
-        };
-        send_text(&mut self.socket, post).await?;
-        let reply = expect_post_reply(&mut self.socket, id, CANCEL_ALL_TIMEOUT).await?;
-        if reply["response"]["payload"]["status"] != "ok" {
-            return Err(format!("Hyperliquid cancel-all failed: {reply}"));
+        for (id, post) in self.orders.cancel_all_posts(now_timestamp_ns())? {
+            send_text(&mut self.socket, post).await?;
+            let reply = expect_post_reply(&mut self.socket, id, CANCEL_ALL_TIMEOUT).await?;
+            if reply["response"]["payload"]["status"] != "ok" {
+                return Err(format!("Hyperliquid cancel-all failed: {reply}"));
+            }
         }
         Ok(())
     }
@@ -881,22 +880,24 @@ impl Rest {
             return Ok(());
         }
         let asset = u64::from(orders.units().asset);
-        let cancels = oids
-            .iter()
-            .map(|oid| Wire::Map(vec![("a", Wire::UInt(asset)), ("o", Wire::UInt(*oid))]))
-            .collect();
-        let action = Wire::Map(vec![
-            ("type", Wire::str("cancel")),
-            ("cancels", Wire::Array(cancels)),
-        ]);
-        let response = self.exchange(orders, action).await?;
-        if let Some(statuses) = response["data"]["statuses"].as_array() {
-            for status in statuses {
-                if let Some(error) = status["error"].as_str()
-                    && !error.contains("already canceled")
-                    && !error.contains("never placed")
-                {
-                    return Err(format!("Hyperliquid cancel failed: {error}"));
+        for chunk in oids.chunks(super::orders::MAX_BATCH_SIZE) {
+            let cancels = chunk
+                .iter()
+                .map(|oid| Wire::Map(vec![("a", Wire::UInt(asset)), ("o", Wire::UInt(*oid))]))
+                .collect();
+            let action = Wire::Map(vec![
+                ("type", Wire::str("cancel")),
+                ("cancels", Wire::Array(cancels)),
+            ]);
+            let response = self.exchange(orders, action).await?;
+            if let Some(statuses) = response["data"]["statuses"].as_array() {
+                for status in statuses {
+                    if let Some(error) = status["error"].as_str()
+                        && !error.contains("already canceled")
+                        && !error.contains("never placed")
+                    {
+                        return Err(format!("Hyperliquid cancel failed: {error}"));
+                    }
                 }
             }
         }

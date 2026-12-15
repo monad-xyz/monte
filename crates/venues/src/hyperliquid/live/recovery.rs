@@ -129,7 +129,7 @@ impl Session {
 
     async fn open_and_cancel_all(&mut self) -> Result<Socket, String> {
         let mut socket = open_session(&self.websocket_url, &self.rest.account).await?;
-        if let Some((id, post)) = self.orders.cancel_all_post(now_timestamp_ns())? {
+        for (id, post) in self.orders.cancel_all_posts(now_timestamp_ns())? {
             send_text(&mut socket, post).await?;
             let reply = expect_post_reply(&mut socket, id, HANDSHAKE_TIMEOUT).await?;
             // A refused action comes back as an `action` reply with status
