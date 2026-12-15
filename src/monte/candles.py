@@ -59,7 +59,7 @@ def replay_candles(
     )
     binary = prebuilt_binary_override(CANDLE_REPLAY_BINARY_ENV)
     command = (
-        [str(binary.resolve())]
+        [str(binary)]
         if binary
         else [
             "cargo",
@@ -73,7 +73,7 @@ def replay_candles(
     with atomic_output(output_path) as output:
         result = subprocess.run(
             [*command, str(path)],
-            cwd=Path(__file__).resolve().parents[2],
+            cwd=None if binary else Path(__file__).resolve().parents[2],
             input=json.dumps(config, allow_nan=False),
             text=True,
             stdout=output,

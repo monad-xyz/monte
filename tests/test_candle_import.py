@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from monte.candles import download_candles
 
@@ -125,6 +126,47 @@ class CandleImportTests(unittest.TestCase):
             self.download("HYPERLIQUID.BTCUSDCP")
 
     @patch("monte.market_data.candles._request")
+    def test_okx_paginates_at_history_candles_limit(self, request):
+        def page(start_idx, end_idx):
+            rows = [[str(i * DAY), *OHLC, "500", "5", "60", "1"] for i in range(end_idx - 1, start_idx - 1, -1)]
+            return dict(code="0", data=rows)
+
+        request.side_effect = [page(0, 100), page(100, 101)]
+        rows = self.download("OKX.BTCUSDTP", 101)
+        self.assertEqual(len(rows), 101)
+        self.assertEqual(rows[0]["start_ns"], 0)
+        self.assertEqual(rows[-1]["start_ns"], 100 * DAY * 1_000_000)
+        first, second = request.call_args_list
+        self.assertEqual(first.kwargs, dict(instId="BTC-USDT-SWAP", bar="1Dutc", after=100 * DAY, limit=100))
+        self.assertEqual(second.kwargs, dict(instId="BTC-USDT-SWAP", bar="1Dutc", after=101 * DAY, limit=1))
+
+    @patch("monte.market_data.candles.time.sleep")
+    @patch("monte.market_data.candles.urlopen")
+    def test_http_error_retries_and_retry_after(self, urlopen, sleep):
+        ok_page = {"code": "0", "data": [["0", *OHLC, "500", "5", "60", "1"]]}
+        urlopen.side_effect = [
+            HTTPError("https://www.okx.com", 429, "Too Many Requests", {"Retry-After": "3"}, BytesIO()),
+            BytesIO(json.dumps(ok_page).encode()),
+        ]
+        self.assertEqual(self.download("OKX.BTCUSDTP")[0]["volume"], 5)
+        sleep.assert_called_once_with(3)
+        sleep.reset_mock()
+
+        urlopen.side_effect = [
+            HTTPError("https://www.okx.com", 429, "Too Many Requests", {"Retry-After": "61"}, BytesIO()),
+        ]
+        with self.assertRaises(HTTPError):
+            self.download("OKX.BTCUSDTP")
+        sleep.assert_not_called()
+
+        urlopen.side_effect = [
+            HTTPError("https://www.okx.com", 400, "Bad Request", {}, BytesIO()),
+        ]
+        with self.assertRaises(HTTPError):
+            self.download("OKX.BTCUSDTP")
+        sleep.assert_not_called()
+
+    @patch("monte.market_data.candles._request")
     def test_invalid_ranges_fail_before_fetch(self, request):
         with patch("time.time_ns", return_value=DAY * 1_000_000 - 1):
             with self.assertRaisesRegex(ValueError, "closed candles"):
@@ -132,6 +174,20 @@ class CandleImportTests(unittest.TestCase):
         for instrument in ("BYBIT.BTCUSD", "OKX.BTC", "HYPERLIQUID.BTCUSDT", "UNKNOWN.BTCUSDT"):
             with self.assertRaisesRegex(ValueError, "unsupported"):
                 self.download(instrument)
+        with self.assertRaisesRegex(ValueError, "unsupported candle interval"):
+            download_candles(self.path, instrument="BINANCE.BTCUSDT", interval="2m", start_ns=0, end_ns=DAY * 1_000_000)
+        for start_ns, end_ns in (
+            (1, DAY * 1_000_000),
+            (0, DAY * 1_000_000 + 1),
+            (DAY * 1_000_000, DAY * 1_000_000),
+            (-DAY * 1_000_000, DAY * 1_000_000),
+            (False, DAY * 1_000_000),
+        ):
+            with self.subTest(start_ns=start_ns, end_ns=end_ns):
+                with self.assertRaisesRegex(ValueError, "closed candles"):
+                    download_candles(
+                        self.path, instrument="BINANCE.BTCUSDT", interval="1d", start_ns=start_ns, end_ns=end_ns
+                    )
         request.assert_not_called()
 
     @patch("monte.market_data.candles._request")

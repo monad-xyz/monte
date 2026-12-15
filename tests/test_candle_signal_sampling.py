@@ -132,6 +132,33 @@ class CandleSignalSamplingTests(unittest.TestCase):
                 replay_candles(path, out, outputs={"sample": Now()})
             self.assertEqual(out.read_text(), "previous")
 
+    def test_simulation_only_and_python_validation(self):
+        with TemporaryDirectory() as tmp:
+            series = synthetic_series(tmp)
+            out = Path(tmp) / "sim_only.csv"
+            with self.assertRaisesRegex(ValueError, "different files"):
+                replay_candles(series, series, outputs={"now": Now()})
+            with self.assertRaisesRegex(ValueError, "outputs or a simulation"):
+                replay_candles(series, out)
+            result = replay_candles(series, out, simulation=CandleSimulation(Constant(1), 0, 0, 1))
+            rows = list(csv.DictReader(result.read_text().splitlines()))
+            self.assertEqual(len(rows), 200)
+            self.assertEqual(
+                list(rows[0].keys()),
+                [
+                    "end_ns",
+                    "target_position",
+                    "fill_quantity",
+                    "fill_price",
+                    "fee_quote",
+                    "slippage_quote",
+                    "position",
+                    "quote_pnl",
+                ],
+            )
+            self.assertEqual(rows[0]["fill_price"], "")
+            self.assertEqual(float(rows[1]["fill_quantity"]), 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

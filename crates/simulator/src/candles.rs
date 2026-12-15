@@ -39,8 +39,8 @@ impl CandleSimulator {
             return Err("max_participation must be in (0, 1]");
         }
         Ok(Self {
-            slippage: slippage_bps / 10_000.0,
-            taker_fee: taker_fee_bps / 10_000.0,
+            slippage: (slippage_bps / 10_000.0) + 0.0,
+            taker_fee: (taker_fee_bps / 10_000.0) + 0.0,
             max_participation,
             pending_quantity: 0.0,
             position: 0.0,
@@ -57,33 +57,54 @@ impl CandleSimulator {
         candle: &Candle,
         target_at_close: Option<f64>,
     ) -> Result<CandleResult, &'static str> {
+        if !(candle.open.is_finite()
+            && candle.open > 0.0
+            && candle.close.is_finite()
+            && candle.close > 0.0
+            && candle.volume.is_finite()
+            && candle.volume >= 0.0)
+        {
+            return Err("invalid candle");
+        }
         let quantity = if candle.volume > 0.0 && self.pending_quantity != 0.0 {
             self.pending_quantity
         } else {
             0.0
         };
-        let price = candle.open * (1.0 + quantity.signum() * self.slippage);
-        let fee_quote = quantity.abs() * price * self.taker_fee;
-        let slippage_quote = quantity.abs() * candle.open * self.slippage;
+        let (fill_price, fee_quote, slippage_quote) = if quantity != 0.0 {
+            let price = candle.open * (1.0 + quantity.signum() * self.slippage);
+            let fee_quote = quantity.abs() * price * self.taker_fee;
+            let slippage_quote = quantity.abs() * candle.open * self.slippage;
+            if !price.is_finite() || !fee_quote.is_finite() || !slippage_quote.is_finite() {
+                return Err("non-finite candle simulation result");
+            }
+            (Some(price), fee_quote + 0.0, slippage_quote + 0.0)
+        } else {
+            (None, 0.0, 0.0)
+        };
         // Only the position carried overnight earns the gap to the next open.
+        let mut next_pnl = self.quote_pnl;
         if let Some(previous) = self.previous_close {
-            self.quote_pnl += self.position * (candle.open - previous);
+            next_pnl += self.position * (candle.open - previous);
         }
-        self.position += quantity;
-        self.quote_pnl += self.position * (candle.close - candle.open) - slippage_quote - fee_quote;
-        if !self.quote_pnl.is_finite() || !price.is_finite() {
+        let next_position = self.position + quantity;
+        next_pnl += next_position * (candle.close - candle.open) - slippage_quote - fee_quote;
+        if !next_pnl.is_finite() || !next_position.is_finite() {
             return Err("non-finite candle simulation result");
         }
-        self.previous_close = Some(candle.close);
         let cap = self.max_participation * candle.volume;
-        self.pending_quantity = match target_at_close {
+        let next_pending = match target_at_close {
             None => 0.0,
-            Some(target) if target.is_finite() => (target - self.position).clamp(-cap, cap),
+            Some(target) if target.is_finite() => (target - next_position).clamp(-cap, cap),
             Some(_) => return Err("non-finite target position"),
         };
+        self.position = next_position;
+        self.quote_pnl = next_pnl;
+        self.previous_close = Some(candle.close);
+        self.pending_quantity = next_pending;
         Ok(CandleResult {
             fill_quantity: quantity,
-            fill_price: (quantity != 0.0).then_some(price),
+            fill_price,
             fee_quote,
             slippage_quote,
             position: self.position,
@@ -139,5 +160,37 @@ mod tests {
         assert!(CandleSimulator::new(-1., 0., 1.).is_err());
         assert!(CandleSimulator::new(0., 100., 1.).is_err());
         assert!(CandleSimulator::new(0., 0., 1.1).is_err());
+    }
+
+    #[test]
+    fn negative_fee_rebate_avoids_negative_zero_on_non_fill_bars() {
+        let mut sim = CandleSimulator::new(-0.0, -5.0, 1.0).unwrap();
+        let first = sim.on_candle(&bar(100.0, 100.0, 10.0), Some(2.0)).unwrap();
+        assert_eq!(first.fill_price, None);
+        assert_eq!(first.fee_quote.to_string(), "0");
+        assert_eq!(first.slippage_quote.to_string(), "0");
+        let second = sim.on_candle(&bar(100.0, 100.0, 10.0), None).unwrap();
+        assert_eq!(second.fill_price, Some(100.0));
+        assert!((second.fee_quote + 0.1).abs() < 1e-12);
+        assert!((second.quote_pnl - 0.1).abs() < 1e-12);
+    }
+
+    #[test]
+    fn invalid_inputs_do_not_panic_or_mutate_state() {
+        let mut sim = CandleSimulator::new(0.0, 0.0, 1.0).unwrap();
+        sim.on_candle(&bar(100.0, 100.0, 10.0), Some(1.0)).unwrap();
+        for bad in [
+            bar(100.0, 100.0, -1.0),
+            bar(100.0, 100.0, f64::NAN),
+            bar(0.0, 100.0, 10.0),
+            bar(100.0, -5.0, 10.0),
+        ] {
+            assert!(sim.on_candle(&bad, Some(1.0)).is_err());
+        }
+        assert!(sim.on_candle(&bar(100.0, 110.0, 10.0), Some(f64::NAN)).is_err());
+        let ok = sim.on_candle(&bar(100.0, 110.0, 10.0), None).unwrap();
+        assert_eq!(ok.fill_quantity, 1.0);
+        assert_eq!(ok.position, 1.0);
+        assert_eq!(ok.quote_pnl, 10.0);
     }
 }

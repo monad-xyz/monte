@@ -50,14 +50,12 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>, registry: &SignalRegist
         .validate_candle_signals(&config.signals)?;
     let mut graph = SignalGraph::from_configs(&config.signals, registry)?;
     graph.validate_candle_inputs(&instrument, interval)?;
-    let mut out = BufWriter::new(io::stdout().lock());
-    write!(out, "end_ns")?;
     let index = |id: &SignalId| {
         graph
             .signal_index(id)
             .with_context(|| format!("unknown signal {id}"))
     };
-    let mut outputs = Vec::new();
+    let mut outputs = Vec::with_capacity(config.outputs.len());
     for (name, id) in &config.outputs {
         ensure!(
             !name.is_empty()
@@ -67,7 +65,6 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>, registry: &SignalRegist
             "invalid or reserved output name {name:?}"
         );
         outputs.push(index(id)?);
-        write!(out, ",{name}")?;
     }
     let mut simulation = if let Some(spec) = config.simulation {
         let simulator = CandleSimulator::new(
@@ -76,11 +73,19 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>, registry: &SignalRegist
             spec.max_participation,
         )
         .map_err(|e| anyhow!(e))?;
-        write!(out, ",{RESULT_COLUMNS}")?;
         Some((index(&spec.target_position)?, simulator))
     } else {
         None
     };
+
+    let mut out = BufWriter::new(io::stdout().lock());
+    write!(out, "end_ns")?;
+    for name in config.outputs.keys() {
+        write!(out, ",{name}")?;
+    }
+    if simulation.is_some() {
+        write!(out, ",{RESULT_COLUMNS}")?;
+    }
     writeln!(out)?;
 
     while let Some(candle) = reader.next_candle()? {

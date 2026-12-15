@@ -41,7 +41,7 @@ hourly_average = EMA(close, TimeClock(3600), Constant(24))
 For one EMA observation per candle, use an input that has settled before
 the clock fires, such as `close` above. An [Accumulator](accumulator.md)
 changes at the end of the packet while the clock is still active. An EMA
-reading it can update twice, once at the tick and again when the sum changes.
+reading it can update twice, once when the clock fires and again when the sum changes.
 
 ## Related Signals
 

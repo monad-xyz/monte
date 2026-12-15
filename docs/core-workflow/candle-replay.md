@@ -9,7 +9,7 @@ before the low. For resting orders, trading latency, or the Quoter and
 Aggressor Actors, use [strategy simulation](build-a-strategy.md) with recorded
 books and trades.
 
-## Run A Backtest
+## Run A Candle Replay
 
 Run from the repo with `PYTHONPATH=src MONTE_CARGO_PROFILE=release`. This
 example downloads January 2024 in UTC. Keep the input file to replay the same
@@ -76,6 +76,10 @@ Each following line has `start_ns`, `open`, `high`, `low`, `close` and
 the file and the Python config together to reproduce a run.
 
 ## Execution And Accounting
+
+The simulator evaluates `target_position` once per completed candle and fills
+at most once per candle interval (whatever interval the file uses, from `1m`
+to `1d`), with no intrabar trading. For example, on a `1h` series:
 
 ```text
 hour ending 10:00    publish OHLCV, sample Signals, decide target

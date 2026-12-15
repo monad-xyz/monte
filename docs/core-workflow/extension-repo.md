@@ -141,7 +141,7 @@ binaries:
 
 | Environment variable | Effect |
 | --- | --- |
-| `MONTE_CARGO_MANIFEST_PATH` | Path to your extension repo's `Cargo.toml`. Python auto-builds and runs your `signal_sampling` and `strategy_simulation` binaries (honoring `MONTE_CARGO_PROFILE`). |
+| `MONTE_CARGO_MANIFEST_PATH` | Path to your extension repo's `Cargo.toml`. Python auto-builds and runs your `signal_sampling`, `strategy_simulation`, and `candle_replay` binaries (honoring `MONTE_CARGO_PROFILE`). |
 | `MONTE_SIGNAL_SAMPLING_BINARY` | Path to a prebuilt `signal_sampling` binary (overrides auto-build). |
 | `MONTE_STRATEGY_SIMULATION_BINARY` | Path to a prebuilt `strategy_simulation` binary (overrides auto-build). |
 | `MONTE_CANDLE_REPLAY_BINARY` | Path to a prebuilt `candle_replay` binary. Set this if your extension manifest omits that binary and you want to replay candles. |

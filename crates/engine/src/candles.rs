@@ -1,5 +1,5 @@
 //! Candle replay has one event per completed interval. Each close and its
-//! clock tick form a single packet, so PreviousPacket advances only once.
+//! clock pulse form a single packet, so PreviousPacket advances only once.
 
 use monte_core::{Candle, InstrumentId};
 use monte_signals::SignalGraph;
