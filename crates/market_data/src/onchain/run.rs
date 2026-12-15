@@ -6,9 +6,11 @@ use super::proposed_logs::ProposedBlock;
 use super::source::{LogSource, RpcLogSource};
 use super::speculative::{Speculator, Tee};
 use super::{BlockRef, OnchainVenue};
-use crate::evm_rpc::{EvmRpcClient, RpcLog};
+use crate::rollup_blocks::RollupBlockTracker;
+use crate::evm_rpc::{EvmRpcClient, RpcLog, parse_hex_u64, to_hex_quantity};
 use crate::live_consume::PROPOSED_CHANNEL;
 use crate::monad_blocks::{BlockEvent, MonadBlockTracker, MonadHead};
+use crate::pushed_logs::PushedLogs;
 use anyhow::{Context, Result, bail, ensure};
 use apache_avro::Codec;
 use std::{env, future::Future, path::PathBuf, pin::Pin};
@@ -233,7 +235,11 @@ pub(crate) async fn run_with_source<V: OnchainVenue>(
                     finalized
                 }
             };
-            let mut tracker = MonadBlockTracker::new(rpc, label);
+            let mut tracker = ChainBlockTracker::for_rpc(rpc.clone(), label).await?;
+            let rollup = match tracker {
+                ChainBlockTracker::Rollup(_) => Some(RollupProposals::start(rpc, label)),
+                ChainBlockTracker::Monad(_) => None,
+            };
             follow(
                 venue,
                 source,
@@ -242,6 +248,7 @@ pub(crate) async fn run_with_source<V: OnchainVenue>(
                 &mut tracker,
                 &mut sink,
                 proposed,
+                rollup,
             )
             .await
         }
@@ -257,14 +264,19 @@ pub(crate) async fn run_with_source<V: OnchainVenue>(
 /// A proposal's receipts are fetched while the loop goes on waiting for heads,
 /// so a slow fetch never holds up a finalized block. Recording a finalized
 /// block holds up a fetch that finishes meanwhile, by about one round trip.
+///
+/// On a rollup, `rollup` takes proposed logs from node subscriptions where the
+/// node serves them, and catches up gaps from block headers.
+#[allow(clippy::too_many_arguments)]
 async fn follow<V: OnchainVenue>(
     venue: V,
     source: &impl LogSource,
     settings: &EngineSettings<'_>,
     start: u64,
-    tracker: &mut MonadBlockTracker,
+    tracker: &mut ChainBlockTracker,
     sink: &mut impl LiveSink,
     proposed: impl LiveSink,
+    rollup: Option<RollupProposals>,
 ) -> Result<()> {
     let label = venue.exchange();
     let mut engine = Engine::open(venue, source, settings, start).await?;
@@ -280,8 +292,26 @@ async fn follow<V: OnchainVenue>(
     engine.start_live(sink);
     let mut speculator = Speculator::new(proposed, settings.snapshot_ns);
     speculator.start(&engine);
+    // A gap whose headers did not fill it waits this long before trying again.
+    let mut catch_up_at = std::time::Instant::now();
     let mut fetch: Option<(u64, ProposedBlock, Pin<Box<ProposedLogs<'_>>>)> = None;
+    let pushed = rollup.as_ref().and_then(|rollup| rollup.pushed.as_ref());
     loop {
+        if fetch.is_none()
+            && let Some(rollup) = &rollup
+            && let Some(behind) = speculator.catch_up()
+            && std::time::Instant::now() >= catch_up_at
+        {
+            let blocks = rollup.headers(behind.clone()).await;
+            let filled = blocks.first().is_some_and(|first| first.number == *behind.start());
+            catch_up_at = match filled {
+                true => std::time::Instant::now(),
+                false => std::time::Instant::now() + CATCH_UP_RETRY,
+            };
+            for block in blocks {
+                speculator.on_proposed(block);
+            }
+        }
         // A fetch the book has moved past, or one from before a resync, would
         // only be dropped when it lands; let the right one start now.
         if let Some((generation, block, _)) = &fetch
@@ -295,7 +325,14 @@ async fn follow<V: OnchainVenue>(
             let filters = engine.venue().log_filters();
             let generation = speculator.generation();
             let request = block.clone();
-            let logs = Box::pin(async move { source.proposed_logs(&filters, &request).await });
+            let logs = Box::pin(async move {
+                if let Some(pushed) = pushed
+                    && let Some(logs) = pushed.logs(&filters, &request).await
+                {
+                    return Ok(Some(logs));
+                }
+                source.proposed_logs(&filters, &request).await
+            });
             fetch = Some((generation, block, logs));
         }
         tokio::select! {
@@ -342,9 +379,114 @@ async fn follow<V: OnchainVenue>(
 /// A proposed block's logs on their way: see [`LogSource::proposed_logs`].
 type ProposedLogs<'a> = dyn Future<Output = Result<Option<Vec<RpcLog>>>> + 'a;
 
+/// What the proposed channel adds on a rollup: pushed logs, and block headers
+/// to catch up gaps in the proposals. Caught-up blocks still take their logs
+/// from the subscriptions or receipts, never from `eth_getLogs`.
+struct RollupProposals {
+    rpc: EvmRpcClient,
+    pushed: Option<PushedLogs>,
+}
+
+/// Headers read in one batch when the proposed channel catches up.
+const GAP_BATCH: u64 = 100;
+const CATCH_UP_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl RollupProposals {
+    fn start(rpc: EvmRpcClient, label: &'static str) -> Self {
+        Self {
+            pushed: rpc
+                .has_websocket()
+                .then(|| PushedLogs::start(rpc.clone(), label)),
+            rpc,
+        }
+    }
+
+    /// The first [`GAP_BATCH`] headers in `range`; empty on failure.
+    async fn headers(&self, range: std::ops::RangeInclusive<u64>) -> Vec<ProposedBlock> {
+        let from = *range.start();
+        let until = (*range.end() + 1).min(from + GAP_BATCH);
+        let params: Vec<_> = (from..until)
+            .map(|number| serde_json::json!([to_hex_quantity(number), false]))
+            .collect();
+        let headers = match self
+            .rpc
+            .rpc_batch::<serde_json::Value>("eth_getBlockByNumber", &params)
+            .await
+        {
+            Ok(headers) => headers,
+            Err(error) => {
+                eprintln!("filling proposed blocks {from}..{until} failed: {error:#}");
+                return Vec::new();
+            }
+        };
+        headers
+            .into_iter()
+            .flatten()
+            .filter_map(|header| {
+                let field = |name: &str| header[name].as_str().map(str::to_owned);
+                Some(ProposedBlock {
+                    number: parse_hex_u64(&field("number")?).ok()?,
+                    hash: field("hash")?,
+                    parent_hash: field("parentHash")?,
+                    timestamp_ns: i64::try_from(parse_hex_u64(&field("timestamp")?).ok()?)
+                        .ok()?
+                        .checked_mul(SECOND_NS)?,
+                    logs_bloom: field("logsBloom"),
+                })
+            })
+            .collect()
+    }
+}
+
+/// The block lifecycle of the chain the RPC serves.
+enum ChainBlockTracker {
+    Monad(MonadBlockTracker),
+    Rollup(RollupBlockTracker),
+}
+
+impl ChainBlockTracker {
+    async fn for_rpc(rpc: EvmRpcClient, label: &'static str) -> Result<Self> {
+        let raw: String = rpc.rpc("eth_chainId", serde_json::json!([])).await?;
+        let chain_id =
+            parse_hex_u64(&raw).with_context(|| format!("invalid eth_chainId {raw}"))?;
+        Ok(match chain_id {
+            monte_venues::clmm::BASE_CHAIN_ID => Self::Rollup(RollupBlockTracker::new(rpc, label)),
+            _ => Self::Monad(MonadBlockTracker::new(rpc, label)),
+        })
+    }
+
+    fn finalized(&self) -> Option<&MonadHead> {
+        match self {
+            Self::Monad(tracker) => tracker.finalized(),
+            Self::Rollup(tracker) => tracker.finalized(),
+        }
+    }
+
+    async fn finalized_after(&mut self, after: u64) -> Result<u64> {
+        match self {
+            Self::Monad(tracker) => tracker.finalized_after(after).await,
+            Self::Rollup(tracker) => tracker.finalized_after(after).await,
+        }
+    }
+
+    async fn next_event(&mut self) -> Result<BlockEvent> {
+        match self {
+            Self::Monad(tracker) => tracker.next_event().await,
+            Self::Rollup(tracker) => tracker.next_event().await,
+        }
+    }
+
+    fn ready_events(&mut self) -> Result<Vec<BlockEvent>> {
+        match self {
+            Self::Monad(tracker) => tracker.ready_events(),
+            Self::Rollup(tracker) => tracker.ready_events(),
+        }
+    }
+}
+
 /// Cache the finalized head's header, which its announcement carries, so
 /// recording it does not fetch it again.
-fn remember_finalized_head(tracker: &MonadBlockTracker, source: &impl LogSource) {
+fn remember_finalized_head(tracker: &ChainBlockTracker, source: &impl LogSource) {
     if let Some(head) = tracker.finalized().and_then(announced_block) {
         source.remember_block(head);
     }

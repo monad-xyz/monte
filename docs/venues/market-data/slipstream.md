@@ -59,7 +59,7 @@ Three pool events decoded by `crate::univ3::events` change the book:
 ### Clock and latency
 
 - **Following vs. backfill timestamps:** follows the [On-chain Recording Engine](../../reference/market-data-spec/onchain-engine.md) convention — `receivedTimestampNs` when following live blocks, whole-second block time (`timestampNs`) on backfill (`receivedTimestampNs` null), and minute-aligned block time on snapshots. See [Timestamp Basis](../../reference/market-data-spec/README.md#timestamp-basis).
-- **Finality:** `default` records only finalized blocks; `proposed` publishes from proposed blocks.
+- **Finality:** `default` records only finalized blocks; `proposed` publishes from proposed blocks. On Base, `default` runs 20 to 60 minutes behind, so strategies read `proposed`, which can take logs from `stateUpdates`; see [On-chain Recording Engine](../../reference/market-data-spec/onchain-engine.md#proposed-channel).
 
 ## Gaps and Validity
 

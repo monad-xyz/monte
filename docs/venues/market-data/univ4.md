@@ -128,7 +128,7 @@ What replay and live consumers receive (`SourceExchange::Univ4`, a level venue):
 - **No data loss on restarts:** on restart or disconnect, the recorder re-reads each pool from the chain and resumes into the same segment; see [Resume](../../reference/market-data-spec/onchain-engine.md#resume).
 - **Backfillable:** any past range can be backfilled given an archive RPC endpoint serving historical state; six hours of MON/USDC backfill in about two minutes.
 - **Quiet pools:** the recorder publishes only blocks that touch the pool plus 1-minute book snapshots; see [Feed Validity](../../architecture/feed-validity.md).
-- **No reorg rewind on `default`:** only finalized blocks are recorded; `proposed` publishes from proposed blocks.
+- **No reorg rewind on `default`:** only finalized blocks are recorded; `proposed` publishes from proposed blocks. On Base, `default` runs 20 to 60 minutes behind, so strategies read `proposed`, which can take logs from `stateUpdates`; see [On-chain Recording Engine](../../reference/market-data-spec/onchain-engine.md#proposed-channel).
 
 ### Seeding
 

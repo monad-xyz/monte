@@ -60,7 +60,7 @@ Three pool events change the book:
 ### Clock and latency
 
 - **Following vs. backfill timestamps:** follows the [On-chain Recording Engine](../../reference/market-data-spec/onchain-engine.md) convention — `receivedTimestampNs` when following, whole-second block time (`timestampNs`) on backfill, and minute-aligned block time on snapshots.
-- **Finality:** only finalized blocks are recorded on `default`; a `proposed` channel publishes from proposed blocks.
+- **Finality:** only finalized blocks are recorded on `default`; a `proposed` channel publishes from proposed blocks. On Base, `default` runs 20 to 60 minutes behind, so strategies read `proposed`, which can take logs from `stateUpdates`; see [On-chain Recording Engine](../../reference/market-data-spec/onchain-engine.md#proposed-channel).
 
 ## Gaps and Validity
 

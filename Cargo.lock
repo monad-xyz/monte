@@ -1668,6 +1668,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha3",
  "tokio",
  "tokio-tungstenite",
  "zstd 0.13.6",
