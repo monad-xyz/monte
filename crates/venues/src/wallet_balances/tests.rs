@@ -245,12 +245,27 @@ fn native_balance_reads_the_accounts_own_mon() {
     let source = BalanceSource::Kuru2 {
         market: owner.into(),
         account_id: None,
+        order_entry: crate::kuru::v2::Kuru2OrderEntry::Direct,
     };
     let reader = BalanceReader::new(source.clone(), owner.into(), Some(url)).unwrap();
     assert_eq!(reader.native_balance().unwrap().as_deref(), Some("2"));
     assert_eq!(server.join().unwrap()[0], json!([owner, "latest"]));
     let gasless = BalanceReader::new(source, owner.into(), None).unwrap();
     assert_eq!(gasless.native_balance().unwrap(), None);
+}
+
+#[test]
+fn native_balance_is_none_for_kuru2_relay() {
+    let owner = "0x1111111111111111111111111111111111111111";
+    let (url, server) = crate::mock_rpc::mock_rpc(vec![]);
+    let source = BalanceSource::Kuru2 {
+        market: owner.into(),
+        account_id: Some(7),
+        order_entry: crate::kuru::v2::Kuru2OrderEntry::Relay,
+    };
+    let reader = BalanceReader::new(source, owner.into(), Some(url)).unwrap();
+    assert_eq!(reader.native_balance().unwrap(), None);
+    assert!(server.join().unwrap().is_empty());
 }
 
 #[test]
@@ -374,6 +389,7 @@ mod live_tests {
             BalanceSource::Kuru2 {
                 market: "0xc9dE998e272d59a19CEA3783C8dd44f87A86405D".into(),
                 account_id: Some(1),
+                order_entry: crate::kuru::v2::Kuru2OrderEntry::Relay,
             },
             BalanceSource::Crystal {
                 market: "0x39fAE95717cfD4bdA22317F1c124660A166b6BEc".into(),

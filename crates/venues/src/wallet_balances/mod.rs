@@ -31,6 +31,7 @@ pub enum BalanceSource {
     Kuru2 {
         market: String,
         account_id: Option<u64>,
+        order_entry: crate::kuru::v2::Kuru2OrderEntry,
     },
     Crystal {
         market: String,
@@ -296,9 +297,9 @@ impl BalanceReader {
                     },
                 ])
             }
-            BalanceSource::Kuru2 { market, account_id } => {
-                self.read_kuru2_balances(&self.owner, market, *account_id)
-            }
+            BalanceSource::Kuru2 {
+                market, account_id, ..
+            } => self.read_kuru2_balances(&self.owner, market, *account_id),
             BalanceSource::Crystal {
                 market,
                 router,
@@ -320,8 +321,18 @@ impl BalanceReader {
     }
 
     /// MON held directly by the account, which pays gas; `None` for venues
-    /// that send no transactions (HelloTrade, Hyperliquid, Lighter).
+    /// that send no transactions (HelloTrade, Hyperliquid, Lighter, KURU2
+    /// through Kuru Relay).
     pub fn native_balance(&self) -> Result<Option<String>> {
+        if matches!(
+            self.source,
+            BalanceSource::Kuru2 {
+                order_entry: crate::kuru::v2::Kuru2OrderEntry::Relay,
+                ..
+            }
+        ) {
+            return Ok(None);
+        }
         let Some(rpc) = &self.rpc else {
             return Ok(None);
         };

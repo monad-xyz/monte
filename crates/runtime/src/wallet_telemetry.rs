@@ -221,6 +221,10 @@ pub(crate) fn balance_reader(
         VenueConfig::Kuru2(v) => BalanceSource::Kuru2 {
             market: required(&v.market_address)?,
             account_id: v.params.get("account_id").and_then(|v| v.as_u64()),
+            order_entry: monte_venues::kuru::v2::Kuru2OrderEntry::from_config(
+                v.params.get("order_entry").and_then(|v| v.as_str()),
+            )
+            .map_err(|e| e.to_string())?,
         },
         VenueConfig::Crystal(v) => BalanceSource::Crystal {
             market: required(&v.market_address)?,
