@@ -7,12 +7,16 @@
 //!   a pinned block, every minute.
 //!
 //! Values are raw contract units, so a row round-trips to the record exactly.
-use super::events::{DecodedRecord, Kuru2Event, LogContext, TradeFees};
+use super::events::{DecodedRecord, Kuru2Event};
+#[cfg(test)]
+use super::events::{LogContext, TradeFees};
 use monte_core::Side;
-use monte_venues::kuru2::packed::{
-    BookRecord, BookRecordKind, Outcome, PassiveBand, TradeRecord,
-};
-use anyhow::{Context, Result, bail};
+use monte_venues::kuru2::packed::BookRecordKind;
+#[cfg(test)]
+use monte_venues::kuru2::packed::{BookRecord, Outcome, PassiveBand, TradeRecord};
+use anyhow::{Context, Result};
+#[cfg(test)]
+use anyhow::bail;
 use apache_avro::Schema;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -227,6 +231,7 @@ pub(crate) fn to_stored_event(record: &DecodedRecord) -> StoredEvent {
     row
 }
 
+#[cfg(test)]
 fn parse<T: std::str::FromStr>(value: &str, field: &str) -> Result<T>
 where
     T::Err: std::error::Error + Send + Sync + 'static,
@@ -236,6 +241,7 @@ where
         .with_context(|| format!("invalid stored KURU2 {field} {value}"))
 }
 
+#[cfg(test)]
 fn required<'a>(value: &'a Option<String>, field: &str) -> Result<&'a str> {
     value
         .as_deref()
@@ -243,6 +249,7 @@ fn required<'a>(value: &'a Option<String>, field: &str) -> Result<&'a str> {
 }
 
 /// The decoded record a row was written from.
+#[cfg(test)]
 pub(crate) fn from_stored_event(row: &StoredEvent) -> Result<DecodedRecord> {
     let is_buy = || -> Result<bool> {
         match row.side {

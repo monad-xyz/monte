@@ -804,6 +804,9 @@ impl Feed {
         update: &BookUpdate,
     ) -> Option<StaleOrderRemoval> {
         self.apply_book_update(update);
+        if !self.touch_may_cross() {
+            return None;
+        }
         let evidence = self.resting_level_evidence(update)?;
         self.remove_stale_orders(update.timestamp, evidence)
     }
@@ -2335,6 +2338,49 @@ mod tests {
                 .levels
                 .shares_levels_with(&shared.sell_book.levels)
         );
+    }
+
+    #[test]
+    fn apply_book_update_uncrossed_handles_uncrossed_locked_crossing_and_emptied() {
+        let mut feed = Feed::from_levels(
+            "PERPL.MONUSDP",
+            vec![FeedBookLevel::aggregate(0.0209, 5.0)],
+            vec![
+                FeedBookLevel::aggregate(0.0211, 4.0),
+                FeedBookLevel::aggregate(0.0213, 3.0),
+                FeedBookLevel::aggregate(0.0216, 2.0),
+            ],
+        );
+        assert!(!feed.touch_may_cross());
+
+        // Uncrossed update takes the fast path and leaves the opposite side intact.
+        let uncrossed = BookUpdate::new(1, Side::Buy, 0.0210, 0.0, 5.0);
+        assert_eq!(feed.apply_book_update_uncrossed(&uncrossed), None);
+        assert!(!feed.touch_may_cross());
+        assert_eq!(feed.sell_book.best().unwrap().price, 0.0211);
+
+        // Locked book (bid == ask) is not crossed and also takes the fast path.
+        let locked = BookUpdate::new(2, Side::Buy, 0.0211, 0.0, 4.0);
+        assert_eq!(feed.apply_book_update_uncrossed(&locked), None);
+        assert!(!feed.touch_may_cross());
+        assert_eq!(feed.sell_book.best().unwrap().price, 0.0211);
+
+        // Emptying a level leaves no resting evidence and removes nothing.
+        let emptied = BookUpdate::new(3, Side::Buy, 0.0211, 4.0, 0.0);
+        assert_eq!(feed.apply_book_update_uncrossed(&emptied), None);
+        assert!(!feed.touch_may_cross());
+        assert_eq!(feed.sell_book.best().unwrap().price, 0.0211);
+
+        // Crossing bid removes stale asks strictly below the new bid.
+        let crossing = BookUpdate::new(4, Side::Buy, 0.0214, 0.0, 3.0);
+        let removal = feed.apply_book_update_uncrossed(&crossing).unwrap();
+        assert!(removal.bids.is_empty());
+        assert_eq!(
+            removal.asks.iter().map(|l| l.price).collect::<Vec<_>>(),
+            vec![0.0211, 0.0213]
+        );
+        assert!(!feed.is_crossed());
+        assert_eq!(feed.sell_book.best().unwrap().price, 0.0216);
     }
 
     #[test]
