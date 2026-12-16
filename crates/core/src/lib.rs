@@ -49,6 +49,7 @@ const SPOT_QUOTES_ENDING_IN_P: &[&str] = &["GBP"];
 /// those are spot. `PENDLE.` and `POLYMARKET.` instruments and `OUTCOME.`
 /// symbols/instruments (such as Hyperliquid HIP-4 outcomes) always return
 /// `false`.
+/// Kalshi uses the `PERP.` namespace for perps, even when an event ticker ends in `P`.
 pub fn is_perp_symbol(symbol: &str) -> bool {
     if let Some((first, tail)) = symbol.split_once('.') {
         if first.eq_ignore_ascii_case("POLYMARKET")
@@ -60,6 +61,12 @@ pub fn is_perp_symbol(symbol: &str) -> bool {
         {
             return false;
         }
+        if first.eq_ignore_ascii_case("KALSHI") {
+            return tail.starts_with("PERP.");
+        }
+    }
+    if symbol.starts_with("PERP.") {
+        return true;
     }
     symbol.ends_with('P')
         && !SPOT_QUOTES_ENDING_IN_P
@@ -70,12 +77,16 @@ pub fn is_perp_symbol(symbol: &str) -> bool {
 /// Whether a full `EXCHANGE.SYMBOL` instrument ID names a perpetual swap.
 /// Venues that never list perpetuals (such as `PENDLE` and `POLYMARKET`)
 /// always return `false` regardless of the symbol suffix.
+/// Kalshi perpetuals use the `KALSHI.PERP.` namespace.
 pub fn is_perp_instrument(instrument: &str) -> bool {
     let Some((venue, symbol)) = instrument.split_once('.') else {
         return is_perp_symbol(instrument);
     };
     if venue.eq_ignore_ascii_case("POLYMARKET") || venue.eq_ignore_ascii_case("PENDLE") {
         return false;
+    }
+    if venue.eq_ignore_ascii_case("KALSHI") {
+        return symbol.starts_with("PERP.");
     }
     is_perp_symbol(symbol)
 }
@@ -413,6 +424,11 @@ mod is_perp_symbol_tests {
             ("BTCGBP", false),
             ("POLYMARKET.BTC-UPDOWN-5M-1796977800_UP", false),
             ("POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172", false),
+            ("KALSHI.KXTRUMP", false),
+            ("KALSHI.PERP.BTCUSDP", true),
+            ("PERP.BTCUSDP", true),
+            ("KALSHI.PERP.USDJPYP", true),
+            ("KALSHI.PERP.BRENTUSDP", true),
             ("PENDLE.143.PT_SUSDE_28JAN2027_9BF15C", false),
             ("PENDLE.143.YT_SUSDE_28JAN2027_9BF15P", false),
             ("OUTCOME.53892_YES", false),
@@ -433,6 +449,10 @@ mod is_perp_symbol_tests {
             ("HYPERLIQUID.OUTCOME.70373_NOP", false),
             ("POLYMARKET.BTC-UPDOWN-5M-1796977800_UP", false),
             ("POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172", false),
+            ("KALSHI.KXBTC-26DEC31-T100000", false),
+            ("KALSHI.KXTRUMP", false),
+            ("KALSHI.PERP.BTCUSDP", true),
+            ("KALSHI.PERP.XRPUSDP", true),
             ("PENDLE.143.PT_SUSDE_28JAN2027_9BF15C", false),
             ("PENDLE.143.YT_SUSDE_28JAN2027_9BF15P", false),
         ] {

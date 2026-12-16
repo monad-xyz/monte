@@ -132,6 +132,7 @@ Venues that resolve their own markets, and the entry each lists:
 | PENDLE | `{"chain_id": 143, "market_address": "0x...", "kind": "both" \| "pt" \| "yt"}`; named `PENDLE.<chain ID>.<PT\|YT>_<ASSET>_<DDMMMYYYY>_<ADDR6>` |
 | Polymarket | `{"token_id": "<clob_token_id>"}`; named `POLYMARKET.<SLUG>_<OUTCOME>_<HASH8>` |
 | QFEX | `{"symbol": "AAPL-USD"}` |
+| Kalshi | `{"category": "event", "ticker": "KXBTC-26DEC31-T100000"}` or `{"category": "perp", "ticker": "KXBTCPERP"}` |
 | Travix | `{"symbol": "BTC-USDC"}` |
 | UNIV3 | `{"chain_id": 143, "pool_address": "0x..."}`; named `UNIV3.<chain ID>.<BASE><QUOTE>_<fee in pips>` (`1 pip = 1e-6`, e.g. `500 = 0.05%`) |
 | UNIV4 | `{"chain_id": 143, "pool_id": "0x...", "currency0": "0x...", "currency1": "0x...", "fee": 500, "tick_spacing": 10, "hooks": "0x..."}`: the pool ID and the key it hashes from; named `UNIV4.<chain ID>.<BASE><QUOTE>_<fee in pips>` |

@@ -480,6 +480,7 @@ vs. perpetual-futures categories:
 | PENDLE | `pendle_recorder` | `{"chain_id": 143, "market_address": "0x...", "kind": "both", "expected_pt_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C", "expected_yt_instrument": "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C", "comment": "..."}` | Optional `kind` (`"both"` default, `"pt"`, `"yt"`), `factory_address`, `router_address`, `expected_*`, and ignored `"comment"` |
 | Polymarket | `polymarket_recorder` | `{"token_id": "<clob_token_id>", "comment": "..."}` | Hot-reloads; `"comment"` is optional and ignored |
 | QFEX | `qfex_recorder` | `{"symbol": "AAPL-USD"}` | Hot-reloads |
+| Kalshi | `kalshi_recorder` | `{"category": "event", "ticker": "KXBTC-26DEC31-T100000"}` or `{"category": "perp", "ticker": "KXBTCPERP"}` | Restart |
 | Travix | `travix_recorder` | `{"symbol": "BTC-USDC"}` | Hot-reloads |
 | UNIV3 | `univ3_recorder` | `{"chain_id": 143, "pool_address": "0x...", "factory_address": "0x...", "expected_instrument": "UNIV3.143.MONUSDC_3000", "comment": "..."}` | Optional `factory_address`, `expected_instrument`, and ignored `"comment"` |
 | UNIV4 | `univ4_recorder` | `{"chain_id": 143, "pool_id": "0x...", "currency0": "0x...", "currency1": "0x...", "fee": 500, "tick_spacing": 10, "hooks": "0x...", "pool_manager_address": "0x...", "expected_instrument": "UNIV4.143.MONUSDC_500", "comment": "..."}` | Pool ID plus hash key; optional `pool_manager_address`, `expected_instrument`, and ignored `"comment"` |

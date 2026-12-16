@@ -84,7 +84,7 @@ Key guarantees:
 | --- | --- | --- |
 | Shadow | `--shadow-live` | Never sent. A local client acknowledges them. |
 | Live simulation | `--live-sim` | Never sent. Executed locally against the live NATS order book by `MultiInstrumentOrderBookExchangeSimulator` with queue modeling (order-book price-time priority), latencies, and venue fees. |
-| Live | `--live` | Signed and sent to the venue `runtime.json` names: on chain, over ATLAS's, HelloTrade's, Hyperliquid's, Kraken's, OKX's, Binance's, Bybit's, or QFEX's websocket, or over Based's, Coinbase's, Extended's, Lighter's, Polymarket's, or Travix's REST API. |
+| Live | `--live` | Signed and sent to the venue `runtime.json` names: on chain, over ATLAS's, HelloTrade's, Hyperliquid's, Kraken's, OKX's, Binance's, Bybit's, or QFEX's websocket, or over Based's, Coinbase's, Extended's, Kalshi's, Lighter's, Polymarket's, or Travix's REST API. |
 
 - All three live-stream modes share the runtime config, signal graph, actor
   logic, post-trade action records, and `VenueEventLoop::process_live_packet`
@@ -275,6 +275,7 @@ are uniform across venues:
 | `BASED_API_KEY`, `BASED_API_SECRET` | Based | Yes, or `api_*_env` | |
 | `BYBIT_API_KEY`, `BYBIT_API_SECRET` | Bybit | Yes, or `api_*_env` | |
 | `QFEX_API_KEY`, `QFEX_API_SECRET` | QFEX | Yes, or `api_*_env` | |
+| `KALSHI_API_KEY_ID`, `KALSHI_PRIVATE_KEY_PEM` | Kalshi | Yes, or `*_env` | Ed25519 or RSA PEM private key |
 | `RPC_URL` (or `<CHAIN>_RPC_URL`) | Kuru2, Crystal, Univ3, Univ4 | Yes (`https://` required; `RPC_URL` on Monad, or `ETHEREUM_RPC_URL` / `HYPEREVM_RPC_URL` / `BASE_RPC_URL` / `ARBITRUM_RPC_URL` / `ELYSIUM_RPC_URL` for non-Monad Univ3/Univ4) | |
 | `RECONCILE_RPC_URL` | Kuru2 | Yes (`https://`, independent host from `RPC_URL`; optional with `--disable-kuru2-reconcile`) | |
 | `MAX_FEE_PER_GAS_WEI` | Kuru2, Crystal, Univ3, Univ4 | No | `eth_gasPrice`, capped at 500 gwei |
@@ -291,7 +292,7 @@ are uniform across venues:
   `COINBASE_API_KEY_NAME` and `STRATEGY_PRIVATE_KEY` (the CDP private key);
   Polymarket needs `STRATEGY_PRIVATE_KEY` (Polygon EVM key) and
   `POLYMARKET_API_KEY`, `POLYMARKET_API_SECRET`, `POLYMARKET_API_PASSPHRASE`;
-  OKX, Based, Binance, Bybit, and QFEX use their own API credential variables instead of
+  OKX, Based, Binance, Bybit, QFEX, and Kalshi use their own API credential variables instead of
   `STRATEGY_PRIVATE_KEY`.
 - **Monad gas fees** (`gas_limit * min(max_fee, base_fee + priority_fee)`):
   - Neither gas variable set: `max_fee` follows `eth_gasPrice` (refreshed every

@@ -30,6 +30,7 @@ pub fn cancel_identifier_for_exchange(exchange: &SourceExchange) -> CancelOrderI
         SourceExchange::Okx => "OKX",
         SourceExchange::Polymarket => "POLYMARKET",
         SourceExchange::Qfex => "QFEX",
+        SourceExchange::Kalshi => "KALSHI",
         SourceExchange::Travix => "TRAVIX",
         SourceExchange::Crystal => "CRYSTAL",
         SourceExchange::HelloTrade => "HELLOTRADE",

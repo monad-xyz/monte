@@ -37,6 +37,7 @@ mod onchain;
 pub mod order_rules;
 pub mod output_access;
 pub mod polymarket;
+pub mod kalshi;
 pub mod qfex;
 pub mod secrets_env;
 pub mod signal_runner;
@@ -430,6 +431,7 @@ fn cancel_identifier_for_venue(venue: &VenueConfig) -> CancelOrderIdentifier {
         VenueConfig::Bybit(_) => SourceExchange::Bybit,
         VenueConfig::Coinbase(_) => SourceExchange::Coinbase,
         VenueConfig::Qfex(_) => SourceExchange::Qfex,
+        VenueConfig::Kalshi(_) => SourceExchange::Kalshi,
         VenueConfig::Travix(_) => SourceExchange::Travix,
         VenueConfig::Polymarket(_) => SourceExchange::Polymarket,
         VenueConfig::Univ3(_) => SourceExchange::Univ3,

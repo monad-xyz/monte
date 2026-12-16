@@ -30,6 +30,9 @@ use std::collections::BTreeMap;
 ///   trades lag in bursts with earlier match times, so monotonic clamping
 ///   pushes late trades forward to the book message before them, matching as
 ///   on receive time.
+/// - **Kalshi:** carries `ts_ms` on orderbook deltas and trades (and
+///   `sending_ts_ms` on snapshots), deferred until multi-hour live recordings
+///   characterize clock stability across `orderbook_delta` and `trade`.
 /// - **Kraken:** its recordings' delay runs negative and drifts by tens of
 ///   milliseconds within an hour, so its venue time disagrees with our clock.
 /// - **KuCoin:** ~9.9% of futures trades arrive after an OBU book message
@@ -67,8 +70,8 @@ pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
             .as_str()
             .split_once('.')
             .is_some_and(|(_, symbol)| is_perp_symbol(symbol)),
-        // ATLAS / Based stamp frames with their own time, not yet checked
-        // against recorded fills.
+        // ATLAS / Based / Kalshi stamp frames with their own time, not yet
+        // checked against live multi-hour recordings.
         SourceExchange::AftermathPerps
         | SourceExchange::Atlas
         | SourceExchange::Based
@@ -76,6 +79,7 @@ pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
         | SourceExchange::Coinbase
         | SourceExchange::Extended
         | SourceExchange::Gate
+        | SourceExchange::Kalshi
         | SourceExchange::Kraken
         | SourceExchange::Kucoin
         | SourceExchange::Lighter

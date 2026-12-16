@@ -127,6 +127,28 @@ pub fn claim_qfex_account(account_id: &str) -> Result<(), RuntimeBuildError> {
     })
 }
 
+/// Claim Kalshi API key fingerprint `key_fp` for this process until it exits.
+pub fn claim_kalshi_key(key_fp: &str) -> Result<(), RuntimeBuildError> {
+    let key_fp = key_fp.to_ascii_lowercase();
+    claim_named(&format!("kalshi-key-{key_fp}"), |holder| {
+        format!(
+            "Kalshi API key {key_fp} is already trading under {holder}. Each strategy \
+             needs its own API key; give this one a separate key or stop the other first."
+        )
+    })
+}
+
+/// Claim Kalshi subaccount `label` for this process until it exits.
+pub fn claim_kalshi_subaccount(label: &str) -> Result<(), RuntimeBuildError> {
+    let label = label.to_ascii_lowercase();
+    claim_named(&format!("kalshi-subaccount-{label}"), |holder| {
+        format!(
+            "Kalshi subaccount {label} is already trading under {holder}. Each strategy \
+             needs its own subaccount; give this one a separate subaccount or stop the other first."
+        )
+    })
+}
+
 /// Claim Lighter API key `api_key_index` of account `account_index` for this
 /// process until it exits: its transaction nonces are one sender's.
 pub fn claim_lighter_api_key(

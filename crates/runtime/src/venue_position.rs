@@ -47,6 +47,7 @@ pub fn venue_starting_positions(
         VenueConfig::Okx(venue) if venue.is_perp() => AccountRead::Position,
         VenueConfig::Based(venue) if venue.is_perp() => AccountRead::Position,
         VenueConfig::Binance(venue) if venue.is_perp() => AccountRead::Position,
+        VenueConfig::Kalshi(venue) if venue.is_perp() => AccountRead::Position,
         VenueConfig::Bybit(venue)
             if venue.category == Some(monte_config::BybitCategoryConfig::Linear) =>
         {
@@ -58,6 +59,7 @@ pub fn venue_starting_positions(
         | VenueConfig::Kraken(_)
         | VenueConfig::Extended(_)
         | VenueConfig::Okx(_)
+        | VenueConfig::Kalshi(_)
         | VenueConfig::Based(_)
         | VenueConfig::Binance(_)
         | VenueConfig::Bybit(_)
@@ -130,6 +132,9 @@ pub(crate) fn account_address(config: &VenueConfig) -> Result<String, String> {
     }
     if let VenueConfig::Qfex(venue) = config {
         return crate::qfex::qfex_account_label(venue);
+    }
+    if let VenueConfig::Kalshi(venue) = config {
+        return crate::kalshi::kalshi_account_label(venue);
     }
     let key_address = strategy_key::from_env_named(config.private_key_env())
         .and_then(|key| strategy_key::address(&key))?;

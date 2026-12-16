@@ -497,7 +497,37 @@ impl OrderManager {
 
         let changed = index_update.changed;
         self.apply_resting_index_update(index_update);
+        if changed && let OrderEvent::Filled { quantity, .. } = &event {
+            self.adjust_kalshi_amend_quantity(&internal_order_id, *quantity);
+        }
         Ok(changed.then_some(event))
+    }
+
+    /// Kalshi amends specify a cumulative maximum. A late fill on a replaced
+    /// order consumes capacity on already accepted successors. The fill itself
+    /// belongs only to the original order, including its fee and execution price.
+    fn adjust_kalshi_amend_quantity(&mut self, id: &InternalOrderId, quantity: f64) {
+        let original = &self.orders[id];
+        if original.status != OrderStatus::Canceled
+            || !original.instrument.as_str().starts_with("KALSHI.")
+        {
+            return;
+        }
+        let mut next = original.replaced_by.clone();
+        while let Some(child_id) = next {
+            let Some(child) = self.orders.get_mut(&child_id) else {
+                break;
+            };
+            // A later request still awaiting its ACK already accounts for this
+            // fill when the worker computes the cumulative count.
+            if child.venue_order_id.is_none() {
+                break;
+            }
+            if child.is_open() {
+                child.remaining_quantity = (child.remaining_quantity - quantity).max(0.0);
+            }
+            next = child.replaced_by.clone();
+        }
     }
 
     /// Drop orders that ended without filling completely at least

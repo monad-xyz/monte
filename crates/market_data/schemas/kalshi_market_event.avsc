@@ -1,0 +1,160 @@
+{
+  "type": "record",
+  "name": "MarketEvent",
+  "namespace": "com.kalshi.marketdata.v1",
+  "doc": "Kalshi WebSocket market data event row (event or perp category) stored in an Avro Object Container File.",
+  "fields": [
+    {
+      "name": "eventType",
+      "type": {
+        "type": "enum",
+        "name": "EventType",
+        "symbols": ["Reserved0", "Snapshot", "L2Update", "Trade"]
+      },
+      "doc": "Valid binary enum codes are Snapshot=1, L2Update=2, Trade=3. Reserved0 is invalid."
+    },
+    {
+      "name": "sequenceNumber",
+      "type": "long",
+      "doc": "Writer-local monotonic sequence number used to preserve WebSocket receive order per market."
+    },
+    {
+      "name": "sourceSequence",
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "Kalshi per-subscription WebSocket sequence number (`seq`) when present."
+    },
+    {
+      "name": "exchangeClock",
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "Kalshi Predictions matching-engine `clock` on orderbook_snapshot and orderbook_delta when present."
+    },
+    {
+      "name": "timestampNs",
+      "type": "long",
+      "doc": "Kalshi execution/update timestamp (`ts_ms` converted to Unix epoch nanoseconds, or `sending_ts_ms` on venue snapshots, or `receivedTimestampNs` on synthetic minute book images)."
+    },
+    {
+      "name": "eventTimestampNs",
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "Kalshi server publish timestamp (`sending_ts_ms` converted to Unix epoch nanoseconds) when reported separately."
+    },
+    {
+      "name": "receivedTimestampNs",
+      "type": "long",
+      "doc": "Local socket-read receive time in Unix epoch nanoseconds."
+    },
+    {
+      "name": "ticker",
+      "type": "string",
+      "doc": "Kalshi native market_ticker (e.g. HIGHNY-24JAN01-T60 or KXBTCPERP)."
+    },
+    {
+      "name": "symbol",
+      "type": "string",
+      "doc": "Normalized instrument symbol after the KALSHI. prefix."
+    },
+    {
+      "name": "payload",
+      "type": [
+        {
+          "type": "record",
+          "name": "SnapshotPayload",
+          "fields": [
+            {
+              "name": "bids",
+              "type": {
+                "type": "array",
+                "items": {
+                  "type": "record",
+                  "name": "SnapshotBidLevel",
+                  "fields": [
+                    { "name": "price", "type": "double" },
+                    { "name": "size", "type": "double" }
+                  ]
+                }
+              }
+            },
+            {
+              "name": "asks",
+              "type": {
+                "type": "array",
+                "items": {
+                  "type": "record",
+                  "name": "SnapshotAskLevel",
+                  "fields": [
+                    { "name": "price", "type": "double" },
+                    { "name": "size", "type": "double" }
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "L2UpdatePayload",
+          "fields": [
+            {
+              "name": "changes",
+              "type": {
+                "type": "array",
+                "items": {
+                  "type": "record",
+                  "name": "LevelChange",
+                  "fields": [
+                    {
+                      "name": "side",
+                      "type": {
+                        "type": "enum",
+                        "name": "BookSide",
+                        "symbols": ["Reserved0", "Buy", "Sell"]
+                      }
+                    },
+                    { "name": "price", "type": "double" },
+                    {
+                      "name": "size",
+                      "type": "double",
+                      "doc": "Updated aggregate quantity at the price level after applying Kalshi's signed delta. Zero removes the level."
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "TradePayload",
+          "fields": [
+            {
+              "name": "side",
+              "type": {
+                "type": "enum",
+                "name": "TradeSide",
+                "symbols": ["Reserved0", "Buy", "Sell"]
+              },
+              "doc": "Aggressor side on the YES book (events) or perp book (margin): Buy or Sell."
+            },
+            { "name": "price", "type": "double" },
+            { "name": "size", "type": "double" },
+            {
+              "name": "tradeId",
+              "type": "string",
+              "doc": "Kalshi trade_id UUID."
+            },
+            {
+              "name": "isBlockTrade",
+              "type": ["null", "boolean"],
+              "default": null,
+              "doc": "Kalshi is_block_trade flag when present."
+            }
+          ]
+        }
+      ],
+      "doc": "Event-specific payload. The branch must agree with eventType."
+    }
+  ]
+}

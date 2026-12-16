@@ -109,6 +109,10 @@ pub fn build_worker_live_venue(
             let (live, order_rules) = crate::qfex::build_qfex_live_venue(config)?;
             Ok((live, crate::qfex::qfex_shutdown_grace(venue), order_rules))
         }
+        VenueConfig::Kalshi(venue) => {
+            let (live, order_rules) = crate::kalshi::build_kalshi_live_venue(config)?;
+            Ok((live, crate::kalshi::kalshi_shutdown_grace(venue), order_rules))
+        }
         VenueConfig::Travix(venue) => {
             let (live, order_rules) = crate::travix::build_travix_live_venue(config)?;
             Ok((live, crate::travix::travix_shutdown_grace(venue), order_rules))

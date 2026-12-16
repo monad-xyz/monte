@@ -15,6 +15,7 @@ pub mod fees;
 pub mod gate;
 pub mod hellotrade;
 pub mod hyperliquid;
+pub mod kalshi;
 pub mod kraken;
 pub mod kucoin;
 pub mod kuru;

@@ -21,6 +21,7 @@ mod gate;
 pub(crate) mod generic;
 pub(crate) mod hellotrade;
 pub(crate) mod hyperliquid;
+mod kalshi;
 mod kraken;
 mod kucoin;
 mod kuru;
@@ -84,6 +85,7 @@ use gate::GateHistoricalSource;
 use generic::GenericHistoricalSource;
 use hellotrade::HelloTradeHistoricalSource;
 use hyperliquid::HyperliquidHistoricalSource;
+use kalshi::KalshiHistoricalSource;
 use kraken::KrakenHistoricalSource;
 use kucoin::KucoinHistoricalSource;
 use kuru::KuruHistoricalSource;
@@ -812,6 +814,7 @@ impl HistoricalMarketDataReader {
             "LIGHTER" => load!(LighterHistoricalSource),
             "HELLOTRADE" => load!(HelloTradeHistoricalSource),
             "QFEX" => load!(QfexHistoricalSource),
+            "KALSHI" => load!(KalshiHistoricalSource),
             "TRAVIX" => TravixHistoricalSource.load_packets(
                 &self.market_data_root,
                 instrument,

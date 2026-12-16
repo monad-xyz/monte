@@ -112,6 +112,7 @@ impl WalletMonitor {
             VenueConfig::Bybit(v) => v.instrument.clone(),
             VenueConfig::Coinbase(v) => v.instrument.clone(),
             VenueConfig::Qfex(v) => v.instrument.clone(),
+            VenueConfig::Kalshi(v) => v.instrument.clone(),
             VenueConfig::Travix(v) => v.instrument.clone(),
             VenueConfig::Polymarket(v) => v.instrument.clone(),
             VenueConfig::Univ3(v) => v.instrument.clone(),
@@ -429,6 +430,31 @@ pub(crate) fn balance_reader(
                 credentials,
             })
         }
+        VenueConfig::Kalshi(v) => {
+            let endpoints = crate::kalshi::kalshi_endpoints(v)?;
+            let category = crate::kalshi::kalshi_category(v)?;
+            let ticker = v
+                .ticker
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or("Missing Kalshi ticker")?;
+            let instrument_label = v
+                .instrument
+                .as_ref()
+                .map(|instrument| instrument.to_string())
+                .ok_or("Missing Kalshi instrument")?;
+            let credentials = crate::kalshi::kalshi_credentials(v)?;
+            BalanceSource::Kalshi(monte_venues::kalshi::KalshiBalanceParams {
+                rest_url: endpoints.rest_url,
+                category,
+                ticker,
+                instrument_label,
+                subaccount: v.subaccount,
+                credentials,
+            })
+        }
         VenueConfig::Travix(v) => {
             let rest_url = crate::travix::travix_endpoints(v).rest_url;
             let pair_name = v
@@ -499,6 +525,7 @@ pub(crate) fn balance_reader(
             | BalanceSource::Bybit { .. }
             | BalanceSource::Coinbase { .. }
             | BalanceSource::Qfex(_)
+            | BalanceSource::Kalshi(_)
             | BalanceSource::Travix { .. }
             | BalanceSource::Polymarket(_)
     ) {

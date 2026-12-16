@@ -56,6 +56,7 @@ pub mod pendle;
 pub mod polymarket;
 pub mod process_lock;
 pub mod pyth;
+pub mod kalshi;
 pub mod qfex;
 mod quantity_scaling;
 pub mod recorded_instruments;

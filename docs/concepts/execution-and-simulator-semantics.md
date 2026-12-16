@@ -244,6 +244,8 @@ The other venues are refused:
 - **QFEX:** deferred because `level2` snapshots carry ~45 ms higher publish
   delay than real-time `trade` prints, so venue-time ordering can invert
   trade-vs-book arrival without further clock characterization.
+- **Kalshi:** deferred (`supports_venue_time = false`) until live recordings
+  characterize clock monotonicity and book-vs-trade publish skew.
 - **Travix:** `v1_orderbook` frames carry no venue timestamp, and Travix has no
   simulator queue model until live book-vs-trade ordering is measured.
 - **Polymarket:** book updates (`price_change` and post-trade `book`) lead

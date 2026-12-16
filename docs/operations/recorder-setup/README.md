@@ -125,6 +125,7 @@ segments fall back to `legacy-market.json`; see
 | [Pendle V2 AMM (PENDLE)](../../venues/market-data/pendle.md) | `pendle_recorder` | `chain_id`, `market_address` |
 | [Polymarket](../../venues/market-data/polymarket.md) | `polymarket_recorder` | `token_id` |
 | [QFEX](../../venues/market-data/qfex.md) | `qfex_recorder` | `symbol` |
+| [Kalshi](../../venues/market-data/kalshi.md) | `kalshi_recorder` | `category`, `ticker` |
 | [Travix](../../venues/market-data/travix.md) | `travix_recorder` | `symbol` |
 | [UNIV3](../../venues/market-data/univ3.md) | `univ3_recorder` | `chain_id`, `pool_address` |
 | [UNIV4](../../venues/market-data/univ4.md) | `univ4_recorder` | `chain_id`, `pool_id`, pool key |

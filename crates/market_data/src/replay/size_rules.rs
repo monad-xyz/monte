@@ -119,6 +119,8 @@ fn recorded(market_data_root: &Path, instrument: &str) -> Result<Option<Recorded
         }
         "EXTENDED" => ("extended/spot/events", extended_rules),
         "POLYMARKET" => ("polymarket/events", polymarket_rules),
+        "KALSHI" if symbol.starts_with("PERP.") => ("kalshi/perp/events", kalshi_rules),
+        "KALSHI" => ("kalshi/event/events", kalshi_rules),
         _ => return Ok(None),
     };
     // Recordings name a market as its venue's archive does: `KURU1` is `KURU`.
@@ -339,6 +341,37 @@ fn polymarket_rules(definition: &Value) -> Result<RecordedSizeRules> {
         .transpose()?;
     Ok(RecordedSizeRules {
         size_units: Some(100.0),
+        min_notional: None,
+        min_quantity,
+    })
+}
+
+/// Kalshi event and perp contracts size in `(0.01 or 1.0) * contract_size`
+/// base units, with `min_order_size * contract_size` from the recorded market
+/// definition.
+fn kalshi_rules(definition: &Value) -> Result<RecordedSizeRules> {
+    let contract_size = decimal_field(definition, "contract_size")?.unwrap_or(1.0);
+    anyhow::ensure!(
+        contract_size.is_finite() && contract_size > 0.0,
+        "Kalshi contract_size {contract_size} is not positive"
+    );
+    let fractional = definition["fractional_trading_enabled"]
+        .as_bool()
+        .unwrap_or(false);
+    let wire_step = if fractional { 0.01 } else { 1.0 };
+    let step = wire_step * contract_size;
+    let size_units = (step.is_finite() && step > 0.0)
+        .then(|| units_per_step(step).unwrap_or(1.0 / step));
+    let min_quantity = decimal_field(definition, "min_order_size")?
+        .map(|min| {
+            let scaled = min * contract_size;
+            (scaled.is_finite() && scaled > 0.0)
+                .then_some(scaled)
+                .with_context(|| format!("min_order_size {min} is not a positive number"))
+        })
+        .transpose()?;
+    Ok(RecordedSizeRules {
+        size_units,
         min_notional: None,
         min_quantity,
     })

@@ -50,6 +50,7 @@ NATIVE_ID_RECORDERS: dict[str, dict[str, type]] = {
     "coinbase_recorder": {"product_id": str},
     "kraken_recorder": {"pair": str},
     "polymarket_recorder": {"token_id": str},
+    "kalshi_recorder": {"category": str, "ticker": str},
     "upbit_recorder": {"market": str},
     "extended_recorder": {"market": str},
     "lighter_recorder": {"market_index": int},
@@ -82,14 +83,15 @@ NATIVE_ID_RECORDERS: dict[str, dict[str, type]] = {
 
 # The category each one-category unit (``spot`` or ``perp``) records, as a
 # native-ID entry names it: Binance's own ``perp``, Bitget's, Gate's, and
-# KuCoin's ``spot`` / ``perp``, Bybit's ``linear``, and an OKX instrument ID's
-# ``-SWAP`` suffix.
+# KuCoin's ``spot`` / ``perp``, Bybit's ``linear``, Kalshi's ``event`` / ``perp``,
+# and an OKX instrument ID's ``-SWAP`` suffix.
 _NATIVE_CATEGORY = {
     "based_recorder": lambda entry: entry["category"],
     "binance_recorder": lambda entry: entry["category"],
     "bitget_recorder": lambda entry: entry["category"],
     "bybit_recorder": lambda entry: "perp" if entry["category"] == "linear" else entry["category"],
     "gate_recorder": lambda entry: entry["category"],
+    "kalshi_recorder": lambda entry: entry["category"],
     "kucoin_recorder": lambda entry: entry["category"],
     "okx_recorder": lambda entry: "perp" if entry["inst_id"].endswith("-SWAP") else "spot",
 }

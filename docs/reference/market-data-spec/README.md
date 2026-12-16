@@ -145,6 +145,7 @@ nanoseconds:
 | **Polymarket** — book (`book`, `price_change`) | `receivedTimestampNs` | `timestamp` (ms; minute images use write time) | — (not archived separately) |
 | **Polymarket** — trades (`last_trade_price`) | `receivedTimestampNs` | `timestamp` (ms) | — (not archived separately) |
 | **QFEX** — book (`level2`) & trades (`trade`) | `receivedTimestampNs` | `time` (RFC3339 ns) | — (not archived separately) |
+| **Kalshi** — book (`orderbook_snapshot`, `orderbook_delta`) & trades (`trade`) | `receivedTimestampNs` | `ts_ms` / `ts` / `sending_ts_ms` (ms/s → ns; minute images use receive time) | `sending_ts_ms` (`eventTimestampNs`) |
 | **Travix** — book (`v1_orderbook`) | `receivedTimestampNs` | — (no venue timestamp on book frames; `timestampNs` stores receive/image time) | — (not archived separately) |
 | **Travix** — trades (`v1_trades`) | `receivedTimestampNs` | `timestamp` (ms; falls back to receive time if absent) | — (not archived separately) |
 | **Upbit** — book (`orderbook`) | `receivedTimestampNs` | `timestamp` (`tms`, ms) | `timestamp` (`tms`, ms) |

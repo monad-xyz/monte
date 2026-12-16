@@ -114,6 +114,12 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // maker rebates on fee-enabled markets, docs.polymarket.com, 2026-12),
         // so there is no single flat bps default.
         polymarket::VENUE => None,
+        // Kalshi event fees are nonlinear in price (`ceil(0.07 * C * P * (1 - P))`
+        // taker; series-dependent maker fees `ceil(0.0175 * C * P * (1 - P))` or 0),
+        // and Kalshi perp/margin fees vary by asset class and member tier
+        // (`GET /margin/fees`, docs.kalshi.com, 2026-12), so there is no single
+        // flat bps default. Live fills report exact `fee_cost` per fill.
+        crate::kalshi::VENUE => None,
         // QFEX Tier 5 (< $2M 30-day effective volume; docs.qfex.com/qfex/fees,
         // 2026-12): single stocks (the common case across ~340 listed symbols)
         // pay 5.0 bps maker / 10.0 bps taker; commodities and equity indices

@@ -101,8 +101,40 @@ pub(super) fn load_level_packets(
     end_ns: Timestamp,
     require_end_coverage: bool,
     continuation: Option<&mut ReplayContinuation>,
-    #[cfg(feature = "profiling")] mut profile: Option<&mut HistoricalReplayProfile>,
+    #[cfg(feature = "profiling")] profile: Option<&mut HistoricalReplayProfile>,
 ) -> Result<Vec<MarketDataPacket>> {
+    load_level_packets_with_segment_transform(
+        archive,
+        partition_root,
+        instrument,
+        start_ns,
+        end_ns,
+        require_end_coverage,
+        continuation,
+        |_, _| Ok(()),
+        #[cfg(feature = "profiling")]
+        profile,
+    )
+}
+
+/// Same as [`load_level_packets`], but invokes `transform_segment(path, slice)`
+/// on the newly decoded [`LevelEvent`] slice from each segment before packet
+/// assembly (used by Kalshi to apply per-segment `contract_size` scaling).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_level_packets_with_segment_transform<F>(
+    archive: &LevelArchive,
+    partition_root: &Path,
+    instrument: &InstrumentId,
+    start_ns: Timestamp,
+    end_ns: Timestamp,
+    require_end_coverage: bool,
+    continuation: Option<&mut ReplayContinuation>,
+    mut transform_segment: F,
+    #[cfg(feature = "profiling")] mut profile: Option<&mut HistoricalReplayProfile>,
+) -> Result<Vec<MarketDataPacket>>
+where
+    F: FnMut(&Path, &mut [LevelEvent]) -> Result<()>,
+{
     let start_ns = i64::try_from(start_ns).context("start_ts exceeds i64")?;
     let end_ns = i64::try_from(end_ns).context("end_ts exceeds i64")?;
     #[cfg(feature = "profiling")]
@@ -131,7 +163,11 @@ pub(super) fn load_level_packets(
             super::level_avro_fast::LevelArchivePlan::compile,
             super::level_avro_fast::LevelArchivePlan::decode,
         )?;
+        let before = events.len();
         read_events(archive, rows, start_ns, end_ns, &mut events);
+        if events.len() > before {
+            transform_segment(path, &mut events[before..])?;
+        }
     }
     #[cfg(feature = "profiling")]
     record_replay_avro_read(profile.as_deref_mut(), avro_start, events.len());
@@ -250,6 +286,33 @@ pub(crate) enum LevelEventKind {
 }
 
 impl LevelEvent {
+    /// Convert raw wire contract prices (`$/contract`) and contract quantities
+    /// into base-unit prices (`$/base = wire_price / contract_size`) and
+    /// base-unit quantities (`base_qty = wire_qty * contract_size`).
+    pub(crate) fn scale_by_contract_size(&mut self, contract_size: f64) {
+        if (contract_size - 1.0).abs() <= 1e-12 {
+            return;
+        }
+        match &mut self.kind {
+            LevelEventKind::Snapshot { bids, asks } => {
+                for lvl in bids.iter_mut().chain(asks.iter_mut()) {
+                    lvl.price /= contract_size;
+                    lvl.size *= contract_size;
+                }
+            }
+            LevelEventKind::L2Update { changes } => {
+                for ch in changes.iter_mut() {
+                    ch.price /= contract_size;
+                    ch.size *= contract_size;
+                }
+            }
+            LevelEventKind::Trade { price, size, .. } => {
+                *price /= contract_size;
+                *size *= contract_size;
+            }
+        }
+    }
+
     /// The updates a live consumer builds from the same event's live stream
     /// envelope (`LevelPayload::live_updates`).
     pub(crate) fn into_updates(self, instrument: InstrumentId) -> Result<Vec<MarketDataUpdate>> {

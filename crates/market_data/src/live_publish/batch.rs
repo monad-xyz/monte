@@ -165,7 +165,7 @@ impl LiveBatcher {
     }
 
     #[cfg(test)]
-    fn pending_updates(&self) -> Option<&[LiveMarketDataUpdate]> {
+    pub(crate) fn pending_updates(&self) -> Option<&[LiveMarketDataUpdate]> {
         self.pending
             .as_ref()
             .map(|pending| pending.updates.as_slice())

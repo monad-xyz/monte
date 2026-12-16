@@ -154,6 +154,40 @@ pub fn qfex_order_rules(
     )
 }
 
+/// Kalshi: whole steps of `(0.01 or 1) * contract_size` and at least
+/// `min_order_size * contract_size` in base units, matching what
+/// `recorded_size_rules` gives simulation.
+pub fn kalshi_order_rules(
+    definition: &monte_venues::kalshi::MarketDefinition,
+) -> Result<OrderSizeRules, String> {
+    let contract_size = definition.contract_size_f64()?;
+    let wire_step = if definition.fractional_trading_enabled {
+        0.01
+    } else {
+        1.0
+    };
+    let step = wire_step * contract_size;
+    if !step.is_finite() || step <= 0.0 {
+        return Err(format!(
+            "Kalshi base size step {step} must be positive and finite"
+        ));
+    }
+    let size_units = units_per_step(step).unwrap_or(1.0 / step);
+    let wire_min: f64 = definition
+        .min_order_size
+        .parse()
+        .map_err(|_| format!("invalid Kalshi min_order_size {:?}", definition.min_order_size))?;
+    let min_qty = wire_min * contract_size;
+    if !min_qty.is_finite() || min_qty <= 0.0 {
+        return Err(format!("Kalshi base min_order_size {min_qty} must be > 0"));
+    }
+    Ok(OrderSizeRules {
+        size_units: Some(size_units),
+        min_notional: 0.0,
+        min_quantity: min_qty,
+    })
+}
+
 /// Travix: whole steps of `quantity_step`, at least `min_quantity`, and worth
 /// at least `min_notional`, matching what `recorded_size_rules` gives
 /// simulation.

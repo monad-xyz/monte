@@ -6,6 +6,7 @@ pub(crate) mod crystal;
 pub(crate) mod extended;
 pub(crate) mod hellotrade;
 pub(crate) mod hyperliquid;
+pub(crate) mod kalshi;
 pub(crate) mod kraken;
 pub(crate) mod kuru;
 pub(crate) mod lighter;
@@ -40,6 +41,9 @@ pub use crystal::{CrystalNetworkConfig, CrystalVenueConfig};
 pub use extended::{DEFAULT_EXTENDED_API_KEY_ENV, ExtendedNetworkConfig, ExtendedVenueConfig};
 pub use hellotrade::{HelloTradeNetworkConfig, HelloTradeVenueConfig};
 pub use hyperliquid::{HyperliquidNetworkConfig, HyperliquidVenueConfig};
+pub use kalshi::{
+    DEFAULT_KALSHI_API_KEY_ENV, DEFAULT_KALSHI_PRIVATE_KEY_ENV, KalshiVenueConfig,
+};
 pub use kraken::{DEFAULT_KRAKEN_API_KEY_ENV, KrakenVenueConfig};
 pub use kuru::KuruVenueConfig;
 pub use lighter::{LighterNetworkConfig, LighterVenueConfig};

@@ -16,6 +16,7 @@ pub enum SourceExchange {
     Extended,
     Gate,
     Hyperliquid,
+    Kalshi,
     Kraken,
     Kucoin,
     Kuru,
@@ -78,6 +79,7 @@ impl SourceExchange {
             Some(("EXTENDED", _)) => Self::Extended,
             Some(("GATE", _)) => Self::Gate,
             Some(("HYPERLIQUID", _)) => Self::Hyperliquid,
+            Some(("KALSHI", _)) => Self::Kalshi,
             Some(("KRAKEN", _)) => Self::Kraken,
             Some(("KUCOIN", _)) => Self::Kucoin,
             Some(("KURU1", _)) => Self::Kuru,
@@ -126,6 +128,7 @@ impl SourceExchange {
             | Self::Extended
             | Self::Gate
             | Self::Hyperliquid
+            | Self::Kalshi
             | Self::Kraken
             | Self::Kucoin
             | Self::Lighter
@@ -161,6 +164,7 @@ impl SourceExchange {
             | Self::Extended
             | Self::Gate
             | Self::Hyperliquid
+            | Self::Kalshi
             | Self::Kraken
             | Self::Kucoin
             | Self::Lighter
@@ -175,7 +179,6 @@ impl SourceExchange {
             | Self::Pendle
             | Self::Upbit
             | Self::Other(_) => false,
-
         }
     }
 
@@ -210,6 +213,7 @@ impl SourceExchange {
             | Self::Slipstream => true,
             Self::AftermathPerps
             | Self::Hyperliquid
+            | Self::Kalshi
             | Self::Kuru
             | Self::Kuru2
             | Self::Pendle
@@ -237,17 +241,17 @@ impl SourceExchange {
     /// it is tagged: Hyperliquid, HelloTrade, QFEX, and Upbit send a whole book as
     /// every book message, Binance's diff-depth recorder, Bitget's recorder,
     /// CDC's book recorder, Extended's recorder (1-minute merged-book snapshots),
-    /// Gate's OBU recorder, KuCoin's OBU recorder, the Kraken recorder,
-    /// Polymarket's recorder, and the Travix recorder archive an image of their
-    /// own book every minute and publish it as a venue snapshot (Bitget's,
-    /// CDC's, Extended's, Gate's, KuCoin's, Kraken's, Polymarket's, and
+    /// Gate's OBU recorder, Kalshi's recorder, KuCoin's OBU recorder, the Kraken
+    /// recorder, Polymarket's recorder, and the Travix recorder archive an image
+    /// of their own book every minute and publish it as a venue snapshot (Bitget's,
+    /// CDC's, Extended's, Gate's, Kalshi's, KuCoin's, Kraken's, Polymarket's, and
     /// Travix's from their first recording), and the order-keyed recorders and
     /// the PENDLE, UNIV3, UNIV4, and SLIPSTREAM recorders publish one a minute as a recorder
     /// snapshot (`MarketDataUpdate::is_recorder_book_snapshot`). All three
     /// wait. See `Feed::is_valid` and `docs/architecture/feed-validity.md`.
     ///
-    /// Only Binance, Bitget, CDC, Extended, Gate, KuCoin, Kraken, Polymarket,
-    /// and Travix are held back by this. Every other venue answering true
+    /// Only Binance, Bitget, CDC, Extended, Gate, Kalshi, KuCoin, Kraken,
+    /// Polymarket, and Travix are held back by this. Every other venue answering true
     /// publishes no level update for the seeding count to reach: the four
     /// above send whole books alone, and an order-keyed venue's updates go
     /// through `Feed::apply_order_book_update`, which never counted. Non-MBO
@@ -267,6 +271,7 @@ impl SourceExchange {
             | Self::Gate
             | Self::Hyperliquid
             | Self::HelloTrade
+            | Self::Kalshi
             | Self::Kraken
             | Self::Kucoin
             | Self::Kuru
@@ -306,7 +311,7 @@ impl SourceExchange {
             | Self::Okx
             | Self::Qfex => true,
             // ATLAS uses sequence-gated cleaning (`trades_lead_the_book_by_sequence`);
-            // Based is not measured yet.
+            // Based and Kalshi are not measured yet.
             Self::AftermathPerps
             | Self::Atlas
             | Self::Based
@@ -314,6 +319,7 @@ impl SourceExchange {
             | Self::Extended
             | Self::Gate
             | Self::Hyperliquid
+            | Self::Kalshi
             | Self::Kucoin
             | Self::Kuru
             | Self::Kuru2
