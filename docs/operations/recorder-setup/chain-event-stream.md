@@ -3,7 +3,7 @@
 Connect any EVM or Monad block-and-log listener — an execution-events daemon,
 Reth ExEx, Geth hook, custom node plugin, or local test harness — to Monte's
 follow-mode on-chain recorders (`kuru2_recorder`, `crystal_recorder`,
-`perpl_recorder`, `univ3_recorder`, `univ4_recorder`) through
+`slipstream_recorder`, `univ3_recorder`, `univ4_recorder`) through
 `ONCHAIN_EVENT_STREAM_URL`.
 
 - **One listener, many recorders:** your listener serves newline-delimited JSON
@@ -48,7 +48,7 @@ flowchart LR
 
     Listener -->|"NDJSON schema_version 1"| Kuru2["kuru2_recorder (local log filter)"]
     Listener -->|"NDJSON schema_version 1"| Crystal["crystal_recorder (local log filter)"]
-    Listener -->|"NDJSON schema_version 1"| Others["perpl / univ3 / univ4 recorders"]
+    Listener -->|"NDJSON schema_version 1"| Others["slipstream / univ3 / univ4 recorders"]
 
     RPC["Fallback JSON-RPC (venue or chain RPC)"] -.->|"seeding, catch-up, gaps, logs_complete=false, verify"| Kuru2
     RPC -.->|"seeding, catch-up, gaps, logs_complete=false, verify"| Crystal
@@ -155,6 +155,9 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
+This example sends only heartbeats. Connect a real block source to `broadcast`
+to advance recording, and substitute a market address for your chain below.
+
 ### Step 2: Launch a Follow-Mode Recorder
 
 Set `ONCHAIN_EVENT_STREAM_URL` (and optionally
@@ -162,7 +165,7 @@ Set `ONCHAIN_EVENT_STREAM_URL` (and optionally
 and fallback HTTP RPC environment variables, omitting `END_BLOCK`:
 
 ```sh
-echo '{"instruments": [{"market_address": "0x39fA..."}]}' > /tmp/crystal-instruments.json
+echo '{"instruments": [{"market_address": "0x39fa7520b4f8c73f0a11b5b8c254b8c32a109f01"}]}' > /tmp/crystal-instruments.json
 
 MARKET_DATA_ROOT=/tmp/monte-market-data \
 MARKET_DATA_SEGMENT_SPOOL=none \
@@ -180,7 +183,7 @@ variables work identically across all five on-chain recorders:
 | --- | --- | --- |
 | `kuru2_recorder` | `KURU2_RPC_HTTP_URL` *(falls back to `RPC_URL`)* | [KURU2](../../venues/market-data/kuru2.md#recording-and-development) |
 | `crystal_recorder` | `CRYSTAL_RPC_HTTP_URL` *(falls back to `RPC_URL`)* | [Crystal](../../venues/market-data/crystal.md#recording-and-development) |
-| `perpl_recorder` | `RPC_URL` *(falls back to `HTTP_RPC_URL`)* | [Perpl](../../venues/market-data/perpl.md#recording-and-development) |
+| `slipstream_recorder` | `BASE_RPC_URL` or `ELYSIUM_RPC_URL` | [SLIPSTREAM](../../venues/market-data/slipstream.md#recording-and-development) |
 | `univ3_recorder` | Per-chain (`RPC_URL` on Monad; `ETHEREUM_RPC_URL`, `BASE_RPC_URL`, `ARBITRUM_RPC_URL`, `HYPEREVM_RPC_URL`, `ELYSIUM_RPC_URL`) | [UNIV3](../../venues/market-data/univ3.md#recording-and-development) |
 | `univ4_recorder` | Per-chain (`RPC_URL` on Monad; `ETHEREUM_RPC_URL`, `BASE_RPC_URL`, `ARBITRUM_RPC_URL`, `HYPEREVM_RPC_URL`, `ELYSIUM_RPC_URL`) | [UNIV4](../../venues/market-data/univ4.md#recording-and-development) |
 
@@ -212,7 +215,7 @@ variables work identically across all five on-chain recorders:
    window-boundary `OnchainVenue::verify` reads every `SEGMENT_SECONDS` window
    (default 15 minutes).
 3. **Fan out to multiple venues:** start `kuru2_recorder`, `crystal_recorder`,
-   `perpl_recorder`, `univ3_recorder`, and `univ4_recorder` (for the same chain)
+   `slipstream_recorder`, `univ3_recorder`, and `univ4_recorder` (for the same chain)
    all pointing at the same `ONCHAIN_EVENT_STREAM_URL`. One listener process
    serves every venue on that chain; each recorder filters incoming block logs
    locally for its own contracts and topics.
@@ -355,7 +358,7 @@ field names). Unlike top-level frame numbers, numeric fields inside an `RpcLog`
 
 | Field | Required | Type / format | Validation & handling |
 | --- | --- | --- | --- |
-| `address` | Optional *(required to match venue address filters)* | 20-byte `0x` hex string (42 chars) | Validated as 20-byte `0x`-prefixed hex and matched case-insensitively against `OnchainVenue::log_filters()`. |
+| `address` | Required unless removed | 20-byte `0x` hex string (42 chars) | Validated as 20-byte `0x`-prefixed hex and matched case-insensitively against `OnchainVenue::log_filters()`. |
 | `topics` | Yes | Array of 32-byte `0x` hex strings (66 chars) | Each topic is validated as 32-byte `0x`-prefixed hex and matched positionally and case-insensitively against `log_filters()`. |
 | `data` | Yes | `0x` hex string (`"0x"` if empty) | Passed to the venue event decoder. |
 | `blockNumber` | Yes | `0x` hex quantity string | Must equal the enclosing frame's `block_number`. |

@@ -319,6 +319,10 @@ fn validate_logs(block_number: u64, block_hash: &str, logs: &mut [RpcLog]) -> Re
                 "log[{idx}] has duplicate (transactionIndex, logIndex) ({tx_idx}, {log_idx}) in block {block_number}"
             );
         }
+        ensure!(
+            log.removed == Some(true) || log.address.is_some(),
+            "log[{idx}].address is required for non-removed logs"
+        );
         if let Some(addr) = log.address.as_deref() {
             validate_hex_bytes(addr, 20, &format!("log[{idx}].address"))?;
         }
@@ -972,6 +976,12 @@ where
                     parent_hash,
                     last.number,
                     last.hash
+                );
+                ensure!(
+                    block.timestamp_ns >= last.timestamp_ns,
+                    "finalized block {} timestamp regressed relative to its parent {}",
+                    block.number,
+                    last.number
                 );
                 let finalized_number = block.number;
                 if logs_complete {

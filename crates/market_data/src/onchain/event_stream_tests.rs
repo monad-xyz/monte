@@ -647,7 +647,18 @@ fn wire_parsing_handles_all_variants_hex_quantities_and_timestamp_sec() {
 fn wire_parsing_rejects_bad_schema_versions_timestamps_and_inconsistent_logs() {
     let h1 = canonical_hash(1);
     let h0 = canonical_hash(0);
+    let mut missing_address = rpc_log_json(101, None, MARKET_A_ADDR, &[TRADE_TOPIC], 0, 1, None);
+    missing_address.as_object_mut().unwrap().remove("address");
     let cases: Vec<(String, &str)> = vec![
+        (
+            json!({
+                "schema_version": 1, "type": "FinalizedBlock",
+                "block_number": 101, "block_hash": canonical_hash(101),
+                "parent_hash": canonical_hash(100), "timestamp_ns": block_ts_ns(101),
+                "logs": [missing_address],
+            }).to_string(),
+            "log[0].address is required",
+        ),
         ("".to_owned(), "empty"),
         ("{not json".to_owned(), "invalid chain event stream JSON"),
         (
@@ -1608,64 +1619,69 @@ fn run_wires_event_stream_url_end_to_end_with_rpc_catchup() {
 }
 
 #[tokio::test]
-async fn finalized_contiguous_parent_hash_mismatch_rejected_without_recording() {
-    let dir = TempDir::new("contiguous_parent_mismatch");
-    let settings = engine_settings(dir.path());
-    let fallback = CountingLogSource::default();
-    let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
+async fn finalized_contiguous_invalid_header_rejected_without_recording() {
+    for (parent, timestamp, expected) in [
+        (999, block_ts_ns(101), "parent_hash mismatch"),
+        (100, block_ts_ns(99), "timestamp regressed"),
+    ] {
+        let dir = TempDir::new("contiguous_parent_mismatch");
+        let settings = engine_settings(dir.path());
+        let fallback = CountingLogSource::default();
+        let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
+            .await
+            .unwrap();
+        let mut finalized_sink = RecordingSink::default();
+        engine
+            .record_to(&fallback, &settings, &mut finalized_sink, START)
+            .await
+            .unwrap();
+        fallback.reset_counts();
+
+        let wire = format!(
+            "{}\n",
+            json!({
+                "schema_version": 1,
+                "type": "FinalizedBlock",
+                "block_number": 101,
+                "block_hash": canonical_hash(101),
+                "parent_hash": canonical_hash(parent),
+                "timestamp_ns": timestamp,
+                "logs": [rpc_log_json(101, None, MARKET_A_ADDR, &[TRADE_TOPIC], 0, 1, None)],
+            })
+        );
+
+        let mut stream = ChainEventStream::from_reader(wire.as_bytes(), "test://bad-parent");
+        let proposed_sink = RecordingSink::default();
+        let err = follow_event_stream(
+            &mut engine,
+            &fallback,
+            &settings,
+            &mut stream,
+            &mut finalized_sink,
+            proposed_sink.clone(),
+        )
         .await
-        .unwrap();
-    let mut finalized_sink = RecordingSink::default();
-    engine
-        .record_to(&fallback, &settings, &mut finalized_sink, START)
-        .await
-        .unwrap();
-    fallback.reset_counts();
+        .unwrap_err();
 
-    let wire = format!(
-        "{}\n",
-        json!({
-            "schema_version": 1,
-            "type": "FinalizedBlock",
-            "block_number": 101,
-            "block_hash": canonical_hash(101),
-            "parent_hash": canonical_hash(999),
-            "timestamp_ns": block_ts_ns(101),
-            "logs": [rpc_log_json(101, None, MARKET_A_ADDR, &[TRADE_TOPIC], 0, 1, None)],
-        })
-    );
-
-    let mut stream = ChainEventStream::from_reader(wire.as_bytes(), "test://bad-parent");
-    let proposed_sink = RecordingSink::default();
-    let err = follow_event_stream(
-        &mut engine,
-        &fallback,
-        &settings,
-        &mut stream,
-        &mut finalized_sink,
-        proposed_sink.clone(),
-    )
-    .await
-    .unwrap_err();
-
-    assert!(
-        format!("{err:#}").contains("parent_hash mismatch"),
-        "expected parent_hash mismatch error, got: {err:#}"
-    );
-    assert_eq!(engine.last_block().number, 100);
-    assert_eq!(engine.last_block().hash, canonical_hash(100));
-    assert_eq!(engine.next_block(), 101);
-    assert!(fallback.logs_calls.borrow().is_empty());
-    assert!(fallback.block_calls.borrow().is_empty());
-    assert!(fallback.prefetch_calls.borrow().is_empty());
-    assert_eq!(
-        finalized_sink.take(),
-        vec!["snapshot MARKET_A count=0", "snapshot MARKET_B count=0"]
-    );
-    assert_eq!(
-        proposed_sink.take(),
-        vec!["snapshot MARKET_A count=0", "snapshot MARKET_B count=0"]
-    );
+        assert!(
+            format!("{err:#}").contains(expected),
+            "expected {expected} error, got: {err:#}"
+        );
+        assert_eq!(engine.last_block().number, 100);
+        assert_eq!(engine.last_block().hash, canonical_hash(100));
+        assert_eq!(engine.next_block(), 101);
+        assert!(fallback.logs_calls.borrow().is_empty());
+        assert!(fallback.block_calls.borrow().is_empty());
+        assert!(fallback.prefetch_calls.borrow().is_empty());
+        assert_eq!(
+            finalized_sink.take(),
+            vec!["snapshot MARKET_A count=0", "snapshot MARKET_B count=0"]
+        );
+        assert_eq!(
+            proposed_sink.take(),
+            vec!["snapshot MARKET_A count=0", "snapshot MARKET_B count=0"]
+        );
+    }
 }
 
 #[tokio::test]
