@@ -15,6 +15,7 @@ pub struct ResolvedFeedPolicy {
     pub level_updates_seed: bool,
     pub level_updates_to_seed: u32,
     pub trades_lead_the_book: bool,
+    pub trades_lead_the_book_by_sequence: bool,
     pub caps_book_depth: bool,
 }
 
@@ -72,6 +73,8 @@ impl FeedPolicyOverride {
             trades_lead_the_book: self
                 .trades_lead_the_book
                 .unwrap_or_else(|| exchange.trades_lead_the_book()),
+            trades_lead_the_book_by_sequence: self.trades_lead_the_book.is_none()
+                && exchange.trades_lead_the_book_by_sequence(),
             caps_book_depth: self
                 .caps_book_depth
                 .unwrap_or_else(|| exchange.caps_book_depth()),
@@ -154,17 +157,17 @@ impl MarketDataEngine {
         for index in indices {
             let instrument = self.feeds.at(index).instrument().clone();
             let (level_updates_seed, level_updates_to_seed) = self.seeding_for(&instrument);
-            let trades_lead_the_book = self.trades_lead_the_book_for(&instrument);
+            let policy = self.resolved_policy_for(&instrument);
             let max_book_depth_bps = self.max_book_depth_bps_for(&instrument);
             self.feeds
-                .set_trades_lead_the_book_at(index, trades_lead_the_book);
+                .set_trade_policy_at(index, policy);
             let feed = self.feeds.at_mut(index);
             feed.set_seeding(level_updates_seed, level_updates_to_seed);
             feed.set_max_book_depth_bps(max_book_depth_bps);
         }
     }
 
-    fn resolved_policy_for(&self, instrument: &InstrumentId) -> ResolvedFeedPolicy {
+    pub(crate) fn resolved_policy_for(&self, instrument: &InstrumentId) -> ResolvedFeedPolicy {
         self.feed_policy_overrides
             .get(instrument)
             .copied()
@@ -176,6 +179,7 @@ impl MarketDataEngine {
         self.resolved_policy_for(instrument).caps_book_depth
     }
 
+    #[cfg(test)]
     pub(crate) fn trades_lead_the_book_for(&self, instrument: &InstrumentId) -> bool {
         self.resolved_policy_for(instrument).trades_lead_the_book
     }

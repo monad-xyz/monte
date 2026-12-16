@@ -699,8 +699,8 @@ impl MarketDataEngine {
             && subs.book_update_subscribers().is_empty()
             && subs.trade_update_subscribers().is_empty();
         feed.set_seed_on_scalar(scalar_only);
-        let trades_lead = self.trades_lead_the_book_for(&instrument);
-        let feed_index = self.feeds.push_with_trades_lead_the_book(feed, trades_lead);
+        let policy = self.resolved_policy_for(&instrument);
+        let feed_index = self.feeds.push(feed, policy);
         self.signal_graph
             .register_feed_index(feed_index.get(), self.feeds.at(feed_index).instrument());
     }

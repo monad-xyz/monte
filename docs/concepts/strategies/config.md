@@ -193,7 +193,7 @@ semantics as live `monte_bot`:
 | Field | Values | Meaning |
 | --- | --- | --- |
 | `seeding_mode` | `"default"`, `"immediate"`, `"wait_for_snapshot"` | Override how the feed becomes valid (`"immediate"` seeds on the first book update or non-empty snapshot; `"wait_for_snapshot"` requires a non-empty book snapshot). |
-| `trades_lead_the_book` | `true` / `false` | Override `SourceExchange::trades_lead_the_book` (whether arriving trades adjust the local book). |
+| `trades_lead_the_book` | `true` / `false` | Override `SourceExchange::trades_lead_the_book` (whether arriving trades adjust the local book). On ATLAS, omit to gate adjustments by sequence, set `false` to disable them, or `true` to apply them unconditionally. |
 | `caps_book_depth` | `true` / `false` | Override `SourceExchange::caps_book_depth` (whether `max_book_depth_bps` trimming applies). |
 
 Precedence and batch rules:
