@@ -890,7 +890,10 @@ impl MarketRuntime {
     /// `@depth@0ms` / `@bookTicker` overlays are preserved and `raw_book` is not
     /// redundantly rebuilt.
     fn append_minute_image(&mut self, event: BinanceEvent, live_received_ns: i64) -> Result<()> {
-        let updates = self.book_state.minute_image_live();
+        let updates = self.book_state.minute_image_live(
+            monte_core::Timestamp::try_from(live_received_ns).unwrap_or(0),
+            self.live.instrument_id().clone(),
+        );
         let sequence_number = self.live.add(
             live_received_ns,
             live_received_ns,

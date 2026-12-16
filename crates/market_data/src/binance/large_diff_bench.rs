@@ -158,7 +158,8 @@ fn binance_large_diff_stage_cost() {
             stages[stage].push((now - at).as_nanos());
             at = now;
         };
-        let updates = book_state.minute_image_live();
+        let updates =
+            book_state.minute_image_live(1, monte_core::InstrumentId::from("BINANCE.BTCUSDTP"));
         lap(0);
         lap(1);
         black_box(crate::live_publish::encode_body(&header, fields, &updates));

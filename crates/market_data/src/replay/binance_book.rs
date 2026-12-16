@@ -80,12 +80,23 @@ impl BinanceBookState {
     /// Build a live minute-image `BookSnapshot` reflecting the current consumer
     /// book (`raw_book` overlaid with any active `@depth@0ms` / `@bookTicker`
     /// deltas) without mutating `raw_book` or clearing active overlays.
-    pub(crate) fn minute_image_live(&self) -> Vec<LiveMarketDataUpdate> {
+    /// Tag it so seeded feeds ignore the image even when its book timestamp
+    /// predates a more recent trade or BBO.
+    pub(crate) fn minute_image_live(
+        &self,
+        timestamp: Timestamp,
+        instrument: InstrumentId,
+    ) -> Vec<LiveMarketDataUpdate> {
         let (bids, asks) = self.merged_image();
-        vec![LiveMarketDataUpdate::BookSnapshot {
-            bids: live_levels(&bids),
-            asks: live_levels(&asks),
-        }]
+        let snapshot = BookSnapshot::new(
+            timestamp,
+            instrument,
+            feed_levels_slice(&bids),
+            feed_levels_slice(&asks),
+        );
+        vec![LiveMarketDataUpdate::Update(Box::new(
+            MarketDataUpdate::recorder_book_snapshot(snapshot),
+        ))]
     }
 
     /// Whether any fast overlay (`@bookTicker` or `@depth@0ms`) is currently
@@ -983,18 +994,26 @@ mod tests {
 
         // Live minute image must reflect fast depth (99.0 -> 8.0) + BBO (100.5 -> 2.0)
         // without clearing either overlay.
-        let live_img = state.minute_image_live();
+        let live_img = state.minute_image_live(42, InstrumentId::from("BINANCE.BTCUSDTP"));
         assert!(state.has_active_overlay());
         assert!(state.has_active_bbo());
-        match &live_img[0] {
-            LiveMarketDataUpdate::BookSnapshot { bids, .. } => {
-                assert_eq!(bids[0].price, 100.5);
-                assert_eq!(bids[0].quantity, 2.0);
-                assert_eq!(bids[2].price, 99.0);
-                assert_eq!(bids[2].quantity, 8.0);
-            }
-            other => panic!("expected BookSnapshot, got {other:?}"),
-        }
+        let bytes = crate::live_publish::encode_envelope(
+            crate::live_publish::LiveEnvelopeMeta::new("BINANCE", "BTCUSDTP", 1, "session", 42, 42),
+            live_img,
+        );
+        let packet = crate::live_consume::parse_market_data_envelope(&bytes)
+            .unwrap()
+            .unwrap()
+            .packet
+            .unwrap();
+        assert_eq!(packet.timestamp(), 42);
+        let update = &packet.updates()[0];
+        assert!(update.is_recorder_book_snapshot());
+        let bids = &update.as_book_snapshot().unwrap().bids;
+        assert_eq!(bids[0].price, 100.5);
+        assert_eq!(bids[0].quantity(), 2.0);
+        assert_eq!(bids[2].price, 99.0);
+        assert_eq!(bids[2].quantity(), 8.0);
 
         // Replaying an archived canonical minute snapshot (u=100 < fast_u=105)
         // must also preserve the active overlays rather than reverting.
