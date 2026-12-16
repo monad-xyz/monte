@@ -335,6 +335,16 @@ impl BinanceOrders {
             return events;
         }
         if code == -5027 {
+            // A no-op has no AMENDMENT. If cancel-all already ended the
+            // shared order, leave any outstanding fills with the parent.
+            if let Some(parent) = self.orders.get_mut(parent_id)
+                && (parent.terminal || parent.ending.is_some())
+                && parent.pending_replace.as_ref() == Some(child_id)
+            {
+                parent.pending_replace = None;
+                self.reject_child_order(child_id, RejectReason::ReplacedOrderGone, now_ns, &mut events);
+                return events;
+            }
             // "No need to modify the order": the requested price and total
             // quantity are what already rests, so the order is unchanged and
             // the child takes it over as a successful modify would.
@@ -623,21 +633,16 @@ impl BinanceOrders {
             .and_then(|s| self.units.qty_from_str(s).ok())
             .unwrap_or(cum_filled);
         let parent = self.orders.get_mut(parent_id).expect("checked above");
-        if cum_filled >= venue_filled {
-            parent.terminal = true;
-            parent.ending = None;
-            events.push(stamp.event(OrderEvent::CancelAccepted {
-                timestamp: stamp.timestamp(),
-                internal_order_id: parent_id.clone(),
-                transaction_hash: None,
-            }));
-        } else {
-            parent.ending = Some(Ending {
-                kind: EndKind::Cancelled,
-                venue_filled,
-                at: stamp,
-            });
-        }
+        parent.ending = Some(Ending {
+            kind: if parent.cancel == CancelState::None {
+                EndKind::Expired
+            } else {
+                EndKind::Cancelled
+            },
+            venue_filled,
+            at: stamp,
+        });
+        events.extend(self.maybe_flush_ending(parent_id));
     }
 
     fn accept_child_order(
@@ -710,8 +715,10 @@ impl BinanceOrders {
         };
         if let Some(parent) = self.orders.get_mut(parent_id) {
             parent.pending_replace = None;
-            parent.cancel = CancelState::None;
-            if !parent.terminal {
+            // A cancel-all reply may have already closed the parent. While
+            // waiting for its last fills, keep that confirmed cancellation.
+            if !parent.terminal && parent.ending.is_none() {
+                parent.cancel = CancelState::None;
                 events.push(VenueEvent::local(OrderEvent::CancelRejected {
                     timestamp: now_ns,
                     internal_order_id: parent_id.clone(),

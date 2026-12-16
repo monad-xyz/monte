@@ -643,11 +643,8 @@ impl BinanceOrders {
         if ids.is_empty() && !self.has_open_orders() {
             return CancelAllAction::NothingOpen;
         }
-        for order in self.orders.values_mut() {
-            if !order.terminal && order.cancel == CancelState::None {
-                order.cancel = CancelState::Sent;
-            }
-        }
+        // An instrument-wide cancel can also close orders outside the request,
+        // e.g. a parent restored by a failed modify. Keep their own cancel state.
         match self.category {
             Category::Spot => {
                 let mut params = BTreeMap::new();

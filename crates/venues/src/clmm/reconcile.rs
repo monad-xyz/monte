@@ -380,7 +380,7 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
                 });
             }
             PendingAction::CancelAll(ids) => {
-                let mut settled = HashSet::new();
+                let mut remaining: HashSet<_> = ids.into_iter().collect();
                 for ev in decoded {
                     if let ExecutorEvent::LimitCanceled {
                         cloid,
@@ -395,21 +395,20 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
                                 "cancelAll receipt {tx_hash} burned unknown cloid {cloid}"
                             ))
                         })?;
+                        // A failed replace can restore a parent while cancelAll
+                        // is in flight. Its burn ends it without a cancel request.
+                        let requested = remaining.remove(&id);
                         self.emit_burn_settlement(
                             &id,
                             (*amount0, *amount1, *fee0, *fee1),
-                            false,
+                            !requested,
                             ts,
                             &tx_hash,
                             out,
                         );
-                        settled.insert(id);
                     }
                 }
-                for id in ids {
-                    if settled.contains(&id) {
-                        continue;
-                    }
+                for id in remaining {
                     if self.orders.get(&id).is_some_and(|o| o.live) {
                         return Err(ExecutionError::new(format!(
                             "cancelAll receipt {tx_hash} left live order {id} unburned"
@@ -425,7 +424,7 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
         &mut self,
         id: &InternalOrderId,
         burn: (u128, u128, u128, u128),
-        auto_burn: bool,
+        unsolicited: bool,
         ts: monte_core::Timestamp,
         tx_hash: &str,
         out: &mut Vec<OrderEvent>,
@@ -491,14 +490,14 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
                 quantity: reported_qty,
                 fee_quote,
                 transaction_hash: Some(tx_hash.to_owned()),
-                left_book: auto_burn || fully_filled,
+                left_book: unsolicited || fully_filled,
             });
-            if auto_burn || fully_filled {
+            if unsolicited || fully_filled {
                 return;
             }
         }
 
-        if auto_burn {
+        if unsolicited {
             out.push(OrderEvent::Expired {
                 timestamp: ts,
                 internal_order_id: id.clone(),

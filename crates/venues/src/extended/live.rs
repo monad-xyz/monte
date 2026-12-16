@@ -381,7 +381,11 @@ impl SessionState {
             }
             WorkerCommand::CancelAll(reqs) => {
                 let ids: Vec<_> = reqs.iter().map(|r| r.internal_order_id.clone()).collect();
-                self.tracker.mark_all_cancel_requested();
+                // A mass cancel can also close a parent whose replace just
+                // failed. Only the requested orders expect CancelAccepted.
+                for id in &ids {
+                    self.tracker.mark_cancel_requested(id);
+                }
                 let send_start = now_timestamp_ns();
                 let res = self
                     .rest

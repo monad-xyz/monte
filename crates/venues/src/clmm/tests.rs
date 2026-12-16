@@ -333,8 +333,7 @@ fn limit_order_auto_burns_when_pool_swap_crosses_far_edge_and_credits_rebate() {
     assert!(venue.has_left_book(&InternalOrderId::from("lim-1")));
 }
 
-#[test]
-fn atomic_replace_and_reverted_replace_keep_parent_consistent() {
+fn pending_replace() -> ClmmExecutionVenue<FakeTransport> {
     let params = v4_params();
     let pool_hash_hex = params.target.pool_key_hash_hex();
     let instrument = params.instrument.clone();
@@ -376,7 +375,6 @@ fn atomic_replace_and_reverted_replace_keep_parent_consistent() {
     });
     let _ = venue.poll();
 
-    // Atomic replace succeeds
     venue
         .replace(ReplaceOrderRequest {
             cancel: CancelOrderRequest {
@@ -398,6 +396,63 @@ fn atomic_replace_and_reverted_replace_keep_parent_consistent() {
             ),
         })
         .unwrap();
+    venue
+}
+
+#[test]
+fn cancel_all_after_reverted_replace_expires_the_restored_parent() {
+    let mut venue = pending_replace();
+    let params = v4_params();
+    venue
+        .cancel_all(vec![CancelOrderRequest {
+            timestamp: 3_100,
+            internal_order_id: InternalOrderId::from("lim-2"),
+            venue_order_id: None,
+            actor_id: ActorId::from("actor"),
+            instrument: params.instrument,
+            side: Side::Sell,
+        }])
+        .unwrap();
+    let replace_tx = venue.transport().sent[1].0.clone();
+    let cancel_tx = venue.transport().sent[2].0.clone();
+    venue.transport_mut().push_receipt(ChainReceipt {
+        transaction_hash: replace_tx,
+        timestamp: 4_000,
+        success: false,
+        logs: vec![],
+    });
+    venue.transport_mut().push_receipt(ChainReceipt {
+        transaction_hash: cancel_tx,
+        timestamp: 4_001,
+        success: true,
+        logs: vec![ChainLog {
+            address: address_hex(&EXECUTOR),
+            topics: vec![
+                event_topic_hex(LIMIT_CANCELED_SIG),
+                params.target.pool_key_hash_hex(),
+                topic_u64(1),
+            ],
+            data: words_hex(&[
+                uint_word(50_000_000_000_000_000_000),
+                uint_word(0),
+                uint_word(0),
+                uint_word(0),
+            ]),
+            log_index: "0x0".to_owned(),
+            removed: false,
+        }],
+    });
+    assert!(matches!(venue.try_poll().unwrap().as_slice(), [
+        OrderEvent::CancelRejected { reason: RejectReason::BatchRolledBack, .. },
+        OrderEvent::Rejected { .. },
+        OrderEvent::Expired { internal_order_id, .. }
+    ] if internal_order_id.as_str() == "lim-1"));
+}
+
+#[test]
+fn atomic_replace_accepts_the_child() {
+    let mut venue = pending_replace();
+    let pool_hash_hex = v4_params().target.pool_key_hash_hex();
     let rep_tx = venue.transport().sent[1].0.clone();
     venue.transport_mut().push_receipt(ChainReceipt {
         transaction_hash: rep_tx,
