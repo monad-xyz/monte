@@ -118,9 +118,10 @@ pub(super) struct TrackedOrder {
     pub(super) sent: bool,
     pub(super) accepted: bool,
     pub(super) cancel_requested: bool,
-    /// Retry cancel once after ack if an early pre-ack cancel was refused as
-    /// unknown order before the matching engine indexed it.
+    /// Retry a cancel once the matching engine acknowledges placement.
     pub(super) retry_cancel_on_ack: bool,
+    /// A successful REST cancel-all may have beaten an individual cancel.
+    covered_by_cancel_all: bool,
     pub(super) filled_qty: f64,
     pub(super) pending_terminal: Option<PendingTerminal>,
 }
@@ -300,6 +301,7 @@ impl BybitOrders {
             if let Some(order) = self.orders.get_mut(id) {
                 order.cancel_requested = false;
                 order.retry_cancel_on_ack = false;
+                order.covered_by_cancel_all = false;
             }
         }
     }
@@ -384,6 +386,7 @@ impl BybitOrders {
                 accepted: false,
                 cancel_requested: false,
                 retry_cancel_on_ack: false,
+                covered_by_cancel_all: false,
                 filled_qty: 0.0,
                 pending_terminal: None,
             },
@@ -414,6 +417,7 @@ impl BybitOrders {
             })];
         };
         order.cancel_requested = true;
+        order.covered_by_cancel_all = false;
         if !order.sent {
             // Placement has not left the process yet: drop it locally.
             self.queued_submits
@@ -451,6 +455,20 @@ impl BybitOrders {
             .map(|req| &req.internal_order_id)
             .collect();
         for order in self.orders.values_mut() {
+            if !requested_ids.contains(&order.internal_order_id) {
+                // A queued IOC has no shutdown cancel. Drop it before flush,
+                // and leave sent IOCs to their own execution reports.
+                if !order.sent {
+                    local_closed.push(order.internal_order_id.clone());
+                    events.push(VenueEvent::local(OrderEvent::Rejected {
+                        timestamp: now,
+                        internal_order_id: order.internal_order_id.clone(),
+                        reason: RejectReason::NotSent("Bybit shutdown before submit".to_owned()),
+                        transaction_hash: None,
+                    }));
+                }
+                continue;
+            }
             order.cancel_requested = true;
             if !order.sent {
                 local_closed.push(order.internal_order_id.clone());
@@ -473,7 +491,7 @@ impl BybitOrders {
         }
         // Drop any queued submits and individual cancels superseded by cancel-all.
         self.queued_submits.clear();
-        self.queued_cancels.clear();
+        self.queued_cancels.retain(|cancel| !requested_ids.contains(&cancel.internal_order_id));
         for id in requested_ids {
             if !self.orders.contains_key(id) && !events.iter().any(|e| e.event.internal_order_id() == id) {
                 events.push(VenueEvent::local(OrderEvent::CancelRejected {
@@ -485,6 +503,16 @@ impl BybitOrders {
             }
         }
         (events, remote_ids)
+    }
+
+    /// The REST request covers the whole symbol, including individual
+    /// cancels queued or in flight before the shutdown batch.
+    pub(crate) fn confirm_cancel_all(&mut self) {
+        for order in self.orders.values_mut() {
+            if order.sent && order.cancel_requested {
+                order.covered_by_cancel_all = true;
+            }
+        }
     }
 
     /// Pop the next Trade WS frame (cancels first, then submits), batching
@@ -705,6 +733,7 @@ impl BybitOrders {
             if let Some(order) = self.orders.get_mut(&item.internal_order_id) {
                 order.cancel_requested = false;
                 order.retry_cancel_on_ack = false;
+                order.covered_by_cancel_all = false;
             }
             events.push(VenueEvent::local(OrderEvent::CancelRejected {
                 timestamp: now,
@@ -928,6 +957,10 @@ impl BybitOrders {
         let Some(order) = self.orders.get_mut(internal_order_id) else {
             return;
         };
+        if !sent_before_ack && order.covered_by_cancel_all && is_order_not_found_code(code) {
+            // The private cancellation report can trail the targeted retry.
+            return;
+        }
         if sent_before_ack && is_order_not_found_code(code) {
             // The cancel raced ahead of the placement on the matching engine.
             if !order.accepted {
@@ -946,6 +979,7 @@ impl BybitOrders {
         }
         order.cancel_requested = false;
         order.retry_cancel_on_ack = false;
+        order.covered_by_cancel_all = false;
         events.push(stamp.event(OrderEvent::CancelRejected {
             timestamp: stamp.timestamp(),
             internal_order_id: internal_order_id.clone(),

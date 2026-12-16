@@ -384,6 +384,8 @@ impl Session {
                             })
                             .collect();
                         self.emit(events);
+                    } else {
+                        self.orders.confirm_cancel_all();
                     }
                 }
             }
