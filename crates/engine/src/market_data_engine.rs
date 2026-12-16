@@ -117,6 +117,7 @@ enum CycleSink<'a> {
     Cycles {
         cycles: &'a mut Vec<MarketDataEngineCycle>,
         observe: Option<&'a mut dyn FnMut(&Feed)>,
+        lead_notifications: Option<Vec<SignalNotification>>,
     },
     Notifications(&'a mut Vec<SignalNotification>),
 }
@@ -126,11 +127,21 @@ impl CycleSink<'_> {
         CycleSink::Cycles {
             cycles,
             observe: None,
+            lead_notifications: None,
+        }
+    }
+
+    fn take_lead_notifications(&mut self) -> Option<Vec<SignalNotification>> {
+        match self {
+            Self::Cycles {
+                lead_notifications, ..
+            } => lead_notifications.take(),
+            Self::Notifications(_) => None,
         }
     }
 
     fn keep(&mut self, feed: &Feed, cycle: impl FnOnce() -> MarketDataEngineCycle) {
-        let Self::Cycles { cycles, observe } = self else {
+        let Self::Cycles { cycles, observe, .. } = self else {
             unreachable!("notifications keep no cycle");
         };
         if let Some(observe) = observe {
@@ -139,51 +150,37 @@ impl CycleSink<'_> {
         cycles.push(cycle());
     }
 
-    fn book(&mut self, update: FeedBookUpdate<'_>, signal_notifications: Vec<SignalNotification>) {
-        match self {
-            Self::Notifications(all) => append_notifications(all, signal_notifications),
-            _ => self.keep(update.feed, || MarketDataEngineCycle::Book {
-                update: update.into(),
-                signal_notifications,
-            }),
-        }
+    fn push_book(
+        &mut self,
+        update: FeedBookUpdate<'_>,
+        signal_notifications: Vec<SignalNotification>,
+    ) {
+        self.keep(update.feed, || MarketDataEngineCycle::Book {
+            update: update.into(),
+            signal_notifications,
+        });
     }
 
-    fn multi_level_book(
+    fn push_multi_level_book(
         &mut self,
         update: FeedMultiLevelBookUpdate<'_>,
         signal_notifications: Vec<SignalNotification>,
     ) {
-        match self {
-            Self::Notifications(all) => append_notifications(all, signal_notifications),
-            _ => self.keep(update.feed, || MarketDataEngineCycle::MultiLevelBook {
-                update: update.into(),
-                signal_notifications,
-            }),
-        }
+        self.keep(update.feed, || MarketDataEngineCycle::MultiLevelBook {
+            update: update.into(),
+            signal_notifications,
+        });
     }
 
-    fn trade(
+    fn push_trade(
         &mut self,
         update: FeedTradeUpdate<'_>,
         signal_notifications: Vec<SignalNotification>,
     ) {
-        match self {
-            Self::Notifications(all) => append_notifications(all, signal_notifications),
-            _ => self.keep(update.feed, || MarketDataEngineCycle::Trade {
-                update: update.into(),
-                signal_notifications,
-            }),
-        }
-    }
-}
-
-/// Append `notifications` to `all`, taking the `Vec` when `all` is empty.
-fn append_notifications(all: &mut Vec<SignalNotification>, notifications: Vec<SignalNotification>) {
-    if all.is_empty() {
-        *all = notifications;
-    } else {
-        all.extend(notifications);
+        self.keep(update.feed, || MarketDataEngineCycle::Trade {
+            update: update.into(),
+            signal_notifications,
+        });
     }
 }
 
@@ -193,23 +190,6 @@ impl MarketDataEngineCycle {
             Self::Book { update, .. } => update.timestamp,
             Self::MultiLevelBook { update, .. } => update.timestamp,
             Self::Trade { update, .. } => update.update.timestamp,
-        }
-    }
-
-    fn signal_notifications_mut(&mut self) -> &mut Vec<SignalNotification> {
-        match self {
-            Self::Book {
-                signal_notifications,
-                ..
-            }
-            | Self::MultiLevelBook {
-                signal_notifications,
-                ..
-            }
-            | Self::Trade {
-                signal_notifications,
-                ..
-            } => signal_notifications,
         }
     }
 
@@ -284,6 +264,7 @@ pub struct MarketDataEngineProfile {
     pub feed_mutate: TimedCounter,
     pub signal_graph_book: TimedCounter,
     pub signal_graph_trade: TimedCounter,
+    pub signal_graph_market_data: TimedCounter,
     pub signal_graph_after_packet: TimedCounter,
 }
 
@@ -319,12 +300,22 @@ impl MarketDataEngineProfile {
         write_counter_line(&mut output, "signal_graph_trade", &self.signal_graph_trade);
         write_counter_line(
             &mut output,
+            "signal_graph_market_data",
+            &self.signal_graph_market_data,
+        );
+        write_counter_line(
+            &mut output,
             "signal_graph_after_packet",
             &self.signal_graph_after_packet,
         );
         writeln!(&mut output, "signal_graph:").expect("write to string");
         write_counter_line(&mut output, "book_updates", &signal_graph.book_updates);
         write_counter_line(&mut output, "trade_updates", &signal_graph.trade_updates);
+        write_counter_line(
+            &mut output,
+            "market_data_updates",
+            &signal_graph.market_data_updates,
+        );
         write_counter_line(&mut output, "after_packets", &signal_graph.after_packets);
         write_counter_line(&mut output, "feed_callbacks", &signal_graph.feed_callbacks);
         write_counter_line(&mut output, "signal_updates", &signal_graph.signal_updates);
@@ -363,6 +354,11 @@ impl MarketDataEngineProfile {
             &mut output,
             "signal_graph_trade_phases",
             &signal_graph.trade_event,
+        );
+        write_event_phase_profile(
+            &mut output,
+            "signal_graph_market_data_phases",
+            &signal_graph.market_data_event,
         );
 
         let mut signal_rows = signal_graph
@@ -541,6 +537,9 @@ pub struct MarketDataEngine {
     /// in place of the event's own timestamp. Only the live runtime sets it;
     /// replay leaves it unset and runs `now_ns` on the events' own clock.
     live_now_ns: Option<Timestamp>,
+    /// Recycled `Vec<SignalNotification>` buffers reused across updates to avoid
+    /// per-update heap allocation and deallocation.
+    notification_buf_pool: Vec<Vec<SignalNotification>>,
     #[cfg(feature = "profiling")]
     profile: MarketDataEngineProfile,
 }
@@ -557,6 +556,7 @@ impl MarketDataEngine {
             stale_order_removals: None,
             max_book_depth_bps: BTreeMap::new(),
             live_now_ns: None,
+            notification_buf_pool: Vec::new(),
             #[cfg(feature = "profiling")]
             profile: MarketDataEngineProfile::default(),
         };
@@ -564,6 +564,25 @@ impl MarketDataEngine {
             engine.insert_empty_feed(instrument);
         }
         engine
+    }
+
+    fn take_notification_buf(&mut self) -> Vec<SignalNotification> {
+        self.notification_buf_pool.pop().unwrap_or_default()
+    }
+
+    fn recycle_notification_buf(&mut self, mut buf: Vec<SignalNotification>) {
+        if buf.capacity() > 0 && self.notification_buf_pool.len() < 4 {
+            buf.clear();
+            self.notification_buf_pool.push(buf);
+        }
+    }
+
+    /// Drains `cycles` and returns their notification buffers to this engine's
+    /// scratch pool so subsequent updates reuse their heap capacity.
+    pub fn recycle_cycles(&mut self, cycles: &mut Vec<MarketDataEngineCycle>) {
+        for cycle in cycles.drain(..) {
+            self.recycle_notification_buf(cycle.into_signal_notifications());
+        }
     }
 
     #[cfg(feature = "profiling")]
@@ -600,10 +619,9 @@ impl MarketDataEngine {
         feed_instruments: impl IntoIterator<Item = InstrumentId>,
         signal_registry: &SignalRegistry,
     ) -> Result<Self, SignalGraphBuildError> {
-        Ok(Self::new(
-            SignalGraph::from_configs(configs, signal_registry)?,
-            feed_instruments,
-        ))
+        let graph = SignalGraph::from_configs(configs, signal_registry)?;
+        graph.validate_tick_inputs()?;
+        Ok(Self::new(graph, feed_instruments))
     }
 
     fn insert_empty_feed(&mut self, instrument: InstrumentId) {
@@ -611,7 +629,9 @@ impl MarketDataEngine {
             .with_max_book_depth_bps(self.max_book_depth_bps_for(&instrument))
             .with_level_updates_seed(level_updates_seed(&instrument));
         self.signal_graph.apply_feed_subscriptions(&mut feed);
-        self.feeds.push(feed);
+        let feed_index = self.feeds.push(feed);
+        self.signal_graph
+            .register_feed_index(feed_index.get(), self.feeds.at(feed_index).instrument());
     }
 
     /// Tells this engine apart from every other in the process.
@@ -700,20 +720,28 @@ impl MarketDataEngine {
         &mut self,
         packet: MarketDataPacket,
     ) -> Vec<SignalNotification> {
+        let mut notifications = Vec::new();
+        self.on_packet_signal_notifications_into(packet, &mut notifications);
+        notifications
+    }
+
+    pub fn on_packet_signal_notifications_into(
+        &mut self,
+        packet: MarketDataPacket,
+        notifications: &mut Vec<SignalNotification>,
+    ) {
         #[cfg(feature = "profiling")]
         let start = self.profile.enabled().then(Instant::now);
         let updates = packet.into_updates();
         #[cfg(feature = "profiling")]
         let update_count = updates.len();
-        let mut notifications = Vec::new();
         for update in updates {
-            self.apply_update(update, &mut CycleSink::Notifications(&mut notifications));
+            self.apply_update(update, &mut CycleSink::Notifications(notifications));
         }
         #[cfg(feature = "profiling")]
         if let Some(start) = start {
             self.profile.record_packet(update_count, start.elapsed());
         }
-        notifications
     }
 
     /// Run `apply`, which applies one update that yields exactly one cycle,
@@ -759,6 +787,7 @@ impl MarketDataEngine {
             &mut CycleSink::Cycles {
                 cycles,
                 observe: Some(observe),
+                lead_notifications: None,
             },
         );
     }
@@ -767,17 +796,49 @@ impl MarketDataEngine {
         // Advanced before the update is applied, so its callbacks and the
         // packet's tail all read this update's timestamp, or live, the time
         // this process received its packet.
-        let now_ns = self.live_now_ns.unwrap_or_else(|| update.timestamp());
-        let mut now_notifications = self.signal_graph.set_now_ns(now_ns);
-        // The `now_ns` change leads the update's notifications.
-        if let CycleSink::Notifications(all) = out {
-            append_notifications(all, std::mem::take(&mut now_notifications));
-        }
-        let first_cycle = match out {
-            CycleSink::Cycles { cycles, .. } => cycles.len(),
-            CycleSink::Notifications(_) => 0,
-        };
         let instrument = self.feed_index(&update.header.instrument);
+        let feed_idx = instrument.get();
+        let now_ns = self.live_now_ns.unwrap_or_else(|| update.timestamp());
+        match out {
+            CycleSink::Notifications(all) => {
+                self.signal_graph.set_now_ns_into(now_ns, all);
+                #[cfg(feature = "profiling")]
+                let md_start = (self.profile.enabled()
+                    && self
+                        .signal_graph
+                        .has_market_data_update_subscribers_for_feed(feed_idx, &update))
+                .then(Instant::now);
+                self.signal_graph
+                    .on_market_data_update_for_feed_into(feed_idx, &update, all);
+                #[cfg(feature = "profiling")]
+                if let Some(md_start) = md_start {
+                    self.profile
+                        .signal_graph_market_data
+                        .record(md_start.elapsed());
+                }
+            }
+            CycleSink::Cycles {
+                lead_notifications, ..
+            } => {
+                let mut lead = self.take_notification_buf();
+                self.signal_graph.set_now_ns_into(now_ns, &mut lead);
+                #[cfg(feature = "profiling")]
+                let md_start = (self.profile.enabled()
+                    && self
+                        .signal_graph
+                        .has_market_data_update_subscribers_for_feed(feed_idx, &update))
+                .then(Instant::now);
+                self.signal_graph
+                    .on_market_data_update_for_feed_into(feed_idx, &update, &mut lead);
+                #[cfg(feature = "profiling")]
+                if let Some(md_start) = md_start {
+                    self.profile
+                        .signal_graph_market_data
+                        .record(md_start.elapsed());
+                }
+                *lead_notifications = Some(lead);
+            }
+        }
         // Applied with the update's first book change, so signals at that
         // step already see the book the update leaves.
         let evidence = match self.feeds.order_by_order_at(instrument) {
@@ -786,13 +847,17 @@ impl MarketDataEngine {
         };
         match update.payload {
             MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(snapshot)) => {
-                self.apply_book_snapshot(instrument, snapshot, out);
+                self.apply_book_snapshot(instrument, snapshot, Some(&update.header), out);
             }
-            MarketDataUpdatePayload::Level(LevelUpdate::BookUpdate(update)) => {
-                self.apply_book_update(instrument, update, out);
+            MarketDataUpdatePayload::Level(LevelUpdate::BookUpdate(book_update)) => {
+                self.feeds
+                    .note_book_update_header_at(instrument, Some(&update.header));
+                self.apply_book_update(instrument, book_update, out);
             }
-            MarketDataUpdatePayload::Level(LevelUpdate::MultiLevelBookUpdate(update)) => {
-                self.apply_multi_level_book_update(instrument, update, out);
+            MarketDataUpdatePayload::Level(LevelUpdate::MultiLevelBookUpdate(book_update)) => {
+                self.feeds
+                    .note_book_update_header_at(instrument, Some(&update.header));
+                self.apply_multi_level_book_update(instrument, book_update, out);
             }
             MarketDataUpdatePayload::Order(OrderUpdate::Add(AddOrderUpdate::Kuru(update))) => {
                 self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
@@ -824,44 +889,46 @@ impl MarketDataEngine {
             }
             MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::AftermathPerps(update)) => {
                 self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
-                self.apply_trade_update(instrument, update.trade_update, NO_EVIDENCE, out);
+                self.apply_trade_update(instrument, update.trade_update, None, NO_EVIDENCE, out);
             }
             MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Kuru(update)) => {
                 self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
-                self.apply_trade_update(instrument, update.trade_update, NO_EVIDENCE, out);
+                self.apply_trade_update(instrument, update.trade_update, None, NO_EVIDENCE, out);
             }
             MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Kuru2(update)) => {
                 self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
-                self.apply_trade_update(instrument, update.trade_update, NO_EVIDENCE, out);
-            }
-            MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Perpl(update)) => {
-                self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
-                self.apply_trade_update(instrument, update.trade_update, NO_EVIDENCE, out);
+                self.apply_trade_update(instrument, update.trade_update, None, NO_EVIDENCE, out);
             }
             MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Crystal(update)) => {
                 self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
-                self.apply_trade_update(instrument, update.trade_update, NO_EVIDENCE, out);
+                self.apply_trade_update(instrument, update.trade_update, None, NO_EVIDENCE, out);
             }
-            MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(update)) => {
-                self.apply_trade_update(instrument, update, evidence, out);
+            MarketDataUpdatePayload::PublicTrade(trade) => {
+                self.apply_trade_update(
+                    instrument,
+                    trade.into_trade_update(),
+                    Some(&update.header),
+                    evidence,
+                    out,
+                );
             }
-            MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::AftermathPerps(update)) => {
-                self.apply_trade_update(instrument, update.trade_update, evidence, out);
-            }
-            MarketDataUpdatePayload::AccountTrade(AccountTradeUpdate::TradeUpdate(update)) => {
-                self.apply_trade_update(instrument, update, evidence, out);
+            MarketDataUpdatePayload::AccountTrade(AccountTradeUpdate::TradeUpdate(trade)) => {
+                self.apply_trade_update(
+                    instrument,
+                    trade,
+                    Some(&update.header),
+                    evidence,
+                    out,
+                );
             }
             MarketDataUpdatePayload::OrderLifecycle(update) => match update {},
         }
-        if !now_notifications.is_empty() {
-            // Every update yields a cycle; the `now_ns` change leads the first.
-            let first = match out {
-                CycleSink::Cycles { cycles, .. } => &mut cycles[first_cycle],
-                CycleSink::Notifications(_) => unreachable!("already led the notifications"),
-            };
-            first
-                .signal_notifications_mut()
-                .splice(0..0, now_notifications);
+        if let Some(unused_lead) = out.take_lead_notifications() {
+            debug_assert!(
+                unused_lead.is_empty(),
+                "every update yields a cycle to receive lead notifications"
+            );
+            self.recycle_notification_buf(unused_lead);
         }
     }
 
@@ -891,13 +958,20 @@ impl MarketDataEngine {
             ],
             false => NO_EVIDENCE,
         };
-        self.apply_trade_update(instrument, update, evidence, &mut CycleSink::cycles(cycles));
+        self.apply_trade_update(
+            instrument,
+            update,
+            None,
+            evidence,
+            &mut CycleSink::cycles(cycles),
+        );
     }
 
     fn apply_trade_update(
         &mut self,
         instrument: FeedIndex,
         update: TradeUpdate,
+        header: Option<&crate::market_data::MarketUpdateHeader>,
         evidence: [Option<CrossingEvidence>; 2],
         out: &mut CycleSink<'_>,
     ) {
@@ -910,7 +984,9 @@ impl MarketDataEngine {
         #[cfg(feature = "profiling")]
         let mut feed_mutate_elapsed: Option<Duration> = None;
         let (book_cleaned, removals) = {
-            let clean_book = self.feeds.trades_lead_the_book_at(instrument);
+            let clean_book = self
+                .feeds
+                .should_apply_trade_impact_at(instrument, header);
             let feed = self.feeds.at_mut(instrument);
             #[cfg(feature = "profiling")]
             let mutate_start = profiling_enabled.then(Instant::now);
@@ -937,43 +1013,83 @@ impl MarketDataEngine {
         let feed_update = FeedTradeUpdate::new(self.feeds.at(instrument), update);
         #[cfg(feature = "profiling")]
         let signal_graph_start = self.profile.enabled().then(Instant::now);
-        let signal_notifications = self.signal_graph.on_trade_update(&feed_update);
-        #[cfg(feature = "profiling")]
-        if let Some(signal_graph_start) = signal_graph_start {
-            self.profile
-                .signal_graph_trade
-                .record(signal_graph_start.elapsed());
+        match out {
+            CycleSink::Notifications(all) => {
+                self.signal_graph.on_trade_update_into(&feed_update, all);
+                #[cfg(feature = "profiling")]
+                if let Some(signal_graph_start) = signal_graph_start {
+                    self.profile
+                        .signal_graph_trade
+                        .record(signal_graph_start.elapsed());
+                }
+                #[cfg(feature = "profiling")]
+                if let Some(update_start) = update_start {
+                    self.profile.trade_updates.record(update_start.elapsed());
+                }
+            }
+            CycleSink::Cycles { .. } => {
+                let mut signal_notifications = out
+                    .take_lead_notifications()
+                    .unwrap_or_else(|| self.notification_buf_pool.pop().unwrap_or_default());
+                self.signal_graph
+                    .on_trade_update_into(&feed_update, &mut signal_notifications);
+                #[cfg(feature = "profiling")]
+                if let Some(signal_graph_start) = signal_graph_start {
+                    self.profile
+                        .signal_graph_trade
+                        .record(signal_graph_start.elapsed());
+                }
+                #[cfg(feature = "profiling")]
+                if let Some(update_start) = update_start {
+                    self.profile.trade_updates.record(update_start.elapsed());
+                }
+                out.push_trade(feed_update, signal_notifications);
+            }
         }
-        #[cfg(feature = "profiling")]
-        if let Some(update_start) = update_start {
-            self.profile.trade_updates.record(update_start.elapsed());
-        }
-        out.trade(feed_update, signal_notifications);
 
         if book_cleaned {
             let synthetic_update = FeedBookUpdate::synthetic(self.feeds.at(instrument), timestamp);
             #[cfg(feature = "profiling")]
             let signal_graph_start = self.profile.enabled().then(Instant::now);
-            let signal_notifications = self.signal_graph.on_book_update(&synthetic_update);
-            #[cfg(feature = "profiling")]
-            if let Some(signal_graph_start) = signal_graph_start {
-                self.profile
-                    .signal_graph_book
-                    .record(signal_graph_start.elapsed());
+            match out {
+                CycleSink::Notifications(all) => {
+                    self.signal_graph
+                        .on_book_update_into(&synthetic_update, all);
+                    #[cfg(feature = "profiling")]
+                    if let Some(signal_graph_start) = signal_graph_start {
+                        self.profile
+                            .signal_graph_book
+                            .record(signal_graph_start.elapsed());
+                    }
+                }
+                CycleSink::Cycles { .. } => {
+                    let mut signal_notifications = out
+                        .take_lead_notifications()
+                        .unwrap_or_else(|| self.notification_buf_pool.pop().unwrap_or_default());
+                    self.signal_graph
+                        .on_book_update_into(&synthetic_update, &mut signal_notifications);
+                    #[cfg(feature = "profiling")]
+                    if let Some(signal_graph_start) = signal_graph_start {
+                        self.profile
+                            .signal_graph_book
+                            .record(signal_graph_start.elapsed());
+                    }
+                    out.push_book(synthetic_update, signal_notifications);
+                }
             }
-            out.book(synthetic_update, signal_notifications);
         }
     }
 
     pub fn on_book_snapshot(&mut self, snapshot: BookSnapshot) -> MarketDataEngineCycle {
         let instrument = self.feed_index(&snapshot.instrument);
-        self.one_cycle(|engine, out| engine.apply_book_snapshot(instrument, snapshot, out))
+        self.one_cycle(|engine, out| engine.apply_book_snapshot(instrument, snapshot, None, out))
     }
 
     fn apply_book_snapshot(
         &mut self,
         index: FeedIndex,
         snapshot: BookSnapshot,
+        header: Option<&crate::market_data::MarketUpdateHeader>,
         out: &mut CycleSink<'_>,
     ) {
         #[cfg(feature = "profiling")]
@@ -991,12 +1107,15 @@ impl MarketDataEngine {
             .with_curves(snapshot.curves.as_deref())
             .with_max_book_depth_bps(max_book_depth_bps)
             .with_level_updates_seed(level_updates_seed(&instrument));
+        let seeded = feed.is_valid();
         self.signal_graph.apply_feed_subscriptions(&mut feed);
         #[cfg(feature = "profiling")]
         if let Some(mutate_start) = mutate_start {
             self.profile.feed_mutate.record(mutate_start.elapsed());
         }
         *self.feeds.at_mut(index) = feed;
+        self.feeds
+            .note_book_snapshot_header_at(index, seeded, header);
         #[cfg(feature = "profiling")]
         if let Some(feed_start) = feed_start {
             let elapsed = feed_start.elapsed();
@@ -1005,18 +1124,40 @@ impl MarketDataEngine {
         #[cfg(feature = "profiling")]
         let signal_graph_start = self.profile.enabled().then(Instant::now);
         let feed_update = FeedMultiLevelBookUpdate::snapshot(self.feeds.at(index), timestamp);
-        let signal_notifications = self.signal_graph.on_multi_level_book_update(&feed_update);
-        #[cfg(feature = "profiling")]
-        if let Some(signal_graph_start) = signal_graph_start {
-            self.profile
-                .signal_graph_book
-                .record(signal_graph_start.elapsed());
+        match out {
+            CycleSink::Notifications(all) => {
+                self.signal_graph
+                    .on_multi_level_book_update_into(&feed_update, all);
+                #[cfg(feature = "profiling")]
+                if let Some(signal_graph_start) = signal_graph_start {
+                    self.profile
+                        .signal_graph_book
+                        .record(signal_graph_start.elapsed());
+                }
+                #[cfg(feature = "profiling")]
+                if let Some(update_start) = update_start {
+                    self.profile.book_snapshots.record(update_start.elapsed());
+                }
+            }
+            CycleSink::Cycles { .. } => {
+                let mut signal_notifications = out
+                    .take_lead_notifications()
+                    .unwrap_or_else(|| self.notification_buf_pool.pop().unwrap_or_default());
+                self.signal_graph
+                    .on_multi_level_book_update_into(&feed_update, &mut signal_notifications);
+                #[cfg(feature = "profiling")]
+                if let Some(signal_graph_start) = signal_graph_start {
+                    self.profile
+                        .signal_graph_book
+                        .record(signal_graph_start.elapsed());
+                }
+                #[cfg(feature = "profiling")]
+                if let Some(update_start) = update_start {
+                    self.profile.book_snapshots.record(update_start.elapsed());
+                }
+                out.push_multi_level_book(feed_update, signal_notifications);
+            }
         }
-        #[cfg(feature = "profiling")]
-        if let Some(update_start) = update_start {
-            self.profile.book_snapshots.record(update_start.elapsed());
-        }
-        out.multi_level_book(feed_update, signal_notifications);
     }
 
     pub fn on_multi_level_book_update(
@@ -1075,18 +1216,40 @@ impl MarketDataEngine {
         let feed_update = FeedMultiLevelBookUpdate::new(self.feeds.at(instrument), update);
         #[cfg(feature = "profiling")]
         let signal_graph_start = self.profile.enabled().then(Instant::now);
-        let signal_notifications = self.signal_graph.on_multi_level_book_update(&feed_update);
-        #[cfg(feature = "profiling")]
-        if let Some(signal_graph_start) = signal_graph_start {
-            self.profile
-                .signal_graph_book
-                .record(signal_graph_start.elapsed());
+        match out {
+            CycleSink::Notifications(all) => {
+                self.signal_graph
+                    .on_multi_level_book_update_into(&feed_update, all);
+                #[cfg(feature = "profiling")]
+                if let Some(signal_graph_start) = signal_graph_start {
+                    self.profile
+                        .signal_graph_book
+                        .record(signal_graph_start.elapsed());
+                }
+                #[cfg(feature = "profiling")]
+                if let Some(update_start) = update_start {
+                    self.profile.book_updates.record(update_start.elapsed());
+                }
+            }
+            CycleSink::Cycles { .. } => {
+                let mut signal_notifications = out
+                    .take_lead_notifications()
+                    .unwrap_or_else(|| self.notification_buf_pool.pop().unwrap_or_default());
+                self.signal_graph
+                    .on_multi_level_book_update_into(&feed_update, &mut signal_notifications);
+                #[cfg(feature = "profiling")]
+                if let Some(signal_graph_start) = signal_graph_start {
+                    self.profile
+                        .signal_graph_book
+                        .record(signal_graph_start.elapsed());
+                }
+                #[cfg(feature = "profiling")]
+                if let Some(update_start) = update_start {
+                    self.profile.book_updates.record(update_start.elapsed());
+                }
+                out.push_multi_level_book(feed_update, signal_notifications);
+            }
         }
-        #[cfg(feature = "profiling")]
-        if let Some(update_start) = update_start {
-            self.profile.book_updates.record(update_start.elapsed());
-        }
-        out.multi_level_book(feed_update, signal_notifications);
     }
 
     pub fn on_book_update(
@@ -1145,18 +1308,39 @@ impl MarketDataEngine {
         let feed_update = FeedBookUpdate::new(self.feeds.at(instrument), update);
         #[cfg(feature = "profiling")]
         let signal_graph_start = self.profile.enabled().then(Instant::now);
-        let signal_notifications = self.signal_graph.on_book_update(&feed_update);
-        #[cfg(feature = "profiling")]
-        if let Some(signal_graph_start) = signal_graph_start {
-            self.profile
-                .signal_graph_book
-                .record(signal_graph_start.elapsed());
+        match out {
+            CycleSink::Notifications(all) => {
+                self.signal_graph.on_book_update_into(&feed_update, all);
+                #[cfg(feature = "profiling")]
+                if let Some(signal_graph_start) = signal_graph_start {
+                    self.profile
+                        .signal_graph_book
+                        .record(signal_graph_start.elapsed());
+                }
+                #[cfg(feature = "profiling")]
+                if let Some(update_start) = update_start {
+                    self.profile.book_updates.record(update_start.elapsed());
+                }
+            }
+            CycleSink::Cycles { .. } => {
+                let mut signal_notifications = out
+                    .take_lead_notifications()
+                    .unwrap_or_else(|| self.notification_buf_pool.pop().unwrap_or_default());
+                self.signal_graph
+                    .on_book_update_into(&feed_update, &mut signal_notifications);
+                #[cfg(feature = "profiling")]
+                if let Some(signal_graph_start) = signal_graph_start {
+                    self.profile
+                        .signal_graph_book
+                        .record(signal_graph_start.elapsed());
+                }
+                #[cfg(feature = "profiling")]
+                if let Some(update_start) = update_start {
+                    self.profile.book_updates.record(update_start.elapsed());
+                }
+                out.push_book(feed_update, signal_notifications);
+            }
         }
-        #[cfg(feature = "profiling")]
-        if let Some(update_start) = update_start {
-            self.profile.book_updates.record(update_start.elapsed());
-        }
-        out.book(feed_update, signal_notifications);
     }
 
     pub fn on_order_book_update(
@@ -1215,37 +1399,72 @@ impl MarketDataEngine {
         let feed_update = FeedBookUpdate::new(self.feeds.at(instrument), book_update);
         #[cfg(feature = "profiling")]
         let signal_graph_start = self.profile.enabled().then(Instant::now);
-        let signal_notifications = self.signal_graph.on_book_update(&feed_update);
-        #[cfg(feature = "profiling")]
-        if let Some(signal_graph_start) = signal_graph_start {
-            self.profile
-                .signal_graph_book
-                .record(signal_graph_start.elapsed());
+        match out {
+            CycleSink::Notifications(all) => {
+                self.signal_graph.on_book_update_into(&feed_update, all);
+                #[cfg(feature = "profiling")]
+                if let Some(signal_graph_start) = signal_graph_start {
+                    self.profile
+                        .signal_graph_book
+                        .record(signal_graph_start.elapsed());
+                }
+                #[cfg(feature = "profiling")]
+                if let Some(update_start) = update_start {
+                    self.profile
+                        .order_book_updates
+                        .record(update_start.elapsed());
+                }
+            }
+            CycleSink::Cycles { .. } => {
+                let mut signal_notifications = out
+                    .take_lead_notifications()
+                    .unwrap_or_else(|| self.notification_buf_pool.pop().unwrap_or_default());
+                self.signal_graph
+                    .on_book_update_into(&feed_update, &mut signal_notifications);
+                #[cfg(feature = "profiling")]
+                if let Some(signal_graph_start) = signal_graph_start {
+                    self.profile
+                        .signal_graph_book
+                        .record(signal_graph_start.elapsed());
+                }
+                #[cfg(feature = "profiling")]
+                if let Some(update_start) = update_start {
+                    self.profile
+                        .order_book_updates
+                        .record(update_start.elapsed());
+                }
+                out.push_book(feed_update, signal_notifications);
+            }
         }
-        #[cfg(feature = "profiling")]
-        if let Some(update_start) = update_start {
-            self.profile
-                .order_book_updates
-                .record(update_start.elapsed());
-        }
-        out.book(feed_update, signal_notifications);
     }
 
     pub fn on_after_packet(&mut self) -> Vec<SignalNotification> {
+        let mut notifications = Vec::new();
+        self.on_after_packet_into(&mut notifications);
+        notifications
+    }
+
+    pub fn on_after_packet_into(&mut self, notifications: &mut Vec<SignalNotification>) {
         #[cfg(feature = "profiling")]
         let start = self.profile.enabled().then(Instant::now);
-        let notifications = self.signal_graph.on_after_packet();
+        self.signal_graph.on_after_packet_into(notifications);
         #[cfg(feature = "profiling")]
         if let Some(start) = start {
             let elapsed = start.elapsed();
             self.profile.after_packets.record(elapsed);
             self.profile.signal_graph_after_packet.record(elapsed);
         }
-        notifications
     }
 
     pub fn on_before_end_of_packet(&mut self) -> Vec<SignalNotification> {
-        self.signal_graph.on_before_end_of_packet()
+        let mut notifications = Vec::new();
+        self.on_before_end_of_packet_into(&mut notifications);
+        notifications
+    }
+
+    pub fn on_before_end_of_packet_into(&mut self, notifications: &mut Vec<SignalNotification>) {
+        self.signal_graph
+            .on_before_end_of_packet_into(notifications);
     }
 
     /// Timestamp of the event being applied. See `SignalContext::now_ns`.
@@ -2027,3 +2246,216 @@ mod packet_signal_notifications_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod market_data_update_dispatch_tests {
+    use super::*;
+    use monte_config::SignalConfig;
+    use monte_core::{InstrumentId, Side, SignalId};
+    use monte_feed::{MarketDataUpdatePayload, PublicTradeUpdate, TradeUpdate};
+    use monte_signals::{
+        Dependency, Signal, SignalContext, SignalRegistry, SignalUpdate, SignalValue,
+    };
+    use std::cell::RefCell;
+
+    thread_local! {
+        static CALL_LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    const INST: &str = "BINANCE.MONUSDT";
+
+    struct RawTradeSignal {
+        id: SignalId,
+        deps: Vec<SignalId>,
+        dep: Option<Dependency>,
+        subs: Vec<InstrumentId>,
+        value: f64,
+    }
+
+    impl Signal for RawTradeSignal {
+        fn id(&self) -> &SignalId {
+            &self.id
+        }
+
+        fn dependencies(&self) -> &[SignalId] {
+            &self.deps
+        }
+
+        fn market_data_update_subscriptions(&self) -> &[InstrumentId] {
+            &self.subs
+        }
+
+        fn resolve_dependencies(&mut self, ctx: &SignalContext) {
+            if let Some(dep_id) = self.deps.first() {
+                let mut dep = Dependency::new(dep_id.clone());
+                dep.resolve(ctx);
+                self.dep = Some(dep);
+            }
+        }
+
+        fn on_market_data_update(
+            &mut self,
+            ctx: &SignalContext,
+            event: &MarketDataUpdate,
+        ) -> SignalUpdate {
+            let MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(t)) =
+                &event.payload
+            else {
+                return SignalUpdate::none();
+            };
+            let upstream = self
+                .dep
+                .as_ref()
+                .and_then(|d| ctx.valid_number(d))
+                .unwrap_or(0.0);
+            self.value = upstream + t.size;
+            CALL_LOG.with(|log| {
+                log.borrow_mut()
+                    .push(format!("{}:raw={}", self.id.as_str(), self.value));
+            });
+            SignalUpdate {
+                value_dirty: true,
+                validity_changed: false,
+            }
+        }
+
+        fn value(&self) -> SignalValue {
+            SignalValue::Number(self.value)
+        }
+
+        fn is_valid(&self) -> bool {
+            true
+        }
+    }
+
+    struct NormalizedTradeSignal {
+        id: SignalId,
+        subs: Vec<InstrumentId>,
+        value: f64,
+    }
+
+    impl Signal for NormalizedTradeSignal {
+        fn id(&self) -> &SignalId {
+            &self.id
+        }
+
+        fn dependencies(&self) -> &[SignalId] {
+            &[]
+        }
+
+        fn trade_update_subscriptions(&self) -> &[InstrumentId] {
+            &self.subs
+        }
+
+        fn on_trade_update(
+            &mut self,
+            _ctx: &SignalContext,
+            event: &FeedTradeUpdate,
+        ) -> SignalUpdate {
+            self.value = event.update.size;
+            CALL_LOG.with(|log| {
+                log.borrow_mut()
+                    .push(format!("{}:feed={}", self.id.as_str(), self.value));
+            });
+            SignalUpdate {
+                value_dirty: true,
+                validity_changed: false,
+            }
+        }
+
+        fn value(&self) -> SignalValue {
+            SignalValue::Number(self.value)
+        }
+
+        fn is_valid(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn raw_market_data_update_runs_in_topological_order_before_feed() {
+        CALL_LOG.with(|log| log.borrow_mut().clear());
+        let inst = InstrumentId::from(INST);
+        let mut registry = SignalRegistry::new();
+
+        registry.register("RawA", |cfg| {
+            Ok(Box::new(RawTradeSignal {
+                id: cfg.id.clone().unwrap(),
+                deps: Vec::new(),
+                dep: None,
+                subs: vec![InstrumentId::from(INST)],
+                value: 0.0,
+            }))
+        });
+        registry.register("RawB", |cfg| {
+            Ok(Box::new(RawTradeSignal {
+                id: cfg.id.clone().unwrap(),
+                deps: vec![SignalId::from("raw_a")],
+                dep: None,
+                subs: vec![InstrumentId::from(INST)],
+                value: 0.0,
+            }))
+        });
+        registry.register("FeedTrade", |cfg| {
+            Ok(Box::new(NormalizedTradeSignal {
+                id: cfg.id.clone().unwrap(),
+                subs: vec![InstrumentId::from(INST)],
+                value: 0.0,
+            }))
+        });
+
+        // Deliberately register RawB before RawA to verify topological sort.
+        let configs = vec![
+            SignalConfig {
+                id: Some(SignalId::from("raw_b")),
+                signal_type: Some("RawB".to_owned()),
+                params: Default::default(),
+            },
+            SignalConfig {
+                id: Some(SignalId::from("feed_trade")),
+                signal_type: Some("FeedTrade".to_owned()),
+                params: Default::default(),
+            },
+            SignalConfig {
+                id: Some(SignalId::from("raw_a")),
+                signal_type: Some("RawA".to_owned()),
+                params: Default::default(),
+            },
+        ];
+        let graph = SignalGraph::from_configs(&configs, &registry).expect("graph");
+        let mut engine = MarketDataEngine::new(graph, [inst.clone()]);
+
+        let update = MarketDataUpdate::trade_update(
+            inst,
+            TradeUpdate::new(1_000, Side::Buy, 0.01, 5.0),
+        );
+        let cycles = engine.on_packet(MarketDataPacket::new(vec![update]));
+
+        // 1. RawA runs before RawB (topological order), and RawB sees RawA's updated value (5 + 5 = 10).
+        // 2. Both run before Feed's normalized on_trade_update.
+        CALL_LOG.with(|log| {
+            assert_eq!(
+                *log.borrow(),
+                vec!["raw_a:raw=5", "raw_b:raw=10", "feed_trade:feed=5"]
+            );
+        });
+        let notif_ids: Vec<&str> = cycles
+            .iter()
+            .flat_map(|c| c.signal_notifications().iter().map(|n| n.id.as_str()))
+            .collect();
+        assert_eq!(notif_ids, vec!["raw_a", "raw_b", "feed_trade"]);
+
+        // Verify on_packet vs on_packet_signal_notifications parity.
+        let graph2 = SignalGraph::from_configs(&configs, &registry).expect("graph");
+        let mut direct_engine = MarketDataEngine::new(graph2, [InstrumentId::from(INST)]);
+        let direct_notifs = direct_engine.on_packet_signal_notifications(MarketDataPacket::new(
+            vec![MarketDataUpdate::trade_update(
+                InstrumentId::from(INST),
+                TradeUpdate::new(1_000, Side::Buy, 0.01, 5.0),
+            )],
+        ));
+        let direct_ids: Vec<&str> = direct_notifs.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(direct_ids, notif_ids);
+    }
+}
+

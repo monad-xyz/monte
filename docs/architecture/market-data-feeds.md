@@ -59,8 +59,8 @@ venue / chain
 - Both live consumers run the same `MarketDataEngine` and rebuild the book
   from the same messages.
 - The strategy subscribes to its config's instruments; the viewer subscribes
-  to each open ladder's instrument on the `default` channel and rebuilds its
-  feed.
+  to the instrument of each open ladder (the UI's vertical order-book display)
+  on the `default` channel and rebuilds its feed.
 - Nothing downstream of the Engine maintains a book: a browser ladder reads
   the viewer process's reconstruction over SSE.
 
@@ -68,19 +68,21 @@ venue / chain
 
 | Model | Venues | Maintained by |
 | --- | --- | --- |
-| Order keyed | Kuru (retired), KURU2, Perpl, Crystal, Databento MBO (`XNAS.DBMBO.*`, `ARCX.DBMBO.*`, `BATS.DBMBO.*`, `XNYS.DBMBO.*`, `EDGX.DBMBO.*`) | `set_order_quantity(price, order_id, qty)` |
-| Level | Binance, Bybit, CDC, OKX, Lighter, Coinbase, Gate, Kraken, KuCoin, Hyperliquid, Polymarket, Upbit, Databento (`MBP-1`, `CMBP-1`, `MBP-10`), HelloTrade, Pyth Pro, UNIV3, UNIV4 | `set_level_quantity(price, qty)` |
+| Order keyed | Kuru (retired), KURU2, Crystal, Databento MBO (`XNAS.DBMBO.*`, `ARCX.DBMBO.*`, `BATS.DBMBO.*`, `XNYS.DBMBO.*`, `EDGX.DBMBO.*`) | `set_order_quantity(price, order_id, qty)` |
+| Level | Binance, Bybit, CDC, OKX, Lighter, Coinbase, Gate, Kraken, KuCoin, Hyperliquid, Polymarket, Upbit, Databento (`MBP-1`, `CMBP-1`, `MBP-10`), HelloTrade, Pyth Pro, SLIPSTREAM, UNIV3, UNIV4 | `set_level_quantity(price, qty)` |
 
 Kuru (the first protocol) is retired: its recorder no longer runs, so it
 publishes nothing live, and KURU2 replaced it. Its rows stay here because its
 archived segments still replay exactly as they did.
 
 - **Order keyed**: the on-chain venues (built on the shared `OnchainVenue`
-  engine in `crates/market_data/src/onchain/`) and Databento MBO. Each resting
-  order is tracked, so a level holds a list of orders. An update names its
-  order; a removal sets that order's quantity to zero.
-- **Level**: the venue sends the quantity now resting at a price, and the
-  consumer overwrites what it held. No order identity.
+  engine in `crates/market_data/src/onchain/`) and Databento MBO
+  (Market-By-Order). Each resting order is tracked, so a level holds a list of
+  orders. An update names its order; a removal sets that order's quantity to
+  zero.
+- **Level**: the venue sends the aggregate quantity now resting at a price
+  (e.g. Databento MBP, Market-By-Price), and the consumer overwrites what it
+  held. No order identity.
 
 This decides everything below: an order-keyed consumer can only remove an
 order it already knows about.
@@ -136,8 +138,9 @@ no-op.
 
 - A consumer that starts mid-minute builds a partial book from deltas until
   the next book snapshot replaces it. Until then the book has only orders
-  created since it started: too thin, and usually too wide, because the
-  levels nearest the touch are the ones already resting.
+  created since it started: too thin (missing resting liquidity), and usually
+  too wide (an artificially large bid-ask spread), because the levels nearest
+  the touch (best bid and ask) are the ones already resting.
 
 ### How each venue seeds
 
@@ -146,14 +149,14 @@ on which stream the recorder reads.
 
 | | Venue publishes | Replay | Prod strategy |
 | --- | --- | --- | --- |
-| **Order-keyed**<br>Kuru (retired), KURU2, Perpl, Crystal, Databento MBO (`XNAS.DBMBO.*`, `ARCX.DBMBO.*`, `BATS.DBMBO.*`, `XNYS.DBMBO.*`, `EDGX.DBMBO.*`) | Per-order events carrying order ids. Recording derives the book and archives a **snapshot stream, one segment per window, one book snapshot per minute** | Seeds from the **last archived snapshot at or before the replay start**, then applies events after that snapshot's position. The book is complete from the first packet. Fails open if an on-chain snapshot stream is missing for the window: the book then starts empty with no signal that it did | A complete book **within 60 seconds**. Recording publishes a book snapshot at startup, when a market joins, and on every minute boundary; the first one seeds the feed and the live runtime ignores the rest, until a recorder restart starts a new publisher session |
+| **Order-keyed**<br>Kuru (retired), KURU2, Crystal, Databento MBO (`XNAS.DBMBO.*`, `ARCX.DBMBO.*`, `BATS.DBMBO.*`, `XNYS.DBMBO.*`, `EDGX.DBMBO.*`) | Per-order events carrying order ids. Recording derives the book and archives a **snapshot stream, one segment per window, one book snapshot per minute** | Seeds from the **last archived snapshot at or before the replay start**, then applies events after that snapshot's position. The book is complete from the first packet. Fails open if an on-chain snapshot stream is missing for the window: the book then starts empty with no signal that it did | A complete book **within 60 seconds**. Recording publishes a book snapshot at startup, when a market joins, and on every minute boundary; the first one seeds the feed and the live runtime ignores the rest, until a recorder restart starts a new publisher session |
 | **Level, incremental**<br>Coinbase, OKX, Lighter, and Bybit before 2026-10-29 | Absolute level replacements — `(side, price, new_size)`, where `0` removes the level. No order ids and no before-quantity. **One snapshot, sent on subscribe only** | No snapshot to seed from, so the book accumulates by attrition and is valid after `LEVEL_UPDATES_TO_SEED` level updates. Replay carries neither a `qty_before` nor a level index, as live does | Valid after the same count. On the fixture feeds that is **under a second**; a quiet market takes longer, and arrives with less depth |
 | **Level, diff stream**<br>Binance | Absolute level replacements every 100 ms (`<symbol>@depth@100ms`), sequenced by update id against a REST snapshot. The recorder archives and publishes the snapshot, the diffs that continue it, an empty book after a lost diff, and **an image of its whole book every minute** | Seeds from the **newest archived snapshot within 15 minutes before the start**, then applies the events after it. The book is complete from the first packet | A complete book **within 60 seconds**. The feed waits for a book image rather than seeding from level updates |
 | **Level, sequenced OBU**<br>CDC, Gate, KuCoin | Absolute level replacements (`book.<instrument_name>.50` `SNAPSHOT_AND_UPDATE` at 10 ms on CDC; `spot.obu`/`futures.obu` at depth 50 every 20 ms on Gate; UTA `obu` `increment@10ms` at depth 500 on KuCoin), sequenced (`pu`/`u` on CDC, `U`/`u` on Gate, `O`/`C` on KuCoin) against a full subscribe snapshot. The recorder maintains the book, emits an empty book on sequence gaps, and writes **an image of it every minute** | Seeds from the **newest archived snapshot within 15 minutes before the start**, then applies the events after it. The book is complete from the first packet | A complete book **within 60 seconds**. The feed waits for a book image rather than seeding from level updates |
 | **Level, merged depths**<br>Bybit | Each of `orderbook.1`, `.50`, `.200` and `.1000`: a snapshot on subscribe, then absolute level replacements every 10, 20, 100 and 200 ms. The recorder merges them (see [Bybit's merged book](venue-book-messages.md#what-a-recorders-listeners-receive)) and archives and publishes the merged book whole when it starts, the level changes each message makes to it, and **an image of it every minute** | Seeds from the **newest archived snapshot within 15 minutes before the start**, then applies the events after it. A recording from before 2026-10-29 seeds only within 15 minutes of a subscribe, and otherwise builds its book as the incremental row | Valid after `LEVEL_UPDATES_TO_SEED` level updates, as the incremental row, since a recording from before 2026-10-29 has no image to wait for. The next image replaces the book, so it is complete **within 60 seconds** |
 | **Level, checksummed**<br>Kraken | Absolute level replacements on `book` at depth 1000, each message carrying a CRC32 of the top ten levels a side. Kraken numbers no book message, so that checksum is the only check that none was lost. The recorder keeps the book, archives and publishes only a message its book matches the checksum of, resubscribes for a new snapshot when one does not, and archives **an image of its verified book every minute** | Seeds from the **newest archived snapshot within 15 minutes before the start**, then applies the events after it. The book is complete from the first packet, from the first recording on: the subscribe snapshot covers the minute before the first image | A complete book **within 60 seconds**. The feed waits for an image rather than seeding from level updates |
 | **Level, BBO-verified**<br>Polymarket | Full `book` snapshot on subscribe and after trade matches, plus absolute level replacements (`price_change`) carrying the post-change `best_bid`/`best_ask` (no sequence numbers). Same-timestamp multi-frame sweeps are coalesced until the local book's BBO matches the reported BBO; on mismatch the recorder emits an empty book and resubscribes, and writes **an image of its verified book every minute** | Seeds from the **newest archived snapshot within 15 minutes before the start**, then applies the events after it. The book is complete from the first packet | A complete book **within 60 seconds** (or sooner on the next post-match `book` snapshot). The feed waits for an image rather than seeding from level updates |
-| **Level, drawn on chain**<br>UNIV3, UNIV4 | Pool events: swaps, liquidity changes, and on v4 protocol fee changes. Recording keeps each pool's state, draws one level per tick from it, and archives the events and a **snapshot stream, one segment per window, one pool state per minute** | Seeds from the **last archived snapshot at or before the replay start** and draws the book from it, then applies events after that snapshot's chain position. The book is complete from the first packet | A complete book **within 60 seconds**: the recorder publishes the drawn book at startup and every minute, and the feed waits for it |
+| **Level, drawn on chain**<br>SLIPSTREAM, UNIV3, UNIV4 | Pool events: swaps, liquidity changes, and on v4 protocol fee changes. Recording keeps each pool's state, draws one level per tick from it, and archives the events and a **snapshot stream, one segment per window, one pool state per minute** | Seeds from the **last archived snapshot at or before the replay start** and draws the book from it, then applies events after that snapshot's chain position. The book is complete from the first packet | A complete book **within 60 seconds**: the recorder publishes the drawn book at startup and every minute, and the feed waits for it |
 | **Level, snapshot stream**<br>Hyperliquid, Upbit, Databento (`MBP-1`, `CMBP-1`, `MBP-10`), HelloTrade, Pyth Pro, and Binance's partial stream | A full top-N book on every book image — Hyperliquid `l2` (materialized into 20-level `L2Book` images every ~540 ms, with `bbo` top deltas in between; legacy `l2Book` before 2026-12-09), Upbit `orderbook` (top 30), HelloTrade `orderbook`, Binance `<symbol>@depth<N>@<interval>`, Databento `MBP-1`/`CMBP-1` (top of book) and `MBP-10` (top 10), Pyth Pro's best bid and ask at a nominal size (only on a fresh quote) | Every book image replays as a `BookSnapshot` (on Hyperliquid, `bbo` emits compact level updates once seeded), so the book is complete from the first image with no seeding step | A complete book **within milliseconds** (up to ~540 ms on Hyperliquid if joining between `L2Book` images) |
 
 **Restarts.** A recorder subscribes when it starts. It exits when its
@@ -180,7 +183,7 @@ seeding proxy rather than a verified full book image (see
 
 The order-keyed row assumes recording's own book is complete:
 
-- Crystal and Perpl can walk the chain for a book when the archive
+- Crystal can walk the chain for a book when the archive
   has none.
 - KURU2 cannot: its contracts have no per-order view, so recording rebuilds
   the book from events alone. A fresh KURU2 archive must start at or before
@@ -253,14 +256,15 @@ stop sharing a host.
 
 ## Reference measurements
 
-Production host, 130 seconds across every `md.>` subject, as a baseline for
-the gaps above.
+Production host, ~130-second samples across every `md.>` subject, as a baseline
+for the gaps above (message volume and `publisher_sequence` gap counts come
+from separate sampling passes on the same host, so their totals differ).
 
 | Measure | Value |
 | --- | --- |
 | Subjects | 84 |
-| Messages | 119,931 (123 MB, ≈0.95 MB/s) |
-| Messages carrying `publisher_sequence` | 135,115 |
+| Messages (volume pass) | 119,931 (123 MB, ≈0.95 MB/s) |
+| Envelopes checked for `publisher_sequence` (sequence pass) | 135,115 |
 | Sequence gaps | 0 |
 | Session changes | 0 |
 | Subjects emitting `BookSnapshot` | 50 |

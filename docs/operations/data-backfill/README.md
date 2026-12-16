@@ -2,24 +2,30 @@
 
 - **A backfill writes the same segments a recorder would,** so replay,
   signal sampling, and simulation read it like live recording.
-- **Live-only venues cannot be backfilled** (Binance, Bitget, Bybit, CDC,
-  Coinbase, Gate, KuCoin, HelloTrade, Hyperliquid, Kraken, Lighter, OKX,
-  Polymarket, Upbit). A stopped recorder
-  there leaves a gap only an independent recording can fill.
-- **On-chain backfills run by block; Databento and Pyth Pro by timestamp.**
-  `backfill.py` covers Databento, Pyth Pro, Kuru, and Perpl; KURU2, Crystal, UNIV3,
-  and UNIV4 run their recorder with `END_BLOCK`.
+- **Live-only venues without a historical backfill source** (ATLAS, Based,
+  Extended, HelloTrade, QFEX, Travix) cannot be backfilled directly. The 13
+  Tardis-covered crypto venues (Binance, Bitget, Bybit, CDC, Coinbase, Gate,
+  Hyperliquid, Kraken, KuCoin, Lighter, OKX, Polymarket, Upbit) cannot be
+  backfilled directly into live colos (`fal`/`tok`), but can be backfilled into
+  colo `trds` via `--exchange tardis`.
+- **On-chain backfills run by block; Databento, Pyth Pro, and Tardis by timestamp.**
+  `backfill.py` covers Databento, Pyth Pro, Tardis, and Kuru; KURU2,
+  Crystal, SLIPSTREAM, UNIV3, and UNIV4 run their recorder with `END_BLOCK`
+  (and Aftermath Perps on Sui runs with `END_CHECKPOINT`).
 - **Every run needs `MARKET_DATA_RECORDED_INSTRUMENTS`,** listing markets by
   native ID. There is no "all", and no recorder reads a market config.
 - **Stage, verify, then promote.** Write to an isolated staging root, finalize
   and inspect, then promote into `MARKET_DATA_ROOT`; run `backfill.py plan`
   before `run`.
-- **A bounded on-chain run needs a starting book.** Perpl and Crystal walk
-  the chain at `START_BLOCK - 1`; UNIV3 and UNIV4 read each pool's storage
-  there.
+- **A bounded on-chain run needs a starting book** because block logs only
+  record incremental diffs rather than full book state. Crystal walks
+  the chain at `START_BLOCK - 1`; SLIPSTREAM, UNIV3, and UNIV4 read each pool's
+  storage there (and Aftermath Perps walks its on-chain B+ tree on Sui). KURU2
+  has no walkable on-chain book, so a bounded run must start at market
+  deployment or seed from an archived book snapshot.
 
 Read [Recording](../../architecture/recording.md) first. Fixtures:
-[Fixture Data](fixtures.md). Perpl repairs: [Perpl](perpl.md). Crystal:
+[Fixture Data](fixtures.md). Crystal:
 [Crystal](crystal.md).
 
 ## Contents
@@ -30,13 +36,14 @@ Read [Recording](../../architecture/recording.md) first. Fixtures:
 - [Venue Summary](#venue-summary)
 - [Databento](#databento)
 - [Pyth Pro](#pyth-pro)
+- [Tardis](#tardis)
 - [References](#references)
 
 ## Entry Points
 
 | Task | Entry point |
 | --- | --- |
-| Backfill Databento, Pyth Pro, Kuru, or Perpl | `scripts/market_data/backfill.py` |
+| Backfill Databento, Pyth Pro, Tardis, or Kuru | `scripts/market_data/backfill.py` |
 | Backfill or record Crystal | `crystal_recorder`; see [Crystal](crystal.md) |
 | Generate checked-in fixtures | `scripts/market_data/fixture.py` |
 | Refresh the catalog | `scripts/market_data/catalog.py` |
@@ -55,12 +62,14 @@ markets to record, by native ID. There is no "all".
 
 | Venue | Entry shape |
 | --- | --- |
-| Databento | `{"instruments": [{"raw_symbol": "SPY"}]}` |
-| Pyth Pro | `{"instruments": [{"pyth_lazer_id": 346}]}` |
-| Perpl | `{"instruments": [{"market_id": 10}]}` |
 | Kuru, KURU2, Crystal | `{"instruments": [{"market_address": "0x..."}]}` |
+| SLIPSTREAM | `{"instruments": [{"chain_id": 99901, "pool_address": "0x..."}]}` |
+| Aftermath Perps | `{"instruments": [{"clearing_house_id": "0x..."}]}` |
 | UNIV3 | `{"instruments": [{"chain_id": 143, "pool_address": "0x..."}]}` |
 | UNIV4 | `{"instruments": [{"chain_id": 143, "pool_id": "0x...", "currency0": "0x...", "currency1": "0x...", "fee": 500, "tick_spacing": 10, "hooks": "0x..."}]}` |
+| Databento | `{"instruments": [{"raw_symbol": "SPY"}]}` |
+| Pyth Pro | `{"instruments": [{"pyth_lazer_id": 346}]}` |
+| Tardis | `{"instruments": [{"exchange": "binance-futures", "symbol": "BTCUSDT"}]}` |
 
 - **No recorder reads a market config**, so `backfill.py` takes none.
 - **`backfill.py` passes its own environment through** to the recorder, so
@@ -84,25 +93,34 @@ command to inspect paths before `run`.
 
 | Venue | Entry point | Range given by | Book seed for a bounded run | Repair procedures |
 | --- | --- | --- | --- | --- |
+| Crystal | `crystal_recorder` with `END_BLOCK` | Blocks | Chain walk at `START_BLOCK - 1` | None |
 | Databento | `backfill.py --exchange db\|xnas\|arcx\|bats\|xnys\|iexg\|edgx` | Timestamps | None for `mbp-1`/`cmbp-1`/`mbp-10`; most recent `20:30 America/New_York` (or `DATABENTO_MBO_SEED_START_NS`) for `mbo` | None |
 | Pyth Pro | `backfill.py --exchange pyth` | Timestamps | None: every fresh quote is a full image | None |
+| Tardis (13 crypto venues, colo `trds`) | `backfill.py --exchange tardis` | Timestamps | Streams `incremental_book_L2` from `00:00 UTC` and writes a seed snapshot at `WRITE_START_NS` + 1-minute periodic snapshots | None |
 | Kuru (retired) | `backfill.py --exchange kuru` | Blocks | See the storage contract in [the market data spec](../../venues/market-data/kuru.md) | None |
-| Perpl | `backfill.py --exchange perpl` | Blocks | Chain walk at `START_BLOCK - 1` | [Closing orders; V1/V2 and expiry](perpl.md#repairing-recorded-history) |
-| Crystal | `crystal_recorder` with `END_BLOCK` | Blocks | Chain walk at `START_BLOCK - 1` | None |
 
 - **Kuru (the first protocol) is retired:** nothing records or trades it, and
   KURU2 replaced it on the same markets. Its row and
   [fixture example](fixtures.md#kuru-fixture-example-retired-venue) stay
   because the checked-in Kuru fixtures still reproduce from them.
 - **Other on-chain venues**, such as KURU2, backfill by running their recorder
-  with `END_BLOCK`.
-- **Live-only venues cannot be backfilled** (Binance, Bitget, Bybit, CDC,
-  Coinbase, Gate, KuCoin, HelloTrade, Hyperliquid, Kraken, Lighter, OKX,
-  Polymarket, Upbit). Stopped recording
-  leaves a gap that only an independent recording can fill. See
-  [Live recording setup](../recorder-setup/README.md).
+  with `END_BLOCK` (or `END_CHECKPOINT` for Aftermath Perps).
+- **Live-only colos (`fal`/`tok`)** cannot be backfilled directly (and ATLAS,
+  Based, Extended, HelloTrade, QFEX, Travix have no external backfill source).
+  For the 13 Tardis-covered crypto venues, backfill into `trds` (and for the 11
+  venues with a known Tardis recording colo — all except Crypto.com and KuCoin —
+  enable `fallback_colos=["trds"]` for replay gap filling). See
+  [Live recording setup](../recorder-setup/README.md#which-venues-can-re-fetch).
 
 ## Databento
+
+Databento offers two book-schema families: **MBP** (*Market-By-Price*, such as
+`MBP-1`, `CMBP-1`, and `MBP-10`) delivers aggregated top-N price-level
+snapshots that are self-contained at any start time, whereas **MBO**
+(*Market-By-Order*) is an incremental per-order event log (add, modify, cancel,
+fill). Because MBO carries diffs rather than snapshots, a bounded MBO backfill
+must seed by replaying forward from the daily closed/pause window when the book
+is empty before writing the requested range.
 
 - **Range:** timestamps. No block, RPC, or checkpoint options.
 - **Data:** historical `MBP-1`, `CMBP-1`, or `MBP-10` plus `Trades` (or
@@ -156,6 +174,31 @@ PYTHONPATH=src python3 scripts/market_data/backfill.py run \
   --start 2026-11-23T20:00:00Z \
   --end 2026-11-23T21:00:00Z \
   --market-data-root /data/market_data \
+  --segment-seconds 900
+```
+
+## Tardis
+
+- **Range:** timestamps. No block, RPC, or checkpoint options.
+- **Data:** Tardis downloadable CSV datasets (`incremental_book_L2`, `trades`,
+  and `book_ticker`) across all 13 supported crypto venues (Binance, Bitget,
+  Bybit, Coinbase, Crypto.com, Gate.io, Hyperliquid, Kraken, KuCoin, Lighter,
+  OKX, Polymarket, and Upbit), written to `{MARKET_DATA_ROOT}/tardis/<exchange>/events/<symbol>/`
+  with 1-minute periodic snapshots and canonical `monte` instrument IDs in each
+  segment's `market_definition` header. Store under dedicated colo `trds` so
+  Tardis's collector clocks never mix with live `fal`/`tok` colos.
+  See [Tardis.dev](../../venues/market-data/tardis.md).
+- **`TARDIS_API_KEY`:** optional for free 1st-of-month UTC sample days; required
+  for all other dates.
+- **Recorded instruments entry shape:** `{"instruments": [{"exchange": "binance-futures", "symbol": "BTCUSDT"}]}`.
+
+```bash
+MARKET_DATA_RECORDED_INSTRUMENTS=/path/to/tardis-instruments.json \
+PYTHONPATH=src python3 scripts/market_data/backfill.py run \
+  --exchange tardis \
+  --start 2026-12-01T00:00:00Z \
+  --end 2026-12-01T01:00:00Z \
+  --market-data-root /data/market_data/trds \
   --segment-seconds 900
 ```
 

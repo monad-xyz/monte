@@ -5,7 +5,7 @@ from monte.market_data.metadata_db import (
     ingest_diagnostic_spool, write_spool_diagnostics_csv,
 )
 
-def event(exchange="PERPL", first_block=10, keys=None):
+def event(exchange="CRYSTAL", first_block=10, keys=None):
     return {
         "schema_version": 1, "exchange": exchange, "kind": "unconfigured_market",
         "elapsed_seconds": 62, "total_count": 300,
@@ -30,7 +30,7 @@ class DiagnosticSpoolTests(unittest.TestCase):
             self.assertEqual(batch.row_count, 2)
             rows = out.read_text().splitlines()
             self.assertEqual(rows[0], ",".join(DIAGNOSTIC_COLUMNS))
-            self.assertIn("PERPL,unconfigured_market,31,200,10,1,20,9,62", rows[1])
+            self.assertIn("CRYSTAL,unconfigured_market,31,200,10,1,20,9,62", rows[1])
 
     def test_malformed_event_is_left_pending_not_dropped(self):
         with tempfile.TemporaryDirectory() as tmp:

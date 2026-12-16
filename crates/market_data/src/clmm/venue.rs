@@ -18,7 +18,7 @@ use crate::onchain::resolve::ResolveAt;
 use crate::onchain::source::{STATE_LAG_DELAYS, retry_state_lag};
 use crate::onchain::{
     BlockOutput, BlockRef, DatasetSpec, Datasets, HeldMarkets, MarketKey, OnchainVenue, Seed,
-    SeedBlock, block_is_recent_for_verify,
+    SeedBlock, VerifyOutcome, block_is_recent_for_verify,
 };
 use anyhow::{Context, Result};
 use apache_avro::Schema;
@@ -109,9 +109,22 @@ pub(crate) trait ClmmProtocol: 'static {
         block_hash: &str,
     ) -> Result<Self::Snapshot>;
     fn from_snapshot(snapshot: &Self::Snapshot) -> Result<PoolState>;
+    /// Whether this protocol's swap/unstaked fees change dynamically on chain
+    /// (requiring boundary `read_fees` during historical backfill and multi-window replay).
+    const HAS_DYNAMIC_FEES: bool = false;
+
     fn snapshot_block(snapshot: &Self::Snapshot) -> i64;
     /// Returns `timestamp_ns` of a snapshot row.
     fn snapshot_timestamp_ns(snapshot: &Self::Snapshot) -> i64;
+
+    /// Read current `(dynamic_fee_pips, unstaked_fee_pips)` at `block`, when supported.
+    async fn read_fees(
+        _rpc: &EvmRpcClient,
+        _pool: &Self::Market,
+        _block: &JsonValue,
+    ) -> Result<Option<(u32, u32)>> {
+        Ok(None)
+    }
 }
 
 /// Deserialize an optional non-null string field for recorded instrument entries.
@@ -226,6 +239,11 @@ impl PoolStates {
     pub(crate) fn books(&self) -> &[PoolBook] {
         &self.books
     }
+
+    #[cfg(test)]
+    pub(crate) fn books_mut(&mut self) -> &mut [PoolBook] {
+        &mut self.books
+    }
 }
 
 impl<P: ClmmProtocol> PoolVenue<P> {
@@ -279,7 +297,7 @@ impl<P: ClmmProtocol> PoolVenue<P> {
 
     /// Each pool's newest archived snapshot block, which is how far recording
     /// got for it, in pool order; `None` for a pool with nothing archived.
-    fn archived_frontiers(&self, root: &Path) -> Result<Vec<Option<u64>>> {
+    pub(crate) fn archived_frontiers(&self, root: &Path) -> Result<Vec<Option<u64>>> {
         let mut frontiers = Vec::with_capacity(self.pools.len());
         for pool in &self.pools {
             let mut dirs = vec![snapshot_root::<P>(root, pool)];
@@ -289,11 +307,12 @@ impl<P: ClmmProtocol> PoolVenue<P> {
             let mut newest_block: Option<u64> = None;
             for dir in dirs {
                 let files = discover_avro_files_at_or_before(&dir, i64::MAX)?;
-                if let Some(path) = files.first()
-                    && let Some(snapshot) = read_snapshots::<P>(path)?.into_iter().next_back()
-                {
-                    let block = u64::try_from(P::snapshot_block(&snapshot))?;
-                    newest_block = Some(newest_block.map_or(block, |prev| prev.max(block)));
+                for path in files {
+                    if let Some(snapshot) = read_snapshots::<P>(&path)?.into_iter().next_back() {
+                        let block = u64::try_from(P::snapshot_block(&snapshot))?;
+                        newest_block = Some(newest_block.map_or(block, |prev| prev.max(block)));
+                        break;
+                    }
                 }
             }
             frontiers.push(newest_block);
@@ -547,9 +566,60 @@ impl<P: ClmmProtocol> OnchainVenue for PoolVenue<P> {
     /// and a failed check is logged rather than stopping recording. Only a
     /// pool that is held or drifted fetches a full state to reconcile its
     /// book, keeping out-of-window liquidity ticks intact.
-    async fn verify(&self, state: &mut PoolStates, at: &BlockRef) -> Result<()> {
+    async fn verify(&self, state: &mut PoolStates, at: &BlockRef) -> Result<VerifyOutcome> {
+        let timestamp_ns = u64::try_from(at.timestamp_ns).context("negative verify block timestamp")?;
+        let mut outcome = VerifyOutcome::default();
         if !block_is_recent_for_verify(at) {
-            return Ok(());
+            if !P::HAS_DYNAMIC_FEES {
+                return Ok(outcome);
+            }
+            let active: Vec<usize> = (0..self.pools.len())
+                .filter(|&index| !state.is_held(index))
+                .collect();
+            let block = at_block(at.number);
+            let checks = active
+                .iter()
+                .map(|&index| P::read_fees(&self.rpc, &self.pools[index], &block));
+            let results = futures_util::future::join_all(checks).await;
+            for (index, result) in active.into_iter().zip(results) {
+                let pool = &self.pools[index];
+                match result {
+                    Ok(Some((fee, unstaked))) => {
+                        if state.books[index].pool().dynamic_fee_pips != Some(fee) {
+                            match state.books[index].set_dynamic_fee_pips(
+                                Some(fee),
+                                timestamp_ns,
+                                at.number,
+                            ) {
+                                Ok(update) => {
+                                    outcome.state_changed = true;
+                                    if let Some(update) = update {
+                                        outcome.updates.push((index, update));
+                                    }
+                                }
+                                Err(error) => eprintln!(
+                                    "{} {}: updating dynamic fee after historical block {} failed: {error:#}",
+                                    P::VENUE,
+                                    pool.instrument(),
+                                    at.number
+                                ),
+                            }
+                        }
+                        if state.books[index].pool().unstaked_fee_pips != Some(unstaked) {
+                            state.books[index].set_unstaked_fee_pips(Some(unstaked));
+                            outcome.state_changed = true;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => eprintln!(
+                        "{} {}: verify fee read after historical block {} failed: {error:#}",
+                        P::VENUE,
+                        pool.instrument(),
+                        at.number
+                    ),
+                }
+            }
+            return Ok(outcome);
         }
         let mut active = Vec::new();
         let mut needs_full = Vec::new();
@@ -569,6 +639,38 @@ impl<P: ClmmProtocol> OnchainVenue for PoolVenue<P> {
             let pool = &self.pools[index];
             match result {
                 Ok(chain) => {
+                    if chain.dynamic_fee_pips.is_some()
+                        && state.books[index].pool().dynamic_fee_pips != chain.dynamic_fee_pips
+                    {
+                        match state.books[index].set_dynamic_fee_pips(
+                            chain.dynamic_fee_pips,
+                            timestamp_ns,
+                            at.number,
+                        ) {
+                            Ok(update) => {
+                                outcome.state_changed = true;
+                                if let Some(update) = update {
+                                    outcome.updates.push((index, update));
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "{} {}: updating dynamic fee after block {} failed: {error:#}",
+                                    P::VENUE,
+                                    pool.instrument(),
+                                    at.number
+                                );
+                                needs_full.push(index);
+                                continue;
+                            }
+                        }
+                    }
+                    if chain.unstaked_fee_pips.is_some()
+                        && state.books[index].pool().unstaked_fee_pips != chain.unstaked_fee_pips
+                    {
+                        state.books[index].set_unstaked_fee_pips(chain.unstaked_fee_pips);
+                        outcome.state_changed = true;
+                    }
                     if !state.books[index]
                         .pool()
                         .matches_window(&chain, DEPTH_TICKS)
@@ -585,7 +687,7 @@ impl<P: ClmmProtocol> OnchainVenue for PoolVenue<P> {
             }
         }
         if needs_full.is_empty() {
-            return Ok(());
+            return Ok(outcome);
         }
         let repairs = needs_full
             .iter()
@@ -596,6 +698,7 @@ impl<P: ClmmProtocol> OnchainVenue for PoolVenue<P> {
             match result {
                 Ok(full_chain) => {
                     let was_held = state.is_held(index);
+                    let differs = was_held || *state.books[index].pool() != full_chain;
                     state.held[index] = Self::reconcile_pool(
                         pool,
                         &mut state.books[index],
@@ -603,6 +706,9 @@ impl<P: ClmmProtocol> OnchainVenue for PoolVenue<P> {
                         was_held,
                         at.number,
                     );
+                    if !state.held[index] && differs {
+                        outcome.state_changed = true;
+                    }
                 }
                 Err(error) => eprintln!(
                     "{} {}: full-state repair after block {} failed: {error:#}",
@@ -612,6 +718,6 @@ impl<P: ClmmProtocol> OnchainVenue for PoolVenue<P> {
                 ),
             }
         }
-        Ok(())
+        Ok(outcome)
     }
 }

@@ -46,14 +46,18 @@ const SPOT_QUOTES_ENDING_IN_P: &[&str] = &["GBP"];
 /// (`BTCUSDTP` in `BINANCE.BTCUSDTP`), names a perp. Naming rules end a
 /// perp's symbol in `P`, but on a venue that names spot by the raw pair
 /// (Binance, Bybit) a spot pair quoted in a currency ending in `P` does too;
-/// those are spot. If a full `POLYMARKET.` instrument ID is passed, it always
-/// returns `false` because Polymarket lists only prediction-market tokens.
+/// those are spot. `POLYMARKET.` instruments and `OUTCOME.` symbols/instruments
+/// (such as Hyperliquid HIP-4 outcomes) always return `false`.
 pub fn is_perp_symbol(symbol: &str) -> bool {
-    if symbol
-        .split_once('.')
-        .is_some_and(|(venue, _)| venue.eq_ignore_ascii_case("POLYMARKET"))
-    {
-        return false;
+    if let Some((first, tail)) = symbol.split_once('.') {
+        if first.eq_ignore_ascii_case("POLYMARKET")
+            || first.eq_ignore_ascii_case("OUTCOME")
+            || tail
+                .split_once('.')
+                .is_some_and(|(ns, _)| ns.eq_ignore_ascii_case("OUTCOME"))
+        {
+            return false;
+        }
     }
     symbol.ends_with('P')
         && !SPOT_QUOTES_ENDING_IN_P
@@ -201,6 +205,18 @@ id_type!(VenueOrderId, allocated_id);
 
 /// Event timestamp in nanoseconds since the Unix epoch.
 pub type Timestamp = u64;
+
+/// One completed interval. Prices are in quote per base and volume is in base.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Candle {
+    pub start_ns: Timestamp,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: f64,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionLifecycleTimestamps {
@@ -395,6 +411,9 @@ mod is_perp_symbol_tests {
             ("BTCGBP", false),
             ("POLYMARKET.BTC-UPDOWN-5M-1796977800_UP", false),
             ("POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172", false),
+            ("OUTCOME.53892_YES", false),
+            ("OUTCOME.70373_NOP", false),
+            ("HYPERLIQUID.OUTCOME.70373_NOP", false),
         ] {
             assert_eq!(is_perp_symbol(symbol), perp, "{symbol}");
         }
@@ -406,6 +425,8 @@ mod is_perp_symbol_tests {
             ("BINANCE.BTCUSDTP", true),
             ("BINANCE.BTCGBP", false),
             ("HYPERLIQUID.XYZ.TSLAUSDCP", true),
+            ("HYPERLIQUID.OUTCOME.53892_YES", false),
+            ("HYPERLIQUID.OUTCOME.70373_NOP", false),
             ("POLYMARKET.BTC-UPDOWN-5M-1796977800_UP", false),
             ("POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172", false),
         ] {
@@ -483,9 +504,9 @@ mod id_tests {
 
     #[test]
     fn equal_instrument_ids_share_one_allocation_however_they_are_made() {
-        let parsed: InstrumentId = serde_json::from_str("\"PERPL.BTCAUSDP\"").unwrap();
-        let from_string = InstrumentId::from(String::from("PERPL.BTCAUSDP"));
-        let from_str = InstrumentId::from("PERPL.BTCAUSDP");
+        let parsed: InstrumentId = serde_json::from_str("\"KURU2.MONUSDC\"").unwrap();
+        let from_string = InstrumentId::from(String::from("KURU2.MONUSDC"));
+        let from_str = InstrumentId::from("KURU2.MONUSDC");
         assert!(Arc::ptr_eq(&parsed.0, &from_string.0));
         assert!(Arc::ptr_eq(&parsed.0, &from_str.0));
         // A renamed venue's old name lands on the current name's allocation.

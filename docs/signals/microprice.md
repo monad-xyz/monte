@@ -8,6 +8,13 @@ leaned toward the side with less resting quantity:
   / (best_bid_quantity + best_ask_quantity)
 ```
 
+Notice the **cross-weighting**: `best_ask` is weighted by `best_bid_quantity`,
+and `best_bid` is weighted by `best_ask_quantity`. When the bid is heavy and
+the ask is thin—say `1,000` resting at `$100.00` bid versus only `10` at
+`$100.01` ask—the thin ask is far more likely to be consumed next, pulling the
+expected next price up toward `$100.01` (`$100.0099` instead of the `$100.005`
+midpoint).
+
 Optionally excludes this strategy's own resting orders from the book before
 computing the best levels.
 
@@ -29,6 +36,9 @@ computing the best levels.
   - This strategy's own resting quantity is subtracted from each level first,
     and any level left empty is skipped. Only this strategy's orders are
     excluded, not other strategies' on the same account.
+  - Without exclusion, a live strategy can trigger a self-impact feedback loop:
+    posting a large bid increases `best_bid_quantity`, which lifts its own
+    `Microprice`, causing it to raise its resting orders even further.
   - A live strategy passes the graph its orders that the venue's book shows
     (accepted good-til-cancelled orders, including those with a cancel or
     modify unanswered) before each market data packet and clock tick.
@@ -48,8 +58,10 @@ computing the best levels.
 ## Markouts
 
 `Microprice(instrument, exclude_own_orders=True)` is the standard markout mark
-across live monitoring, simulation analysis, and research scripts. See
-[Glossary](../glossary.md).
+across live monitoring, simulation analysis, and research scripts. Unlike
+[`Midpoint`](midpoint.md), which misreads a fill on the thin side of an
+imbalanced book as an immediate loss before the market moves, `Microprice`
+reflects top-of-book depth imbalance. See [Glossary](../glossary.md).
 
 ## Python Usage
 

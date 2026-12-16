@@ -302,7 +302,7 @@ class MarketDataCatalogTests(unittest.TestCase):
             self._write_sidecars(market_data_root)
             for name in ("100_200.avro", "200_300.avro"):
                 self._write_avro(
-                    market_data_root / "perpl" / "order_events" / "99" / "2026" / "06" / "02" / name,
+                    market_data_root / "crystal" / "incremental" / "0x99" / "2026" / "06" / "02" / name,
                     b"unresolved",
                 )
             self._write_avro(
@@ -317,7 +317,7 @@ class MarketDataCatalogTests(unittest.TestCase):
             self.assertEqual(summary.skipped_files, 2)
             # Once per market directory, not per segment.
             self.assertEqual(len(logs.output), 1)
-            self.assertIn("perpl/order_events/99", logs.output[0])
+            self.assertIn("crystal/incremental/0x99", logs.output[0])
             self.assertTrue(
                 (catalog_root / "COINBASE" / "MONUSD" / "default" / "2026-06-02" / "manifest.json").exists()
             )
@@ -368,6 +368,7 @@ class MarketDataCatalogTests(unittest.TestCase):
             (("lighter", "spot", "events", "WEETHUSDC"), "LIGHTER.WEETHUSDC", "events"),
             (("extended", "perp", "events", "BTCUSDCP"), "EXTENDED.BTCUSDCP", "events"),
             (("extended", "spot", "events", "BTCUSDC"), "EXTENDED.BTCUSDC", "events"),
+            (("qfex", "events", "AAPLUSDP"), "QFEX.AAPLUSDP", "events"),
             (("db", "equsm", "events", "AAPL"), "DB.EQUSM.AAPL", "events"),
             (("xnas", "dbcmbp1", "events", "ANT"), "XNAS.DBCMBP1.ANT", "events"),
             (("xnas", "dbmbp10", "events", "SPY"), "XNAS.DBMBP10.SPY", "events"),
@@ -409,7 +410,6 @@ class MarketDataCatalogTests(unittest.TestCase):
         partitions = [
             (("kuru2", "incremental", "0x1111111111111111111111111111111111111111"), "KURU2", "FOOUSDC"),
             (("crystal", "snapshot", "0x2222222222222222222222222222222222222222"), "CRYSTAL", "FOOUSDC"),
-            (("perpl", "order_events", "120"), "PERPL", "ARBAUSDP"),
             (
                 ("univ3", "snapshot", "0x659bd0bc4167ba25c62e05656f78043e7ed4a9da"),
                 "UNIV3",
@@ -429,6 +429,16 @@ class MarketDataCatalogTests(unittest.TestCase):
                 ("univ4", "8453", "snapshot", "0x96d4b53a38337a5733179751781178a2613306063c511b78cd02684739288c0a"),
                 "UNIV4",
                 "8453.ETHUSDC_500",
+            ),
+            (
+                ("slipstream", "99901", "incremental", "0x5ecb73050f35d8bd67231512c3bef91ad0b3dcc7"),
+                "SLIPSTREAM",
+                "99901.KNTQHYPE_200",
+            ),
+            (
+                ("slipstream", "8453", "snapshot", "0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59"),
+                "SLIPSTREAM",
+                "8453.ETHUSDC_100",
             ),
         ]
         with TemporaryDirectory() as tmp:
@@ -501,7 +511,8 @@ class MarketDataCatalogTests(unittest.TestCase):
             "okx/swap/events/MON-USDT-SWAP": "OKX.MONUSDTP",
             "lighter/perp/events/BTC": "LIGHTER.BTCUSDCP",
             "binance/usdm/events/XAUTUSDT": "BINANCE.XAUTUSDTP",
-            "perpl/orderbook_snapshots/10": "PERPL.MONAUSDP",
+            "slipstream/99901/incremental/0x97796d80b6a1db78632f7451196b04f307329eb6": "SLIPSTREAM.99901.HYPEUSDC_100",
+            "slipstream/99901/snapshot/0x97796d80b6a1db78632f7451196b04f307329eb6": "SLIPSTREAM.99901.HYPEUSDC_100",
         }
         fixtures = Path("tests/fixtures/market_data")
         for market_dir, instrument in expected.items():
@@ -509,6 +520,83 @@ class MarketDataCatalogTests(unittest.TestCase):
                 segment = sorted((fixtures / market_dir).rglob("*.avro"))[0]
                 key, _ = classify_partition(tuple(market_dir.split("/")), segment_path=segment)
                 self.assertEqual(key.instrument_id, instrument)
+
+    def test_tardis_markets_resolve_from_the_segment_header(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            market_data_root = root / "market_data"
+            catalog_root = root / "catalog"
+            cases = [
+                ("binance-futures", "BTCUSDT", "BINANCE", "BTCUSDTP", "perp"),
+                ("bitget-futures", "BTCUSDT", "BITGET", "BTCUSDTP", "perp"),
+                ("coinbase", "BTC-USD", "COINBASE", "BTCUSD", "spot"),
+                ("crypto-com", "BTCUSD-PERP", "CDC", "BTCUSDP", "perp"),
+                ("gate-io-futures", "BTC_USDT", "GATE", "BTCUSDTP", "perp"),
+                ("kraken", "XBT-USD", "KRAKEN", "BTCUSD", "spot"),
+                ("kucoin-futures", "XBTUSDTM", "KUCOIN", "BTCUSDTP", "perp"),
+                ("lighter", "1", "LIGHTER", "BTCUSDCP", "perp"),
+                ("polymarket", "12345", "POLYMARKET", "12345", "prediction"),
+                ("upbit", "KRW-BTC", "UPBIT", "BTCKRW", "spot"),
+            ]
+            for tardis_exchange, tardis_symbol, venue, symbol, kind in cases:
+                definition = json.dumps(
+                    {
+                        "schema_version": 1,
+                        "instrument": f"{venue}.{symbol}",
+                        "tardis_exchange": tardis_exchange,
+                        "tardis_symbol": tardis_symbol,
+                        "kind": kind,
+                    }
+                ).encode("utf-8")
+                self._write_avro(
+                    market_data_root
+                    / "tardis"
+                    / tardis_exchange
+                    / "events"
+                    / tardis_symbol
+                    / "2026"
+                    / "12"
+                    / "01"
+                    / "100_200.avro",
+                    _avro_header({"market_definition": definition}),
+                )
+
+            summary = build_catalog(
+                market_data_root=market_data_root,
+                catalog_root=catalog_root,
+            )
+            self.assertEqual(summary.cataloged_segments, len(cases))
+            for _, _, venue, symbol, _ in cases:
+                self.assertTrue(
+                    (
+                        catalog_root
+                        / venue
+                        / symbol
+                        / "default"
+                        / "2026-12-01"
+                        / "manifest.json"
+                    ).exists(),
+                    f"missing manifest for {venue}.{symbol}",
+                )
+
+    def test_slipstream_depth3_partition_returns_none(self) -> None:
+        with TemporaryDirectory() as tmp:
+            segment = self._write_avro(
+                Path(tmp) / "segment.avro",
+                _avro_header(
+                    {
+                        "market_definition": json.dumps(
+                            {"instrument": "SLIPSTREAM.99901.KNTQHYPE_200"}
+                        ).encode(),
+                    }
+                ),
+            )
+            self.assertIsNone(
+                classify_partition(
+                    ("slipstream", "incremental", "0x5ecb73050f35d8bd67231512c3bef91ad0b3dcc7"),
+                    segment_path=segment,
+                )
+            )
 
     @staticmethod
     def _write_avro(path: Path, body: bytes) -> Path:

@@ -127,6 +127,7 @@ pub fn build_polymarket_live_venue(
         credentials,
         use_exchange_v3: venue.use_exchange_v3.unwrap_or(false),
         enable_heartbeats: venue.enable_heartbeats.unwrap_or(false),
+        builder_code: venue.builder_code.clone(),
         rest_url_override: None,
         ws_url_override: None,
     })

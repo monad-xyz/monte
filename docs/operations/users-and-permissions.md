@@ -113,7 +113,7 @@ WantedBy=multi-user.target
   matches a Ctrl-C by hand.
 - Keep `TimeoutStopSec` well above the venue's shutdown grace, or systemd
   kills the strategy process mid-cancel and leaves orders on the book. Grace is 5s on
-  KURU2 and `shutdown_grace_secs` elsewhere (default 30s on Crystal and Perpl,
+  KURU2 and `shutdown_grace_secs` elsewhere (default 30s on Crystal,
   10s on HelloTrade, Hyperliquid, Lighter, Kraken, OKX, Binance, Bybit, and
   Coinbase; see [Order Entry](../venues/order-entry/README.md)).
   `60` covers every default; raise it with `shutdown_grace_secs`.

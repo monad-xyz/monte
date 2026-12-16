@@ -744,7 +744,13 @@ impl MarketRuntime {
     /// Adds `event` to the live envelope of its socket read and returns the
     /// envelope's sequence number, which its archive row records.
     fn publish_live_event(&mut self, event: &CoinbaseEvent) -> i64 {
-        let updates = event.payload.live_updates(TRADE_SIDE);
+        let venue_ts = crate::replay::venue_time(event.timestamp_ns, event.received_timestamp_ns);
+        let updates = event.payload.live_updates_for(
+            TRADE_SIDE,
+            self.live.instrument_id(),
+            event.received_timestamp_ns,
+            venue_ts,
+        );
         self.live.add(
             event.timestamp_ns,
             event.received_timestamp_ns,
@@ -902,6 +908,25 @@ impl TradeExtra for CoinbaseTradeExtra {
                 optional_string_value(self.maker_order_id),
             ),
         ]
+    }
+
+    fn live_public_trade(
+        &self,
+        trade: monte_feed::TradeUpdate,
+    ) -> Option<monte_feed::PublicTradeUpdate> {
+        Some(monte_feed::PublicTradeUpdate::Coinbase(
+            monte_feed::CoinbaseTradeUpdate {
+                trade_update: trade,
+                taker_order_id: self
+                    .taker_order_id
+                    .as_deref()
+                    .and_then(crate::replay::parse_uuid_u128),
+                maker_order_id: self
+                    .maker_order_id
+                    .as_deref()
+                    .and_then(crate::replay::parse_uuid_u128),
+            },
+        ))
     }
 }
 

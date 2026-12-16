@@ -26,20 +26,6 @@ fn token_amounts_keep_precision_and_reject_invalid_decimals() {
 }
 
 #[test]
-fn perpl_bitmap_accounts_for_bank_boundaries_and_reserved_bits() {
-    let mut account = vec![0; 9 * 32];
-    account[5 * 32 + 31] = 2; // perp 1
-    account[5 * 32] = 0xf0; // perp 252; upper three bits are not IDs
-    account[6 * 32 + 31] = 1; // perp 253
-    account[7 * 32 + 31] = 1; // perp 509
-    account[8 * 32 + 31] = 1; // perp 765
-    assert_eq!(
-        evm::position_ids(&account).unwrap(),
-        vec![1, 252, 253, 509, 765]
-    );
-}
-
-#[test]
 fn hello_uses_deposited_collateral_not_equity_or_withdrawable() {
     let data = json!({
         "marginSummary": {"totalRawUsd":"10600.00","accountValue":"10650.00"},
@@ -89,6 +75,51 @@ fn hyperliquid_collateral_is_account_value_less_unrealized_pnl() {
         "0"
     );
     assert!(hyperliquid::hyperliquid_balances(&json!({}), "BTC").is_err());
+}
+
+#[test]
+fn hyperliquid_outcome_balances_read_spot_share_and_usdc() {
+    let data = json!({
+        "balances": [
+            {"coin": "OTHER_JUNK", "total": 123},
+            {"coin": "USDC", "token": 0, "total": "1250.50", "hold": "0.0"},
+            {"coin": "+713380", "token": 100713380, "total": "42", "hold": "10"},
+            {"coin": "+713381", "token": 100713381, "total": "7", "hold": "0"}
+        ]
+    });
+    let balances = hyperliquid::hyperliquid_outcome_balances(&data, "#713380").unwrap();
+    // Base outcome token must come first for AccountRead::BaseBalance, and both
+    // use kind="deposited" so WalletSnapshot::value_deposits values shares + USDC.
+    assert_eq!(balances[0].asset, "+713380");
+    assert_eq!(balances[0].amount, "42");
+    assert_eq!(balances[0].kind, "deposited");
+    assert_eq!(balances[1].asset, "USDC");
+    assert_eq!(balances[1].amount, "1250.5");
+    assert_eq!(balances[1].kind, "deposited");
+
+    // Side 1 reads +713381 without mixing +713380.
+    let side1 = hyperliquid::hyperliquid_outcome_balances(&data, "#713381").unwrap();
+    assert_eq!(side1[0].asset, "+713381");
+    assert_eq!(side1[0].amount, "7");
+
+    // Missing outcome token defaults to 0 shares.
+    let empty = json!({"balances": [{"coin": "USDC", "total": "500"}]});
+    let balances = hyperliquid::hyperliquid_outcome_balances(&empty, "#713380").unwrap();
+    assert_eq!(balances[0].asset, "+713380");
+    assert_eq!(balances[0].amount, "0");
+    assert_eq!(balances[1].amount, "500");
+
+    // Malformed payloads and invalid outcome coins fail cleanly.
+    assert!(hyperliquid::hyperliquid_outcome_balances(&json!({}), "#713380").is_err());
+    assert!(
+        hyperliquid::hyperliquid_outcome_balances(
+            &json!({"balances": [{"coin": "+713380"}]}),
+            "#713380"
+        )
+        .is_err()
+    );
+    assert!(hyperliquid::hyperliquid_outcome_balances(&data, "BTC").is_err());
+    assert!(hyperliquid::hyperliquid_outcome_balances(&data, "#713382").is_err());
 }
 
 #[test]
@@ -200,12 +231,27 @@ fn native_balance_reads_the_accounts_own_mon() {
     let source = BalanceSource::Kuru2 {
         market: owner.into(),
         account_id: None,
+        order_entry: crate::kuru::v2::Kuru2OrderEntry::Direct,
     };
     let reader = BalanceReader::new(source.clone(), owner.into(), Some(url)).unwrap();
     assert_eq!(reader.native_balance().unwrap().as_deref(), Some("2"));
     assert_eq!(server.join().unwrap()[0], json!([owner, "latest"]));
     let gasless = BalanceReader::new(source, owner.into(), None).unwrap();
     assert_eq!(gasless.native_balance().unwrap(), None);
+}
+
+#[test]
+fn native_balance_is_none_for_kuru2_relay() {
+    let owner = "0x1111111111111111111111111111111111111111";
+    let (url, server) = crate::mock_rpc::mock_rpc(vec![]);
+    let source = BalanceSource::Kuru2 {
+        market: owner.into(),
+        account_id: Some(7),
+        order_entry: crate::kuru::v2::Kuru2OrderEntry::Relay,
+    };
+    let reader = BalanceReader::new(source, owner.into(), Some(url)).unwrap();
+    assert_eq!(reader.native_balance().unwrap(), None);
+    assert!(server.join().unwrap().is_empty());
 }
 
 #[test]
@@ -329,16 +375,12 @@ mod live_tests {
             BalanceSource::Kuru2 {
                 market: "0xc9dE998e272d59a19CEA3783C8dd44f87A86405D".into(),
                 account_id: Some(1),
+                order_entry: crate::kuru::v2::Kuru2OrderEntry::Relay,
             },
             BalanceSource::Crystal {
                 market: "0x39fAE95717cfD4bdA22317F1c124660A166b6BEc".into(),
                 router: crate::crystal::DEFAULT_ROUTER.into(),
                 deposited: true,
-            },
-            BalanceSource::Perpl {
-                exchange: crate::perpl::DEFAULT_EXCHANGE.into(),
-                market_id: 10,
-                instrument: "PERPL.MONAUSDP".into(),
             },
         ];
         for (index, source) in sources.into_iter().enumerate() {

@@ -2150,49 +2150,6 @@ output_path.write_text("timestamp,value\\n1,2\\n")
                 )
             self.assert_matches_fixture(output, fixture_stem)
 
-    def test_perpl_mon_trade_eop_signal_sampler_csv_signal_sampling_uses_rust_engine(
-        self,
-    ) -> None:
-        instrument = "PERPL.MONAUSDP"
-        bp = BookField(instrument, "bid", "price", 0)
-        bq = BookField(instrument, "bid", "quantity", 0)
-        aq = BookField(instrument, "ask", "quantity", 0)
-        ap = BookField(instrument, "ask", "price", 0)
-        sqty = TradeAttrImpulse(instrument, "signed_quantity")
-        px = TradeAttrImpulse(instrument, "price")
-        sqty_ge_100 = Expression("abs(s0)>=100", [sqty])
-        div2 = Expression("s0/2", [sqty])
-        lc = LinearCombination(weights=[0.5, 0.5, 100.0], signals=[bp, ap, div2])
-        signals = [bp, bq, aq, ap, sqty, px, sqty_ge_100, div2, lc]
-        fixture_stem = "perpl_monausdp_trade_eop_2026-06-23_090000_090500"
-
-        with TemporaryDirectory() as tmpdir:
-            output_path = Path(tmpdir) / "samples.csv"
-            spec = SignalSamplingSpec(
-                signals=signals,
-                output_signals=signals,
-                samplers=[
-                    ClockSampler(interval_ms=10_000),
-                    TradeSampler(instrument, intra_packet=True),
-                    EOPSignalSampler(sqty, 0.000001, "absolute"),
-                    EOPSignalSampler(sqty_ge_100, 1.0, "absolute"),
-                ],
-                start_ts="2026-06-23T09:00:00 GMT",
-                end_ts="2026-06-23T09:05:00 GMT",
-                output_path=str(output_path),
-                output_format="csv",
-            )
-
-            SignalSampling.run(
-                spec,
-                env={
-                    "MARKET_DATA_ROOT": self.FIXTURES / "market_data",
-                },
-            )
-
-            self.assert_book_uncrossed(output_path.read_text(), min_rows=60)
-            self.assert_matches_fixture(output_path.read_text(), fixture_stem)
-
     def test_okx_mon_bbo_csv_signal_sampling_uses_rust_engine(self) -> None:
         cases = [
             (
@@ -2252,48 +2209,6 @@ output_path.write_text("timestamp,value\\n1,2\\n")
                     )
 
                     self.assert_matches_fixture(output_path.read_text(), fixture_stem)
-
-    def test_perpl_btc_bbo_csv_signal_sampling_uses_rust_engine(self) -> None:
-        instrument = "PERPL.BTCAUSDP"
-        fields = [
-            BookField(instrument, "bid", "price", 0),
-            BookField(instrument, "bid", "quantity", 0),
-            BookField(instrument, "ask", "price", 0),
-            BookField(instrument, "ask", "quantity", 0),
-            BlockchainAttr(instrument, "BlockNumber"),
-            BlockchainAttr(instrument, "TransactionIndex"),
-            BlockchainAttr(instrument, "TransactionHash"),
-            Midpoint(instrument),
-            TradeAttrImpulse(instrument, "price"),
-            TradeAttrImpulse(instrument, "signed_quantity"),
-        ]
-        fixture_stem = "perpl_btcausdp_bbo_2026-06-06_140846_140855"
-
-        with TemporaryDirectory() as tmpdir:
-            output_path = Path(tmpdir) / "samples.csv"
-            spec = SignalSamplingSpec(
-                signals=fields,
-                output_signals=fields,
-                samplers=[
-                    BookSampler(instrument=instrument, bbo_price_only=True, intra_packet=True),
-                    BookSampler(instrument=instrument, bbo_quantity_only=True, intra_packet=True),
-                    TradeSampler(instrument=instrument, intra_packet=True),
-                ],
-                start_ts="2026-06-06T14:08:46 GMT",
-                end_ts="2026-06-06T14:08:55 GMT",
-                output_path=str(output_path),
-                output_format="csv",
-            )
-
-            SignalSampling.run(
-                spec,
-                env={
-                    "MARKET_DATA_ROOT": self.FIXTURES / "market_data",
-                },
-            )
-
-            self.assert_book_uncrossed(output_path.read_text(), min_rows=7)
-            self.assert_matches_fixture(output_path.read_text(), fixture_stem)
 
     def test_kuru_monusdc_trade_csv_signal_sampling_uses_rust_engine(self) -> None:
         instrument = "KURU1.MONUSDC"

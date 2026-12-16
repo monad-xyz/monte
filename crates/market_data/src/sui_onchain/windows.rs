@@ -7,7 +7,7 @@
 //! EVM recorder's (`crate::onchain::files`, `crate::onchain::window_writer`).
 //! The EVM engine keeps this same bookkeeping inline in its own `Engine`; it
 //! is written apart here so both engines could come to share it.
-use super::{DatasetSpec, Datasets, MarketKey, Persisted};
+use super::{DatasetSpec, Datasets, MarketKey};
 use crate::onchain::engine::EngineSettings;
 use crate::onchain::files::{announce_unspooled, published_through, window_on_disk};
 use crate::onchain::window_writer::{ClosedWindowFile, WindowWriter, write_window};
@@ -195,7 +195,6 @@ impl Windows {
         settings: &EngineSettings<'_>,
         end_ns: i64,
         header: &[(&'static str, String)],
-        persisted: impl FnOnce() -> Option<Persisted>,
     ) -> Result<()> {
         let root = settings.root.join(self.datasets.root_dir);
         let mut closed = Vec::new();
@@ -249,11 +248,9 @@ impl Windows {
         if closed.is_empty() {
             return Ok(());
         }
-        // Taken now, as of this window's end, and written after its files.
-        let persisted = persisted();
         match &mut self.writer {
-            Some(writer) => writer.submit(closed, persisted),
-            None => write_window(&closed, persisted, settings.codec, settings.spool),
+            Some(writer) => writer.submit(closed),
+            None => write_window(&closed, settings.codec, settings.spool),
         }
     }
 

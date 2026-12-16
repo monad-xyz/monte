@@ -1012,7 +1012,13 @@ impl MarketRuntime {
         live_timestamp_ns: i64,
         live_received_timestamp_ns: i64,
     ) -> i64 {
-        let updates = event.payload.live_updates(ArchivedTradeSide::Aggressor);
+        let venue_ts = crate::replay::venue_time(live_timestamp_ns, live_received_timestamp_ns);
+        let updates = event.payload.live_updates_for(
+            ArchivedTradeSide::Aggressor,
+            self.live.instrument_id(),
+            live_received_timestamp_ns,
+            venue_ts,
+        );
         self.live.add(
             live_timestamp_ns,
             live_received_timestamp_ns,
@@ -1089,6 +1095,19 @@ impl TradeExtra for BybitTradeExtra {
             ),
             ("rpi".to_string(), optional_bool_value(self.rpi)),
         ]
+    }
+
+    fn live_public_trade(
+        &self,
+        trade: monte_feed::TradeUpdate,
+    ) -> Option<monte_feed::PublicTradeUpdate> {
+        Some(monte_feed::PublicTradeUpdate::Bybit(
+            monte_feed::BybitTradeUpdate {
+                trade_update: trade,
+                block_trade: self.block_trade,
+                rpi: self.rpi,
+            },
+        ))
     }
 }
 

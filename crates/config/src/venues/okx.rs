@@ -56,13 +56,7 @@ pub struct OkxVenueConfig {
     pub max_order_quote_notional: Option<f64>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum OkxNetworkConfig {
-    #[default]
-    Mainnet,
-    Testnet,
-}
+pub type OkxNetworkConfig = super::NetworkConfig;
 
 impl OkxVenueConfig {
     pub fn api_key_env(&self) -> &str {

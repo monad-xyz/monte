@@ -690,7 +690,7 @@ mod tests {
             ("last_checkpoint", cp.sequence.to_string()),
             ("last_checkpoint_digest", cp.digest.clone()),
         ];
-        windows.publish(&settings, window_end, &header, || None).unwrap();
+        windows.publish(&settings, window_end, &header).unwrap();
 
         let funding_dir = root
             .join(DATA_DIR_NAME)

@@ -185,6 +185,7 @@ fn run_single_simulation(
         record_profile_counter(&mut profile.final_venue_poll, final_poll_start);
         run_summary
     };
+    replay.write_provenance_if_configured()?;
 
     if run_summary.packets_seen == 0 {
         bail!("historical replay loaded no packets");
@@ -359,6 +360,7 @@ fn run_multi_simulation(
         record_profile_counter(&mut profile.final_venue_poll, final_poll_start);
         run_summary
     };
+    replay.write_provenance_if_configured()?;
 
     if run_summary.packets_seen == 0 {
         bail!("historical replay loaded no packets");
@@ -592,7 +594,7 @@ fn runtime_options(
         options = options.with_order_rules(instrument.clone(), *rules);
     }
     // Cancel each simulated instrument the way its live venue does: Kuru,
-    // KURU2 and Perpl only by the venue order ID an ack carries.
+    // KURU2 and Coinbase only by the venue order ID an ack carries.
     for simulator in &spec.simulators {
         options = options.with_cancel_identifier_for_instrument(
             simulator.instrument.clone(),

@@ -63,8 +63,7 @@
   Dashboard.
 - No recorder reads a checked-in market config, and none may be added.
   `crates/market_data/config/` holds only `instrument-metadata.json`
-  (quantity multipliers that are not 1) and `perpl-market-ids.json` (the
-  Perpl market ID order entry trades for each instrument).
+  (quantity multipliers that are not 1).
 - Every recorder records only its recorded instruments, from the file
   `MARKET_DATA_RECORDED_INSTRUMENTS` names (each unit's `instruments` in the
   production services config); there is no "all". The host lists the venue's
@@ -74,19 +73,23 @@
   (`market_definition`). See `docs/architecture/market-definitions.md`; the
   Hyperliquid recorder is the reference.
 - Add the venue to `BASE_UNIT_VENUES` or `CONTRACT_SIZED_VENUES` in
-  `crates/market_data/src/instrument_metadata.rs`; a venue in neither cannot
+  `crates/market_data/src/instrument_metadata.rs` (venues whose quantities are
+  reported in base tokens vs. fixed-size derivative contracts, e.g. 1 contract
+  = 10 MON, that need a constant multiplier); a venue in neither cannot
   replay or be consumed live. For `CONTRACT_SIZED_VENUES`, also populate
   `crates/market_data/config/instrument-metadata.json`, add a live-API fetcher
   in `src/monte/market_data/_metadata_check_sources.py`, and refuse to start
   the recorder when a recorded contract's multiplier is missing or mismatched
   (e.g. via `check_contract_multipliers`).
 - Add a `SourceExchange` variant in `crates/engine/src/market_data.rs` and set
-  `caps_book_depth`, `feed_waits_for_a_snapshot`, and `trades_lead_the_book`
+  `caps_book_depth` (whether the venue only publishes top-N levels),
+  `feed_waits_for_a_snapshot`, and `trades_lead_the_book`
   from live-recording measurements (documenting `trades_lead_the_book` in
-  `docs/analysis/leading-trades.md`). Sequenced diff/OBU recorders whose feeds
-  wait for a snapshot should emit an empty-snapshot unseed marker on a
-  sequence gap so live and replay consumers hold the feed invalid until the
-  resubscribe snapshot arrives; see `docs/architecture/feed-validity.md`.
+  `docs/analysis/leading-trades.md`). Sequenced diff / order-book-update (OBU)
+  recorders whose feeds wait for a snapshot should emit an empty-snapshot unseed
+  marker on a sequence gap so live and replay consumers hold the feed invalid
+  until the resubscribe snapshot arrives; see
+  `docs/architecture/feed-validity.md`.
 - Add the venue's lowest-tier (VIP 0) default maker/taker fees with source and
   date (or an explicit `None`) in `crates/venues/src/fees.rs`.
 - Publish the frames of one socket read as one envelope per market, as
@@ -96,6 +99,15 @@
   (publish, then release the held rows) once nothing is left. A websocket recorder that
   publishes per frame gives a live strategy one cycle per frame where replay
   gives one.
+- Keep live wire parsing allocation-lean on the hot path: do not parse incoming
+  market-data frames through `serde_json::Value` DOM trees. Use single-pass
+  routing and typed `#[derive(Deserialize)]` structs with borrowed string
+  fields (`&'a str` / `Cow<'a, str>` / `WsStr`) and allocation-free side/enum
+  parsing (see `crates/market_data/src/coinbase.rs` and
+  `crates/market_data/src/lighter.rs`), reserving `serde_json::Value` for
+  startup, control, or error frames. Extract only what `LiveBatcher` needs
+  before publishing and defer `apache_avro::types::Value` construction into
+  `BackgroundAvroWriter::hold_with`.
 - Every `publisher_sequence` a recorder takes must reach the live stream. A
   recorder that numbers a message and then does not publish it leaves a hole
   the strategy reads as lost messages, which holds its feed invalid; publish
@@ -134,8 +146,9 @@
   - timestamps: `timestamp` is monotonic in the right unit (nanoseconds) and
     `venue_timestamp` is populated where the venue provides one;
   - book state and updates: both sides populate promptly with plausible depth
-    and spreads, the book is never locked or crossed, `qty_before`/`qty_after`
-    match the book transition, and zero-quantity levels are removed;
+    and spreads, the book is never locked or crossed (`best_bid < best_ask`),
+    `qty_before`/`qty_after` match the book transition, and zero-quantity
+    levels are removed;
   - units and trades: prices, book quantities, and `trade_size` are in the
     expected quote/base units (e.g. contract multipliers applied), and
     `trade_side` is the aggressor side (`Buy` near/at ask, `Sell` near/at bid,
@@ -149,9 +162,34 @@
   When reporting back to the user on the integration, include a few packets of
   `feed_replay` output so the normalized updates and resulting book can be
   reviewed directly. Confirm deterministic replay and book/trade invariants (no
-  crossed or locked books, monotonic depth spreads, trade notional/size
-  reconciliation), and add a `tests/test_<venue>_signal_sampling.py` fixture
-  test.
+  crossed or locked books, strictly ordered price levels with bids descending
+  and asks ascending, trade notional/size reconciliation), and add a
+  `tests/test_<venue>_signal_sampling.py` fixture test.
+- Profile the new parser and replay path before opening a PR: run a 5-minute
+  `signal_sampling` job on a live recording of an active instrument on the new
+  venue, invoking a representative set of standard Signals on that instrument:
+  - top-of-book & imbalance: `Midpoint`, `Microprice`
+    (`exclude_own_orders=True`), and `TopOfBookImbalanceFitSignal`;
+  - depth walk: `PriceForNotionalFitSignal` (e.g. `max_depth_bps=25`);
+  - book-change order flow: `PassiveOFIImpulse`;
+  - trade flow: `TradeFlowImbalanceFitSignal` and
+    `EventWeightedEMATradePriceFitSignal` (or `CumulativeTradeVolumeFitSignal`),
+  sampled on a lightweight `ClockSampler` (e.g. 1s) so CSV serialization does
+  not mask parser and book-maintenance cost. Measure the release binary using
+  **both** callgrind instruction counts (`valgrind --tool=callgrind` +
+  `callgrind_annotate` with `CARGO_PROFILE_RELEASE_DEBUG=true`, without
+  `--features profiling`) **and** wall-clock timing paired with the built-in
+  `--features profiling` counters (`MONTE_PROFILE=1`); see
+  `docs/core-workflow/profiling.md`. Inspect the top hotspots (especially in
+  `historical_replay.avro_read`, `historical_replay.packet_normalize`, and
+  `feed_apply` / `feed_mutate` — such as avoidable allocations, wire/JSON
+  parsing, decimal parsing, or redundant book work), remediate any clear
+  hotspots, re-measure on the same 5-minute window to confirm the gain with
+  unchanged output, and include the profiling summary in the PR description.
+  Because `signal_sampling` exercises Avro replay rather than live wire
+  framing, for high-rate feeds or complex wire formats also spot-check the live
+  frame parser (e.g. a small benchmark or callgrind pass over captured frames)
+  so `feed_receive_ts -> packet_publish_ts` stays lean.
 - Run the recorder as a service that sets `MARKET_DATA_SEGMENT_SPOOL`, for
   example one generated from the production services config (currently under
   `recorders`, as `monte-recorder-<name>.service`). Then confirm

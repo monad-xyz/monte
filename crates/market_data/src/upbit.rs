@@ -499,6 +499,7 @@ impl MarketRuntime {
                 event.timestamp_ns,
                 event.received_timestamp_ns,
             ),
+            source_sequence: event.source_sequence.and_then(|s| u64::try_from(s).ok()),
             kind: match &event.payload {
                 LevelPayload::Snapshot { bids, asks } => LevelEventKind::Snapshot {
                     bids: bids.clone(),
@@ -514,6 +515,7 @@ impl MarketRuntime {
                     price: *price,
                     size: *size,
                     book_trade: true,
+                    extra: Default::default(),
                 },
             },
         };

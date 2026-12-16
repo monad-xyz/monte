@@ -25,6 +25,12 @@ pub(crate) struct RpcViews {
     block: JsonValue,
 }
 
+impl RpcViews {
+    pub(crate) fn new(rpc: EvmRpcClient, block: JsonValue) -> Self {
+        Self { rpc, block }
+    }
+}
+
 impl ViewCall for RpcViews {
     async fn call(&self, to: String, data: Vec<u8>) -> Result<Vec<u8>, String> {
         self.rpc

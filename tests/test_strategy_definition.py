@@ -626,7 +626,7 @@ class StrategyDefinitionTests(unittest.TestCase):
     def test_strategy_pnl_mark_signal_map_adds_all_signal_closures(self) -> None:
         actor_valuation = Midpoint("OKX.MONUSDT")
         kuru_pnl = SpreadFilteredMidpointFitSignal("COINBASE.MONUSDC").get_signal()
-        perpl_pnl = Midpoint("PERPL.MONAUSDP")
+        crystal_pnl = Midpoint("CRYSTAL.MONUSDC")
         quoter = Quoter(
             valuation=actor_valuation,
             instrument="KURU1.MONUSDC",
@@ -643,7 +643,7 @@ class StrategyDefinitionTests(unittest.TestCase):
             actors=[quoter],
             pnl_mark_signal={
                 "KURU1.MONUSDC": kuru_pnl,
-                "PERPL.MONAUSDP": perpl_pnl,
+                "CRYSTAL.MONUSDC": crystal_pnl,
             },
             pnl_monitor_params={"drawdown_reduce": 500, "drawdown_shutdown": 1500},
         ).to_dict()
@@ -653,18 +653,18 @@ class StrategyDefinitionTests(unittest.TestCase):
             payload["pnl_mark_signal"],
             {
                 "KURU1.MONUSDC": kuru_pnl.id,
-                "PERPL.MONAUSDP": perpl_pnl.id,
+                "CRYSTAL.MONUSDC": crystal_pnl.id,
             },
         )
         self.assertTrue({signal.id for signal in kuru_pnl.closure()} <= signal_ids)
-        self.assertIn(perpl_pnl.id, signal_ids)
+        self.assertIn(crystal_pnl.id, signal_ids)
         self.assertEqual(
             payload["feeds"],
             [
                 {"instrument": "COINBASE.MONUSDC"},
+                {"instrument": "CRYSTAL.MONUSDC"},
                 {"instrument": "KURU1.MONUSDC"},
                 {"instrument": "OKX.MONUSDT"},
-                {"instrument": "PERPL.MONAUSDP"},
             ],
         )
 

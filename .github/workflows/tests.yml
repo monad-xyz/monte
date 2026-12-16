@@ -168,7 +168,7 @@ jobs:
           cargo build --workspace --locked \
             --bin signal_sampling \
             --bin strategy_simulation \
-            --bin perpl_recorder \
+            --bin candle_replay \
             --bin hellotrade_recorder
       - name: Python tests
         run: ~/.venv-ci/bin/python -m pytest -n auto --dist worksteal tests
@@ -176,5 +176,5 @@ jobs:
           PYTHONPATH: src
           MONTE_SIGNAL_SAMPLING_BINARY: ${{ github.workspace }}/target/debug/signal_sampling
           MONTE_STRATEGY_SIMULATION_BINARY: ${{ github.workspace }}/target/debug/strategy_simulation
-          MONTE_PERPL_RECORDER_BINARY: ${{ github.workspace }}/target/debug/perpl_recorder
+          MONTE_CANDLE_REPLAY_BINARY: ${{ github.workspace }}/target/debug/candle_replay
           MONTE_HELLOTRADE_RECORDER_BINARY: ${{ github.workspace }}/target/debug/hellotrade_recorder

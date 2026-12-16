@@ -50,7 +50,7 @@ enum LookaheadInstanceCondition {
     EventClock(EventClockInstance),
     Volume {
         instrument: InstrumentId,
-        remaining: f64,
+        threshold: f64,
     },
     Signal {
         clock_signal: SignalId,
@@ -190,7 +190,7 @@ impl LookaheadNode {
             LookaheadCondition::Volume { instrument, volume } => {
                 LookaheadInstanceCondition::Volume {
                     instrument: instrument.clone(),
-                    remaining: *volume,
+                    threshold: *volume,
                 }
             }
             LookaheadCondition::Signal {
@@ -199,9 +199,13 @@ impl LookaheadNode {
             } => {
                 let initial_clock = signal_number(engine, clock_signal)?;
                 let threshold = signal_number(engine, threshold_signal)?;
+                let target = initial_clock + threshold;
+                if target.is_nan() {
+                    return None;
+                }
                 LookaheadInstanceCondition::Signal {
                     clock_signal: clock_signal.clone(),
-                    target: initial_clock + threshold,
+                    target,
                 }
             }
         };
@@ -249,7 +253,7 @@ impl LookaheadInstance {
         match &self.condition {
             LookaheadInstanceCondition::Volume {
                 instrument,
-                remaining: _,
+                threshold: _,
             } => Some(instrument),
             _ => None,
         }
@@ -275,25 +279,17 @@ impl LookaheadInstance {
         }
     }
 
-    pub(crate) fn on_volume_trade(&mut self, quantity: f64) -> bool {
-        match &mut self.condition {
-            LookaheadInstanceCondition::Volume { remaining, .. } => {
-                *remaining -= quantity;
-                *remaining <= 0.0
-            }
-            _ => false,
+    pub(crate) fn volume_threshold(&self) -> Option<f64> {
+        match &self.condition {
+            LookaheadInstanceCondition::Volume { threshold, .. } => Some(*threshold),
+            _ => None,
         }
     }
 
-    pub(crate) fn on_end_of_packet(&mut self, engine: &MarketDataEngine) -> bool {
+    pub(crate) fn signal_target(&self) -> Option<f64> {
         match &self.condition {
-            LookaheadInstanceCondition::Signal {
-                clock_signal,
-                target,
-            } => signal_number(engine, clock_signal)
-                .map(|value| value >= *target)
-                .unwrap_or(false),
-            _ => false,
+            LookaheadInstanceCondition::Signal { target, .. } => Some(*target),
+            _ => None,
         }
     }
 
@@ -315,7 +311,7 @@ impl EventClockKind {
     }
 }
 
-fn signal_number(engine: &MarketDataEngine, signal_id: &SignalId) -> Option<f64> {
+pub(crate) fn signal_number(engine: &MarketDataEngine, signal_id: &SignalId) -> Option<f64> {
     engine
         .signal_snapshot(signal_id)
         .filter(|snapshot| snapshot.is_valid)

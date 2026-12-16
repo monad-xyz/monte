@@ -1790,15 +1790,15 @@ fn runtime_wakes_all_actors_after_fill_order_event() {
     ));
     runtime.add_actor(ActorSlot::new(
         Box::new(StaticIntentActor::new(
-            "Actor:perpl",
+            "Actor:crystal",
             vec![OrderIntent::Cancel {
-                actor_id: ActorId::from("Actor:perpl"),
-                instrument: InstrumentId::from("PERPL.MONAUSDP"),
+                actor_id: ActorId::from("Actor:crystal"),
+                instrument: InstrumentId::from("CRYSTAL.MONUSDC"),
                 side: Side::Sell,
             }],
         )),
         "Midpoint:fair",
-        "PERPL.MONAUSDP",
+        "CRYSTAL.MONUSDC",
         0.01,
     ));
     let fair_values = BTreeMap::from([(SignalId::from("Midpoint:fair"), fair_value(100.0, true))]);
@@ -1812,9 +1812,9 @@ fn runtime_wakes_all_actors_after_fill_order_event() {
             ),
         ),
         (
-            InstrumentId::from("PERPL.MONAUSDP"),
+            InstrumentId::from("CRYSTAL.MONUSDC"),
             BookEvent::new(
-                "PERPL.MONAUSDP",
+                "CRYSTAL.MONUSDC",
                 vec![BookLevel::new(99.0, 1000.0)],
                 vec![BookLevel::new(101.0, 1000.0)],
             ),
@@ -1851,8 +1851,8 @@ fn runtime_wakes_all_actors_after_fill_order_event() {
                 side: Side::Buy,
             },
             OrderIntent::Cancel {
-                actor_id: ActorId::from("Actor:perpl"),
-                instrument: InstrumentId::from("PERPL.MONAUSDP"),
+                actor_id: ActorId::from("Actor:crystal"),
+                instrument: InstrumentId::from("CRYSTAL.MONUSDC"),
                 side: Side::Sell,
             },
         ]
@@ -2552,15 +2552,15 @@ fn market_data_engine_trusts_no_side_of_a_batch_that_crosses_itself() {
 /// the same cycle, and its own side is left alone.
 #[test]
 fn market_data_engine_removes_orders_a_new_resting_order_crosses() {
-    let instrument = InstrumentId::from("PERPL.MONUSDP");
+    let instrument = InstrumentId::from("CRYSTAL.MONUSDC");
     let mut engine = engine_with_stale_orders(&instrument);
     engine.record_stale_order_removals();
 
     let (cycles, cycle_feeds) = on_packet_with_feeds(
         &mut engine,
-        MarketDataPacket::single(MarketDataUpdate::perpl_order_update(
+        MarketDataPacket::single(MarketDataUpdate::crystal_order_update(
             instrument.clone(),
-            monte_engine::PerplSourceEventType::OrderPlaced,
+            monte_engine::CrystalSourceEventType::OrderPlaced,
             monte_feed::OrderBookUpdate::new(
                 BookUpdate::new(2, Side::Buy, 0.0213, 0.0, 5.0),
                 "b3",
@@ -2633,18 +2633,18 @@ fn market_data_engine_removes_orders_a_fill_crosses_in_the_fill_book_cycle() {
     assert!(engine.take_stale_order_removals().is_empty());
 }
 
-/// A Perpl fill can print below the bid it fills. The fill proves the book at
+/// A fill can print below the bid it fills. The fill proves the book at
 /// the maker's resting price, so the maker's own order stays; only a bid above
 /// that price is stale.
 #[test]
 fn market_data_engine_judges_a_fill_by_its_makers_resting_price() {
-    let instrument = InstrumentId::from("PERPL.MONAUSDP");
+    let instrument = InstrumentId::from("CRYSTAL.MONUSDC");
     let mut engine = engine_with_stale_orders(&instrument);
 
     engine.on_packet(MarketDataPacket::single(
-        MarketDataUpdate::perpl_maker_order_filled(
+        MarketDataUpdate::crystal_maker_order_filled(
             instrument.clone(),
-            monte_engine::PerplMakerOrderFilledUpdate {
+            monte_engine::CrystalTradeOrderUpdate {
                 order_book_update: monte_feed::OrderBookUpdate::new(
                     BookUpdate::new(2, Side::Buy, 0.0212, 7.0, 6.0),
                     "b2",
@@ -2652,14 +2652,18 @@ fn market_data_engine_judges_a_fill_by_its_makers_resting_price() {
                 ),
                 trade_update: TradeUpdate::new(2, Side::Sell, 0.0210, 1.0),
                 order_id: 2,
-                account_id: 25,
+                maker: String::new(),
                 maker_side: Side::Buy,
                 taker_side: Side::Sell,
-                price_raw: "21000".to_owned(),
+                price_raw: 21000,
                 price: 0.0210,
-                filled_lot_raw: "1".to_owned(),
-                filled_lot: 1.0,
-                remaining_lot: Some(6.0),
+                filled_size_raw: 1,
+                filled_size: 1.0,
+                remaining_size_raw: 6,
+                remaining_size: 6.0,
+                notional: 0.0210,
+                received_size_raw: None,
+                fee_quote: None,
             },
         ),
     ));
@@ -2708,7 +2712,7 @@ fn starting_position_config(actors: &[String]) -> StrategyConfig {
         r#"{{
           "actors": [{}],
           "signals": [{{"id": "Midpoint:fair", "type": "Midpoint", "instrument": "KURU1.MONUSDC"}}],
-          "feeds": [{{"instrument": "KURU1.MONUSDC"}}, {{"instrument": "PERPL.MONAUSDP"}}],
+          "feeds": [{{"instrument": "KURU1.MONUSDC"}}, {{"instrument": "CRYSTAL.MONUSDC"}}],
           "pnl_monitor_params": {{"drawdown_reduce": 500, "drawdown_shutdown": 1500}}
         }}"#,
         actors.join(",")
@@ -2720,7 +2724,7 @@ fn starting_position_config(actors: &[String]) -> StrategyConfig {
 fn the_runtime_starts_at_the_positions_its_build_options_give() {
     let config = starting_position_config(&[
         quoter_config_json("Quoter:kuru", "KURU1.MONUSDC"),
-        quoter_config_json("Quoter:perpl", "PERPL.MONAUSDP"),
+        quoter_config_json("Quoter:crystal", "CRYSTAL.MONUSDC"),
     ]);
     let options = RuntimeBuildOptions::new(0.01).with_starting_position("KURU1.MONUSDC", -500.0);
 
@@ -2735,7 +2739,7 @@ fn the_runtime_starts_at_the_positions_its_build_options_give() {
         runtime.positions_by_instrument()
     );
     assert_eq!(
-        runtime.position_for_instrument(&InstrumentId::from("PERPL.MONAUSDP")),
+        runtime.position_for_instrument(&InstrumentId::from("CRYSTAL.MONUSDC")),
         0.0
     );
 }
@@ -3246,10 +3250,10 @@ fn multi_instrument_quoters_use_linear_projector_for_global_skew() {
               "global_position_projector_output_index": 0
             },
             {
-              "id": "Quoter:perpl",
+              "id": "Quoter:crystal",
               "type": "Quoter",
               "valuation": "Midpoint:coinbase_mon",
-              "instrument": "PERPL.MONAUSDP",
+              "instrument": "CRYSTAL.MONUSDC",
               "post_only": true,
               "quantity": 1000,
               "iterations_widen": 50,
@@ -3270,7 +3274,7 @@ fn multi_instrument_quoters_use_linear_projector_for_global_skew() {
             {
               "id": "LinearProjector:mon_venues",
               "type": "LinearProjector",
-              "instruments": ["KURU1.MONUSDC", "PERPL.MONAUSDP"],
+              "instruments": ["KURU1.MONUSDC", "CRYSTAL.MONUSDC"],
               "weights": [1, 1]
             }
           ],
@@ -3286,7 +3290,7 @@ fn multi_instrument_quoters_use_linear_projector_for_global_skew() {
               "instrument": "KURU1.MONUSDC"
             },
             {
-              "instrument": "PERPL.MONAUSDP"
+              "instrument": "CRYSTAL.MONUSDC"
             },
             {
               "instrument": "COINBASE.MONUSDC"
@@ -3317,9 +3321,9 @@ fn multi_instrument_quoters_use_linear_projector_for_global_skew() {
             ),
         ),
         (
-            InstrumentId::from("PERPL.MONAUSDP"),
+            InstrumentId::from("CRYSTAL.MONUSDC"),
             BookEvent::new(
-                "PERPL.MONAUSDP",
+                "CRYSTAL.MONUSDC",
                 vec![BookLevel::new(99.0, 1000.0)],
                 vec![BookLevel::new(101.0, 1000.0)],
             ),
@@ -3345,16 +3349,16 @@ fn multi_instrument_quoters_use_linear_projector_for_global_skew() {
     );
     assert_submit_intent(
         &initial_intents[2],
-        "Quoter:perpl",
-        "PERPL.MONAUSDP",
+        "Quoter:crystal",
+        "CRYSTAL.MONUSDC",
         Side::Buy,
         99.95,
         1000.0,
     );
     assert_submit_intent(
         &initial_intents[3],
-        "Quoter:perpl",
-        "PERPL.MONAUSDP",
+        "Quoter:crystal",
+        "CRYSTAL.MONUSDC",
         Side::Sell,
         100.05,
         1000.0,
@@ -3371,7 +3375,7 @@ fn multi_instrument_quoters_use_linear_projector_for_global_skew() {
         1000.0
     );
     assert_eq!(
-        runtime.position_for_instrument(&InstrumentId::from("PERPL.MONAUSDP")),
+        runtime.position_for_instrument(&InstrumentId::from("CRYSTAL.MONUSDC")),
         0.0
     );
     assert_submit_intent(
@@ -3392,16 +3396,16 @@ fn multi_instrument_quoters_use_linear_projector_for_global_skew() {
     );
     assert_submit_intent(
         &skewed_intents[2],
-        "Quoter:perpl",
-        "PERPL.MONAUSDP",
+        "Quoter:crystal",
+        "CRYSTAL.MONUSDC",
         Side::Buy,
         99.94,
         1000.0,
     );
     assert_submit_intent(
         &skewed_intents[3],
-        "Quoter:perpl",
-        "PERPL.MONAUSDP",
+        "Quoter:crystal",
+        "CRYSTAL.MONUSDC",
         Side::Sell,
         100.05,
         1000.0,
@@ -3499,10 +3503,10 @@ fn engine_accepts_instrument_pnl_mark_signal_map() {
               "prop_maintain": 0.3
             },
             {
-              "id": "Quoter:perpl",
+              "id": "Quoter:crystal",
               "type": "Quoter",
-              "valuation": "Midpoint:perpl",
-              "instrument": "PERPL.MONAUSDP",
+              "valuation": "Midpoint:crystal",
+              "instrument": "CRYSTAL.MONUSDC",
               "post_only": true,
               "quantity": 1000,
               "iterations_widen": 50,
@@ -3520,9 +3524,9 @@ fn engine_accepts_instrument_pnl_mark_signal_map() {
               "instrument": "KURU1.MONUSDC"
             },
             {
-              "id": "Midpoint:perpl",
+              "id": "Midpoint:crystal",
               "type": "Midpoint",
-              "instrument": "PERPL.MONAUSDP"
+              "instrument": "CRYSTAL.MONUSDC"
             }
           ],
           "feeds": [
@@ -3530,12 +3534,12 @@ fn engine_accepts_instrument_pnl_mark_signal_map() {
               "instrument": "KURU1.MONUSDC"
             },
             {
-              "instrument": "PERPL.MONAUSDP"
+              "instrument": "CRYSTAL.MONUSDC"
             }
           ],
           "pnl_mark_signal": {
             "KURU1.MONUSDC": "Midpoint:kuru",
-            "PERPL.MONAUSDP": "Midpoint:perpl"
+            "CRYSTAL.MONUSDC": "Midpoint:crystal"
           },
           "pnl_monitor_params": {
             "drawdown_reduce": 500,
@@ -3562,8 +3566,8 @@ fn engine_accepts_instrument_pnl_mark_signal_map() {
                 SignalId::from("Midpoint:kuru"),
             ),
             (
-                InstrumentId::from("PERPL.MONAUSDP"),
-                SignalId::from("Midpoint:perpl"),
+                InstrumentId::from("CRYSTAL.MONUSDC"),
+                SignalId::from("Midpoint:crystal"),
             ),
         ])
     );
@@ -4478,7 +4482,7 @@ fn engine_action_records_carry_only_the_actors_instrument_position() {
         Fill::new(Side::Sell, 100.0, 1000.0, 0.0),
     );
     engine.strategy.apply_fill(
-        &InstrumentId::from("PERPL.MONAUSDP"),
+        &InstrumentId::from("CRYSTAL.MONUSDC"),
         Fill::new(Side::Buy, 100.0, 2000.0, 0.0),
     );
 
@@ -4498,7 +4502,7 @@ fn engine_action_records_carry_only_the_actors_instrument_position() {
     assert_eq!(
         engine
             .strategy
-            .position_for_instrument(&InstrumentId::from("PERPL.MONAUSDP")),
+            .position_for_instrument(&InstrumentId::from("CRYSTAL.MONUSDC")),
         2000.0
     );
     assert!(!quote_cycle.action_records.is_empty());
@@ -6321,10 +6325,10 @@ fn pnl_mark_values_from_rejects_non_finite_marks() {
               "prop_maintain": 0.3
             },
             {
-              "id": "Quoter:perpl",
+              "id": "Quoter:crystal",
               "type": "Quoter",
-              "valuation": "Midpoint:perpl",
-              "instrument": "PERPL.MONAUSDP",
+              "valuation": "Midpoint:crystal",
+              "instrument": "CRYSTAL.MONUSDC",
               "post_only": true,
               "quantity": 1000,
               "iterations_widen": 50,
@@ -6342,9 +6346,9 @@ fn pnl_mark_values_from_rejects_non_finite_marks() {
               "instrument": "KURU1.MONUSDC"
             },
             {
-              "id": "Midpoint:perpl",
+              "id": "Midpoint:crystal",
               "type": "Midpoint",
-              "instrument": "PERPL.MONAUSDP"
+              "instrument": "CRYSTAL.MONUSDC"
             }
           ],
           "feeds": [
@@ -6352,7 +6356,7 @@ fn pnl_mark_values_from_rejects_non_finite_marks() {
               "instrument": "KURU1.MONUSDC"
             },
             {
-              "instrument": "PERPL.MONAUSDP"
+              "instrument": "CRYSTAL.MONUSDC"
             }
           ],
           "pnl_monitor_params": {
@@ -6374,20 +6378,20 @@ fn pnl_mark_values_from_rejects_non_finite_marks() {
 
     let valid_marks = BTreeMap::from([
         (SignalId::from("Midpoint:kuru"), fair_value(100.0, true)),
-        (SignalId::from("Midpoint:perpl"), fair_value(200.0, true)),
+        (SignalId::from("Midpoint:crystal"), fair_value(200.0, true)),
     ]);
     assert_eq!(
         engine.pnl_mark_values_from(&valid_marks),
         Some(BTreeMap::from([
             (InstrumentId::from("KURU1.MONUSDC"), 100.0),
-            (InstrumentId::from("PERPL.MONAUSDP"), 200.0),
+            (InstrumentId::from("CRYSTAL.MONUSDC"), 200.0),
         ]))
     );
 
     for bad_value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let one_bad = BTreeMap::from([
             (SignalId::from("Midpoint:kuru"), fair_value(bad_value, true)),
-            (SignalId::from("Midpoint:perpl"), fair_value(200.0, true)),
+            (SignalId::from("Midpoint:crystal"), fair_value(200.0, true)),
         ]);
         assert!(
             engine.pnl_mark_values_from(&one_bad).is_none(),
@@ -6603,14 +6607,14 @@ fn runtime_reevaluates_only_rejected_actor_on_cancel_rejected_when_stopped() {
     ));
     runtime.add_actor(ActorSlot::new(
         Box::new(StaticIntentActor::new(
-            "Actor:perpl",
+            "Actor:crystal",
             vec![OrderIntent::CancelAllForActor {
-                actor_id: ActorId::from("Actor:perpl"),
-                instrument: InstrumentId::from("PERPL.MONAUSDP"),
+                actor_id: ActorId::from("Actor:crystal"),
+                instrument: InstrumentId::from("CRYSTAL.MONUSDC"),
             }],
         )),
         "Midpoint:fair",
-        "PERPL.MONAUSDP",
+        "CRYSTAL.MONUSDC",
         0.01,
     ));
     let fair_values = BTreeMap::from([(SignalId::from("Midpoint:fair"), fair_value(100.0, true))]);
@@ -6624,9 +6628,9 @@ fn runtime_reevaluates_only_rejected_actor_on_cancel_rejected_when_stopped() {
             ),
         ),
         (
-            InstrumentId::from("PERPL.MONAUSDP"),
+            InstrumentId::from("CRYSTAL.MONUSDC"),
             BookEvent::new(
-                "PERPL.MONAUSDP",
+                "CRYSTAL.MONUSDC",
                 vec![BookLevel::new(99.0, 1000.0)],
                 vec![BookLevel::new(101.0, 1000.0)],
             ),

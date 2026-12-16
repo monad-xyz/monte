@@ -1,17 +1,21 @@
 # OKX Market Data
 
-Live-only incremental level-book and trade feed for OKX spot and perpetual swaps.
+Live-only incremental level-book and trade feed for OKX spot and perpetual futures (which OKX calls "perpetual swaps").
 
 | | |
 | --- | --- |
 | **Products & IDs** | Spot (`OKX.MONUSDT`) and perpetual swaps (`OKX.MONUSDTP`, `OKX.XAUUSDTP`) |
-| **Book** | Incremental diffs (`books`, 400 levels/side on subscribe, ~100 ms updates) with 10 ms `bbo-tbt` arbitrated over the touch; optional VIP 10 ms `books50-l2-tbt` / `books-l2-tbt` via WS login; capped at `max_book_depth_bps` (200 bps default) |
+| **Book** | Incremental diffs (`books`, 400 levels/side on subscribe, ~100 ms updates) with 10 ms `bbo-tbt` (tick-by-tick BBO) arbitrated over the touch; optional VIP 10 ms `books50-l2-tbt` / `books-l2-tbt` via WS login; capped at `max_book_depth_bps` (200 bps default) |
 | **Trades vs. book** | **Trades lead** — the Engine applies each trade to the book on arrival |
+| **Per-event updates** | **No** for book (`bbo-tbt` batches top-of-book every 10 ms, `books` batches 400-level diffs every ~100 ms, and VIP `*-l2-tbt` batches every 10 ms); **Yes** for trades (`trades` emits one row per fill, with optional `count` when OKX aggregates fills). |
+| **Same-event correlation** | **Partial (book vs. book only)** — `bbo-tbt` and `books` share `seqId` in `sourceSequence` (`prevSeqId` and channel are not archived, and `seqId` marks a 10/100 ms batch-end state); **No** for trade vs. trade or trade vs. book (`sourceSequence = null` on trades, with no order/match ID). |
+| **Venue time ⇒ distinct event** | **No** — 10 ms `bbo-tbt` and ~100 ms `books` updates carry one `ts` per batch, so a fill's trade `ts`, `bbo-tbt` `ts`, and `books` `ts` routinely differ. |
 | **Clock** | Replay on `receivedTimestampNs`; venue event time preserved in `timestampNs` (`supports_venue_time`: **yes**) |
 | **Seeding & backfill** | Seeds from `LEVEL_UPDATES_TO_SEED` level updates (no periodic images); **live-only** (no backfill) |
 | **Simulation & trading** | `Levels` queue model (0 book lead) · [OKX Order Entry](../order-entry/okx.md) |
 | **Units** | Spot in base units; **swaps in contracts** scaled via `instrument-metadata.json` |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
+| **Tardis support** | [Yes](tardis.md) |
 
 ::: warning Watch out
 - **Swap sizes are contracts:** replay and live scale `OKX.*P` sizes exclusively via `instrument-metadata.json`. The recorder refuses any swap whose contract value is missing from or differs from `instrument-metadata.json` — add or fix the entry first.
@@ -24,16 +28,17 @@ Live-only incremental level-book and trade feed for OKX spot and perpetual swaps
 
 ### Instruments
 
-- **Native ID:** `{"inst_id": "MON-USDT"}` for spot or `{"inst_id": "MON-USDT-SWAP"}` for a perpetual swap. The kind comes from the ID (`-SWAP` is a perpetual swap).
+- **Native ID:** `{"inst_id": "MON-USDT"}` for spot or `{"inst_id": "MON-USDT-SWAP"}` for a perpetual swap. The kind comes from the ID (`-SWAP` is OKX's name for a perpetual).
 - **Instrument ID:** base and quote, plus `P` for a swap, where a swap's base is the currency its contract is valued in (`XAU-USDT-SWAP` → `OKX.XAUUSDTP`), defined in `crates/venues/src/okx.rs` with no exceptions.
-- **Validation:** at startup and whenever the recorded-instruments file changes, the recorder looks each instrument up on `/api/v5/public/instruments` (`OKX_REST_URL`) and refuses unlisted instruments, inverse swaps, or IDs that do not spell their base and quote.
-- **Units:** spot sizes are in base units and need no metadata entry. Swap sizes are contracts: replay and live consumers scale them by the instrument's `instrument-metadata.json` multiplier, and by nothing else. The recorder refuses a swap whose contract value has no entry there or differs from it.
+- **Validation:** at startup and whenever the recorded-instruments file changes, the recorder looks each instrument up on `/api/v5/public/instruments` (`OKX_REST_URL`) and refuses unlisted instruments, inverse swaps (base-settled / coin-margined swaps rather than quote-settled USDT/USDC swaps), or IDs that do not spell their base and quote.
+- **Units:** spot sizes are in base units and need no metadata entry. Swap sizes are contracts: replay and live consumers scale them by the instrument's `instrument-metadata.json` multiplier (e.g. on `OKX.BTCUSDTP`, `5 contracts × 0.01 = 0.05 BTC`), and by nothing else. The recorder refuses a swap whose contract value has no entry there or differs from it.
 - **Market definitions:** each segment header carries instrument, instrument ID, kind, base, quote, tick and lot size, and a swap's contract value under `market_definition`. Older segments name their market through their market directory's sidecar; see [Market Definitions](../../architecture/market-definitions.md).
 
 ### Book
 
 - **Venue channels:** `books`, `bbo-tbt`, and `trades` on `wss://ws.okx.com/ws/v5/public`.
-- **Incremental diffs + 10 ms BBO arbitration (`books` + `bbo-tbt`):** `books` sends one venue snapshot of 400 levels per side on subscribe, then level changes about every 100 ms (~10 book messages/s on ETH swap and 3 on MON swap on 2026-10-24). By default (`OKX_BOOK_CHANNEL=books`), the recorder also subscribes to public `bbo-tbt` (10 ms, 1-level touch in the same `seqId` space) and arbitrates fresher `bbo-tbt` updates onto the merged book between `books` updates, reconciling every touched level back to `books` with zero drift whenever `books` catches up (`seqId >= last_bbo_seq`). On a `books` `prevSeqId` gap, it emits an empty book snapshot unseed marker and resubscribes `books` for a fresh venue snapshot (exiting after 3 consecutive gaps so systemd forces a clean reconnect).
+- **Fast/deep WebSocket split:** in default `books` mode, fast channels (`bbo-tbt` and `trades`) run on a dedicated WebSocket connection separate from the 400-level `books` channel, and the event loop polls the fast socket ahead of the deep socket with bounded fairness. This prevents 400-level venue snapshots and gap-resubscribe bursts from causing TCP head-of-line blocking on 10 ms touch and trade updates. Non-default channels (`books5`, standalone `bbo-tbt`, `books50-l2-tbt`, `books-l2-tbt`) use a single connection.
+- **Incremental diffs + 10 ms BBO arbitration (`books` + `bbo-tbt`):** `books` sends one venue snapshot of 400 levels per side on subscribe, then level changes about every 100 ms (~10 book messages/s on ETH swap and 3 on MON swap on 2026-10-24). By default (`OKX_BOOK_CHANNEL=books`), the recorder also subscribes to public `bbo-tbt` (10 ms tick-by-tick, 1-level touch in the same `seqId` space) and arbitrates fresher `bbo-tbt` updates onto the merged book between `books` updates, reconciling every touched level back to `books` with zero drift whenever `books` catches up (`seqId >= last_bbo_seq`). On a `books` `prevSeqId` gap, it emits an empty book snapshot unseed marker and resubscribes `books` on the deep connection for a fresh venue snapshot (exiting after 3 consecutive gaps so systemd forces a clean reconnect).
 - **VIP 10 ms depth channels (`books50-l2-tbt`, `books-l2-tbt`):** setting `OKX_BOOK_CHANNEL` to `books50-l2-tbt` (VIP4+, 50 levels) or `books-l2-tbt` (VIP5+, 400 levels) authenticates the WebSocket with `op: "login"` using `OKX_API_KEY`, `OKX_API_SECRET`, and `OKX_API_PASSPHRASE` before subscribing, skips `bbo-tbt` arbitration because the depth stream already runs at 10 ms, and validates `prevSeqId` continuity with the same empty book snapshot unseed + resubscribe recovery on gaps.
 - **Engine depth cap:** replay and live strategies retain only levels within `max_book_depth_bps` of the midpoint (200 bps default), so MON books are much shallower than OKX sends; see [How Much Book The Engine Keeps](../../concepts/market-data.md#how-much-book-the-engine-keeps).
 - **Observed archive book reach** (from the venue snapshot of the recorder's last subscribe, 2026-10-24):
@@ -53,12 +58,12 @@ Live-only incremental level-book and trade feed for OKX spot and perpetual swaps
 ### Clock and latency
 
 - **Replay clock:** `receivedTimestampNs` (recorder's clock when the message arrived). Live runs on the strategy's receive time; see [Which Clock A Packet Runs On](../../concepts/market-data.md#which-clock-a-packet-runs-on).
-- **Venue timestamps:** the venue's event time is preserved as `timestampNs`. `supports_venue_time` is `true` for both spot and perpetual swaps.
+- **Venue timestamps:** the venue's event time is preserved as `timestampNs`. `supports_venue_time` is `true` for both spot and perpetual swaps; see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
 
 ## Gaps and Validity
 
 - **Seeding:** with no image after the subscribe snapshot, replay and live both build the book from level updates and mark the feed valid after `LEVEL_UPDATES_TO_SEED` updates. On the fixture feeds that takes under a second; a quiet market takes longer and arrives with less depth. See [How each venue seeds](../../architecture/market-data-feeds.md#how-each-venue-seeds).
-- **Disconnects & backfill:** OKX is live-only with no backfill (see [Data Backfill](../../operations/data-backfill/README.md)). The recorder exits when the connection ends, systemd restarts it, and the restart resubscribes for a new venue snapshot.
+- **Disconnects & backfill:** OKX is live-only with no backfill (see [Data Backfill](../../operations/data-backfill/README.md)). The recorder exits when either connection ends, systemd restarts it, and the restart resubscribes for a new venue snapshot.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
 
 ### Recording history

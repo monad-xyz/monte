@@ -26,6 +26,9 @@ Key rules:
 - **Select on out-of-sample simulation as well as fit quality,** against
   simple baselines such as the current midpoint.
 
+Trading concepts: [Trading & Market-Making Primer](../trading-primer.md).
+Evaluation standards:
+[Signal Research Best Practices](signal-research-best-practices.md).
 Producing the sample table: [Signal Sampling](signal-sampling.md). Choosing
 Signals: [Signal Library](../signals/README.md). Using the valuation:
 [Build A Strategy](build-a-strategy.md).
@@ -77,19 +80,23 @@ that as signal validity rather than cleaning it away in pandas.
 
 Use `monte.fit_signals` when a standard recipe exists. A `FitSignal`
 wraps a concrete signal graph plus fitting metadata, most importantly whether
-the feature is price-centered; price-centered features can be converted to
-deltas against the fit instrument midpoint before regression.
+the feature is price-centered; price-centered features are converted to
+deltas (or bps offsets) against the fit instrument's midpoint before
+regression. Raw asset prices are non-stationary and ~0.999 correlated across
+venues — regressing on them directly yields spurious R² — whereas midpoint
+deltas are stationary and isolate the genuine cross-venue or depth dislocation
+that predicts short-horizon moves.
 
 | Recipe | Feature |
 | --- | --- |
-| `SpreadFilteredMidpointFitSignal` | Midpoint, invalid when the relative spread is wider than a threshold. |
-| `PriceForNotionalFitSignal` | Size-aware book price for a quote notional. |
-| `PriceForSizeFitSignal` | Size-aware book price for a base quantity. |
+| `SpreadFilteredMidpointFitSignal` | Midpoint, invalid when the relative spread is wider than a threshold (avoids fitting or trading on noisy midpoints when the book is wide or thin). |
+| `PriceForNotionalFitSignal` | Size-aware book price for a fixed quote notional (stays comparable in dollar depth across price moves and assets). |
+| `PriceForSizeFitSignal` | Size-aware book price for a fixed base quantity (matches fixed base order sizes). |
 | `PriceForRestingQuantityFitSignal` | Price implied by resting quantity across the top book levels, with a required maximum depth in bps. |
-| `StaticRatioRelativePriceFitSignal` | Reference price adjusted by a fixed traded/reference ratio. |
-| `AutoRatioRelativePriceFitSignal` | Reference price adjusted by an observed ratio. |
-| `EventWeightedEMATradePriceFitSignal` | Trade-price EMA clocked by trades. |
-| `VolumeClockedEMATradePriceFitSignal` | Trade-price EMA whose decay advances with observed volume. |
+| `StaticRatioRelativePriceFitSignal` | Reference price adjusted by a fixed traded/reference ratio (removes persistent cross-venue basis or quote-currency offsets such as USD vs. USDC). |
+| `AutoRatioRelativePriceFitSignal` | Reference price adjusted by an observed ratio (tracks slowly drifting cross-venue basis automatically). |
+| `EventWeightedEMATradePriceFitSignal` | Trade-price EMA clocked by trades (adapts faster during activity bursts without decaying away during quiet periods). |
+| `VolumeClockedEMATradePriceFitSignal` | Trade-price EMA whose decay advances with observed volume (weights large trades more heavily and pauses decay when trading is quiet). |
 | `MicropriceFitSignal` | `Microprice`: midpoint weighted toward the best-level side with less resting quantity. Excludes our own orders unless `exclude_own_orders=False`, since the recorded books a fit samples never show them. |
 | `TopOfBookImbalanceFitSignal` | Best-level bid/ask quantity imbalance in `[-1, 1]`. Zero-centered. |
 | `TradeFlowImbalanceFitSignal` | Quantity-weighted net trade side over recent volume, in `[-1, 1]`. Zero-centered. |
@@ -164,6 +171,12 @@ target_bps = 10000 * (future_fit_midpoint - current_fit_midpoint)
              / current_fit_midpoint
 ```
 
+Avoid subtracting current `Microprice(t)` from future `Microprice(t + h)` when
+evaluating book or BBO flow features — `Microprice(t)` shifts immediately on
+top-of-book size changes, introducing mechanical mean-reversion; measure
+forward `Microprice(t + h)` against current `Midpoint(t)` instead (see
+[Signal Research Best Practices](signal-research-best-practices.md#5-choose-an-uncontaminated-target-baseline)).
+
 Keep the live signal graph causal: lookaheads are fitting labels and must never
 appear in the valuation an actor uses.
 
@@ -184,6 +197,10 @@ fair value.
 
 ## Fit And Select
 
+- Use **strict chronological train/test splits with an embargo gap** at least
+  as long as your longest lookahead horizon — never random-shuffle rows, or
+  overlapping lookaheads leak future returns across splits (see
+  [Signal Research Best Practices](signal-research-best-practices.md#3-use-strict-chronological-traintest-splits-with-an-embargo)).
 - Linear regression is a good baseline (and converts directly to
   `LinearCombination`), though you may also want to try other models such as
   Lasso, Ridge, decision trees, or nonlinear/regime-switching rules depending on
@@ -238,13 +255,18 @@ valuation in simulation or live trading.
 2. Run out-of-sample strategy simulations, asking for the CSVs you will read.
 3. Inspect `actions.csv`, `responses.csv`, `fills.csv`, `states.csv`, and
    `summary.json` (also `SimulationResult.summary`).
-4. Compare PnL, closed USD, ending inventory, fill counts, and max position.
+4. Compare PnL, closed USD (realized cash flow in quote currency from fills,
+   before marking open inventory), ending inventory, fill counts, and max
+   position.
 5. Open interesting fills in Signal Viewer and confirm the valuation looked
    sensible at the packet that caused the action.
 
 If the valuation is often invalid, confirm that the pause/resume behavior of
-the strategy's PnL mark signal and the actor valuation is intentional. The
-default PnL mark resume delay is in [Strategies](../concepts/strategies/README.md).
+the strategy's `pnl_mark_signal` (used to mark open inventory for PnL and
+drawdown checks; invalidity pauses the whole strategy) and each Actor's
+`valuation` (used to price its orders; invalidity pulls only that Actor's
+resting orders) is intentional. The default PnL mark resume delay is in
+[Strategies](../concepts/strategies/README.md).
 
 ## Checklist
 
@@ -252,6 +274,8 @@ Before treating a fit as usable:
 
 - the signal sampling spec can be regenerated from code.
 - output signals are the same signals the strategy uses.
+- train/test splits are strictly chronological with an embargo gap ≥ the
+  longest lookahead horizon (no random shuffling).
 - feature invalidity is understood and documented.
 - valuation outliers and invalid-time percentage have been reviewed.
 - the selected target horizon has enough fulfilled lookaheads.
@@ -261,8 +285,10 @@ Before treating a fit as usable:
 
 ## Related Docs
 
+- [Trading & Market-Making Primer](../trading-primer.md)
+- [Signal Research Best Practices](signal-research-best-practices.md)
 - [Quant Workflow](../quant-workflow.md)
-- [SignalSampling](signal-sampling.md)
+- [Signal Sampling](signal-sampling.md)
 - [Signal Library](../signals/README.md) and [Fit Signals](../signals/fit-signals.md)
 - [Build A Strategy](build-a-strategy.md)
 - [Config Schema](../reference/config-schema.md)

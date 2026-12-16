@@ -14,6 +14,10 @@ use std::collections::BTreeMap;
 /// their recent recordings show a steady delay that grows in bursts.
 ///
 /// Not the others:
+/// - **ATLAS:** stamps frames with its own time, not yet checked against
+///   multi-hour recordings.
+/// - **Based:** deferred until multi-hour live recordings with sufficient trade
+///   volume characterize trade-vs-book clock ordering and delivery stability.
 /// - **Binance spot:** its 20-level partial book carries no venue time.
 /// - **CDC:** deferred until multi-hour recordings characterize clock stability.
 /// - **Coinbase:** its book's venue time is a steady delay before receipt,
@@ -41,22 +45,33 @@ use std::collections::BTreeMap;
 /// - **Pyth Pro:** a price feed, not a venue to trade on; its venue time is
 ///   when publishers last moved the price, which lags its tick time by the
 ///   whole carry-forward while a market is closed.
+/// - **QFEX:** `level2` snapshots are pulsed every 500 ms with ~45 ms higher
+///   publish latency than real-time `trade` prints, so trades can arrive before
+///   an L2 snapshot carrying an earlier venue timestamp; deferred until
+///   multi-hour recordings characterize clock stability.
 /// - **Travix:** `v1_orderbook` snapshots and deltas carry no venue timestamp
 ///   (only `v1_trades` carries a `timestamp`), so receive time is the only
 ///   common clock across book and trades.
 ///
+/// - **Hyperliquid HIP-4 outcomes:** `bbo` is disabled (it omits complemented
+///   dual-side liquidity), so book updates arrive only on ~540 ms `l2` images
+///   while `trades` arrive per block; deferred until multi-hour trade
+///   recordings characterize clock ordering.
+///
 /// See "Venue Time" in `docs/concepts/execution-and-simulator-semantics.md`.
 pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
     match SourceExchange::from_instrument(instrument) {
-        SourceExchange::Hyperliquid
-        | SourceExchange::Bitget
-        | SourceExchange::Bybit
-        | SourceExchange::Okx => true,
+        SourceExchange::Hyperliquid => !instrument.as_str().starts_with("HYPERLIQUID.OUTCOME."),
+        SourceExchange::Bitget | SourceExchange::Bybit | SourceExchange::Okx => true,
         SourceExchange::Binance => instrument
             .as_str()
             .split_once('.')
             .is_some_and(|(_, symbol)| is_perp_symbol(symbol)),
+        // ATLAS / Based stamp frames with their own time, not yet checked
+        // against recorded fills.
         SourceExchange::AftermathPerps
+        | SourceExchange::Atlas
+        | SourceExchange::Based
         | SourceExchange::Cdc
         | SourceExchange::Coinbase
         | SourceExchange::Extended
@@ -66,11 +81,12 @@ pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
         | SourceExchange::Lighter
         | SourceExchange::Kuru
         | SourceExchange::Kuru2
-        | SourceExchange::Perpl
         | SourceExchange::Polymarket
+        | SourceExchange::Qfex
         | SourceExchange::Crystal
         | SourceExchange::Univ3
         | SourceExchange::Univ4
+        | SourceExchange::Slipstream
         | SourceExchange::HelloTrade
         | SourceExchange::Travix
         | SourceExchange::Upbit
@@ -160,6 +176,7 @@ mod tests {
             assert!(supported(instrument), "{instrument}");
         }
         for instrument in [
+            "HYPERLIQUID.OUTCOME.53892_YES",
             "BINANCE.BTCUSDT",
             // Spot, though its symbol ends in `P`.
             "BINANCE.BTCGBP",
@@ -175,11 +192,11 @@ mod tests {
             "TRAVIX.BTCUSDCP",
             "HELLOTRADE.BTCUSDCP",
             "AFPERPS.BTCUSDCP",
-            "PERPL.MONAUSDP",
             "POLYMARKET.FED-JAN-2027_YES_01234567",
             "KURU2.MONUSDC",
             "CRYSTAL.MONUSDC",
             "UNIV4.ETHUSDC",
+            "SLIPSTREAM.99901.HYPEUSDC_100",
         ] {
             assert!(!supported(instrument), "{instrument}");
         }

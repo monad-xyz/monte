@@ -103,6 +103,8 @@ pub(crate) async fn read_pool(
         tick: slot0.tick,
         liquidity,
         protocol_fee: slot0.protocol_fee,
+        dynamic_fee_pips: None,
+        unstaked_fee_pips: None,
         net,
     })
 }

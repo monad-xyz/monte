@@ -44,13 +44,26 @@ impl QueueModel {
             SourceExchange::AftermathPerps
             | SourceExchange::Kuru
             | SourceExchange::Kuru2
-            | SourceExchange::Perpl
             | SourceExchange::Crystal => Some(Self::OrderByOrder),
             // Binance recordings from its 20-level partial stream are images;
             // its diff-depth recordings send changes, and `apply_changes`
             // reads the feed as one once the first arrives.
             SourceExchange::HelloTrade | SourceExchange::Binance => levels(true, 0),
-            SourceExchange::Hyperliquid => levels(true, HYPERLIQUID_BOOK_LEAD_NS),
+            // Measured 2026-12-12 on live wss://mds.qfex.com: `level2` sends a
+            // 20-level full book image every 500 ms while `trade` prints in
+            // real time (167-497 ms before the next L2 image that reflects it),
+            // so `images: true` and `book_lead_ns: 0`.
+            SourceExchange::Qfex => levels(true, 0),
+            SourceExchange::Hyperliquid => {
+                if instrument.as_str().starts_with("HYPERLIQUID.OUTCOME.") {
+                    // HIP-4 outcomes record l2 (~540 ms images) + per-block
+                    // trades without `bbo`, so trades are not led by a per-block
+                    // book update.
+                    levels(true, 0)
+                } else {
+                    levels(true, HYPERLIQUID_BOOK_LEAD_NS)
+                }
+            }
             // Measured 2026-12-11 on live BTC-USD (7-min recording, 9 seeded trades):
             // 7/9 trades arrived 5.6-13.2 ms before the 10 ms BBO update, while 2/9
             // arrived 0.7-3.2 ms after the BBO update that already reflected them.
@@ -69,10 +82,15 @@ impl QueueModel {
                 crossing_spares_canceling: true,
             })),
             SourceExchange::Univ3 | SourceExchange::Univ4 => Some(Self::Clmm),
-            // CDC, KuCoin, Travix, and Upbit have no simulator queue model until
-            // their multi-hour level-queue measurements are established.
-            SourceExchange::Cdc
+            // ATLAS, Based, CDC, KuCoin, Slipstream (no order-entry adapter yet,
+            // and QueueModel::Clmm assumes a static fee rate whereas Slipstream
+            // fees are dynamic), Travix, and Upbit have no simulator queue model
+            // until their measurements or adapters are established.
+            SourceExchange::Atlas
+            | SourceExchange::Based
+            | SourceExchange::Cdc
             | SourceExchange::Kucoin
+            | SourceExchange::Slipstream
             | SourceExchange::Travix
             | SourceExchange::Upbit
             | SourceExchange::DatabentoMbo(_)
@@ -574,6 +592,10 @@ impl LevelBook {
                 }
             }
         }
+        if !self.refresh_raw_touch_crosses() {
+            self.debug_check_bounds();
+            return;
+        }
         let evidence = changes
             .iter()
             .filter(|change| {
@@ -848,8 +870,47 @@ impl LevelBook {
             .last()
     }
 
+    #[inline]
+    fn touch_may_cross(&self) -> bool {
+        matches!(
+            (self.best_bid_bound, self.best_ask_bound),
+            (Some(bid), Some(ask)) if bid >= ask
+        )
+    }
+
+    /// Whether raw `quantities` currently has a bid at or above an ask,
+    /// tightening stale `best_bid_bound` / `best_ask_bound` only when the
+    /// cached bounds overlap.
+    fn refresh_raw_touch_crosses(&mut self) -> bool {
+        if !self.touch_may_cross() {
+            return false;
+        }
+        let best_bid = self
+            .quantities
+            .range(LevelKey::range(
+                Side::Buy,
+                (Bound::Unbounded, Bound::Unbounded),
+            ))
+            .next_back()
+            .map(|(key, _)| key.price());
+        let best_ask = self
+            .quantities
+            .range(LevelKey::range(
+                Side::Sell,
+                (Bound::Unbounded, Bound::Unbounded),
+            ))
+            .next()
+            .map(|(key, _)| key.price());
+        self.best_bid_bound = best_bid;
+        self.best_ask_bound = best_ask;
+        self.touch_may_cross()
+    }
+
     /// Whether the venue's own best bid is at or above its best ask.
     pub(super) fn crosses_itself(&self) -> bool {
+        if !self.touch_may_cross() {
+            return false;
+        }
         let best_bid = self
             .quantities
             .range(LevelKey::range(

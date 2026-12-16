@@ -437,7 +437,7 @@ impl OrderBookExchangeSimulator {
     /// Replace the parent with a new order at the modify latency. If the parent
     /// is gone by then, the new order is rejected. A post-only order that would
     /// cross leaves the parent where the venue does both or neither (Crystal,
-    /// Perpl), and cancels it where the venue cancels it anyway (KURU2,
+    /// OKX), and cancels it where the venue cancels it anyway (KURU2,
     /// Hyperliquid).
     pub fn replace_generic(
         &mut self,
@@ -683,14 +683,6 @@ impl OrderBookExchangeSimulator {
                 true
             }
             MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Kuru2(update)) => {
-                self.on_order_trade_update(
-                    &update.order_book_update,
-                    &update.trade_update,
-                    Some(&update.order_book_update.order_id),
-                );
-                true
-            }
-            MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Perpl(update)) => {
                 self.on_order_trade_update(
                     &update.order_book_update,
                     &update.trade_update,

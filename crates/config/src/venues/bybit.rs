@@ -54,13 +54,7 @@ pub enum BybitCategoryConfig {
     Linear,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BybitNetworkConfig {
-    #[default]
-    Mainnet,
-    Testnet,
-}
+pub type BybitNetworkConfig = super::NetworkConfig;
 
 /// The environment variables a Bybit venue reads its API key and secret from
 /// when its config names none.

@@ -35,6 +35,11 @@ pub struct PolymarketVenueConfig {
     /// `signature_type` is `proxy`, `gnosis_safe`, or `poly1271`.
     #[serde(default)]
     pub funder_address: Option<String>,
+    /// Optional `0x`-prefixed 32-byte (`bytes32`) Polymarket builder attribution
+    /// code included in signed V2/V3 orders (`Order.builder`); defaults to `None`
+    /// (`0x00..00`, unattributed).
+    #[serde(default)]
+    pub builder_code: Option<String>,
     /// Sign against Protocol V2 `ExchangeV3` (EIP-712 domain version `"3"`);
     /// defaults to `false` (CTF Exchange V2 / NegRisk V2, domain version `"2"`).
     #[serde(default)]
@@ -162,6 +167,17 @@ pub(crate) fn validate_polymarket_venue(
         errors.push(ValidationError::new(
             "venue.funder_address",
             "must be a 0x-prefixed 40-hex-char EVM address",
+        ));
+    }
+    if let Some(code) = venue.builder_code.as_deref().map(str::trim)
+        && !code
+            .strip_prefix("0x")
+            .or_else(|| code.strip_prefix("0X"))
+            .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        errors.push(ValidationError::new(
+            "venue.builder_code",
+            "must be a 0x-prefixed 64-hex-char bytes32 builder code",
         ));
     }
     validate_env_names(

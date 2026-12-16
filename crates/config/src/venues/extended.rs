@@ -54,13 +54,7 @@ impl ExtendedVenueConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ExtendedNetworkConfig {
-    #[default]
-    Mainnet,
-    Testnet,
-}
+pub type ExtendedNetworkConfig = super::NetworkConfig;
 
 pub(crate) fn validate_extended_venue(
     venue: &ExtendedVenueConfig,

@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
+import threading
 import unittest
 
 from monte.signal_sampling import BookSampler, SignalSamplingSpec
@@ -17,6 +18,7 @@ from monte.signal_sampling.historical_research import (
     HistoricalResearchConfig,
     RemoteHistoricalResearchClient,
     RemoteHistoricalResearchConfig,
+    _concatenate_csv_shards,
     _run_checked,
     partitions_for_range,
 )
@@ -508,6 +510,214 @@ class HistoricalResearchTests(unittest.TestCase):
                 ],
             )
 
+    def test_remote_sampling_sharded_parallel_prefetches_once_runs_concurrently_and_preserves_order(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output_path = root / "samples.csv"
+            instrument = "COINBASE.MONUSD"
+            mid = Midpoint(instrument)
+            spec = SignalSamplingSpec(
+                name="coinbase_parallel",
+                signals=[mid],
+                output_signals=[mid],
+                samplers=[BookSampler(instrument, bbo_price_only=True)],
+                start_ts=10_000_000_000,
+                end_ts=20_000_000_000,
+            )
+            client = RemoteHistoricalResearchClient(
+                RemoteHistoricalResearchConfig(
+                    host="hetzner",
+                    user="monte",
+                    repo_path="/srv/monte",
+                    colo="fal",
+                    remote_output_root="/data/historical_outputs",
+                )
+            )
+            prefetch_cmds: list[str] = []
+            sampling_cmds: list[str] = []
+            lock = threading.Lock()
+            barrier = threading.Barrier(3, timeout=5.0)
+            barrier_hit = threading.Event()
+
+            def fake_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+                if argv[0] == "ssh":
+                    cmd = argv[-1]
+                    if "historical_research.py prefetch" in cmd:
+                        with lock:
+                            prefetch_cmds.append(cmd)
+                    elif "target/release/signal_sampling" in cmd:
+                        with lock:
+                            sampling_cmds.append(cmd)
+                        barrier.wait()
+                        barrier_hit.set()
+                elif argv[0] == "scp" and not str(argv[-1]).startswith("monte@"):
+                    shard_name = Path(argv[-1]).name
+                    rows_by_shard = {
+                        "shard-0000.csv": "timestamp,mid\n10000000000,10\n13000000000,13\n14000000000,14\n",
+                        "shard-0001.csv": "timestamp,mid\n14000000000,24\n17000000000,27\n18000000000,28\n",
+                        "shard-0002.csv": "timestamp,mid\n18000000000,38\n19000000000,39\n20000000000,40\n",
+                    }
+                    Path(argv[-1]).write_text(rows_by_shard[shard_name], encoding="utf-8")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                result = client.sample_signals_sharded(
+                    spec,
+                    output_path=output_path,
+                    shard_duration_seconds=4,
+                    lookahead_padding_seconds=1,
+                    init_lookback_seconds=2,
+                    prefetch=True,
+                    refresh_manifest=True,
+                    runner=fake_runner,
+                    max_workers=3,
+                )
+
+            self.assertEqual(result.returncode, 0)
+            self.assertTrue(barrier_hit.is_set())
+            self.assertEqual(len(prefetch_cmds), 1)
+            self.assertIn("--start 8000000000", prefetch_cmds[0])
+            self.assertIn("--end 20000000000", prefetch_cmds[0])
+            self.assertIn("--refresh-manifest", prefetch_cmds[0])
+            self.assertEqual(len(sampling_cmds), 3)
+            self.assertEqual(
+                output_path.read_text(encoding="utf-8"),
+                "timestamp,mid\n"
+                "10000000000,10\n"
+                "13000000000,13\n"
+                "14000000000,24\n"
+                "17000000000,27\n"
+                "18000000000,38\n"
+                "19000000000,39\n",
+            )
+
+            # prefetch=False skips upfront prefetch too.
+            prefetch_cmds.clear()
+            sampling_cmds.clear()
+            barrier.reset()
+            barrier_hit.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                client.sample_signals_sharded(
+                    spec,
+                    output_path=output_path,
+                    shard_duration_seconds=4,
+                    prefetch=False,
+                    runner=fake_runner,
+                    max_workers=3,
+                )
+            self.assertEqual(len(prefetch_cmds), 0)
+            self.assertTrue(barrier_hit.is_set())
+
+    def test_remote_sampling_sharded_parallel_cancels_queued_shards_on_error(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output_path = root / "samples.csv"
+            instrument = "COINBASE.MONUSD"
+            mid = Midpoint(instrument)
+            spec = SignalSamplingSpec(
+                name="coinbase_fail",
+                signals=[mid],
+                output_signals=[mid],
+                samplers=[BookSampler(instrument, bbo_price_only=True)],
+                start_ts=0,
+                end_ts=6_000_000_000,
+            )
+            client = RemoteHistoricalResearchClient(
+                RemoteHistoricalResearchConfig(
+                    host="hetzner",
+                    user="monte",
+                    repo_path="/srv/monte",
+                    colo="fal",
+                    remote_output_root="/data/historical_outputs",
+                )
+            )
+            started_shards: list[str] = []
+            lock = threading.Lock()
+            failed_event = threading.Event()
+            gate = threading.Event()
+
+            def fake_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+                if argv[0] == "ssh" and "target/release/signal_sampling" in argv[-1]:
+                    cmd = argv[-1]
+                    with lock:
+                        started_shards.append(cmd)
+                    if "shard_0001" in cmd:
+                        failed_event.set()
+                        raise subprocess.CalledProcessError(1, argv)
+                    if "shard_0000" in cmd:
+                        failed_event.wait(timeout=5.0)
+                    gate.wait(timeout=0.05)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    client.sample_signals_sharded(
+                        spec,
+                        output_path=output_path,
+                        shard_duration_seconds=1,
+                        prefetch=False,
+                        runner=fake_runner,
+                        max_workers=2,
+                    )
+
+            self.assertLess(len(started_shards), 6)
+            self.assertFalse(output_path.exists())
+
+    def test_remote_sampling_sharded_parallel_rejects_invalid_max_workers_and_cargo_run(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing_dir_output = root / "never_created" / "samples.csv"
+            spec = {
+                "name": "validation_test",
+                "start_ts": 1_000_000_000_000,
+                "end_ts": 1_003_000_000_000,
+                "feeds": [{"instrument": "COINBASE.MONUSD"}],
+                "samplers": [{"type": "TimeSampler", "interval_seconds": 1.0}],
+                "signals": [
+                    {"type": "Midpoint", "instrument": "COINBASE.MONUSD", "id": "mid"}
+                ],
+                "lookaheads": [],
+            }
+            client = RemoteHistoricalResearchClient(
+                RemoteHistoricalResearchConfig(host="hetzner", colo="fal")
+            )
+            for bad_workers in (0, -1, True, False, 2.5):
+                with self.subTest(bad_workers=bad_workers):
+                    with self.assertRaises(ValueError):
+                        client.sample_signals_sharded(
+                            spec,
+                            output_path=missing_dir_output,
+                            shard_duration_seconds=1.0,
+                            max_workers=bad_workers,  # type: ignore[arg-type]
+                        )
+
+            for bad_cmd in (
+                "cargo run --release -p monte-signal-sampling --bin signal_sampling --",
+                "/usr/bin/cargo +nightly run --release --bin signal_sampling --",
+                "cargo build --release && target/release/signal_sampling",
+            ):
+                with self.subTest(bad_cmd=bad_cmd):
+                    cargo_client = RemoteHistoricalResearchClient(
+                        RemoteHistoricalResearchConfig(
+                            host="hetzner",
+                            colo="fal",
+                            signal_sampling_command=bad_cmd,
+                        )
+                    )
+                    with self.assertRaisesRegex(ValueError, "prebuilt signal_sampling_command"):
+                        cargo_client.sample_signals_sharded(
+                            spec,
+                            output_path=missing_dir_output,
+                            shard_duration_seconds=1.0,
+                            max_workers=2,
+                        )
+            self.assertFalse(missing_dir_output.parent.exists())
+
     def test_remote_simulation_runs_on_host_and_copies_archive_back(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -995,6 +1205,121 @@ class ColoResearchConfigTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 RemoteHistoricalResearchConfig.from_deployment_files(
                     root / "host.json", root / "services.json", colo="fal"
+                )
+
+
+class ConcatenateCsvShardsTests(unittest.TestCase):
+    def test_concatenate_csv_shards_handles_quotes_multiline_crlf_cr_and_blank_lines(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shard0 = root / "shard-0000.csv"
+            shard1 = root / "shard-0001.csv"
+            shard2 = root / "shard-0002.csv"
+            out = root / "combined.csv"
+
+            # Empty shard is skipped cleanly.
+            shard0.write_bytes(b"")
+            # Multiline quoted header + CRLF, blank lines (\n, \r\n, \r), quoted &
+            # unquoted CRLF/CR rows, and a multiline quoted cell whose continuation
+            # starts with a timestamp inside the shard window.
+            shard1.write_bytes(
+                b'timestamp,"note\ncol",val\r\n'
+                b"\r\n"
+                b"\n"
+                b"\r"
+                b'10,"a,b",1\r\n'
+                b"12,plain_crlf,10\r\n"
+                b'15,"say ""hi""",2\r'
+                b"17,plain_cr,20\r"
+                b'20,"line1\n25,fake",3\n'
+                b"30,out_of_range,4"
+            )
+            # Second shard without trailing newline and header-matched.
+            shard2.write_bytes(
+                b'timestamp,"note\ncol",val\n'
+                b"30,kept,5\n"
+                b"35,no_eof_nl,6"
+            )
+
+            rows_written = _concatenate_csv_shards(
+                [
+                    (shard0, 0, 10),
+                    (shard1, 10, 30),
+                    (shard2, 30, 40),
+                ],
+                output_path=out,
+            )
+
+            self.assertEqual(rows_written, 7)
+            self.assertEqual(
+                out.read_bytes(),
+                (
+                    b'timestamp,"note\ncol",val\n'
+                    b'10,"a,b",1\n'
+                    b"12,plain_crlf,10\n"
+                    b'15,"say ""hi""",2\n'
+                    b"17,plain_cr,20\n"
+                    b'20,"line1\n25,fake",3\n'
+                    b"30,kept,5\n"
+                    b"35,no_eof_nl,6\n"
+                ),
+            )
+
+    def test_concatenate_csv_shards_handles_non_zero_timestamp_index_and_single_column(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shard_a = root / "a.csv"
+            shard_b = root / "b.csv"
+            out_multi = root / "multi.csv"
+            shard_a.write_text("sig,timestamp\n1.5,100\n2.5,200\n", encoding="utf-8")
+            shard_b.write_text("sig,timestamp\n3.5,200\n4.5,250", encoding="utf-8")
+
+            count = _concatenate_csv_shards(
+                [(shard_a, 100, 200), (shard_b, 200, 300)],
+                output_path=out_multi,
+            )
+            self.assertEqual(count, 3)
+            self.assertEqual(
+                out_multi.read_text(encoding="utf-8"),
+                "sig,timestamp\n1.5,100\n3.5,200\n4.5,250\n",
+            )
+
+            shard_one = root / "one.csv"
+            out_one = root / "one_out.csv"
+            shard_one.write_text("timestamp\n10\n20\n30\n", encoding="utf-8")
+            self.assertEqual(
+                _concatenate_csv_shards([(shard_one, 10, 25)], output_path=out_one),
+                2,
+            )
+            self.assertEqual(out_one.read_text(encoding="utf-8"), "timestamp\n10\n20\n")
+
+    def test_concatenate_csv_shards_rejects_missing_timestamp_empty_or_header_mismatch(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            empty = root / "empty.csv"
+            empty.write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "no CSV headers"):
+                _concatenate_csv_shards([(empty, 0, 10)], output_path=root / "o0.csv")
+
+            bad = root / "bad.csv"
+            bad.write_text("a,b\n1,2\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing timestamp column"):
+                _concatenate_csv_shards([(bad, 0, 10)], output_path=root / "o1.csv")
+
+            s1 = root / "s1.csv"
+            s2 = root / "s2.csv"
+            s1.write_text("timestamp,a\n1,2\n", encoding="utf-8")
+            s2.write_text("timestamp,b\n5,6\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "header changed"):
+                _concatenate_csv_shards(
+                    [(s1, 0, 5), (s2, 5, 10)],
+                    output_path=root / "o2.csv",
                 )
 
 

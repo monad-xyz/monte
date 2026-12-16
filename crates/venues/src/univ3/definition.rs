@@ -83,6 +83,21 @@ pub struct ChainPool {
     pub tick_spacing: i32,
 }
 
+pub(crate) const MAX_INT24: i32 = 8_388_607;
+
+/// Decode a 32-byte ABI-encoded `int24`, verifying canonical sign extension across bytes `0..29`.
+pub(crate) fn decode_int24(bytes: &[u8]) -> Option<i32> {
+    if bytes.len() != 32 {
+        return None;
+    }
+    let negative = bytes[29] & 0x80 != 0;
+    let sign_byte = if negative { 0xff } else { 0x00 };
+    if bytes[..29].iter().any(|&b| b != sign_byte) {
+        return None;
+    }
+    Some(i32::from_be_bytes([sign_byte, bytes[29], bytes[30], bytes[31]]))
+}
+
 /// The definition of the pool at `pool_address` on chain `chain_id`, which
 /// `factory` lists under what `chain` reports.
 pub fn resolve(
@@ -95,13 +110,25 @@ pub fn resolve(
         &parse_contract_address(pool_address)
             .map_err(|error| format!("UNIV3 pool address {pool_address:?}: {error}"))?,
     );
-    if !chain.factory.eq_ignore_ascii_case(factory) {
+    let chain_factory = parse_contract_address(&chain.factory)
+        .map_err(|error| format!("UNIV3 pool {pool} factory {:?}: {error}", chain.factory))?;
+    if !address_hex(&chain_factory).eq_ignore_ascii_case(factory) {
         return Err(format!(
             "UNIV3 pool {pool} was deployed by {}, not Uniswap's factory {factory}",
             chain.factory
         ));
     }
-    if chain.tick_spacing <= 0 || chain.fee >= 1_000_000 {
+    let token0 = parse_contract_address(&chain.token0.address)
+        .map_err(|error| format!("UNIV3 pool {pool} token0 {:?}: {error}", chain.token0.address))?;
+    let token1 = parse_contract_address(&chain.token1.address)
+        .map_err(|error| format!("UNIV3 pool {pool} token1 {:?}: {error}", chain.token1.address))?;
+    if token0 == token1 {
+        return Err(format!(
+            "UNIV3 pool {pool} has identical token0 and token1 {}",
+            address_hex(&token0)
+        ));
+    }
+    if chain.tick_spacing <= 0 || chain.tick_spacing > MAX_INT24 || chain.fee >= 1_000_000 {
         return Err(format!(
             "UNIV3 pool {pool} has fee {} and tick spacing {}",
             chain.fee, chain.tick_spacing
@@ -133,6 +160,70 @@ pub fn resolve(
     })
 }
 
+/// Shared on-chain metadata common to Uniswap v3 and Slipstream pools.
+pub(crate) struct V3PoolViews {
+    pub pool: [u8; 20],
+    pub pool_hex: String,
+    pub deployer: [u8; 20],
+    pub token0: [u8; 20],
+    pub token1: [u8; 20],
+    pub fee: u32,
+    pub tick_spacing: i32,
+}
+
+/// Read `(factory, token0, token1, fee, tickSpacing)` from a v3-style pool.
+pub(crate) async fn fetch_v3_pool_views(
+    call: &impl ViewCall,
+    venue: &str,
+    pool_address: &str,
+) -> Result<V3PoolViews, String> {
+    let pool = parse_contract_address(pool_address)
+        .map_err(|error| format!("{venue} pool address {pool_address:?}: {error}"))?;
+    let to = address_hex(&pool);
+    let address = |signature: &'static str| {
+        let to = to.clone();
+        async move {
+            let bytes = view(call, &to, signature, &[]).await?;
+            if bytes.is_empty() {
+                return Err(format!(
+                    "{to} is not a {venue} pool: {signature} answers nothing"
+                ));
+            }
+            let addr = word_address(&bytes, 0, signature)
+                .map_err(|error| format!("{to} {signature}: {error}"))?;
+            if addr == [0; 20] {
+                return Err(format!(
+                    "{to} is not a {venue} pool: {signature} returned the zero address"
+                ));
+            }
+            Ok(addr)
+        }
+    };
+    let deployer = address("factory()").await?;
+    let token0 = address("token0()").await?;
+    let token1 = address("token1()").await?;
+    if token0 == token1 {
+        return Err(format!(
+            "{to} is not a {venue} pool: token0 equals token1 ({})",
+            address_hex(&token0)
+        ));
+    }
+    let fee = word_u128(&view(call, &to, "fee()", &[]).await?, 0, "fee()")?;
+    let spacing = view(call, &to, "tickSpacing()", &[]).await?;
+    let tick_spacing =
+        decode_int24(&spacing).ok_or_else(|| format!("tickSpacing() on {to} is not an int24"))?;
+    let fee = u32::try_from(fee).map_err(|_| format!("fee() on {to} is {fee}"))?;
+    Ok(V3PoolViews {
+        pool,
+        pool_hex: to,
+        deployer,
+        token0,
+        token1,
+        fee,
+        tick_spacing,
+    })
+}
+
 /// Read what the pool at `pool_address` reports, and check `factory` lists
 /// it: `getPool(token0, token1, fee)` must name this pool. An address that
 /// is no pool answers with nothing, which is refused.
@@ -141,54 +232,35 @@ pub async fn fetch_chain_pool(
     factory: &str,
     pool_address: &str,
 ) -> Result<ChainPool, String> {
-    let pool = parse_contract_address(pool_address)
-        .map_err(|error| format!("UNIV3 pool address {pool_address:?}: {error}"))?;
-    let to = address_hex(&pool);
-    let address = |signature: &'static str| {
-        let to = to.clone();
-        async move {
-            word_address(&view(call, &to, signature, &[]).await?, 0, signature)
-                .map_err(|_| format!("{to} is not a UNIV3 pool: {signature} answers nothing"))
-        }
-    };
-    let deployer = address("factory()").await?;
-    let token0 = address("token0()").await?;
-    let token1 = address("token1()").await?;
-    let fee = word_u128(&view(call, &to, "fee()", &[]).await?, 0, "fee()")?;
-    let spacing = view(call, &to, "tickSpacing()", &[]).await?;
-    let tick_spacing = spacing
-        .get(28..32)
-        .filter(|_| spacing.len() == 32)
-        .map(|bytes| i32::from_be_bytes(bytes.try_into().unwrap()))
-        .ok_or_else(|| format!("tickSpacing() on {to} is not an int24"))?;
-    let fee = u32::try_from(fee).map_err(|_| format!("fee() on {to} is {fee}"))?;
+    let views = fetch_v3_pool_views(call, VENUE, pool_address).await?;
     let listed = word_address(
         &view(
             call,
             factory,
             "getPool(address,address,uint24)",
             &[
-                address_word(&token0),
-                address_word(&token1),
-                uint_word(u128::from(fee)),
+                address_word(&views.token0),
+                address_word(&views.token1),
+                uint_word(u128::from(views.fee)),
             ],
         )
         .await?,
         0,
         "getPool",
     )?;
-    if listed != pool && address_hex(&deployer).eq_ignore_ascii_case(factory) {
+    if listed != views.pool && address_hex(&views.deployer).eq_ignore_ascii_case(factory) {
         return Err(format!(
-            "UNIV3 factory {factory} lists {} for this pool's tokens and fee, not {to}",
-            address_hex(&listed)
+            "UNIV3 factory {factory} lists {} for this pool's tokens and fee, not {}",
+            address_hex(&listed),
+            views.pool_hex,
         ));
     }
     Ok(ChainPool {
-        factory: address_hex(&deployer),
-        token0: fetch_token(call, token0).await?,
-        token1: fetch_token(call, token1).await?,
-        fee,
-        tick_spacing,
+        factory: address_hex(&views.deployer),
+        token0: fetch_token(call, views.token0).await?,
+        token1: fetch_token(call, views.token1).await?,
+        fee: views.fee,
+        tick_spacing: views.tick_spacing,
     })
 }
 

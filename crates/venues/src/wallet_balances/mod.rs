@@ -7,6 +7,7 @@ mod hyperliquid;
 mod lighter;
 mod okx;
 
+use crate::atlas::balances::{check_atlas_owner, read_atlas_balances};
 use crate::evm::{
     EvmError,
     hex::parse_address,
@@ -30,16 +31,12 @@ pub enum BalanceSource {
     Kuru2 {
         market: String,
         account_id: Option<u64>,
+        order_entry: crate::kuru::v2::Kuru2OrderEntry,
     },
     Crystal {
         market: String,
         router: String,
         deposited: bool,
-    },
-    Perpl {
-        exchange: String,
-        market_id: u64,
-        instrument: String,
     },
     Clmm(crate::clmm::balances::ClmmBalanceSource),
     HelloTrade {
@@ -57,6 +54,12 @@ pub enum BalanceSource {
         quote: String,
         creds: crate::kraken::KrakenCredentials,
     },
+    /// The owner is the account address.
+    Atlas {
+        api_url: String,
+        market_id: u64,
+        instrument: String,
+    },
     /// The owner is the account index.
     Lighter {
         rest_url: String,
@@ -69,6 +72,8 @@ pub enum BalanceSource {
         inst_id: String,
         credentials: crate::okx::OkxCredentials,
     },
+    /// Based (Atlas) spot or perpetual account, signed with the Based API key.
+    Based(crate::based::BalanceConfig),
     /// Spot (`/api/v3/account`) or USD-M perpetual (`/fapi/v2/account`), signed
     /// with the strategy's Binance API key and secret.
     Binance {
@@ -107,6 +112,8 @@ pub enum BalanceSource {
     },
     /// Polymarket CLOB account (authenticated via L2 HMAC-SHA256).
     Polymarket(crate::polymarket::PolymarketBalanceParams),
+    /// QFEX perpetual account (authenticated via HMAC-SHA256 headers).
+    Qfex(crate::qfex::QfexBalanceParams),
 }
 
 /// Reads use a separate client and a bounded timeout.
@@ -136,11 +143,15 @@ impl BalanceReader {
                     return Err(EvmError::new("OKX account label empty"));
                 }
             }
-            BalanceSource::Binance { .. } | BalanceSource::Bybit { .. } => {}
+            BalanceSource::Atlas { .. } => check_atlas_owner(&owner)?,
+            BalanceSource::Based(_)
+            | BalanceSource::Binance { .. }
+            | BalanceSource::Bybit { .. } => {}
             BalanceSource::Extended(_)
             | BalanceSource::Coinbase { .. }
-            | BalanceSource::Travix { .. }
-            | BalanceSource::Polymarket(_) => {
+            | BalanceSource::Polymarket(_)
+            | BalanceSource::Qfex(_)
+            | BalanceSource::Travix { .. } => {
                 if owner.trim().is_empty() {
                     return Err(EvmError::new("account identifier is empty"));
                 }
@@ -165,6 +176,9 @@ impl BalanceReader {
             }
             BalanceSource::Polymarket(params) => {
                 crate::polymarket::read_polymarket_wallet_balances(params).map_err(EvmError::new)
+            }
+            BalanceSource::Qfex(params) => {
+                crate::qfex::rest::read_wallet_balances_blocking(params)
             }
             BalanceSource::HelloTrade { api_url, native_id } => {
                 hellotrade::read_hellotrade_balances(api_url, &self.owner, native_id)
@@ -205,6 +219,11 @@ impl BalanceReader {
                 instrument,
                 private_key_hex,
             ),
+            BalanceSource::Atlas {
+                api_url,
+                market_id,
+                instrument,
+            } => read_atlas_balances(api_url, &self.owner, *market_id, instrument),
             BalanceSource::Lighter {
                 rest_url,
                 market_index,
@@ -215,6 +234,16 @@ impl BalanceReader {
                 inst_id,
                 credentials,
             } => okx::read_okx_balances(rest_url, inst_id, credentials),
+            BalanceSource::Based(cfg) => binance::read_binance_dialect_balances(
+                "Based",
+                &cfg.rest_url,
+                cfg.category == crate::based::Category::Perp,
+                &cfg.symbol,
+                &cfg.base,
+                &cfg.quote,
+                &cfg.api_key,
+                &cfg.api_secret,
+            ),
             BalanceSource::Binance {
                 rest_url,
                 category,
@@ -263,9 +292,9 @@ impl BalanceReader {
                     },
                 ])
             }
-            BalanceSource::Kuru2 { market, account_id } => {
-                self.read_kuru2_balances(&self.owner, market, *account_id)
-            }
+            BalanceSource::Kuru2 {
+                market, account_id, ..
+            } => self.read_kuru2_balances(&self.owner, market, *account_id),
             BalanceSource::Crystal {
                 market,
                 router,
@@ -278,17 +307,22 @@ impl BalanceReader {
                     .ok_or_else(|| EvmError::new("Balance RPC is not configured"))?;
                 crate::clmm::balances::read_clmm_executor_balances(rpc, clmm)
             }
-            BalanceSource::Perpl {
-                exchange,
-                market_id,
-                instrument,
-            } => self.read_perpl_balances(&self.owner, exchange, *market_id, instrument),
         }
     }
 
     /// MON held directly by the account, which pays gas; `None` for venues
-    /// that send no transactions (HelloTrade, Hyperliquid, Lighter).
+    /// that send no transactions (HelloTrade, Hyperliquid, Lighter, KURU2
+    /// through Kuru Relay).
     pub fn native_balance(&self) -> Result<Option<String>> {
+        if matches!(
+            self.source,
+            BalanceSource::Kuru2 {
+                order_entry: crate::kuru::v2::Kuru2OrderEntry::Relay,
+                ..
+            }
+        ) {
+            return Ok(None);
+        }
         let Some(rpc) = &self.rpc else {
             return Ok(None);
         };

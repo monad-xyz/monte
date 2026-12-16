@@ -36,7 +36,9 @@ pub use live::{
     connect_polymarket_live_venue, read_polymarket_wallet_balances,
 };
 pub use rest::PolymarketMarketInfo;
-pub use signing::{PolymarketApiCredentials, PolymarketSignatureType, PolymarketSigner};
+pub use signing::{
+    PolymarketApiCredentials, PolymarketSignatureType, PolymarketSigner, parse_builder_code,
+};
 
 use crate::market_rest::{DistinctNames, get_json, parse_positive_decimal};
 use serde::{Deserialize, Serialize};

@@ -21,6 +21,7 @@ Live trading on Travix perpetuals using EIP-191 wallet-login Bearer JWT over RES
 
 ::: warning Watch out
 - **Live funded-account order entry has not yet been run:** tested against an in-process fake Travix REST + WS server only.
+- **Fills incur an extra REST round trip:** the `v1_orders` WebSocket does not carry per-trade fees or fill details, so each fill update triggers a `GET /api/v1/order/trades` REST lookup before `monte` emits the fill and updates inventory.
 - **Unconfirmed default fees:** Travix has not published a public fee schedule, so `default_fee_bps` is `None`. Live fills read exact fees from `GET /api/v1/order/trades`; simulations must specify explicit `fees_bps`.
 - **No pre-ack cancels and no modify:** `client_order_ids: false` means `OrderManager` holds cancels until `Accepted` supplies `venue_order_id`. `price_change_mode: modify` is refused.
 - **One wallet, one strategy:** wallet lock claims the derived EVM address; open orders on another contract pair stop startup.
@@ -51,7 +52,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 ## Position and Margin
 
-- **Margin & leverage:** `margin_type` (`2` cross default, or `1` isolated) and optional `leverage` (defaults to contract `default_leverage`, validated ≤ `max_leverage`).
+- **Margin & leverage:** `margin_type` (`2` cross default, or `1` isolated) and optional `leverage` (defaults to contract `default_leverage`, validated ≤ `max_leverage`). In `cross` margin, the entire account collateral backs the position against liquidation; in `isolated` margin, only the margin allocated to that position is at risk (limiting downside per position at the cost of a tighter liquidation price).
 - **Starting position:** read from `GET /api/v1/position` (long positive, short negative); see [Position At Startup](../../operations/live-strategies.md#position-at-startup).
 - **Wallet telemetry:** polls collateral (`GET /api/v1/account/balance`) and open position (`GET /api/v1/position`).
 

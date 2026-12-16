@@ -20,10 +20,9 @@ pub(crate) trait LogSource {
     /// Warm the header cache for `[from, to]`, which the engine is about to
     /// walk.
     ///
-    /// Blocks carrying logs already arrive with their timestamp, but a venue
-    /// with scheduled work -- a Perpl order expiry -- also needs headers for
-    /// blocks that have none, and so does the window-boundary search. Fetched
-    /// one at a time those dominate a backfill. This is only ever an
+    /// Blocks carrying logs already arrive with their timestamp, but the
+    /// window-boundary search also needs headers for blocks that have none.
+    /// Fetched one at a time those dominate a backfill. This is only ever an
     /// optimisation: whatever it does not cache, [`Self::block`] still fetches.
     async fn prefetch_blocks(&self, _from: u64, _to: u64) -> Result<()> {
         Ok(())

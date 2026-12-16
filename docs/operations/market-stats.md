@@ -5,6 +5,9 @@ The hourly market stats job computes one summary row per instrument per UTC hour
 and loads it into Postgres for the Data Dashboard's `/stats` page.
 
 Related docs:
+- [Trading & Market-Making Primer](../trading-primer.md) — plain-English
+  definitions for `BBO`, `bps`, `spread`, `notional`, and `taker` (aggressor)
+  trades.
 - [Deployment](deployment.md) — configuring and deploying services on prod and
   research hosts.
 - [Dashboard](dashboard.md) — Data Dashboard setup (`DATABASE_URL`,
@@ -212,10 +215,10 @@ For each instrument and hour of the requested UTC date:
 | --- | --- |
 | `trade_count` | Number of trades in the hour. |
 | `base_volume` | Sum of trade quantities. |
-| `notional` | Sum of `trade_quantity * trade_price`. |
-| `buy_notional`, `sell_notional` | Notional from buy-side and sell-side aggressor trades. |
-| `avg_bbo_spread_bps` | Average BBO spread in bps, sampled on a `TimeClock`. |
-| `spread_bps_100` … `spread_bps_100000` | Average fixed-notional depth spread in bps (`100`, `1000`, `10000`, `25000`, `50000`, `100000` quote notional). |
+| `notional` | Sum of `trade_quantity * trade_price` (volume in quote currency, usually USD, making different assets directly comparable). |
+| `buy_notional`, `sell_notional` | Notional from buy-side and sell-side aggressor trades (classified by the taker side that crossed the spread to initiate the trade). |
+| `avg_bbo_spread_bps` | Average BBO spread in bps (top-of-book ask minus bid in basis points of midpoint, `1 bps = 0.01%`), sampled on a `TimeClock`. |
+| `spread_bps_100` … `spread_bps_100000` | Average fixed-notional depth spread in bps (`100`, `1000`, `10000`, `25000`, `50000`, `100000` quote notional — the effective bid-ask spread when walking enough book depth to buy or sell `$N`). |
 | `start_price` | First sampled BBO midpoint in the hour. |
 | `min_trade_price`, `max_trade_price` | Trade price range in the hour. |
 | `packet_count`, `update_count` | Market-data packet and update counts in the hour. |

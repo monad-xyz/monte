@@ -115,7 +115,7 @@ class MarketDataBackfillTests(unittest.TestCase):
             self.assertEqual(plan.writer_env["SEGMENT_SECONDS"], "900")
 
     def test_onchain_plans_run_their_recorder_without_a_config(self) -> None:
-        for exchange in ["perpl"]:
+        for exchange in ["kuru"]:
             with self.subTest(exchange=exchange), TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 request = BackfillRequest(
@@ -426,7 +426,7 @@ class MarketDataBackfillTests(unittest.TestCase):
                     [
                         "plan",
                         "--exchange",
-                        "perpl",
+                        "kuru",
                         "--start",
                         "2026-06-20T00:00:00Z",
                         "--end",
@@ -442,9 +442,33 @@ class MarketDataBackfillTests(unittest.TestCase):
 
             self.assertEqual(rc, 0)
             payload = json.loads(stdout.getvalue())
-            self.assertEqual(payload["exchange"], "perpl")
+            self.assertEqual(payload["exchange"], "kuru")
             self.assertEqual(payload["replay_start_block"], 100)
             self.assertEqual(payload["end_block"], 200)
+
+    def test_tardis_cli_plan_outputs_json(self) -> None:
+        with TemporaryDirectory() as tmp:
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc = main(
+                    [
+                        "plan",
+                        "--exchange",
+                        "tardis",
+                        "--start",
+                        "2026-12-01T00:00:00Z",
+                        "--end",
+                        "2026-12-01T00:15:00Z",
+                        "--market-data-root",
+                        str(Path(tmp) / "market_data"),
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            payload = json.loads(stdout.getvalue())
+            self.assertEqual(payload["exchange"], "tardis")
+            self.assertIn("tardis_backfill", payload["writer_command"])
+            self.assertIsNone(payload["end_block"])
 
 
 if __name__ == "__main__":

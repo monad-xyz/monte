@@ -8,6 +8,9 @@ On-chain order-by-order spot feed for Kuru's second-generation protocol on Monad
 | **Chain & finality** | Monad mainnet (chain 143) · `default` records **finalized** blocks (~2 s lag); `proposed` publishes ~0.55 s sooner |
 | **Book** | Full **order-by-order** book plus synthetic passive-band depth; two streams (`incremental` events + 1-minute `snapshot`s); not depth-capped |
 | **Trades vs. book** | **Atomic** — active trades and their depth reduction arrive in the same `TradeOrderUpdate::Kuru2` update |
+| **Per-event updates** | Yes — each record inside `BookUpdatesPacked`, `TradesPacked`, and `PassiveBandUpdated` emits an update (except silent `minSizeAfterBlock` stale-size caps, which emit no log). |
+| **Same-event correlation** | Yes — `(blockNumber, transactionIndex)` / `transactionHash` (and `logIndex`, `recordIndex`, `operationIndex` in Avro) group records from one transaction/operation; normalized active book/trade updates carry `BlockchainAttrs` (passive fills do not). |
+| **Venue time ⇒ distinct event** | Yes on archived block `timestampNs` (different whole-second block times ⇒ different blocks and transactions; `venue_timestamp_ns` is `None` downstream). |
 | **Clock** | Following runs on `receivedTimestampNs`; backfills run on whole-second block time (`timestampNs`); `supports_venue_time`: **no** |
 | **Seeding & backfill** | Seeds from 1-minute `snapshot`s (fresh archive must start at/before deployment); **backfillable** from RPC or ClickHouse |
 | **Simulation & trading** | Order-by-order queue model · [KURU2 Order Entry](../order-entry/kuru2.md) (maker fills come from this live stream) |
@@ -16,7 +19,7 @@ On-chain order-by-order spot feed for Kuru's second-generation protocol on Monad
 
 ::: warning Watch out
 - **Book cannot be read from chain state:** the contract has no per-order book view. The recorder rebuilds the book from events alone, checks the top 10 levels against `getL2Book` once per window, and logs any discrepancy — it **cannot repair** drift, and a drifted live book stays valid unless it crosses.
-- **`minSizeAfterBlock` stale-size caps are not modeled:** the contract enforces them without emitting an event, so an order using one can overstate resting depth (the first such order per market is logged).
+- **`minSizeAfterBlock` stale-size caps are not modeled:** this optional order field automatically caps a resting order's fillable size after a target block height if unrefreshed, without emitting an on-chain event, so an order using one can overstate resting depth (the first such order per market is logged).
 - **Fresh archives must start at or before deployment:** starting an unseeded archive after deployment (blocks 113639072–113639202) is refused unless `ALLOW_EMPTY_BOOK_START=true`. Adding a market deployed later (like `ANTx` at block 123023539) requires backfilling it from its own deployment first.
 :::
 
@@ -37,7 +40,7 @@ The recorder fetches logs for each market address and decodes three events in ch
 
 - **`BookUpdatesPacked`:** one record per resting order (`BookLive` → order add) or non-trade removal (`BookDelete` for cancel, replace, or self-match cleanup → order remove), plus `OperationSentinel` outcome records.
 - **`TradesPacked`:** one record per maker fill with the maker order's remaining size. Active fills are the sole source of a fill's depth reduction; passive fills hit a passive band.
-- **`PassiveBandUpdated`:** a passive band's new inventory; its displayed bid at `lowPrice` and ask `passiveSpreadTicks * tickSize` above it are recomputed exactly as the contract does.
+- **`PassiveBandUpdated`:** a passive band is an on-chain mini-AMM embedded directly inside KURU2's order book that posts synthetic two-sided depth behind active resting orders at a fixed spread (`passiveSpreadTicks * tickSize`), shifting its quotes as fills change its inventory. On each `PassiveBandUpdated` event, the band's displayed bid at `lowPrice` and ask `passiveSpreadTicks * tickSize` above it are recomputed exactly as the contract does.
 
 What replay and live consumers receive (`SourceExchange::Kuru2`):
 

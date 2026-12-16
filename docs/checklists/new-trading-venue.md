@@ -2,7 +2,7 @@
 
 - Read `docs/architecture/prod-strategy-architecture.md` and
   `docs/concepts/order-management.md` first. Hyperliquid (#320, then #411)
-  is the reference for an off-chain venue, Perpl or Crystal for an on-chain
+  is the reference for an off-chain venue, Crystal for an on-chain
   one.
 - Record the venue first (see [New Market Data Sources](new-market-data-source.md)).
   A strategy trades from its live stream, and simulation replays its recordings.
@@ -16,7 +16,8 @@
   enabled only once recordings show how its trades are ordered against the
   book messages that show them. Measure this as described in
   `docs/concepts/simulator-fill-model/level-venue-measurements.md`
-  ("Enabling another venue"), record the result there, and set `images` and
+  ("Enabling another venue"), record the result there, and set `images`
+  (whether the venue sends periodic full-book snapshots) and
   `book_lead_ns` from it. A venue with no queue model is refused by the
   simulation spec, and the queue model must never be guessed: with the wrong
   book lead, a trade the book showed first is counted twice against the
@@ -37,9 +38,10 @@
   set `fills_report_fees: false`; the adapter then charges configured or
   default fees.
 - Live order size rules and simulated ones must agree. Size the strategy's
-  orders with the venue's grid, minimum quantity, and minimum value from
-  `order_rules`, and record the same limits in the market definition so
-  `recorded_size_rules` gives them to simulation.
+  orders with the venue's grid (quantity step), minimum quantity, and minimum
+  value (notional, `price × quantity`) from `order_rules`, and record the same
+  limits in the market definition so `recorded_size_rules` gives them to
+  simulation.
 - Avoid duplicating order-entry boilerplate across venues. Order entry runs on
   its own `<venue>-oe` worker thread (`WorkerVenue`), so the main thread only
   enqueues requests and drains events. Reuse shared infrastructure
@@ -51,7 +53,8 @@
   against the venue's own market data, cancel resting orders through
   `resting_at_startup`, and read the starting position from the account
   (perps) or from `target_base_quantity` (spot) in `venue_position`. Refuse
-  to start on an order in another market.
+  to start on an order in another market (which signals another strategy or
+  trader is sharing this wallet).
 - Record all common order-entry timestamps
   (`docs/core-workflow/post-trade-analysis.md`, "Latency Timestamps") and do
   not throw away exchange timestamps. The strategy holds each action record
@@ -72,14 +75,41 @@
   vs. relayed/forwarded submission), benchmark them to see which is faster
   and document the measurements and chosen path on the venue's page under
   `docs/venues/order-entry/`.
+- Keep the order-entry hot path allocation-lean and profile it before opening
+  a PR:
+  - **Local prepare/encode/sign (`action_enqueue_ts -> send_start_ts`):**
+    measure wall-clock (`us/op`) and callgrind (`Ir`) on submit, cancel, and
+    modify encoding and signing (e.g. against the fake venue or a small release
+    benchmark) and remediate clear hotspots — such as recomputing static
+    EIP-712 domain separators or key derivations per order, building
+    `serde_json::Value` / `json!()` trees instead of typed `Serialize` structs,
+    re-parsing config/hex/decimals per request, or making synchronous RPC/REST
+    lookups (nonce, gas, metadata) on the hot path instead of caching or
+    incrementing locally.
+  - **Private response/fill parsing (`answer_observed_ts -> response_apply_ts`)
+    and transport reuse:** parse private websocket order-update and fill
+    streams with typed `Deserialize` structs rather than `serde_json::Value`
+    DOM trees, and keep HTTP/TLS clients and websocket connections persistent
+    (never creating a client or handshake per request).
+  - **Live/testnet hop breakdown:** during the live/testnet check, inspect and
+    report p50/p99 hop latencies from `actions.csv` and `responses.csv`
+    (`action_enqueue_ts -> send_start_ts`, `send_start_ts -> send_done_ts`, and
+    `send_done_ts -> answer_observed_ts`; see
+    `docs/checklists/performance-optimization.md#live-tick-to-trade`) to catch
+    head-of-line blocking or slow local signing/serialization.
+  - **Offline simulation:** if the venue adds custom simulator or fill-model
+    code rather than reusing the shared `Levels` / `OrderByOrder` models, also
+    profile `strategy_simulation` with callgrind and `--profile` (see
+    `docs/core-workflow/profiling.md`).
 - Map every venue refusal to a specific `RejectReason`. Local checks
   (tick, size, minimum value) must be classified as such, so a strategy
   repeating them stops quickly. `VenueError` is for refusals nothing else
   covers, not the default.
 - Recover a lost connection, or fail. After a reconnect, settle every open
   order from the venue's order status and fill history. A fill the strategy
-  did not place, a liquidation, or a position the fills do not explain is
-  fatal. On a fatal, and on shutdown with orders open, cancel them.
+  did not place, a liquidation (forced venue close on low margin), or a
+  position the fills do not explain is fatal. On a fatal, and on shutdown with
+  orders open, cancel them.
 - Wire the config through: a `VenueConfig` variant with its `KeyUse`,
   validation, `worker_venue`, `multi_venue`, `venue_position`,
   `wallet_lock` (claim the key, and the account if it differs),

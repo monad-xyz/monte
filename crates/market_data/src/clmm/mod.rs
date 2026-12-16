@@ -38,18 +38,30 @@ pub(crate) enum Fees {
     /// Uniswap v3: the pool's fee. The protocol takes its cut out of that
     /// fee, so a swapper pays the same whatever the cut is.
     Univ3 { fee: u32 },
+    /// Aero Slipstream: dynamic swap fee read from `pool.fee()` at snapshot/verify
+    /// time, carried in [`pool::PoolState::dynamic_fee_pips`] and falling back
+    /// to `default_fee`.
+    Slipstream { default_fee: u32 },
 }
 
 impl Fees {
     /// What selling `currency0` (zero for one) and buying it (one for zero)
-    /// pay, given the pool's protocol fee as its state holds it.
-    pub(crate) fn swap_fees(&self, protocol_fee: u32) -> (u32, u32) {
+    /// pay, given the pool's protocol fee and optional dynamic swap fee.
+    pub(crate) fn swap_fees(
+        &self,
+        protocol_fee: u32,
+        dynamic_fee_pips: Option<u32>,
+    ) -> (u32, u32) {
         match *self {
             Self::Univ4 { lp_fee } => (
                 monte_venues::univ4::zero_for_one_fee(protocol_fee, lp_fee),
                 monte_venues::univ4::one_for_zero_fee(protocol_fee, lp_fee),
             ),
             Self::Univ3 { fee } => (fee, fee),
+            Self::Slipstream { default_fee } => {
+                let fee = dynamic_fee_pips.unwrap_or(default_fee);
+                (fee, fee)
+            }
         }
     }
 }

@@ -87,9 +87,56 @@ pub(crate) fn read_rows_while<T: DeserializeOwned>(
     Ok(())
 }
 
-struct CompiledSchema {
-    plan: Vec<Node>,
-    root: usize,
+/// Decode every record in `path`, in file order, using a schema-compiled direct
+/// decoder when `compile` recognizes the file's schema, or falling back to
+/// `serde` [`DeserializeOwned`] otherwise.
+pub(crate) fn read_rows_with<P, T: DeserializeOwned>(
+    path: &Path,
+    compile: impl FnOnce(&CompiledSchema) -> Option<P>,
+    mut decode: impl FnMut(&P, &CompiledSchema, &mut &[u8]) -> DecodeResult<T>,
+    mut consume: impl FnMut(T) -> Result<()>,
+) -> Result<()> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut input = bytes.as_slice();
+    let header =
+        Header::read(&mut input).with_context(|| format!("failed to read {}", path.display()))?;
+    let fast_plan = compile(&header.schema);
+    let mut block = Vec::new();
+    while !input.is_empty() {
+        let (count, borrowed) = header
+            .next_block(&mut input, &mut block)
+            .with_context(|| format!("failed to decode {}", path.display()))?;
+        let mut records = borrowed.unwrap_or(block.as_slice());
+        if let Some(plan) = &fast_plan {
+            for _ in 0..count {
+                let row = decode(plan, &header.schema, &mut records)
+                    .with_context(|| format!("failed to decode {}", path.display()))?;
+                consume(row)?;
+            }
+        } else {
+            for _ in 0..count {
+                let row = T::deserialize(Decoder {
+                    plan: &header.schema.plan,
+                    node: header.schema.root,
+                    input: &mut records,
+                })
+                .with_context(|| format!("failed to decode {}", path.display()))?;
+                consume(row)?;
+            }
+        }
+        ensure!(
+            records.is_empty(),
+            "failed to decode {}: block has trailing bytes",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+pub(crate) struct CompiledSchema {
+    pub(crate) plan: Vec<Node>,
+    pub(crate) root: usize,
 }
 
 fn compiled_schema(schema_bytes: &[u8]) -> Result<Arc<CompiledSchema>> {
@@ -125,6 +172,116 @@ pub(crate) fn read_all<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
         Ok(())
     })?;
     Ok(rows)
+}
+
+/// Read a single metadata value from an Avro object container file header
+/// without reading the body or parsing/validating `avro.schema`.
+///
+/// Validates the OCF magic, complete metadata map, presence of `avro.schema`,
+/// and the 16-byte sync marker so empty or half-written segments return `Err`,
+/// matching `apache_avro::Reader::new`'s readability check.
+pub(crate) fn read_header_metadata(path: &Path, target_key: &str) -> Result<Option<Vec<u8>>> {
+    use std::io::{BufRead, BufReader, Read};
+
+    const MAX_HEADER_BYTES: u64 = 16 * 1024 * 1024;
+
+    fn read_varint<R: Read>(reader: &mut R) -> Result<i64> {
+        let mut raw = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let mut byte = [0u8; 1];
+            reader.read_exact(&mut byte)?;
+            let b = byte[0];
+            raw |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return Ok(((raw >> 1) as i64) ^ -((raw & 1) as i64));
+            }
+            shift += 7;
+            ensure!(shift < 64, "Avro varint overflow");
+        }
+    }
+
+    fn read_len<R: Read>(reader: &mut R) -> Result<usize> {
+        let n = read_varint(reader)?;
+        usize::try_from(n).map_err(|_| anyhow!("negative Avro length {n}"))
+    }
+
+    fn skip_exact<R: BufRead>(reader: &mut R, mut remaining: usize) -> Result<()> {
+        while remaining > 0 {
+            let buf = reader.fill_buf()?;
+            ensure!(!buf.is_empty(), "unexpected EOF in Avro header");
+            let n = remaining.min(buf.len());
+            reader.consume(n);
+            remaining -= n;
+        }
+        Ok(())
+    }
+
+    fn read_exact_vec<R: BufRead>(reader: &mut R, len: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(len.min(8 * 1024));
+        let mut remaining = len;
+        while remaining > 0 {
+            let buf = reader.fill_buf()?;
+            ensure!(!buf.is_empty(), "unexpected EOF in Avro header");
+            let n = remaining.min(buf.len());
+            out.extend_from_slice(&buf[..n]);
+            reader.consume(n);
+            remaining -= n;
+        }
+        Ok(out)
+    }
+
+    let file =
+        std::fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut reader = BufReader::with_capacity(8 * 1024, file.take(MAX_HEADER_BYTES));
+    let mut magic = [0u8; 4];
+    reader.read_exact(&mut magic)?;
+    ensure!(&magic == MAGIC, "not an Avro object container file");
+
+    let target = target_key.as_bytes();
+    let mut key_buf = Vec::new();
+    let mut has_schema = false;
+    let mut found = None;
+    loop {
+        let raw_count = read_varint(&mut reader)?;
+        if raw_count == 0 {
+            break;
+        }
+        let count = if raw_count < 0 {
+            let _block_bytes = read_len(&mut reader)?;
+            usize::try_from(
+                raw_count
+                    .checked_neg()
+                    .ok_or_else(|| anyhow!("Avro block count overflow"))?,
+            )?
+        } else {
+            usize::try_from(raw_count)?
+        };
+        for _ in 0..count {
+            let key_len = read_len(&mut reader)?;
+            if key_len != b"avro.schema".len() && key_len != target.len() {
+                skip_exact(&mut reader, key_len)?;
+                let val_len = read_len(&mut reader)?;
+                skip_exact(&mut reader, val_len)?;
+                continue;
+            }
+            key_buf.resize(key_len, 0);
+            reader.read_exact(&mut key_buf)?;
+            let val_len = read_len(&mut reader)?;
+            if key_buf.as_slice() == b"avro.schema" {
+                has_schema = true;
+            }
+            if key_buf.as_slice() == target {
+                found = Some(read_exact_vec(&mut reader, val_len)?);
+            } else {
+                skip_exact(&mut reader, val_len)?;
+            }
+        }
+    }
+    ensure!(has_schema, "Avro header missing avro.schema");
+    let mut sync = [0u8; SYNC_LEN];
+    reader.read_exact(&mut sync)?;
+    Ok(found)
 }
 
 struct Header {
@@ -188,8 +345,7 @@ impl Header {
         match self.codec {
             Codec::Null => Ok((count, Some(raw))),
             Codec::Zstandard(_) => {
-                block.clear();
-                zstd::stream::copy_decode(raw, &mut *block)
+                decompress_zstd_block(raw, block)
                     .context("failed to decompress zstd Avro block")?;
                 Ok((count, None))
             }
@@ -203,9 +359,57 @@ impl Header {
     }
 }
 
+fn decompress_zstd_block(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    use std::cell::RefCell;
+    use zstd::stream::raw::{Decoder as ZstdDecoder, InBuffer, Operation, OutBuffer};
+
+    thread_local! {
+        static ZSTD_DECODER: RefCell<Option<ZstdDecoder<'static>>> = const { RefCell::new(None) };
+    }
+
+    out.clear();
+    if raw.is_empty() {
+        return Ok(());
+    }
+    ZSTD_DECODER.with(|cell| -> Result<()> {
+        let mut guard = cell.borrow_mut();
+        let decoder = match guard.as_mut() {
+            Some(dec) => {
+                dec.reinit()?;
+                dec
+            }
+            None => guard.insert(ZstdDecoder::new()?),
+        };
+        let mut in_buf = InBuffer::around(raw);
+        loop {
+            if out.capacity() - out.len() < 4096 {
+                out.reserve(64 * 1024);
+            }
+            let prev_in = in_buf.pos;
+            let prev_out = out.len();
+            let mut out_buf = OutBuffer::around_pos(&mut *out, prev_out);
+            let remaining_hint = decoder.run(&mut in_buf, &mut out_buf)?;
+            let made_progress = in_buf.pos > prev_in || out.len() > prev_out;
+            if remaining_hint == 0 {
+                if in_buf.pos >= raw.len() {
+                    return Ok(());
+                }
+                decoder.reinit()?;
+                continue;
+            }
+            if !made_progress {
+                if in_buf.pos >= raw.len() {
+                    anyhow::bail!("truncated zstd Avro block");
+                }
+                anyhow::bail!("zstd decoder made no progress");
+            }
+        }
+    })
+}
+
 /// A writer schema compiled to what decoding needs: named references resolved
 /// and logical types reduced to the encoding they ride on.
-enum Node {
+pub(crate) enum Node {
     Null,
     Boolean,
     Int,
@@ -332,7 +536,14 @@ impl From<anyhow::Error> for DecodeError {
     }
 }
 
-type DecodeResult<T> = std::result::Result<T, DecodeError>;
+pub(crate) type DecodeResult<T> = std::result::Result<T, DecodeError>;
+
+impl DecodeError {
+    #[cold]
+    pub(crate) fn new(msg: impl Into<String>) -> Self {
+        Self(msg.into())
+    }
+}
 
 #[cold]
 fn unexpected_eof() -> DecodeError {
@@ -355,17 +566,17 @@ fn block_count_overflow() -> DecodeError {
 }
 
 #[cold]
-fn union_index_out_of_range(index: i64) -> DecodeError {
+pub(crate) fn union_index_out_of_range(index: i64) -> DecodeError {
     DecodeError(format!("Avro union index {index} out of range"))
 }
 
 #[cold]
-fn enum_index_out_of_range(index: i64) -> DecodeError {
+pub(crate) fn enum_index_out_of_range(index: i64) -> DecodeError {
     DecodeError(format!("Avro enum index {index} out of range"))
 }
 
 #[inline(always)]
-fn take<'de>(input: &mut &'de [u8], len: usize) -> DecodeResult<&'de [u8]> {
+pub(crate) fn take<'de>(input: &mut &'de [u8], len: usize) -> DecodeResult<&'de [u8]> {
     if input.len() < len {
         return Err(unexpected_eof());
     }
@@ -375,7 +586,22 @@ fn take<'de>(input: &mut &'de [u8], len: usize) -> DecodeResult<&'de [u8]> {
 }
 
 #[inline(always)]
-fn read_long(input: &mut &[u8]) -> DecodeResult<i64> {
+pub(crate) fn read_bool(input: &mut &[u8]) -> DecodeResult<bool> {
+    match take(input, 1)?[0] {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(DecodeError(format!("invalid Avro boolean {other}"))),
+    }
+}
+
+#[inline(always)]
+pub(crate) fn read_double(input: &mut &[u8]) -> DecodeResult<f64> {
+    let bytes: [u8; 8] = take(input, 8)?.try_into().expect("8 bytes");
+    Ok(f64::from_le_bytes(bytes))
+}
+
+#[inline(always)]
+pub(crate) fn read_long(input: &mut &[u8]) -> DecodeResult<i64> {
     let (&first, rest) = input.split_first().ok_or_else(unexpected_eof)?;
     if first & 0x80 == 0 {
         *input = rest;
@@ -405,7 +631,7 @@ fn read_long_multibyte<'a>(
 }
 
 #[inline(always)]
-fn skip_varint(input: &mut &[u8]) -> DecodeResult<()> {
+pub(crate) fn skip_varint(input: &mut &[u8]) -> DecodeResult<()> {
     let (&first, mut rest) = input.split_first().ok_or_else(unexpected_eof)?;
     if first & 0x80 == 0 {
         *input = rest;
@@ -423,25 +649,130 @@ fn skip_varint(input: &mut &[u8]) -> DecodeResult<()> {
 }
 
 #[inline(always)]
-fn read_len(input: &mut &[u8]) -> DecodeResult<usize> {
+pub(crate) fn read_len(input: &mut &[u8]) -> DecodeResult<usize> {
     usize::try_from(read_long(input)?).map_err(|_| negative_len())
 }
 
 #[inline(always)]
-fn read_bytes<'de>(input: &mut &'de [u8]) -> DecodeResult<&'de [u8]> {
+pub(crate) fn read_bytes<'de>(input: &mut &'de [u8]) -> DecodeResult<&'de [u8]> {
     let len = read_len(input)?;
     take(input, len)
+}
+
+#[inline(always)]
+pub(crate) fn read_str<'de>(input: &mut &'de [u8]) -> DecodeResult<&'de str> {
+    let bytes = read_bytes(input)?;
+    std::str::from_utf8(bytes).map_err(|e| DecodeError(format!("invalid UTF-8 in Avro string: {e}")))
 }
 
 /// The item count of the next array or map block; a negative count is
 /// followed by the block's byte size, which decoding does not need.
 #[inline]
-fn block_len(input: &mut &[u8]) -> DecodeResult<usize> {
+pub(crate) fn block_len(input: &mut &[u8]) -> DecodeResult<usize> {
     let count = read_long(input)?;
     if count < 0 {
         read_long(input)?;
     }
     usize::try_from(count.unsigned_abs()).map_err(|_| block_count_overflow())
+}
+
+/// Pre-compiled skip instruction for an unused record field, avoiding recursive
+/// `skip_node` dispatch for primitives and nullable primitives.
+#[derive(Clone, Copy)]
+pub(crate) enum SkipOp {
+    Null,
+    Fixed(usize),
+    Varint,
+    Bytes,
+    NullableVarint { null_idx: i64 },
+    NullableFixed { null_idx: i64, size: usize },
+    NullableBytes { null_idx: i64 },
+    Complex(usize),
+}
+
+pub(crate) fn compile_skip(plan: &[Node], node: usize) -> SkipOp {
+    match &plan[node] {
+        Node::Null => SkipOp::Null,
+        Node::Boolean => SkipOp::Fixed(1),
+        Node::Float => SkipOp::Fixed(4),
+        Node::Double => SkipOp::Fixed(8),
+        Node::Fixed(n) => SkipOp::Fixed(*n),
+        Node::Int | Node::Long | Node::Enum(_) => SkipOp::Varint,
+        Node::Bytes | Node::String => SkipOp::Bytes,
+        Node::Union(branches) if branches.len() == 2 => {
+            let (null_idx, other) = if matches!(plan[branches[0]], Node::Null) {
+                (0i64, branches[1])
+            } else if matches!(plan[branches[1]], Node::Null) {
+                (1i64, branches[0])
+            } else {
+                return SkipOp::Complex(node);
+            };
+            match &plan[other] {
+                Node::Boolean => SkipOp::NullableFixed { null_idx, size: 1 },
+                Node::Float => SkipOp::NullableFixed { null_idx, size: 4 },
+                Node::Double => SkipOp::NullableFixed { null_idx, size: 8 },
+                Node::Fixed(n) => SkipOp::NullableFixed {
+                    null_idx,
+                    size: *n,
+                },
+                Node::Int | Node::Long | Node::Enum(_) => SkipOp::NullableVarint { null_idx },
+                Node::Bytes | Node::String => SkipOp::NullableBytes { null_idx },
+                _ => SkipOp::Complex(node),
+            }
+        }
+        _ => SkipOp::Complex(node),
+    }
+}
+
+#[inline(always)]
+pub(crate) fn skip_op(op: SkipOp, plan: &[Node], input: &mut &[u8]) -> DecodeResult<()> {
+    match op {
+        SkipOp::Null => Ok(()),
+        SkipOp::Fixed(n) => {
+            take(input, n)?;
+            Ok(())
+        }
+        SkipOp::Varint => skip_varint(input),
+        SkipOp::Bytes => {
+            let len = read_len(input)?;
+            take(input, len)?;
+            Ok(())
+        }
+        SkipOp::NullableVarint { null_idx } => {
+            let idx = read_long(input)?;
+            if idx == null_idx {
+                Ok(())
+            } else if idx == 1 - null_idx {
+                skip_varint(input)
+            } else {
+                Err(union_index_out_of_range(idx))
+            }
+        }
+        SkipOp::NullableFixed { null_idx, size } => {
+            let idx = read_long(input)?;
+            if idx == null_idx {
+                Ok(())
+            } else if idx == 1 - null_idx {
+                take(input, size)?;
+                Ok(())
+            } else {
+                Err(union_index_out_of_range(idx))
+            }
+        }
+        SkipOp::NullableBytes { null_idx } => {
+            let idx = read_long(input)?;
+            if idx == null_idx {
+                Ok(())
+            } else if idx == 1 - null_idx {
+                let len = read_len(input)?;
+                take(input, len)?;
+                Ok(())
+            } else {
+                Err(union_index_out_of_range(idx))
+            }
+        }
+        SkipOp::Complex(node) => skip_node(plan, node, input),
+    }
 }
 
 #[inline]
@@ -456,7 +787,7 @@ fn union_branch(plan: &[Node], node: usize, input: &mut &[u8]) -> DecodeResult<u
         .ok_or_else(|| union_index_out_of_range(index))
 }
 
-fn skip_node(plan: &[Node], node: usize, input: &mut &[u8]) -> DecodeResult<()> {
+pub(crate) fn skip_node(plan: &[Node], node: usize, input: &mut &[u8]) -> DecodeResult<()> {
     match &plan[node] {
         Node::Null => Ok(()),
         Node::Boolean => {

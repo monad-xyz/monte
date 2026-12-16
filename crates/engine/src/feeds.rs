@@ -6,8 +6,8 @@
 //! [`FeedIndex`]. Whatever it needs about the feed's venue on every update is
 //! decided once, when the feed is built, rather than parsed from the ID again.
 
-use crate::market_data::SourceExchange;
-use monte_core::InstrumentId;
+use crate::market_data::{MarketUpdateHeader, SourceExchange};
+use monte_core::{InstrumentId, Timestamp};
 use monte_feed::Feed;
 
 /// Where a feed sits in its Engine. Assigned when the feed is built and never
@@ -38,6 +38,14 @@ struct FeedSlot {
     order_by_order: bool,
     /// See `SourceExchange::trades_lead_the_book`.
     trades_lead_the_book: bool,
+    /// See `SourceExchange::trades_lead_the_book_by_sequence`.
+    trades_lead_the_book_by_sequence: bool,
+    /// Highest `source_sequence` seen on a book snapshot or level update for
+    /// this feed (reset on an empty unseed snapshot).
+    last_book_source_sequence: Option<u64>,
+    /// Highest `venue_timestamp_ns` seen on a book snapshot or level update
+    /// for this feed (reset on an empty unseed snapshot).
+    last_book_venue_timestamp_ns: Option<Timestamp>,
 }
 
 /// One Feed per instrument. Iterating, `keys`, and `values` go in instrument
@@ -122,8 +130,91 @@ impl Feeds {
         slot.order_by_order && slot.feed.is_valid()
     }
 
-    pub(crate) fn trades_lead_the_book_at(&self, index: FeedIndex) -> bool {
-        self.slot(index).trades_lead_the_book
+    /// Whether a public trade should be applied to the local book on arrival.
+    pub(crate) fn should_apply_trade_impact_at(
+        &self,
+        index: FeedIndex,
+        header: Option<&MarketUpdateHeader>,
+    ) -> bool {
+        let slot = self.slot(index);
+        if slot.trades_lead_the_book {
+            return true;
+        }
+        if !slot.trades_lead_the_book_by_sequence {
+            return false;
+        }
+        let Some(header) = header else {
+            return false;
+        };
+        let Some(trade_seq) = header.source_sequence else {
+            return false;
+        };
+        if slot
+            .last_book_source_sequence
+            .is_some_and(|book_seq| trade_seq <= book_seq)
+        {
+            return false;
+        }
+        if let (Some(trade_ts), Some(book_ts)) = (
+            header.venue_timestamp_ns,
+            slot.last_book_venue_timestamp_ns,
+        ) && trade_ts <= book_ts
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Record the book's latest sequence and venue timestamp from a snapshot
+    /// (resetting both when `seeded` is false, i.e. an empty unseed snapshot,
+    /// or when the snapshot carries no header).
+    pub(crate) fn note_book_snapshot_header_at(
+        &mut self,
+        index: FeedIndex,
+        seeded: bool,
+        header: Option<&MarketUpdateHeader>,
+    ) {
+        let slot = &mut self.slots[index.get()];
+        if !seeded {
+            slot.last_book_source_sequence = None;
+            slot.last_book_venue_timestamp_ns = None;
+            return;
+        }
+        match header {
+            Some(header) => {
+                slot.last_book_source_sequence = header.source_sequence;
+                slot.last_book_venue_timestamp_ns = header.venue_timestamp_ns;
+            }
+            None => {
+                slot.last_book_source_sequence = None;
+                slot.last_book_venue_timestamp_ns = None;
+            }
+        }
+    }
+
+    /// Advance the book's latest sequence and venue timestamp from a level
+    /// update.
+    pub(crate) fn note_book_update_header_at(
+        &mut self,
+        index: FeedIndex,
+        header: Option<&MarketUpdateHeader>,
+    ) {
+        let Some(header) = header else {
+            return;
+        };
+        let slot = &mut self.slots[index.get()];
+        if let Some(seq) = header.source_sequence {
+            slot.last_book_source_sequence = Some(
+                slot.last_book_source_sequence
+                    .map_or(seq, |prev| prev.max(seq)),
+            );
+        }
+        if let Some(ts) = header.venue_timestamp_ns {
+            slot.last_book_venue_timestamp_ns = Some(
+                slot.last_book_venue_timestamp_ns
+                    .map_or(ts, |prev| prev.max(ts)),
+            );
+        }
     }
 
     /// Whether the mark changed.
@@ -165,6 +256,9 @@ impl Feeds {
             gapped: false,
             order_by_order: source.is_order_by_order(),
             trades_lead_the_book: source.trades_lead_the_book(),
+            trades_lead_the_book_by_sequence: source.trades_lead_the_book_by_sequence(),
+            last_book_source_sequence: None,
+            last_book_venue_timestamp_ns: None,
         });
         self.by_id.insert(position, index);
         self.by_instrument.insert(instrument, index);
@@ -182,5 +276,91 @@ impl std::ops::Index<&InstrumentId> for Feeds {
     fn index(&self, instrument: &InstrumentId) -> &Feed {
         self.get(instrument)
             .unwrap_or_else(|| panic!("no market data feed for {instrument}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::market_data::{GenericSourceEventType, SourceEventType};
+
+    fn header(
+        instrument: &str,
+        source_sequence: Option<u64>,
+        venue_timestamp_ns: Option<Timestamp>,
+    ) -> MarketUpdateHeader {
+        let mut h = MarketUpdateHeader::new(
+            1,
+            instrument,
+            SourceEventType::Generic(GenericSourceEventType::PublicTrade),
+        );
+        h.source_sequence = source_sequence;
+        h.venue_timestamp_ns = venue_timestamp_ns;
+        h
+    }
+
+    #[test]
+    fn atlas_sequence_gated_trade_cleaning_respects_sequence_venue_time_and_unseed_resets() {
+        let mut feeds = Feeds::default();
+        let idx = feeds.push(Feed::new("ATLAS.BTCUSDTP"));
+
+        // Missing header or missing source_sequence never cleans.
+        assert!(!feeds.should_apply_trade_impact_at(idx, None));
+        assert!(!feeds.should_apply_trade_impact_at(
+            idx,
+            Some(&header("ATLAS.BTCUSDTP", None, Some(200)))
+        ));
+
+        // Seeded order_book snapshot at seq=100, ts=1000.
+        feeds.note_book_snapshot_header_at(
+            idx,
+            true,
+            Some(&header("ATLAS.BTCUSDTP", Some(100), Some(1000))),
+        );
+        assert!(feeds.should_apply_trade_impact_at(
+            idx,
+            Some(&header("ATLAS.BTCUSDTP", Some(105), Some(1020)))
+        ));
+        assert!(!feeds.should_apply_trade_impact_at(
+            idx,
+            Some(&header("ATLAS.BTCUSDTP", Some(100), Some(1020)))
+        ));
+        assert!(!feeds.should_apply_trade_impact_at(
+            idx,
+            Some(&header("ATLAS.BTCUSDTP", Some(105), Some(1000)))
+        ));
+
+        // Real-time bbo update (seq=None, ts=1050) blocks trades with ts <= 1050.
+        feeds.note_book_update_header_at(
+            idx,
+            Some(&header("ATLAS.BTCUSDTP", None, Some(1050))),
+        );
+        assert!(!feeds.should_apply_trade_impact_at(
+            idx,
+            Some(&header("ATLAS.BTCUSDTP", Some(110), Some(1050)))
+        ));
+        assert!(feeds.should_apply_trade_impact_at(
+            idx,
+            Some(&header("ATLAS.BTCUSDTP", Some(110), Some(1051)))
+        ));
+
+        // Empty unseed snapshot resets both watermarks.
+        feeds.note_book_snapshot_header_at(idx, false, None);
+        assert!(feeds.should_apply_trade_impact_at(
+            idx,
+            Some(&header("ATLAS.BTCUSDTP", Some(1), Some(1)))
+        ));
+
+        // Seeded snapshot with header == None also clears prior watermarks.
+        feeds.note_book_snapshot_header_at(
+            idx,
+            true,
+            Some(&header("ATLAS.BTCUSDTP", Some(500), Some(5000))),
+        );
+        feeds.note_book_snapshot_header_at(idx, true, None);
+        assert!(feeds.should_apply_trade_impact_at(
+            idx,
+            Some(&header("ATLAS.BTCUSDTP", Some(10), Some(10)))
+        ));
     }
 }

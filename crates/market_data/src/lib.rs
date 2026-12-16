@@ -7,9 +7,11 @@
 
 pub mod aftermath_perps;
 pub mod archive_lock;
+pub mod atlas;
 mod avro_decode;
 pub mod avro_files;
 mod background_avro_writer;
+pub mod based;
 pub mod binance;
 pub mod bitget;
 pub mod bybit;
@@ -49,10 +51,10 @@ pub mod nats_auth;
 pub mod okx;
 mod okx_book_merger;
 mod onchain;
-pub mod perpl;
 pub mod polymarket;
 pub mod process_lock;
 pub mod pyth;
+pub mod qfex;
 mod quantity_scaling;
 pub mod recorded_instruments;
 pub mod recorder_common;
@@ -61,9 +63,11 @@ pub mod replay;
 mod rotating_writer;
 pub mod segment_compaction;
 mod sequenced_obu;
+pub mod slipstream;
 mod stale_orders;
 pub mod sui_bcs;
 pub mod sui_onchain;
+pub mod tardis;
 #[cfg(test)]
 mod test_env;
 mod thread_priority;

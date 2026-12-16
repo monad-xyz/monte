@@ -165,13 +165,6 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             requires_post_only: true,
             ..NO_ADAPTER
         },
-        // `Change` names the exchange's order ID, which only the ack provides.
-        // No cancel-all: `execOrders` takes a `Cancel` per order.
-        "PERPL" => VenueCapabilities {
-            client_order_ids: false,
-            requires_post_only: true,
-            ..NO_ADAPTER
-        },
         // The trader order ID is assigned before sending; no modify. A signed
         // `cancelAll` with `targetScope` `Instrument` cancels the instrument,
         // and each order it removes gets its own `Cancelled` report (measured
@@ -215,6 +208,19 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             requires_post_only: false,
             fills_report_fees: true,
             cancel_all: true,
+        },
+        // Orders are named by client order ID (`clientOrderId`, 16 bytes),
+        // assigned before sending; `cancelOrder` takes it as its target, so an
+        // order can be cancelled before its answer (ATLAS API docs, Trading).
+        // The adapter sends no modify: `replaceOrder` always rests a GTC
+        // order and loses queue priority, which a taker does not need.
+        // Resting orders need not be post-only. Each fill report on
+        // `stream.orders` carries its fee. No cancel-all: `cancelAllOrders`
+        // takes every order the account rests on the market, other writers'
+        // too, so shutdown cancels each order by client order ID.
+        "ATLAS" => VenueCapabilities {
+            modify: ModifySupport::Unsupported,
+            ..NO_ADAPTER
         },
         // Orders are named by client order index, assigned before sending;
         // cancels take it (docs.lighter.xyz, Signing Transactions: "Cancel
@@ -265,6 +271,24 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             requires_post_only: false,
             fills_report_fees: true,
             cancel_all: false,
+        },
+        // Established from Based API documentation (docs.based.trade/differences)
+        // and the Based API server implementation (apps/api, rust/crates/based-api):
+        // orders carry a client order ID (`newClientOrderId`) assigned before
+        // sending, and cancels (`DELETE /fapi/v1/order`) and modifies
+        // (`PUT /fapi/v1/order`) take `origClientOrderId`. `PUT /fapi/v1/order`
+        // runs Atlas's atomic one-step replace under the same `orderId` and
+        // `clientOrderId`; a refused modify (such as a post-only `GTX` order
+        // moved to a crossing price, `-5022`) leaves the parent resting.
+        // Because `clientOrderId` is reused across modifies, modifies are not
+        // pipelined. Resting orders need not be post-only. Every fill reports
+        // its commission and quote commission asset (`n`/`N` and `commission`).
+        // `DELETE /fapi/v1/allOpenOrders` scoped to one symbol cancels all
+        // resting orders on that symbol and emits a `CANCELED` report per order.
+        "BASED" => VenueCapabilities {
+            rejected_modify_keeps_parent: true,
+            cancel_all: true,
+            ..NO_ADAPTER
         },
         // Established from Binance Spot and USD-M Futures API documentation;
         // `rejected_modify_keeps_parent: false` was measured on USD-M testnet,
@@ -378,6 +402,30 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             cancel_all: true,
             ..NO_ADAPTER
         },
+        // Established from QFEX API docs (`docs.qfex.com`, 2026-12):
+        // - Orders carry a unique `client_order_id` assigned before sending,
+        //   and `cancel_order` with `cancel_order_id_type: "client_order_id"`
+        //   cancels by it (enabling cancels before ACK).
+        // - `modify_order` takes the venue-assigned `order_id` (known after
+        //   ACK), replaces `order_id` on success, and rejects partially filled
+        //   orders (`CANNOT_MODIFY_PARTIAL_FILL`), so modifies are supported
+        //   without pipelining (`ModifyPipelining::None`). Rejected modifies
+        //   leave the resting order intact per QFEX error status docs (should
+        //   be verified live).
+        // - Both `LIMIT GTC` (500 ms speed bump) and `ALO GTC` (no speed bump)
+        //   are accepted, so resting orders need not be post-only.
+        // - `fill_response` and `get_user_trades` report per-fill `fee`.
+        // - `cancel_all_orders` has no symbol filter and spans the whole
+        //   account, so `cancel_all` stays false.
+        "QFEX" => VenueCapabilities {
+            client_order_ids: true,
+            modify: ModifySupport::Supported,
+            rejected_modify_keeps_parent: true,
+            modify_pipelining: ModifyPipelining::None,
+            requires_post_only: false,
+            fills_report_fees: true,
+            cancel_all: false,
+        },
         _ => NO_ADAPTER,
     }
 }
@@ -440,16 +488,6 @@ mod tests {
                 false,
             ),
             (
-                "PERPL",
-                false,
-                ModifySupport::Supported,
-                true,
-                ModifyPipelining::None,
-                true,
-                true,
-                false,
-            ),
-            (
                 "HELLOTRADE",
                 true,
                 ModifySupport::Unsupported,
@@ -465,6 +503,16 @@ mod tests {
                 ModifySupport::Supported,
                 false,
                 ModifyPipelining::Unordered,
+                false,
+                true,
+                false,
+            ),
+            (
+                "ATLAS",
+                true,
+                ModifySupport::Unsupported,
+                true,
+                ModifyPipelining::None,
                 false,
                 true,
                 false,
@@ -518,6 +566,16 @@ mod tests {
                 false,
                 true,
                 false,
+            ),
+            (
+                "BASED",
+                true,
+                ModifySupport::Supported,
+                true,
+                ModifyPipelining::None,
+                false,
+                true,
+                true,
             ),
             (
                 "BINANCE",
@@ -578,6 +636,16 @@ mod tests {
                 false,
                 true,
                 true,
+            ),
+            (
+                "QFEX",
+                true,
+                ModifySupport::Supported,
+                true,
+                ModifyPipelining::None,
+                false,
+                true,
+                false,
             ),
         ];
         for (

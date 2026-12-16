@@ -445,3 +445,104 @@ fn two_rows_deltas_stay_two_level_batches_on_the_fast_path() {
         .unwrap();
     assert!(parsed_boundary.packet.is_none());
 }
+
+#[test]
+fn atlas_source_sequence_trade_id_and_venue_time_match_across_canonical_and_serde() {
+    let atlas_env = |source: &str, event_ts: u64, recv_ts: u64, updates: &str| {
+        format!(
+            r#"{{"schema_version":1,"feed_id":"ATLAS.BTCUSDTP.default","exchange":"ATLAS","instrument":"BTCUSDTP","market_type":"perp","channel":"default","publisher_sequence":7,"publisher_session_id":"s","packet_type":"Data","event_ts_ns":{event_ts},"received_ts_ns":{recv_ts},"normalized_ts_ns":{event_ts},{source}"updates":[{updates}],"published_ts_ns":99}}"#
+        )
+        .into_bytes()
+    };
+
+    // 1. Canonical fast path: BookSnapshot + source_sequence, BookDelta + source_sequence,
+    //    Trade with core:<seq>:<idx> trade_id, Trade with non-core trade_id.
+    let cases = [
+        (
+            atlas_env(
+                r#""source":{"source_sequence":120},"#,
+                1000,
+                1080,
+                r#"{"asks":[{"price":70300.0,"quantity":1.0}],"bids":[{"price":70200.0,"quantity":2.0}],"type":"BookSnapshot"}"#,
+            ),
+            Some(120),
+            Some(1000),
+            true,
+        ),
+        (
+            atlas_env(
+                r#""source":{"source_sequence":125},"#,
+                1050,
+                1130,
+                r#"{"price":70300.0,"qty_after":0.5,"side":"sell","type":"BookDelta"}"#,
+            ),
+            Some(125),
+            Some(1050),
+            true,
+        ),
+        (
+            atlas_env(
+                r#""source":{"source_sequence":null},"#,
+                1060,
+                1140,
+                r#"{"price":70300.0,"quantity":0.2,"side":"buy","trade_id":"core:128:0","type":"Trade"}"#,
+            ),
+            Some(128),
+            Some(1060),
+            true,
+        ),
+        // event_ts_ns == received_ts_ns -> venue_timestamp_ns must be None (matching replay::venue_time).
+        (
+            atlas_env(
+                r#""source":{},"#,
+                1200,
+                1200,
+                r#"{"asks":[],"bids":[],"type":"BookSnapshot"}"#,
+            ),
+            None,
+            None,
+            true,
+        ),
+        // Negative source_sequence falls back to serde and gracefully maps to None.
+        (
+            atlas_env(
+                r#""source":{"source_sequence":-5},"#,
+                1070,
+                1150,
+                r#"{"price":70300.0,"qty_after":0.4,"side":"sell","type":"BookDelta"}"#,
+            ),
+            None,
+            Some(1070),
+            false,
+        ),
+    ];
+
+    for (payload, expected_seq, expected_vts, expect_canonical) in cases {
+        assert_eq!(
+            canonical::parse_envelope(&payload).is_some(),
+            expect_canonical,
+            "canonical path mismatch for {}",
+            String::from_utf8_lossy(&payload)
+        );
+        let parsed = parse_venue_envelope(&payload).unwrap().unwrap();
+        let two_pass = parse_venue_envelope_in_two_passes(&payload).unwrap().unwrap();
+        assert_eq!(parsed.packet, two_pass.packet);
+        let updates = parsed.packet.unwrap().into_updates();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].header.source_sequence, expected_seq);
+        assert_eq!(updates[0].header.venue_timestamp_ns, expected_vts);
+    }
+
+    // Duplicate `source_sequence` key inside `source` must NOT succeed on canonical path
+    // (must fall back to serde, which rejects duplicate fields).
+    let dup = atlas_env(
+        r#""source":{"source_sequence":1,"source_sequence":2},"#,
+        1000,
+        1080,
+        r#"{"price":70300.0,"qty_after":0.5,"side":"sell","type":"BookDelta"}"#,
+    );
+    assert!(canonical::parse_envelope(&dup).is_none());
+    assert!(parse_venue_envelope(&dup).is_err());
+    assert!(parse_venue_envelope_in_two_passes(&dup).is_err());
+}
+

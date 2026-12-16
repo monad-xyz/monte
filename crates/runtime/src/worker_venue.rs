@@ -1,10 +1,10 @@
-//! Live venues whose order entry runs on a worker thread (Crystal, Perpl,
-//! HelloTrade, Hyperliquid, Lighter): the one type the live runner drives for all of
+//! Live venues whose order entry runs on a worker thread (Crystal,
+//! HelloTrade, Hyperliquid, Lighter, ATLAS): the one type the live runner drives for all of
 //! them, and the size limits each sits behind.
 
 use crate::{
-    RuntimeBuildError, aftermath_perps, binance, bybit, coinbase, crystal, hellotrade,
-    hyperliquid, kraken, lighter, okx, perpl, univ3, univ4,
+    RuntimeBuildError, aftermath_perps, atlas, based, binance, bybit, coinbase, crystal, hellotrade,
+    hyperliquid, kraken, lighter, okx, univ3, univ4,
 };
 use monte_config::VenueConfig;
 use monte_execution::{ExecutionLimits, GuardedExecutionVenue};
@@ -53,10 +53,6 @@ pub fn build_worker_live_venue(
             univ4::univ4_shutdown_grace(venue),
             OrderSizeRules::default(),
         )),
-        VenueConfig::Perpl(venue) => {
-            let (live, order_rules) = perpl::build_perpl_live_venue(config)?;
-            Ok((live, perpl::perpl_shutdown_grace(venue), order_rules))
-        }
         VenueConfig::HelloTrade(venue) => {
             let (live, order_rules) = hellotrade::build_hellotrade_live_venue(config)?;
             Ok((
@@ -81,6 +77,10 @@ pub fn build_worker_live_venue(
             let (live, order_rules) = crate::extended::build_extended_live_venue(config)?;
             Ok((live, crate::extended::extended_shutdown_grace(venue), order_rules))
         }
+        VenueConfig::Atlas(venue) => {
+            let (live, order_rules) = atlas::build_atlas_live_venue(config)?;
+            Ok((live, atlas::atlas_shutdown_grace(venue), order_rules))
+        }
         VenueConfig::Lighter(venue) => {
             let (live, order_rules) = lighter::build_lighter_live_venue(config)?;
             Ok((live, lighter::lighter_shutdown_grace(venue), order_rules))
@@ -88,6 +88,10 @@ pub fn build_worker_live_venue(
         VenueConfig::Okx(venue) => {
             let (live, order_rules) = okx::build_okx_live_venue(config)?;
             Ok((live, okx::okx_shutdown_grace(venue), order_rules))
+        }
+        VenueConfig::Based(venue) => {
+            let (live, order_rules) = based::build_based_live_venue(config)?;
+            Ok((live, based::based_shutdown_grace(venue), order_rules))
         }
         VenueConfig::Binance(venue) => {
             let (live, order_rules) = binance::build_binance_live_venue(config)?;
@@ -100,6 +104,10 @@ pub fn build_worker_live_venue(
         VenueConfig::Coinbase(venue) => {
             let (live, order_rules) = coinbase::build_coinbase_live_venue(config)?;
             Ok((live, coinbase::coinbase_shutdown_grace(venue), order_rules))
+        }
+        VenueConfig::Qfex(venue) => {
+            let (live, order_rules) = crate::qfex::build_qfex_live_venue(config)?;
+            Ok((live, crate::qfex::qfex_shutdown_grace(venue), order_rules))
         }
         VenueConfig::Travix(venue) => {
             let (live, order_rules) = crate::travix::build_travix_live_venue(config)?;

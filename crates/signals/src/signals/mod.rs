@@ -1,9 +1,11 @@
 mod accumulator;
 mod aggregate;
+mod aggressor_trade_impulse;
 mod blockchain_attr;
 mod bollinger_band;
 mod book_field;
 mod book_price;
+mod candle_field;
 mod cond;
 mod constant;
 mod ema;
@@ -29,9 +31,11 @@ mod weighted_ema;
 
 pub(crate) use accumulator::build_accumulator_signal;
 pub(crate) use aggregate::build_aggregate_signal;
+pub(crate) use aggressor_trade_impulse::build_aggressor_trade_impulse_signal;
 pub(crate) use blockchain_attr::build_blockchain_attr_signal;
 pub(crate) use bollinger_band::build_bollinger_band_signal;
 pub(crate) use book_field::build_book_field_signal;
+pub(crate) use candle_field::build_candle_field_signal;
 pub(crate) use cond::build_cond_signal;
 pub(crate) use constant::build_constant_signal;
 pub(crate) use ema::build_ema_signal;

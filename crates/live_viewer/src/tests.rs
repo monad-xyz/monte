@@ -973,31 +973,31 @@ fn live_instruments_are_listed_until_unseen_for_the_ttl() {
     let start = Instant::now();
     let seen = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
 
-    shared.note_live_instruments_at(seen(&["PERPL.SOLAUSDP", "OKX.BTCUSDTP"]), start);
+    shared.note_live_instruments_at(seen(&["UPBIT.SOLKRW", "OKX.BTCUSDTP"]), start);
     assert_eq!(
         shared.snapshot().available_instruments,
-        ["OKX.BTCUSDTP", "PERPL.SOLAUSDP"]
+        ["OKX.BTCUSDTP", "UPBIT.SOLKRW"]
     );
     let event = rx.try_recv().unwrap();
     assert!(event.starts_with("event: instruments\n"), "{event}");
     assert!(
-        event.contains(r#"{"available_instruments":["OKX.BTCUSDTP","PERPL.SOLAUSDP"]}"#),
+        event.contains(r#"{"available_instruments":["OKX.BTCUSDTP","UPBIT.SOLKRW"]}"#),
         "{event}"
     );
 
     // Seeing the same instruments again changes nothing a client is sent.
     let later = start + Duration::from_secs(60);
-    shared.note_live_instruments_at(seen(&["PERPL.SOLAUSDP"]), later);
+    shared.note_live_instruments_at(seen(&["UPBIT.SOLKRW"]), later);
     assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
 
     // A quiet pass keeps both until the TTL from when each was last seen.
     shared.note_live_instruments_at(seen(&[]), start + LIVE_INSTRUMENT_TTL / 2);
     assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
     shared.note_live_instruments_at(seen(&[]), start + LIVE_INSTRUMENT_TTL);
-    assert_eq!(shared.snapshot().available_instruments, ["PERPL.SOLAUSDP"]);
+    assert_eq!(shared.snapshot().available_instruments, ["UPBIT.SOLKRW"]);
     let event = rx.try_recv().unwrap();
     assert!(
-        event.contains(r#"{"available_instruments":["PERPL.SOLAUSDP"]}"#),
+        event.contains(r#"{"available_instruments":["UPBIT.SOLKRW"]}"#),
         "{event}"
     );
     shared.note_live_instruments_at(seen(&[]), later + LIVE_INSTRUMENT_TTL);
@@ -1087,12 +1087,12 @@ fn discovery_stays_subscribed_to_the_publishers_instrument_lists() {
     send_msg(&mut socket, "md.okx.instruments", json!("not a list"));
     send_msg(
         &mut socket,
-        "md.perpl.instruments",
+        "md.upbit.instruments",
         json!({"packet_type": "Heartbeat", "instruments": [
-            market("md.perpl.solausdp.default", "PERPL", "PERPL.SOLAUSDP"),
+            market("md.upbit.solkrw.default", "UPBIT", "UPBIT.SOLKRW"),
         ]}),
     );
-    wait_for(&["KURU1.MONUSDC", "PERPL.SOLAUSDP"]);
+    wait_for(&["KURU1.MONUSDC", "UPBIT.SOLKRW"]);
     // Still subscribed: a list long after the first is noted too.
     std::thread::sleep(Duration::from_millis(300));
     send_msg(
@@ -1102,7 +1102,7 @@ fn discovery_stays_subscribed_to_the_publishers_instrument_lists() {
             market("md.okx.btcusdtp.default", "OKX", "BTCUSDTP"),
         ]}),
     );
-    wait_for(&["KURU1.MONUSDC", "OKX.BTCUSDTP", "PERPL.SOLAUSDP"]);
+    wait_for(&["KURU1.MONUSDC", "OKX.BTCUSDTP", "UPBIT.SOLKRW"]);
 
     // The server goes away; discovery reports it, having subscribed to
     // nothing but the lists.

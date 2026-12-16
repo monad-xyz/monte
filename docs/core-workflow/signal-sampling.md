@@ -12,10 +12,12 @@ build feature/target matrices for model fitting.
 - **Warmup feeds Signals without writing rows,** so stateful Signals are
   settled by `start_ts`.
 - **Lookaheads are research targets, never live inputs:** each records a
-  Signal's value at a later time, trade count, BBO change, or volume.
+  Signal's value at a later time, trade count, BBO (best bid and offer) change,
+  or volume.
 - **Only a successful exit means a complete CSV;** a failed run can leave a
   partial file.
 
+Trading concepts: [Trading & Market-Making Primer](../trading-primer.md).
 Phase order: [Packet Lifecycle](../architecture/packet-lifecycle.md#signal-sampling-consumer).
 Choosing Signals: [Signal Library](../signals/README.md). Viewing a run:
 [Signal Viewer](signal-viewer.md).
@@ -31,10 +33,11 @@ Choosing Signals: [Signal Library](../signals/README.md). Viewing a run:
 
 ## Quick Example
 
-Samples fixed-notional depth once per second for one instrument. Set
-`market_data_root` to a directory holding recorded segments (to try signal
-sampling locally with zero setup, see the bundled-fixture example in
-`examples/local_quickstart.py` and the [5-Minute Quickstart](../quickstart.md)).
+Samples fixed-notional (`price × quantity` in quote currency) depth once per
+second for one instrument. Set `market_data_root` to a directory holding
+recorded segments (to try signal sampling locally with zero setup, see the
+bundled test-data example in `examples/local_quickstart.py` and the
+[5-Minute Quickstart](../quickstart.md)).
 
 ```python
 from pathlib import Path
@@ -101,13 +104,14 @@ from monte.signal_sampling import (
 
 - `BookSampler`: book updates for one instrument. Matches every book update,
   best price changes only, or best price/quantity changes.
-  - A trade that changes the book, by cleaning a level or proving resting
-    orders stale, counts as a book update in that trade's packet, and as a
-    best price or best price/quantity change when it moves the best bid or
-    offer.
-  - On aggregate venues that publish multi-level book batches, a batch is one
-    market-data update even when it touches many levels, so the sampler does
-    not fire once per level.
+  - A trade that changes the book, by cleaning a level (sweeping all resting
+    size at that price) or proving resting orders stale, counts as a book
+    update in that trade's packet, and as a best price or best price/quantity
+    change when it moves the best bid or offer.
+  - On aggregate venues (L2 price-level totals rather than L3 order-by-order
+    books) that publish multi-level book batches, a batch is one market-data
+    update even when it touches many levels, so the sampler does not fire once
+    per level.
 - `TradeSampler`: trades for one instrument, optionally filtered by minimum
   quantity.
 - `ClockSampler`: fires at absolute `interval_ms` boundaries strictly after
@@ -122,8 +126,9 @@ from monte.signal_sampling import (
     difference, not a percentage.
 - `ImpulseSampler`: fires during market-data update processing when its
   `input_signal` emits a value or validity notification. Meant for impulses
-  such as `TradeAttrImpulse`, but not restricted to them.
-- `EndSampler`: fires once, at `end_ts`, after every packet and clock tick
+  (one-packet event pulses that reset at packet end) such as
+  `TradeAttrImpulse`, but not restricted to them.
+- `EndSampler`: fires once, at `end_ts`, after every packet and clock event
   before it. Paired with `Aggregate` Signals whose `start_ns` is the window
   start, its row holds a window's statistics, such as one hour's trade count,
   volume, price range, and average spread. Give the run warmup, an `init_ts`
@@ -186,8 +191,8 @@ Where each sampler writes:
 | `BookSampler`, `TradeSampler` with `intra_packet=True` | One row as each matching update is processed (the older behavior) | Values after that update |
 | `ImpulseSampler` | During market-data update processing, before pre-reset end-of-packet callbacks; never from end-of-packet or cleanup callbacks | Notifications from book or trade update callbacks |
 | `EOPSignalSampler` | In the same packet-tail pass as default `BookSampler`/`TradeSampler` | Packet-final impulse values and Signals derived from them, such as `Accumulator` |
-| `ClockSampler` | One row per tick | Pre-cleanup values at the tick |
-| `EndSampler` | One row at `end_ts`, after the last packet and clock tick; advances `now_ns` to `end_ts` first, like a `ClockSampler` tick with no packet | Values after the last packet's cleanup |
+| `ClockSampler` | One row per clock event | Pre-cleanup values at the clock event |
+| `EndSampler` | One row at `end_ts`, after the last packet and clock event; advances `now_ns` to `end_ts` first, like a `ClockSampler` event with no packet | Values after the last packet's cleanup |
 
 - No rows are written during after-packet cleanup; impulses reset after
   signal sampling has observed the packet-final state.

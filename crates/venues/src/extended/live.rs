@@ -10,7 +10,10 @@ use super::orders::{OrderTracker, WsOrder, WsTrade};
 use super::signing::{OrderSettlementInput, StarkSigner, parse_felt_hex, sign_order};
 use super::units::MarketUnits;
 use super::{MarketKind, USER_AGENT, instrument_id_for_market};
-use crate::live_session::{SessionEnd, disconnected, fatal, spawn_session_with};
+use crate::live_session::{
+    SessionEnd, disconnected, drain_commands_during_recovery, fatal,
+    reject_command_during_recovery, spawn_session_with,
+};
 use crate::resting_at_startup::{RestingAtStartup, RestingOrders, cancel_resting_at_startup};
 use crate::worker::{
     COMMAND_CAPACITY, Stamp, UntimedRequests, WorkerCommand, WorkerOutput, WorkerVenue,
@@ -779,10 +782,7 @@ async fn run_worker(
         let end = run_session(&mut state, &mut ws, &mut rx, &output).await;
         match end {
             SessionEnd::Shutdown => {
-                if state.tracker.has_live_orders() {
-                    let _ = state.rest.mass_cancel_market(&state.config.market_name).await;
-                }
-                let _ = state.rest.set_deadmanswitch(0).await;
+                shutdown_cleanup(&state).await;
                 return;
             }
             SessionEnd::Fatal { error, .. } => {
@@ -806,28 +806,8 @@ async fn run_worker(
                         )));
                     }
                     // Reject any commands arriving while disconnected; exit promptly on shutdown.
-                    loop {
-                        match rx.try_recv() {
-                            Ok(cmd) => {
-                                let ts = now_timestamp_ns();
-                                output.answered_locally(&cmd);
-                                output.emit_all(cmd.rejected(
-                                    ts,
-                                    RejectReason::NotSent("Extended reconnecting".to_owned()),
-                                ));
-                            }
-                            Err(mpsc::error::TryRecvError::Empty) => break,
-                            Err(mpsc::error::TryRecvError::Disconnected) => {
-                                if state.tracker.has_live_orders() {
-                                    let _ = state
-                                        .rest
-                                        .mass_cancel_market(&state.config.market_name)
-                                        .await;
-                                }
-                                let _ = state.rest.set_deadmanswitch(0).await;
-                                return;
-                            }
-                        }
+                    if drain_commands_during_recovery(&mut rx, &output, "Extended") {
+                        break ReconnectResult::Shutdown;
                     }
                     match connect_account_ws(state.config.ws_url(), &state.config.api_key).await {
                         Ok(new_ws) => break ReconnectResult::Connected(new_ws),
@@ -839,12 +819,7 @@ async fn run_worker(
                                     biased;
                                     cmd = rx.recv() => match cmd {
                                         Some(cmd) => {
-                                            let ts = now_timestamp_ns();
-                                            output.answered_locally(&cmd);
-                                            output.emit_all(cmd.rejected(
-                                                ts,
-                                                RejectReason::NotSent("Extended reconnecting".to_owned()),
-                                            ));
+                                            reject_command_during_recovery(cmd, &output, "Extended");
                                         }
                                         None => {
                                             break;
@@ -862,10 +837,7 @@ async fn run_worker(
                 };
                 match reconnected {
                     ReconnectResult::Shutdown => {
-                        if state.tracker.has_live_orders() {
-                            let _ = state.rest.mass_cancel_market(&state.config.market_name).await;
-                        }
-                        let _ = state.rest.set_deadmanswitch(0).await;
+                        shutdown_cleanup(&state).await;
                         return;
                     }
                     ReconnectResult::Connected(new_ws) => {
@@ -877,6 +849,12 @@ async fn run_worker(
                             return;
                         }
                         let _ = state.rest.set_deadmanswitch(DMS_COUNTDOWN_SECS).await;
+                        // Refuse anything queued during reconnect, settlement, or
+                        // dead-man switch re-arm so stale orders never reach `run_session()`.
+                        if drain_commands_during_recovery(&mut rx, &output, "Extended") {
+                            shutdown_cleanup(&state).await;
+                            return;
+                        }
                     }
                     ReconnectResult::Failed(err) => {
                         let _ = state.rest.mass_cancel_market(&state.config.market_name).await;
@@ -888,6 +866,13 @@ async fn run_worker(
             }
         }
     }
+}
+
+async fn shutdown_cleanup(state: &SessionState) {
+    if state.tracker.has_live_orders() {
+        let _ = state.rest.mass_cancel_market(&state.config.market_name).await;
+    }
+    let _ = state.rest.set_deadmanswitch(0).await;
 }
 
 async fn run_session(

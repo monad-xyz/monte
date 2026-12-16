@@ -8,6 +8,9 @@ On-chain concentrated-liquidity AMM feed for Uniswap v4 pools across supported E
 | **Chain & finality** | Ethereum (`1`), Monad (`143`), HyperEVM (`999`), Base (`8453`), Arbitrum One (`42161`), Elysium (`99901`) · `default` records **finalized** blocks; `proposed` publishes from proposed blocks |
 | **Book** | **Level** book drawn at replay/live from pool state (1 level/tick out to 500 ticks / ~5% either side, with `CurveRange` per level); two streams (`incremental` + 1-minute `snapshot`s) |
 | **Trades vs. book** | **Same packet** — each `Swap` emits a `TradeUpdate` (swapper's side) followed by a `MultiLevelBookUpdate` |
+| **Per-event updates** | Yes for price/liquidity-moving pool logs — each `Swap`, `ModifyLiquidity`, and `ProtocolFeeUpdated` archives 1:1 and emits updates when touching the ±500-tick window (`Donate` is omitted). |
+| **Same-event correlation** | Yes in Avro and on book updates via `(blockNumber, transactionIndex)` / `transactionHash` and `logIndex` (`BlockchainAttrs`); a `Swap`'s `TradeUpdate` carries no `BlockchainAttrs` and is paired positionally right before its `MultiLevelBookUpdate`. |
+| **Venue time ⇒ distinct event** | Yes on archived block `timestampNs` (different whole-second block times ⇒ different blocks and transactions; `venue_timestamp_ns` is `None` downstream). |
 | **Clock** | Following runs on `receivedTimestampNs`; backfills run on whole-second block time (`timestampNs`); `supports_venue_time`: **no** |
 | **Seeding & backfill** | Seeds from PoolManager storage via `extsload` (auto-repairs on window-boundary mismatch); **backfillable** (~2 min for 6 h of MON/USDC) |
 | **Simulation & trading** | CLMM fill model (no order-queue model) · [UNIV4 Order Entry](../order-entry/univ4.md) |
@@ -44,7 +47,7 @@ Shared on-chain recording behavior (modes, windows, snapshots, resume, finalized
   - **Chain ID:** EIP-155 chain ID read from RPC (`eth_chainId`) and written into the market definition. Supported chains are Ethereum (`1`), Monad (`143`), HyperEVM (`999`), Base (`8453`), Arbitrum One (`42161`), and Elysium (`99901`); unknown chains are refused at startup.
   - **Fee in pips:** included because a pair has one pool per fee, and expressed in pips rather than basis points because basis points can be fractional (a 9-pip pool would be 0.9 bp).
   - **Name collisions:** a second pool that would take a name already listed (such as a wrapped native pool beside a native pool of the same fee) is refused at startup.
-- **Inverted pools are recorded and tradeable:** quote currencies have two priority tiers — USD stables (`USDC`, `AUSD`, `USDT`, `USDT0`, `USDE`, `USDH`) above the chain's native asset (`MON`, `ETH`, or `HYPE`, native and wrapped), above everything else. When `currency0` has strictly higher quote priority than `currency1` (for example `USDC`/`cbBTC`, `USDC`/`WETH`, or `MON`/memecoin, while `MON`/`USDC` and `WETH`/`USDC` stay straight), the name puts `currency1` first (`CBBTCUSDC`, `ETHUSDC`, `MEMEMON`). The pool key stays in address order, while the book inverts prices so the named base is `currency1`: each level's price is the reciprocal, its quantity is the `currency1` the pool trades over that tick, and both sides stay best first. Uniswap v3 uses the same orientation rule.
+- **Inverted pools are recorded and tradeable:** Uniswap sorts `currency0 < currency1` lexicographically by token contract address rather than by trading base/quote convention, so a stablecoin or native token often lands in `currency0`. Quote currencies have two priority tiers — USD stables (`USDC`, `AUSD`, `USDT`, `USDT0`, `USDE`, `USDH`) above the chain's native asset (`MON`, `ETH`, or `HYPE`, native and wrapped), above everything else. When `currency0` has strictly higher quote priority than `currency1` (for example `USDC`/`cbBTC`, `USDC`/`WETH`, or `MON`/memecoin, while `MON`/`USDC` and `WETH`/`USDC` stay straight), the name puts `currency1` first (`CBBTCUSDC`, `ETHUSDC`, `MEMEMON`). The pool key stays in address order, while the book inverts prices so the named base is `currency1`: each level's price is the reciprocal, its quantity is the `currency1` the pool trades over that tick, and both sides stay best first. Uniswap v3 uses the same orientation rule.
 - **Refused pools** (refused rather than named, so no name changes if supported later):
   - pools with hooks (whose hooks can change swap behavior);
   - pools with a dynamic fee (which only hooks can set).
@@ -62,6 +65,8 @@ The recorder fetches three PoolManager events filtered to the listed pool IDs, a
 `Donate` changes no price or liquidity and is not recorded. The book is drawn at replay from the archived events by the same code that powers the live stream, so drawing logic can change without re-recording.
 
 #### How the Book Is Drawn
+
+Unlike a central limit order book (CLOB) with discrete resting orders at explicit prices, an AMM holds continuous liquidity along a bonding curve with no order book of its own. Monte discretizes each 1-bp tick of that curve into a synthetic price level so the Engine, signals, and simulator can consume AMM pools through the same book interface as CLOB venues.
 
 A tick `t` covers prices `1.0001^t` to `1.0001^(t+1)` (one basis point), and the liquidity active over it is constant. Each level is keyed by its tick out to 500 ticks (about 5%) either side of the price. Base and quote here are the named base and quote; for a straight pool (`currency0` is base) a tick's price rises with `t`:
 
@@ -95,7 +100,7 @@ Ranges travel beside the levels rather than on them: each `BookUpdate` carries `
 - **Exact cost of any size:** `PriceForSize`, `PriceForNotional`, and `PriceForRestingQuantity` price levels with a `CurveRange` along their curve (liquidity follows from quantity and range; fee follows from `price / far_price`). On MON/USDC this moved `PriceForNotional` by about 0.5 bp toward the taker compared with pricing every level at its far edge.
 - **Level edges:** `BookField` exposes `near_price` and `far_price` at every level.
 - **Fallback for range-unaware readers:** a reader that ignores ranges sees a conservative book where every price is one a taker gets or beats.
-- **Scope:** only UNIV3 and UNIV4 levels carry a range; on every other venue the range is `None` and `near_price` / `far_price` are invalid.
+- **Scope:** only UNIV3, UNIV4, and SLIPSTREAM levels carry a range; on every other venue the range is `None` and `near_price` / `far_price` are invalid.
 - **Tick spacing:** tick spacing (10 on the 0.05% pool) only limits where liquidity can start and end; drawn levels are always one tick wide.
 
 What replay and live consumers receive (`SourceExchange::Univ4`, a level venue):
@@ -127,7 +132,7 @@ What replay and live consumers receive (`SourceExchange::Univ4`, a level venue):
 
 ### Seeding
 
-- **Storage seed via `extsload`:** seeding reads the PoolManager's storage through `extsload` — the pool's `Slot0` (price, tick, fees), active liquidity, every word of its tick bitmap, and the net liquidity of every marked tick (a few calls per pool).
+- **Storage seed via `extsload`:** seeding reads the PoolManager's storage through `extsload` — the pool's `Slot0` (`sqrtPriceX96`, Uniswap's Q64.96 fixed-point representation of `sqrt(currency1 / currency0)`, plus current tick and fees), active liquidity, every word of its tick bitmap, and the net liquidity of every marked tick (a few calls per pool).
 - **Where it seeds:** for a bounded backfill, at the block before `START_BLOCK`. On a live resume, each pool at the block of its own newest archived snapshot. With nothing archived, at the finalized head.
 - **Replay:** seeds from the latest snapshot at or before the requested start, then applies events after that snapshot's block. A pool replayed with no snapshot before its events is refused rather than drawn from nothing.
 

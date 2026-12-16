@@ -58,8 +58,8 @@ fitted_nnls                6.46     ...
 | --- | --- |
 | `PnL ($)` | Net profit or loss in quote currency (USDC), counting both realized cash from fills and the marked value of any remaining inventory. |
 | `Fills` | Number of order executions during the 15-minute window. |
-| `Pass Vol` | Passive (maker) volume filled by resting limit orders on the book. |
-| `Aggr Vol` | Aggressive (taker) volume filled by crossing the spread (`0` here because `Quoter` only posts passive orders). |
+| `Pass Vol` | Passive (maker) volume in **base units** (MON) filled by resting limit orders on the book. |
+| `Aggr Vol` | Aggressive (taker) volume in **base units** (MON) filled by crossing the spread (`0` here because `Quoter` only posts passive orders). |
 | `End Pos` | Ending inventory in **base units** (MON). Positive = long, negative = short, `0` = flat. |
 | `Submits` / `Cancels` | Total order placements and cancellations sent to the simulated exchange. |
 
@@ -109,8 +109,9 @@ flowchart LR
 
 Signals are immutable Python objects that serialize to JSON for Rust to execute.
 Here we build a target `Midpoint` on `KURU2.MONUSDC` and candidate reference
-signals (`Midpoint` and `PriceForSize` at 25k and 100k quantity) across the CEX
-venues:
+signals (`Midpoint` and `PriceForSize` — the volume-weighted price to fill 25k
+or 100k MON into the book, capturing depth beyond the BBO) across centralized
+exchange (CEX) venues:
 
 ```python
 from monte.signals import Midpoint, PriceForSize
@@ -155,7 +156,8 @@ writes `train_samples.csv`. Learn more: [Signal Sampling](core-workflow/signal-s
 ### Step C — Fit a `LinearCombination` valuation
 
 Using `train_samples.csv`, Python runs a linear regression predicting the
-2-second price move from the centered reference signals (this quickstart script
+2-second price move from the reference signals relative to the target midpoint
+(`ref_signal - target_midpoint`; this quickstart script
 uses a simple non-negative linear fit to stay stdlib-only; in your own research
 you can use ordinary linear regression, Lasso, Ridge, decision trees, etc.), and
 wraps the result into a `LinearCombination` signal:
@@ -175,7 +177,8 @@ strategy process. Learn more: [Fit a Model](core-workflow/fitting-a-model.md).
 
 We build two `Strategy` configs — one quoting around the raw `KURU2.MONUSDC`
 midpoint, and one quoting around our fitted `valuation` — and run both in
-parallel over the held-out 15-minute window with realistic 400 ms order latency:
+parallel over the held-out 15-minute window with realistic 400 ms order latency
+(matching Monad's on-chain block cadence):
 
 ```python
 from monte.strategy import (
@@ -197,6 +200,7 @@ strategy = Strategy(
         )
     ],
     pnl_mark_signal=target_midpoint,
+    # Quote-currency ($) drawdown thresholds: switch to ReducePosition at $4k, Stopped at $5k
     pnl_monitor_params={"drawdown_reduce": 4000, "drawdown_shutdown": 5000},
 )
 ```

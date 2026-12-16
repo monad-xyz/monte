@@ -279,9 +279,9 @@ impl OnchainVenue for Kuru2Venue {
     /// Compare the top of each book with `getL2Book`. The book cannot be
     /// repaired from an aggregate view, so a difference is reported, loudly,
     /// rather than fixed; a failed check never stops recording.
-    async fn verify(&self, state: &mut Kuru2State, at: &BlockRef) -> Result<()> {
+    async fn verify(&self, state: &mut Kuru2State, at: &BlockRef) -> Result<super::super::onchain::VerifyOutcome> {
         if !block_is_recent_for_verify(at) {
-            return Ok(());
+            return Ok(Default::default());
         }
         let checks = state.books.iter().map(|book| {
             let market = book.market();
@@ -307,6 +307,6 @@ impl OnchainVenue for Kuru2Venue {
                 ),
             }
         }
-        Ok(())
+        Ok(Default::default())
     }
 }

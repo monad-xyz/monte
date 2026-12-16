@@ -458,15 +458,7 @@ impl<V: SuiVenue> Engine<V> {
             ("last_checkpoint", self.last.sequence.to_string()),
             ("last_checkpoint_digest", self.last.digest.clone()),
         ];
-        let Self {
-            venue,
-            state,
-            windows,
-            ..
-        } = self;
-        windows.publish(settings, end_ns, &header, || {
-            venue.persisted(settings.root, state)
-        })
+        self.windows.publish(settings, end_ns, &header)
     }
 }
 

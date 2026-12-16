@@ -8,6 +8,7 @@ fn updates(kind: LevelEventKind) -> Vec<MarketDataUpdate> {
     LevelEvent {
         timestamp_ns: 1,
         venue_timestamp_ns: None,
+        source_sequence: None,
         kind,
     }
     .into_updates(InstrumentId::from("TEST.MONUSD"))
@@ -84,6 +85,7 @@ fn trade_with_no_price_or_size_emits_no_updates() {
             price: 0.0,
             size: 0.0,
             book_trade: true,
+            extra: Default::default(),
         })
         .is_empty()
     );
@@ -97,20 +99,37 @@ fn trade_that_did_not_print_on_the_book_emits_no_updates() {
             price: 101.0,
             size: 3.0,
             book_trade: false,
+            extra: Default::default(),
         })
         .is_empty()
     );
 }
 
+fn empty_archived_trade(side: ArchivedSide, trade_type: Option<ArchivedTradeType>) -> ArchivedPayload {
+    ArchivedPayload::Trade {
+        side,
+        price: 101.0,
+        size: 3.0,
+        trade_id_core_seq: None,
+        trade_type,
+        taker_order_id: None,
+        maker_order_id: None,
+        block_trade: None,
+        rpi: None,
+        count: None,
+        tx_hash: None,
+        is_maker_ask: None,
+        ask_account_id: None,
+        bid_account_id: None,
+        ask_order_id: None,
+        bid_order_id: None,
+    }
+}
+
 #[test]
 fn an_archived_trade_type_decides_whether_a_trade_printed() {
     let book_trade = |kind: Option<&str>| {
-        let payload = ArchivedPayload::Trade {
-            side: ArchivedSide::Buy,
-            price: 101.0,
-            size: 3.0,
-            trade_type: kind.map(archived_trade_type),
-        };
+        let payload = empty_archived_trade(ArchivedSide::Buy, kind.map(archived_trade_type));
         match event_kind(&archive(ArchivedTradeSide::Aggressor), &payload) {
             LevelEventKind::Trade { book_trade, .. } => book_trade,
             _ => panic!("expected a trade"),
@@ -128,12 +147,10 @@ fn an_archived_trade_type_decides_whether_a_trade_printed() {
 fn a_venue_with_no_book_trade_type_keeps_every_trade() {
     // Lighter archives `tradeType` values such as `liquidation`; reading one
     // as Binance's would drop the trade.
-    let payload = ArchivedPayload::Trade {
-        side: ArchivedSide::Buy,
-        price: 101.0,
-        size: 3.0,
-        trade_type: Some(archived_trade_type("liquidation")),
-    };
+    let payload = empty_archived_trade(
+        ArchivedSide::Buy,
+        Some(archived_trade_type("liquidation")),
+    );
     match event_kind(&archive_without_a_book_trade_type(), &payload) {
         LevelEventKind::Trade { book_trade, .. } => assert!(book_trade),
         other => panic!("expected a trade, got {other:?}"),
@@ -154,12 +171,7 @@ fn archived_trade_type(kind: &str) -> ArchivedTradeType {
 }
 
 fn trade(side: ArchivedSide) -> ArchivedPayload {
-    ArchivedPayload::Trade {
-        side,
-        price: 101.0,
-        size: 3.0,
-        trade_type: None,
-    }
+    empty_archived_trade(side, None)
 }
 
 fn archive(trade_side: ArchivedTradeSide) -> LevelArchive {
@@ -193,6 +205,7 @@ fn trade_keeps_an_archived_aggressor_side() {
             price: 101.0,
             size: 3.0,
             book_trade: true,
+            ..
         }
     ));
 }
@@ -229,6 +242,7 @@ fn updates_carry_the_venue_time_of_their_row() {
     let updates = LevelEvent {
         timestamp_ns: 10,
         venue_timestamp_ns: Some(7),
+        source_sequence: None,
         kind: LevelEventKind::L2Update {
             changes: vec![LevelChange {
                 side: Side::Buy,
@@ -251,4 +265,331 @@ fn a_venue_time_equal_to_the_receive_time_is_no_venue_time() {
     assert_eq!(super::super::venue_time(5, 5), None);
     assert_eq!(super::super::venue_time(4, 5), Some(4));
     assert_eq!(super::super::venue_time(6, 5), Some(6));
+}
+
+#[test]
+fn archived_coinbase_and_lighter_trade_metadata_decode_into_venue_variants() {
+    let cb_payload = ArchivedPayload::Trade {
+        side: ArchivedSide::Buy,
+        price: 0.04,
+        size: 100.0,
+        trade_id_core_seq: None,
+        trade_type: None,
+        taker_order_id: Some(ArchivedUuidU128::from_str_inline(
+            "550e8400-e29b-41d4-a716-446655440000",
+        )),
+        maker_order_id: Some(ArchivedUuidU128::from_str_inline(
+            "11111111-2222-3333-4444-555555555555",
+        )),
+        block_trade: None,
+        rpi: None,
+        count: None,
+        tx_hash: None,
+        is_maker_ask: None,
+        ask_account_id: None,
+        bid_account_id: None,
+        ask_order_id: None,
+        bid_order_id: None,
+    };
+    let cb_kind = event_kind(&archive_without_a_book_trade_type(), &cb_payload);
+    let cb_updates = LevelEvent {
+        timestamp_ns: 10,
+        venue_timestamp_ns: None,
+        source_sequence: None,
+        kind: cb_kind,
+    }
+    .into_updates(InstrumentId::from("COINBASE.MONUSD"))
+    .unwrap();
+    assert_eq!(cb_updates.len(), 1);
+    match &cb_updates[0].payload {
+        monte_feed::MarketDataUpdatePayload::PublicTrade(monte_feed::PublicTradeUpdate::Coinbase(
+            cb,
+        )) => {
+            assert_eq!(
+                cb.taker_order_id,
+                Some(0x550e_8400_e29b_41d4_a716_4466_5544_0000)
+            );
+            assert_eq!(
+                cb.maker_order_id,
+                Some(0x1111_1111_2222_3333_4444_5555_5555_5555)
+            );
+        }
+        other => panic!("expected Coinbase public trade, got {other:?}"),
+    }
+
+    let lighter_hex = format!("de{}ad", "00".repeat(38));
+    let lt_payload = ArchivedPayload::Trade {
+        side: ArchivedSide::Sell,
+        price: 0.04,
+        size: 50.0,
+        trade_id_core_seq: None,
+        trade_type: None,
+        taker_order_id: None,
+        maker_order_id: None,
+        block_trade: None,
+        rpi: None,
+        count: None,
+        tx_hash: Some(ArchivedHex40::from_str_inline(&lighter_hex)),
+        is_maker_ask: Some(false),
+        ask_account_id: Some(11),
+        bid_account_id: Some(22),
+        ask_order_id: Some(101),
+        bid_order_id: Some(202),
+    };
+    let lt_kind = event_kind(&archive_without_a_book_trade_type(), &lt_payload);
+    let lt_updates = LevelEvent {
+        timestamp_ns: 20,
+        venue_timestamp_ns: None,
+        source_sequence: None,
+        kind: lt_kind,
+    }
+    .into_updates(InstrumentId::from("LIGHTER.MONUSDCP"))
+    .unwrap();
+    assert_eq!(lt_updates.len(), 1);
+    match &lt_updates[0].payload {
+        monte_feed::MarketDataUpdatePayload::PublicTrade(monte_feed::PublicTradeUpdate::Lighter(
+            lt,
+        )) => {
+            let mut expected = [0u8; 40];
+            expected[0] = 0xde;
+            expected[39] = 0xad;
+            assert_eq!(lt.tx_hash, Some(expected));
+            assert_eq!(lt.is_maker_ask, Some(false));
+            assert_eq!(lt.ask_account_id, Some(11));
+            assert_eq!(lt.bid_account_id, Some(22));
+            assert_eq!(lt.ask_order_id, Some(101));
+            assert_eq!(lt.bid_order_id, Some(202));
+        }
+        other => panic!("expected Lighter public trade, got {other:?}"),
+    }
+}
+
+#[test]
+fn archived_bybit_and_okx_trade_metadata_decode_into_venue_variants() {
+    let bybit_payload = ArchivedPayload::Trade {
+        side: ArchivedSide::Buy,
+        price: 0.04,
+        size: 120.0,
+        trade_id_core_seq: None,
+        trade_type: None,
+        taker_order_id: None,
+        maker_order_id: None,
+        block_trade: Some(true),
+        rpi: Some(false),
+        count: None,
+        tx_hash: None,
+        is_maker_ask: None,
+        ask_account_id: None,
+        bid_account_id: None,
+        ask_order_id: None,
+        bid_order_id: None,
+    };
+    let bybit_kind = event_kind(&archive_without_a_book_trade_type(), &bybit_payload);
+    let bybit_updates = LevelEvent {
+        timestamp_ns: 30,
+        venue_timestamp_ns: None,
+        source_sequence: None,
+        kind: bybit_kind,
+    }
+    .into_updates(InstrumentId::from("BYBIT.MONUSDTP"))
+    .unwrap();
+    assert_eq!(bybit_updates.len(), 1);
+    match &bybit_updates[0].payload {
+        monte_feed::MarketDataUpdatePayload::PublicTrade(monte_feed::PublicTradeUpdate::Bybit(
+            b,
+        )) => {
+            assert_eq!(b.block_trade, Some(true));
+            assert_eq!(b.rpi, Some(false));
+        }
+        other => panic!("expected Bybit public trade, got {other:?}"),
+    }
+
+    let okx_payload = ArchivedPayload::Trade {
+        side: ArchivedSide::Sell,
+        price: 0.04,
+        size: 80.0,
+        trade_id_core_seq: None,
+        trade_type: None,
+        taker_order_id: None,
+        maker_order_id: None,
+        block_trade: None,
+        rpi: None,
+        count: Some(5),
+        tx_hash: None,
+        is_maker_ask: None,
+        ask_account_id: None,
+        bid_account_id: None,
+        ask_order_id: None,
+        bid_order_id: None,
+    };
+    let okx_kind = event_kind(&archive_without_a_book_trade_type(), &okx_payload);
+    let okx_updates = LevelEvent {
+        timestamp_ns: 40,
+        venue_timestamp_ns: None,
+        source_sequence: None,
+        kind: okx_kind,
+    }
+    .into_updates(InstrumentId::from("OKX.MONUSDTP"))
+    .unwrap();
+    assert_eq!(okx_updates.len(), 1);
+    match &okx_updates[0].payload {
+        monte_feed::MarketDataUpdatePayload::PublicTrade(monte_feed::PublicTradeUpdate::Okx(o)) => {
+            assert_eq!(o.count, Some(5));
+        }
+        other => panic!("expected OKX public trade, got {other:?}"),
+    }
+}
+
+#[test]
+fn atlas_source_sequence_and_legacy_trade_id_fallback_match_between_fast_and_serde_decoders() {
+    use apache_avro::{Codec, Schema, Writer, types::Value};
+
+    let schema = Schema::parse_str(include_str!("../../schemas/atlas_market_event.avsc")).unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "monte_atlas_level_archive_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let day = root.join("1970/01/01");
+    std::fs::create_dir_all(&day).unwrap();
+    let seg_path = day.join("1000_2000.avro");
+
+    let make_row = |event_type: &str,
+                    seq_num: i64,
+                    source_seq: Option<i64>,
+                    ts_ns: i64,
+                    recv_ns: i64,
+                    payload: Value| {
+        let event_idx = match event_type {
+            "Snapshot" => 1,
+            "L2Update" => 2,
+            "Trade" => 3,
+            _ => unreachable!(),
+        };
+        Value::Record(vec![
+            (
+                "eventType".into(),
+                Value::Enum(event_idx, event_type.into()),
+            ),
+            ("sequenceNumber".into(), Value::Long(seq_num)),
+            (
+                "sourceSequence".into(),
+                match source_seq {
+                    Some(v) => Value::Union(1, Box::new(Value::Long(v))),
+                    None => Value::Union(0, Box::new(Value::Null)),
+                },
+            ),
+            ("prevUpdateId".into(), Value::Union(0, Box::new(Value::Null))),
+            ("streamSeq".into(), Value::Union(0, Box::new(Value::Null))),
+            ("timestampNs".into(), Value::Long(ts_ns)),
+            ("receivedTimestampNs".into(), Value::Long(recv_ns)),
+            ("marketType".into(), Value::String("perp".into())),
+            ("symbol".into(), Value::String("BTCUSDTP".into())),
+            ("marketId".into(), Value::Long(4_294_967_297)),
+            ("payload".into(), payload),
+        ])
+    };
+    let make_trade = |trade_id: &str| {
+        Value::Union(
+            2,
+            Box::new(Value::Record(vec![
+                ("side".into(), Value::Enum(1, "Buy".into())),
+                ("price".into(), Value::Double(70_000.0)),
+                ("size".into(), Value::Double(0.25)),
+                ("tradeId".into(), Value::String(trade_id.into())),
+                ("liquidation".into(), Value::Boolean(false)),
+            ])),
+        )
+    };
+
+    {
+        let mut writer = Writer::with_codec(&schema, Vec::new(), Codec::Null);
+        writer
+            .append(make_row(
+                "Snapshot",
+                0,
+                Some(100),
+                1000,
+                1050,
+                Value::Union(
+                    0,
+                    Box::new(Value::Record(vec![
+                        (
+                            "bids".into(),
+                            Value::Array(vec![Value::Record(vec![
+                                ("price".into(), Value::Double(69_999.0)),
+                                ("size".into(), Value::Double(1.0)),
+                            ])]),
+                        ),
+                        (
+                            "asks".into(),
+                            Value::Array(vec![Value::Record(vec![
+                                ("price".into(), Value::Double(70_000.0)),
+                                ("size".into(), Value::Double(1.0)),
+                            ])]),
+                        ),
+                    ])),
+                ),
+            ))
+            .unwrap();
+        // New-format trade with explicit sourceSequence
+        writer
+            .append(make_row(
+                "Trade",
+                1,
+                Some(105),
+                1010,
+                1060,
+                make_trade("core:105:0"),
+            ))
+            .unwrap();
+        // Legacy trade with sourceSequence: null and tradeId: "core:108:1"
+        writer
+            .append(make_row(
+                "Trade",
+                2,
+                None,
+                1020,
+                1070,
+                make_trade("core:108:1"),
+            ))
+            .unwrap();
+        std::fs::write(&seg_path, writer.into_inner().unwrap()).unwrap();
+    }
+
+    let archive = LevelArchive {
+        trade_side: ArchivedTradeSide::Aggressor,
+        book_trade_type: None,
+        seeds_from_snapshot: false,
+    };
+    let instrument = InstrumentId::from("ATLAS.BTCUSDTP");
+    let fast_packets = load_level_packets(
+        &archive,
+        &root,
+        &instrument,
+        1000,
+        2000,
+        false,
+        None,
+        #[cfg(feature = "profiling")]
+        None,
+    )
+    .unwrap();
+    let fast_updates: Vec<_> = fast_packets
+        .into_iter()
+        .flat_map(|p| p.into_updates())
+        .collect();
+    let serde_updates = replay_archive_file(&archive, &seg_path, &instrument).unwrap();
+    assert_eq!(fast_updates, serde_updates);
+    let seqs: Vec<_> = fast_updates
+        .iter()
+        .map(|u| u.header.source_sequence)
+        .collect();
+    assert_eq!(seqs, vec![Some(100), Some(105), Some(108)]);
+
+    // Non-ATLAS instruments keep header.source_sequence == None.
+    let non_atlas = replay_archive_file(&archive, &seg_path, &InstrumentId::from("BYBIT.BTCUSDTP"))
+        .unwrap();
+    assert!(non_atlas.iter().all(|u| u.header.source_sequence.is_none()));
+    let _ = std::fs::remove_dir_all(&root);
 }

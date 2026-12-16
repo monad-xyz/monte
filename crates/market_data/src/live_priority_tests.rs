@@ -1,11 +1,11 @@
 use super::*;
 use crate::live_consume::parse_market_data_envelope;
 use monte_core::Side;
-use monte_engine::{BookSnapshot, MarketDataUpdate, PerplSourceEventType};
+use monte_engine::{BookSnapshot, CrystalSourceEventType, MarketDataUpdate};
 use monte_feed::{BookOrder, BookUpdate, Feed, FeedBookLevel, OrderBookUpdate};
 
 #[test]
-fn perpl_snapshot_and_priority_survive_live_transport() {
+fn order_book_snapshot_and_priority_survive_live_transport() {
     let mut first = BookOrder::new("7:50", 10.0);
     first.queue_sequence = Some(1);
     let mut second = BookOrder::new("7:2", 20.0);
@@ -19,27 +19,27 @@ fn perpl_snapshot_and_priority_survive_live_transport() {
     let updates = live_updates_from_market_data_updates(vec![
         MarketDataUpdate::book_snapshot(BookSnapshot::new(
             2,
-            "PERPL.MONAUSDP",
+            "CRYSTAL.MONUSDC",
             vec![FeedBookLevel::new(100.0, vec![first, second])],
             Vec::<FeedBookLevel>::new(),
         )),
-        MarketDataUpdate::perpl_order_update(
-            "PERPL.MONAUSDP",
-            PerplSourceEventType::OrderChanged,
+        MarketDataUpdate::crystal_order_update(
+            "CRYSTAL.MONUSDC",
+            CrystalSourceEventType::OrderDecreased,
             changed,
         ),
     ]);
     let envelope = market_data_envelope(
-        LiveEnvelopeMeta::new("perpl", "MONAUSDP", 1, "test", 2, 2),
+        LiveEnvelopeMeta::new("crystal", "MONUSDC", 1, "test", 2, 2),
         updates,
     );
     let parsed = parse_market_data_envelope(envelope.to_string().as_bytes())
         .unwrap()
         .unwrap();
-    let mut feed = Feed::new("PERPL.MONAUSDP");
+    let mut feed = Feed::new("CRYSTAL.MONUSDC");
     for update in parsed.packet.unwrap().updates() {
         if let Some(s) = update.as_book_snapshot() {
-            feed = Feed::from_levels("PERPL.MONAUSDP", s.bids.clone(), s.asks.clone());
+            feed = Feed::from_levels("CRYSTAL.MONUSDC", s.bids.clone(), s.asks.clone());
         } else if let Some(u) = update.as_order_book_update() {
             assert_eq!(u.queue_sequence, Some(3));
             feed.apply_order_book_update(u);

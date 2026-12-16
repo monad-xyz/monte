@@ -55,6 +55,12 @@ impl ValidationRegistry {
         Self::new(signal_types, Self::DEFAULT_SAMPLER_TYPES.iter().copied())
     }
 
+    pub fn validate_candle_signals(&self, signals: &[SignalConfig]) -> Result<(), ConfigError> {
+        let mut errors = Vec::new();
+        validate_signal_graph(signals, self, &mut errors);
+        finish_validation(errors)
+    }
+
     pub fn register_signal_type(&mut self, signal_type: impl Into<String>) {
         self.signal_types.insert(signal_type.into());
     }
@@ -99,10 +105,12 @@ impl Default for ValidationRegistry {
             "Hold",
             "PreviousPacket",
             "BookField",
+            "CandleField",
             "PassiveOFIImpulse",
             "BlockchainAttr",
             "TradeAttrImpulse",
             "TradePacketAccumulatorImpulse",
+            "AggressorTradeImpulse",
             "MarketDataCounter",
             "Now",
             "TreeEnsemble",
@@ -175,7 +183,24 @@ pub(crate) struct SignalGraph {
     pub(crate) dependencies: BTreeMap<SignalId, BTreeSet<SignalId>>,
 }
 
+/// Strategy and signal sampling configs consume tick feeds.
 pub(crate) fn validate_signals(
+    signals: &[SignalConfig],
+    registry: &ValidationRegistry,
+    errors: &mut Vec<ValidationError>,
+) -> SignalGraph {
+    for (index, signal) in signals.iter().enumerate() {
+        if signal.signal_type.as_deref() == Some("CandleField") {
+            errors.push(ValidationError::new(
+                format!("signals[{index}].type"),
+                "CandleField requires historical candle replay",
+            ));
+        }
+    }
+    validate_signal_graph(signals, registry, errors)
+}
+
+fn validate_signal_graph(
     signals: &[SignalConfig],
     registry: &ValidationRegistry,
     errors: &mut Vec<ValidationError>,
@@ -469,7 +494,7 @@ pub(crate) fn validate_actors(
 ///   each requote then stacks another order. KURU2 sends a post-only Quoter's
 ///   modify as one in-place `replaceBySlotPacked` op, so it takes a post-only
 ///   `modify` Quoter only.
-/// - Crystal and Perpl refuse resting orders that could take liquidity, so a
+/// - Crystal, Univ3, and Univ4 refuse resting orders that could take liquidity, so a
 ///   Quoter left at the default `post_only: false` would have every order
 ///   rejected.
 fn validate_quoter_venue_rules(
@@ -483,23 +508,26 @@ fn validate_quoter_venue_rules(
         .split_once('.')
         .map_or(instrument.as_str(), |(venue, _)| venue);
     let capabilities = venue_capabilities(venue);
-    if quoter.price_change_mode == PriceChangeMode::Modify
-        && !capabilities.allows_modify(quoter.post_only)
-    {
-        let message = if capabilities.modify == ModifySupport::PostOnlyOnly {
-            format!(
-                "{venue} sends a modify as one in-place replace only for a post-only Quoter; set \
-                 post_only: true, or use cancel_then_submit, cancel_and_submit, or submit_then_cancel"
-            )
-        } else {
-            format!(
-                "{venue} has no native modify; use cancel_then_submit, cancel_and_submit, or submit_then_cancel"
-            )
-        };
-        errors.push(ValidationError::new(
-            format!("{path}.price_change_mode"),
-            message,
-        ));
+    if quoter.price_change_mode == PriceChangeMode::Modify {
+        let message = crate::based::spot_modify_error(venue, instrument.as_str())
+            .map(str::to_owned)
+            .or_else(|| {
+                (!capabilities.allows_modify(quoter.post_only)).then(|| {
+                    if capabilities.modify == ModifySupport::PostOnlyOnly {
+                        format!(
+                            "{venue} sends a modify as one in-place replace only for a post-only Quoter; set \
+                             post_only: true, or use cancel_then_submit, cancel_and_submit, or submit_then_cancel"
+                        )
+                    } else {
+                        format!(
+                            "{venue} has no native modify; use cancel_then_submit, cancel_and_submit, or submit_then_cancel"
+                        )
+                    }
+                })
+            });
+        if let Some(message) = message {
+            errors.push(ValidationError::new(format!("{path}.price_change_mode"), message));
+        }
     }
     if capabilities.requires_post_only && !quoter.post_only {
         errors.push(ValidationError::new(
@@ -1014,7 +1042,7 @@ fn validate_private_key_env(venue: &VenueConfig, errors: &mut Vec<ValidationErro
 
 /// Venues signing with one key must not collide on its nonces (see
 /// [`crate::KeyUse::can_share`]): a KURU2 venue through Relay can share a key
-/// with a Perpl or Crystal venue, but two venues that each send their own
+/// with a Crystal venue, but two venues that each send their own
 /// transactions cannot. A venue that sets no `private_key_env` signs with
 /// `STRATEGY_PRIVATE_KEY`. Two names holding the same key are refused at
 /// startup, when the keys are read.
@@ -1049,8 +1077,8 @@ fn validate_separate_signing_keys(
             format!("{}.private_key_env", paths[paths.len() - 1]),
             format!(
                 "{} all sign with {name}, and their nonces would collide; give each venue \
-                 that sends its own transactions (Perpl, Crystal, Kuru2 direct, Univ3, Univ4) or trades \
-                 HelloTrade, Hyperliquid, Kraken, Lighter, Extended, Coinbase, Travix, or Polymarket its own key. A Kuru2 venue through Relay may share \
+                 that sends its own transactions (Crystal, Kuru2 direct, Univ3, Univ4) or trades \
+                 HelloTrade, Hyperliquid, Kraken, Lighter, Atlas, Extended, Coinbase, Travix, or Polymarket its own key. A Kuru2 venue through Relay may share \
                  one",
                 paths.join(", ")
             ),
@@ -1088,6 +1116,7 @@ fn validate_separate_signing_keys(
         },
         errors,
     );
+    crate::based::validate_distinct_based_api_keys(venues, listed_venues, errors);
     validate_distinct_api_key_envs(
         venues,
         listed_venues,
@@ -1148,9 +1177,10 @@ fn validate_separate_signing_keys(
         },
         errors,
     );
+    crate::venues::qfex::validate_qfex_multi_venue(venues, listed_venues, errors);
 }
 
-fn validate_distinct_api_key_envs<'a>(
+pub(crate) fn validate_distinct_api_key_envs<'a>(
     venues: &'a [VenueConfig],
     listed_venues: bool,
     field: &str,
@@ -1200,6 +1230,8 @@ pub(crate) fn validate_venue(venue: &VenueConfig, errors: &mut Vec<ValidationErr
             crate::venues::hyperliquid::validate_hyperliquid_venue(config, errors)
         }
         VenueConfig::Kraken(config) => crate::venues::kraken::validate_kraken_venue(config, errors),
+        VenueConfig::Atlas(config) => crate::atlas::validate_atlas_venue(config, errors),
+        VenueConfig::Based(config) => crate::based::validate_based_venue(config, errors),
         VenueConfig::Extended(config) => {
             crate::venues::extended::validate_extended_venue(config, errors)
         }
@@ -1210,11 +1242,11 @@ pub(crate) fn validate_venue(venue: &VenueConfig, errors: &mut Vec<ValidationErr
         VenueConfig::Coinbase(config) => {
             crate::venues::coinbase::validate_coinbase_venue(config, errors)
         }
-        VenueConfig::Perpl(config) => crate::venues::perpl::validate_perpl_venue(config, errors),
         VenueConfig::Binance(config) => {
             crate::venues::binance::validate_binance_venue(config, errors)
         }
         VenueConfig::Bybit(config) => crate::venues::bybit::validate_bybit_venue(config, errors),
+        VenueConfig::Qfex(config) => crate::venues::qfex::validate_qfex_venue(config, errors),
         VenueConfig::Travix(config) => {
             crate::venues::travix::validate_travix_venue(config, errors)
         }

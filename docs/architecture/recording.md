@@ -21,6 +21,7 @@
   every envelope it numbers, even one that normalizes to no updates: a hole in
   `publisher_sequence` holds the consumer's feed invalid.
 
+Book models and feed semantics: [Market Data](../concepts/market-data.md).
 Settings and supervision: [Live Recording Setup](../operations/recorder-setup/README.md).
 On-chain engine and storage: [Market Data Storage And Replay Spec](../reference/market-data-spec/README.md).
 Past ranges: [Data Backfill](../operations/data-backfill/README.md). Output
@@ -50,8 +51,15 @@ and OKX, and one per Databento `(dataset, schema)` subscription).
 | Websocket, level-based | HelloTrade | Its own archive writer | No |
 | Market-data API | Databento | `RotatingAvroWriter`; `databento_backfill` for history | Yes, through the historical API |
 | Market-data API, quotes only | [Pyth Pro](../venues/market-data/pyth.md) | `RotatingAvroWriter`; `pyth_backfill` for history | Yes, through the REST history API |
-| On-chain, order-by-order | Crystal, KURU2, Perpl | The shared on-chain engine (`OnchainVenue`) | Yes, from chain logs |
-| On-chain, levels drawn from a pool | UNIV3, UNIV4 | The shared on-chain engine (`OnchainVenue`) | Yes, from chain logs |
+| On-chain, order-by-order | Crystal, KURU2 | The shared on-chain engine (`OnchainVenue`) | Yes, from chain logs |
+| On-chain, levels drawn from a pool | SLIPSTREAM, UNIV3, UNIV4 | The shared on-chain engine (`OnchainVenue`) | Yes, from chain logs |
+
+In this table and below, **level-based** feeds report aggregated quantity per
+price level (`price → qty`), **order-by-order** feeds report individual resting
+orders with order IDs, **pool** feeds discretize an on-chain AMM liquidity
+curve into price levels, and Databento's **MBO** vs. **MBP-N** schemas stand
+for Market-By-Order (individual orders) vs. top-N Market-By-Price (aggregated
+levels).
 
 Whether a venue can re-fetch the past is the main difference between the
 kinds: it decides how restarts work, whether a gap is permanent, and whether
@@ -136,7 +144,7 @@ book.
   snapshot every minute, in their own snapshot stream (so also one segment per
   window), plus one when a run starts or a market joins. Without one, an
   order-keyed book cannot be rebuilt from events alone.
-- **UNIV3 and UNIV4** write each pool's state every minute in their own
+- **SLIPSTREAM, UNIV3, and UNIV4** write each pool's state every minute in their own
   snapshot stream, from which the level book is drawn.
 - **Binance (diff stream), Bitget, Bybit, CDC, Gate, Kraken, KuCoin, and
   Polymarket** recorders keep the book and write an image of it every minute
@@ -170,7 +178,7 @@ stop recorders with SIGINT and allow 60 seconds before killing them.
   from the segment names, re-seeds each book from its newest book snapshot
   (from the archive, or by walking the chain at that snapshot's block), and
   re-records the open window into its single segment. There is no checkpoint
-  file, except Perpl's expired-order metadata. Details are under "Resume" in
+  file. Details are under "Resume" in
   the [on-chain engine spec](../reference/market-data-spec/onchain-engine.md).
 
 ## Connections

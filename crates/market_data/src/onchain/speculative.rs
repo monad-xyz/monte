@@ -166,6 +166,8 @@ pub(crate) struct Speculator<V: OnchainVenue, S: LiveSink> {
     /// Bumped whenever the book is taken from the engine, so logs fetched
     /// before, with the filters of the time, are not applied after.
     generation: u64,
+    /// Last finalized `engine.verify_generation()` observed on take/resync.
+    last_verify_generation: u64,
     resyncs: u64,
 }
 
@@ -179,6 +181,7 @@ impl<V: OnchainVenue, S: LiveSink> Speculator<V, S> {
             snapshot_ns,
             last_received_ns: 0,
             generation: 0,
+            last_verify_generation: 0,
             resyncs: 0,
         }
     }
@@ -305,13 +308,8 @@ impl<V: OnchainVenue, S: LiveSink> Speculator<V, S> {
             hash: block.hash.clone(),
             timestamp_ns: block.timestamp_ns,
         };
-        // As the engine does: a block with none of the venue's logs matters
-        // only if the venue scheduled work there, such as an order expiry.
-        let scheduled = venue
-            .next_scheduled_block(&book.state, block.number - 1)
-            .is_some_and(|due| due <= block.number);
         let mut published = Vec::new();
-        if !logs.is_empty() || scheduled {
+        if !logs.is_empty() {
             let live = venue.apply_block_live(&mut book.state, &header, logs)?;
             let mut by_market: BTreeMap<usize, Vec<MarketDataUpdate>> = BTreeMap::new();
             for (index, update) in live {
@@ -356,6 +354,11 @@ impl<V: OnchainVenue, S: LiveSink> Speculator<V, S> {
         let finalized = engine.last_block().clone();
         if market_dirs(engine.venue()) != book.markets {
             self.resync(engine, "the market list changed");
+            return Ok(());
+        }
+        if engine.verify_generation() != self.last_verify_generation {
+            self.last_verify_generation = engine.verify_generation();
+            self.resync(engine, "finalized book updated during boundary verification");
             return Ok(());
         }
         let mut by_block: BTreeMap<u64, Vec<Forwarded>> = BTreeMap::new();
@@ -441,6 +444,7 @@ impl<V: OnchainVenue, S: LiveSink> Speculator<V, S> {
     fn take_engine_book(&mut self, engine: &Engine<V>) {
         let base = engine.last_block().clone();
         self.generation += 1;
+        self.last_verify_generation = engine.verify_generation();
         self.pending = self.pending.split_off(&(base.number + 1));
         self.book = Some(Book {
             state: engine.state().clone(),

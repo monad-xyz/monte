@@ -784,7 +784,6 @@ def main(argv: list[str] | None = None) -> int:
 
 _RENAMED_RECORDER_BINARIES = {
     "kuru_historical_market_data_writer": "kuru_recorder",
-    "perpl_backfill": "perpl_recorder",
 }
 
 
@@ -833,6 +832,7 @@ def _resolve_databento_schema(dataset: str, raw_schema: object) -> str:
 # one category left the other keeping the process alive, so systemd never
 # restarted it and the first category went unrecorded for days.
 CATEGORY_RECORDERS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "based_recorder": ("BASED_CATEGORY", SPOT_OR_PERP),
     "binance_recorder": ("BINANCE_CATEGORY", SPOT_OR_PERP),
     "bitget_recorder": ("BITGET_CATEGORY", SPOT_OR_PERP),
     "bybit_recorder": ("BYBIT_CATEGORY", SPOT_OR_PERP),

@@ -422,7 +422,7 @@ mod tests {
     fn rejects_invalid_ids_and_unpaired_package_override() {
         let json = serde_json::json!({
             "type": "AftermathPerps",
-            "instrument": "PERPL.BTCUSDCP",
+            "instrument": "HYPERLIQUID.BTCUSDCP",
             "grpc_url": "ws://bad-scheme",
             "market_id": "not-an-id",
             "account_id": "0x1",

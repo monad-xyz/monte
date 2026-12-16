@@ -82,7 +82,7 @@ are segmented and read. For what a strategy sees in replay and live, see
   in research.
 - **Why not exchange time:** exchange clocks lag, round to the millisecond,
   and occasionally jump. Ordering by them gives an order no live system saw.
-- **On-chain venues** (Aftermath Perps, Crystal, Kuru, KURU2, Perpl, UNIV3, UNIV4): a
+- **On-chain venues** (Aftermath Perps, Crystal, Kuru, KURU2, SLIPSTREAM, UNIV3, UNIV4): a
   following recorder stamps each block when it receives it, strictly
   increasing per run, and archives that on every row of the block as
   `receivedTimestampNs`. Live
@@ -114,6 +114,11 @@ nanoseconds:
 
 | Venue (stream) | Receive time (replay clock) | Venue time (`timestampNs` → `venue_timestamp_ns`) | Publish / message time (`eventTimestampNs`) |
 | --- | --- | --- | --- |
+| **HelloTrade** | `timestampNs` (recorder receive time) | `sourceTimestampNs` (0 when absent) | — (not archived separately) |
+| **ATLAS** — book (`order_book` + `bbo`) | `receivedTimestampNs` | `order_book` `timestamp` (ms) / `bbo` `T` (ms); empty unseed snapshots use `receivedTimestampNs` | — (not archived separately) |
+| **ATLAS** — trades (`trades`) | `receivedTimestampNs` | Trade `timestamp` (ms) | — (not archived separately) |
+| **Based** perp — book (`depth@0ms`) | `receivedTimestampNs` | `T` (Atlas matching-engine time; falls back to `E`; minute images use write time) | `E` (Based API publish time; `null` on minute images) |
+| **Based** perp — trades (`trade`) | `receivedTimestampNs` | `T` (Atlas trade execution time) | `E` (Based API publish time) |
 | **Binance** spot — book (`depth`) | `receivedTimestampNs` | `receivedTimestampNs` (spot partial depth has no venue time; diff depth uses `E`, minute images use write time) | `E` (diff depth only; `null` on partial depth / minute images) |
 | **Binance** spot — trades (`trade`) | `receivedTimestampNs` | `T` (trade execution time) | `E` (event/send time) |
 | **Binance** perp — book (`depth`) | `receivedTimestampNs` | `T` (transaction time; falls back to `E`; minute images use write time) | `E` (event/send time; `null` on minute images) |
@@ -122,10 +127,12 @@ nanoseconds:
 | **Bitget** — trades (`publicTrade`) | `receivedTimestampNs` | `data[].T` (trade fill time, ms) | Envelope `ts` (ms) |
 | **Bybit** — book (`orderbook`) | `receivedTimestampNs` | `cts` (matching-engine time; falls back to `ts`; minute images use write time) | — (not archived separately) |
 | **Bybit** — trades (`publicTrade`) | `receivedTimestampNs` | `T` (trade fill time) | — (not archived separately) |
-| **CDC** — book (`book`, `book.update`) | `receivedTimestampNs` | `tt` (matching-engine time, ms; falls back to `t`; minute images use write time) | `t` (publish time, ms; `null` on minute images) |
-| **CDC** — trades (`trade`) | `receivedTimestampNs` | `t` (trade execution time, ms) | — (not archived separately) |
 | **Coinbase** — book (`level2`) | `receivedTimestampNs` | Envelope `timestamp` on snapshots; max level `event_time` on updates | — (not archived separately) |
 | **Coinbase** — trades (`matches`; legacy `market_trades`) | `receivedTimestampNs` | Trade `time` | — (not archived separately) |
+| **CDC** — book (`book`, `book.update`) | `receivedTimestampNs` | `tt` (matching-engine time, ms; falls back to `t`; minute images use write time) | `t` (publish time, ms; `null` on minute images) |
+| **CDC** — trades (`trade`) | `receivedTimestampNs` | `t` (trade execution time, ms) | — (not archived separately) |
+| **Extended** — book (`full`, `bbo`) | `receivedTimestampNs` | Envelope `ts` (ms; minute images use write time) | — (null) |
+| **Extended** — trades (`trades`) | `receivedTimestampNs` | Trade `T` (ms) | Envelope `ts` (ms) |
 | **Gate** — book (`obu`) | `receivedTimestampNs` | `result.t_us` (μs, falls back to `result.t` ms / envelope `time_us`; minute images use write time) | Envelope `time_us` (μs, falls back to `time_ms` / `time`; `null` on minute images) |
 | **Gate** — trades (`trades`) | `receivedTimestampNs` | `result.create_time_us` (μs, falls back to `create_time_ms` / `create_time` / envelope `time_us`) | Envelope `time_us` (μs, falls back to `time_ms` / `time`) |
 | **Hyperliquid** — book (`l2` -> `L2Book`, `bbo`; legacy `l2Book`) & trades | `receivedTimestampNs` | Server `time` | — (not archived separately) |
@@ -134,11 +141,10 @@ nanoseconds:
 | **KuCoin** — trades (`trade`) | `receivedTimestampNs` | `d.M` (ns matching-engine time) | `P` (ns publish time) |
 | **Lighter** — book (`order_book`) | `receivedTimestampNs` | `last_updated_at` (μs) | — (not archived separately) |
 | **Lighter** — trades (`trade`) | `receivedTimestampNs` | `transaction_time` (μs) | — (not archived separately) |
-| **Extended** — book (`full`, `bbo`) | `receivedTimestampNs` | Envelope `ts` (ms; minute images use write time) | — (null) |
-| **Extended** — trades (`trades`) | `receivedTimestampNs` | Trade `T` (ms) | Envelope `ts` (ms) |
 | **OKX** — book & trades | `receivedTimestampNs` | `ts` (ms) | — (not archived separately) |
 | **Polymarket** — book (`book`, `price_change`) | `receivedTimestampNs` | `timestamp` (ms; minute images use write time) | — (not archived separately) |
 | **Polymarket** — trades (`last_trade_price`) | `receivedTimestampNs` | `timestamp` (ms) | — (not archived separately) |
+| **QFEX** — book (`level2`) & trades (`trade`) | `receivedTimestampNs` | `time` (RFC3339 ns) | — (not archived separately) |
 | **Travix** — book (`v1_orderbook`) | `receivedTimestampNs` | — (no venue timestamp on book frames; `timestampNs` stores receive/image time) | — (not archived separately) |
 | **Travix** — trades (`v1_trades`) | `receivedTimestampNs` | `timestamp` (ms; falls back to receive time if absent) | — (not archived separately) |
 | **Upbit** — book (`orderbook`) | `receivedTimestampNs` | `timestamp` (`tms`, ms) | `timestamp` (`tms`, ms) |
@@ -146,8 +152,7 @@ nanoseconds:
 | **Databento** — events | `tsRecvNs` (Databento gateway `ts_recv`) | `tsEventNs` (`ts_event`) | `tsInDelta` (optional ns delta; not a separate epoch timestamp) |
 | **Databento** — MBO `snapshots` | `snapshotTimestampNs` (Databento gateway `ts_recv`) | `snapshotTimestampNs` | — |
 | **Pyth Pro** | `tsUpdateNs` (Pyth's channel tick time) | `tsFeedNs` (when the price was generated) | — (`tsLocalRecvNs`, the recorder's receive time, is archived for latency analysis) |
-| **HelloTrade** | `timestampNs` (recorder receive time) | `sourceTimestampNs` (0 when absent) | — (not archived separately) |
-| **On-chain** (Aftermath Perps, Crystal, Kuru, KURU2, Perpl, UNIV3, UNIV4) | `receivedTimestampNs` where not null, else `timestampNs` (block or Sui checkpoint time) | `timestampNs` (block or checkpoint time; `venue_timestamp_ns` is `None` on chain) | — |
+| **On-chain** (Aftermath Perps, Crystal, Kuru, KURU2, SLIPSTREAM, UNIV3, UNIV4) | `receivedTimestampNs` where not null, else `timestampNs` (block or Sui checkpoint time) | `timestampNs` (block or checkpoint time; `venue_timestamp_ns` is `None` on chain) | — |
 | **On-chain snapshot streams** | `snapshotTimestampNs` (block time) | `snapshotTimestampNs` (block time) | — |
 
 Two things the field names do not say:

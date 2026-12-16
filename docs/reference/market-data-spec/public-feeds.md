@@ -37,9 +37,9 @@ data/
 
 | Venue | Schema |
 | --- | --- |
+| Coinbase | [coinbase_market_event.avsc](../../../crates/market_data/schemas/coinbase_market_event.avsc) |
 | CDC | [cdc_market_event.avsc](../../../crates/market_data/schemas/cdc_market_event.avsc) |
 | Hyperliquid | [hyperliquid_market_event.avsc](../../../crates/market_data/schemas/hyperliquid_market_event.avsc) |
-| Coinbase | [coinbase_market_event.avsc](../../../crates/market_data/schemas/coinbase_market_event.avsc) |
 | Kraken | [kraken_market_event.avsc](../../../crates/market_data/schemas/kraken_market_event.avsc) |
 | Polymarket | [polymarket_market_event.avsc](../../../crates/market_data/schemas/polymarket_market_event.avsc) |
 | Upbit | [upbit_market_event.avsc](../../../crates/market_data/schemas/upbit_market_event.avsc) |

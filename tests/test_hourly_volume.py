@@ -175,7 +175,7 @@ class HourlyVolumeTests(unittest.TestCase):
                 "--date",
                 "2026-06-21",
                 "--instrument",
-                "PERPL.MONAUSDP",
+                "CRYSTAL.MONUSDC",
                 "--format",
                 "csv",
             ]
@@ -194,7 +194,7 @@ class HourlyVolumeTests(unittest.TestCase):
         self.assertIn("--catalog-root /data/monte-catalog/fal", remote)
         self.assertIn("--colo fal", remote)
         self.assertIn("--signal-sampling-binary target/release/signal_sampling", remote)
-        self.assertIn("--instrument PERPL.MONAUSDP", remote)
+        self.assertIn("--instrument CRYSTAL.MONUSDC", remote)
         self.assertIn("--format csv", remote)
         self.assertIn("--volume-decimals 0", remote)
 

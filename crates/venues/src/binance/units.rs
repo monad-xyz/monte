@@ -7,9 +7,11 @@ use super::MarketDefinition;
 use crate::units::DecimalStep;
 use monte_execution::RejectReason;
 
-/// How Binance quantizes prices and quantities on one symbol.
+/// How Binance (and Binance-dialect venues such as Based) quantize prices and
+/// quantities on one symbol.
 #[derive(Clone, Debug)]
 pub(crate) struct OrderUnits {
+    venue: &'static str,
     price_step: DecimalStep,
     qty_step: DecimalStep,
     /// Minimum quantity in steps (0 if unconstrained).
@@ -20,38 +22,43 @@ pub(crate) struct OrderUnits {
 
 impl OrderUnits {
     pub(crate) fn from_definition(definition: &MarketDefinition) -> Result<Self, String> {
-        let price_step = DecimalStep::parse(&definition.tick_size, "Binance", "tick_size")
-            .map_err(|e| format!("Binance {} invalid tick_size: {e}", definition.symbol))?;
-        let qty_step = DecimalStep::parse(&definition.step_size, "Binance", "step_size")
-            .map_err(|e| format!("Binance {} invalid step_size: {e}", definition.symbol))?;
-        let min_qty_steps = match definition
-            .min_qty
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(text) => qty_step.parse_units_ceil(text).map_err(|e| {
-                format!(
-                    "Binance {} invalid min_qty {text:?}: {e}",
-                    definition.symbol
-                )
-            })?,
+        Self::from_filters(
+            "Binance",
+            &definition.symbol,
+            &definition.tick_size,
+            &definition.step_size,
+            definition.min_qty.as_deref(),
+            definition.min_notional.as_deref(),
+        )
+    }
+
+    pub(crate) fn from_filters(
+        venue: &'static str,
+        symbol: &str,
+        tick_size: &str,
+        step_size: &str,
+        min_qty: Option<&str>,
+        min_notional: Option<&str>,
+    ) -> Result<Self, String> {
+        let price_step = DecimalStep::parse(tick_size, venue, "tick_size")
+            .map_err(|e| format!("{venue} {symbol} invalid tick_size: {e}"))?;
+        let qty_step = DecimalStep::parse(step_size, venue, "step_size")
+            .map_err(|e| format!("{venue} {symbol} invalid step_size: {e}"))?;
+        let min_qty_steps = match min_qty.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(text) => qty_step
+                .parse_units_ceil(text)
+                .map_err(|e| format!("{venue} {symbol} invalid min_qty {text:?}: {e}"))?,
             None => 0,
         };
-        let min_notional = definition
-            .min_notional
-            .as_deref()
+        let min_notional = min_notional
             .map(|text| {
-                text.parse::<f64>().map_err(|e| {
-                    format!(
-                        "Binance {} invalid min_notional {text:?}: {e}",
-                        definition.symbol
-                    )
-                })
+                text.parse::<f64>()
+                    .map_err(|e| format!("{venue} {symbol} invalid min_notional {text:?}: {e}"))
             })
             .transpose()?
             .unwrap_or(0.0);
         Ok(Self {
+            venue,
             price_step,
             qty_step,
             min_qty_steps,
@@ -67,8 +74,9 @@ impl OrderUnits {
             .map(|_| ())
             .map_err(|reason| {
                 format!(
-                    "configured tick_size {configured_tick_size} does not fit Binance tickSize {} \
+                    "configured tick_size {configured_tick_size} does not fit {} tickSize {} \
                      ({reason})",
+                    self.venue,
                     self.price_step.value()
                 )
             })
@@ -109,6 +117,17 @@ impl OrderUnits {
             )));
         }
         Ok(())
+    }
+
+    /// Convert a decimal price string from the venue into integer ticks.
+    pub(crate) fn price_from_str(&self, text: &str) -> Result<u64, String> {
+        let value: f64 = text
+            .parse()
+            .map_err(|e| format!("invalid price {text:?}: {e}"))?;
+        if !value.is_finite() || value < 0.0 {
+            return Err(format!("invalid price {text:?}"));
+        }
+        Ok((value / self.price_step.value()).round() as u64)
     }
 
     /// Convert a decimal quantity string from Binance into integer steps.

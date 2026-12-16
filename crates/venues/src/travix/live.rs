@@ -637,7 +637,14 @@ impl Session {
             }
 
             match self.try_recover_once().await {
-                Ok(Some(socket)) => return Ok(Some(socket)),
+                Ok(Some(socket)) => {
+                    // Refuse anything queued during login, reconciliation, or the
+                    // final position read so stale pre-recovery orders never send.
+                    if drain_commands_during_recovery(&mut self.commands, &self.output, VENUE) {
+                        return Ok(None);
+                    }
+                    return Ok(Some(socket));
+                }
                 Ok(None) => return Ok(None),
                 Err(RecoveryAttemptError::Fatal(err)) => return Err(err),
                 Err(RecoveryAttemptError::Transient(msg)) => {

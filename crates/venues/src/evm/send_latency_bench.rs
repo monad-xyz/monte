@@ -8,9 +8,9 @@
 
 use super::signer::{Eip1559Transaction, EvmLocalSigner};
 use super::sync_send::{SendOutcome, SignedTransaction, SyncSender};
+use crate::evm::abi::{encode_call, uint_word};
 use crate::evm::nonce::NonceSequence;
 use crate::mock_rpc::mock_rpc;
-use crate::perpl::PerplCall;
 use crate::worker::now_timestamp_ns;
 use serde_json::{Value, json};
 use std::sync::mpsc;
@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 const ITERATIONS: usize = 300;
 const IDLE: Duration = Duration::from_millis(2);
 const SEND_THREAD_STACK: usize = 256 * 1024;
+const BENCH_GAS_LIMIT: u64 = 500_000;
 
 fn report(step: &str, mut micros: Vec<f64>) {
     micros.sort_by(f64::total_cmp);
@@ -40,12 +41,11 @@ fn signer() -> EvmLocalSigner {
     .unwrap()
 }
 
-fn change() -> PerplCall {
-    PerplCall::Change {
-        order_id: 123_456,
-        price: 61_346_000,
-        lot: 20_000,
-    }
+fn encode_order_call(id: u64) -> Vec<u8> {
+    encode_call(
+        "replaceOrder(uint256,uint256,uint256)",
+        &[uint_word(id.into()), uint_word(61_346_000), uint_word(20_000)],
+    )
 }
 
 fn transaction(nonce: u64, data: Vec<u8>) -> Eip1559Transaction {
@@ -54,7 +54,7 @@ fn transaction(nonce: u64, data: Vec<u8>) -> Eip1559Transaction {
         nonce,
         max_priority_fee_per_gas: 2_000_000_000,
         max_fee_per_gas: 120_000_000_000,
-        gas_limit: change().gas_limit(),
+        gas_limit: BENCH_GAS_LIMIT,
         to: [0x34; 20],
         value: 0,
         data,
@@ -84,10 +84,10 @@ fn send_latency() {
     // The precomputed tables load on the first signature.
     signer.sign_eip1559(&transaction(0, vec![0])).unwrap();
 
-    time("encode execOrders (Change)", false, |i| {
-        std::hint::black_box(change().encode(7, i as u64, 1_000));
+    time("encode replaceOrder calldata", false, |i| {
+        std::hint::black_box(encode_order_call(i as u64));
     });
-    let data = change().encode(7, 1, 1_000);
+    let data = encode_order_call(1);
     time("sign EIP-1559 (RLP, keccak, secp256k1)", false, |i| {
         std::hint::black_box(
             signer
@@ -150,7 +150,7 @@ fn send_latency() {
         let signer = self::signer();
         while let Ok(enqueued) = command_rx.recv() {
             let received = now_timestamp_ns();
-            let data = change().encode(7, enqueued, 1_000);
+            let data = encode_order_call(enqueued);
             let nonce = sender.next_nonce(|| Ok::<_, ()>(0)).unwrap();
             let raw = signer.sign_eip1559(&transaction(nonce, data)).unwrap();
             let signed = SignedTransaction::new(raw, nonce, 1);

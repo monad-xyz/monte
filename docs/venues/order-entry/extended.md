@@ -4,10 +4,10 @@ Live trading on Extended order-book perpetual and spot markets using Starknet SN
 
 | | |
 | --- | --- |
-| **Products & IDs** | Perpetuals (`EXTENDED.BTCUSDCP`, `market_name: "BTC-USD"`) and spot (`EXTENDED.BTCUSDC`, `market_name: "BTCSPOT-USD"`) · RFQ markets refused |
+| **Products & IDs** | Perpetuals (`EXTENDED.BTCUSDCP`, `market_name: "BTC-USD"`) and spot (`EXTENDED.BTCUSDC`, `market_name: "BTCSPOT-USD"`) · RFQ (Request-for-Quote) markets refused |
 | **Transport** | REST (`POST /api/v1/user/order`, `DELETE /api/v1/user/order`, `POST /api/v1/user/order/massCancel`) + account WS (`/stream.extended.exchange/v1/account`; `extended-oe` worker) |
 | **Auth & gas** | `X-Api-Key` (`api_key_env`) + Stark private key (`private_key_env`, SNIP-12 Stark ECDSA) · no gas |
-| **Order types** | Limit `Gtc` (sent as `GTT` with 1 h expiry), post-only (`postOnly: true`), `Ioc` (`post_only` not required) |
+| **Order types** | Limit `Gtc` (sent as `GTT`, Good-Til-Time, with 1 h expiry), post-only (`postOnly: true`), `Ioc` (`post_only` not required) |
 | **Client order IDs** | Yes (`monte-<start_ms>-<seq>` URL-safe `externalId`; used for cancels and `cancelId` replaces) |
 | **Native modify** | Yes (`price_change_mode: modify` via `cancelId` on new signed order; `rejected_modify_keeps_parent: false`, `modify_pipelining: None`) |
 | **Fills** | Account WS `TRADE` events (and REST `/api/v1/user/trades` on reconnect recovery) |
@@ -20,10 +20,12 @@ Live trading on Extended order-book perpetual and spot markets using Starknet SN
 | **Market data** | [Extended Market Data](../market-data/extended.md) |
 
 ::: warning Watch out
-- **Rejected modify cancels the parent (`rejected_modify_keeps_parent: false`):** Extended's `cancelId` replace is not a keep-parent amend; a rejected replacement can cancel the parent order, and pipelined modifies are disabled (`modify_pipelining: None`). On a definitive REST reject (other than `ReplacedOrderGone`), the adapter emits `CancelRejected(BatchRolledBack)` for the parent and `Rejected` for the child.
+- **Matching-engine modify rejects cancel the parent (`rejected_modify_keeps_parent: false`):** Extended's `cancelId` replace behaves differently depending on *where* a rejection happens:
+  - **Synchronous local or REST reject** (other than `ReplacedOrderGone`): the request never reached the matching engine, so the parent stays resting (`CancelRejected(BatchRolledBack)` for the parent, `Rejected` for the child).
+  - **Matching-engine reject** (such as a crossing `POST_ONLY_FAILED` arriving asynchronously on the account WS after REST `200 OK`): the matching engine cancels **both** the parent and the child. Pipelined modifies are disabled (`modify_pipelining: None`).
 - **One account, one strategy:** the wallet lock claims the API key fingerprint, derived Stark public key, and `l2Vault` ID; startup refuses to run if open orders exist on any other market. Use a dedicated Extended sub-account per strategy.
 - **Account-wide liquidation / negative equity is fatal:** any `LIQUIDATION`, `DELEVERAGE`, `FORCE_CLOSE`, `ACCOUNT_LIQUIDATION`, or `NEGATIVE_EQUITY` event on the account (even on another market) immediately triggers a fatal stop and `massCancel`.
-- **`Gtc` maps to 1-hour `GTT`:** Extended requires an expiration timestamp on limit orders (capped at 90 days on mainnet, 28 days on Sepolia testnet), so Monte `Gtc` orders carry a 1-hour TTL.
+- **`Gtc` maps to 1-hour `GTT` (Good-Til-Time):** Extended requires an expiration timestamp on limit orders (capped at 90 days on mainnet, 28 days on Sepolia testnet), so Monte `Gtc` orders carry a 1-hour TTL and untouched quotes expire after 1 hour.
 - **Live order entry not yet tested against funded credentials:** SNIP-12 signing is verified byte-for-byte against `x10xchange/python_sdk` test vectors and full lifecycle paths are tested against an in-process fake HTTP+WS server; live authenticated placement has not yet been run on mainnet/testnet.
 :::
 
@@ -34,10 +36,10 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | Aspect | Behavior |
 | --- | --- |
 | **Client order IDs** | Restart-unique, URL-safe `externalId` (`monte-<start_ms>-<seq>`) assigned before send; cancels address `DELETE /api/v1/user/order?externalId=<id>` |
-| **Order types & TIF** | Limit `Gtc` -> `GTT` (1 h expiry) and `Ioc` -> `IOC`; `post_only` sets `postOnly: true`; resting orders are not forced to be post-only |
+| **Order types & TIF** | Limit `Gtc` -> `GTT` (Good-Til-Time, 1 h expiry — untouched quotes expire after 1 hour) and `Ioc` -> `IOC`; `post_only` sets `postOnly: true`; resting orders are not forced to be post-only |
 | **Post-only** | Crossing post-only orders return `POST_ONLY_FAILED` (mapped to `PostOnlyWouldCross`) and count toward [submit-reject policy](../../architecture/prod-strategy-architecture.md#submit-rejects) |
 | **IOC** | Unfilled remainder maps to `Expired` |
-| **Modify** | `POST /api/v1/user/order` with `cancelId: <parent_external_id>` submits a new signed order under a fresh `externalId`. Local or REST rejects (other than `ReplacedOrderGone`) roll back the parent with `CancelRejected(BatchRolledBack)` and reject the child |
+| **Modify** | `POST /api/v1/user/order` with `cancelId: <parent_external_id>` submits a new signed order under a fresh `externalId`. A synchronous local or REST reject (other than `ReplacedOrderGone`) never reaches the matching engine and keeps the parent resting (`CancelRejected(BatchRolledBack)` for parent, `Rejected` for child); once accepted into the matching engine, a matching-engine reject (such as crossing `POST_ONLY_FAILED`) cancels both parent and child (`rejected_modify_keeps_parent: false`) |
 | **Price grid** | Startup checks `tick_size` is a positive integer multiple of `minPriceChange` (`price_tick`); off-tick orders are rejected locally without hitting the network |
 | **Size & notional limits** | Whole steps of `minOrderSizeChange` (`size_step`), >= `minOrderSize`, and <= `maxLimitOrderValue` (when set); checked locally before signing (`order_rules.rs` uses `units_per_step`, matching simulation) |
 | **Send times** | `send_start_ts` (immediately before HTTP dispatch, after signing) and `send_done_ts` (on HTTP reply) recorded on every submit, replace, cancel, and `massCancel` ([Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps)) |
@@ -49,18 +51,18 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 - **Acceptance:** REST `200 OK` records Extended's numeric `orderId`; WebSocket `ORDER` updates (`NEW`, `PARTIALLY_FILLED`, `FILLED`, `CANCELLED`, `EXPIRED`, `REJECTED`) and `TRADE` fills drive lifecycle transitions.
 - **Fills:** from `TRADE` events (and REST `/api/v1/user/trades` during reconnect recovery), deduplicated by trade ID. Each fill reports price, quantity (validated finite and positive), `isTaker` (`Aggressive` vs `Passive`), and `fee` in quote units.
 - **Order end:** `CANCELLED` maps to `PostOnlyWouldCross` if unaccepted with `POST_ONLY_FAILED`, `CancelAccepted` strictly when `cancel_requested` is set, and `Expired` otherwise.
-- **Fees:** reported directly on every fill (`fills_report_fees: true`), so `maker_fee_bps` and `taker_fee_bps` are refused in config. Startup reads `GET /api/v1/user/fees` and signs orders with `max(maker, taker, 0)` as the fee upper bound (handling negative maker rebates cleanly).
+- **Fees:** reported directly on every fill (`fills_report_fees: true`), so `maker_fee_bps` and `taker_fee_bps` are refused in config. Startup reads `GET /api/v1/user/fees` and signs orders with `max(maker, taker, 0)` because Starknet settlement requires an unsigned fee upper bound, clamping negative maker rebates to `0`.
 - **Simulation default fees (Extended Tier 1):**
 
   | Market type | Maker / Taker bps | Notes |
   | --- | --- | --- |
-  | Perpetual | `0.0` / `3.5` | RWA perps are `1.5` bps taker on Extended (override via `fees_bps` if needed) |
+  | Perpetual | `0.0` / `3.5` | RWA (Real-World Asset) perps are `1.5` bps taker on Extended (override via `fees_bps` if needed) |
   | Spot | `0.0` / `5.5` | Override via `fees_bps` in simulation spec for other fee tiers |
 
 ## Position and Margin
 
 - **Perpetuals:** startup reads the account's position directly from `GET /api/v1/user/positions`. Optional `leverage` in config updates market leverage at startup via `PATCH /api/v1/user/leverage`.
-- **Spot:** requires `target_base_quantity` in `runtime.json`; starting position is the spot base balance (`GET /api/v1/user/spot/balances`) minus `target_base_quantity`. Spot always trades at 1x.
+- **Spot:** requires `target_base_quantity` in `runtime.json`; starting position is the spot base balance (`GET /api/v1/user/spot/balances`) minus `target_base_quantity` (see [Position At Startup](../../operations/live-strategies.md#position-at-startup)). Spot always trades at 1x.
 - **Wallet balance telemetry:** perp reports `["USDC" ("deposited collateral"), instrument ("position")]`; spot reports `[base ("deposited"), "USDC" ("deposited")]`.
 - **One account, one strategy:** wallet locks claim API key fingerprint, Stark public key, and `l2Vault` before startup cancels; `KeyUse::Unshared` prevents sharing keys across venues in a multi-venue strategy.
 
@@ -96,7 +98,7 @@ Shutdown:
 | **Reconnect timeout (`60` s)** | Fatal | Sends best-effort `massCancel` (DMS stays armed) and stops |
 | **Malformed `ORDER`/`TRADE` WS JSON or non-finite/non-positive trade values** | Fatal | Sends best-effort `massCancel` and stops |
 | **Unknown fill on strategy market** | Fatal | Sends best-effort `massCancel` and stops |
-| **Account liquidation, ADL, force-close, or negative equity (any market)** | Fatal | Checked before market filter; sends best-effort `massCancel` and stops |
+| **Account liquidation, ADL (Auto-Deleveraging), force-close, or negative equity (any market)** | Fatal | Checked before market filter; sends best-effort `massCancel` and stops |
 | **Post-reconnect perp position mismatch** | Fatal | Sends best-effort `massCancel` and stops |
 
 ## Configuration

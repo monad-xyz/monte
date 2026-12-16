@@ -125,16 +125,22 @@ EXCHANGES: dict[str, ExchangeBackfillDefinition] = {
         package=BACKFILL_PACKAGE,
         archive_root_env="PYTH_PRO_ARCHIVE_ROOT",
     ),
+    # Tardis.dev historical CSV datasets (`incremental_book_L2`, `trades`,
+    # `book_ticker`) across all 13 supported crypto venues, archived under colo
+    # `trds` with canonical monte instrument IDs.
+    "tardis": ExchangeBackfillDefinition(
+        exchange="tardis",
+        binary="tardis_backfill",
+        data_subdir="tardis",
+        extra_env={},
+        block_based=False,
+        writer_finalizes_segments=True,
+        package=BACKFILL_PACKAGE,
+    ),
     "kuru": ExchangeBackfillDefinition(
         exchange="kuru",
         binary="kuru_recorder",
         data_subdir="kuru",
-        extra_env={},
-    ),
-    "perpl": ExchangeBackfillDefinition(
-        exchange="perpl",
-        binary="perpl_recorder",
-        data_subdir="perpl",
         extra_env={},
     ),
 }
@@ -658,6 +664,8 @@ def _writer_env(
         env["RPC_URL"] = request.rpc_url
     if definition.archive_root_env is not None:
         env[definition.archive_root_env] = str(request.market_data_root)
+    if definition.exchange == "tardis" and "MARKET_DATA_SEGMENT_SPOOL" not in os.environ:
+        env["MARKET_DATA_SEGMENT_SPOOL"] = "none"
     env.update(definition.extra_env)
     return env
 

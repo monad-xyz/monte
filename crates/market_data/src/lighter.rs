@@ -717,7 +717,13 @@ impl MarketRuntime {
     /// Adds `event` to the live envelope of its socket read and returns the
     /// envelope's sequence number, which its archive row records.
     fn publish_live_event(&mut self, event: &LighterEvent) -> i64 {
-        let updates = event.payload.live_updates(ArchivedTradeSide::Aggressor);
+        let venue_ts = crate::replay::venue_time(event.timestamp_ns, event.received_timestamp_ns);
+        let updates = event.payload.live_updates_for(
+            ArchivedTradeSide::Aggressor,
+            self.live.instrument_id(),
+            event.received_timestamp_ns,
+            venue_ts,
+        );
         self.live.add(
             event.timestamp_ns,
             event.received_timestamp_ns,
@@ -942,6 +948,23 @@ impl TradeExtra for LighterTradeExtra {
                 optional_long_value(self.bid_order_id),
             ),
         ]
+    }
+
+    fn live_public_trade(
+        &self,
+        trade: monte_feed::TradeUpdate,
+    ) -> Option<monte_feed::PublicTradeUpdate> {
+        Some(monte_feed::PublicTradeUpdate::Lighter(
+            monte_feed::LighterTradeUpdate {
+                trade_update: trade,
+                tx_hash: crate::replay::parse_hex_bytes::<40>(&self.tx_hash),
+                is_maker_ask: Some(self.is_maker_ask),
+                ask_account_id: self.ask_account_id.and_then(|v| u64::try_from(v).ok()),
+                bid_account_id: self.bid_account_id.and_then(|v| u64::try_from(v).ok()),
+                ask_order_id: self.ask_order_id.and_then(|v| u64::try_from(v).ok()),
+                bid_order_id: self.bid_order_id.and_then(|v| u64::try_from(v).ok()),
+            },
+        ))
     }
 }
 

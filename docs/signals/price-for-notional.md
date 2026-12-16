@@ -1,7 +1,14 @@
 # PriceForNotional
 
-Average fill price (VWAP) to execute a target quote notional against an
-instrument's aggregate order book.
+Average fill price (VWAP — Volume-Weighted Average Price) to execute a target
+quote notional (order value in the quote currency, e.g. `$1,000` USDC on
+`MONUSDC`) against an instrument's aggregate order book.
+
+Walking through real book depth filters out tiny top-of-book noise orders that
+can distort [`Midpoint`](midpoint.md), giving a realistic executable price for a
+meaningful trade size. Unlike [`PriceForSize`](price-for-size.md), targeting a
+fixed quote notional stays consistent in dollar terms across instruments with
+very different unit prices and as an asset's price moves over time.
 
 - **Feed subscription:** book updates for `instrument`
 - **Impulse:** no
@@ -26,11 +33,11 @@ instrument's aggregate order book.
   - `ask`: walks aggregate ask depth and emits the average fill price for a
     purchase spending `target_notional`.
   - `mean`: emits the average of the `bid` and `ask` VWAP prices.
-- **AMM pool levels:** levels drawn from an AMM pool (UNIV3, UNIV4) carry the
+- **AMM pool levels:** levels drawn from an AMM pool (UNIV3, UNIV4, SLIPSTREAM) carry the
   curve range they cover, and `PriceForNotional` prices them along the curve
   (exactly what the pool charges for that portion) rather than at the level's
   far-edge price.
-- **Depth limits (`max_depth_bps`):**
+- **Depth limits (`max_depth_bps`, in basis points where `1 bps = 0.01%`):**
   - Measured from the best price on the side being consumed. Levels farther
     than `max_depth_bps` from that best price are ignored.
   - On thin books, setting `max_depth_bps` prevents a stray far-away order from

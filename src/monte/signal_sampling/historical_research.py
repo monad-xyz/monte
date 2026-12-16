@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import itertools
 import json
 import os
 import posixpath
@@ -30,9 +32,19 @@ from monte.market_data.colo import (
     colo_root,
     require_colo,
 )
+from monte.market_data.fallback import (
+    allows_tardis_fallback,
+    prefetch_tardis_gaps,
+    validate_fallback_colos,
+)
 from monte.market_data.sync import (
     FetchPlan,
     ObjectStore,
+)
+from monte.signal_sampling.historical_dispatch import (
+    command_uses_cargo_run,
+    parse_timestamp_ns,
+    validate_max_workers,
 )
 from monte.strategy import (
     SIMULATION_CSVS,
@@ -86,9 +98,27 @@ class HistoricalResearchConfig:
     remote: str | None = None
     signal_sampling_binary_path: str | Path | Sequence[str | Path] | None = None
     rclone_bin: str = "rclone"
+    fallback_colos: tuple[str, ...] = ()
+    fallback_market_data_root: str | Path | None = None
+    fallback_catalog_root: str | Path | None = None
 
     def __post_init__(self) -> None:
         _resolve_colo_roots(self)
+        validated = validate_fallback_colos(self.colo, self.fallback_colos)
+        object.__setattr__(self, "fallback_colos", validated)
+        if "trds" in validated:
+            if self.fallback_market_data_root is None:
+                object.__setattr__(
+                    self,
+                    "fallback_market_data_root",
+                    colo_root(DEFAULT_MARKET_DATA_BASE, "trds"),
+                )
+            if self.fallback_catalog_root is None:
+                object.__setattr__(
+                    self,
+                    "fallback_catalog_root",
+                    colo_root(DEFAULT_CATALOG_BASE, "trds"),
+                )
 
     @classmethod
     def from_file(cls, path: str | Path) -> "HistoricalResearchConfig":
@@ -111,15 +141,26 @@ class HistoricalResearchConfig:
             if key in data:
                 raise ValueError(f"{key} is derived from colo; remove it")
         colo = require_colo(data.get("colo"))
+        raw_fallbacks = data.get("fallback_colos")
+        if raw_fallbacks is not None and not isinstance(raw_fallbacks, list):
+            raise ValueError("fallback_colos must be a list of colo names")
+        fallback_colos = validate_fallback_colos(colo, raw_fallbacks)
+        md_base = _required_path(data, "market_data_root", base_dir=base_dir)
+        cat_base = _required_path(data, "catalog_root", base_dir=base_dir)
         return cls(
             colo=colo,
-            market_data_root=colo_root(
-                _required_path(data, "market_data_root", base_dir=base_dir), colo
-            ),
-            catalog_root=colo_root(_required_path(data, "catalog_root", base_dir=base_dir), colo),
+            market_data_root=colo_root(md_base, colo),
+            catalog_root=colo_root(cat_base, colo),
             remote=_optional_str(data.get("remote")),
             signal_sampling_binary_path=_optional_command(data.get("signal_sampling_binary_path")),
             rclone_bin=str(data.get("rclone_bin", "rclone")),
+            fallback_colos=fallback_colos,
+            fallback_market_data_root=(
+                colo_root(md_base, "trds") if "trds" in fallback_colos else None
+            ),
+            fallback_catalog_root=(
+                colo_root(cat_base, "trds") if "trds" in fallback_colos else None
+            ),
         )
 
     @property
@@ -127,6 +168,12 @@ class HistoricalResearchConfig:
         if self.remote is None:
             raise ValueError("remote is required for object-store fetches")
         return ObjectStore.for_colo(self.remote, self.colo)
+
+    @property
+    def tardis_fallback_object_store(self) -> ObjectStore | None:
+        if "trds" not in self.fallback_colos or self.remote is None:
+            return None
+        return ObjectStore.for_colo(self.remote, "trds")
 
 
 class HistoricalResearchClient:
@@ -160,21 +207,102 @@ class HistoricalResearchClient:
     ) -> list[FetchPlan]:
         """Fetch the day partitions `start` to `end` touch. With a segment
         window, fetch only the segments that overlap it, not whole days."""
-        return prefetch_market_data(
-            instruments=instruments,
-            start=start,
-            end=end,
-            market_data_root=self.config.market_data_root,
-            catalog_root=self.config.catalog_root,
-            store=self.config.object_store,
-            channel=channel,
-            execute=execute,
-            refresh_manifest=refresh_manifest,
-            rclone_bin=self.config.rclone_bin,
-            runner=runner,
-            segment_window_start=segment_window_start,
-            segment_window_end=segment_window_end,
-        )
+        fallback_store = self.config.tardis_fallback_object_store
+        if fallback_store is not None:
+            eligible = [
+                inst
+                for inst in instruments
+                if allows_tardis_fallback(inst, target_colo=self.config.colo)
+            ]
+            non_eligible = [
+                inst
+                for inst in instruments
+                if not allows_tardis_fallback(inst, target_colo=self.config.colo)
+            ]
+            plans: list[FetchPlan] = []
+            if non_eligible:
+                plans.extend(
+                    prefetch_market_data(
+                        instruments=non_eligible,
+                        start=start,
+                        end=end,
+                        market_data_root=self.config.market_data_root,
+                        catalog_root=self.config.catalog_root,
+                        store=self.config.object_store,
+                        channel=channel,
+                        execute=execute,
+                        refresh_manifest=refresh_manifest,
+                        rclone_bin=self.config.rclone_bin,
+                        runner=runner,
+                        segment_window_start=segment_window_start,
+                        segment_window_end=segment_window_end,
+                    )
+                )
+            if eligible:
+                plans.extend(
+                    prefetch_market_data(
+                        instruments=eligible,
+                        start=start,
+                        end=end,
+                        market_data_root=self.config.market_data_root,
+                        catalog_root=self.config.catalog_root,
+                        store=self.config.object_store,
+                        channel=channel,
+                        execute=execute,
+                        refresh_manifest=refresh_manifest,
+                        rclone_bin=self.config.rclone_bin,
+                        runner=runner,
+                        segment_window_start=segment_window_start,
+                        segment_window_end=segment_window_end,
+                        ignore_missing_manifest=True,
+                    )
+                )
+        else:
+            plans = prefetch_market_data(
+                instruments=instruments,
+                start=start,
+                end=end,
+                market_data_root=self.config.market_data_root,
+                catalog_root=self.config.catalog_root,
+                store=self.config.object_store,
+                channel=channel,
+                execute=execute,
+                refresh_manifest=refresh_manifest,
+                rclone_bin=self.config.rclone_bin,
+                runner=runner,
+                segment_window_start=segment_window_start,
+                segment_window_end=segment_window_end,
+            )
+        if (
+            fallback_store is not None
+            and self.config.fallback_market_data_root is not None
+            and self.config.fallback_catalog_root is not None
+        ):
+            win_start_ns = parse_timestamp_ns(
+                segment_window_start if segment_window_start is not None else start
+            )
+            win_end_ns = parse_timestamp_ns(
+                segment_window_end if segment_window_end is not None else end
+            )
+            fb_plans, missing_messages = prefetch_tardis_gaps(
+                instruments=instruments,
+                start_ns=win_start_ns,
+                end_ns=win_end_ns,
+                primary_colo=self.config.colo,
+                primary_catalog_root=self.config.catalog_root,
+                fallback_market_data_root=self.config.fallback_market_data_root,
+                fallback_catalog_root=self.config.fallback_catalog_root,
+                fallback_store=fallback_store,
+                channel=channel,
+                execute=execute,
+                refresh_manifest=refresh_manifest,
+                rclone_bin=self.config.rclone_bin,
+                runner=runner,
+            )
+            plans.extend(fb_plans)
+            if missing_messages:
+                raise FileNotFoundError("\n\n".join(missing_messages))
+        return plans
 
     def sample_signals(
         self,
@@ -201,7 +329,7 @@ class HistoricalResearchClient:
         if fetch:
             self.prefetch(
                 instruments,
-                start=start,
+                start=_sampling_prefetch_start(payload),
                 end=end,
                 channel=channel,
                 execute=True,
@@ -209,9 +337,17 @@ class HistoricalResearchClient:
                 runner=fetch_runner,
             )
 
+        resolved_out = Path(payload["output_path"])
         env: dict[str, str | Path] = {
             "MARKET_DATA_ROOT": self.config.market_data_root,
+            "MARKET_DATA_COLO": self.config.colo,
         }
+        if "MARKET_DATA_PROVENANCE_PATH" not in os.environ:
+            env["MARKET_DATA_PROVENANCE_PATH"] = resolved_out.with_suffix(
+                f"{resolved_out.suffix}.source_manifest.json"
+            )
+        if self.config.fallback_market_data_root is not None:
+            env["MARKET_DATA_FALLBACK_ROOT"] = self.config.fallback_market_data_root
 
         return SignalSampling.run_json(
             json.dumps(payload, separators=(",", ":")),
@@ -244,10 +380,28 @@ class RemoteHistoricalResearchConfig:
     signal_sampling_command: str = "target/release/signal_sampling"
     simulation_command: str = "target/release/strategy_simulation"
     python_bin: str = "python3"
+    fallback_colos: tuple[str, ...] = ()
+    fallback_market_data_root: str | Path | None = None
+    fallback_catalog_root: str | Path | None = None
 
     def __post_init__(self) -> None:
         _resolve_colo_roots(self)
         validate_service_user(self.service_user)
+        validated = validate_fallback_colos(self.colo, self.fallback_colos)
+        object.__setattr__(self, "fallback_colos", validated)
+        if "trds" in validated:
+            if self.fallback_market_data_root is None:
+                object.__setattr__(
+                    self,
+                    "fallback_market_data_root",
+                    colo_root(DEFAULT_MARKET_DATA_BASE, "trds"),
+                )
+            if self.fallback_catalog_root is None:
+                object.__setattr__(
+                    self,
+                    "fallback_catalog_root",
+                    colo_root(DEFAULT_CATALOG_BASE, "trds"),
+                )
 
     @classmethod
     def from_deployment_files(
@@ -256,6 +410,7 @@ class RemoteHistoricalResearchConfig:
         services_config_path: str | Path,
         *,
         colo: str,
+        fallback_colos: Sequence[str] = (),
     ) -> "RemoteHistoricalResearchConfig":
         """The host in ``host_config_path``, replaying ``colo``'s recordings
         under the services config's market data and catalog roots."""
@@ -267,6 +422,9 @@ class RemoteHistoricalResearchConfig:
             if raw_service_user is None
             else str(raw_service_user)
         )
+        validated_fallbacks = validate_fallback_colos(colo, fallback_colos)
+        md_base = services_config.get("market_data_root", DEFAULT_MARKET_DATA_BASE)
+        cat_base = services_config.get("catalog_root", DEFAULT_CATALOG_BASE)
         return cls(
             host=str(host_config["host"]),
             colo=colo,
@@ -281,15 +439,18 @@ class RemoteHistoricalResearchConfig:
                 host_config.get("repo_path")
                 or services_config.get("repo_path", "/srv/monte")
             ),
-            market_data_root=colo_root(
-                services_config.get("market_data_root", DEFAULT_MARKET_DATA_BASE), colo
-            ),
-            catalog_root=colo_root(
-                services_config.get("catalog_root", DEFAULT_CATALOG_BASE), colo
-            ),
+            market_data_root=colo_root(md_base, colo),
+            catalog_root=colo_root(cat_base, colo),
             remote=str(services_config.get("rclone_remote", "hetzner:your-bucket-name")),
             remote_rclone_config_path=str(
                 host_config.get("remote_rclone_config_path", "/etc/monte/rclone.conf")
+            ),
+            fallback_colos=validated_fallbacks,
+            fallback_market_data_root=(
+                colo_root(md_base, "trds") if "trds" in validated_fallbacks else None
+            ),
+            fallback_catalog_root=(
+                colo_root(cat_base, "trds") if "trds" in validated_fallbacks else None
             ),
         )
 
@@ -353,7 +514,7 @@ class RemoteHistoricalResearchClient:
                         [
                             self._remote_prefetch_command(
                                 instruments=instruments,
-                                start=str(start),
+                                start=str(_sampling_prefetch_start(payload)),
                                 end=str(end),
                                 channel=channel,
                                 refresh_manifest=refresh_manifest,
@@ -385,6 +546,16 @@ class RemoteHistoricalResearchClient:
 
         copy_start = time.perf_counter()
         runner(self._scp_from_argv(remote_output_path, local_output_path))
+        if self.config.fallback_colos:
+            local_manifest = local_output_path.with_suffix(
+                f"{local_output_path.suffix}.source_manifest.json"
+            )
+            runner(
+                self._scp_from_argv(
+                    f"{remote_output_path}.source_manifest.json",
+                    local_manifest,
+                )
+            )
         copy_elapsed = time.perf_counter() - copy_start
         print(
             f"remote sampling copied back to {local_output_path} "
@@ -410,10 +581,11 @@ class RemoteHistoricalResearchClient:
         prefetch: bool = True,
         refresh_manifest: bool = True,
         runner: Runner | None = None,
+        max_workers: int = 1,
     ) -> subprocess.CompletedProcess[str]:
+        validate_max_workers(max_workers)
         payload = signal_sampling_spec_dict(spec)
         local_output_path = _local_output_path(spec, payload, output_path)
-        local_output_path.parent.mkdir(parents=True, exist_ok=True)
 
         start = payload.get("start_ts")
         end = payload.get("end_ts")
@@ -439,12 +611,22 @@ class RemoteHistoricalResearchClient:
             allow_zero=True,
         )
 
+        shard_ranges = _split_range_ns(start_ns, end_ns, shard_duration_ns)
+        if max_workers > 1 and len(shard_ranges) > 1 and command_uses_cargo_run(
+            self.config.signal_sampling_command
+        ):
+            raise ValueError(
+                "max_workers > 1 requires a prebuilt signal_sampling_command "
+                "(e.g. target/release/signal_sampling) instead of `cargo run`/`cargo build`, "
+                "which contends on Cargo's target/ lock"
+            )
+
+        local_output_path.parent.mkdir(parents=True, exist_ok=True)
+
         with tempfile.TemporaryDirectory(prefix="monte-remote-sampling-shards-") as tmpdir:
             tmp_path = Path(tmpdir)
-            shard_outputs: list[tuple[Path, int, int]] = []
-            for shard_index, (shard_start_ns, shard_end_ns) in enumerate(
-                _split_range_ns(start_ns, end_ns, shard_duration_ns)
-            ):
+            shard_jobs: list[tuple[JsonObject, Path, int, int]] = []
+            for shard_index, (shard_start_ns, shard_end_ns) in enumerate(shard_ranges):
                 shard_payload = json.loads(json.dumps(payload))
                 shard_payload["start_ts"] = shard_start_ns
                 shard_payload["end_ts"] = min(
@@ -459,20 +641,88 @@ class RemoteHistoricalResearchClient:
                     )
 
                 shard_output_path = tmp_path / f"shard-{shard_index:04d}.csv"
-                self.sample_signals(
-                    shard_payload,
-                    output_path=shard_output_path,
-                    channel=channel,
-                    prefetch=prefetch,
-                    refresh_manifest=refresh_manifest,
-                    runner=runner,
+                shard_jobs.append(
+                    (shard_payload, shard_output_path, shard_start_ns, shard_end_ns)
                 )
-                shard_outputs.append((shard_output_path, shard_start_ns, shard_end_ns))
+
+            if max_workers == 1 or len(shard_jobs) <= 1:
+                for shard_payload, shard_output_path, _, _ in shard_jobs:
+                    self.sample_signals(
+                        shard_payload,
+                        output_path=shard_output_path,
+                        channel=channel,
+                        prefetch=prefetch,
+                        refresh_manifest=refresh_manifest,
+                        runner=runner,
+                    )
+            else:
+                if prefetch:
+                    effective_runner = runner or _run_checked
+                    prefetch_start_ns = min(
+                        _sampling_prefetch_start(shard_payload)
+                        for shard_payload, _, _, _ in shard_jobs
+                    )
+                    effective_runner(
+                        self._ssh_argv(
+                            _join_remote_commands_in_dir(
+                                str(self.config.repo_path),
+                                [
+                                    self._remote_prefetch_command(
+                                        instruments=instruments_from_spec(payload),
+                                        start=str(prefetch_start_ns),
+                                        end=str(end_ns),
+                                        channel=channel,
+                                        refresh_manifest=refresh_manifest,
+                                    )
+                                ],
+                            )
+                        )
+                    )
+
+                def _run_shard(job: tuple[JsonObject, Path, int, int]) -> None:
+                    shard_payload, shard_output_path, _, _ = job
+                    self.sample_signals(
+                        shard_payload,
+                        output_path=shard_output_path,
+                        channel=channel,
+                        prefetch=False,
+                        refresh_manifest=False,
+                        runner=runner,
+                    )
+
+                worker_count = min(max_workers, len(shard_jobs))
+                pool = ThreadPoolExecutor(max_workers=worker_count)
+                try:
+                    futures = [pool.submit(_run_shard, job) for job in shard_jobs]
+                    for future in as_completed(futures):
+                        future.result()
+                except BaseException:
+                    pool.shutdown(wait=True, cancel_futures=True)
+                    raise
+                else:
+                    pool.shutdown(wait=True)
+
+            shard_outputs = [
+                (shard_output_path, shard_start_ns, shard_end_ns)
+                for _, shard_output_path, shard_start_ns, shard_end_ns in shard_jobs
+            ]
 
             rows_written = _concatenate_csv_shards(
                 shard_outputs,
                 output_path=local_output_path,
             )
+            if self.config.fallback_colos:
+                _merge_provenance_manifests(
+                    [
+                        shard_path.with_suffix(
+                            f"{shard_path.suffix}.source_manifest.json"
+                        )
+                        for shard_path, _, _ in shard_outputs
+                    ],
+                    output_path=local_output_path.with_suffix(
+                        f"{local_output_path.suffix}.source_manifest.json"
+                    ),
+                )
 
         print(
             f"remote sharded sampling wrote {rows_written} rows to {local_output_path}",
@@ -550,7 +800,7 @@ class RemoteHistoricalResearchClient:
                             [
                                 self._remote_prefetch_command(
                                     instruments=instruments,
-                                    start=str(start),
+                                    start=str(_simulation_prefetch_start(payload)),
                                     end=str(end),
                                     channel=channel,
                                     refresh_manifest=refresh_manifest,
@@ -573,7 +823,11 @@ class RemoteHistoricalResearchClient:
                             _remote_tar_command(
                                 remote_dir,
                                 remote_archive_path,
-                                [*_csv_names(local_output), "summary.json"],
+                                [
+                                    *_csv_names(local_output),
+                                    "summary.json",
+                                    *(["source_manifest.json"] if self.config.fallback_colos else []),
+                                ],
                             ),
                         ],
                     )
@@ -691,7 +945,7 @@ class RemoteHistoricalResearchClient:
                             [
                                 self._remote_prefetch_command(
                                     instruments=instruments,
-                                    start=str(start),
+                                    start=str(_simulation_prefetch_start(payload)),
                                     end=str(end),
                                     channel=channel,
                                     refresh_manifest=refresh_manifest,
@@ -717,6 +971,7 @@ class RemoteHistoricalResearchClient:
                                 [
                                     *remote_case_dirs.values(),
                                     "summary.json",
+                                    *(["source_manifest.json"] if self.config.fallback_colos else []),
                                 ],
                             ),
                         ],
@@ -789,6 +1044,12 @@ class RemoteHistoricalResearchClient:
         ]
         if refresh_manifest:
             args.append("--refresh-manifest")
+        for fc in self.config.fallback_colos:
+            args.extend(["--fallback-colo", fc])
+        if self.config.fallback_market_data_root is not None:
+            args.extend(["--fallback-market-data-root", str(self.config.fallback_market_data_root)])
+        if self.config.fallback_catalog_root is not None:
+            args.extend(["--fallback-catalog-root", str(self.config.fallback_catalog_root)])
         for instrument in instruments:
             args.extend(["--instrument", instrument])
 
@@ -798,10 +1059,26 @@ class RemoteHistoricalResearchClient:
         )
         return prefix + " ".join(shlex.quote(str(arg)) for arg in args)
 
+    def _remote_replay_env_prefix(self, provenance_path: str | None = None) -> str:
+        parts = [f"MARKET_DATA_COLO={shlex.quote(self.config.colo)}"]
+        if self.config.fallback_market_data_root is not None:
+            parts.append(
+                f"MARKET_DATA_FALLBACK_ROOT={shlex.quote(str(self.config.fallback_market_data_root))}"
+            )
+        if provenance_path is not None:
+            parts.append(f"MARKET_DATA_PROVENANCE_PATH={shlex.quote(provenance_path)}")
+        parts.append(f"MARKET_DATA_ROOT={shlex.quote(str(self.config.market_data_root))}")
+        return " ".join(parts)
+
     def _remote_signal_sampling_command(self, remote_spec_path: str, remote_output_path: str | None = None) -> str:
         suffix = f" --output-path {shlex.quote(remote_output_path)}" if remote_output_path is not None else ""
+        prov_path = (
+            f"{remote_output_path}.source_manifest.json"
+            if remote_output_path is not None
+            else None
+        )
         return (
-            f"MARKET_DATA_ROOT={shlex.quote(str(self.config.market_data_root))} "
+            f"{self._remote_replay_env_prefix(prov_path)} "
             f"{self.config.signal_sampling_command} --spec {shlex.quote(remote_spec_path)}{suffix}"
         )
 
@@ -810,8 +1087,9 @@ class RemoteHistoricalResearchClient:
         remote_spec_path: str,
         remote_summary_path: str,
     ) -> str:
+        prov_path = posixpath.join(posixpath.dirname(remote_summary_path), "source_manifest.json")
         return (
-            f"MARKET_DATA_ROOT={shlex.quote(str(self.config.market_data_root))} "
+            f"{self._remote_replay_env_prefix(prov_path)} "
             f"{self.config.simulation_command} "
             f"--config {shlex.quote(remote_spec_path)} "
             f"> {shlex.quote(remote_summary_path)}"
@@ -854,6 +1132,9 @@ def main(argv: list[str] | None = None) -> int:
                 catalog_root=args.catalog_root,
                 remote=args.remote,
                 rclone_bin=args.rclone_bin,
+                fallback_colos=tuple(args.fallback_colo or ()),
+                fallback_market_data_root=args.fallback_market_data_root,
+                fallback_catalog_root=args.fallback_catalog_root,
             )
         )
         plans = client.prefetch(
@@ -1108,8 +1389,9 @@ def _concatenate_csv_shards(
         writer = csv.writer(output_file, lineterminator="\n")
         for shard_path, shard_start_ns, shard_end_ns in shard_outputs:
             with shard_path.open(encoding="utf-8", newline="") as shard_file:
-                reader = csv.reader(shard_file)
-                shard_header = next(reader, None)
+                # Parse the header once per shard with csv.reader so multiline
+                # quoted headers remain intact without hot-loop overhead.
+                shard_header = next(csv.reader(shard_file), None)
                 if shard_header is None:
                     continue
                 if header is None:
@@ -1125,13 +1407,38 @@ def _concatenate_csv_shards(
                     raise ValueError(f"sampling shard {shard_path} header changed")
 
                 assert timestamp_index is not None
-                for row in reader:
-                    if not row:
+                split_limit = timestamp_index + 1
+                for raw_line in shard_file:
+                    if raw_line in ("\n", "\r\n", "\r"):
                         continue
-                    timestamp = int(row[timestamp_index])
-                    if shard_start_ns <= timestamp < shard_end_ns:
-                        writer.writerow(row)
-                        rows_written += 1
+                    if '"' in raw_line:
+                        row = next(
+                            csv.reader(itertools.chain([raw_line], shard_file)),
+                        )
+                        timestamp = int(row[timestamp_index])
+                        if shard_start_ns <= timestamp < shard_end_ns:
+                            writer.writerow(row)
+                            rows_written += 1
+                    else:
+                        if timestamp_index == 0:
+                            comma = raw_line.find(",")
+                            ts_text = raw_line[:comma] if comma != -1 else raw_line
+                        else:
+                            ts_text = raw_line.split(",", split_limit)[timestamp_index]
+                        timestamp = int(ts_text)
+                        if shard_start_ns <= timestamp < shard_end_ns:
+                            if raw_line.endswith("\r\n"):
+                                output_file.write(raw_line[:-2])
+                                output_file.write("\n")
+                            elif raw_line.endswith("\n"):
+                                output_file.write(raw_line)
+                            elif raw_line.endswith("\r"):
+                                output_file.write(raw_line[:-1])
+                                output_file.write("\n")
+                            else:
+                                output_file.write(raw_line)
+                                output_file.write("\n")
+                            rows_written += 1
 
     if header is None:
         raise ValueError("remote sharded sampling produced no CSV headers")
@@ -1198,12 +1505,30 @@ def _extract_remote_simulation_results(archive_path: Path, output: SimulationOut
     with tarfile.open(archive_path, "r:gz") as archive:
         for name in [*_csv_names(output), "summary.json"]:
             _extract_archive_file(archive, name, output.directory / name)
+        _extract_optional_archive_file(
+            archive, "source_manifest.json", output.directory / "source_manifest.json"
+        )
 
 
 def _extract_archive_file(archive: tarfile.TarFile, name: str, destination: Path) -> None:
     source = archive.extractfile(name)
     if source is None:
         raise ValueError(f"remote simulation archive missing {name}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with destination.open("wb") as target:
+        shutil.copyfileobj(source, target)
+
+
+def _extract_optional_archive_file(
+    archive: tarfile.TarFile, name: str, destination: Path
+) -> None:
+    try:
+        member = archive.getmember(name)
+    except KeyError:
+        return
+    source = archive.extractfile(member)
+    if source is None:
+        return
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.open("wb") as target:
         shutil.copyfileobj(source, target)
@@ -1218,6 +1543,9 @@ def _extract_remote_simulation_batch_results(
 ) -> None:
     with tarfile.open(archive_path, "r:gz") as archive:
         _extract_archive_file(archive, "summary.json", summary_path)
+        _extract_optional_archive_file(
+            archive, "source_manifest.json", summary_path.parent / "source_manifest.json"
+        )
         # Each case gets its own summary beside its CSVs, as a local batch
         # writes it. A one-case batch prints that case's summary alone, at
         # its own directory's summary.json.
@@ -1263,6 +1591,14 @@ def _arg_parser() -> argparse.ArgumentParser:
     prefetch.add_argument("--catalog-root", required=True)
     prefetch.add_argument("--remote", required=True, help="rclone remote, e.g. hetzner:bucket")
     prefetch.add_argument("--colo", required=True, help="the colo whose recordings to fetch")
+    prefetch.add_argument(
+        "--fallback-colo",
+        action="append",
+        default=[],
+        help="ordered fallback colo for gap filling (e.g. trds)",
+    )
+    prefetch.add_argument("--fallback-market-data-root", default=None)
+    prefetch.add_argument("--fallback-catalog-root", default=None)
     prefetch.add_argument("--rclone-bin", default="rclone")
     prefetch.add_argument("--refresh-manifest", action="store_true")
     prefetch.add_argument("--execute", action="store_true")
@@ -1306,6 +1642,86 @@ def _optional_command(value: Any) -> str | Path | Sequence[str | Path] | None:
     if isinstance(value, list):
         return [str(part) for part in value]
     return str(value)
+
+
+def _merge_provenance_manifests(
+    manifest_paths: Sequence[Path],
+    *,
+    output_path: Path,
+) -> bool:
+    """Merge per-shard replay provenance manifests into a single manifest file.
+
+    Returns True if at least one shard manifest existed and was written.
+    """
+    existing = [path for path in manifest_paths if path.exists()]
+    if not existing:
+        return False
+    by_instrument: dict[str, list[dict[str, Any]]] = {}
+    for path in existing:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            continue
+        for instrument, spans in data.items():
+            if not isinstance(spans, list):
+                continue
+            by_instrument.setdefault(str(instrument), []).extend(
+                span for span in spans if isinstance(span, dict)
+            )
+
+    merged: dict[str, list[dict[str, Any]]] = {}
+    for instrument, spans in sorted(by_instrument.items()):
+        spans.sort(key=lambda s: (int(s.get("start_ns", 0)), int(s.get("end_ns", 0))))
+        coalesced: list[dict[str, Any]] = []
+        for span in spans:
+            if (
+                coalesced
+                and coalesced[-1].get("source") == span.get("source")
+                and coalesced[-1].get("colo") == span.get("colo")
+                and coalesced[-1].get("recording_colo") == span.get("recording_colo")
+                and coalesced[-1].get("shift_ns") == span.get("shift_ns")
+                and int(span.get("start_ns", 0)) <= int(coalesced[-1].get("end_ns", 0))
+            ):
+                coalesced[-1]["end_ns"] = max(
+                    int(coalesced[-1].get("end_ns", 0)),
+                    int(span.get("end_ns", 0)),
+                )
+            else:
+                coalesced.append(dict(span))
+        merged[instrument] = coalesced
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+    return True
+
+
+_DEFAULT_SIGNAL_SAMPLING_WARMUP_NS = 10_000_000_000
+
+
+def _sampling_prefetch_start(payload: JsonObject) -> int:
+    """Return the earliest timestamp signal_sampling will read for `payload`.
+
+    Matches `crates/signal_sampling/src/util.rs`: explicit `init_ts` if set,
+    otherwise `max(0, start_ts - 10s)` so prefetch and fallback gap prompts
+    cover the default warmup window.
+    """
+    init_ts = payload.get("init_ts")
+    if init_ts is not None:
+        return parse_timestamp_ns(init_ts)
+    start_ns = parse_timestamp_ns(payload["start_ts"])
+    return max(0, start_ns - _DEFAULT_SIGNAL_SAMPLING_WARMUP_NS)
+
+
+def _simulation_prefetch_start(payload: JsonObject) -> int:
+    """Return the earliest timestamp strategy_simulation will read for `payload`.
+
+    Matches `crates/runtime/src/strategy_simulation/run.rs`: explicit `init_ns`
+    if set, otherwise `max(0, start_ns - 10s)`.
+    """
+    init_ns = payload.get("init_ns")
+    if init_ns is not None:
+        return parse_timestamp_ns(init_ns)
+    start_ns = parse_timestamp_ns(payload["start_ns"])
+    return max(0, start_ns - _DEFAULT_SIGNAL_SAMPLING_WARMUP_NS)
 
 
 if __name__ == "__main__":

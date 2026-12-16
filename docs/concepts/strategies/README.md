@@ -50,7 +50,9 @@ Every config key: [Strategy Config](config.md). Pricing and sizing orders:
   [projected global position](../actors/global-position.md).
 - **The starting position belongs to the run,** not the Strategy config:
   - Live, it is read from the account: a perpetual's position, or on a spot
-    venue the base balance less the venue's `target_base_quantity`. See
+    venue the base balance less the venue's `target_base_quantity` (the
+    pre-funded neutral base balance that counts as flat, since spot accounts
+    cannot short). See
     [Position At Startup](../../operations/live-strategies.md#position-at-startup).
   - A simulation starts flat unless its spec's `starting_positions` says
     otherwise, e.g. `{"KURU2.MONUSDC": -50_000}` starts short 50,000 MON.
@@ -59,7 +61,9 @@ Every config key: [Strategy Config](config.md). Pricing and sizing orders:
 ### Short limit
 
 `max_short_position` is the Strategy-level short limit, per instrument,
-counting working sell orders:
+counting working sell orders. It prevents combined sells across all Actors on
+an instrument from exceeding the spot account's available base balance or the
+allowed short exposure on a perpetual:
 
 ```text
 ShortExposure = max(0, WorkingSellQuantity - Position)
@@ -102,7 +106,9 @@ base inventory.
 ### PnL calculation
 
 - **PnL starts at zero** when the process launches.
-- **Realized quote PnL** comes from fills.
+- **Realized quote PnL** (`RealizedQuotePnL`) is cumulative net quote cash flow
+  from fills (sells add quote, buys subtract quote, minus fees), offset by
+  `PositionValue` so total PnL captures both cash flow and open inventory.
 - **Positions are marked** to each instrument's PnL mark: `pnl_mark_signal` if
   set, else the first Actor valuation for that instrument.
 - **Starting positions** are valued at the first valid marks (launch marks),
