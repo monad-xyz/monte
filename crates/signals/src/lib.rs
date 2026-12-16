@@ -552,10 +552,15 @@ impl SignalGraph {
             .unwrap_or_default()
     }
 
-    /// All instruments subscribed to book or trade updates by at least one
+    /// All instruments subscribed to book, trade, or raw market data updates by at least one
     /// signal in the graph, in sorted instrument ID order.
     pub fn subscribed_instruments(&self) -> Vec<InstrumentId> {
-        self.feed_subscriptions.keys().cloned().collect()
+        self.feed_subscriptions.keys()
+            .chain(self.market_data_update_subscribers.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
     /// Instruments that `id` or any of its transitive signal dependencies
@@ -570,6 +575,7 @@ impl SignalGraph {
         visited[root_index] = true;
         while let Some(index) = stack.pop() {
             let signal_id = &self.order[index];
+            instruments.extend(self.signals[index].market_data_update_subscriptions().iter().cloned());
             for (instrument, subs) in &self.feed_subscriptions {
                 if subs.contains_subscriber(signal_id) {
                     instruments.insert(instrument.clone());

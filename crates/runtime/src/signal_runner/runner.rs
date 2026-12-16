@@ -51,6 +51,7 @@ struct OutputBinding {
     pending_publish_at_ns: Option<u64>,
     pending_event_ts_ns: Option<u64>,
     pending_valid: Option<bool>,
+    pending_value: Option<SignalOutputValue>,
     retry_backoff_ns: u64,
 }
 
@@ -137,6 +138,7 @@ impl SignalRunner {
                 pending_publish_at_ns: None,
                 pending_event_ts_ns: None,
                 pending_valid: None,
+                pending_value: None,
                 retry_backoff_ns: 0,
             });
         }
@@ -499,6 +501,7 @@ impl SignalRunnerCore {
                 output.pending_publish_at_ns = None;
                 output.pending_event_ts_ns = None;
                 output.pending_valid = None;
+                output.pending_value = None;
                 output.retry_backoff_ns = 0;
                 continue;
             };
@@ -508,8 +511,15 @@ impl SignalRunnerCore {
                 .all(|&feed_idx| self.market_data.feeds.is_valid_at(feed_idx));
             let converted_value = SignalOutputValue::from_signal_value(&snapshot.value);
             let effective_valid = snapshot.is_valid && feeds_valid && converted_value.is_some();
-            let effective_value = effective_valid.then_some(converted_value).flatten();
             let signal_dirty = self.dirty_scratch[idx];
+            // Impulses reset during after_packet. Until another notification
+            // arrives, retry the value captured before that reset.
+            let pending = !signal_dirty && effective_valid && output.pending_value.is_some();
+            let effective_value = if pending {
+                output.pending_value.clone()
+            } else {
+                effective_valid.then_some(converted_value).flatten()
+            };
 
             let (should_publish, throttled_due_ns) = match &output.last_published {
                 None => (effective_valid, None),
@@ -521,7 +531,7 @@ impl SignalRunnerCore {
                     } else if !effective_valid {
                         (false, None)
                     } else {
-                        let changed = signal_dirty || prev.value != effective_value;
+                        let changed = signal_dirty || pending || prev.value != effective_value;
                         if !changed {
                             (false, None)
                         } else {
@@ -558,6 +568,7 @@ impl SignalRunnerCore {
                     output.pending_publish_at_ns = Some(due_ns);
                     output.retry_backoff_ns = 0;
                     output.pending_valid = Some(effective_valid);
+                    output.pending_value = effective_value;
                     if signal_dirty || output.pending_event_ts_ns.is_none() {
                         output.pending_event_ts_ns = Some(event_ts_ns);
                     }
@@ -565,6 +576,7 @@ impl SignalRunnerCore {
                     output.pending_publish_at_ns = None;
                     output.pending_event_ts_ns = None;
                     output.pending_valid = None;
+                    output.pending_value = None;
                     output.retry_backoff_ns = 0;
                 }
                 continue;
@@ -579,6 +591,7 @@ impl SignalRunnerCore {
                     output.pending_event_ts_ns = Some(event_ts_ns);
                 }
                 output.pending_valid = Some(effective_valid);
+                output.pending_value = effective_value;
                 continue;
             }
 
@@ -620,6 +633,7 @@ impl SignalRunnerCore {
                 output.pending_publish_at_ns = None;
                 output.pending_event_ts_ns = None;
                 output.pending_valid = None;
+                output.pending_value = None;
                 output.retry_backoff_ns = 0;
                 emitted += 1;
             } else {
@@ -635,6 +649,7 @@ impl SignalRunnerCore {
                 output.pending_publish_at_ns = Some(received_ts_ns.saturating_add(delay_ns));
                 output.pending_event_ts_ns = Some(emitted_event_ts_ns);
                 output.pending_valid = Some(effective_valid);
+                output.pending_value = effective_value;
             }
         }
         emitted

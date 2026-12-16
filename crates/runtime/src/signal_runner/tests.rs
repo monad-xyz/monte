@@ -2782,3 +2782,56 @@ fn flush_waits_for_full_sink_queue_to_drain() {
     );
     worker.join().unwrap();
 }
+
+#[test]
+fn raw_market_data_subscriptions_are_inferred_and_gate_dependents() {
+    let config = parse_config(json!({
+        "group": "raw",
+        "signals": [
+            {"id":"AggressorTradeImpulse:q","type":"AggressorTradeImpulse",
+             "attr":"quantity","instrument":"COINBASE.BTCUSD"},
+            {"id":"TimeClock:c","type":"TimeClock","interval_seconds":0.1},
+            {"id":"Accumulator:a","type":"Accumulator","input_signal":"AggressorTradeImpulse:q",
+             "snap_signal":"TimeClock:c"}
+        ],
+        "outputs":[{"name":"total","signal_id":"Accumulator:a"}],
+        "sink":{"type":"stdout"}
+    }));
+    let runner = SignalRunner::new(&config, &SignalRegistry::with_builtins()).unwrap();
+    let instrument = InstrumentId::from("COINBASE.BTCUSD");
+    assert_eq!(runner.feed_instruments(), std::slice::from_ref(&instrument));
+    for id in ["AggressorTradeImpulse:q", "Accumulator:a"] {
+        let required = runner.market_data().signal_graph.required_instruments_for(&SignalId::from(id));
+        assert_eq!(required, [instrument.clone()].into_iter().collect());
+    }
+}
+
+#[test]
+fn throttled_impulses_keep_their_value_and_event_time_after_packet_cleanup() {
+    let base = 1_700_000_000_000_000_000;
+    let clock = SimulatedClock::install(base);
+    let config = parse_config(json!({
+        "group":"impulses",
+        "signals":[{"id":"TradeAttrImpulse:px","type":"TradeAttrImpulse",
+                    "instrument":"BINANCE.BTCUSDT","attr":"price"}],
+        "outputs":[{"name":"trade_px","signal_id":"TradeAttrImpulse:px","min_publish_interval_ms":100}],
+        "sink":{"type":"stdout"}
+    }));
+    let mut runner = SignalRunner::new(&config, &SignalRegistry::with_builtins()).unwrap();
+    let mut sink = RecordingSink::default();
+    runner.on_envelope(snapshot_envelope("BINANCE.BTCUSDT", base, 0, 100.0, 102.0), base, &mut sink);
+    for seq in 1..=2 {
+        let due = base + seq * 100_000_000;
+        let ts = due - 50_000_000;
+        clock.advance_to(ts);
+        runner.on_envelope(
+            trade_envelope("BINANCE.BTCUSDT", ts, seq, Side::Buy, 101.5, 2.0), ts, &mut sink,
+        );
+        assert_eq!(sink.envelopes.len(), seq as usize);
+        clock.advance_to(due);
+        assert_eq!(runner.on_timed_event(due, &mut sink), 1);
+        let last = sink.envelopes.last().unwrap();
+        assert_eq!(last.value, Some(SignalOutputValue::Number(101.5)));
+        assert_eq!(last.event_ts_ns, ts);
+    }
+}

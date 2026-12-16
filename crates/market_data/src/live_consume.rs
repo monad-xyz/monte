@@ -1888,6 +1888,18 @@ mod tests {
     }
 
     #[test]
+    fn rejects_mixed_time_updates_before_building_packets() {
+        let payload = json!({
+            "exchange": "OKX", "instrument": "BTCUSDT", "received_ts_ns": 6,
+            "updates": [
+                {"type": "MarketDataUpdate", "update": trade_update_value()},
+                {"type": "BookDelta", "side": "buy", "price": 1.0, "qty_after": 2.0}
+            ]
+        });
+        assert!(parse_venue_envelope(payload.to_string().as_bytes()).is_err());
+    }
+
+    #[test]
     fn a_heartbeat_needs_no_header() {
         for payload in [
             r#"{"packet_type":"Heartbeat"}"#,

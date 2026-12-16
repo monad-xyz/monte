@@ -651,8 +651,14 @@ impl StreamEndpoint {
             }
             #[cfg(unix)]
             Self::Unix(path) => {
-                let stream = UnixStream::connect(path)?;
-                let _ = stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT));
+                // A full accept queue can block connect indefinitely. Let
+                // the worker's reconnect loop retry a busy listener.
+                let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+                socket.set_nonblocking(true)?;
+                socket.connect(&socket2::SockAddr::unix(path)?)?;
+                socket.set_nonblocking(false)?;
+                let stream = UnixStream::from(socket);
+                stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT))?;
                 Ok(StreamConn::Unix(stream))
             }
         }
@@ -1033,4 +1039,22 @@ fn record_drop(counter: &AtomicU64, label: &str) {
     if dropped == 1 || dropped.is_power_of_two() {
         eprintln!("signal runner {label} dropped {dropped} signal envelope(s)");
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn full_unix_accept_queue_returns_would_block() {
+    let path = std::env::temp_dir().join(format!("monte-full-{}.sock", std::process::id()));
+    let listener = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+    listener.bind(&socket2::SockAddr::unix(&path).unwrap()).unwrap();
+    listener.listen(0).unwrap();
+    let _queued = UnixStream::connect(&path).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let endpoint = StreamEndpoint::Unix(path.clone());
+    thread::spawn(move || {
+        let _ = tx.send(endpoint.connect().err().map(|e| e.kind()));
+    });
+    let result = rx.recv_timeout(Duration::from_secs(2));
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(result.unwrap(), Some(ErrorKind::WouldBlock));
 }
