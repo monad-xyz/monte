@@ -80,8 +80,8 @@ impl BinanceBookState {
     /// Build a live minute-image `BookSnapshot` reflecting the current consumer
     /// book (`raw_book` overlaid with any active `@depth@0ms` / `@bookTicker`
     /// deltas) without mutating `raw_book` or clearing active overlays.
-    /// Tag it so seeded feeds ignore the image even when its book timestamp
-    /// predates a more recent trade or BBO.
+    /// Valid feeds skip tagged images unless reseeding. The book timestamp
+    /// can predate a newer trade or BBO without triggering a venue snapshot warning.
     pub(crate) fn minute_image_live(
         &self,
         timestamp: Timestamp,
