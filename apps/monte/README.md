@@ -283,6 +283,60 @@ require trading controls. Live connections have no launcher.
    The mock keeps only the last five runs in memory. Save reports before
    closing the mock or starting enough runs to evict them.
 
+### Ask the research agent
+
+The local mock offers an optional **Ask agent** dialog. It uses a signed-in
+Codex CLI with structured output. Model requests use your account and may
+incur usage charges. Simulation execution remains local. The agent is off
+by default and is unavailable on live connections.
+
+Start the mock with the agent enabled using one of these commands.
+
+```sh
+MONTE_SIMULATION_AGENT=codex monte
+# Or, for browser development from apps/monte
+MONTE_SIMULATION_AGENT=codex npm run mock
+```
+
+Use Python 3.10+ for recorded plans. If your default interpreter is older,
+set `MONTE_SIMULATION_PYTHON` to the path of a compatible interpreter before
+starting the mock. The synthetic example works without a simulator binary.
+
+1. Open **Simulations → Ask agent**. Pick **Compare fees** to fill in a
+   sample request, then edit it or select it again to clear it. Expand
+   **Shared with Codex** to check what leaves the console. Send with the
+   arrow or Cmd/Ctrl+Enter. Enter adds a line. Stopping a reply restores
+   your request for editing.
+2. Ask follow-up questions or refine the proposal. **Review plan** shows the
+   actual inputs. **Back to chat** or Escape returns to the conversation.
+   Use the close button in the top corner to dismiss the chat. Clicking
+   outside the dialog leaves it open.
+   Only **Start demo** or **Start simulation** launches a job.
+3. Use **Analyze** on a completed run with up to eight cases. Check the
+   numbered cases in the dialog before sending. Verify the explanation
+   against **Save & review**. Responses are suggestions and can be wrong.
+
+For recorded data, ask which instruments have local samples. The worker
+checks filenames and time spans under the supported test fixture folders.
+It uses the longest eligible single file per instrument and reserves a
+warm-up period. These short windows are for workflow checks. File coverage
+does not guarantee uninterrupted data or a valid book throughout the replay.
+The agent can propose 2–4 fee values for the demo or baseline edges for a
+post-only Quoter. The first is the baseline. The worker validates the
+values, constructs the strategies and calls `SimulationResearch.prepare_plan`
+in a private temporary directory. It reconstructs the plan and verifies
+its fingerprint on approval. The model cannot provide commands or paths.
+
+The mock sends Codex the request, up to four previous exchanges and the
+available sample descriptions. For analysis it also includes the replay
+window, numbered case metrics, baseline flags and any agent-proposed market
+and values. It omits custom case labels, paths, strategy files and private
+research notes. Keep sensitive details out of prompts. Closing clears the
+conversation from the page. The mock keeps up to five validated proposals
+in memory. The CLI runs in a temporary directory with ephemeral sessions,
+user configuration ignored, read-only sandboxing, shell tools, apps,
+plugins, hooks and web search disabled. Provider data policies still apply.
+
 ### Prepare a recorded replay
 
 With a prebuilt release `strategy_simulation` in the repository's

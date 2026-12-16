@@ -1,64 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Button, Card, Modal, NativeSelect, Notice, Tag, useConfirm, useToast } from "../../ds/index.ts";
+import { Button, Card, Notice, Tag, useConfirm, useToast } from "../../ds/index.ts";
 import { duration, plural } from "../../lib/format.ts";
 import { setCompare, setHistory, setSimulationSource } from "../../lib/simulations.ts";
 import { dataLive, state, useStore } from "../../lib/store.ts";
 import { navigate } from "../../app/router.ts";
-import { comparisonIds, fetchRunner, readReport, running, stages, type Job, type Plan, type Runner } from "./jobs.ts";
+import { comparisonIds, fetchRunner, readReport, running, stages, type Job, type Runner } from "./jobs.ts";
 import { saveRun } from "./library.ts";
-import { PHASES, replayUtc } from "./research.ts";
+import { Launch } from "./Launch.tsx";
+import { SimulationAgent } from "./SimulationAgent.tsx";
+import { AgentMark } from "./AgentLandscape.tsx";
 import "./jobs.css";
 
-function Launch({ plans, warning, onStart, onClose }: {
-  plans: Plan[]; warning: string; onStart: (plan: Plan) => void; onClose: () => void;
-}) {
-  const [id, setId] = useState(plans[0].id);
-  const plan = plans.find(item => item.id === id)!;
-  return (
-    <Modal label="Run simulation" onClose={onClose} className="sim-launch">
-      <div className="ds-modal__body">
-        <h2 className="ds-modal__title">Run simulation</h2>
-        <p className="ds-modal__text">Runs locally, without placing live orders. Keep the local mock running until you save the results.</p>
-        {warning && <Notice tone="warning">{warning}</Notice>}
-        {plans.length > 1 && <NativeSelect label="Simulation plan" value={id} onChange={setId}
-          options={plans.map(item => ({ value: item.id, label: item.available ? item.title : `${item.title} · Preview only` }))} />}
-        <div className="sim-launch__plan" aria-live="polite">
-          <div className="sim-jobs__line">
-            <Tag outline>{plan.demo ? "Synthetic demo" : "Recorded data"}</Tag>
-            {plan.phase !== "unspecified" && <Tag outline>{PHASES[plan.phase]}</Tag>}
-          </div>
-          {plans.length === 1 && <strong>{plan.title}</strong>}
-          <p>{plan.hypothesis}</p>
-          <dl className="sim__notes">
-            {plan.dataset && <div><dt>Dataset</dt><dd>{plan.dataset}</dd></div>}
-            <div><dt>Window (UTC)</dt><dd>{replayUtc(plan.start)} → {replayUtc(plan.end)}</dd></div>
-            {plan.cutoff && <div><dt>Training end (UTC)</dt><dd>{replayUtc(plan.cutoff)}</dd></div>}
-            {plan.parameters && <div><dt>Parameters</dt><dd>{plan.parameters}</dd></div>}
-            {plan.revision && <div><dt>Revision</dt><dd>{plan.revision}</dd></div>}
-            <div><dt>Instruments</dt><dd>{plan.instruments.join(", ")}</dd></div>
-            <div><dt>Cases ({plan.cases.length})</dt><dd>{plan.cases.join(", ")}</dd></div>
-            {plan.baseline && <div><dt>Baseline</dt><dd>{plan.baseline}</dd></div>}
-            {plan.limitations && <div><dt>Limitations</dt><dd>{plan.limitations}</dd></div>}
-          </dl>
-          {!plan.available && <Notice tone="warning">Preview only. Reopen this dialog when the local simulator is available. You can still run the synthetic demo.</Notice>}
-        </div>
-      </div>
-      <div className="ds-modal__footer">
-        <Button variant="ghost" onClick={onClose}>Cancel</Button>
-        <Button variant="primary" icon="play" disabled={!plan.available} onClick={() => onStart(plan)}>{plan.demo ? "Start demo" : "Start simulation"}</Button>
-      </div>
-    </Modal>
-  );
-}
-
-function JobRow({ job, busy, onCancel, onOpen }: {
-  job: Job; busy: string; onCancel: () => void; onOpen: () => void;
+function JobRow({ job, busy, onCancel, onOpen, onAnalyze, latest }: {
+  latest: boolean;
+  job: Job; busy: string; onCancel: () => void; onOpen: () => void; onAnalyze?: () => void;
 }) {
   const active = running(job);
   const tone = job.status === "completed" ? "ok" : job.status === "failed" ? "critical" : active ? "accent" : "neutral";
   const elapsed = duration((job.ended ?? Date.now()) - job.started);
   return (
-    <div className="sim-jobs__row">
+    <div className="sim-jobs__row" data-active={active || undefined}>
       <div className="sim-jobs__copy">
         <div className="sim-jobs__line">
           <span role="status"><Tag tone={tone}>{stages[job.status]}</Tag></span>
@@ -72,7 +33,8 @@ function JobRow({ job, busy, onCancel, onOpen }: {
         {job.error && <p role="alert">{job.error}</p>}
       </div>
       {active && <Button size="sm" disabled={!!busy || job.status === "cancelling"} onClick={onCancel}>Cancel run</Button>}
-      {job.status === "completed" && <Button size="sm" iconRight="arrowRight" disabled={!!busy}
+      {onAnalyze && <Button size="sm" variant="ghost" disabled={!!busy} onClick={onAnalyze}>Analyze</Button>}
+      {job.status === "completed" && <Button size="sm" variant={latest ? "primary" : "secondary"} iconRight="arrowRight" disabled={!!busy}
         data-tip={job.plan.cases.length > 1 ? "Save all cases and replace the current comparison." : "Save to Imported and open the case."}
         busy={busy === job.id} onClick={onOpen}>Save &amp; review</Button>}
     </div>
@@ -91,6 +53,8 @@ export function SimulationJobs({ onCompare }: JobProps) {
 function LocalRunner({ onCompare }: JobProps) {
   const [runner, setRunner] = useState<Runner>();
   const [launch, setLaunch] = useState<Runner>();
+  const [chat, setChat] = useState<{ job?: Job }>();
+  const closeChat = useCallback(() => setChat(undefined), []);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [offline, setOffline] = useState("");
@@ -128,6 +92,7 @@ function LocalRunner({ onCompare }: JobProps) {
       } catch (reason) {
         if (controller.signal.aborted || operation.current) return;
         close();
+        closeChat();
         setOffline(reason instanceof Error ? reason.message : "Could not reach the simulation runner.");
       } finally {
         pending = false;
@@ -141,7 +106,7 @@ function LocalRunner({ onCompare }: JobProps) {
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", poll);
     };
-  }, [busy, refresh, launch, close]);
+  }, [busy, refresh, launch, close, closeChat]);
 
   useEffect(() => () => operation.current?.abort(), []);
 
@@ -193,7 +158,9 @@ function LocalRunner({ onCompare }: JobProps) {
       void perform("cancel", `/${job.id}/cancel`);
     }
   };
-  const row = (job: Job) => <JobRow key={job.id} job={job} busy={busy || offline}
+  const row = (job: Job) => <JobRow key={job.id} job={job} latest={job === latest} busy={busy || offline}
+    onAnalyze={runner?.agent && job.status === "completed" && job.plan.cases.length <= 8
+      ? () => setChat({ job }) : undefined}
     onCancel={() => void cancel(job)} onOpen={() => void perform(job.id, job)} />;
 
   if (!runner && !offline) return null;
@@ -213,6 +180,9 @@ function LocalRunner({ onCompare }: JobProps) {
               : runner.plans.some(plan => !plan.demo && plan.available) ? "Replay a prepared plan against recorded data."
               : "Preview a recorded plan or run the synthetic demo."}</span>
           </div>
+          <Button variant="ghost" className="agent-trigger" disabled={!!busy} onClick={() => setChat({})}>
+            <AgentMark shimmer />Ask agent
+          </Button>
           {!active && <Button icon="play" disabled={!!busy} busy={busy === "start" || busy === "plans"}
             onClick={() => void perform("plans", "/plans")}>Run simulation</Button>}
         </div>
@@ -222,6 +192,11 @@ function LocalRunner({ onCompare }: JobProps) {
           {runner.jobs.slice(1).map(row)}
         </details>}
       </Card>}
+      {chat && runner && !offline && <SimulationAgent runner={runner} job={chat.job} onClose={closeChat}
+        onStart={(ticket, plan) => {
+          closeChat();
+          void perform("start", `/${ticket}/start/${plan.id}`);
+        }} />}
       {launch && <Launch plans={launch.plans} warning={launch.warning} onClose={close}
         onStart={plan => void perform("start", `/${launch.ticket}/start/${plan.id}`)} />}
     </>

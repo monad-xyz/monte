@@ -39,6 +39,7 @@ export interface Job {
 }
 
 export interface Runner {
+  agent: boolean;
   ticket: string;
   warning: string;
   plans: Plan[];
@@ -62,14 +63,14 @@ function validPlan(plan: Plan) {
     && BigInt(plan.start) < BigInt(plan.end) && BigInt(plan.end) < 2n ** 64n;
 }
 
-async function request(path: string, method: "GET" | "POST", signal: AbortSignal) {
+async function request(path: string, method: "GET" | "POST", signal: AbortSignal, body?: string) {
   const timeout = new AbortController();
-  const timer = setTimeout(() => timeout.abort(), 15_000);
+  const timer = setTimeout(() => timeout.abort(), path === "/agent" ? 95_000 : 15_000);
   const abort = () => timeout.abort();
   signal.addEventListener("abort", abort, { once: true });
   try {
     signal.throwIfAborted();
-    const response = await simulationJobRequest(path, method, timeout.signal);
+    const response = await simulationJobRequest(path, method, timeout.signal, body);
     const data = await response.json();
     if (!response.ok) throw new Error(typeof data?.error === "string" ? data.error : "Runner unavailable.");
     return data;
@@ -77,6 +78,22 @@ async function request(path: string, method: "GET" | "POST", signal: AbortSignal
     clearTimeout(timer);
     signal.removeEventListener("abort", abort);
   }
+}
+
+export interface Answer {
+  reply: string;
+  plan?: Plan;
+  ticket?: string;
+}
+
+export async function askAgent(messages: string[], signal: AbortSignal, jobId?: string): Promise<Answer> {
+  const body = JSON.stringify({ messages: messages.slice(-9), jobId });
+  const result = await request("/agent", "POST", signal, body);
+  if (typeof result?.reply !== "string" || !result.reply.trim() || result.reply.length > 1600 ||
+      (result.plan != null && (!validPlan(result.plan) || !/^[a-f0-9-]{36}$/.test(result.ticket)))) {
+    throw new Error("Unexpected agent response. Try again.");
+  }
+  return result;
 }
 
 export async function fetchRunner(signal: AbortSignal, command?: string): Promise<Runner> {

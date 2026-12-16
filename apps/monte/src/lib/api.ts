@@ -397,10 +397,11 @@ export async function backendRefusesControls(): Promise<ControlRefusal | null | 
 }
 
 /** Job requests only travel through the console's own local proxy. */
-export function simulationJobRequest(path: string, method: "GET" | "POST", signal: AbortSignal) {
+export function simulationJobRequest(path: string, method: "GET" | "POST", signal: AbortSignal, body?: string) {
   if (base || !/^([/][a-z0-9-]+)*$/.test(path)) throw new Error("Local simulation runner unavailable.");
+  if (body !== undefined && (path !== "/agent" || method !== "POST")) throw new Error("Invalid simulation request.");
   return fetch(url("/simulations/jobs" + path), {
-    method, signal, cache: "no-store", mode: "same-origin", redirect: "error",
-    credentials: "omit", headers: { "X-Monte-Simulation": "1" },
+    method, signal, body, cache: "no-store", mode: "same-origin", redirect: "error",
+    credentials: "omit", headers: { "X-Monte-Simulation": "1", ...(body ? { "Content-Type": "application/json" } : {}) },
   });
 }
