@@ -242,7 +242,7 @@ impl<'a> Reader<'a> {
                     channel = self.opt_ascii_string()?;
                 }
                 b"market_type" => {
-                    mark_seen(&mut seen, 1 << 12)?;
+                    mark_seen(&mut seen, 1 << 13)?;
                     market_type = self.opt_ascii_string()?;
                 }
                 b"feed_id" => {

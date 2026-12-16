@@ -1047,7 +1047,7 @@ impl HistoricalMarketDataReader {
                     start_ns,
                     end_ns,
                     require_end_coverage,
-                    continuation.as_deref_mut(),
+                    continuation,
                     #[cfg(feature = "profiling")]
                     profile.as_deref_mut(),
                 )
