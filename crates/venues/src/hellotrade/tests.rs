@@ -440,7 +440,10 @@ fn shutdown_cancels_go_as_one_cancel_all() {
         ],
         NOW,
     );
-    let message = parse_json(&message.expect("cancelAll sent"));
+    let batch = message.expect("cancelAll sent");
+    assert_eq!(batch.covered.len(), 1);
+    assert_eq!(batch.covered[0].as_str(), "o1");
+    let message = parse_json(&batch.message);
     assert_eq!(message["type"], "cancelAll");
     assert_eq!(message["targetScope"], "Instrument");
     assert_eq!(message["instrument"], "BTC");

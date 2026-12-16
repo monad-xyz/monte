@@ -1,7 +1,7 @@
 //! Cancelling orders: one by one, or a graceful shutdown's as one
 //! `cancelAll` for the instrument.
 
-use super::{CancelAction, CancelState, HelloTradeOrders, SIMPLE_DEADLINE_SECS};
+use super::{CancelAction, CancelAll, CancelState, HelloTradeOrders, SIMPLE_DEADLINE_SECS};
 use monte_core::Timestamp;
 use monte_execution::{CancelOrderRequest, OrderEvent, RejectReason};
 
@@ -44,7 +44,7 @@ impl HelloTradeOrders {
         &mut self,
         requests: &[CancelOrderRequest],
         now: Timestamp,
-    ) -> (Option<String>, Vec<OrderEvent>) {
+    ) -> (Option<CancelAll>, Vec<OrderEvent>) {
         let mut covered = Vec::new();
         let mut rejected = Vec::new();
         for request in requests {
@@ -70,7 +70,12 @@ impl HelloTradeOrders {
             return (None, rejected);
         }
         match self.cancel_all(now) {
-            Ok(message) => (Some(message), rejected),
+            Ok(message) => {
+                let covered = covered.into_iter()
+                    .map(|(_, request)| request.internal_order_id.clone())
+                    .collect();
+                (Some(CancelAll { message, covered }), rejected)
+            }
             Err(reason) => {
                 for (trader_order_id, request) in covered {
                     self.orders

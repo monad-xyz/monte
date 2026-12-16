@@ -95,6 +95,12 @@ pub(crate) struct Placement {
     pub trader_order_id: u64,
 }
 
+/// A signed cancelAll and the cancels whose send it times.
+pub(crate) struct CancelAll {
+    pub message: String,
+    pub covered: Vec<InternalOrderId>,
+}
+
 /// What to do with a cancel request.
 #[derive(Debug, PartialEq)]
 pub(crate) enum CancelAction {
