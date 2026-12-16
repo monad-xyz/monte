@@ -563,7 +563,18 @@ impl OrderManager {
         undo_log: &mut Vec<OrderUndo>,
     ) -> SubmitOrderRequest {
         let internal_order_id = self.next_internal_order_id(&draft.actor_id, draft.side);
+        let modify_root = parent_internal_order_id
+            .as_ref()
+            .filter(|_| venue_capabilities_for_instrument(&draft.instrument).pipelines_modifies())
+            .map(|parent| {
+                self.orders[parent]
+                    .modify_root
+                    .as_ref()
+                    .unwrap_or(parent)
+                    .clone()
+            });
         let order = LiveOrder {
+            modify_root,
             internal_order_id: internal_order_id.clone(),
             venue_order_id: None,
             strategy_id: self.strategy_id.clone(),
@@ -877,10 +888,11 @@ impl OrderManager {
 
     fn is_doomed_modify(&self, order: &LiveOrder) -> bool {
         order.status == OrderStatus::PendingSubmit
-            && matches!(
-                self.pipeline_parent_status(order),
-                Some(OrderStatus::Filled | OrderStatus::PendingFill)
-            )
+            && match self.pipeline_parent_status(order) {
+                Some(OrderStatus::Filled) => true,
+                Some(OrderStatus::PendingFill) => order.modify_root.is_none(),
+                _ => false,
+            }
     }
 
     fn is_cancelable(&self, order: &LiveOrder) -> bool {
@@ -1031,6 +1043,16 @@ fn resting_order_from_live_order(order: &LiveOrder) -> RestingOrder {
         quantity: order.remaining_quantity,
         status: actor_order_status(order.status),
         parent_internal_order_id: order.parent_internal_order_id.clone(),
+        modify_group: if order.status == OrderStatus::PendingFill
+            && venue_capabilities_for_instrument(&order.instrument).pipelines_modifies()
+        {
+            Some(monte_actors::ModifyGroup::AwaitingFill)
+        } else {
+            order
+                .modify_root
+                .clone()
+                .map(monte_actors::ModifyGroup::Shared)
+        },
     }
 }
 

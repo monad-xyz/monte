@@ -366,7 +366,8 @@ impl Quoter {
     ) {
         if self.price_change_mode == QuoterPriceChangeMode::Modify
             && !(self.post_only && post_only_price_crosses_book(ctx, side, desired_price))
-            && same_quote(resting, desired_price, desired_quantity)
+            && same_grid_value(resting.price, desired_price)
+            && same_grid_value(resting.quantity, desired_quantity)
         {
             return;
         }
@@ -512,6 +513,11 @@ fn desired_resting_order<'c>(
             && same_quote(order, desired_price, desired_quantity)
             && active_replacement_status(order.status)
     })
+}
+
+// Absolute tolerances can swallow an entire tick on small-price instruments.
+fn same_grid_value(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 4.0 * f64::EPSILON * a.abs().max(b.abs())
 }
 
 fn same_quote(order: &RestingOrder, desired_price: f64, desired_quantity: f64) -> bool {

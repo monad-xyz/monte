@@ -16,15 +16,12 @@ impl HyperliquidOrders {
     /// the venue says what became of them.
     pub(crate) fn lose_connection(&mut self, now: Timestamp) -> Vec<OrderEvent> {
         self.in_flight.clear();
-        for group in self.groups.values_mut() {
-            group.waiting.clear();
-        }
         for order in self.orders.values_mut() {
             // Recovery cancels the whole group. Never restore a survivor.
             order.replacing = false;
         }
-        for cloid in std::mem::take(&mut self.queued_cancels) {
-            if let Some(order) = self.orders.get_mut(&cloid) {
+        for target in std::mem::take(&mut self.queued_cancels) {
+            if let Some(order) = self.orders.get_mut(&target.key) {
                 order.cancel = CancelState::Sent;
             }
         }
@@ -69,7 +66,7 @@ impl HyperliquidOrders {
         cloids.retain(|key| seen.insert(self.orders[key].wire_cloid));
         let mut posts = Vec::new();
         for chunk in cloids.chunks(super::MAX_BATCH_SIZE) {
-            let action = self.cancel_action(chunk);
+            let action = self.cancel_action(chunk.iter().map(|key| self.orders[key].wire_cloid));
             let id = self.next_post_id;
             posts.push((id, self.post(action, None, now)?.text));
         }
@@ -106,7 +103,10 @@ impl HyperliquidOrders {
         history: &Value,
         now: Timestamp,
     ) -> Result<Vec<VenueEvent>, ExecutionError> {
-        let mut events = vec![];
+        // History can contain both an open and a terminal row for one oid.
+        // Prefer its terminal row regardless of the response order.
+        let mut rows = std::collections::BTreeMap::new();
+        let mut opens = std::collections::HashMap::new();
         for update in history
             .as_array()
             .ok_or_else(|| fatal("invalid Hyperliquid order history".to_owned()))?
@@ -124,6 +124,20 @@ impl HyperliquidOrders {
             if self.oids.contains_key(&oid) || group.retired.contains(&oid) {
                 continue;
             }
+            if update["status"] == "open" {
+                opens.insert(oid, update);
+                rows.entry(oid).or_insert((wire, update));
+            } else {
+                rows.insert(oid, (wire, update));
+            }
+        }
+        // Validate the entire mapping before emitting accepts or applying
+        // parked fills. History order cannot identify which request ran first.
+        let mut matches = Vec::new();
+        let mut claimed = std::collections::HashSet::new();
+        for (oid, (wire, update)) in rows {
+            let group = &self.groups[&wire];
+            let row = &update["order"];
             let price = row["limitPx"]
                 .as_str()
                 .and_then(|s| s.parse().ok())
@@ -131,19 +145,54 @@ impl HyperliquidOrders {
             let size = row["origSz"]
                 .as_str()
                 .and_then(|s| self.units.reported_quantity(s).ok());
-            // Identical outstanding requests are interchangeable for fills.
-            let Some(&key) = group.members.iter().find(|key| {
-                let order = &self.orders[key];
-                order.placing
-                    && Some(&order.price) == price.as_ref()
-                    && Some(order.quantity) == size
-            }) else {
+            let (Some(price), Some(size)) = (price, size) else {
                 continue;
             };
+            let status = update["status"].as_str().unwrap_or_default();
+            // A refusal already handled by its post must not claim an
+            // identical unanswered request. At the tracking limit we can
+            // still recover successful orders, but cannot trust refusals.
+            if (status == "rejected" || status.ends_with("Rejected"))
+                && (group.rejected_without_oid.len() >= super::HISTORY_LIMIT
+                    || group.rejected_without_oid.contains(&(price.clone(), size)))
+            {
+                continue;
+            }
+            let mut candidates = group.members.iter().copied().filter(|key| {
+                let order = &self.orders[key];
+                order.placing && order.price == price && order.quantity == size
+            });
+            let Some(key) = candidates.next() else {
+                continue;
+            };
+            if candidates.next().is_some() || !claimed.insert(key) {
+                return Err(fatal(format!(
+                    "ambiguous Hyperliquid modify history for oid {oid}: cannot identify the internal order"
+                )));
+            }
+            matches.push((wire, oid, key, update));
+        }
+        let mut events = vec![];
+        for (wire, oid, key, update) in matches {
             self.oids.insert(oid, key);
             self.orders.get_mut(&key).unwrap().oid = Some(oid);
+            self.changed_groups.insert(wire);
+            // A terminal row settles the order, but only the open row
+            // times acceptance. Preserve it before releasing parked fills.
+            if update["status"] != "open"
+                && let Some(open) = opens.remove(&oid)
+            {
+                self.groups
+                    .get_mut(&wire)
+                    .unwrap()
+                    .waiting
+                    .push(open.clone());
+            }
             self.on_order_update(update, now, &mut events)?;
         }
+        // History can still show an order open after the socket reported
+        // its cancellation. Replay buffered updates now that the oids bind.
+        self.reconcile_modifies(now, &mut events)?;
         Ok(events)
     }
 
@@ -195,7 +244,19 @@ impl HyperliquidOrders {
         now: Timestamp,
     ) -> Result<OrderEvent, ExecutionError> {
         let order = &self.orders[&cloid];
-        if order.accepted {
+        // An unbound open or terminal update proves the venue saw a
+        // request even if history never returns the corresponding oid.
+        let observed = self.groups.get(&order.wire_cloid).is_some_and(|group| {
+            group.waiting.iter().any(|update| {
+                let status = update["status"].as_str().unwrap_or_default();
+                status != "rejected"
+                    && !status.ends_with("Rejected")
+                    && update["order"]["oid"].as_u64().is_some_and(|oid| {
+                        !self.oids.contains_key(&oid) && !group.retired.contains(&oid)
+                    })
+            })
+        });
+        if order.accepted || observed {
             return Err(fatal(format!(
                 "Hyperliquid order {} is still unsettled after the cancel-all",
                 order.internal_order_id

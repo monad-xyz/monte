@@ -48,7 +48,7 @@ impl CancelRejectPolicy {
             } => {}
             OrderEvent::CancelRejected {
                 internal_order_id,
-                reason: RejectReason::OrderAlreadyFilled,
+                reason: RejectReason::OrderAlreadyFilled | RejectReason::ModifyFillPending,
                 ..
             } => {
                 self.filled_unconfirmed_since

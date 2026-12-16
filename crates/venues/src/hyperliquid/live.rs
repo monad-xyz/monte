@@ -72,6 +72,9 @@ const DEAD_MAN_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 /// No frame at all for this long, pongs included, means the connection is
 /// dead.
 const SILENCE_LIMIT: Duration = Duration::from_secs(50);
+/// An unanswered post can leave fills waiting for an oid even on a
+/// healthy socket. Reconnect and settle it from history after 15 seconds.
+const POST_TIMEOUT_NS: u64 = 15_000_000_000;
 /// How long a closing cancel-all waits for its reply.
 const CANCEL_ALL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -334,15 +337,27 @@ impl Session {
             let now = now_timestamp_ns();
             self.orders.release_due_venue_times(now);
             self.emit_venue_times();
-            let accept_due = self.orders.next_accept_due();
-            let accept_wait = async move {
-                match accept_due {
+            let post_due = self
+                .orders
+                .oldest_post_sent()
+                .map(|sent| sent.saturating_add(POST_TIMEOUT_NS));
+            if post_due.is_some_and(|due| now >= due) {
+                return disconnected("Hyperliquid post reply timed out".to_owned());
+            }
+            let next_due = self
+                .orders
+                .next_accept_due()
+                .into_iter()
+                .chain(post_due)
+                .min();
+            let deadline = async move {
+                match next_due {
                     Some(due) => sleep(Duration::from_nanos(due.saturating_sub(now))).await,
                     None => std::future::pending().await,
                 }
             };
             tokio::select! {
-                () = accept_wait => {}
+                () = deadline => {}
                 frame = self.socket.next() => {
                     if let Err(end) = self.on_frame(frame).await {
                         return end;

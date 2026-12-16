@@ -87,6 +87,15 @@ pub struct RestingOrder {
     /// For the new order of a modify, the order it replaces. Until the venue
     /// answers, both are listed, but at most one of them can end up resting.
     pub parent_internal_order_id: Option<InternalOrderId>,
+    pub modify_group: Option<ModifyGroup>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModifyGroup {
+    /// Original submit, even when intermediate versions have already ended.
+    Shared(InternalOrderId),
+    /// Already executed quantity is additional to any surviving version.
+    AwaitingFill,
 }
 
 /// The actor's own IOC orders that the venue has not answered yet, per side:
@@ -1116,6 +1125,7 @@ mod tests {
                 quantity: 1000.0,
                 status: ActorOrderStatus::Resting,
                 parent_internal_order_id: None,
+                modify_group: None,
             },
             RestingOrder {
                 internal_order_id: InternalOrderId::from("resting-sell"),
@@ -1124,6 +1134,7 @@ mod tests {
                 quantity: 1000.0,
                 status: ActorOrderStatus::Resting,
                 parent_internal_order_id: None,
+                modify_group: None,
             },
         ];
 
@@ -1258,6 +1269,7 @@ mod tests {
             quantity: 1000.0,
             status: ActorOrderStatus::PendingSubmit,
             parent_internal_order_id: None,
+            modify_group: None,
         };
 
         let mut context = ctx(
@@ -1282,6 +1294,7 @@ mod tests {
             quantity: 1000.0,
             status: ActorOrderStatus::PendingSubmit,
             parent_internal_order_id: None,
+            modify_group: None,
         };
 
         let intents = quoter.on_signal_update(&ctx(
@@ -1386,6 +1399,39 @@ mod tests {
     }
 
     #[test]
+    fn quoter_modify_mode_preserves_a_one_tick_reprice_on_small_prices() {
+        let mut params = sample_actor_params("Quoter:q1");
+        params.baseline_edge_bps = 1.0;
+        let quoter = Quoter::with_price_change_mode(params, 0.0, QuoterPriceChangeMode::Modify);
+        let mut context = ctx(
+            0.0,
+            StrategyMode::Normal,
+            true,
+            vec![resting_order(Side::Buy, 1e-6, 1000.0)],
+        );
+        context.tick_size = 1e-9;
+        context.fair_value.value = SignalValue::Number(1e-6);
+        assert!(
+            quoter
+                .on_signal_update(&context)
+                .iter()
+                .any(|intent| matches!(
+                    intent, OrderIntent::ModifyLimit { side: Side::Buy, price, .. }
+                        if (*price - 999e-9).abs() < 1e-20
+                ))
+        );
+        context.side_submits_muted = [true, false];
+        assert_eq!(
+            side_intents(
+                &quoter.on_signal_update(&context),
+                Side::Buy,
+                &context.resting_orders,
+            ),
+            vec![cancel_order(&context.resting_orders[0])]
+        );
+    }
+
+    #[test]
     fn quoter_modify_mode_skips_noop_same_quote_reprice() {
         let mut params = sample_actor_params("Quoter:q1");
         params.baseline_edge_bps = 1.0;
@@ -1409,56 +1455,24 @@ mod tests {
         );
         context.fair_value.value = SignalValue::Number(100.00000000001);
 
-        let sell_intents: Vec<_> = quoter
-            .on_signal_update(&context)
-            .into_iter()
-            .filter(|intent| {
-                matches!(
-                    intent,
-                    OrderIntent::ModifyLimit {
-                        side: Side::Sell,
-                        ..
-                    } | OrderIntent::Cancel {
-                        side: Side::Sell,
-                        ..
-                    } | OrderIntent::SubmitLimit {
-                        side: Side::Sell,
-                        ..
-                    }
-                )
-            })
-            .collect();
-        assert!(
-            sell_intents.is_empty(),
-            "must not emit a no-op ModifyLimit at the same price and quantity: {sell_intents:?}"
-        );
-
-        // Even while submits are muted on that side, a no-op same-quote
-        // boundary tick must not cancel the resting quote.
-        context.side_submits_muted = [false, true];
-        let muted_sell_intents: Vec<_> = quoter
-            .on_signal_update(&context)
-            .into_iter()
-            .filter(|intent| {
-                matches!(
-                    intent,
-                    OrderIntent::ModifyLimit {
-                        side: Side::Sell,
-                        ..
-                    } | OrderIntent::Cancel {
-                        side: Side::Sell,
-                        ..
-                    } | OrderIntent::SubmitLimit {
-                        side: Side::Sell,
-                        ..
-                    }
-                )
-            })
-            .collect();
-        assert!(
-            muted_sell_intents.is_empty(),
-            "muted Quoter in Modify mode must not cancel on a no-op same-quote tick: {muted_sell_intents:?}"
-        );
+        for muted in [false, true] {
+            context.side_submits_muted = [false, muted];
+            let intents = quoter.on_signal_update(&context);
+            assert!(!intents.contains(&cancel_order(&context.resting_orders[1])));
+            assert!(!intents.iter().any(|intent| matches!(
+                intent,
+                OrderIntent::ModifyLimit {
+                    side: Side::Sell,
+                    ..
+                } | OrderIntent::Cancel {
+                    side: Side::Sell,
+                    ..
+                } | OrderIntent::SubmitLimit {
+                    side: Side::Sell,
+                    ..
+                }
+            )));
+        }
     }
 
     #[test]
@@ -1579,6 +1593,7 @@ mod tests {
             quantity: 1000.0,
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
+            modify_group: None,
         };
         let accepted = |id: &str| ActorOrderEvent {
             timestamp: 10,
@@ -1629,6 +1644,7 @@ mod tests {
             quantity: 1000.0,
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
+            modify_group: None,
         };
         let desired_buy = RestingOrder {
             internal_order_id: InternalOrderId::from("new-buy"),
@@ -1637,6 +1653,7 @@ mod tests {
             quantity: 1000.0,
             status: ActorOrderStatus::PendingSubmit,
             parent_internal_order_id: None,
+            modify_group: None,
         };
 
         assert_eq!(
@@ -2077,6 +2094,7 @@ mod tests {
             quantity: 1000.0,
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
+            modify_group: None,
         }];
         assert!(
             quoter
@@ -2132,6 +2150,7 @@ mod tests {
             quantity: 1000.0,
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
+            modify_group: None,
         }];
         let mut slight_move = ctx(100_000.0, StrategyMode::Normal, true, zero_resting);
         slight_move.fair_value.value = SignalValue::Number(100.005); // resting_edge ≈ -0.5 >= -1.0
@@ -2194,6 +2213,7 @@ mod tests {
             quantity: 1000.0,
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
+            modify_group: None,
         };
         let intents = huge_edge_quoter.on_signal_update(&ctx(
             0.0,
@@ -2690,6 +2710,7 @@ mod tests {
             quantity,
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
+            modify_group: None,
         }
     }
 

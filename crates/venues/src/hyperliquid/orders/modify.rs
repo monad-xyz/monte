@@ -11,6 +11,19 @@ use crate::worker::{Stamp, VenueEvent};
 use monte_core::{OrderType, TimeInForce, Timestamp};
 use monte_execution::{ExecutionError, OrderEvent, RejectReason, ReplaceOrderRequest};
 
+/// One explicit cancel covers every version of the wire cloid. Its
+/// original local order can disappear before the reply arrives.
+#[derive(Default)]
+pub(super) enum GroupCancel {
+    #[default]
+    None,
+    Queued,
+    /// In flight or successful, awaiting the terminal update.
+    Sent,
+    /// The original target ended before the refusal. Wait for the survivor.
+    Refused(RejectReason),
+}
+
 #[derive(Default)]
 pub(super) struct ModifyGroup {
     /// Local keys still awaiting a reply, a terminal update or a final fill.
@@ -18,7 +31,10 @@ pub(super) struct ModifyGroup {
     /// Updates that arrived before the post reply bound the venue oid.
     pub(super) waiting: Vec<serde_json::Value>,
     /// An explicit cancel applies to whichever version survives.
-    pub(super) cancelling: bool,
+    pub(super) cancel: GroupCancel,
+    /// Failed placements can have a history row even though their post
+    /// errors gave us no oid to retire. Track their price and size.
+    pub(super) rejected_without_oid: std::collections::HashSet<(String, u64)>,
     /// Recently ended oids that can reappear in historicalOrders.
     pub(super) retired: std::collections::VecDeque<u64>,
 }
@@ -153,6 +169,7 @@ impl HyperliquidOrders {
             return Ok(());
         };
         let wire = new.wire_cloid;
+        let superseded = new.replacing;
         let predecessors = std::mem::take(&mut new.predecessors);
         let StatusView::Error(reason) = status else {
             // A successful modify necessarily displaced any order that
@@ -179,10 +196,22 @@ impl HyperliquidOrders {
             for key in &self.groups[&wire].members {
                 self.orders.get_mut(key).unwrap().replacing = false;
             }
-        } else if self.groups[&wire].members.len() == 2 {
+        } else if !superseded && self.groups[&wire].members.len() == 2 {
+            // Only the last requested version can roll back directly. If a
+            // newer version already came and went, let reconcile_modifies
+            // recheck the surviving quote after removing this child.
             self.restore(parent, RejectReason::BatchRolledBack, now, events);
         }
         if let Some(placement) = placement {
+            // Only an attempted placement can produce a rejected history
+            // row. A rate-limited post leaves a later retry distinguishable.
+            let order = &self.orders[&child];
+            let group = self.groups.get_mut(&wire).unwrap();
+            if order.oid.is_none() && group.rejected_without_oid.len() < super::HISTORY_LIMIT {
+                group
+                    .rejected_without_oid
+                    .insert((order.price.clone(), order.quantity));
+            }
             return self.reject(child, placement, Stamp::Local(now), events);
         }
         if gone {
@@ -226,13 +255,16 @@ impl HyperliquidOrders {
         if !order.replacing || order.ending.is_some() {
             return;
         }
-        order.replacing = false;
+        let group = self.groups.get_mut(&order.wire_cloid).unwrap();
         order.cancel_early = false;
-        if self.groups[&order.wire_cloid].cancelling {
-            order.cancel = CancelState::Queued;
-            self.queued_cancels.push(key);
-            return;
-        }
+        let reason = match &group.cancel {
+            // Keep the survivor pending until the shared cancel resolves.
+            GroupCancel::Queued | GroupCancel::Sent => return,
+            GroupCancel::Refused(reason) => reason.clone(),
+            GroupCancel::None => reason,
+        };
+        group.cancel = GroupCancel::None;
+        order.replacing = false;
         order.cancel = CancelState::None;
         events.push(VenueEvent::local(OrderEvent::CancelRejected {
             timestamp: now,
@@ -256,11 +288,19 @@ impl HyperliquidOrders {
             for update in std::mem::take(&mut group.waiting) {
                 self.on_order_update(&update, now, events)?;
             }
-            if let Some(group) = self.groups.get(&wire)
-                && let [key] = group.members.as_slice()
-                && self.orders[key].accepted
+            let Some(group) = self.groups.get(&wire) else {
+                continue;
+            };
+            // Retain canceled versions for late fills, but they cannot
+            // survive. A full fill consumes the entire shared cloid.
+            let mut possible = group.members.iter().copied().filter(|key| {
+                !matches!(self.orders[key].ending, Some(end) if end.kind == super::EndKind::Cancelled)
+            });
+            if let Some(key) = possible.next()
+                && possible.next().is_none()
+                && self.orders[&key].accepted
             {
-                self.restore(*key, RejectReason::ModifyOvertaken, now, events);
+                self.restore(key, RejectReason::ModifyOvertaken, now, events);
             }
         }
         Ok(())

@@ -41,6 +41,8 @@ pub enum RejectReason {
     BatchRolledBack,
     /// A pipelined modify ran last and its order is still resting.
     ModifyOvertaken,
+    /// A canceled version of a shared client order ID still owes fills.
+    ModifyFillPending,
     /// No free order slot or client order ID right now, while earlier
     /// orders are still leaving the book.
     NoFreeSlot(String),
@@ -91,6 +93,7 @@ impl RejectReason {
             | Self::OrderNotLive(_)
             | Self::ReplacedOrderGone
             | Self::ModifyOvertaken
+            | Self::ModifyFillPending
             | Self::BatchRolledBack
             | Self::NoFreeSlot(_) => RejectKind::Expected,
             Self::Reverted(_) | Self::RateLimited(_) | Self::VenueError(_) => {
@@ -113,6 +116,7 @@ impl RejectReason {
             Self::OrderNotLive(_) => "order_not_live",
             Self::ReplacedOrderGone => "replaced_order_gone",
             Self::ModifyOvertaken => "modify_overtaken",
+            Self::ModifyFillPending => "modify_fill_pending",
             Self::BatchRolledBack => "batch_rolled_back",
             Self::NoFreeSlot(_) => "no_free_slot",
             Self::Reverted(_) => "reverted",
@@ -127,6 +131,7 @@ impl RejectReason {
         match self {
             Self::OrderAlreadyFilled => ORDER_ALREADY_FILLED_REASON,
             Self::ReplacedOrderGone => REPLACED_ORDER_GONE_REASON,
+            Self::ModifyFillPending => "canceled modify version awaiting fills",
             Self::ModifyOvertaken => "pipelined modify executed out of order",
             Self::BatchRolledBack => CANCEL_BATCH_ROLLBACK_REASON,
             Self::InvalidPrice(message)

@@ -149,12 +149,14 @@ impl Session {
             .orders
             .oldest_open_ms()
             .map(|ms| ms.saturating_sub(FILL_LOOKBACK_MS));
+        let mut read_history = false;
         while self.orders.has_open_orders() {
             let (queries, history) = self.orders.status_queries();
             if history {
                 let request = json!({"type":"historicalOrders","user":self.rest.account});
                 match self.rest.info(request).await {
                     Ok(reply) => {
+                        read_history = true;
                         let events = self
                             .orders
                             .settle_history(&reply, now_timestamp_ns())
@@ -196,6 +198,11 @@ impl Session {
                 break;
             }
             if Instant::now() >= deadline {
+                if history && !read_history {
+                    return Err(Interrupt::Failed(ExecutionError::new(
+                        "Hyperliquid could not read order history for unanswered modifies",
+                    )));
+                }
                 for cloid in self.orders.open_orders() {
                     match self.orders.lose(cloid, now_timestamp_ns()) {
                         Ok(rejected) => self.output.emit(rejected),

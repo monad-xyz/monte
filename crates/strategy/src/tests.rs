@@ -467,6 +467,7 @@ fn runtime_price_collar_excludes_own_resting_orders_from_book_reference() {
                 quantity: 10.0,
                 status: ActorOrderStatus::Resting,
                 parent_internal_order_id: None,
+                modify_group: None,
             },
             RestingOrder {
                 internal_order_id: InternalOrderId::from("Strategy:s|Quoter:q1|buy|1"),
@@ -475,6 +476,7 @@ fn runtime_price_collar_excludes_own_resting_orders_from_book_reference() {
                 quantity: 5.0,
                 status: ActorOrderStatus::PendingCancel,
                 parent_internal_order_id: None,
+                modify_group: None,
             },
         ]);
     runtime.add_actor(slot);
@@ -1222,6 +1224,7 @@ fn runtime_short_limit_counts_a_sell_until_its_cancel_is_confirmed() {
             quantity: 100.0,
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
+            modify_group: None,
         }]),
     );
 
@@ -1314,6 +1317,7 @@ fn runtime_short_limit_counts_a_modify_in_flight_once() {
                 quantity: 100.0,
                 status: ActorOrderStatus::PendingCancel,
                 parent_internal_order_id: None,
+                modify_group: None,
             },
             RestingOrder {
                 internal_order_id: InternalOrderId::from("new-sell"),
@@ -1322,6 +1326,7 @@ fn runtime_short_limit_counts_a_modify_in_flight_once() {
                 quantity: 120.0,
                 status: ActorOrderStatus::PendingSubmit,
                 parent_internal_order_id: Some(InternalOrderId::from("old-sell")),
+                modify_group: None,
             },
         ]),
     );
@@ -1332,6 +1337,109 @@ fn runtime_short_limit_counts_a_modify_in_flight_once() {
         runtime.collect_actor_intents(fair_value(100.0, true), &books()),
         vec![submit]
     );
+}
+
+#[test]
+fn runtime_short_limit_groups_modifies_across_a_missing_parent() {
+    let instrument = InstrumentId::from("HYPERLIQUID.BTCUSDCP");
+    let actor = ActorId::from("Actor:test");
+    let modify = |price, quantity| OrderIntent::ModifyLimit {
+        actor_id: actor.clone(),
+        instrument: instrument.clone(),
+        side: Side::Sell,
+        price,
+        quantity,
+    };
+    let submit = OrderIntent::SubmitLimit {
+        actor_id: actor.clone(),
+        instrument: instrument.clone(),
+        side: Side::Sell,
+        price: 101.0,
+        quantity: 1.0,
+        post_only: true,
+    };
+    let mut manager = OrderManager::new("Strategy:test");
+    let mut ids = vec![];
+    for (i, intent) in [
+        submit.clone(),
+        modify(102., 2.),
+        modify(103., 1.),
+        modify(104., 1.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let requests = manager.apply_intents([intent], 10 + i as u64).unwrap();
+        ids.push(requests[0].internal_order_id().clone());
+        if i == 0 || i == 3 {
+            manager
+                .apply_order_event(OrderEvent::Accepted {
+                    timestamp: 10 + i as u64,
+                    internal_order_id: ids[i].clone(),
+                    venue_order_id: VenueOrderId::from(format!("v-{i}")),
+                    transaction_hash: None,
+                })
+                .unwrap();
+        }
+    }
+    // A and C leave the book. Only B (unanswered) and D (resting)
+    // are visible. A separate sell on the same side counts independently.
+    for i in [0, 2] {
+        manager
+            .apply_order_event(OrderEvent::CancelAccepted {
+                timestamp: 15,
+                internal_order_id: ids[i].clone(),
+                transaction_hash: None,
+            })
+            .unwrap();
+    }
+    manager.apply_intents([submit], 16).unwrap();
+    let state = flat_state(DrawdownParams::new(500., 1500.)).with_max_short_position(3.);
+    let mut runtime = StrategyRuntime::new(state);
+    let reprice = modify(105., 2.);
+    runtime.add_actor(ActorSlot::new(
+        Box::new(StaticIntentActor::new("Actor:test", vec![reprice.clone()])),
+        "Midpoint:fair",
+        instrument.clone(),
+        0.01,
+    ));
+    runtime.sync_resting_orders(&manager);
+    assert_eq!(runtime.working_sell_quantity(), 3.);
+    let book = BookEvent::new(
+        instrument.clone(),
+        vec![BookLevel::new(99., 10.)],
+        vec![BookLevel::new(101., 10.)],
+    );
+    assert_eq!(
+        runtime.collect_actor_intents(
+            fair_value(100., true),
+            &BTreeMap::from([(instrument, book)])
+        ),
+        vec![reprice]
+    );
+
+    // D was partially filled before B landed. Keep D's reserve in
+    // addition to B until the fill arrives, even past the pruning window.
+    manager
+        .apply_order_event(OrderEvent::CancelRejected {
+            timestamp: 17,
+            internal_order_id: ids[3].clone(),
+            reason: RejectReason::ModifyFillPending,
+            transaction_hash: None,
+        })
+        .unwrap();
+    manager.apply_intents([], 130_000_000_000).unwrap();
+    runtime.sync_resting_orders(&manager);
+    assert_eq!(runtime.working_sell_quantity(), 4.);
+    manager
+        .apply_order_event(OrderEvent::Expired {
+            timestamp: 130_000_000_001,
+            internal_order_id: ids[3].clone(),
+            transaction_hash: None,
+        })
+        .unwrap();
+    runtime.sync_resting_orders(&manager);
+    assert_eq!(runtime.working_sell_quantity(), 3.);
 }
 
 #[test]
@@ -1363,6 +1471,7 @@ fn runtime_short_limit_for_modify_counts_only_added_sell_quantity() {
             quantity: 100.0,
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
+            modify_group: None,
         }]),
     );
 
@@ -1409,6 +1518,7 @@ fn runtime_short_limit_converts_blocked_modify_to_cancel() {
             quantity: 100.0,
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
+            modify_group: None,
         }]),
     );
 
@@ -1679,6 +1789,7 @@ fn a_side_valuation_turning_invalid_cancels_only_its_side() {
         quantity: 1000.0,
         status: ActorOrderStatus::Resting,
         parent_internal_order_id: None,
+        modify_group: None,
     };
     let ask = RestingOrder {
         internal_order_id: InternalOrderId::from("resting-sell"),
@@ -1687,6 +1798,7 @@ fn a_side_valuation_turning_invalid_cancels_only_its_side() {
         quantity: 1000.0,
         status: ActorOrderStatus::Resting,
         parent_internal_order_id: None,
+        modify_group: None,
     };
     let (runtime, fair_values) = side_valuation_runtime(101.0, false, vec![bid, ask]);
     // Only validity changed, which for `valuation` would go to
@@ -1880,6 +1992,7 @@ fn quoter_replenishes_fully_filled_side_on_fill_wakeup() {
             quantity: 1000.0,
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
+            modify_group: None,
         }]),
     );
     let fair_values = BTreeMap::from([(SignalId::from("Midpoint:fair"), fair_value(100.0, true))]);
@@ -6490,6 +6603,87 @@ fn mark_to_position_value_at_pauses_and_preserves_risk_state_on_non_finite_input
     assert_eq!(recovered.mode, StrategyMode::Normal);
     assert_eq!(recovered.high_water_mark, 5.0);
     assert_eq!(recovered.drawdown, 0.0);
+}
+
+#[test]
+fn rejecting_a_shared_cancel_rechecks_the_survivor_while_reducing() {
+    let instrument = "HYPERLIQUID.MONUSDCP";
+    let mut runner = runner_with_quotes_on(
+        instrument,
+        RuntimeBuildOptions::new(0.01).with_starting_position(instrument, 400.0),
+        r#""price_change_mode": "modify", "post_only": true,"#,
+    );
+    let bid = runner
+        .venue
+        .requests()
+        .iter()
+        .find_map(|request| match request {
+            OrderRequest::Submit(s) if s.side == Side::Buy => Some(s.internal_order_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let engine = &mut runner.engine;
+    let accepted = |id: &InternalOrderId, timestamp| OrderEvent::Accepted {
+        timestamp,
+        internal_order_id: id.clone(),
+        venue_order_id: VenueOrderId::from(format!("v-{timestamp}")),
+        transaction_hash: None,
+    };
+    let manager = &mut engine.order_manager;
+    manager.apply_order_event(accepted(&bid, 6)).unwrap();
+    let modify = |price| OrderIntent::ModifyLimit {
+        actor_id: ActorId::from("Quoter:runner"),
+        instrument: InstrumentId::from(instrument),
+        side: Side::Buy,
+        price,
+        quantity: 1000.,
+    };
+    let b = manager.apply_intents([modify(100.1)], 7).unwrap()[0]
+        .internal_order_id()
+        .clone();
+    let c = manager.apply_intents([modify(100.2)], 8).unwrap()[0]
+        .internal_order_id()
+        .clone();
+    manager.apply_order_event(accepted(&c, 9)).unwrap();
+    manager.apply_order_event(accepted(&b, 10)).unwrap();
+    engine
+        .strategy
+        .state
+        .set_mode(StrategyMode::ReducePosition, "operator");
+    let cancel = OrderIntent::CancelOrder {
+        actor_id: ActorId::from("Quoter:runner"),
+        instrument: InstrumentId::from(instrument),
+        internal_order_id: c.clone(),
+    };
+    assert_eq!(manager.apply_intents([cancel], 11).unwrap().len(), 1);
+    for id in [bid, c] {
+        manager
+            .apply_order_event(OrderEvent::CancelAccepted {
+                timestamp: 12,
+                internal_order_id: id,
+                transaction_hash: None,
+            })
+            .unwrap();
+    }
+    // The first rejection restores the survivor. The next is for
+    // its standalone retry, after the replacement link has cleared.
+    for timestamp in [13, 14] {
+        let refusal = OrderEvent::CancelRejected {
+            timestamp,
+            internal_order_id: b.clone(),
+            reason: RejectReason::VenueError("transient refusal".to_owned()),
+            transaction_hash: None,
+        };
+        let cycle = engine.on_order_event(refusal.clone()).unwrap();
+        assert_eq!(cycle.applied_order_event, Some(refusal));
+        assert!(
+            cycle.order_requests.iter().any(|request| matches!(request,
+                OrderRequest::Cancel(cancel) if cancel.internal_order_id == b
+            )),
+            "{:?}",
+            cycle.order_requests
+        );
+    }
 }
 
 #[test]

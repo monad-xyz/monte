@@ -34,7 +34,8 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | Aspect | Behavior |
 | --- | --- |
 | **Client order IDs** | 128-bit `cloid` (run start time + counter) chosen before send; cancels use `cancelByCloid` with `"f": true` (fast-cancel mempool priority, safe because no trigger orders are placed) |
-| **Pre-ack cancels** | Cancel before send removes locally (`CancelAccepted`, nothing sent); cancelling the child of an unsent modify cancels the parent instead. Early cancel refused as never placed while order is live retries once (at ack if unacknowledged); 80/80 ordered after placement on testnet |
+| **Pre-ack cancels** | Cancel before send removes the order locally (`CancelAccepted`). Canceling an unsent modify cancels its parent. For a fresh placement, an early cancel refused as never placed retries once after acknowledgment. |
+| **Cancels during modifies** | One cancel covers the shared `cloid`. If another version survives, a queued cancel follows it. An in-flight or accepted cancel waits for the terminal update. A refusal applies to the surviving order even if the original target has ended. |
 | **Batching** | Queued requests batch as one action per kind (one cancel action, one order action per TIF, one signature each; address budget still counts every order) |
 | **In-flight limit** | Up to **64** posts await replies at once; more wait in the venue |
 | **Post-only** | Sends `Alo`; crossing rejects count toward [submit-reject policy](../../architecture/prod-strategy-architecture.md#submit-rejects) |
@@ -46,7 +47,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 ## Fills and Fees
 
-- **Acceptance:** placement reply or first order update accepts the order.
+- **Acceptance** comes from the placement reply or first order update. For modifies sharing a `cloid`, the reply or recovery history identifies the version by `oid`. A buffered `open` update supplies the venue acceptance time before buffered fills are applied.
 - **Fills:** from `userFills`, deduplicated by trade ID. Fills name only `oid`, so a fill arriving before its order's ack waits for it.
 - **Order end:** terminal order update reports total filled quantity; order ends once fills sum to that total. Unrequested cancels (e.g. STP, margin) map to `Expired`.
 - **Fees:** from each fill's `fee` (negative for maker rebate on perps; HIP-4 outcomes pay 0 on opening/minting and spot-tier × `(1 + deployerFeeScale)` on closing/settling, charged in USDC). `maker_fee_bps` and `taker_fee_bps` are refused.
@@ -82,6 +83,8 @@ Shutdown:
 | Condition | Severity | Behavior |
 | --- | --- | --- |
 | **Rate limits** (budget / L1 congestion) | Backoff | Text-matched (`is_rate_limited`) → `rate_limited` backoff; other refusals map to `venue_error` |
+| **Missing post reply** | Recoverable | After 15 seconds, reconnect and settle outstanding orders even if other WebSocket traffic continues. |
+| **Ambiguous modify history** | Fatal | If multiple unanswered requests match the same venue order after reconnect, cancel and stop to avoid misattributing fills. |
 | **Lost or silent WS** | Recoverable | Routine (Hyperliquid drops sockets without notice): rejects submits meanwhile, reconnects, cancels open orders by cloid, settles via `orderStatus`, `historicalOrders` and fill history, verifies position, and re-arms `scheduleCancel` |
 | **Failed `scheduleCancel` refresh** | Recoverable | Treated as health failure: triggers reconnect recovery; fatal if `scheduleCancel` cannot be re-armed |
 | **Unknown fill or unexplained state** | Fatal | Socket cancels + REST open-orders sweep (disarming switch only if sweep succeeds) and stop |
