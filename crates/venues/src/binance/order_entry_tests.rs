@@ -1721,14 +1721,7 @@ fn rotation_applies_a_fill_sent_on_the_old_connection() {
     }
 }
 
-/// USD-M orders for `BTCUSDT` (step 0.001) with one resting order `p1` of
-/// `qty`, Binance `orderId` 500, and a modify of it to `p2` for `child_qty`
-/// sent but unanswered. Returns the orders, the shared `clientOrderId`, and
-/// the modify's request ID.
-fn perp_orders_with_modify_in_flight(
-    qty: f64,
-    child_qty: f64,
-) -> (super::orders::BinanceOrders, String, Value) {
+fn perp_orders_with_submit_in_flight(qty: f64) -> (super::orders::BinanceOrders, Value) {
     use super::MarketDefinition;
     use super::orders::BinanceOrders;
     use super::signing::BinanceSigner;
@@ -1764,6 +1757,136 @@ fn perp_orders_with_modify_in_flight(
         )
         .unwrap();
     let place: Value = serde_json::from_str(&place.payload).unwrap();
+    (orders, place)
+}
+
+#[test]
+fn perp_cancel_all_retries_a_placement_acknowledged_after_rest_success() {
+    let (mut orders, place) = perp_orders_with_submit_in_flight(0.010);
+    let super::orders::CancelAllAction::Rest { internal_order_ids } = orders.prepare_cancel_all(
+        &[cancel("p1", "BINANCE.BTCUSDTP", Side::Buy)],
+        1_700_000_000_001,
+    ) else {
+        panic!("expected USD-M REST cancel-all");
+    };
+    assert!(
+        orders
+            .on_rest_cancel_all_result(&internal_order_ids, Ok(()), 2_000)
+            .is_empty()
+    );
+    assert!(orders.drain_deferred_cancels(1_700_000_000_002).is_empty());
+
+    orders
+        .on_ws_reply(
+            &json!({"id": place["id"], "status": 200, "result": {"orderId": 500}}),
+            3_000,
+        )
+        .unwrap();
+    let retries = orders.drain_deferred_cancels(1_700_000_000_003);
+    assert_eq!(retries.len(), 1);
+    let retry: Value = serde_json::from_str(&retries[0].payload).unwrap();
+    assert_eq!(retry["method"], "order.cancel");
+    assert_eq!(
+        retry["params"]["origClientOrderId"],
+        place["params"]["newClientOrderId"]
+    );
+    assert!(orders.drain_deferred_cancels(1_700_000_000_004).is_empty());
+
+    // The REST request may have canceled the order before the follow-up.
+    // Its user stream report can arrive after the follow-up reply.
+    let missing = json!({
+        "id": retry["id"], "status": 400,
+        "error": {"code": -2011, "msg": "Unknown order"}
+    });
+    assert!(orders.on_ws_reply(&missing, 4_000).unwrap().is_empty());
+    let cloid = place["params"]["newClientOrderId"].as_str().unwrap();
+    let update = perp_update(cloid, "CANCELED", "CANCELED", "0", "0", "0.010", 0);
+    let events = orders.on_perp_stream_event(&update, 5_000).unwrap();
+    assert_eq!(summary(&events), ["CancelAccepted p1"]);
+}
+
+#[test]
+fn perp_cancel_all_retries_on_stream_new_before_the_placement_reply() {
+    let (mut orders, place) = perp_orders_with_submit_in_flight(0.010);
+    let super::orders::CancelAllAction::Rest { internal_order_ids } = orders.prepare_cancel_all(
+        &[cancel("p1", "BINANCE.BTCUSDTP", Side::Buy)],
+        1_700_000_000_001,
+    ) else {
+        panic!("expected USD-M REST cancel-all");
+    };
+    assert!(
+        orders
+            .on_rest_cancel_all_result(&internal_order_ids, Ok(()), 2_000)
+            .is_empty()
+    );
+    let cloid = place["params"]["newClientOrderId"].as_str().unwrap();
+    let update = perp_update(cloid, "NEW", "NEW", "0", "0", "0.010", 0);
+    let events = orders.on_perp_stream_event(&update, 3_000).unwrap();
+    assert_eq!(summary(&events), ["Accepted p1"]);
+    assert_eq!(orders.drain_deferred_cancels(1_700_000_000_003).len(), 1);
+    orders
+        .on_ws_reply(
+            &json!({"id": place["id"], "status": 200, "result": {"orderId": 500}}),
+            4_000,
+        )
+        .unwrap();
+    assert!(orders.drain_deferred_cancels(1_700_000_000_004).is_empty());
+}
+
+#[test]
+fn spot_cancel_all_retries_only_missed_placements() {
+    for (status, included, ack_first) in
+        [(400, false, false), (200, false, true), (200, true, true)]
+    {
+        let mut orders = spot_orders_machine();
+        let place = orders
+            .prepare_submit(
+                &submit("s1", "BINANCE.BTCUSDT", Side::Buy, 80000.0, 0.01, false),
+                1_000,
+                1_700_000_000_000,
+            )
+            .unwrap();
+        let place: Value = serde_json::from_str(&place.payload).unwrap();
+        let super::orders::CancelAllAction::Ws(batch) = orders.prepare_cancel_all(
+            &[cancel("s1", "BINANCE.BTCUSDT", Side::Buy)],
+            1_700_000_000_001,
+        ) else {
+            panic!("expected Spot WebSocket cancel-all");
+        };
+        let batch: Value = serde_json::from_str(&batch.payload).unwrap();
+        let ack = json!({"id": place["id"], "status": 200, "result": {"orderId": 500}});
+        if ack_first {
+            orders.on_ws_reply(&ack, 2_000).unwrap();
+            assert!(orders.drain_deferred_cancels(1_700_000_000_002).is_empty());
+        }
+        let result = if included {
+            json!([{"origClientOrderId": place["params"]["newClientOrderId"]}])
+        } else {
+            json!([])
+        };
+        let mut reply = json!({"id": batch["id"], "status": status, "result": result});
+        if status == 400 {
+            reply["error"] = json!({"code": -2011, "msg": "Unknown order"});
+        }
+        orders.on_ws_reply(&reply, 3_000).unwrap();
+        if !ack_first {
+            assert!(orders.drain_deferred_cancels(1_700_000_000_003).is_empty());
+            orders.on_ws_reply(&ack, 4_000).unwrap();
+        }
+        let retries = orders.drain_deferred_cancels(1_700_000_000_004);
+        assert_eq!(retries.len(), usize::from(!included));
+    }
+}
+
+/// USD-M orders for `BTCUSDT` (step 0.001) with one resting order `p1` of
+/// `qty`, Binance `orderId` 500, and a modify of it to `p2` for `child_qty`
+/// sent but unanswered. Returns the orders, the shared `clientOrderId`, and
+/// the modify's request ID.
+fn perp_orders_with_modify_in_flight(
+    qty: f64,
+    child_qty: f64,
+) -> (super::orders::BinanceOrders, String, Value) {
+    let (mut orders, place) = perp_orders_with_submit_in_flight(qty);
     let cloid = place["params"]["newClientOrderId"].as_str().unwrap().to_owned();
     let accepted = orders
         .on_ws_reply(

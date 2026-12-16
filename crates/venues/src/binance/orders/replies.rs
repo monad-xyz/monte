@@ -149,10 +149,16 @@ impl BinanceOrders {
             return Vec::new();
         }
         let order = self.orders.get_mut(internal_order_id).expect("checked above");
+        // REST cancel-all may have succeeded before the targeted retry.
+        // Keep the cancel pending until the stream reports the actual outcome.
+        if matches!(code, -2011 | -2013) && order.cancel == CancelState::RetryAfterRestCancelAll {
+            return Vec::new();
+        }
         // Cancel sent before placement ack raced ahead of the placement: defer
         // until the placement ack arrives.
         if code == -2011 && order.cancel_early && order.placing {
             order.cancel = CancelState::Deferred;
+            self.has_deferred_cancels = true;
             order.cancel_early = false;
             return Vec::new();
         }
@@ -373,6 +379,25 @@ impl BinanceOrders {
         events
     }
 
+    // Cancel-all can reach the book before a placement. Retry only the
+    // early orders that the reply or stream has not already closed.
+    fn defer_missed_placements(&mut self, ids: &[InternalOrderId]) {
+        for id in ids {
+            if let Some(order) = self.orders.get_mut(id)
+                && order.cancel_early
+                && !order.terminal
+                && order.ending.is_none()
+            {
+                order.cancel_early = false;
+                order.cancel = match self.category {
+                    crate::binance::Category::Spot => CancelState::Deferred,
+                    crate::binance::Category::Perp => CancelState::DeferredAfterRestCancelAll,
+                };
+                self.has_deferred_cancels = true;
+            }
+        }
+    }
+
     fn on_cancel_all_reply(
         &mut self,
         internal_order_ids: &[InternalOrderId],
@@ -392,11 +417,13 @@ impl BinanceOrders {
                     }
                 }
             }
+            self.defer_missed_placements(internal_order_ids);
             return events;
         }
         let (code, err_msg) = parse_error(msg, status);
         // `-2011` on openOrders.cancelAll means no orders were open.
         if code == -2011 {
+            self.defer_missed_placements(internal_order_ids);
             return events;
         }
         if is_ambiguous_reply(status, code) {
@@ -433,7 +460,10 @@ impl BinanceOrders {
         match result {
             // Each cancelled order receives its own `ORDER_TRADE_UPDATE`
             // (`CANCELED`) on the user data stream.
-            Ok(()) => Vec::new(),
+            Ok(()) => {
+                self.defer_missed_placements(internal_order_ids);
+                Vec::new()
+            }
             Err((status, code, err_msg)) => {
                 if is_ambiguous_rest_error(status, code) {
                     self.needs_recovery = Some(format!(
