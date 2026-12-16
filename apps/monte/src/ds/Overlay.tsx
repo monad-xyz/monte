@@ -9,23 +9,28 @@ import "./Overlay.css";
 
 // ---------- Modal ----------
 
-export function Modal({ onClose, children, label, wide, className }: {
-  onClose: () => void;
+export function Modal({ onClose, onEscape = onClose, children, label, wide, className, draggableTitlebar }: {
+  /** Null reserves dismissal for an explicit control inside the dialog. */
+  onClose: (() => void) | null;
+  onEscape?: (() => void) | null;
   children: ReactNode;
   label: string;
   wide?: boolean;
   className?: string;
+  /** Keep the desktop window movable while the scrim covers the shell. */
+  draggableTitlebar?: boolean;
 }) {
   const panel = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
-    const first = panel.current?.querySelector<HTMLElement>("[data-autofocus], input, button");
+    const first = panel.current?.querySelector<HTMLElement>("[data-autofocus]:not(:disabled)")
+      ?? panel.current?.querySelector<HTMLElement>("input:not(:disabled), textarea:not(:disabled), button:not(:disabled)");
     first?.focus();
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        onClose();
+        onEscape?.();
       } else if (event.key === "Tab" && panel.current) {
         // Focus stays in the dialog: Tab from its last control goes to its first.
         const focusable = [...panel.current.querySelectorAll<HTMLElement>("button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex='-1'])")];
@@ -42,9 +47,14 @@ export function Modal({ onClose, children, label, wide, className }: {
       document.removeEventListener("keydown", onKey, true);
       previous?.focus?.();
     };
-  }, [onClose]);
+  }, [onEscape]);
   return createPortal(
-    <div className="ds-scrim" onPointerDown={event => { if (event.target === event.currentTarget) onClose(); }}>
+    <div className="ds-scrim" onPointerDown={event => {
+      if (event.target !== event.currentTarget) return;
+      if (onClose) onClose();
+      else event.preventDefault();
+    }}>
+      {draggableTitlebar && <div className="ds-scrim__titlebar" data-tauri-drag-region="" aria-hidden="true" />}
       <div ref={panel} className={cx("ds-modal", wide && "ds-modal--wide", className)} role="dialog" aria-modal="true" aria-label={label}>
         {children}
       </div>

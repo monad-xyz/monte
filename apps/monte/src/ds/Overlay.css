@@ -11,6 +11,13 @@
   animation: ds-fade-in var(--duration-base) var(--ease-out);
 }
 @keyframes ds-fade-in { from { opacity: 0; } }
+/* Inside the scrim's stacking context, behind the dialog even on short windows. */
+.ds-scrim__titlebar {
+  position: absolute;
+  inset: 0 0 auto;
+  height: var(--desktop-titlebar-height);
+  z-index: -1;
+}
 .ds-modal {
   width: min(480px, 100%);
   max-height: 76vh;

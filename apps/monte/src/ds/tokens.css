@@ -145,6 +145,7 @@
 
   /* Layout */
   --topbar-height: 76px;
+  --desktop-titlebar-height: 46px;
   --frame-inset: var(--space-2);
   --page-gutter: var(--space-8);
   --control-height-sm: 34px;

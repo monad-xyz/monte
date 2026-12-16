@@ -216,7 +216,7 @@
  * card, and the bar's empty parts move the window.
  */
 /* As thin as a title bar: its centre line is the window buttons' (native.rs TRAFFIC_LIGHTS). */
-.shell--titlebar { --topbar-height: 46px; --topbar-control: 30px; }
+.shell--titlebar { --topbar-height: var(--desktop-titlebar-height); --topbar-control: 30px; }
 .sidenav__titlebar { flex: none; height: var(--topbar-height); }
 .shell--titlebar .sidenav__card .sidenav__brand { height: auto; padding: var(--space-3) var(--space-3) var(--space-5); }
 @media (max-width: 900px) { .shell--titlebar .sidenav__card .sidenav__brand { padding-left: 0; padding-right: 0; } }

@@ -44,7 +44,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
 export interface IconButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   icon: IconName;
   label: string;
-  variant?: "secondary" | "ghost";
+  variant?: "primary" | "secondary" | "ghost";
   size?: "sm" | "md" | "lg";
   /** A chevron that turns into an arrow on hover: for buttons that go somewhere. */
   morph?: boolean;
