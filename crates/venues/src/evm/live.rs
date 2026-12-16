@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 
 /// How soon to poll again when the last poll left blocks it could load.
 const CATCH_UP_INTERVAL: Duration = Duration::from_millis(25);
+/// Upper bound on waiting for a worker's resting-order sweep during shutdown.
+const SHUTDOWN_SWEEP_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug)]
 pub struct LiveSettings {
@@ -117,6 +119,8 @@ where
         }
     }));
     venue.read_off_thread()?;
+    let sweep_inputs = Arc::clone(&inputs);
+    let sweep_name = name;
     WorkerVenue::spawn(name, thread_name, Inbox(inputs), move |output| {
         Worker {
             name,
@@ -127,13 +131,39 @@ where
         }
         .run(input_rx)
     })
-    .map(|worker| worker.with_gas_spent(gas_spent))
+    .map(|worker| {
+        worker
+            .with_gas_spent(gas_spent)
+            .with_shutdown_sweep(move || {
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                sweep_inputs
+                    .send(Input::SweepAfterShutdown(reply_tx))
+                    .map_err(|_| {
+                        ExecutionError::new(format!(
+                            "{sweep_name} worker stopped before shutdown sweep"
+                        ))
+                    })?;
+                reply_rx.recv_timeout(SHUTDOWN_SWEEP_TIMEOUT).map_err(|error| {
+                    match error {
+                        RecvTimeoutError::Timeout => ExecutionError::new(format!(
+                            "{sweep_name} worker shutdown sweep timed out after {}s",
+                            SHUTDOWN_SWEEP_TIMEOUT.as_secs()
+                        )),
+                        RecvTimeoutError::Disconnected => ExecutionError::new(format!(
+                            "{sweep_name} worker exited during shutdown sweep"
+                        )),
+                    }
+                })?
+            })
+    })
 }
 
 enum Input {
     Command(Box<WorkerCommand>),
     /// A send returned; its receipt may be ready to apply.
     SendDone,
+    /// Run the venue's resting-order sweep before exiting after shutdown grace expires.
+    SweepAfterShutdown(SyncSender<Result<Option<usize>, ExecutionError>>),
 }
 
 /// The strategy's end of the worker's queue.
@@ -167,6 +197,10 @@ impl<V: PolledVenue> Worker<V> {
                 Err(RecvTimeoutError::Disconnected) => return,
                 Ok(Input::Command(command)) => self.handle(*command),
                 Ok(Input::SendDone) => next_poll = Instant::now(),
+                Ok(Input::SweepAfterShutdown(reply)) => {
+                    let _ = reply.send(self.venue.sweep_after_fatal());
+                    return;
+                }
                 Err(RecvTimeoutError::Timeout) => {}
             }
             if Instant::now() >= next_poll {

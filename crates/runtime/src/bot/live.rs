@@ -74,8 +74,16 @@ pub(super) trait LiveVenue: ExecutionVenue + Sized {
     fn shutdown_summary(&self) -> Option<String> { None }
     /// The venue's last step of a graceful shutdown, after the strategy's own
     /// cancels: cancel whatever the account still rests that the strategy
-    /// does not know of. Returns a summary for the shutdown line, if it ran.
-    fn sweep_after_shutdown(&mut self) -> Result<Option<String>, CliError> { Ok(None) }
+    /// does not know of. `unresolved` lists instruments that still have open
+    /// orders (`None` when shutdown cancels were skipped or panicked and every
+    /// venue with a sweep should run it). Returns a summary for the shutdown
+    /// line, if it ran.
+    fn sweep_after_shutdown(
+        &mut self,
+        _unresolved: Option<&BTreeSet<InstrumentId>>,
+    ) -> Result<Option<String>, CliError> {
+        Ok(None)
+    }
 }
 
 /// Run a live venue: NATS market data in, venue orders out, until a signal,
@@ -486,7 +494,7 @@ pub(super) fn live_error_after_shutdown_result(
 
 /// Every live exit runs through here, so this is the one place that has to get
 /// the shutdown's own log entries out before the process goes away.
-fn graceful_shutdown<V: LiveVenue>(
+pub(super) fn graceful_shutdown<V: LiveVenue>(
     runtime: &mut LiveRuntime<V>,
     stats: &mut ShadowLiveStats,
     reason: &str,
@@ -494,15 +502,20 @@ fn graceful_shutdown<V: LiveVenue>(
     runtime.runner.venue.begin_shutdown();
     // A panic in the cancels, such as from state a panic in the loop left
     // half-updated, must still reach the sweep.
-    let result = panic::catch_unwind(AssertUnwindSafe(|| {
-        cancel_open_orders_for_shutdown(runtime, stats, reason)
-    }))
-    .unwrap_or_else(|payload| {
-        Err(CliError::Live(format!(
-            "shutdown cancels panicked: {}",
-            panic_message(payload.as_ref())
-        )))
-    });
+    let (result, unresolved) = match panic::catch_unwind(AssertUnwindSafe(|| {
+        let result = cancel_open_orders_for_shutdown(runtime, stats, reason);
+        let open_instruments = runtime.open_order_instruments();
+        (result, open_instruments)
+    })) {
+        Ok((result, open_instruments)) => (result, Some(open_instruments)),
+        Err(payload) => (
+            Err(CliError::Live(format!(
+                "shutdown cancels panicked: {}",
+                panic_message(payload.as_ref())
+            ))),
+            None,
+        ),
+    };
     // A venue that failed during the cancels fails the shutdown, though the
     // others' cancels went out.
     let result = match (result, runtime.runner.venue.shutdown_summary()) {
@@ -512,7 +525,7 @@ fn graceful_shutdown<V: LiveVenue>(
     };
     // Runs even when the cancels failed: it is the backstop for what they
     // left resting.
-    let sweep = runtime.runner.venue.sweep_after_shutdown();
+    let sweep = runtime.runner.venue.sweep_after_shutdown(unresolved.as_ref());
     if let Err(error) = &sweep {
         runtime
             .strategy_log
@@ -628,7 +641,7 @@ fn maybe_handle_cancel_reject_policy<V: LiveVenue>(
         runtime
             .strategy_log
             .error(now_timestamp_ns(), format!("stopping: {reason}"));
-        let sweep = runtime.runner.venue.sweep_after_shutdown();
+        let sweep = runtime.runner.venue.sweep_after_shutdown(None);
         if let Err(error) = &sweep {
             runtime
                 .strategy_log
@@ -1134,6 +1147,17 @@ impl<V: LiveVenue> LiveRuntime<V> {
             .values()
             .filter(|order| order.is_open())
             .count()
+    }
+
+    fn open_order_instruments(&self) -> BTreeSet<InstrumentId> {
+        self.runner
+            .engine
+            .order_manager
+            .orders()
+            .values()
+            .filter(|order| order.is_open())
+            .map(|order| order.instrument.clone())
+            .collect()
     }
 
     fn post_trade_metrics(&self) -> monte_post_trade::AsyncPostTradeMetrics {

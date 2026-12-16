@@ -423,6 +423,8 @@ pub struct WorkerVenue {
     name: &'static str,
     /// `None` only while dropping, so the worker sees the queue close.
     commands: Option<Box<dyn CommandQueue>>,
+    /// Post-shutdown sweep hook, run once if shutdown leaves orders unresolved.
+    shutdown_sweep: Option<Box<dyn FnOnce() -> Result<Option<usize>, ExecutionError> + Send>>,
     events: Receiver<TimedOrderEvent>,
     timings: Receiver<TimedActionLifecycle>,
     venue_times: Receiver<VenueTime>,
@@ -460,6 +462,7 @@ impl WorkerVenue {
         Ok(Self {
             name,
             commands: Some(Box::new(commands)),
+            shutdown_sweep: None,
             events,
             timings,
             venue_times,
@@ -474,6 +477,23 @@ impl WorkerVenue {
     pub(crate) fn with_gas_spent(mut self, gas_spent: GasSpent) -> Self {
         self.gas_spent = gas_spent;
         self
+    }
+
+    /// Attach a post-shutdown sweep hook for venues with an on-chain sweep.
+    pub(crate) fn with_shutdown_sweep(
+        mut self,
+        sweep: impl FnOnce() -> Result<Option<usize>, ExecutionError> + Send + 'static,
+    ) -> Self {
+        self.shutdown_sweep = Some(Box::new(sweep));
+        self
+    }
+
+    /// Run the venue's post-shutdown sweep once, if it has one.
+    pub fn sweep_after_shutdown(&mut self) -> Result<Option<usize>, ExecutionError> {
+        let Some(sweep) = self.shutdown_sweep.take() else {
+            return Ok(None);
+        };
+        sweep()
     }
 
     /// What the worker's sends have spent on gas so far.
@@ -556,6 +576,7 @@ impl ExecutionVenue for WorkerVenue {
 impl Drop for WorkerVenue {
     fn drop(&mut self) {
         self.commands = None;
+        self.shutdown_sweep = None;
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
