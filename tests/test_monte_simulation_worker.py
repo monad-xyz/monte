@@ -52,11 +52,43 @@ class SimulationWorkerTests(unittest.TestCase):
         binary.start()
         self.addCleanup(binary.stop)
 
-    def invoke(self, action):
+    def invoke(self, action, proposal=None):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            worker.main(action)
+            worker.main(action, proposal)
         return json.loads(out.getvalue())
+
+    def test_agent_preview_is_reproducible_and_bound_to_the_recording_and_cases(self) -> None:
+        proposal = {"instrument": "LIGHTER.MONUSDCP", "values": [5, 10]}
+        with patch.object(worker.subprocess, "run") as process:
+            plan = self.invoke("preview", proposal)
+            self.assertEqual(self.invoke("preview", proposal), plan)
+            self.assertEqual(plan["cases"], ["Edge 5 bps", "Edge 10 bps"])
+            self.assertEqual(plan["baseline"], plan["cases"][0])
+            self.assertEqual(int(plan["end"]) - int(plan["start"]), 113 * 10**9)
+            self.assertNotIn("strategy_path", json.dumps(plan))
+            with self.assertRaises(SystemExit) as failure:
+                self.invoke(plan["id"], dict(proposal, values=[5, 11]))
+            self.assertEqual(failure.exception.code, 3)
+            process.assert_not_called()
+
+    def test_agent_cannot_choose_paths_or_invalid_parameters(self) -> None:
+        for invalid in [dict(instrument="../test"), dict(output="x"), dict(values=[1, 1]),
+                        dict(values=[1, False]), dict(values=[1]), dict(values=[1, 101]),
+                        dict(values=[0, 1]), dict(values=[0.0001, 1])]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.invoke("preview", {**{"instrument": "LIGHTER.MONUSDCP", "values": [1, 2]}, **invalid})
+
+    def test_agent_fee_replay_needs_explicit_start_and_no_binary(self) -> None:
+        proposal = {"instrument": "DEMO.MONUSDC", "values": [0, 1, 2]}
+        with patch.object(worker.time, "sleep") as pause, patch.object(worker.subprocess, "run") as run:
+            plan = self.invoke("preview", proposal)
+            pause.assert_not_called()
+            report = self.invoke(plan["id"], proposal)
+            run.assert_not_called()
+        self.assertEqual(json.loads(report["research.json"])["spec_sha256"], plan["specHash"])
+        cases = json.loads(report["summary.json"])["strategies"]
+        self.assertEqual([cases[key]["pnl"] for key in plan["cases"]], [12, 11.7456, 11.4912])
 
     def test_prepare_plan_round_trips_single_and_batch_without_writing_outputs(self) -> None:
         settings = dict(market_data_root=self.root, start_ns=10, end_ns=20,

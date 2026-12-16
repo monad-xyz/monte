@@ -16,11 +16,13 @@ import time
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agent_plans
 from monte.simulation_research import SimulationResearch
 
 LIMIT = 8 * 1024 * 1024
 BINARY = Path(os.environ.get("MONTE_STRATEGY_SIMULATION_BINARY") or ROOT / "target/release/strategy_simulation")
-MARKET = "DEMO.MONUSDC"
+MARKET = agent_plans.DEMO
 
 
 @dataclass
@@ -28,6 +30,7 @@ class Plan:
     spec: dict
     review: SimulationResearch
     strategies: list[bytes]
+    fees: tuple[float, ...] = ()
 
     def describe(self) -> dict:
         names = self.review.validate(self.spec)
@@ -62,7 +65,23 @@ def demo_plan(output: Path) -> Plan:
     return Plan(spec, review, [])
 
 
-def demo_summary() -> dict:
+def agent_plan(work: Path, proposal: dict) -> Plan:
+    instrument, values = agent_plans.validate(proposal)
+    if instrument == MARKET:
+        demo = demo_plan(work / "review")
+        demo.spec["strategy_cases"] = [{"name": f"Fee {fee:g} bps"} for fee in values]
+        review = SimulationResearch(
+            work / "review", "How do fees affect net PnL for the same fills?",
+            "Demo · Custom fees", baseline=demo.spec["strategy_cases"][0]["name"],
+            dataset=demo.review.dataset, parameters="Each case applies its fee to all 24 fills.",
+            limitations=demo.review.limitations,
+        )
+        return Plan(demo.spec, review, [], values)
+    folder = agent_plans.prepare(work / "inputs", instrument, values)
+    return local_plan(folder, work / "review", json.loads(read_small(folder / "research.json")))
+
+
+def demo_summary(plan: Plan) -> dict:
     # Deterministic matched buys and sells. Each case sees the same fills.
     turnover = gross = 0
     for i in range(12):
@@ -77,7 +96,7 @@ def demo_summary() -> dict:
                  max_position=1, ending_position=0)
     return {"strategies": {
         name: dict(pnl=round(gross - turnover * fee / 10000, 6), instr_stats={MARKET: stats})
-        for name, fee in (("Control", 2), ("Variant", 1))
+        for name, fee in zip((row["name"] for row in plan.spec["strategy_cases"]), plan.fees or (2, 1))
     }}
 
 
@@ -164,7 +183,7 @@ def plans(output: Path, warnings: list[str]):
 
 def replay(plan: Plan, work: Path) -> dict:
     if not plan.strategies:
-        return demo_summary()
+        return demo_summary(plan)
     for i, data in enumerate(plan.strategies):
         (work / f"case-{i}.json").write_bytes(data)
     config = work / "simulation.json"
@@ -180,14 +199,21 @@ def replay(plan: Plan, work: Path) -> dict:
         return json.load(result)
 
 
-def main(action: str) -> None:
+def main(action: str, proposal: dict | None = None) -> None:
+    if action == "sources":
+        print(json.dumps(agent_plans.sources()))
+        return
     work = Path(tempfile.mkdtemp(prefix="monte-simulation-"))
     try:
         output = work / "review"
         catalog = {}
         warnings = []
-        for plan in plans(output, warnings):
+        candidates = [agent_plan(work, proposal)] if proposal is not None else plans(output, warnings)
+        for plan in candidates:
             info = plan.describe()
+            if action == "preview" and proposal is not None:
+                print(json.dumps(info))
+                return
             catalog[info["id"]] = info
             if action == info["id"]:
                 if not info["available"]:
@@ -208,7 +234,7 @@ def main(action: str) -> None:
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:
-        main(sys.argv[1])
+        main(sys.argv[1], json.load(sys.stdin) if sys.argv[2:] == ["--proposal"] else None)
     except subprocess.CalledProcessError:
         sys.exit(4)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
