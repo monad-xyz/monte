@@ -2913,3 +2913,39 @@ fn ws_message_batch_matches_serde_json_reference() {
     );
     assert_eq!(batch.ws_message(), expected);
 }
+
+#[test]
+fn cancel_all_failure_only_rejects_its_own_orders() {
+    let mut orders = orders();
+    resting(&mut orders, "a", 281_474_976_710_700);
+    resting(&mut orders, "b", 281_474_976_710_701);
+    assert_eq!(orders.cancel(&cancel("a")), CancelAction::Queued);
+    let first = take(&mut orders);
+    send(&mut orders, &first);
+    assert!(orders.cancel_all(&[cancel("b")], NOW).is_empty());
+    let second = take(&mut orders);
+    send(&mut orders, &second);
+    // The individual cancel fails while the batch for B is pending.
+    // A becomes eligible for the next shutdown round.
+    assert_eq!(
+        events(
+            &mut orders,
+            tx_outcome(&first.txs[0].hash, 2, "too many requests")
+        )
+        .len(),
+        1
+    );
+    assert!(orders.cancel_all(&[cancel("a")], NOW).is_empty());
+    let third = take(&mut orders);
+    send(&mut orders, &third);
+    let rejected = events(
+        &mut orders,
+        tx_outcome(&second.txs[0].hash, 2, "too many requests"),
+    );
+    assert!(matches!(
+        rejected.as_slice(),
+        [OrderEvent::CancelRejected { internal_order_id, .. }] if internal_order_id.as_str() == "b"
+    ));
+    assert_eq!(orders.cancel(&cancel("a")), CancelAction::Deferred);
+    assert_eq!(orders.cancel(&cancel("b")), CancelAction::Queued);
+}

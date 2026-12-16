@@ -1929,3 +1929,33 @@ fn cancel_all_waits_for_partial_execution_despite_late_retry_error() {
         assert!(!orders.has_open_orders());
     }
 }
+
+#[test]
+fn cancel_all_full_execution_as_first_ack_drops_queued_retry() {
+    let mut orders = linear_orders();
+    let instrument = "BYBIT.BTCUSDTP";
+    let request = submit_req(
+        instrument,
+        "a",
+        Side::Buy,
+        80_000.0,
+        0.010,
+        TimeInForce::Gtc,
+        true,
+    );
+    assert!(orders.queue_submit(request, 10).is_empty());
+    orders.next_outbound_frame(1_795_000_000_000).unwrap();
+    let (_, link, _) = orders.open_order_link_ids().pop().unwrap();
+    orders.prepare_cancel_all(&[cancel_req(instrument, "a", Side::Buy)], 11);
+    orders.confirm_cancel_all();
+
+    let mut events = Vec::new();
+    let execution = json!({
+        "symbol": "BTCUSDT", "orderLinkId": link, "orderId": "oid", "execId": "one",
+        "execQty": "0.010", "execPrice": "80000.0", "side": "Buy"
+    });
+
+    orders.apply_execution(&execution, 15, &mut events).unwrap();
+    assert!(!orders.has_open_orders());
+    assert!(orders.next_outbound_frame(1_795_000_000_002).is_none());
+}

@@ -124,7 +124,9 @@ impl BasedOrders {
             let Some(order) = self.orders.get(internal_order_id) else {
                 return Ok(Vec::new());
             };
-            if order.terminal {
+            // A stream report can confirm cancellation before the last trade.
+            // Preserve that outcome until the missing fills arrive.
+            if order.terminal || order.ending.is_some() {
                 return Ok(Vec::new());
             }
             order.client_order_id.clone()
@@ -346,6 +348,7 @@ impl BasedOrders {
                 for id in internal_order_ids {
                     if let Some(order) = self.orders.get_mut(id)
                         && !order.terminal
+                        && order.ending.is_none()
                         && order.cancel_early
                     {
                         order.cancel = CancelState::Deferred;
@@ -365,6 +368,7 @@ impl BasedOrders {
                     for id in internal_order_ids {
                         if let Some(order) = self.orders.get_mut(id)
                             && !order.terminal
+                            && order.ending.is_none()
                             && order.cancel_early
                         {
                             order.cancel = CancelState::Deferred;
@@ -386,6 +390,7 @@ impl BasedOrders {
                 for id in internal_order_ids {
                     if let Some(order) = self.orders.get_mut(id)
                         && !order.terminal
+                        && order.ending.is_none()
                     {
                         order.cancel = CancelState::None;
                         order.cancel_early = false;

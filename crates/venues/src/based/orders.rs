@@ -475,7 +475,11 @@ impl BasedOrders {
         internal_order_id: &InternalOrderId,
     ) -> Option<PreparedCancel> {
         let order = self.orders.get_mut(internal_order_id)?;
-        if order.terminal || order.placing || order.cancel != CancelState::Deferred {
+        if order.terminal
+            || order.ending.is_some()
+            || order.placing
+            || order.cancel != CancelState::Deferred
+        {
             return None;
         }
         order.cancel = CancelState::Sent;

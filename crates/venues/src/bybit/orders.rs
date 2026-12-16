@@ -262,6 +262,10 @@ impl BybitOrders {
         let Some(order) = self.orders.remove(internal_order_id) else {
             return;
         };
+        // A full execution can acknowledge a submit and queue a cancel
+        // retry in the same update, without a terminal order report.
+        self.queued_cancels
+            .retain(|cancel| &cancel.internal_order_id != internal_order_id);
         self.by_link_id.remove(&order.order_link_id);
         remember_bounded(
             &mut self.recently_closed_set,

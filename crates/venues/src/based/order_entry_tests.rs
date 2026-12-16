@@ -1447,3 +1447,142 @@ fn cancel_all_emits_expired_for_unrequested_and_defers_for_inflight_submit() {
     assert!(orders.drain_deferred_cancels().is_empty());
 }
 
+#[test]
+fn cancel_all_preserves_pending_fill_after_individual_cancel_rejection() {
+    use super::orders::RestCallResult;
+    use monte_actors::OrderIntent;
+    use monte_execution::{OrderManager, OrderRequest};
+
+    let mut orders = test_based_orders();
+    let mut manager = OrderManager::new("s");
+    let instrument = InstrumentId::from("BASED.BTCUSDTP");
+    let OrderRequest::Submit(req) = manager
+        .apply_intents(
+            [OrderIntent::SubmitLimit {
+                actor_id: "quoter".into(),
+                instrument: instrument.clone(),
+                side: Side::Buy,
+                price: 48_000.0,
+                quantity: 0.002,
+                post_only: true,
+            }],
+            10,
+        )
+        .unwrap()
+        .remove(0)
+    else {
+        panic!("expected a submit")
+    };
+    let o_other = req.internal_order_id.clone();
+    let sub_other = orders.submit(&req, 10).unwrap();
+    let cloid_other = sub_other
+        .params
+        .iter()
+        .find(|(k, _)| *k == "newClientOrderId")
+        .unwrap()
+        .1
+        .clone();
+    let accepted = orders
+        .on_submit_reply(
+            &o_other,
+            RestCallResult::Ok(json!({ "orderId": 2001, "status": "NEW", "updateTime": 100 })),
+            11,
+        )
+        .unwrap();
+
+    for e in accepted {
+        manager.apply_order_event(e.event).unwrap();
+    }
+    let OrderRequest::Cancel(c) = manager
+        .apply_intents(
+            [OrderIntent::CancelOrder {
+                actor_id: "quoter".into(),
+                instrument,
+                internal_order_id: o_other.clone(),
+            }],
+            12,
+        )
+        .unwrap()
+        .remove(0)
+    else {
+        panic!("expected an individual cancel")
+    };
+    orders.cancel(&c, 12).unwrap();
+
+    // The shutdown batch for a second order also cancels the first on the venue.
+    let o_inflight = InternalOrderId::from("o_inflight");
+    let _ = orders
+        .submit(
+            &submit_req("o_inflight", Side::Buy, 48001.0, 0.002, true),
+            12,
+        )
+        .unwrap();
+
+    let (covered, uncovered) = orders.prepare_cancel_all(&[cancel_req("o_inflight", Side::Buy)]);
+    assert_eq!(covered, vec![o_inflight]);
+    assert!(uncovered.is_empty());
+
+    let ev = orders
+        .on_stream_event(
+            &json!({
+                "e": "ORDER_TRADE_UPDATE",
+                "E": 200,
+                "o": {
+                    "s": "BTCUSDT",
+                    "c": cloid_other,
+                    "i": 2001,
+                    "x": "CANCELED",
+                    "X": "CANCELED",
+                    "p": "48000",
+                    "q": "0.00200",
+                    "l": "0",
+                    "L": "0",
+                    "z": "0.001",
+                    "n": "0",
+                    "N": "USDT",
+                    "m": false,
+                    "t": -1,
+                    "T": 200
+                }
+            }),
+            13,
+        )
+        .unwrap();
+    assert!(ev.is_empty());
+    let rejected = orders
+        .on_cancel_reply(
+            &o_other,
+            RestCallResult::ApiError {
+                status: Some(400),
+                code: -2011,
+                msg: "Unknown order sent.".into(),
+            },
+            14,
+        )
+        .unwrap();
+    assert!(rejected.is_empty());
+    let events = orders
+        .on_stream_event(
+            &json!({
+                "e": "ORDER_TRADE_UPDATE", "E": 190, "T": 190,
+                "o": {
+                    "s": "BTCUSDT", "c": cloid_other, "S": "BUY", "o": "LIMIT", "f": "GTX",
+                    "q": "0.002", "p": "48000", "x": "TRADE", "X": "PARTIALLY_FILLED",
+                    "i": 2001, "l": "0.001", "z": "0.001", "L": "48000",
+                    "N": "USDT", "n": "0.0072", "T": 190, "t": 9001, "m": true
+                }
+            }),
+            15,
+        )
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(matches!(events[0].event, OrderEvent::Filled { .. }));
+    assert!(matches!(events[1].event, OrderEvent::CancelAccepted { .. }));
+    for event in events {
+        manager.apply_order_event(event.event).unwrap();
+    }
+    assert_eq!(
+        manager.live_order(&o_other).unwrap().status,
+        monte_execution::OrderStatus::Canceled
+    );
+}
