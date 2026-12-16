@@ -2835,3 +2835,24 @@ fn throttled_impulses_keep_their_value_and_event_time_after_packet_cleanup() {
         assert_eq!(last.event_ts_ns, ts);
     }
 }
+
+#[test]
+fn misrouted_updates_cannot_seed_a_different_configured_feed() {
+    let base = 1_700_000_000_000_000_000;
+    let _clock = SimulatedClock::install(base);
+    let config = parse_config(json!({
+        "group":"routing",
+        "signals":[
+            {"id":"Midpoint:a","type":"Midpoint","instrument":"BINANCE.BTCUSDT"},
+            {"id":"Midpoint:b","type":"Midpoint","instrument":"BINANCE.ETHUSDT"}
+        ],
+        "outputs":[{"name":"eth","signal_id":"Midpoint:b"}],
+        "sink":{"type":"stdout"}
+    }));
+    let mut runner = SignalRunner::new(&config, &SignalRegistry::with_builtins()).unwrap();
+    let mut sink = RecordingSink::default();
+    let mut packet = snapshot_envelope("BINANCE.ETHUSDT", base, 0, 100.0, 102.0);
+    packet.meta = make_envelope_meta("BINANCE.BTCUSDT", base, 0, "sess-1");
+    assert_eq!(runner.on_envelope(packet, base, &mut sink), 0);
+    assert_eq!(runner.invalid_feeds().len(), 2);
+}

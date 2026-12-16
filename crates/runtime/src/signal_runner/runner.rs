@@ -255,6 +255,13 @@ impl SignalRunner {
         received_ns: Timestamp,
         sink: &mut impl SignalSink,
     ) -> usize {
+        // Fully encoded updates carry their own instrument. Do not let a
+        // packet on one feed mutate a different feed or advance its health.
+        if envelope.packet.as_ref().is_some_and(|packet| {
+            packet.updates().iter().any(|u| u.instrument() != &envelope.meta.instrument)
+        }) {
+            return 0;
+        }
         let now = self.core.market_data.set_live_now_ns(received_ns);
         if !self
             .core
