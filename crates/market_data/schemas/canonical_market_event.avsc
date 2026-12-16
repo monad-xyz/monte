@@ -5,9 +5,14 @@
   "doc": "Canonical archived live market-data envelope.",
   "fields": [
     {
+      "name": "packetTimestampNs",
+      "type": "long",
+      "doc": "UTC epoch nanoseconds used for segmentation and replay."
+    },
+    {
       "name": "receivedTimestampNs",
       "type": "long",
-      "doc": "UTC epoch timestamp in nanoseconds when the envelope was received (the segmentation and replay clock)."
+      "doc": "UTC epoch timestamp in nanoseconds when the envelope was received."
     },
     {
       "name": "eventTimestampNs",

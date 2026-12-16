@@ -782,7 +782,7 @@ fn decode_wire_update_list(
     instrument: &InstrumentId,
     timestamp_ns: Timestamp,
     envelope_source_sequence: Option<u64>,
-    venue_ts_ns: Option<i64>,
+    venue_ts_ns: Option<Timestamp>,
 ) -> Result<Vec<MarketDataUpdate>> {
     let source = SourceExchange::from_instrument(instrument);
     let seq_gated = source.trades_lead_the_book_by_sequence();
@@ -895,6 +895,10 @@ fn decode_wire_update_list(
         instrument.clone(),
         timestamp_ns,
         seq_gated.then_some((envelope_source_sequence, venue_ts_ns)),
+    );
+    ensure!(
+        parsed_updates.iter().all(|u| u.instrument() == instrument),
+        "market data envelope for {instrument} contains updates for another instrument"
     );
     Ok(parsed_updates)
 }

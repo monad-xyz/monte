@@ -96,6 +96,8 @@ pub fn finalize_avro_file(
 /// that replay filters by; reading the exchange time instead would misname
 /// them. On-chain records only have `timestampNs`, the block time.
 pub const ROW_TIMESTAMP_FIELDS: &[&str] = &[
+    // External envelopes may carry an embedded packet clock.
+    "packetTimestampNs",
     "receivedTimestampNs",
     "tsRecvNs",
     "timestampNs",

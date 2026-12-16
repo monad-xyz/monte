@@ -337,8 +337,9 @@ def _classify_external_partition(
             f"not a {exchange_dir.upper()} instrument"
         )
     catalog_channel = (
-        "external_default"
-        if exchange_dir.lower() in MARKET_DIR_LAYOUTS and channel == DEFAULT_CHANNEL
+        f"external_{channel}"
+        if exchange_dir.lower() in MARKET_DIR_LAYOUTS
+        and (channel == DEFAULT_CHANNEL or channel.startswith("external_"))
         else channel
     )
     return (

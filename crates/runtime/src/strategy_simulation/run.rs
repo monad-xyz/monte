@@ -654,7 +654,7 @@ fn replay_from_spec(
     init_ns: Timestamp,
     end_ns: Timestamp,
 ) -> Result<HistoricalReplayRun> {
-    let feed_sources = combined_feed_sources(&spec.strategy_cases)?;
+    let feed_sources = combined_feed_sources(&spec.strategy_cases, &spec.instruments)?;
     Ok(HistoricalReplayRun::new(
         HistoricalMarketDataReader::new(Some(spec.market_data_root.clone()))?
             .with_feed_sources(feed_sources),
@@ -795,6 +795,7 @@ fn historical_feed_source_from_settings(settings: &FeedSettings) -> Option<Histo
 
 fn combined_feed_sources(
     cases: &[SimulationStrategyCaseSpec],
+    instruments: &[InstrumentId],
 ) -> Result<BTreeMap<InstrumentId, HistoricalFeedSource>> {
     let mut configured: BTreeMap<InstrumentId, Option<HistoricalFeedSource>> = BTreeMap::new();
     for case in cases {
@@ -805,6 +806,13 @@ fn combined_feed_sources(
             .filter_map(|feed| feed.params.get("instrument").and_then(|v| v.as_str()))
             .map(InstrumentId::from)
             .collect();
+        if case_instruments.is_empty() {
+            case_instruments.extend(instruments.iter().cloned());
+        }
+        case_instruments.extend(case.strategy.actors.iter().map(|actor| actor.instrument().clone()));
+        case_instruments.extend(case.strategy.signals.iter().filter_map(|signal| {
+            signal.params.get("instrument").and_then(serde_json::Value::as_str).map(InstrumentId::from)
+        }));
         case_instruments.extend(case.strategy.feed_settings.keys().cloned());
         for instrument in case_instruments {
             let source = case
@@ -830,4 +838,82 @@ fn combined_feed_sources(
         .into_iter()
         .filter_map(|(instrument, source)| source.map(|source| (instrument, source)))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::strategy_simulation::spec::OutputSpec;
+    use monte_config::StrategyConfig;
+    use serde_json::json;
+
+    fn make_case(name: &str, feeds: &[&str], feed_settings: serde_json::Value) -> SimulationStrategyCaseSpec {
+        let mut signals = vec![json!({
+            "id": "Midpoint:kuru",
+            "type": "Midpoint",
+            "instrument": "KURU2.MONUSDC"
+        })];
+        for instr in feeds {
+            if *instr != "KURU2.MONUSDC" {
+                signals.push(json!({
+                    "id": format!("Midpoint:{}", instr.replace('.', "_")),
+                    "type": "Midpoint",
+                    "instrument": instr
+                }));
+            }
+        }
+        let strategy = StrategyConfig::from_json(
+            &json!({
+                "actors": [{
+                    "id": "Quoter:q1",
+                    "type": "Quoter",
+                    "instrument": "KURU2.MONUSDC",
+                    "valuation": "Midpoint:kuru",
+                    "baseline_edge_bps": 10.0,
+                    "quantity": 1.0,
+                    "iterations_max": 5,
+                    "iterations_widen": 3,
+                    "prop_skew_entry": 0.5,
+                    "prop_skew_exit": 0.25,
+                    "prop_skew_entry_widen": 0.0,
+                    "prop_maintain": 0.3
+                }],
+                "signals": signals,
+                "feeds": feeds.iter().map(|i| json!({"instrument": i})).collect::<Vec<_>>(),
+                "feed_settings": feed_settings,
+                "pnl_mark_signal": "Midpoint:kuru",
+                "pnl_monitor_params": {
+                    "drawdown_reduce": 100.0,
+                    "drawdown_shutdown": 200.0
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        SimulationStrategyCaseSpec {
+            name: name.to_owned(),
+            strategy,
+            output: OutputSpec::default(),
+            starting_positions: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn implicit_feeds_cannot_inherit_another_cases_archive() {
+        let instruments = [InstrumentId::from("BINANCE.BTCUSDT")];
+        for omitted in [true, false] {
+            let external = make_case("external", &["BINANCE.BTCUSDT"], json!({
+                "BINANCE.BTCUSDT": {"archive_source": "external"}
+            }));
+            let mut native = make_case("native", &["KURU2.MONUSDC", "BINANCE.BTCUSDT"], json!({}));
+            if omitted {
+                native.strategy.feeds.clear();
+                native.strategy.signals.truncate(1);
+            } else {
+                native.strategy.feeds.truncate(1);
+            }
+            let err = combined_feed_sources(&[external, native], &instruments).unwrap_err();
+            assert!(err.to_string().contains("BINANCE.BTCUSDT"));
+        }
+    }
 }

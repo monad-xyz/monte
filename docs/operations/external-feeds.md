@@ -508,7 +508,8 @@ tokens, whitespace, and non-final `>` wildcards are also rejected).
   archive lock on `MARKET_DATA_ROOT/external/` prevents two archivers from
   writing to the same directory concurrently.
 - **Avro schema:** [`canonical_market_event.avsc`](../../crates/market_data/schemas/canonical_market_event.avsc)
-  (`CanonicalMarketEvent`). Every row records `receivedTimestampNs`,
+  (`CanonicalMarketEvent`). Every row records `packetTimestampNs` (the segmentation and replay clock),
+  `receivedTimestampNs`,
   `eventTimestampNs`, `normalizedTimestampNs`, `exchange`, `instrument`,
   `channel`, `marketType`, `publisherSequence`, `publisherSessionId`, and
   `updatesJson`. `updatesJson` stores the canonical `schema_version: 1`
@@ -562,7 +563,9 @@ cargo run -q -p monte-market-data --bin feed_replay -- \
 ### Discover Partitions With `monte.market_data.catalog`
 
 Scan `MARKET_DATA_ROOT` (including `external/`) and build partition manifests
-that preserve each stream's `channel`:
+that preserve each stream's `channel`. For built-in venues the catalog prefixes
+`default` and any channel starting with `external_` with `external_` to keep
+those manifests distinct from native data. Replay uses the original channel.
 
 ```sh
 PYTHONPATH=src python3 -m monte.market_data.catalog build \

@@ -80,6 +80,7 @@ def _avro_opt_string(value: str | None) -> bytes:
 def _encode_canonical_event(row: dict[str, Any]) -> bytes:
     return b"".join(
         [
+            _zigzag(int(row["receivedTimestampNs"])),  # packet time equals receive time here
             _zigzag(int(row["receivedTimestampNs"])),
             _zigzag(int(row["eventTimestampNs"])),
             _avro_opt_long(row["normalizedTimestampNs"]),

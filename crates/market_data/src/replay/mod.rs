@@ -108,7 +108,7 @@ use std::sync::{Arc, Mutex};
 use std::cell::RefCell;
 #[cfg(feature = "profiling")]
 use std::time::Instant;
-use std::{collections::BTreeMap, path::PathBuf, sync::mpsc, thread};
+use std::{path::PathBuf, sync::mpsc, thread};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ChainPosition {
@@ -504,6 +504,7 @@ impl HistoricalMarketDataReader {
     pub(crate) fn without_provenance(&self) -> Self {
         Self {
             market_data_root: self.market_data_root.clone(),
+            feed_sources: self.feed_sources.clone(),
             fallback_market_data_root: self.fallback_market_data_root.clone(),
             target_colo: self.target_colo.clone(),
             provenance: Arc::new(Mutex::new(BTreeMap::new())),

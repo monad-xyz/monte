@@ -642,6 +642,11 @@ class MarketDataCatalogTests(unittest.TestCase):
                 ),
             )
             self.assertTrue(native_seg.exists() and ext_seg.exists())
+            escaped, _ = classify_partition(
+                ("external", "binance", "btcusdt", "external_default"),
+                segment_path=ext_seg,
+            )
+            self.assertEqual(escaped.channel, "external_external_default")
 
             summary = build_catalog(
                 market_data_root=market_data_root,
@@ -662,7 +667,6 @@ class MarketDataCatalogTests(unittest.TestCase):
                 ).exists()
             )
 
-    @staticmethod
     def test_tardis_markets_resolve_from_the_segment_header(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

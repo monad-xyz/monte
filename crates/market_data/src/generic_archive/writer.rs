@@ -59,27 +59,14 @@ pub(crate) fn sanitize_path_component(raw: &str, label: &str) -> Result<String> 
     Ok(sanitized)
 }
 
-/// Sanitize a channel directory component to `[a-z0-9_-]` so archived channel
-/// names always match `feed_settings.<instrument>.archive_channel` validation.
+/// Channel names must round-trip exactly through archive selection.
 pub(crate) fn sanitize_channel_component(raw: &str) -> Result<String> {
-    let sanitized: String = raw
-        .trim()
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
-                ch.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>()
-        .trim_matches('_')
-        .to_owned();
     ensure!(
-        !sanitized.is_empty(),
+        !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_lowercase()
+            || b.is_ascii_digit() || matches!(b, b'_' | b'-')),
         "invalid channel path component: {raw:?}"
     );
-    Ok(sanitized)
+    Ok(raw.to_owned())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -223,6 +210,11 @@ impl EnvelopeArchiveWriters {
     ) -> std::result::Result<(), WritePacketError> {
         let (exchange_upper, _, partition) =
             partition_for_meta(meta).map_err(WritePacketError::InvalidMessage)?;
+        // Replay filters rows by packet time, even for non-flat updates
+        // whose embedded timestamp differs from the envelope receive time.
+        let packet_ns = i64::try_from(packet.timestamp())
+            .context("packetTimestampNs exceeds i64")
+            .map_err(WritePacketError::InvalidMessage)?;
         let received_timestamp_ns = i64::try_from(
             meta.received_ts_ns.unwrap_or_else(|| packet.timestamp()),
         )
@@ -257,13 +249,13 @@ impl EnvelopeArchiveWriters {
                 )));
             }
             if let Some(cutoff_ns) = existing.writer.monotonic_cutoff_ns()
-                && received_timestamp_ns < cutoff_ns
+                && packet_ns < cutoff_ns
             {
                 return Err(WritePacketError::InvalidMessage(anyhow!(
-                    "late packet for {}/{} has receivedTimestampNs {} before segment cutoff {}",
+                    "late packet for {}/{} has packetTimestampNs {} before segment cutoff {}",
                     meta.instrument,
                     partition.channel_dir,
-                    received_timestamp_ns,
+                    packet_ns,
                     cutoff_ns
                 )));
             }
@@ -278,6 +270,7 @@ impl EnvelopeArchiveWriters {
         self.check_sequence(&partition, meta);
 
         let row = AvroValue::Record(vec![
+            ("packetTimestampNs".to_owned(), AvroValue::Long(packet_ns)),
             (
                 "receivedTimestampNs".to_owned(),
                 AvroValue::Long(received_timestamp_ns),
@@ -343,23 +336,23 @@ impl EnvelopeArchiveWriters {
                 dataset_dir,
                 market_dir: partition.channel_dir.clone(),
                 metadata,
-                recording_start_ns: received_timestamp_ns,
+                recording_start_ns: received_timestamp_ns.min(packet_ns),
                 segment_duration: self.segment_duration,
                 label: "EnvelopeArchiver",
             });
             StreamWriter {
                 canonical_instrument,
                 writer,
-                last_row_ts_ns: received_timestamp_ns,
+                last_row_ts_ns: packet_ns,
                 last_wall_ns: wall_now_ns,
             }
         });
 
         stream
             .writer
-            .append(received_timestamp_ns, row)
+            .append(packet_ns, row)
             .map_err(WritePacketError::ArchiveIo)?;
-        stream.last_row_ts_ns = stream.last_row_ts_ns.max(received_timestamp_ns);
+        stream.last_row_ts_ns = stream.last_row_ts_ns.max(packet_ns);
         stream.last_wall_ns = wall_now_ns;
         Ok(())
     }
@@ -376,7 +369,7 @@ impl EnvelopeArchiveWriters {
         let mut first_error = None;
         for stream in self.streams.values_mut() {
             let estimated_now = stream.estimated_now_ns(wall_now_ns);
-            if let Err(error) = stream.writer.close_at(estimated_now)
+            if let Err(error) = stream.writer.close_at(estimated_now.max(stream.last_row_ts_ns.saturating_add(1)))
                 && first_error.is_none()
             {
                 first_error = Some(error);

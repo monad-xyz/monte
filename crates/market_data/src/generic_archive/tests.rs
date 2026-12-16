@@ -140,7 +140,8 @@ fn sanitize_path_component_blocks_traversal_and_lowercases() {
     assert!(sanitize_path_component(".writer.lock", "exchange").is_err());
     assert!(sanitize_path_component(".hidden", "channel").is_err());
     assert!(sanitize_path_component("../foo", "exchange").is_err());
-    assert_eq!(sanitize_channel_component("v1.0").unwrap(), "v1_0");
+    assert!(sanitize_channel_component("v1.0").is_err());
+    assert_eq!(sanitize_channel_component("_bbo_").unwrap(), "_bbo_");
     assert_eq!(sanitize_channel_component("bbo-v1").unwrap(), "bbo-v1");
     assert!(sanitize_channel_component(".").is_err());
     assert!(sanitize_channel_component("...").is_err());
@@ -416,7 +417,7 @@ fn write_packet_classifies_invalid_messages_and_guards_finalized_windows() {
         ));
         assert_eq!(writers.sequence_gaps_detected(), 0);
         // Mixed-timestamp NATS envelope returns Err rather than panicking.
-        let mixed_payload = serde_json::json!({
+        let mut mixed_payload = serde_json::json!({
             "schema_version": 1,
             "feed_id": "EXT_MODEL.MONUSDC.default",
             "exchange": "EXT_MODEL",
@@ -442,6 +443,15 @@ fn write_packet_classifies_invalid_messages_and_guards_finalized_windows() {
         )
         .unwrap_err();
         assert!(format!("{mixed_err:#}").contains("mixes update timestamps"));
+        mixed_payload["updates"][1]["update"] = serde_json::json!(
+            monte_engine::MarketDataUpdate::scalar_update(
+                ScalarUpdate::new(next_ts, "EXT_MODEL.OTHER", "beta", Some(2.0))
+            )
+        );
+        let error = crate::live_consume::parse_unscaled_market_data_envelope(
+            mixed_payload.to_string().as_bytes(),
+        ).unwrap_err();
+        assert!(format!("{error:#}").contains("another instrument"));
         writers.close_all((next_ts + 2_000) as i64).unwrap();
     });
     let _ = fs::remove_dir_all(&root);
@@ -571,7 +581,22 @@ fn replay_preserves_distinct_update_timestamps_and_filters_without_truncating() 
                 (START + 3_000) as i64,
             )
             .unwrap();
-        writers.close_all((END + 10_000) as i64).unwrap();
+        // A delayed envelope received in the next segment still belongs to
+        // the first segment according to its embedded timestamp.
+        let delayed_ts = START + 59_000_000_000;
+        let received = START + 61_000_000_000;
+        let delayed = MarketDataPacket::scalar_update(ScalarUpdate::new(
+            delayed_ts, instrument.as_str(), "alpha", Some(3.0),
+        ));
+        writers.write_packet(&make_meta(2, received), &delayed, received as i64).unwrap();
+        writers.close_all((received + 2_000_000_000) as i64).unwrap();
+        let replay = GenericHistoricalSource.load_packets(
+            &root, &instrument, None, delayed_ts, START + 60_000_000_000, false, None,
+            #[cfg(feature = "profiling")]
+            None,
+        ).unwrap();
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].timestamp(), delayed_ts);
 
         let packets = GenericHistoricalSource
             .load_packets(
