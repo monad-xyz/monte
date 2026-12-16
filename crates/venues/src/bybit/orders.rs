@@ -957,6 +957,11 @@ impl BybitOrders {
         let Some(order) = self.orders.get_mut(internal_order_id) else {
             return;
         };
+        // The private report already settled the order. Missing executions
+        // delay its terminal event, but a late cancel error cannot undo it.
+        if order.pending_terminal.is_some() {
+            return;
+        }
         if !sent_before_ack && order.covered_by_cancel_all && is_order_not_found_code(code) {
             // The private cancellation report can trail the targeted retry.
             return;

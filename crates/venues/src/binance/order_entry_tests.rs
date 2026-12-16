@@ -2873,3 +2873,54 @@ fn graceful_shutdown_sweeps_open_orders_even_when_none_tracked() {
     );
 }
 
+#[test]
+fn spot_cancel_all_waits_for_partial_fill_despite_late_individual_rejection() {
+    let mut orders = spot_orders_machine();
+    let instrument = "BINANCE.BTCUSDT";
+    let mut client_ids = Vec::new();
+    for (id, order_id) in [("a", 500), ("b", 501)] {
+        let request = submit(id, instrument, Side::Buy, 80_000.0, 0.010, false);
+        let place = orders
+            .prepare_submit(&request, 1000, 1_700_000_000_000)
+            .unwrap();
+        let place: Value = serde_json::from_str(&place.payload).unwrap();
+        client_ids.push(place["params"]["newClientOrderId"].clone());
+        let ack = json!({"id": place["id"], "status": 200, "result": {"orderId": order_id}});
+        orders.on_ws_reply(&ack, 2000).unwrap();
+    }
+    let one = orders
+        .prepare_cancel(&cancel("a", instrument, Side::Buy), 3000, 1_700_000_000_002)
+        .unwrap();
+    let one: Value = serde_json::from_str(&one.payload).unwrap();
+    let super::orders::CancelAllAction::Ws(batch) =
+        orders.prepare_cancel_all(&[cancel("b", instrument, Side::Buy)], 1_700_000_000_003)
+    else {
+        panic!("expected Spot WebSocket cancel-all");
+    };
+    let batch: Value = serde_json::from_str(&batch.payload).unwrap();
+    let confirmed = json!({
+        "id": batch["id"], "status": 200, "result": [
+            {"origClientOrderId": client_ids[0], "executedQty": "0.003"},
+            {"origClientOrderId": client_ids[1], "executedQty": "0"}
+        ]
+    });
+    assert_eq!(
+        summary(&orders.on_ws_reply(&confirmed, 4000).unwrap()),
+        ["CancelAccepted b"]
+    );
+    let late = json!({
+        "id": one["id"], "status": 400, "error": {"code": -2011, "msg": "Unknown order"}
+    });
+    assert!(orders.on_ws_reply(&late, 5000).unwrap().is_empty());
+    let trade = json!({
+        "e": "executionReport", "s": "BTCUSDT", "c": client_ids[0], "i": 500,
+        "x": "TRADE", "X": "PARTIALLY_FILLED", "l": "0.003", "L": "80000.0",
+        "z": "0.003", "n": "0", "N": "USDT", "m": true, "t": 101, "T": 1_700_000_000_010u64
+    });
+    let events = orders.on_spot_stream_event(&trade, 6000).unwrap();
+    assert_eq!(
+        summary(&events),
+        ["Filled a 0.003 left_book=false", "CancelAccepted a"]
+    );
+    assert!(!orders.has_open_orders());
+}

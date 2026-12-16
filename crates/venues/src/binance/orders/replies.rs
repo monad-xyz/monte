@@ -107,7 +107,9 @@ impl BinanceOrders {
             let Some(order) = self.orders.get(internal_order_id) else {
                 return Vec::new();
             };
-            if order.terminal {
+            // Cancel-all or the stream may have confirmed closure before
+            // this reply. Keep the pending outcome until the last fill.
+            if order.terminal || order.ending.is_some() {
                 return Vec::new();
             }
             order.client_order_id.clone()
@@ -447,6 +449,7 @@ impl BinanceOrders {
         for id in internal_order_ids {
             if let Some(order) = self.orders.get_mut(id)
                 && !order.terminal
+                && order.ending.is_none()
             {
                 order.cancel = CancelState::None;
                 events.push(VenueEvent::local(OrderEvent::CancelRejected {
@@ -487,6 +490,7 @@ impl BinanceOrders {
                 for id in internal_order_ids {
                     if let Some(order) = self.orders.get_mut(id)
                         && !order.terminal
+                        && order.ending.is_none()
                     {
                         order.cancel = CancelState::None;
                         events.push(VenueEvent::local(OrderEvent::CancelRejected {

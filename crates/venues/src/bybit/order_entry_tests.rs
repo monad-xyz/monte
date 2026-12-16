@@ -1857,3 +1857,75 @@ fn ambiguous_trade_ws_error_triggers_recovery_and_live_rejected_order_is_fatal()
         .expect("non-USDT/USDC spot pair must start up cleanly");
     drop(venue);
 }
+
+#[test]
+fn cancel_all_waits_for_partial_execution_despite_late_retry_error() {
+    use super::orders::TradeReplyOutcome;
+
+    // The terminal report can itself be the first acknowledgment, or it
+    // can arrive after New caused a targeted retry to go out.
+    for new_first in [false, true] {
+        let mut orders = linear_orders();
+        let instrument = "BYBIT.BTCUSDTP";
+        let request = submit_req(
+            instrument,
+            "a",
+            Side::Buy,
+            80_000.0,
+            0.010,
+            TimeInForce::Gtc,
+            true,
+        );
+        assert!(orders.queue_submit(request, 10).is_empty());
+        orders.next_outbound_frame(1_795_000_000_000).unwrap();
+        let (_, link, _) = orders.open_order_link_ids().pop().unwrap();
+        orders.prepare_cancel_all(&[cancel_req(instrument, "a", Side::Buy)], 11);
+        orders.confirm_cancel_all();
+
+        let mut events = Vec::new();
+        let update = |status: &str, filled: &str| {
+            json!({
+                "symbol": "BTCUSDT", "orderLinkId": link, "orderId": "oid",
+                "orderStatus": status, "cumExecQty": filled
+            })
+        };
+        let retry = if new_first {
+            orders
+                .apply_order_update(&update("New", "0"), 12, &mut events)
+                .unwrap();
+            Some(orders.next_outbound_frame(1_795_000_000_001).unwrap())
+        } else {
+            None
+        };
+        orders
+            .apply_order_update(&update("Cancelled", "0.003"), 13, &mut events)
+            .unwrap();
+        assert!(orders.next_outbound_frame(1_795_000_000_002).is_none());
+        if let Some(retry) = retry {
+            let frame: Value = serde_json::from_str(&retry.text).unwrap();
+            let reply = json!({
+                "reqId": frame["reqId"], "op": "order.cancel",
+                "retCode": 10006, "retMsg": "rate limit"
+            });
+            assert!(matches!(orders.on_trade_message(&reply, 14).unwrap(),
+                TradeReplyOutcome::Events(rejected) if rejected.is_empty()));
+        }
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0].event, OrderEvent::Accepted { .. }));
+        let execution = json!({
+            "symbol": "BTCUSDT", "orderLinkId": link, "orderId": "oid", "execId": "one",
+            "execQty": "0.003", "execPrice": "80000.0", "side": "Buy"
+        });
+        orders.apply_execution(&execution, 15, &mut events).unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(matches!(
+            events[1].event,
+            OrderEvent::Filled {
+                left_book: false,
+                ..
+            }
+        ));
+        assert!(matches!(events[2].event, OrderEvent::CancelAccepted { .. }));
+        assert!(!orders.has_open_orders());
+    }
+}

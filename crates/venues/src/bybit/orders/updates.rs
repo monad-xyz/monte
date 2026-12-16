@@ -335,6 +335,11 @@ impl BybitOrders {
         let Some(order) = self.orders.get_mut(internal_order_id) else {
             return;
         };
+        // This report may also be the first acknowledgment, which queues
+        // an early cancel retry. Nothing is left to cancel.
+        order.retry_cancel_on_ack = false;
+        self.queued_cancels
+            .retain(|cancel| &cancel.internal_order_id != internal_order_id);
         order.pending_terminal = Some(PendingTerminal {
             kind,
             cum_exec_qty,
