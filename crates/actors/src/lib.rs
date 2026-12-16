@@ -1430,6 +1430,33 @@ mod tests {
             sell_intents.is_empty(),
             "must not emit a no-op ModifyLimit at the same price and quantity: {sell_intents:?}"
         );
+
+        // Even while submits are muted on that side, a no-op same-quote
+        // boundary tick must not cancel the resting quote.
+        context.side_submits_muted = [false, true];
+        let muted_sell_intents: Vec<_> = quoter
+            .on_signal_update(&context)
+            .into_iter()
+            .filter(|intent| {
+                matches!(
+                    intent,
+                    OrderIntent::ModifyLimit {
+                        side: Side::Sell,
+                        ..
+                    } | OrderIntent::Cancel {
+                        side: Side::Sell,
+                        ..
+                    } | OrderIntent::SubmitLimit {
+                        side: Side::Sell,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert!(
+            muted_sell_intents.is_empty(),
+            "muted Quoter in Modify mode must not cancel on a no-op same-quote tick: {muted_sell_intents:?}"
+        );
     }
 
     #[test]

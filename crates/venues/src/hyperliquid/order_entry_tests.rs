@@ -600,6 +600,51 @@ fn batches_are_chunked_to_max_batch_size() {
         .collect();
     assert_eq!(cancel_sizes, vec![MAX_BATCH_SIZE, MAX_BATCH_SIZE, 5]);
     assert!(!orders.has_queued());
+
+    // 5. Spillover past `MAX_POSTS_IN_FLIGHT`: fill in_flight to
+    // `MAX_POSTS_IN_FLIGHT - 1`, then queue `total` places (3 chunks). Only 1
+    // chunk flushes immediately; the remaining 2 chunks stay queued until an
+    // in-flight slot frees up.
+    let mut spillover = self::orders();
+    let mut filler_posts = Vec::new();
+    for i in 0..(MAX_POSTS_IN_FLIGHT - 1) {
+        spillover
+            .submit(&submit(&format!("f-{i}"), Side::Buy, 60_000.0, 0.001), NOW)
+            .unwrap();
+        let flushed = posts(&mut spillover);
+        assert_eq!(flushed.len(), 1);
+        filler_posts.push(flushed.into_iter().next().unwrap());
+    }
+    for i in 0..total {
+        spillover
+            .submit(&submit(&format!("s-{i}"), Side::Buy, 60_000.0, 0.001), NOW)
+            .unwrap();
+    }
+    let first_chunk = posts(&mut spillover);
+    assert_eq!(first_chunk.len(), 1);
+    assert_eq!(
+        action(&first_chunk[0])["orders"].as_array().unwrap().len(),
+        MAX_BATCH_SIZE
+    );
+    assert!(
+        spillover.has_queued(),
+        "remaining chunks must stay queued while in_flight is full"
+    );
+
+    // Free two in-flight slots and confirm the remaining [50, 5] chunks flush.
+    for post in filler_posts.iter().take(2) {
+        events(
+            &mut spillover,
+            reply(post, json!([{"resting": {"oid": 9_000}}])),
+        );
+    }
+    let remaining_chunks = posts(&mut spillover);
+    let remaining_sizes: Vec<usize> = remaining_chunks
+        .iter()
+        .map(|p| action(p)["orders"].as_array().unwrap().len())
+        .collect();
+    assert_eq!(remaining_sizes, vec![MAX_BATCH_SIZE, 5]);
+    assert!(!spillover.has_queued());
 }
 
 /// What a replace cannot do is refused before anything is sent, and a refusal
@@ -2311,6 +2356,89 @@ fn a_position_the_fills_do_not_explain_stops_the_venue() {
             .submit(submit("o4", Side::Buy, 60_000.0, 0.001))
             .is_err()
     );
+}
+
+/// Two pipelined replaces queued back-to-back in the worker channel flush the
+/// first modify before applying the second, so the second does not locally
+/// reject its own unsent parent while in-flight capacity is available.
+#[test]
+fn back_to_back_pipelined_replaces_flush_parent_before_child() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, _o1) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(5));
+
+    venue.replace(replace("o1", "o2", 60_001.0)).unwrap();
+    venue.replace(replace("o2", "o3", 60_002.0)).unwrap();
+
+    let m1 = socket.expect("batchModify");
+    let m2 = socket.expect("batchModify");
+    assert_eq!(action(&m1)["modifies"].as_array().unwrap().len(), 1);
+    assert_eq!(action(&m2)["modifies"].as_array().unwrap().len(), 1);
+    let m1_new_cloid = action(&m1)["modifies"][0]["order"]["c"].as_str().unwrap();
+    let m2_old_cloid = action(&m2)["modifies"][0]["oid"].as_str().unwrap();
+    assert_eq!(
+        m1_new_cloid, m2_old_cloid,
+        "second batchModify must chain off the first modify's cloid"
+    );
+}
+
+/// A REST cancel sweep with more than `MAX_BATCH_SIZE` resting orders still
+/// sends subsequent chunks even when an earlier chunk reports an error.
+#[test]
+fn rest_cancel_oids_attempts_remaining_chunks_after_chunk_error() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, o1) = trading_with_a_partial_fill(&socket, &api, Duration::from_millis(300));
+    let status = update(o1, 77, "canceled", "0.003", "0.002")["data"][0].clone();
+    api.reply("orderStatus", json!({"status": "order", "order": status}));
+    api.reply(
+        "clearinghouseState",
+        json!({"assetPositions": [{"type": "oneWay", "position": {"coin": "BTC", "szi": "0.02"}}]}),
+    );
+    let total = MAX_BATCH_SIZE + 5;
+    let open: Vec<Value> = (1..=total as u64)
+        .map(|oid| {
+            json!({
+                "coin": "BTC",
+                "side": "B",
+                "limitPx": "60000.0",
+                "sz": "0.001",
+                "oid": oid,
+                "timestamp": 1,
+                "origSz": "0.001"
+            })
+        })
+        .collect();
+    api.reply("openOrders", Value::Array(open));
+    api.replies(
+        "exchange:cancel",
+        vec![
+            json!({
+                "status": "ok",
+                "response": {
+                    "type": "cancel",
+                    "data": {"statuses": [{"error": "temporary venue error"}]}
+                }
+            }),
+            json!({
+                "status": "ok",
+                "response": {
+                    "type": "cancel",
+                    "data": {"statuses": ["success"]}
+                }
+            }),
+        ],
+    );
+    socket.close();
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("position is 0.02"), "{error}");
+    let chunk1 = api.expect_action("cancel");
+    let chunk2 = api.expect_action("cancel");
+    assert_eq!(
+        chunk1["action"]["cancels"].as_array().unwrap().len(),
+        MAX_BATCH_SIZE
+    );
+    assert_eq!(chunk2["action"]["cancels"].as_array().unwrap().len(), 5);
 }
 
 /// A fill the strategy did not place stops the venue, which cancels its

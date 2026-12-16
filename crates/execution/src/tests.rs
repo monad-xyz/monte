@@ -664,6 +664,41 @@ fn doomed_pipelined_modify_descendant_is_reported_as_pending_cancel() {
         preferred.internal_order_id, f,
         "Quoter must see live F, not doomed D"
     );
+
+    // A single-side Cancel must skip doomed D (nonce 4) and cancel live F (nonce 6).
+    let cancel_requests = manager
+        .apply_intents(
+            [OrderIntent::Cancel {
+                actor_id: ActorId::from("Quoter:q1"),
+                instrument: InstrumentId::from(instrument),
+                side: Side::Buy,
+            }],
+            128,
+        )
+        .unwrap();
+    assert_eq!(cancel_requests.len(), 1);
+    assert_eq!(
+        cancel_requests[0].internal_order_id(),
+        &f,
+        "cancel_one must cancel live F rather than doomed D"
+    );
+
+    // Cancel-all must also omit doomed D.
+    let cancel_all_requests = manager
+        .apply_intents(
+            [OrderIntent::CancelAllForActor {
+                actor_id: ActorId::from("Quoter:q1"),
+                instrument: InstrumentId::from(instrument),
+            }],
+            129,
+        )
+        .unwrap();
+    assert!(
+        cancel_all_requests
+            .iter()
+            .all(|req| req.internal_order_id() != &d),
+        "cancel_all must not emit a cancel for doomed D: {cancel_all_requests:?}"
+    );
 }
 
 /// Pipelined modify chains stop once `MAX_PIPELINED_MODIFY_DEPTH` unanswered

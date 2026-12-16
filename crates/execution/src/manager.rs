@@ -133,10 +133,7 @@ impl OrderManager {
         // back its parent while this descendant is still in flight) is doomed
         // to fail; report it as `PendingCancel` so Actors do not mistake it for
         // the active quote over a newer live chain.
-        if order.status == OrderStatus::PendingSubmit
-            && order.parent_internal_order_id.is_some()
-            && !self.chain_reaches_the_book(order)
-        {
+        if self.is_doomed_modify(order) {
             resting.status = ActorOrderStatus::PendingCancel;
         }
         resting
@@ -895,8 +892,15 @@ impl OrderManager {
         None
     }
 
+    fn is_doomed_modify(&self, order: &LiveOrder) -> bool {
+        order.status == OrderStatus::PendingSubmit
+            && order.parent_internal_order_id.is_some()
+            && !self.chain_reaches_the_book(order)
+    }
+
     fn is_cancelable(&self, order: &LiveOrder) -> bool {
-        order.is_cancelable_with(self.cancel_identifier_for(&order.instrument))
+        !self.is_doomed_modify(order)
+            && order.is_cancelable_with(self.cancel_identifier_for(&order.instrument))
     }
 
     fn resting_order_ids(

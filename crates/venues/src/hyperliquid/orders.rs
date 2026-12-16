@@ -203,8 +203,8 @@ pub(crate) enum CancelAction {
     Queued,
     /// A cancel already requested for the order decides the outcome.
     Deferred,
-    /// The order (and any unsent ancestors in a queued modify chain) had not
-    /// been sent yet, so they were removed locally without hitting the wire.
+    /// The order had not been sent yet, so it was removed locally without
+    /// hitting the wire.
     CancelledLocally(Vec<InternalOrderId>),
     /// Nothing will be sent: the reason for a cancel rejection.
     Refused(RejectReason),
@@ -393,45 +393,51 @@ impl HyperliquidOrders {
     }
 
     /// Remove an unsent order (from `queued_places` or `queued_modifies`)
-    /// locally. If it was the child of a queued modify, its parent still needs
-    /// to be cancelled: locally too if unsent, or via `queued_cancels` if
-    /// already sent and not yet ending.
-    fn cancel_unsent(&mut self, mut target: Cloid) -> Vec<InternalOrderId> {
+    /// locally. If it was the child of a queued modify, its already-sent
+    /// parent still needs to be cancelled via `queued_cancels` if not yet
+    /// ending.
+    fn cancel_unsent(&mut self, target: Cloid) -> Vec<InternalOrderId> {
         let mut cancelled = Vec::new();
-        loop {
-            if let Some(pos) = self.queued_places.iter().position(|&c| c == target) {
-                self.queued_places.remove(pos);
-                cancelled.push(self.remove(target).internal_order_id);
-                return cancelled;
-            }
-            // An order not yet sent waits in one of the two queues; anywhere
-            // else, nothing would ever answer its cancel.
-            let modify = self
-                .queued_modifies
-                .iter()
-                .position(|&(_, child)| child == target);
-            debug_assert!(modify.is_some(), "an unsent order is in no queue");
-            let Some(pos) = modify else {
-                return cancelled;
-            };
-            let (parent, _) = self.queued_modifies.remove(pos);
+        if let Some(pos) = self.queued_places.iter().position(|&c| c == target) {
+            self.queued_places.remove(pos);
             cancelled.push(self.remove(target).internal_order_id);
-            let Some(parent_order) = self.orders.get_mut(&parent) else {
-                return cancelled;
-            };
-            if !parent_order.placement_sent {
-                target = parent;
-                continue;
-            }
-            if parent_order.ending.is_none() {
-                parent_order.cancel = CancelState::Queued;
-                self.queued_cancels.push(parent);
-            }
             return cancelled;
         }
+        // An order not yet sent waits in one of the two queues; anywhere
+        // else, nothing would ever answer its cancel.
+        let modify = self
+            .queued_modifies
+            .iter()
+            .position(|&(_, child)| child == target);
+        debug_assert!(modify.is_some(), "an unsent order is in no queue");
+        let Some(pos) = modify else {
+            return cancelled;
+        };
+        let (parent, _) = self.queued_modifies.remove(pos);
+        cancelled.push(self.remove(target).internal_order_id);
+        let Some(parent_order) = self.orders.get_mut(&parent) else {
+            return cancelled;
+        };
+        debug_assert!(
+            parent_order.placement_sent,
+            "queued modify parent must already have been sent"
+        );
+        if parent_order.ending.is_none() {
+            parent_order.cancel = CancelState::Queued;
+            self.queued_cancels.push(parent);
+        }
+        cancelled
     }
 
-    /// Whether a flush has anything to send.
+    /// Whether `internal_order_id` is tracked and its placement or modify has
+    /// not yet been sent over the wire.
+    pub(crate) fn has_unsent_order(&self, internal_order_id: &InternalOrderId) -> bool {
+        self.cloids
+            .get(internal_order_id)
+            .and_then(|cloid| self.orders.get(cloid))
+            .is_some_and(|order| !order.placement_sent)
+    }
+
     /// Whether a request for `internal_order_id` still waits to be posted:
     /// its placement, a modify carrying it, or a cancel of it.
     pub(crate) fn is_queued(&self, internal_order_id: &InternalOrderId) -> bool {
