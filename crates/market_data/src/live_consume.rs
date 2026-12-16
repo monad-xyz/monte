@@ -644,7 +644,21 @@ pub fn parse_market_data_envelope(payload: &[u8]) -> Result<Option<ParsedEnvelop
 pub(crate) fn parse_unscaled_market_data_envelope(
     payload: &[u8],
 ) -> Result<Option<ParsedEnvelope>> {
-    parse_venue_envelope(payload)
+    let envelope = parse_venue_envelope(payload)?;
+    if let Some(ParsedEnvelope { meta, packet: Some(packet) }) = &envelope {
+        validate_archive_instrument(packet.updates(), &meta.instrument)?;
+    }
+    Ok(envelope)
+}
+
+// A native publisher may use a venue symbol as its envelope instrument.
+// External partitions, however, are keyed by the canonical instrument.
+fn validate_archive_instrument(updates: &[MarketDataUpdate], instrument: &InstrumentId) -> Result<()> {
+    ensure!(
+        updates.iter().all(|u| u.instrument() == instrument),
+        "market data envelope for {instrument} contains updates for another instrument"
+    );
+    Ok(())
 }
 
 /// The instrument an envelope is for, read from its header alone, or `None`
@@ -774,7 +788,9 @@ pub(crate) fn decode_wire_updates(
                 .context("invalid canonical wire updates JSON")?,
         }
     };
-    decode_wire_update_list(updates, instrument, timestamp_ns, None, None)
+    let decoded = decode_wire_update_list(updates, instrument, timestamp_ns, None, None)?;
+    validate_archive_instrument(&decoded, instrument)?;
+    Ok(decoded)
 }
 
 fn decode_wire_update_list(
@@ -895,10 +911,6 @@ fn decode_wire_update_list(
         instrument.clone(),
         timestamp_ns,
         seq_gated.then_some((envelope_source_sequence, venue_ts_ns)),
-    );
-    ensure!(
-        parsed_updates.iter().all(|u| u.instrument() == instrument),
-        "market data envelope for {instrument} contains updates for another instrument"
     );
     Ok(parsed_updates)
 }
