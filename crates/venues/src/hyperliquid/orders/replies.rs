@@ -409,6 +409,9 @@ impl HyperliquidOrders {
             return;
         }
         order.cancel_early = false;
+        if let Some(group) = self.groups.get_mut(&order.wire_cloid) {
+            group.cancelling = false;
+        }
         order.cancel = CancelState::None;
         events.push(VenueEvent::local(OrderEvent::CancelRejected {
             timestamp: now,

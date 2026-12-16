@@ -12,9 +12,8 @@
 //! updates, and fills into order events. Nothing paces requests here: one over
 //! the venue's limits comes back as a rejection like any other.
 //!
-//! A replace is one `batchModify` entry that names the old order by cloid and
-//! gives the new order its own cloid: the venue cancels the one and rests the
-//! other, the order manager's parent and child (see [`super::orders`]).
+//! Each `batchModify` entry keeps the original cloid. Its reply gives
+//! the oid used to route subsequent fills and updates (see [`super::orders`]).
 //!
 //! Hyperliquid drops connections without notice, so a lost or silent one is
 //! recovered: the worker reconnects, cancels every order, and settles them

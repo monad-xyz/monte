@@ -6,7 +6,7 @@
 //!
 //! 1. Reconnect, subscribe, and cancel every open order by cloid. After that
 //!    no order of ours can fill or change.
-//! 2. Settle each open order from `orderStatus` (by cloid), and count the
+//! 2. Settle each open order from `orderStatus` or `historicalOrders`, and count the
 //!    fills it missed from `userFillsByTime`, read back to the oldest open
 //!    order's submission. Fills already counted are skipped by trade ID. An
 //!    order ends once the venue shows it ended and its fills add up to what
@@ -27,7 +27,7 @@
 use super::{
     DEAD_MAN_SWITCH_TIMEOUT, HANDSHAKE_TIMEOUT, Session, VENUE, expect_post_reply, open_session,
 };
-use crate::hyperliquid::orders::{CancelAction, cloid_text};
+use crate::hyperliquid::orders::CancelAction;
 use crate::live_session::{
     Interrupt, SessionEnd, Socket, fatal, position_confirmed, read_frame, retry_until, send_text,
 };
@@ -150,9 +150,24 @@ impl Session {
             .oldest_open_ms()
             .map(|ms| ms.saturating_sub(FILL_LOOKBACK_MS));
         while self.orders.has_open_orders() {
-            for cloid in self.orders.open_orders() {
+            let (queries, history) = self.orders.status_queries();
+            if history {
+                let request = json!({"type":"historicalOrders","user":self.rest.account});
+                match self.rest.info(request).await {
+                    Ok(reply) => {
+                        let events = self
+                            .orders
+                            .settle_history(&reply, now_timestamp_ns())
+                            .map_err(Interrupt::Failed)?;
+                        self.emit_venue_times();
+                        self.output.emit_all(events);
+                    }
+                    Err(error) => eprintln!("Hyperliquid order history read failed: {error}"),
+                }
+            }
+            for oid in queries {
                 let request = json!({
-                    "type": "orderStatus", "user": self.rest.account, "oid": cloid_text(cloid),
+                    "type": "orderStatus", "user": self.rest.account, "oid": oid,
                 });
                 match self.rest.info(request).await {
                     Ok(reply) => match self.orders.settle(&reply, now_timestamp_ns()) {

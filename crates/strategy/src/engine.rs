@@ -1841,6 +1841,10 @@ fn actor_order_event_kind(event: &OrderEvent) -> ActorOrderEventKind {
             reason: reason.to_string(),
         },
         OrderEvent::CancelAccepted { .. } => ActorOrderEventKind::CancelAccepted,
+        OrderEvent::CancelRejected {
+            reason: monte_execution::RejectReason::ModifyOvertaken,
+            ..
+        } => ActorOrderEventKind::ModifyOvertaken,
         OrderEvent::CancelRejected { reason, .. } => ActorOrderEventKind::CancelRejected {
             reason: reason.to_string(),
         },

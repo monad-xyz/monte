@@ -209,7 +209,7 @@ requote stacks another order.
 | KURU2 | Post-only Quoter only: one `replaceBySlotPacked` transaction that cancels the parent and rests the new order in its slot. If the parent already left the book, its cancel is answered as already filled (it waits in `PendingFill` for its fill) and the new order still rests. If the new order would cross, the parent is still cancelled and nothing rests. Not post-only: rejected at startup, since the cancel and submit would go out as separate transactions. |
 | Crystal | One `replaceOrder` transaction. The new order keeps the parent's cloid and takes it over when the replace executes: fills before then are the parent's, fills after are the new order's. |
 | Binance | Spot: `order.cancelReplace` (`STOP_ON_FAILURE`); USD-M perps: `order.modify` (same order ID and cloid). On both, a post-only replacement that would cross cancels the parent and rests nothing. See [Binance Order Entry](../venues/order-entry/binance.md#orders). |
-| Hyperliquid | One `batchModify` by cloid; the new order takes its own cloid and a new `oid`. A post-only new order that would cross is refused after the old order is cancelled. See [Hyperliquid Live](../venues/order-entry/hyperliquid.md#orders). |
+| Hyperliquid | One `batchModify` keeps the cloid and gets a new `oid`. A post-only new order that would cross is refused after the old order is cancelled. See [Hyperliquid Live](../venues/order-entry/hyperliquid.md#orders). |
 | OKX | One in-place `batch-amend-orders` (`cxlOnFail: false`), keeping the same `ordId` and `clOrdId`. A refused amend leaves the parent resting. See [OKX Order Entry](../venues/order-entry/okx.md#orders). |
 | Kuru, HelloTrade, Lighter, Kraken, Bybit, Coinbase | No native modify: rejected by strategy validation, live and in simulation. |
 | Shadow | Local cancel and submit acknowledgements. |
@@ -231,31 +231,23 @@ again whether to keep or reprice it.
 
 ### Pipelined modifies
 
-On a venue whose capability table entry pipelines modifies (Hyperliquid), the
-new order of an unanswered modify can be modified again: the venue applies a
-modify to whichever order holds the named client order ID when it arrives, so
-the chain resolves to the last modify sent. The modified pending order goes to
-`PendingSubmitAndCancel`; its own ack moves it to `PendingCancel`, and the next
-modify's answer ends it.
+On Hyperliquid, a Quoter can send another modify before its previous
+modify is acknowledged. A fresh submit still needs an acknowledgment.
+The order manager limits the pipeline to eight unanswered modifies.
 
-- Pipelining needs a venue that takes modifies and names orders by client
-  order ID (`client_order_ids`).
-- Only a modify's own new order is pipelined. A fresh submit still waits for
-  its ack before it can be modified.
-- A chain is extended only while it still leads to an order on the book:
-  walking up through unanswered modifies, the first answered order must be
-  resting. Once it has filled, been rejected, or otherwise left the book,
-  every modify in the chain will fail (`replaced order already left the
-  book`), so none is chained on them. The Actor's modify does nothing until
-  the rejects arrive, then the side is empty and it submits afresh. Without
-  this, an Actor requoting on every update in a fast market kept a doomed
-  chain growing until the submit reject policy stopped the strategy.
-- Hyperliquid can apply modifies sent together out of order. Each order has
-  its own cloid, so a modify that overtakes the one it names is refused and
-  rolls back rather than leaving an older price resting. The simulator applies
-  them in the order sent.
-- A cancel of the last order in a chain of pending modifies cancels the whole
-  chain in the simulator: none of them reaches the book.
+Each modify uses the original client order ID (`cloid`) for both the target
+and the new order. The venue can apply the requests in any order. For
+example, if prices B, C and D are requested and the venue applies C, D,
+then B, the resting price is B.
+
+Each request still has a distinct internal order ID. The adapter matches
+post replies to requests and uses the venue order ID (`oid`) to route fills
+and terminal updates. When an earlier request survives, the order manager
+returns that order to `Resting` and the Quoter reevaluates the latest signal
+immediately. The quote can fill at the older price before the correction.
+
+The simulator applies modifies in send order. A cancel of the last pending
+order cancels the whole chain in simulation.
 
 ## What Actors See
 

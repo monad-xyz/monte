@@ -1,6 +1,5 @@
-//! Modifies: a replace as one `batchModify` entry that names the old order by
-//! cloid and gives the new order its own, and the reading of its reply. See
-//! the module docs of [`super`] for how the venue applies one.
+//! Pipelined modifies share a wire cloid. Each reply still belongs to
+//! one local order, even if its modify ran before an earlier request.
 
 use super::replies::StatusView;
 use super::{
@@ -12,9 +11,21 @@ use crate::worker::{Stamp, VenueEvent};
 use monte_core::{OrderType, TimeInForce, Timestamp};
 use monte_execution::{ExecutionError, OrderEvent, RejectReason, ReplaceOrderRequest};
 
+#[derive(Default)]
+pub(super) struct ModifyGroup {
+    /// Local keys still awaiting a reply, a terminal update or a final fill.
+    pub(super) members: Vec<Cloid>,
+    /// Updates that arrived before the post reply bound the venue oid.
+    pub(super) waiting: Vec<serde_json::Value>,
+    /// An explicit cancel applies to whichever version survives.
+    pub(super) cancelling: bool,
+    /// Recently ended oids that can reappear in historicalOrders.
+    pub(super) retired: std::collections::VecDeque<u64>,
+}
+
 impl HyperliquidOrders {
     /// Queue a modify that cancels `request.cancel`'s order and rests
-    /// `request.submit` under its own cloid, or say why it cannot be sent.
+    /// `request.submit` under the same cloid, or say why it cannot be sent.
     ///
     /// The parent's placement or modify must already have been posted
     /// (`placement_sent`): chaining onto an unsent order still sitting in
@@ -52,9 +63,25 @@ impl HyperliquidOrders {
                 "a Hyperliquid modify rests a limit order".to_owned(),
             ));
         }
+        let wire = old.wire_cloid;
         let child = self.open_order(&request.submit, now)?;
-        // The modify is the old order's cancel: its update ends it as such.
-        self.orders.get_mut(&parent).expect("checked above").cancel = CancelState::Sent;
+        let group = self.groups.entry(wire).or_insert_with(|| ModifyGroup {
+            members: vec![parent],
+            ..Default::default()
+        });
+        let predecessors = group
+            .members
+            .iter()
+            .copied()
+            .filter(|key| *key == wire || self.orders[key].accepted)
+            .collect();
+        group.members.push(child);
+        let new = self.orders.get_mut(&child).unwrap();
+        new.wire_cloid = wire;
+        new.predecessors = predecessors;
+        let old = self.orders.get_mut(&parent).unwrap();
+        old.cancel = CancelState::Sent;
+        old.replacing = true;
         self.queued_modifies.push((parent, child));
         Ok(())
     }
@@ -76,9 +103,9 @@ impl HyperliquidOrders {
             let chunk: Vec<(Cloid, Cloid)> = modifies.drain(..take).collect();
             let entries = chunk
                 .iter()
-                .map(|(parent, child)| {
+                .map(|(_, child)| {
                     Wire::Map(vec![
-                        ("oid", Wire::Str(cloid_text(*parent))),
+                        ("oid", Wire::Str(cloid_text(self.orders[child].wire_cloid))),
                         ("order", self.order_wire(*child)),
                     ])
                 })
@@ -122,36 +149,43 @@ impl HyperliquidOrders {
         now: Timestamp,
         events: &mut Vec<VenueEvent>,
     ) -> Result<(), ExecutionError> {
+        let Some(new) = self.orders.get_mut(&child) else {
+            return Ok(());
+        };
+        let wire = new.wire_cloid;
+        let predecessors = std::mem::take(&mut new.predecessors);
         let StatusView::Error(reason) = status else {
-            if let Some(order) = self.orders.get_mut(&parent) {
-                order.cancel_early = false;
+            // A successful modify necessarily displaced any order that
+            // was already acknowledged before it went out.
+            for key in predecessors {
+                if let Some(order) = self.orders.get_mut(&key) {
+                    order.replacing = false;
+                }
             }
             return self.on_place_status(child, status, now, events);
         };
-        if let Some(placement) = reason.strip_prefix(MODIFY_PLACEMENT_FAILED) {
-            if let Some(order) = self.orders.get_mut(&parent) {
-                order.cancel_early = false;
+        let placement = reason.strip_prefix(MODIFY_PLACEMENT_FAILED);
+        let gone = reason.contains(MODIFY_TARGET_GONE);
+        // Only the initial placement creates the wire cloid. An unanswered
+        // modify cannot explain a missing target on an established quote.
+        let early = parent == wire
+            && self
+                .orders
+                .get(&parent)
+                .is_some_and(|o| o.placing || o.cancel_early);
+        if placement.is_some() || (gone && !early) {
+            // No order remains under the wire cloid. Its terminal update
+            // can still be in transit.
+            for key in &self.groups[&wire].members {
+                self.orders.get_mut(key).unwrap().replacing = false;
             }
+        } else if self.groups[&wire].members.len() == 2 {
+            self.restore(parent, RejectReason::BatchRolledBack, now, events);
+        }
+        if let Some(placement) = placement {
             return self.reject(child, placement, Stamp::Local(now), events);
         }
-        let parent_early = self
-            .orders
-            .get(&parent)
-            .is_some_and(|order| order.ending.is_none() && (order.placing || order.cancel_early));
-        if reason.contains(MODIFY_TARGET_GONE) && !parent_early {
-            return self.reject_with(child, RejectReason::ReplacedOrderGone, now, events);
-        }
-        if let Some(order) = self.orders.get_mut(&parent) {
-            order.cancel_early = false;
-            order.cancel = CancelState::None;
-            events.push(VenueEvent::local(OrderEvent::CancelRejected {
-                timestamp: now,
-                internal_order_id: order.internal_order_id.clone(),
-                reason: RejectReason::BatchRolledBack,
-                transaction_hash: None,
-            }));
-        }
-        if reason.contains(MODIFY_TARGET_GONE) {
+        if gone {
             self.reject_with(child, RejectReason::ReplacedOrderGone, now, events)
         } else {
             self.reject(child, &reason, Stamp::Local(now), events)
@@ -176,6 +210,59 @@ impl HyperliquidOrders {
             reason,
             transaction_hash: None,
         }));
+        Ok(())
+    }
+
+    fn restore(
+        &mut self,
+        key: Cloid,
+        reason: RejectReason,
+        now: Timestamp,
+        events: &mut Vec<VenueEvent>,
+    ) {
+        let Some(order) = self.orders.get_mut(&key) else {
+            return;
+        };
+        if !order.replacing || order.ending.is_some() {
+            return;
+        }
+        order.replacing = false;
+        order.cancel_early = false;
+        if self.groups[&order.wire_cloid].cancelling {
+            order.cancel = CancelState::Queued;
+            self.queued_cancels.push(key);
+            return;
+        }
+        order.cancel = CancelState::None;
+        events.push(VenueEvent::local(OrderEvent::CancelRejected {
+            timestamp: now,
+            internal_order_id: order.internal_order_id.clone(),
+            reason,
+            transaction_hash: None,
+        }));
+    }
+
+    /// A later request may leave the book first. Only restore a pending
+    /// cancel when every other incarnation has ended or been refused.
+    pub(super) fn reconcile_modifies(
+        &mut self,
+        now: Timestamp,
+        events: &mut Vec<VenueEvent>,
+    ) -> Result<(), ExecutionError> {
+        while let Some(wire) = self.changed_groups.pop_first() {
+            let Some(group) = self.groups.get_mut(&wire) else {
+                continue;
+            };
+            for update in std::mem::take(&mut group.waiting) {
+                self.on_order_update(&update, now, events)?;
+            }
+            if let Some(group) = self.groups.get(&wire)
+                && let [key] = group.members.as_slice()
+                && self.orders[key].accepted
+            {
+                self.restore(*key, RejectReason::ModifyOvertaken, now, events);
+            }
+        }
         Ok(())
     }
 }

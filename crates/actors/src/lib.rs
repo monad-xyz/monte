@@ -210,6 +210,8 @@ pub enum OrderIntent {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ActorOrderEventKind {
+    /// An earlier modify executed last and its quote is resting again.
+    ModifyOvertaken,
     Accepted,
     Rejected {
         reason: String,

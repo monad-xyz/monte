@@ -5634,6 +5634,62 @@ fn a_modify_quoter_pipelines_reprices_only_where_the_venue_allows_it() {
                     .all(|parent| first_children.contains(parent)),
                 "{instrument}: a pipelined modify names the new order of the last one"
             );
+
+            // The second request lands first. The earlier price survives.
+            // Requote immediately, even without a third market update.
+            let OrderRequest::Replace(latest) = &second.order_requests[0] else {
+                panic!("expected pipelined modify");
+            };
+            let earlier = &latest.cancel.internal_order_id;
+            let original = first
+                .order_requests
+                .iter()
+                .find_map(|req| match req {
+                    OrderRequest::Replace(r) if &r.submit.internal_order_id == earlier => {
+                        Some(r.cancel.internal_order_id.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let mut updates = vec![OrderEvent::CancelAccepted {
+                timestamp: 9,
+                internal_order_id: original,
+                transaction_hash: None,
+            }];
+            for (i, id) in [&latest.submit.internal_order_id, earlier]
+                .into_iter()
+                .enumerate()
+            {
+                updates.push(OrderEvent::Accepted {
+                    timestamp: 10 + i as u64,
+                    internal_order_id: id.clone(),
+                    venue_order_id: VenueOrderId::from(format!("modify-{i}")),
+                    transaction_hash: None,
+                });
+            }
+            updates.push(OrderEvent::Expired {
+                timestamp: 12,
+                internal_order_id: latest.submit.internal_order_id.clone(),
+                transaction_hash: None,
+            });
+            runner.on_order_events(updates).unwrap();
+            let cycle = runner
+                .on_order_event(OrderEvent::CancelRejected {
+                    timestamp: 13,
+                    internal_order_id: earlier.clone(),
+                    reason: RejectReason::ModifyOvertaken,
+                    transaction_hash: None,
+                })
+                .unwrap();
+            assert!(
+                cycle.order_requests.iter().any(|request| matches!(
+                    request, OrderRequest::Replace(r) if &r.cancel.internal_order_id == earlier
+                        && r.submit.price == latest.submit.price
+                        && r.submit.quantity == latest.submit.quantity
+                )),
+                "missing corrective modify: {:?}",
+                cycle.order_requests
+            );
         } else {
             assert!(
                 second.order_requests.is_empty(),

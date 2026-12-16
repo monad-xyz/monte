@@ -636,7 +636,12 @@ impl StrategyRuntime {
                 if !owned.is_empty() {
                     intents = slot.actor.on_order_events(ctx, &owned);
                 }
+                // A delayed modify left an older quote resting. Recheck it
+                // against the current signal even if no new tick arrives.
                 let reevaluate = evaluate_all
+                    || owned
+                        .iter()
+                        .any(|event| event.event == ActorOrderEventKind::ModifyOvertaken)
                     || (allows_only_cancels
                         && owned.iter().any(|event| {
                             matches!(event.event, ActorOrderEventKind::CancelRejected { .. })

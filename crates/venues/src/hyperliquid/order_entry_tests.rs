@@ -192,14 +192,14 @@ fn a_replace_is_one_modify_that_cancels_the_old_order_and_rests_the_new() {
         &json!({"type": "batchModify", "modifies": [{
             "oid": cloid_text(cloid(1)),
             "order": {"a": 0, "b": true, "p": "60001", "s": "0.003", "r": false,
-                      "t": {"limit": {"tif": "Alo"}}, "c": cloid_text(cloid(2))},
+                      "t": {"limit": {"tif": "Alo"}}, "c": cloid_text(cloid(1))},
         }]})
     );
     let accepted = events(
         &mut orders,
         reply(
             &posts[0],
-            json!([{"resting": {"oid": 78, "cloid": cloid_text(cloid(2))}}]),
+            json!([{"resting": {"oid": 78, "cloid": cloid_text(cloid(1))}}]),
         ),
     );
     assert!(
@@ -376,73 +376,228 @@ fn a_modify_of_an_order_the_venue_does_not_hold_rolls_back_only_while_placing() 
     );
 }
 
-/// The new order of an already-sent unanswered modify can be modified at once.
-/// Applied in order, the chain ends at the last; a modify that overtakes the
-/// one it names is refused and rolls back, leaving that order to arrive and
-/// rest.
 #[test]
-fn a_modify_can_name_the_new_order_of_an_unanswered_modify() {
-    for overtaken in [false, true] {
-        let mut orders = orders();
-        resting(&mut orders, "o1", 0.003, 77);
-        orders.replace(&replace("o1", "o2", 60_001.0), NOW).unwrap();
-        let first = posts(&mut orders).remove(0);
-        orders.replace(&replace("o2", "o3", 60_002.0), NOW).unwrap();
-        let second = posts(&mut orders).remove(0);
-        assert_eq!(action(&second)["modifies"][0]["oid"], cloid_text(cloid(2)));
-        let resting_as =
-            |oid: u64, n: u64| json!([{"resting": {"oid": oid, "cloid": cloid_text(cloid(n))}}]);
-        let accepted = |events: Vec<OrderEvent>| {
-            events
-                .iter()
-                .filter_map(|event| match event {
-                    OrderEvent::Accepted {
-                        internal_order_id, ..
-                    } => Some(internal_order_id.to_string()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        if overtaken {
-            assert_eq!(
-                events(
-                    &mut orders,
-                    modify_error(&second, "Cannot modify canceled or filled order")
-                ),
-                vec![
-                    rolled_back("o2"),
-                    rejected("o3", RejectReason::ReplacedOrderGone)
-                ]
-            );
-            assert_eq!(
-                accepted(events(&mut orders, reply(&first, resting_as(78, 2)))),
-                ["o2"]
-            );
-        } else {
-            assert_eq!(
-                accepted(events(&mut orders, reply(&first, resting_as(78, 2)))),
-                ["o2"]
-            );
-            assert_eq!(
-                accepted(events(&mut orders, reply(&second, resting_as(79, 3)))),
-                ["o3"]
-            );
-            assert_eq!(
-                events(
-                    &mut orders,
-                    update(cloid(2), 78, "canceled", "0.003", "0.003")
-                ),
-                vec![cancel_accepted("o2")]
-            );
-        }
-        assert_eq!(
-            events(
-                &mut orders,
-                update(cloid(1), 77, "canceled", "0.003", "0.003")
-            ),
-            vec![cancel_accepted("o1")]
+fn a_rejected_middle_modify_does_not_roll_back_the_shared_quote() {
+    let mut orders = orders();
+    let sent = three_modifies(&mut orders);
+    let rejected = events(&mut orders, modify_error(&sent[1], "rate limited"));
+    assert!(
+        matches!(rejected.as_slice(),[OrderEvent::Rejected {internal_order_id,..}] if internal_order_id.as_str()=="c")
+    );
+    for (i, oid) in [(2, 79), (0, 78)] {
+        events(
+            &mut orders,
+            reply(&sent[i], json!([{"resting":{"oid":oid}}])),
         );
     }
+    for oid in [77, 78] {
+        events(
+            &mut orders,
+            update(cloid(1), oid, "canceled", "0.003", "0.003"),
+        );
+    }
+    assert_eq!(orders.open_orders().len(), 1);
+    orders.replace(&replace("d", "e", 60_004.0), NOW).unwrap();
+}
+
+fn three_modifies(orders: &mut HyperliquidOrders) -> Vec<Value> {
+    resting(orders, "a", 0.003, 77);
+    [("a", "b"), ("b", "c"), ("c", "d")]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (old, new))| {
+            orders
+                .replace(&replace(old, new, 60_001.0 + i as f64), NOW)
+                .unwrap();
+            let post = posts(orders).remove(0);
+            let entry = &action(&post)["modifies"][0];
+            assert_eq!(entry["oid"], cloid_text(cloid(1)));
+            assert_eq!(entry["order"]["c"], entry["oid"]);
+            post
+        })
+        .collect()
+}
+
+#[test]
+fn pipelined_modifies_find_the_survivor_in_every_execution_and_reply_order() {
+    let permutations = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    for execution in permutations {
+        for replies in permutations {
+            let mut orders = orders();
+            let sent = three_modifies(&mut orders);
+            let mut oids = [0; 3];
+            for (index, request) in execution.into_iter().enumerate() {
+                oids[request] = 78 + index as u64;
+            }
+            let mut seen = vec![];
+            // Terminal updates can precede the replies that identify them.
+            for oid in [79, 77, 78] {
+                let msg = update(cloid(1), oid, "canceled", "0.003", "0.003");
+                seen.extend(orders.on_text(&msg.to_string(), NOW).unwrap());
+            }
+            for request in replies {
+                let msg = reply(&sent[request], json!([{"resting":{"oid":oids[request]}}]));
+                seen.extend(orders.on_text(&msg.to_string(), NOW).unwrap());
+            }
+            let winner = ["b", "c", "d"][execution[2]];
+            let restored: Vec<_> = seen
+                .iter()
+                .filter_map(|e| match &e.event {
+                    OrderEvent::CancelRejected {
+                        internal_order_id,
+                        reason: RejectReason::ModifyOvertaken,
+                        ..
+                    } => Some(internal_order_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(restored, if winner == "d" { vec![] } else { vec![winner] });
+            assert_eq!(orders.open_orders().len(), 1);
+            orders
+                .replace(&replace(winner, "e", 60_004.0), NOW)
+                .unwrap();
+            assert_eq!(
+                action(&posts(&mut orders)[0])["modifies"][0]["oid"],
+                cloid_text(cloid(1))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_full_fill_never_restores_a_superseded_order_with_a_delayed_cancel() {
+    let mut orders = orders();
+    let sent = three_modifies(&mut orders);
+    for (i, oid) in [(0, 78), (1, 79), (2, 80)] {
+        events(
+            &mut orders,
+            reply(&sent[i], json!([{"resting":{"oid":oid}}])),
+        );
+    }
+    for oid in [77, 79] {
+        events(
+            &mut orders,
+            update(cloid(1), oid, "canceled", "0.003", "0.003"),
+        );
+    }
+    let result = events(
+        &mut orders,
+        fills(vec![fill_json(80, 1, "B", "0.003", false)]),
+    );
+    assert!(matches!(result.as_slice(), [OrderEvent::Filled { .. }]));
+    assert_eq!(
+        events(
+            &mut orders,
+            update(cloid(1), 78, "canceled", "0.003", "0.003")
+        ),
+        vec![cancel_accepted("b")]
+    );
+    assert!(!orders.has_open_orders());
+}
+
+#[test]
+fn recovery_deduplicates_shared_cloids_and_identifies_unanswered_modifies() {
+    let mut orders = orders();
+    let sent = three_modifies(&mut orders);
+    events(
+        &mut orders,
+        reply(&sent[1], json!([{"resting":{"oid":78}}])),
+    );
+    orders.lose_connection(NOW);
+    let cancels = orders.cancel_all_posts(NOW).unwrap();
+    let post: Value = serde_json::from_str(&cancels[0].1).unwrap();
+    assert_eq!(
+        action(&post)["cancels"],
+        json!([{"asset":0,"cloid":cloid_text(cloid(1))}])
+    );
+    assert_eq!(orders.status_queries(), (vec![json!(77), json!(78)], true));
+
+    let mut history = vec![];
+    for (oid, price) in [(80, "60001.0"), (79, "60003")] {
+        let mut row = update(cloid(1), oid, "canceled", "0.003", "0.003")["data"][0].clone();
+        row["order"]["limitPx"] = json!(price);
+        history.push(row);
+    }
+    let recovered = orders.settle_history(&json!(history), NOW).unwrap();
+    let accepted: Vec<_> = recovered
+        .iter()
+        .filter_map(|event| match &event.event {
+            OrderEvent::Accepted {
+                internal_order_id,
+                venue_order_id,
+                ..
+            } => Some((internal_order_id.to_string(), venue_order_id.to_string())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        accepted,
+        [
+            ("b".to_owned(), "80".to_owned()),
+            ("d".to_owned(), "79".to_owned())
+        ]
+    );
+    assert_eq!(orders.status_queries(), (vec![json!(77), json!(78)], false));
+    for oid in [77, 78] {
+        let row = update(cloid(1), oid, "canceled", "0.003", "0.003");
+        orders
+            .settle(&json!({"status":"order","order":row["data"][0]}), NOW)
+            .unwrap();
+    }
+    assert!(!orders.has_open_orders());
+}
+
+#[test]
+fn late_fill_and_explicit_cancel_follow_their_own_oids() {
+    let mut orders = orders();
+    let sent = three_modifies(&mut orders);
+    assert_eq!(orders.cancel(&cancel("d", Side::Buy)), CancelAction::Queued);
+    assert_eq!(
+        action(&posts(&mut orders)[0])["cancels"][0]["cloid"],
+        cloid_text(cloid(1))
+    );
+    assert!(
+        events(
+            &mut orders,
+            fills(vec![fill_json(78, 1, "B", "0.001", false)])
+        )
+        .is_empty()
+    );
+    let mut seen = vec![];
+    for (i, oid) in [(2, 79), (0, 80), (1, 78)] {
+        seen.extend(events(
+            &mut orders,
+            reply(&sent[i], json!([{"resting":{"oid":oid}}])),
+        ));
+    }
+    for oid in [79, 77, 78, 80] {
+        seen.extend(events(
+            &mut orders,
+            update(
+                cloid(1),
+                oid,
+                "canceled",
+                "0.003",
+                if oid == 78 { "0.002" } else { "0.003" },
+            ),
+        ));
+    }
+    assert!(seen.iter().any(
+        |e| matches!(e,OrderEvent::Filled{internal_order_id,..} if internal_order_id.as_str()=="c")
+    ));
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, OrderEvent::CancelRejected { .. }))
+    );
+    assert!(!orders.has_open_orders());
 }
 
 /// While `in_flight` is full, a queued modify sits in `queued_modifies` with
@@ -632,10 +787,10 @@ fn batches_are_chunked_to_max_batch_size() {
     );
 
     // Free two in-flight slots and confirm the remaining [50, 5] chunks flush.
-    for post in filler_posts.iter().take(2) {
+    for (i, post) in filler_posts.iter().take(2).enumerate() {
         events(
             &mut spillover,
-            reply(post, json!([{"resting": {"oid": 9_000}}])),
+            reply(post, json!([{"resting": {"oid": 9_000 + i}}])),
         );
     }
     let remaining_chunks = posts(&mut spillover);
@@ -2101,7 +2256,7 @@ fn the_live_venue_starts_trades_and_replaces() {
     let modify = socket.expect("batchModify");
     assert_eq!(action(&modify)["modifies"][0]["oid"], first_cloid);
     assert_eq!(action(&modify)["modifies"][0]["order"]["p"], "60001");
-    assert_ne!(action(&modify)["modifies"][0]["order"]["c"], first_cloid);
+    assert_eq!(action(&modify)["modifies"][0]["order"]["c"], first_cloid);
 }
 
 #[test]
@@ -2683,7 +2838,7 @@ fn hyperliquid_testnet_takes_our_signed_orders_and_cancels() {
 }
 
 /// The live testnet takes our modifies: a replace cancels the old order and
-/// rests the new one under its own cloid, and a replace of a new order whose
+/// rests the new one under the same cloid, and a replace of a new order whose
 /// modify is unanswered still lands on it. Needs a funded testnet account's
 /// key in `HYPERLIQUID_TESTNET_KEY`. Run with
 /// `cargo test -p monte-venues -- --ignored hyperliquid_testnet_takes_our_modifies`.
@@ -2734,19 +2889,25 @@ fn hyperliquid_testnet_takes_our_modifies() {
         has(events, "accepted", "m2") && has(events, "canceled", "m1")
     });
 
-    // Pipelined: m3's modify names m2, then m4's names m3 before any answer.
+    // Both modifies must be accepted, whichever runs first.
     venue.replace(replace("m2", "m3", 20_002.0)).unwrap();
     venue.replace(replace("m3", "m4", 20_003.0)).unwrap();
+    let restored = |events: &[OrderEvent]| {
+        events.iter().any(|event| {
+            matches!(
+                event, OrderEvent::CancelRejected {
+                    internal_order_id, reason: RejectReason::ModifyOvertaken, ..
+                } if internal_order_id.as_str() == "m3"
+            )
+        })
+    };
     let pipelined = wait_for(&mut venue, |events| {
         has(events, "canceled", "m2")
-            && (has(events, "accepted", "m4") && has(events, "canceled", "m3")
-                || has(events, "rejected", "m4") && has(events, "accepted", "m3"))
+            && has(events, "accepted", "m3")
+            && has(events, "accepted", "m4")
+            && (has(events, "canceled", "m3") || restored(events))
     });
-    let last = if has(&pipelined, "accepted", "m4") {
-        "m4"
-    } else {
-        "m3"
-    };
+    let last = if restored(&pipelined) { "m3" } else { "m4" };
     venue.cancel(cancel(last, Side::Buy)).unwrap();
     wait_for(&mut venue, |events| has(events, "canceled", last));
 }

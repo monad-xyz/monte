@@ -858,7 +858,7 @@ fn record_order_event_diagnostics(
             diagnostics.rejects = diagnostics.rejects.saturating_add(1);
         }
         Some(OrderEvent::CancelRejected { reason, .. })
-            if *reason != RejectReason::BatchRolledBack =>
+            if !matches!(reason, RejectReason::BatchRolledBack | RejectReason::ModifyOvertaken) =>
         {
             diagnostics.cancel_rejects = diagnostics.cancel_rejects.saturating_add(1);
         }
@@ -4625,15 +4625,17 @@ mod tests {
     }
 
     #[test]
-    fn batch_rollbacks_do_not_count_or_reset_standalone_cancel_failures() {
+    fn modify_reconciliation_and_rollbacks_do_not_count_as_cancel_failures() {
         let mut policy = CancelRejectPolicy::default();
         policy.record_applied_order_event(&cancel_rejected("old"));
-        for _ in 0..6 {
-            let mut event = cancel_rejected("old");
-            if let OrderEvent::CancelRejected { reason, .. } = &mut event {
-                *reason = RejectReason::BatchRolledBack;
+        for outcome in [RejectReason::BatchRolledBack, RejectReason::ModifyOvertaken] {
+            for _ in 0..6 {
+                let mut event = cancel_rejected("old");
+                if let OrderEvent::CancelRejected { reason, .. } = &mut event {
+                    *reason = outcome.clone();
+                }
+                policy.record_applied_order_event(&event);
             }
-            policy.record_applied_order_event(&event);
         }
         assert!(policy.take_shutdown_reason().is_none());
         assert!(policy.stop_reason().is_none());
