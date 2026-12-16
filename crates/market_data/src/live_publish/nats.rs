@@ -260,11 +260,48 @@ impl Connection {
 /// Report a closed connection as an error rather than a `SIGPIPE`.
 #[cfg(target_os = "linux")]
 const SEND_NO_SIGNAL: libc::c_int = libc::MSG_NOSIGNAL;
+
+/// Configure `socket` for non-blocking `send_nonblocking` writes without
+/// `SIGPIPE` on platforms where `send(2)` ignores `MSG_DONTWAIT`.
+#[cfg(target_os = "linux")]
+fn configure_nonblocking_writer(_socket: &TcpStream) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Configure `socket` for non-blocking `send_nonblocking` writes without
+/// `SIGPIPE` on platforms where `send(2)` ignores `MSG_DONTWAIT`.
 #[cfg(not(target_os = "linux"))]
-const SEND_NO_SIGNAL: libc::c_int = 0;
+fn configure_nonblocking_writer(socket: &TcpStream) -> std::io::Result<()> {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        let yes: libc::c_int = 1;
+        // SAFETY: `socket` owns a valid open fd and `yes` is an initialized `c_int`.
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&raw const yes).cast(),
+                std::mem::size_of_val(&yes) as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    socket.set_nonblocking(true)
+}
 
 /// Send what the socket takes of `bytes` without blocking, leaving the
-/// socket itself blocking for the connection thread's reads.
+/// socket itself blocking for the connection thread's reads on Linux.
+#[cfg(target_os = "linux")]
 fn send_nonblocking(socket: &TcpStream, bytes: &[u8]) -> std::io::Result<usize> {
     let mut sent = 0;
     while sent < bytes.len() {
@@ -288,6 +325,29 @@ fn send_nonblocking(socket: &TcpStream, bytes: &[u8]) -> std::io::Result<usize> 
             ErrorKind::WouldBlock => break,
             ErrorKind::Interrupted => {}
             _ => return Err(error),
+        }
+    }
+    Ok(sent)
+}
+
+/// Send what the non-blocking socket takes of `bytes` without blocking.
+#[cfg(not(target_os = "linux"))]
+fn send_nonblocking(mut socket: &TcpStream, bytes: &[u8]) -> std::io::Result<usize> {
+    let mut sent = 0;
+    while sent < bytes.len() {
+        match socket.write(&bytes[sent..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "failed to write to NATS socket",
+                ));
+            }
+            Ok(written) => sent += written,
+            Err(error) => match error.kind() {
+                ErrorKind::WouldBlock => break,
+                ErrorKind::Interrupted => {}
+                _ => return Err(error),
+            },
         }
     }
     Ok(sent)
@@ -454,6 +514,7 @@ fn connect_nats(
     // connection thread backs off and logs why. Once per connection.
     nats_auth::await_connect_accepted(&mut reader, &mut writer).map_err(std::io::Error::other)?;
     reader.get_ref().set_read_timeout(None)?;
+    configure_nonblocking_writer(&writer)?;
     Ok((reader, writer))
 }
 

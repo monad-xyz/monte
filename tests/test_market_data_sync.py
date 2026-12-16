@@ -576,7 +576,7 @@ class MarketDataSyncTests(unittest.TestCase):
 
     def test_database_upload_plan_verifies_local_sha256_by_default(self) -> None:
         with TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             rel_good = "coinbase/events/MON-USD/2026/06/20/100_200.avro"
             rel_wrong_hash = "coinbase/events/MON-USD/2026/06/20/200_300.avro"
             good = self._write_file(root / rel_good, b"closed")
@@ -875,7 +875,7 @@ class MarketDataSyncTests(unittest.TestCase):
 
     def test_fetch_partition_plan_uses_local_manifest_and_missing_segments(self) -> None:
         with TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             market_data_root = root / "market_data"
             catalog_root = root / "catalog"
             relative = "coinbase/events/MON-USD/2026/06/20/100_200.avro"
@@ -1020,7 +1020,7 @@ class MarketDataSyncTests(unittest.TestCase):
 
     def test_execute_fetch_plan_verifies_checksum(self) -> None:
         with TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             market_data_root = root / "market_data"
             catalog_root = root / "catalog"
             relative = "coinbase/events/MON-USD/2026/06/20/100_200.avro"
@@ -1075,7 +1075,7 @@ class MarketDataSyncTests(unittest.TestCase):
 
     def test_execute_fetch_plan_fetches_a_days_segments_in_one_rclone_copy(self) -> None:
         with TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             market_data_root = root / "market_data"
             catalog_root = root / "catalog"
             relatives = [

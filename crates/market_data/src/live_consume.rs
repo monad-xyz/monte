@@ -629,7 +629,7 @@ pub(crate) fn answer_server(
     use std::io::{Error, ErrorKind};
     while has_pending(reader)? {
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
+        if read_line_waiting(reader, &mut line, ANSWER_SERVER_READ_TIMEOUT)? == 0 {
             return Err(Error::new(
                 ErrorKind::UnexpectedEof,
                 "NATS server closed the connection",
@@ -651,6 +651,47 @@ pub(crate) fn answer_server(
         }
     }
     Ok(())
+}
+
+const ANSWER_SERVER_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn read_line_waiting(
+    reader: &mut BufReader<TcpStream>,
+    line: &mut String,
+    timeout: Duration,
+) -> std::io::Result<usize> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match reader.read_line(line) {
+            Ok(read) => return Ok(read),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out waiting for NATS server line",
+                    ));
+                }
+                let timeout_ms =
+                    remaining.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+                let mut fds = [libc::pollfd {
+                    fd: reader.get_ref().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                }];
+                // SAFETY: `fds` points to one live `pollfd` covering `reader`'s open fd.
+                let rc = unsafe { libc::poll(fds.as_mut_ptr(), 1, timeout_ms) };
+                if rc < 0 {
+                    let poll_err = std::io::Error::last_os_error();
+                    if poll_err.kind() != std::io::ErrorKind::Interrupted {
+                        return Err(poll_err);
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// [`answer_server`] for a long-lived publisher: a [`PermissionsViolation`]
@@ -1359,6 +1400,24 @@ mod answer_server_tests {
         settle();
         let error = answer_server(&mut reader, &mut writer).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn answer_server_handles_split_line_on_nonblocking_socket() {
+        let (mut reader, mut writer, mut server) = connected();
+        reader.get_ref().set_nonblocking(true).unwrap();
+        server.write_all(b"PI").unwrap();
+        settle();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            server.write_all(b"NG\r\n").unwrap();
+            server
+        });
+        answer_server(&mut reader, &mut writer).unwrap();
+        let mut server = sender.join().unwrap();
+        let mut reply = [0_u8; 6];
+        server.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"PONG\r\n");
     }
 
     #[cfg(target_os = "linux")]
