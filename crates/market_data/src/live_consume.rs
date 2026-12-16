@@ -608,7 +608,9 @@ fn has_pending(reader: &BufReader<TcpStream>) -> std::io::Result<bool> {
 }
 
 /// Answer everything the server has sent on a connection that only
-/// publishes, without blocking: a `PONG` for each `PING`.
+/// publishes, sending a `PONG` for each `PING`. Never wait for a line to
+/// start. A partial line can wait for the socket read timeout or, on a
+/// nonblocking publisher, up to `ANSWER_SERVER_READ_TIMEOUT`.
 ///
 /// The server pings every client, about once an hour even one that is
 /// publishing constantly, and closes one that leaves two pings unanswered as
@@ -628,13 +630,7 @@ pub(crate) fn answer_server(
 ) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     while has_pending(reader)? {
-        let mut line = String::new();
-        if read_line_waiting(reader, &mut line, ANSWER_SERVER_READ_TIMEOUT)? == 0 {
-            return Err(Error::new(
-                ErrorKind::UnexpectedEof,
-                "NATS server closed the connection",
-            ));
-        }
+        let line = read_line_waiting(reader, ANSWER_SERVER_READ_TIMEOUT)?;
         let line = line.trim_end_matches(['\r', '\n']);
         if line == "PING" {
             writer.write_all(b"PONG\r\n")?;
@@ -657,15 +653,30 @@ const ANSWER_SERVER_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn read_line_waiting(
     reader: &mut BufReader<TcpStream>,
-    line: &mut String,
     timeout: Duration,
-) -> std::io::Result<usize> {
+) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind};
     let deadline = Instant::now() + timeout;
+    // A nonblocking read can stop inside a UTF-8 character. Decode only
+    // after collecting the entire line so no partial character is lost.
+    let mut line = Vec::new();
     loop {
-        match reader.read_line(line) {
-            Ok(read) => return Ok(read),
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+        match reader.read_until(b'\n', &mut line) {
+            Ok(_) if !line.ends_with(b"\n") => {
+                return Err(Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "NATS server closed the connection",
+                ));
+            }
+            Ok(_) => {
+                return String::from_utf8(line).map_err(|e| Error::new(ErrorKind::InvalidData, e));
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                // Unix also reports an expired blocking read timeout as
+                // WouldBlock. Respect the timeout set by the client.
+                if reader.get_ref().read_timeout()?.is_some() {
+                    return Err(error);
+                }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     return Err(std::io::Error::new(
@@ -1402,22 +1413,68 @@ mod answer_server_tests {
         assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
-    #[test]
-    fn answer_server_handles_split_line_on_nonblocking_socket() {
-        let (mut reader, mut writer, mut server) = connected();
+    fn with_split_line(
+        prefix: &[u8],
+        suffix: &[u8],
+        check: impl FnOnce(&mut BufReader<TcpStream>),
+    ) {
+        let (mut reader, _, mut server) = connected();
+        server.write_all(prefix).unwrap();
+        reader.fill_buf().unwrap();
         reader.get_ref().set_nonblocking(true).unwrap();
-        server.write_all(b"PI").unwrap();
-        settle();
-        let sender = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            server.write_all(b"NG\r\n").unwrap();
-            server
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                server.write_all(suffix).unwrap();
+            });
+            check(&mut reader);
         });
-        answer_server(&mut reader, &mut writer).unwrap();
-        let mut server = sender.join().unwrap();
-        let mut reply = [0_u8; 6];
-        server.read_exact(&mut reply).unwrap();
-        assert_eq!(&reply, b"PONG\r\n");
+    }
+
+    #[test]
+    fn answer_server_handles_split_ping_on_nonblocking_socket() {
+        with_split_line(b"PI", b"NG\r\n", |reader| {
+            let mut replies = Vec::new();
+            answer_server(reader, &mut replies).unwrap();
+            assert_eq!(replies, b"PONG\r\n");
+        });
+    }
+
+    #[test]
+    fn nonblocking_line_preserves_split_utf8() {
+        with_split_line(
+            b"INFO {\"server_name\":\"caf\xc3",
+            b"\xa9\"}\r\n",
+            |reader| {
+                let line = read_line_waiting(reader, ANSWER_SERVER_READ_TIMEOUT).unwrap();
+                assert_eq!(line, "INFO {\"server_name\":\"café\"}\r\n");
+            },
+        );
+    }
+
+    #[test]
+    fn stalled_nonblocking_line_times_out() {
+        let (mut reader, _, mut server) = connected();
+        server.write_all(b"PI").unwrap();
+        reader.fill_buf().unwrap();
+        reader.get_ref().set_nonblocking(true).unwrap();
+        let error = read_line_waiting(&mut reader, Duration::from_millis(20)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn blocking_read_timeout_is_not_retried() {
+        let (mut reader, _, mut server) = connected();
+        server.write_all(b"PI").unwrap();
+        reader.fill_buf().unwrap();
+        reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let start = Instant::now();
+        let error = answer_server(&mut reader, &mut Vec::new()).unwrap_err();
+        assert!(is_timeout_error(&error));
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[cfg(target_os = "linux")]

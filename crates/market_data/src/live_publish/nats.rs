@@ -277,7 +277,6 @@ fn configure_nonblocking_writer(socket: &TcpStream) -> std::io::Result<()> {
         target_os = "ios",
         target_os = "freebsd",
         target_os = "netbsd",
-        target_os = "openbsd",
         target_os = "dragonfly"
     ))]
     {
