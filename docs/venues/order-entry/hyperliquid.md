@@ -105,6 +105,20 @@ During recovery the worker retries cancels by venue order ID for resting
 orders on the coin. Trading resumes only after terminal outcomes and fills
 agree, the position matches and a fresh read shows no orders resting on the coin.
 
+Order settlement and position confirmation each have a 30-second retry
+budget. Each phase reads immediately and then waits 1, 2, 4 and up to 8
+seconds between passes, shortening the final wait at the deadline. Fill
+history starts five seconds before the oldest unresolved order. A failed
+read or an untracked venue order ID restores the original recovery window.
+The worker must resolve a failed fill read even if net inventory matches.
+Closing the last tracked order keeps the worker listening for queued updates
+through the rest of the wait.
+When recovering orders, the worker keeps checking for resting orders at
+one-second intervals during both phases, even if the first position read fails. A new open order during
+position verification interrupts the wait and triggers recovery again.
+The worker pings the socket during recovery waits without refreshing
+`scheduleCancel`. A persistent rate limit or position mismatch still stops recovery.
+
 A new process runs the startup checks automatically. It has no record of the
 previous process's unresolved client order IDs. The checks cover orders visible
 at the exchange and the current position. An earlier request could still

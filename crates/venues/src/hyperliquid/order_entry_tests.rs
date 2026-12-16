@@ -2574,7 +2574,10 @@ impl MockSocket {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let message = self.received.recv_timeout(left).ok()?;
-            if action(&message)["type"] == kind || message["subscription"]["type"] == kind {
+            if action(&message)["type"] == kind
+                || message["subscription"]["type"] == kind
+                || message["method"] == kind
+            {
                 return Some(message);
             }
         }
@@ -2662,6 +2665,7 @@ struct MockApi {
     url: String,
     replies: Arc<Mutex<HashMap<String, VecDeque<Value>>>>,
     route_counts: Arc<Mutex<HashMap<String, usize>>>,
+    fill_starts: Arc<Mutex<Vec<u64>>>,
     held_route: Arc<(Mutex<Option<String>>, std::sync::Condvar)>,
     actions: std_mpsc::Receiver<Value>,
 }
@@ -2675,6 +2679,8 @@ impl MockApi {
         let shared = replies.clone();
         let route_counts = Arc::new(Mutex::new(HashMap::new()));
         let shared_counts = route_counts.clone();
+        let fill_starts = Arc::new(Mutex::new(Vec::new()));
+        let shared_starts = fill_starts.clone();
         let held_route = Arc::new((Mutex::new(None::<String>), std::sync::Condvar::new()));
         let shared_held = held_route.clone();
         let (actions_tx, actions) = std_mpsc::channel();
@@ -2708,7 +2714,17 @@ impl MockApi {
                 } else {
                     body["type"].as_str().unwrap_or_default().to_owned()
                 };
-                *shared_counts.lock().unwrap().entry(route.clone()).or_insert(0) += 1;
+                if route == "userFillsByTime" {
+                    shared_starts
+                        .lock()
+                        .unwrap()
+                        .push(body["startTime"].as_u64().unwrap());
+                }
+                *shared_counts
+                    .lock()
+                    .unwrap()
+                    .entry(route.clone())
+                    .or_insert(0) += 1;
                 {
                     let (lock, cvar) = &*shared_held;
                     let mut held = lock.lock().unwrap();
@@ -2729,6 +2745,9 @@ impl MockApi {
                         })
                 };
                 let (status, body) = match reply {
+                    Some(body) if body == "mock-429" => {
+                        ("429 Too Many Requests", "null".to_owned())
+                    }
                     Some(body) => ("200 OK", body.to_string()),
                     None => ("404 Not Found", format!("\"no reply for {route}\"")),
                 };
@@ -2743,6 +2762,7 @@ impl MockApi {
             url,
             replies,
             route_counts,
+            fill_starts,
             held_route,
             actions,
         };
@@ -3182,6 +3202,77 @@ fn a_refused_cancel_all_is_sent_again() {
         "{settled:?}"
     );
     assert!(venue.check_health().is_ok());
+}
+
+/// An order status read can use the whole settlement budget. The first
+/// position read then gets a 429, but a later read verifies the partial fill.
+#[test]
+fn slow_settlement_leaves_time_for_position_retry() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, o1) = trading_with_a_partial_fill(&socket, &api, Duration::from_millis(300));
+    api.expect_action("scheduleCancel");
+    let reads = api.route_count("clearinghouseState");
+    let status = update(o1, 77, "canceled", "0.003", "0.002")["data"][0].clone();
+    api.reply("orderStatus", json!({"status": "order", "order": status}));
+    api.replies(
+        "clearinghouseState",
+        vec![
+            json!("mock-429"),
+            json!({"assetPositions": [{"type": "oneWay", "position": {"coin": "BTC", "szi": "0.001"}}]}),
+        ],
+    );
+    let hold = api.hold_route("orderStatus");
+    socket.close();
+    socket.expect("cancelByCloid");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while api.route_count("orderStatus") == 0 {
+        assert!(Instant::now() < deadline, "no order status read");
+        thread::sleep(Duration::from_millis(2));
+    }
+    thread::sleep(Duration::from_millis(320));
+    drop(hold);
+    // Recovery only re-arms after confirming the position.
+    api.expect_action("scheduleCancel");
+    assert_eq!(api.route_count("clearinghouseState"), reads + 2);
+    venue.check_health().unwrap();
+}
+
+#[test]
+fn position_throttle_does_not_skip_a_pending_sweep() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, o1) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(2));
+    api.expect_action("scheduleCancel");
+    let status = update(o1, 77, "canceled", "0.003", "0.002")["data"][0].clone();
+    api.reply("orderStatus", json!({"status": "order", "order": status}));
+    let position = json!({"assetPositions": [{"position": {"coin": "BTC", "szi": "0.001"}}]});
+    let reads = api.route_count("clearinghouseState");
+    api.replies("clearinghouseState", vec![json!("mock-429"), position]);
+    let snapshots = api.route_count("openOrders");
+    api.replies("openOrders", vec![json!([{"coin":"BTC", "oid":900}]), json!([])]);
+    socket.close();
+    api.expect_action("cancel");
+    api.expect_action("scheduleCancel");
+    // Cancel on the throttled pass, then recheck the book after confirmation.
+    assert_eq!(api.route_count("clearinghouseState") - reads, 2);
+    assert_eq!(api.route_count("openOrders") - snapshots, 2);
+    venue.check_health().unwrap();
+}
+
+#[test]
+fn persistent_position_rate_limit_still_stops_recovery() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&socket, &api), Duration::from_millis(150)).unwrap();
+    let reads = api.route_count("clearinghouseState");
+    api.reply("clearinghouseState", json!("mock-429"));
+    socket.close();
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("cannot confirm the Hyperliquid position"), "{error}");
+    assert!(error.contains("429"), "{error}");
+    let attempts = api.route_count("clearinghouseState") - reads;
+    assert!((2..=5).contains(&attempts), "{attempts} position reads");
 }
 
 /// A position the counted fills do not add up to means a fill went missing,
@@ -4870,6 +4961,49 @@ fn unresolved_placement(failed_reads: bool) {
     assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
 }
 
+/// An order visible only in the fourth REST snapshot must be cancelled
+/// before the fourth history read, even without a WebSocket update.
+#[test]
+fn late_resting_order_is_cancelled_between_history_reads() {
+    let socket = MockSocket::missing_order();
+    let api = MockApi::start();
+    let mut venue = spawn_live_venue_with_heartbeat(
+        live_config(&socket, &api),
+        HyperliquidSigner::new(KEY, true).unwrap(),
+        RecoveryLimits {
+            reconnect: Duration::from_secs(2),
+            settle: Duration::from_secs(2),
+            poll: Duration::from_millis(50),
+        },
+        Duration::from_millis(80),
+    )
+    .unwrap();
+    venue
+        .submit(submit("prior", Side::Buy, 60_000.0, 0.001))
+        .unwrap();
+    socket.expect("order");
+    api.replies(
+        "openOrders",
+        vec![
+            json!([]),
+            json!([]),
+            json!([]),
+            json!([{"coin":"BTC", "oid":900}]),
+            json!([]),
+        ],
+    );
+    let reads = api.route_count("userFillsByTime");
+    let hold = api.hold_route("exchange:cancel");
+    socket.close();
+    socket.expect("cancelByCloid");
+    let retry = api.expect_action("cancel");
+    assert_eq!(retry["action"]["cancels"][0]["o"], 900);
+    assert!(api.route_count("userFillsByTime") - reads < 4);
+    drop(hold);
+    // REST requests do not keep the recovery WebSocket alive.
+    socket.expect("ping");
+}
+
 #[test]
 fn unanswered_modify_with_empty_history_blocks_fresh_orders() {
     let socket = MockSocket::missing_order();
@@ -4882,6 +5016,8 @@ fn unanswered_modify_with_empty_history_blocks_fresh_orders() {
     let wire = action(&first)["orders"][0]["c"].as_str().unwrap();
     socket.send(reply(&first, json!([{"resting":{"oid":77}}])));
     wait_for(&mut venue, |ev| !ev.is_empty());
+    // Give the child a distinct submission time in milliseconds.
+    thread::sleep(Duration::from_millis(5));
     venue.replace(replace("parent", "child", 60_001.)).unwrap();
     let modify = socket.expect("batchModify");
     assert_eq!(action(&modify)["modifies"][0]["order"]["c"], wire);
@@ -4893,7 +5029,13 @@ fn unanswered_modify_with_empty_history_blocks_fresh_orders() {
     socket.expect("cancelByCloid");
     let error = wait_unhealthy(&mut venue);
     assert!(error.contains(wire) && error.contains("child"), "{error}");
-    assert!(api.route_count("historicalOrders") > 0);
+    let polls = api.route_count("historicalOrders");
+    // 10, 20, 40, 80, then at most the remaining 150 ms.
+    assert!((2..=6).contains(&polls), "{polls} history reads");
+    let starts = api.fill_starts.lock().unwrap().clone();
+    assert_eq!(starts.len(), polls);
+    assert!(starts[1] > starts[0], "{starts:?}");
+    assert!(starts[1..].iter().all(|&start| start == starts[1]));
     assert!(
         !venue
             .poll()
@@ -4905,6 +5047,101 @@ fn unanswered_modify_with_empty_history_blocks_fresh_orders() {
             .submit(submit("fresh", Side::Buy, 59_999.0, 0.003))
             .is_err()
     );
+}
+
+/// Pause the REST sweep while the socket queues order updates. REST still
+/// reports an empty book when the worker resumes.
+fn hold_recovery_snapshot<'a>(socket: &MockSocket, api: &'a MockApi) -> RouteHold<'a> {
+    api.expect_action("scheduleCancel");
+    api.reply(
+        "clearinghouseState",
+        json!({"assetPositions":[{"position":{"coin":"BTC","szi":"0.001"}}]}),
+    );
+    let reads = api.route_count("openOrders");
+    let hold = api.hold_route("openOrders");
+    socket.close();
+    socket.expect("cancelByCloid");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while api.route_count("openOrders") == reads {
+        assert!(Instant::now() < deadline, "no recovery sweep");
+        thread::sleep(Duration::from_millis(2));
+    }
+    hold
+}
+
+#[test]
+fn recovery_reads_the_open_queued_after_the_last_cancel() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (venue, key) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(2));
+    let hold = hold_recovery_snapshot(&socket, &api);
+    socket.send(update(key, 77, "canceled", "0.003", "0.002"));
+    socket.send(update(cloid(999), 900, "open", "0.003", "0.003"));
+    thread::sleep(Duration::from_millis(100));
+    drop(hold);
+    // Do not skip past an early scheduleCancel by filtering for cancels.
+    let first = api.actions.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(first["action"]["type"], "cancel");
+    assert_eq!(first["action"]["cancels"][0]["o"], 900);
+    drop(venue);
+}
+
+#[test]
+fn recovery_retries_history_for_offsetting_untracked_fills() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, key) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(2));
+    api.reply("userFillsByTime", json!("mock-429"));
+    let hold = hold_recovery_snapshot(&socket, &api);
+    let mut late = update(cloid(999), 900, "open", "0.003", "0.003");
+    let rows = late["data"].as_array_mut().unwrap();
+    rows.push(update(cloid(998), 901, "open", "0.003", "0.003")["data"][0].clone());
+    rows[1]["order"]["side"] = json!("A");
+    // Both untracked orders filled 0.001 before their remaining size was cancelled.
+    let terminal = rows
+        .iter()
+        .cloned()
+        .map(|mut row| {
+            row["status"] = json!("canceled");
+            row["order"]["sz"] = json!("0.002");
+            json!({"status":"order", "order":row})
+        })
+        .collect();
+    api.replies("orderStatus", terminal);
+    rows.push(update(key, 77, "canceled", "0.003", "0.002")["data"][0].clone());
+    let mut missed = [
+        fill_json(900, 2, "B", "0.001", false),
+        fill_json(901, 3, "A", "0.001", false),
+    ];
+    for fill in &mut missed {
+        fill["time"] = json!(crate::worker::now_timestamp_ns() / 1_000_000);
+    }
+    api.reply("userFillsByTime", json!(missed));
+    socket.send(late);
+    thread::sleep(Duration::from_millis(100));
+    drop(hold);
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("did not place"), "{error}");
+    let starts = api.fill_starts.lock().unwrap().clone();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0], starts[1]);
+    assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
+}
+
+#[test]
+fn recovery_requires_fill_history_even_after_the_last_cancel() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, key) = trading_with_a_partial_fill(&socket, &api, Duration::from_millis(300));
+    let terminal = update(key, 77, "canceled", "0.003", "0.002")["data"][0].clone();
+    api.reply("orderStatus", json!({"status":"order", "order":terminal}));
+    api.reply("userFillsByTime", json!("mock-429"));
+    let positions = api.route_count("clearinghouseState");
+    socket.close();
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("could not verify fill history"), "{error}");
+    assert!(api.route_count("userFillsByTime") > 1);
+    assert_eq!(api.route_count("clearinghouseState"), positions);
 }
 
 #[test]

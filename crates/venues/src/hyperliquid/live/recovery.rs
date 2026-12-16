@@ -7,7 +7,7 @@
 //! 1. Reconnect, subscribe, and cancel every open order by cloid. Retry
 //!    orders still visible in `openOrders` by venue order ID.
 //! 2. Settle each open order from `orderStatus` or `historicalOrders`, and count the
-//!    fills it missed from `userFillsByTime`, read back to the oldest open
+//!    fills it missed from `userFillsByTime`, read back to the oldest unresolved
 //!    order's submission. Fills already counted are skipped by trade ID. An
 //!    order ends once the venue shows it ended and its fills add up to what
 //!    the venue says it filled.
@@ -36,12 +36,24 @@ use futures_util::StreamExt;
 use monte_execution::{ExecutionError, OrderEvent, RejectReason};
 use serde_json::{Value, json};
 use std::time::Duration;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, sleep, sleep_until};
 /// Fills read back before the oldest open order's submission, for clock skew
 /// between this host and the venue.
 const FILL_LOOKBACK_MS: u64 = 5_000;
 /// The most fills `userFillsByTime` returns at once.
 const FILL_PAGE: usize = 2_000;
+
+/// The first read is immediate. Pace subsequent passes even if a REST
+/// error leaves the same order unresolved. Keep handling pings and commands
+/// during the wait, and allow one last read at the deadline.
+const MAX_POLL: Duration = Duration::from_secs(8);
+
+/// Untracked venue IDs have no local submission time. Keep the original
+/// lower bound across reconnects and never advance past a failed read.
+struct FillWindow {
+    start_ms: u64,
+    retry: bool,
+}
 
 impl Session {
     /// Reconnect and settle every open order. An error ends the session.
@@ -54,6 +66,13 @@ impl Session {
         self.untimed.drain(&self.output);
         self.output.emit_all(lost);
         self.settling_orders = self.orders.has_open_orders();
+        let mut fills = FillWindow {
+            start_ms: self
+                .orders
+                .oldest_open_ms()
+                .unwrap_or_else(|| now_timestamp_ns() / 1_000_000),
+            retry: false,
+        };
         let started = Instant::now();
         // A late order can arrive before REST lists it. Cancel by its known
         // venue ID without first waiting for a fresh WebSocket connection.
@@ -66,7 +85,7 @@ impl Session {
         loop {
             self.reconnect(started + self.limits.reconnect).await?;
             let deadline = Instant::now() + self.limits.settle;
-            let interrupt = match self.settle(deadline).await {
+            let interrupt = match self.settle(deadline, &mut fills).await {
                 Ok(()) => break,
                 Err(interrupt) => interrupt,
             };
@@ -167,15 +186,30 @@ impl Session {
         }
     }
 
-    /// Settle the open orders, then confirm the position, reading again each
-    /// poll until `deadline`.
-    async fn settle(&mut self, deadline: Instant) -> Result<(), Interrupt> {
-        let since = self
-            .orders
-            .oldest_open_ms()
-            .map(|ms| ms.saturating_sub(FILL_LOOKBACK_MS));
-        while self.orders.has_open_orders() {
+    /// Settle orders by `deadline`, then give position confirmation its own budget.
+    async fn settle(
+        &mut self,
+        deadline: Instant,
+        window: &mut FillWindow,
+    ) -> Result<(), Interrupt> {
+        // The two retry budgets together can outlast the socket idle timeout.
+        // Keep the connection alive without rearming scheduleCancel.
+        let mut heartbeat = interval_at(
+            Instant::now() + self.heartbeat_interval,
+            self.heartbeat_interval,
+        );
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut delay = self.limits.poll;
+        while self.orders.has_open_orders() || window.retry {
             self.settling_orders = true;
+            // Capture the bound before REST status reads can retire orders.
+            // Opposing untracked fills can leave the net position unchanged.
+            let oldest = if window.retry || !self.orders.unexpected_oids().is_empty() {
+                window.start_ms
+            } else {
+                self.orders.oldest_open_ms().unwrap_or(window.start_ms)
+            };
+            let since = oldest.saturating_sub(FILL_LOOKBACK_MS);
             let (queries, history) = self.orders.status_queries();
             if history {
                 let request = json!({"type":"historicalOrders","user":self.rest.account});
@@ -206,22 +240,30 @@ impl Session {
                     Err(error) => eprintln!("Hyperliquid order status read failed: {error}"),
                 }
             }
-            if let Some(since) = since {
-                match self.fills_since(since).await {
-                    Ok(fills) => match self.orders.apply_fills(&fills, now_timestamp_ns()) {
-                        Ok(events) => {
-                            self.emit_venue_times();
-                            self.output.emit_all(events);
-                        }
-                        Err(error) => return Err(Interrupt::Failed(error)),
-                    },
-                    Err(error) => eprintln!("Hyperliquid fill history read failed: {error}"),
+            match self.fills_since(since).await {
+                Ok(fills) => {
+                    let events = self
+                        .orders
+                        .apply_fills(&fills, now_timestamp_ns())
+                        .map_err(Interrupt::Failed)?;
+                    self.emit_venue_times();
+                    self.output.emit_all(events);
+                    window.retry = false;
+                }
+                Err(error) => {
+                    window.retry = true;
+                    eprintln!("Hyperliquid fill history read failed: {error}");
                 }
             }
-            if !self.orders.has_open_orders() {
+            if !self.orders.has_open_orders() && !window.retry {
                 break;
             }
             if Instant::now() >= deadline {
+                if !self.orders.has_open_orders() {
+                    return Err(Interrupt::Failed(ExecutionError::new(
+                        "Hyperliquid could not verify fill history after cancel-all".to_owned(),
+                    )));
+                }
                 return Err(Interrupt::Failed(ExecutionError::new(format!(
                     "Hyperliquid orders still unsettled after cancel-all; reconcile before restart: {}",
                     self.orders.unsettled_orders()
@@ -231,34 +273,43 @@ impl Session {
             if let Err(error) = self.rest.cancel_resting(&mut self.orders).await {
                 eprintln!("Hyperliquid recovery sweep failed: {error}");
             }
-            self.idle(self.limits.poll).await?;
+            self.wait_for_retry(&mut delay, deadline, &mut heartbeat)
+                .await?;
         }
         self.orders
             .check_settled_fills()
             .map_err(Interrupt::Failed)?;
+        // Give transient account read failures a fresh retry budget even
+        // when the final order was confirmed on the last settlement poll.
+        let deadline = Instant::now() + self.limits.settle;
+        let mut delay = self.limits.poll;
         let expected = self.orders.position();
         loop {
             let read = self.rest.position(&self.orders).await;
             let past_deadline = Instant::now() >= deadline;
             let text = |position| self.orders.position_text(position);
-            if position_confirmed(VENUE, read, expected, past_deadline, text)
-                .map_err(Interrupt::Failed)?
-            {
-                if !self.settling_orders {
-                    return Ok(());
-                }
+            let confirmed = position_confirmed(VENUE, read, expected, past_deadline, text)
+                .map_err(Interrupt::Failed)?;
+            if confirmed && !self.settling_orders {
+                return Ok(());
+            }
+            // Keep cancelling even when the first account read fails.
+            // An empty book alone cannot resume trading.
+            if self.settling_orders {
                 match self.rest.cancel_resting(&mut self.orders).await {
-                    Ok(0) => return Ok(()),
+                    Ok(0) if confirmed => return Ok(()),
+                    Ok(0) => {}
                     Ok(count) => eprintln!("Hyperliquid still showed {count} resting orders"),
                     Err(error) => eprintln!("Hyperliquid recovery sweep failed: {error}"),
                 }
-                if Instant::now() >= deadline {
+                if confirmed && Instant::now() >= deadline {
                     return Err(Interrupt::Failed(ExecutionError::new(
                         "Hyperliquid could not confirm empty openOrders after recovery",
                     )));
                 }
             }
-            self.idle(self.limits.poll).await?;
+            self.wait_for_retry(&mut delay, deadline, &mut heartbeat)
+                .await?;
             if self.orders.has_open_orders() {
                 return Err(Interrupt::Lost(
                     "unexpected order during position check".to_owned(),
@@ -290,19 +341,49 @@ impl Session {
         }
     }
 
-    /// Wait `duration`, answering pings and the strategy's requests.
-    async fn idle(&mut self, duration: Duration) -> Result<(), Interrupt> {
-        let until = sleep(duration);
-        tokio::pin!(until);
+    /// Pace reconciliation reads without delaying protective cancellations.
+    async fn wait_for_retry(
+        &mut self,
+        delay: &mut Duration,
+        deadline: Instant,
+        heartbeat: &mut Interval,
+    ) -> Result<(), Interrupt> {
+        let retry_at = (Instant::now() + *delay).min(deadline);
+        *delay = delay.saturating_mul(2).min(MAX_POLL);
+        let had_orders = self.orders.has_open_orders();
+        let until = sleep_until(retry_at);
+        let next_sweep = sleep(self.limits.poll);
+        tokio::pin!(until, next_sweep);
         loop {
             tokio::select! {
                 _ = &mut until => return Ok(()),
+                _ = heartbeat.tick() => {
+                    send_text(&mut self.socket, r#"{"method":"ping"}"#)
+                        .await
+                        .map_err(Interrupt::Lost)?;
+                }
+                _ = &mut next_sweep, if self.settling_orders && next_sweep.deadline() < retry_at => {
+                    if Instant::now() >= retry_at {
+                        return Ok(());
+                    }
+                    // An empty intermediate snapshot cannot replace the final
+                    // check after position confirmation.
+                    if let Err(error) = self.rest.cancel_resting(&mut self.orders).await {
+                        eprintln!("Hyperliquid recovery sweep failed: {error}");
+                    }
+                    next_sweep.as_mut().reset(Instant::now() + self.limits.poll);
+                }
                 frame = self.socket.next() => {
                     if let Some(text) = read_frame(&mut self.socket, frame, VENUE)
                         .await
                         .map_err(Interrupt::Lost)?
                     {
                         self.apply_update(&text).map_err(Interrupt::Failed)?;
+                        // Only interrupt position confirmation for new exposure.
+                        // The last cancellation can be followed by a queued open.
+                        if !had_orders && self.orders.has_open_orders() {
+                            return Ok(());
+                        }
                     }
                 }
                 command = self.commands.recv() => match command {
