@@ -17,9 +17,11 @@ use monte_strategy::{
 use monte_venues::kuru::{KuruExecutionLimits, KuruMarket};
 pub mod aftermath_perps;
 pub mod atlas;
+pub mod based;
 pub mod binance;
 pub mod bot;
 pub mod bybit;
+pub mod candle_replay;
 pub mod coinbase;
 pub mod crystal;
 pub mod extended;
@@ -32,7 +34,6 @@ pub mod okx;
 mod onchain;
 pub mod order_rules;
 pub mod output_access;
-pub mod perpl;
 pub mod polymarket;
 pub mod qfex;
 pub mod secrets_env;
@@ -414,7 +415,6 @@ fn cancel_identifier_for_venue(venue: &VenueConfig) -> CancelOrderIdentifier {
         VenueConfig::AftermathPerps(_) => SourceExchange::AftermathPerps,
         VenueConfig::Atlas(_) => SourceExchange::Atlas,
         VenueConfig::Kuru2(_) => SourceExchange::Kuru2,
-        VenueConfig::Perpl(_) => SourceExchange::Perpl,
         VenueConfig::Crystal(_) => SourceExchange::Crystal,
         VenueConfig::Extended(_) => SourceExchange::Extended,
         VenueConfig::HelloTrade(_) => SourceExchange::HelloTrade,
@@ -422,6 +422,7 @@ fn cancel_identifier_for_venue(venue: &VenueConfig) -> CancelOrderIdentifier {
         VenueConfig::Kraken(_) => SourceExchange::Kraken,
         VenueConfig::Lighter(_) => SourceExchange::Lighter,
         VenueConfig::Okx(_) => SourceExchange::Okx,
+        VenueConfig::Based(_) => SourceExchange::Based,
         VenueConfig::Binance(_) => SourceExchange::Binance,
         VenueConfig::Bybit(_) => SourceExchange::Bybit,
         VenueConfig::Coinbase(_) => SourceExchange::Coinbase,

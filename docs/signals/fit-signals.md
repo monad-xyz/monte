@@ -9,7 +9,10 @@ model fitting:
 
 - **Fitting metadata:** whether the feature is `price_centered` (same units as
   the traded price) or `zero_centered` (a dimensionless or signed feature like
-  imbalance or cumulative volume).
+  imbalance or cumulative volume). Raw prices are non-stationary and drift over
+  time, so fitting differences `price_centered` features against a baseline
+  price, whereas `zero_centered` features are already stationary around `0` and
+  enter the model directly.
 - **A stable feature name:** `.name` produces a deterministic column name for
   sampling and regression tables, and `.get_signal()` returns the concrete
   Signal graph that Rust executes.
@@ -43,7 +46,9 @@ offline fitting and live parity.
 - **Feature name:** `microprice_<instrument>` (or `microprice_incl_own_<instrument>` when `exclude_own_orders=False`)
 - **Defaults:** `exclude_own_orders=True` (unlike raw `Microprice`, which
   defaults to `False`). Recorded books sampled during a fit never show our own
-  orders, so live the fitted model reads the book without them too.
+  orders, so live the fitted model reads the book without them too—and avoids a
+  live self-impact feedback loop where posting a large bid would lift our own
+  `Microprice`, pushing our resting orders even higher.
 
 ### PriceForNotionalFitSignal
 
@@ -91,8 +96,12 @@ These compose a nontrivial graph from lower-level Signals.
   [`Expression`](expression.md)
 - **Centered:** `price_centered`
 - **Behavior:** Adjusts a short EMA of the traded instrument's book price by
-  `ratio * (ref_price - ref_ema)`. Both book walks use `invalid_if_out_of_size=False`
-  and default to `max_depth_bps=25` (adding `_d25` to the feature name).
+  `ratio * (ref_price - ref_ema)`. Anchoring on the traded instrument's EMA and
+  adding only the reference venue's fast move `(ref_price - ref_ema)` captures
+  cross-venue lead-lag while stripping out any slowly drifting basis (static
+  price offset) between the two venues. Both book walks use
+  `invalid_if_out_of_size=False` and default to `max_depth_bps=25` (adding
+  `_d25` to the feature name).
 
 ### AutoRatioRelativePriceFitSignal
 
@@ -100,10 +109,12 @@ These compose a nontrivial graph from lower-level Signals.
   [`TimeClock`](time-clock.md), [`Hold`](hold.md), [`Constant`](constant.md),
   [`Expression`](expression.md)
 - **Centered:** `price_centered`
-- **Behavior:** Like `StaticRatioRelativePriceFitSignal`, but estimates the
-  ratio from the observed move of short vs. long EMAs on both instruments and
-  latches it with `Hold` whenever `abs(ref_delta) > tol`. Uses the same
-  `max_depth_bps=25` default.
+- **Behavior:** Like `StaticRatioRelativePriceFitSignal`, but when the traded
+  and reference instruments do not move 1:1 (for example, correlated assets or
+  different price scales), it estimates the beta online from the ratio of short-
+  vs. long-EMA moves on both instruments. It latches the estimate with `Hold`
+  only when `abs(ref_delta) > tol` so near-zero reference noise never blows up
+  the division. Uses the same `max_depth_bps=25` default.
 
 ### EventWeightedEMATradePriceFitSignal
 
@@ -136,8 +147,10 @@ These compose a nontrivial graph from lower-level Signals.
 - **Centered:** `zero_centered`
 - **Behavior:** Best-level quantity imbalance,
   `(bid_quantity - ask_quantity) / (bid_quantity + ask_quantity)`, in `[-1, 1]`.
-  Invalid, like `MicropriceFitSignal`, when either side is empty or the book is
-  crossed.
+  Captures short-term resting pressure at the touch: positive values indicate
+  heavier buying interest waiting against a thinner ask (making an upward tick
+  more likely), while negative values indicate heavier ask supply. Invalid, like
+  `MicropriceFitSignal`, when either side is empty or the book is crossed.
 
 ### TradeFlowImbalanceFitSignal
 
@@ -147,7 +160,9 @@ These compose a nontrivial graph from lower-level Signals.
 - **Behavior:** Net aggressor flow as a fraction of recent volume, in
   `[-1, 1]`: a bias-corrected `VolumeClockedEMA` of trade side (`+1` / `-1`)
   weighted by trade quantity, so the first trades count only for their own
-  volume. `half_life` is in traded quantity. Invalid until the first trade.
+  volume. Measures recent directional demand from traders willing to cross the
+  spread (`+1` when recent volume was all taker buys, `-1` when all taker
+  sells). `half_life` is in traded quantity. Invalid until the first trade.
 
 ## Common Usage Examples
 
@@ -187,8 +202,8 @@ from monte.fit_signals import StaticRatioRelativePriceFitSignal
 relative = StaticRatioRelativePriceFitSignal(
     instrument="KURU2.MONUSDC",
     ref_instrument="COINBASE.MONUSD",
-    traded_size=10_000,
-    ref_size=10_000,
+    traded_size=10_000,  # quote notional (e.g. $10,000 USDC)
+    ref_size=10_000,     # quote notional (e.g. $10,000 USD)
     ema_length=100,
     ratio=1.0,
 ).get_signal()

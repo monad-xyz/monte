@@ -28,15 +28,32 @@ pub fn factory(chain_id: u64) -> Result<&'static str, String> {
     })
 }
 
+/// Storage slot indices for a Uniswap v3-compatible pool contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolStorageLayout {
+    pub slot0: u128,
+    pub liquidity: u128,
+    pub ticks: u128,
+    pub tick_bitmap: u128,
+}
+
+/// Vanilla Uniswap v3 pool storage slots (`UniswapV3Pool`).
+pub const UNIV3_STORAGE: PoolStorageLayout = PoolStorageLayout {
+    slot0: 0,
+    liquidity: 4,
+    ticks: 5,
+    tick_bitmap: 6,
+};
+
 /// `slot0`: `sqrtPriceX96` (160 bits), `tick` (24, signed), then oracle and
 /// protocol-fee fields this venue does not read.
-pub const SLOT0_SLOT: u128 = 0;
+pub const SLOT0_SLOT: u128 = UNIV3_STORAGE.slot0;
 /// `liquidity`, a `uint128`.
-pub const LIQUIDITY_SLOT: u128 = 4;
+pub const LIQUIDITY_SLOT: u128 = UNIV3_STORAGE.liquidity;
 /// `ticks`: `mapping(int24 => Tick.Info)`.
-const TICKS_SLOT: u128 = 5;
+const TICKS_SLOT: u128 = UNIV3_STORAGE.ticks;
 /// `tickBitmap`: `mapping(int16 => uint256)`.
-const TICK_BITMAP_SLOT: u128 = 6;
+const TICK_BITMAP_SLOT: u128 = UNIV3_STORAGE.tick_bitmap;
 
 /// A storage slot as a word.
 pub fn slot(index: u128) -> Word {
@@ -51,17 +68,27 @@ fn keccak(words: &[Word]) -> Word {
     hasher.finalize().into()
 }
 
+/// The slot holding the first word of `tick`'s `Tick.Info` in `ticks_slot`.
+pub fn tick_slot_at(ticks_slot: u128, tick: i32) -> Word {
+    keccak(&[int_word(i128::from(tick)), uint_word(ticks_slot)])
+}
+
+/// The slot holding tick bitmap word `word` in `bitmap_slot`.
+pub fn tick_bitmap_slot_at(bitmap_slot: u128, word: i16) -> Word {
+    keccak(&[int_word(i128::from(word)), uint_word(bitmap_slot)])
+}
+
 /// The slot holding the first word of `tick`'s `Tick.Info`: `liquidityGross`
 /// in its low 128 bits and `liquidityNet` in its high.
 pub fn tick_slot(tick: i32) -> Word {
-    keccak(&[int_word(i128::from(tick)), uint_word(TICKS_SLOT)])
+    tick_slot_at(TICKS_SLOT, tick)
 }
 
 /// The slot holding tick bitmap word `word`: bit `b` is set when compressed
 /// tick `word * 256 + b` (a tick divided by the spacing) has liquidity
 /// referencing it.
 pub fn tick_bitmap_slot(word: i16) -> Word {
-    keccak(&[int_word(i128::from(word)), uint_word(TICK_BITMAP_SLOT)])
+    tick_bitmap_slot_at(TICK_BITMAP_SLOT, word)
 }
 
 /// The price and tick `slot0` packs.
@@ -122,5 +149,47 @@ mod tests {
         expected.update(uint_word(6));
         let expected: Word = expected.finalize().into();
         assert_eq!(tick_bitmap_slot(-22), expected);
+    }
+
+    #[test]
+    fn slipstream_storage_slots_and_slot0_decode_handle_bounds() {
+        let negative_word = int_word(-22);
+        let mut expected_bitmap = Keccak256::new();
+        expected_bitmap.update(negative_word);
+        expected_bitmap.update(uint_word(15));
+        assert_eq!(
+            tick_bitmap_slot_at(15, -22),
+            Word::from(expected_bitmap.finalize())
+        );
+
+        let mut expected_tick = Keccak256::new();
+        expected_tick.update(int_word(-887_200));
+        expected_tick.update(uint_word(17));
+        assert_eq!(
+            tick_slot_at(17, -887_200),
+            Word::from(expected_tick.finalize())
+        );
+
+        // Zero word is uninitialized with tick 0.
+        let zero = Slot0::decode(&[0u8; 32]);
+        assert!(!zero.is_initialized());
+        assert_eq!(zero.tick, 0);
+
+        // Negative int24 min (-8_388_608 = 0x800000) in bytes 9..12.
+        let mut min_tick_word = [0u8; 32];
+        min_tick_word[9] = 0x80;
+        min_tick_word[31] = 1;
+        let min_slot0 = Slot0::decode(&min_tick_word);
+        assert!(min_slot0.is_initialized());
+        assert_eq!(min_slot0.tick, -8_388_608);
+
+        // Positive int24 max (8_388_607 = 0x7fffff) in bytes 9..12.
+        let mut max_tick_word = [0u8; 32];
+        max_tick_word[9] = 0x7f;
+        max_tick_word[10] = 0xff;
+        max_tick_word[11] = 0xff;
+        max_tick_word[31] = 1;
+        let max_slot0 = Slot0::decode(&max_tick_word);
+        assert_eq!(max_slot0.tick, 8_388_607);
     }
 }

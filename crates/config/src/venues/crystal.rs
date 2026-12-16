@@ -1,6 +1,6 @@
 use crate::validation::{
-    ValidationError, validate_nonzero_options, validate_order_caps, validate_positive_option,
-    validate_required_string_option, validate_venue_instrument,
+    ValidationError, is_address, validate_nonzero_options, validate_order_caps,
+    validate_positive_option, validate_required_string_option, validate_venue_instrument,
 };
 use monte_core::InstrumentId;
 use serde::Deserialize;
@@ -21,6 +21,11 @@ pub struct CrystalVenueConfig {
     /// Defaults to Crystal's mainnet router.
     #[serde(default)]
     pub router_address: Option<String>,
+    /// Which Monad network the router is deployed on; defaults to mainnet.
+    /// The default router is the mainnet deployment, so `testnet` needs
+    /// `router_address`.
+    #[serde(default)]
+    pub network: Option<CrystalNetworkConfig>,
     /// Settle from Crystal deposited balances (true) or the wallet through a
     /// router approval (false). Required: the two need different funding.
     #[serde(default)]
@@ -49,6 +54,8 @@ pub struct CrystalVenueConfig {
     pub private_key_env: Option<String>,
 }
 
+pub type CrystalNetworkConfig = super::NetworkConfig;
+
 pub(crate) fn validate_crystal_venue(
     venue: &CrystalVenueConfig,
     errors: &mut Vec<ValidationError>,
@@ -60,8 +67,19 @@ pub(crate) fn validate_crystal_venue(
         "venue.market_address",
         errors,
     );
-    if let Some(router) = venue.router_address.as_deref() {
-        validate_required_string_option(Some(router), "venue.router_address", errors);
+    match venue.router_address.as_deref() {
+        Some(router) if !is_address(router) => errors.push(ValidationError::new(
+            "venue.router_address",
+            "must be a 0x-prefixed 20-byte address",
+        )),
+        Some(_) => {}
+        None if venue.network == Some(CrystalNetworkConfig::Testnet) => errors.push(
+            ValidationError::new(
+                "venue.router_address",
+                "required with network testnet: the default router is Crystal's mainnet deployment",
+            ),
+        ),
+        None => {}
     }
     if venue.deposited_balances.is_none() {
         errors.push(ValidationError::new(

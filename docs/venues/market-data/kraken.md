@@ -15,6 +15,7 @@ Live-only CRC32-checksummed level-book and trade feed for Kraken spot pairs over
 | **Simulation & trading** | `Levels` queue model (0 book lead) · [Kraken Order Entry](../order-entry/kraken.md) |
 | **Units** | Base units only (`lot == "unit"`; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
+| **Tardis support** | [Yes](tardis.md) |
 
 ::: warning Watch out
 - **No sequence numbers — CRC32 checksum is the only gap check:** Kraken numbers no book message; the recorder verifies every update's top-10 CRC32 checksum using exact `AssetPairs` precisions, emitting an empty-snapshot unseed marker and resubscribing on any mismatch.

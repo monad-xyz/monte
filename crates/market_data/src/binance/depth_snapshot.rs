@@ -14,11 +14,11 @@ pub(super) const DEFAULT_USDM_REST_URL: &str = "https://fapi.binance.com";
 pub(super) const DEFAULT_SNAPSHOT_LIMIT: u16 = 1000;
 /// The first retry after a failed or unbridged snapshot; each later one
 /// doubles, up to [`MAX_RETRY_DELAY`].
-pub(super) const FIRST_RETRY_DELAY: Duration = Duration::from_millis(500);
-pub(super) const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+pub(crate) const FIRST_RETRY_DELAY: Duration = Duration::from_millis(500);
+pub(crate) const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub(super) struct DepthSnapshot {
+pub(crate) struct DepthSnapshot {
     pub last_update_id: i64,
     /// USD-M only.
     pub event_time_ms: Option<i64>,
@@ -41,10 +41,14 @@ struct RestDepth {
 }
 
 pub(super) fn http_client() -> Result<reqwest::Client> {
+    http_client_for_venue(VENUE)
+}
+
+pub(crate) fn http_client_for_venue(venue: &str) -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
         .build()
-        .context("failed to build Binance REST client")
+        .with_context(|| format!("failed to build {venue} REST client"))
 }
 
 pub(super) async fn fetch(
@@ -54,9 +58,29 @@ pub(super) async fn fetch(
     symbol: &str,
     limit: u16,
 ) -> Result<DepthSnapshot> {
-    let path = match category {
-        BinanceCategory::Spot => "api/v3/depth",
-        BinanceCategory::Usdm => "fapi/v1/depth",
+    fetch_for_venue(
+        client,
+        VENUE,
+        base_url,
+        category == BinanceCategory::Usdm,
+        symbol,
+        limit,
+    )
+    .await
+}
+
+pub(crate) async fn fetch_for_venue(
+    client: &reqwest::Client,
+    venue: &str,
+    base_url: &str,
+    is_perp: bool,
+    symbol: &str,
+    limit: u16,
+) -> Result<DepthSnapshot> {
+    let path = if is_perp {
+        "fapi/v1/depth"
+    } else {
+        "api/v3/depth"
     };
     let url = format!("{}/{path}", base_url.trim_end_matches('/'));
     let response = client
@@ -71,9 +95,9 @@ pub(super) async fn fetch(
         .await
         .with_context(|| format!("failed to read {url} for {symbol}"))?;
     if !status.is_success() {
-        bail!("{VENUE} depth snapshot for {symbol} failed with {status}: {body}");
+        bail!("{venue} depth snapshot for {symbol} failed with {status}: {body}");
     }
-    parse(&body).with_context(|| format!("bad {VENUE} depth snapshot for {symbol}"))
+    parse(&body).with_context(|| format!("bad {venue} depth snapshot for {symbol}"))
 }
 
 fn parse(body: &str) -> Result<DepthSnapshot> {

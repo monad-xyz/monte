@@ -26,7 +26,7 @@ use super::rest::{
 };
 use super::signing::{
     AMOY_CHAIN_ID, POLYGON_CHAIN_ID, PolymarketApiCredentials, PolymarketSignatureType,
-    PolymarketSigner, PostOrderBody, UnsignedOrderV2,
+    PolymarketSigner, PostOrderBody, UnsignedOrderV2, parse_builder_code,
 };
 use super::units::quantize_limit_order;
 use super::{DEFAULT_REST_URL, DEFAULT_USER_WS_URL};
@@ -99,6 +99,10 @@ pub struct PolymarketLiveConfig {
     /// When `true`, sends `POST /v1/heartbeats` every 5 s to keep Polymarket's
     /// server-side dead-man's switch alive.
     pub enable_heartbeats: bool,
+    /// Optional `0x`-prefixed 32-byte (`bytes32`) Polymarket builder attribution
+    /// code included in signed V2/V3 orders (`Order.builder`). Defaults to
+    /// `None` (`0x00..00`, unattributed).
+    pub builder_code: Option<String>,
     pub rest_url_override: Option<String>,
     pub ws_url_override: Option<String>,
 }
@@ -178,6 +182,11 @@ pub(crate) fn connect_polymarket_live_venue_with_limits(
                 .clone()
                 .unwrap_or_else(|| config.network.default_user_ws_url().to_owned());
 
+            let builder = match config.builder_code.as_deref() {
+                Some(raw) => parse_builder_code(raw)?,
+                None => [0u8; 32],
+            };
+
             let signer = PolymarketSigner::new(
                 &config.private_key_hex,
                 config.funder_address.as_deref(),
@@ -253,6 +262,7 @@ pub(crate) fn connect_polymarket_live_venue_with_limits(
                 info: info.clone(),
                 use_exchange_v3: config.use_exchange_v3,
                 enable_heartbeats: config.enable_heartbeats,
+                builder,
                 starting_balance,
                 session_start_secs,
                 tracker,
@@ -355,6 +365,7 @@ struct PolymarketWorker {
     info: PolymarketMarketInfo,
     use_exchange_v3: bool,
     enable_heartbeats: bool,
+    builder: [u8; 32],
     starting_balance: f64,
     session_start_secs: i64,
     tracker: PolymarketOrderTracker,
@@ -603,7 +614,7 @@ impl PolymarketWorker {
             signature_type: self.signer.signature_type(),
             timestamp_ms,
             metadata: [0u8; 32],
-            builder: [0u8; 32],
+            builder: self.builder,
             expiration: 0,
         };
         let signed = match self.signer.sign_order_v2(

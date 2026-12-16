@@ -256,6 +256,13 @@ pub fn claim_okx_account(uid: &str) -> Result<(), RuntimeBuildError> {
     })
 }
 
+/// Claim a Based API key (by its non-secret SHA-256 fingerprint) for this
+/// process until it exits so two live strategies cannot share one key.
+pub fn claim_based_api_key(api_key: &str) -> Result<(), RuntimeBuildError> {
+    let fp = monte_venues::strategy_key::api_key_fingerprint(api_key);
+    claim_api_key("Based", "based-key", &fp)
+}
+
 /// Claim a Binance API key (by its non-secret SHA-256 fingerprint) for this
 /// process until it exits so two live strategies cannot share one key.
 pub fn claim_binance_api_key(api_key: &str) -> Result<(), RuntimeBuildError> {

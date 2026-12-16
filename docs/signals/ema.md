@@ -3,6 +3,13 @@
 Exponentially weighted moving average updated whenever an explicit `clock`
 signal is valid and nonzero.
 
+Order-book messages arrive in uneven bursts, so updating an EMA on every book
+update would warp its decay speed—forgetting history quickly during noisy
+bursts and freezing during quiet periods. Requiring an explicit `clock` pins
+decay to wall-clock time (via [`TimeClock`](time-clock.md)) or a specific event
+count, whereas [`VolumeClockedEMA`](volume-clocked-ema.md) pins decay to traded
+volume.
+
 ```text
 alpha = 2.0 / (max(length, 2.0) + 1.0)
 ema   = alpha * input + (1.0 - alpha) * previous

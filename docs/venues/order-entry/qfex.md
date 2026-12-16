@@ -1,13 +1,13 @@
 # QFEX Order Entry
 
-Live trading on QFEX perpetuals over the authenticated Trade WebSocket (`wss://trade.qfex.com`) with HMAC-SHA256 authentication, native non-pipelined modifies, optional private (`dark`) orders, and REST position reconciliation (`GET /user/positions`).
+Live trading on QFEX perpetuals over the authenticated Trade WebSocket (`wss://trade.qfex.com`) with HMAC-SHA256 authentication, native non-pipelined modifies, optional private (`dark`, hidden from the public order book) orders, and REST position reconciliation (`GET /user/positions`).
 
 | | |
 | --- | --- |
 | **Products & IDs** | Perpetuals (`QFEX.AAPLUSDP`, `AAPL-USD`; `QFEX.US100USDP`, `US100-USD`) |
 | **Transport** | Authenticated Trade WS (`wss://trade.qfex.com`; `qfex-oe` worker) + REST (`GET /refdata`, `GET /user/positions`) |
 | **Auth & gas** | HMAC-SHA256 (`QFEX_API_KEY` + `QFEX_API_SECRET`, optional `account_id` / `builder_code`) · no gas |
-| **Order types** | `ALO` (`post_only: true`, `GTC` — **bypasses 500 ms speed bump**), `LIMIT GTC`, `LIMIT IOC` (**500 ms speed bump**) |
+| **Order types** | `ALO` (Add Liquidity Only, `post_only: true`, `GTC` — **bypasses 500 ms speed bump**), `LIMIT GTC`, `LIMIT IOC` (**500 ms speed bump**) |
 | **Client order IDs** | Yes (`client_order_ids: true`; unique `client_order_id` on every `add_order`, pre-ack cancel via `cancel_order_id_type: "client_order_id"`) |
 | **Native modify** | Yes (`ModifySupport::Supported`, `ModifyPipelining::None`, `rejected_modify_keeps_parent: true`; uses venue `order_id`, replaces `order_id` on success) |
 | **Fills** | Real-time `fill_response` on `fills` WS channel; recovery via `get_user_trades` |
@@ -20,9 +20,9 @@ Live trading on QFEX perpetuals over the authenticated Trade WebSocket (`wss://t
 | **Market data** | [QFEX Market Data](../market-data/qfex.md) |
 
 ::: warning Watch out
-- **500 ms speed bump on non-ALO orders:** QFEX delays new and modified `LIMIT` and `MARKET` orders by 500 ms before reaching the matching engine. Only `ALO` (`post_only: true`) orders and cancels bypass the speed bump.
+- **500 ms speed bump on non-ALO orders:** QFEX delays new and modified `LIMIT` and `MARKET` orders by 500 ms before reaching the matching engine to protect resting makers from latency-arbitrage takers. Only `ALO` (Add Liquidity Only, `post_only: true`) orders and cancels bypass the speed bump.
 - **Modify constraints:** QFEX `modify_order` requires the venue-assigned `order_id` (not `client_order_id`), replaces `order_id` with a new UUID on success, and rejects partially filled orders (`CANNOT_MODIFY_PARTIAL_FILL`).
-- **Soft-liquidation reduce-only conversion:** QFEX may send an unsolicited `MODIFIED` with `order_origin: "SET_REDUCE_ONLY_ALL"` converting resting orders to `reduce_only: true`; the adapter updates local state so subsequent modifies pass the current `reduce_only` flag.
+- **Soft-liquidation `reduce_only` conversion:** when margin gets tight (before hard liquidation), QFEX may send an unsolicited `MODIFIED` with `order_origin: "SET_REDUCE_ONLY_ALL"` converting resting orders to `reduce_only: true` (so fills can only shrink the open position, never grow it); the adapter updates local state so subsequent modifies pass the current `reduce_only` flag.
 - **Live funded-account order entry has not yet been run:** verified against an in-process fake QFEX Trade WS + REST server (including HMAC reference vector, native modify, soft-liquidation, reconnect recovery, and startup/shutdown cancels).
 :::
 
@@ -32,8 +32,8 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 | Aspect | Behavior |
 | --- | --- |
-| **Submission** | WS `add_order` with `symbol`, `side` (`BUY`/`SELL`), `order_type` (`ALO` when `post_only: true`, else `LIMIT`), `order_time_in_force` (`GTC`/`IOC`), exact grid-aligned numeric `price` & `quantity`, `reduce_only: false`, unique `client_order_id`, and optional `dark: true` |
-| **Post-only (`ALO`)** | `order_type: "ALO"`, `order_time_in_force: "GTC"` — bypasses the 500 ms speed bump; crossing on entry cancels without resting (`PostOnlyWouldCross`) |
+| **Submission** | WS `add_order` with `symbol`, `side` (`BUY`/`SELL`), `order_type` (`ALO` when `post_only: true`, else `LIMIT`), `order_time_in_force` (`GTC`/`IOC`), exact grid-aligned numeric `price` & `quantity`, `reduce_only: false`, unique `client_order_id`, and optional `dark: true` (hidden from the public order book) |
+| **Post-only (`ALO`)** | `order_type: "ALO"` (Add Liquidity Only), `order_time_in_force: "GTC"` — bypasses the 500 ms speed bump; crossing on entry cancels without resting (`PostOnlyWouldCross`) |
 | **GTC / IOC (`LIMIT`)** | `order_type: "LIMIT"` with `GTC` or `IOC` — subject to QFEX's 500 ms speed bump |
 | **Cancellation** | WS `cancel_order` using `order_id` (`cancel_order_id_type: "order_id"`) after ACK, or `client_order_id` (`cancel_order_id_type: "client_order_id"`) before ACK |
 | **Modify** | WS `modify_order` using parent's venue `order_id`, `side`, `order_type`, `price`, `quantity`, and current `reduce_only`. Replaces `order_id` on `MODIFIED`; rejected modifies leave the parent resting |
@@ -122,7 +122,7 @@ Shutdown:
 
 ### Operational caveats
 
-- **Partially filled orders in `modify` mode:** QFEX rejects `modify_order` on partially filled orders (`CANNOT_MODIFY_PARTIAL_FILL`). The adapter rejects such modifies locally while keeping the parent resting; strategies running `Quoter` in `price_change_mode: "modify"` on partially fillable sizes should be aware that repricing a partially filled order will be rejected until it is cancelled or filled (use `cancel_and_replace` if frequent partial fills are expected).
+- **Partially filled orders in `modify` mode:** QFEX rejects `modify_order` on partially filled orders (`CANNOT_MODIFY_PARTIAL_FILL`). The adapter rejects such modifies locally while keeping the parent resting; strategies running `Quoter` in `price_change_mode: "modify"` on partially fillable sizes should be aware that repricing a partially filled order will be rejected until it is cancelled or filled (use `cancel_and_submit` or `cancel_then_submit` if frequent partial fills are expected; see [Price change modes](../../concepts/actors/quoter.md#price-change-modes)).
 - **Cross-process account locking:** when `account_id` is set, the runtime locks both the API key fingerprint and the `account_id` UUID across processes. When `account_id` is omitted (primary account), only the API key fingerprint is locked; use dedicated subaccounts (`account_id`) if multiple API keys exist under one login.
 
 ## Implementation Notes

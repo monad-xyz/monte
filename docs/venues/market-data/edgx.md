@@ -19,7 +19,7 @@ US equities market data on Cboe EDGX recorded via Databento under venue ID `EDGX
 ::: warning Watch out
 - **Not simulatable for execution:** `EDGX.*` instruments drive signals in signal sampling and simulation, but `QueueModel::for_instrument` returns none, so the simulator refuses orders placed on Cboe EDGX instruments.
 - **Replay clock is Databento's gateway (`ts_recv`), not our host:** unlike every other WebSocket venue (which replays on local recorder receive time), `tsRecvNs` reflects arrival at Databento's gateway. Live runs still use the strategy's local receive time.
-- **Unknown trade sides (`N`) are inferred:** some equity prints arrive with side `N`; raw `N` is archived, and live/replay infer buy/sell from the current BBO and then the tick rule.
+- **Unknown trade sides (`N`) are inferred:** some equity prints (such as hidden midpoint fills or unattributed reports) arrive with aggressor side `N`; raw `N` is archived, and live/replay infer buy/sell from the current BBO and fall back to the tick rule (comparing the print price to the previous trade).
 - **MBO backfills download pre-window volume:** seeding `MBO` defaults to the prior `20:30 America/New_York` maintenance pause, which incurs metered historical data volume before `WRITE_START_NS`.
 :::
 
@@ -31,8 +31,8 @@ Each `(dataset, schema)` subscription is its own namespace, so the same share re
 
 | Dataset | Schema (`DATABENTO_SCHEMA`) | Namespace | Book | Trades |
 | --- | --- | --- | --- | --- |
-| `EDGX.PITCH` | `mbp-10` *(default)* | `DBMBP10` | 10-level depth on Cboe EDGX Depth (`MBP-10`) | Cboe EDGX Depth prints (publisher 8) |
-| `EDGX.PITCH` | `mbo` | `DBMBO` | Full L3 order-by-order book on Cboe EDGX Depth (`MBO`) + 1-minute snapshots in `snapshots/` | Inline `MBO` `Trade` records (`Fill` records are archived without emitting duplicate trades or book reductions) |
+| `EDGX.PITCH` | `mbp-10` *(default)* | `DBMBP10` | Market-by-Price top 10 aggregated levels on Cboe EDGX Depth (`MBP-10`) | Cboe EDGX Depth prints (publisher 8) |
+| `EDGX.PITCH` | `mbo` | `DBMBO` | Full L3 Market-by-Order (`MBO`, individual resting orders with queue position) on Cboe EDGX Depth + 1-minute snapshots in `snapshots/` | Inline `MBO` `Trade` records (`Fill` records are archived without emitting duplicate trades or book reductions) |
 
 Other DBN schemas (`MBP-1`, `OHLCV`, `TBBO`, `BBO`, `Statistics`, `Status`) are not recorded. Databento does not offer a separate `EDGX.BASIC` dataset; `EDGX.PITCH` is the single Cboe EDGX dataset. (Cboe's other US equities exchanges — [BZX](bats.md) `BATS.PITCH`, BYX `BATY.PITCH`, and EDGA `EDGA.PITCH` — are separate datasets.)
 
@@ -47,15 +47,15 @@ Other DBN schemas (`MBP-1`, `OHLCV`, `TBBO`, `BBO`, `Statistics`, `Status`) are 
 - **Order-by-order subscription (`MBO`):** resolves to `SourceExchange::DatabentoMbo("EDGX")` (`is_order_by_order() == true`, `feed_waits_for_a_snapshot() == true`).
   - Live recording connects with `use_snapshot(true)` to seed resting orders, writes every raw MBO record (`Add`, `Modify`, `Cancel`, `Clear`, `Trade`, `Fill`) to `events/`, and emits a full resting-book snapshot every minute (to `snapshots/` and live as `RecorderBookSnapshot`) once complete (`F_SNAPSHOT`→`F_LAST`, `Clear`, or archived snapshot).
   - Replay seeds from the latest snapshot at or before the start time, fast-forwards to the start, and runs the same `MboBookState` normalizer live uses. Snapshots preserve each order's `queueSequence` and `nextQueueSequence` so replay matches live `queue_sequence` values.
-  - In `EDGX.PITCH` MBO, Databento sets `F_PUBLISHER_SPECIFIC` on `Add` records for Retail Priority Orders (RPOs); the raw flags byte is preserved in the archive.
+  - In `EDGX.PITCH` MBO, Databento sets `F_PUBLISHER_SPECIFIC` on `Add` records for Retail Priority Orders (RPOs — retail limit orders that jump ahead of non-retail orders in queue priority at the same price); the raw flags byte is preserved in the archive.
 - **Engine handling:** neither `Other("EDGX")` nor `DatabentoMbo("EDGX")` is capped by `max_book_depth_bps` or applies trades to the book; `MBO` gets the Engine's order-by-order stale-order and snapshot guards. See [How Much Book The Engine Keeps](../../concepts/market-data.md#how-much-book-the-engine-keeps) and [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades).
 - **`mbp-10` vs. `mbo` benchmarks:** both schemas derive from the same Cboe EDGX Depth stream; historical parity, latency/volume measurements against Databento data, and live gateway-to-host delivery latency have not yet been benchmarked.
 
 ### Trades and book alignment
 
-- **One trade per message:** from `Trades` (`MBP-10`) or inline `Action::Trade` (`MBO`). `MBO` `Action::Fill` records are archived without emitting a second trade or mutating the book (Databento pairs fills with `Cancel` records).
+- **One trade per message:** from `Trades` (`MBP-10`) or inline `Action::Trade` (`MBO`). `MBO` `Action::Fill` records are archived but ignored downstream because Databento already pairs each fill with a `Cancel` for book removal and a `Trade` for the execution print.
 - **Publishers:** `EDGX.PITCH` has a single publisher (publisher 8, Cboe EDGX Depth), so `trade_publishers` is empty in `crates/venues/src/databento.rs` and the instrument carries every trade.
-- **Side inference:** prints with side `N` are archived raw; live and replay infer `Buy`/`Sell` from the current BBO, falling back to the tick rule. Prints without positive price and size are dropped (`level_events::is_print`); see [Trades](../../architecture/venue-book-messages.md#trades).
+- **Side inference:** prints with side `N` (unattributed or hidden executions) are archived raw; live and replay infer `Buy`/`Sell` from the current BBO, falling back to the tick rule (whether the print price moved up or down from the prior trade). Prints without positive price and size are dropped (`level_events::is_print`); see [Trades](../../architecture/venue-book-messages.md#trades).
 - **Simulation:** no queue model or trading adapter is wired in (`QueueModel::for_instrument` returns none for `SourceExchange::Other` and `SourceExchange::DatabentoMbo`).
 
 ### Clock and latency

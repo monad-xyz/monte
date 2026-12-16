@@ -29,6 +29,13 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 ## Orders
 
+### How CLMM limit orders work (and what v4 adds)
+
+Uniswap v4 uses the same Concentrated Liquidity Market Maker (CLMM) limit-order model as [Uniswap v3](univ3.md#how-clmm-limit-orders-work): fee tiers are in **pips** (`10^-6`, e.g. `_500` = `5 bps`), a single-sided LP tick range acts as a passive maker limit order earning swap fees as rebates, an unburned fill unwinds if price reverses (motivating auto-burn), `QueueModel::Clmm` de-grosses fee-inclusive book/swap prices to match the pre-fee pool tick grid, and address-sorted `currency0 < currency1` produces inverted pools when quote sorts first. Two v4-specific mechanics matter here:
+
+- **Hooks are refused:** v4 pools can attach arbitrary smart-contract callbacks ("hooks") that alter swap math or charge dynamic fees, so startup refuses hooked and dynamic-fee pools because `MonteClmmExecutor` and `QueueModel::Clmm` assume standard constant-fee AMM math.
+- **Flash accounting:** instead of transferring tokens in and out on every step, `PoolManager` tracks net token deltas inside a single `unlock()` callback — so `v4ReplaceLimit` burns the old LP range and mints the new one, settling only the net token difference in one transfer.
+
 | Order kind | Contract call | Mechanics |
 | --- | --- | --- |
 | **IOC (`Aggressor`)** | `v4Swap` | `Buy` runs `exactOutput` (`amountSpecified > 0`); `Sell` runs `exactInput` (`amountSpecified < 0`) for named base, capped at `sqrtPriceLimitX96` (net of pool fee). Inverted pools (`currency0` = quote) flip `zeroForOne` (`Buy` = `true`, `Sell` = `false`) and use reciprocal raw price |
@@ -45,7 +52,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 ## Position and Margin
 
-- **Spot:** `target_base_quantity` is required; starting position = executor named-base balance − `target_base_quantity` (inverted pools return `[named_base, named_quote]` so `venue_starting_positions` always tracks the named base).
+- **Spot:** `target_base_quantity` is required; starting position = executor named-base balance − `target_base_quantity` (inverted pools return `[named_base, named_quote]` so `venue_starting_positions` always tracks the named base; see [Position At Startup](../../operations/live-strategies.md#position-at-startup)).
 - **Executor custody:** trading balances live in `MonteClmmExecutor` (`eth_getBalance(executor)` for the chain's native asset `MON`/`ETH`/`HYPE` at `address(0)`, `balanceOf(executor)` for ERC-20s), while EOA native gas is reported separately via `native_balance`.
 
 ## Startup and Shutdown

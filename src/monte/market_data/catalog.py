@@ -202,9 +202,9 @@ MARKET_DIR_LAYOUTS: dict[str, tuple[frozenset[str], int, int]] = {
     "afperps": (frozenset({"order_events", "orderbook_snapshots", "funding"}), 1, 3),
     "kuru": (frozenset({"incremental", "snapshot"}), 1, 3),
     "kuru2": (frozenset({"incremental", "snapshot"}), 1, 3),
-    "perpl": (frozenset({"order_events", "orderbook_snapshots"}), 1, 3),
     "univ3": (frozenset({"incremental", "snapshot"}), 2, 4),
     "univ4": (frozenset({"incremental", "snapshot"}), 2, 4),
+    "slipstream": (frozenset({"incremental", "snapshot"}), 2, 4),
     "coinbase": (frozenset({"events"}), 1, 3),
     "cdc": (frozenset({"events"}), 1, 3),
     "kraken": (frozenset({"events"}), 1, 3),
@@ -217,6 +217,7 @@ MARKET_DIR_LAYOUTS: dict[str, tuple[frozenset[str], int, int]] = {
     "pyth": (frozenset({"events"}), 1, 3),
     "arcx": (frozenset({"events", "snapshots"}), 2, 4),
     "bats": (frozenset({"events", "snapshots"}), 2, 4),
+    "based": (frozenset({"events"}), 2, 4),
     "binance": (frozenset({"events"}), 2, 4),
     "bitget": (frozenset({"events"}), 2, 4),
     "db": (frozenset({"events", "snapshots"}), 2, 4),
@@ -231,6 +232,31 @@ MARKET_DIR_LAYOUTS: dict[str, tuple[frozenset[str], int, int]] = {
     "extended": (frozenset({"events"}), 2, 4),
     "lighter": (frozenset({"events"}), 2, 4),
     "atlas": (frozenset({"events"}), 2, 4),
+    "tardis": (frozenset({"events"}), 2, 4),
+}
+
+# Tardis archives live under `tardis/<tardis_exchange>/events/<symbol>/...`
+# while their segment headers carry the underlying venue's canonical instrument ID.
+TARDIS_EXCHANGE_VENUES: dict[str, str] = {
+    "binance": "BINANCE",
+    "binance-futures": "BINANCE",
+    "bitget": "BITGET",
+    "bitget-futures": "BITGET",
+    "bybit-spot": "BYBIT",
+    "bybit": "BYBIT",
+    "coinbase": "COINBASE",
+    "crypto-com": "CDC",
+    "gate-io": "GATE",
+    "gate-io-futures": "GATE",
+    "hyperliquid": "HYPERLIQUID",
+    "kraken": "KRAKEN",
+    "kucoin": "KUCOIN",
+    "kucoin-futures": "KUCOIN",
+    "lighter": "LIGHTER",
+    "okex": "OKX",
+    "okex-swap": "OKX",
+    "polymarket": "POLYMARKET",
+    "upbit": "UPBIT",
 }
 
 
@@ -264,7 +290,12 @@ def classify_partition(
         matched_depth = 3
     else:
         return None
-    venue = exchange.upper()
+    if exchange == "tardis":
+        venue = TARDIS_EXCHANGE_VENUES.get(prefix[1].lower())
+        if venue is None:
+            return None
+    else:
+        venue = exchange.upper()
     instrument = header_instrument(segment_path) or _sidecar_instrument(segment_path)
     if instrument is None:
         market_dir = "/".join(prefix[:matched_depth])

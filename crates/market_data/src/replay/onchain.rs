@@ -91,6 +91,18 @@ pub(crate) trait OnchainReplay {
     fn row_position(row: &Self::Row) -> Self::Position;
     fn row_log(row: &Self::Row) -> Self::Log;
     fn apply(book: &mut Self::Book, row: Self::Row) -> Result<Vec<MarketDataUpdate>>;
+
+    /// Refresh out-of-band boundary state (such as Slipstream dynamic fees captured
+    /// in minute snapshots) when continuing across replay windows.
+    fn refresh_on_continue(
+        &self,
+        _root: &Path,
+        _book: &mut Self::Book,
+        _last_position: Option<Self::Position>,
+        _start_ns: i64,
+    ) -> Result<Option<MarketDataPacket>> {
+        Ok(None)
+    }
 }
 
 /// The packets `venue` replays over `start_ns..end_ns`.
@@ -102,10 +114,13 @@ pub(crate) fn load_packets<V: OnchainReplay>(
     end_ns: Timestamp,
     require_end_coverage: bool,
     continuation: Option<&mut ReplayContinuation>,
+    #[cfg(feature = "profiling")] mut profile: Option<&mut super::HistoricalReplayProfile>,
 ) -> Result<Vec<MarketDataPacket>> {
     let start = i64::try_from(start_ns)?;
     let end = i64::try_from(end_ns)?;
     let continuing = continuation.as_ref().is_some_and(|state| state.initialized);
+    #[cfg(feature = "profiling")]
+    let avro_start = super::replay_profile_start(profile.as_deref());
 
     let mut packets = Vec::new();
     // Used when this replay is not continuous; otherwise the seeded book and
@@ -136,6 +151,11 @@ pub(crate) fn load_packets<V: OnchainReplay>(
         .book
         .as_mut()
         .with_context(|| format!("{} replay state was not seeded", V::VENUE))?;
+    if continuing
+        && let Some(packet) = venue.refresh_on_continue(root, book, state.last_position, start)?
+    {
+        packets.push(packet);
+    }
 
     let roots = venue.incremental_roots(root);
     let mut files = Vec::new();
@@ -193,6 +213,8 @@ pub(crate) fn load_packets<V: OnchainReplay>(
     if let Some(last) = rows.last() {
         state.last_position = Some(V::row_position(last));
     }
+    #[cfg(feature = "profiling")]
+    super::record_replay_avro_read(profile.as_deref_mut(), avro_start, rows.len());
 
     packets.extend(collect_packets(
         rows,
@@ -205,7 +227,7 @@ pub(crate) fn load_packets<V: OnchainReplay>(
             Ok(updates)
         },
         #[cfg(feature = "profiling")]
-        None,
+        profile.as_deref_mut(),
     )?);
 
     if let Some(state) = continuation {

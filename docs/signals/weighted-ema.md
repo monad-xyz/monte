@@ -3,6 +3,14 @@
 Weight- or quantity-weighted exponential moving average updated whenever an
 explicit `clock` signal is valid and nonzero.
 
+Unlike [`VolumeClockedEMA`](volume-clocked-ema.md)—whose decay advances in
+proportion to observed volume, making it invariant to whether a trade prints as
+one fill or ten small fills—`WeightedEMA` applies a fixed `alpha` decay on every
+clock event. That makes `WeightedEMA` flexible for time-clocked or
+dynamically weighted inputs (for example, paired with
+[`TimeClock`](time-clock.md)), though when clocked by individual trades its
+memory decays faster if orders fragment into many small fills.
+
 ```text
 alpha       = 2.0 / (max(length, 2.0) + 1.0)
 num         = alpha * (input * weight) + (1.0 - alpha) * prev_num
@@ -36,16 +44,17 @@ weighted_ema = num / den
 ## Python Usage
 
 ```python
-from monte.signals import Constant, Expression, TradeAttrImpulse, WeightedEMA
+from monte.signals import Constant, TradeAttrImpulse, WeightedEMA
 
 trade_price = TradeAttrImpulse("COINBASE.MONUSD", attr="price")
 trade_qty = TradeAttrImpulse("COINBASE.MONUSD", attr="quantity")
-trade_clock = Expression("s0 != 0", [trade_qty])
 
+# Any valid nonzero clock triggers an update, so trade_qty (which resets to 0
+# after each packet) serves directly as a per-trade clock.
 ew_trade_price = WeightedEMA(
     input=trade_price,
     weight=trade_qty,
-    clock=trade_clock,
+    clock=trade_qty,
     length=Constant(40),
 )
 ```

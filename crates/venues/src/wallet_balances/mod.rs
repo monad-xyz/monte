@@ -31,16 +31,12 @@ pub enum BalanceSource {
     Kuru2 {
         market: String,
         account_id: Option<u64>,
+        order_entry: crate::kuru::v2::Kuru2OrderEntry,
     },
     Crystal {
         market: String,
         router: String,
         deposited: bool,
-    },
-    Perpl {
-        exchange: String,
-        market_id: u64,
-        instrument: String,
     },
     Clmm(crate::clmm::balances::ClmmBalanceSource),
     HelloTrade {
@@ -76,6 +72,8 @@ pub enum BalanceSource {
         inst_id: String,
         credentials: crate::okx::OkxCredentials,
     },
+    /// Based (Atlas) spot or perpetual account, signed with the Based API key.
+    Based(crate::based::BalanceConfig),
     /// Spot (`/api/v3/account`) or USD-M perpetual (`/fapi/v2/account`), signed
     /// with the strategy's Binance API key and secret.
     Binance {
@@ -146,7 +144,9 @@ impl BalanceReader {
                 }
             }
             BalanceSource::Atlas { .. } => check_atlas_owner(&owner)?,
-            BalanceSource::Binance { .. } | BalanceSource::Bybit { .. } => {}
+            BalanceSource::Based(_)
+            | BalanceSource::Binance { .. }
+            | BalanceSource::Bybit { .. } => {}
             BalanceSource::Extended(_)
             | BalanceSource::Coinbase { .. }
             | BalanceSource::Polymarket(_)
@@ -234,6 +234,16 @@ impl BalanceReader {
                 inst_id,
                 credentials,
             } => okx::read_okx_balances(rest_url, inst_id, credentials),
+            BalanceSource::Based(cfg) => binance::read_binance_dialect_balances(
+                "Based",
+                &cfg.rest_url,
+                cfg.category == crate::based::Category::Perp,
+                &cfg.symbol,
+                &cfg.base,
+                &cfg.quote,
+                &cfg.api_key,
+                &cfg.api_secret,
+            ),
             BalanceSource::Binance {
                 rest_url,
                 category,
@@ -282,9 +292,9 @@ impl BalanceReader {
                     },
                 ])
             }
-            BalanceSource::Kuru2 { market, account_id } => {
-                self.read_kuru2_balances(&self.owner, market, *account_id)
-            }
+            BalanceSource::Kuru2 {
+                market, account_id, ..
+            } => self.read_kuru2_balances(&self.owner, market, *account_id),
             BalanceSource::Crystal {
                 market,
                 router,
@@ -297,17 +307,22 @@ impl BalanceReader {
                     .ok_or_else(|| EvmError::new("Balance RPC is not configured"))?;
                 crate::clmm::balances::read_clmm_executor_balances(rpc, clmm)
             }
-            BalanceSource::Perpl {
-                exchange,
-                market_id,
-                instrument,
-            } => self.read_perpl_balances(&self.owner, exchange, *market_id, instrument),
         }
     }
 
     /// MON held directly by the account, which pays gas; `None` for venues
-    /// that send no transactions (HelloTrade, Hyperliquid, Lighter).
+    /// that send no transactions (HelloTrade, Hyperliquid, Lighter, KURU2
+    /// through Kuru Relay).
     pub fn native_balance(&self) -> Result<Option<String>> {
+        if matches!(
+            self.source,
+            BalanceSource::Kuru2 {
+                order_entry: crate::kuru::v2::Kuru2OrderEntry::Relay,
+                ..
+            }
+        ) {
+            return Ok(None);
+        }
         let Some(rpc) = &self.rpc else {
             return Ok(None);
         };

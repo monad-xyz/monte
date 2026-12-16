@@ -165,13 +165,6 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             requires_post_only: true,
             ..NO_ADAPTER
         },
-        // `Change` names the exchange's order ID, which only the ack provides.
-        // No cancel-all: `execOrders` takes a `Cancel` per order.
-        "PERPL" => VenueCapabilities {
-            client_order_ids: false,
-            requires_post_only: true,
-            ..NO_ADAPTER
-        },
         // The trader order ID is assigned before sending; no modify. A signed
         // `cancelAll` with `targetScope` `Instrument` cancels the instrument,
         // and each order it removes gets its own `Cancelled` report (measured
@@ -278,6 +271,24 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             requires_post_only: false,
             fills_report_fees: true,
             cancel_all: false,
+        },
+        // Established from Based API documentation (docs.based.trade/differences)
+        // and the Based API server implementation (apps/api, rust/crates/based-api):
+        // orders carry a client order ID (`newClientOrderId`) assigned before
+        // sending, and cancels (`DELETE /fapi/v1/order`) and modifies
+        // (`PUT /fapi/v1/order`) take `origClientOrderId`. `PUT /fapi/v1/order`
+        // runs Atlas's atomic one-step replace under the same `orderId` and
+        // `clientOrderId`; a refused modify (such as a post-only `GTX` order
+        // moved to a crossing price, `-5022`) leaves the parent resting.
+        // Because `clientOrderId` is reused across modifies, modifies are not
+        // pipelined. Resting orders need not be post-only. Every fill reports
+        // its commission and quote commission asset (`n`/`N` and `commission`).
+        // `DELETE /fapi/v1/allOpenOrders` scoped to one symbol cancels all
+        // resting orders on that symbol and emits a `CANCELED` report per order.
+        "BASED" => VenueCapabilities {
+            rejected_modify_keeps_parent: true,
+            cancel_all: true,
+            ..NO_ADAPTER
         },
         // Established from Binance Spot and USD-M Futures API documentation;
         // `rejected_modify_keeps_parent: false` was measured on USD-M testnet,
@@ -477,16 +488,6 @@ mod tests {
                 false,
             ),
             (
-                "PERPL",
-                false,
-                ModifySupport::Supported,
-                true,
-                ModifyPipelining::None,
-                true,
-                true,
-                false,
-            ),
-            (
                 "HELLOTRADE",
                 true,
                 ModifySupport::Unsupported,
@@ -565,6 +566,16 @@ mod tests {
                 false,
                 true,
                 false,
+            ),
+            (
+                "BASED",
+                true,
+                ModifySupport::Supported,
+                true,
+                ModifyPipelining::None,
+                false,
+                true,
+                true,
             ),
             (
                 "BINANCE",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
@@ -245,19 +246,69 @@ def build_signal_sampling_plan(
     return DispatchPlan(kind="signal_sampling", job_id=job_id, shards=tuple(shards))
 
 
-def execute_plan(plan: DispatchPlan) -> list[subprocess.CompletedProcess[str]]:
-    results: list[subprocess.CompletedProcess[str]] = []
+_CARGO_BUILD_OR_RUN_RE = re.compile(
+    r"""(?:^|[\s;&|('"\\/])cargo(?:\s+(?:\+\S+|--[a-zA-Z0-9-]+(?:=\S+)?|-[a-zA-Z0-9]+))*\s+(?:run|build)(?:[\s'"|;&)]|$)"""
+)
+
+
+def validate_max_workers(max_workers: int) -> int:
+    if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
+        raise ValueError("max_workers must be an integer >= 1")
+    return max_workers
+
+
+def command_uses_cargo_run(command: str) -> bool:
+    return bool(_CARGO_BUILD_OR_RUN_RE.search(command))
+
+
+def _uses_cargo_run(argv: tuple[str, ...]) -> bool:
+    return command_uses_cargo_run(" ".join(argv))
+
+
+def _execute_shard(shard: DispatchShard) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(shard.argv),
+        input=json.dumps(shard.stdin_spec, separators=(",", ":")),
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+
+
+def execute_plan(
+    plan: DispatchPlan,
+    *,
+    max_workers: int = 1,
+) -> list[subprocess.CompletedProcess[str]]:
+    validate_max_workers(max_workers)
+    if max_workers == 1 or len(plan.shards) <= 1:
+        return [_execute_shard(shard) for shard in plan.shards]
+    shards_per_target: dict[tuple[str | None, str | None], list[DispatchShard]] = {}
     for shard in plan.shards:
-        results.append(
-            subprocess.run(
-                list(shard.argv),
-                input=json.dumps(shard.stdin_spec, separators=(",", ":")),
-                text=True,
-                capture_output=True,
-                check=True,
+        target_key = (shard.server.host, shard.server.repo_path)
+        shards_per_target.setdefault(target_key, []).append(shard)
+    for (host, repo_path), target_shards in shards_per_target.items():
+        if len(target_shards) > 1 and any(_uses_cargo_run(s.argv) for s in target_shards):
+            server_names = ", ".join(sorted({s.server.name for s in target_shards}))
+            target_desc = f"{host or 'local'}:{repo_path or '.'}"
+            raise ValueError(
+                f"max_workers > 1 requires a prebuilt signal_sampling binary on "
+                f"{target_desc} (servers: {server_names}; got `cargo run`/`cargo build`, "
+                f"which contends on Cargo's target/ lock; set signal_sampling_command "
+                f"to e.g. target/release/signal_sampling)"
             )
-        )
-    return results
+    worker_count = min(max_workers, len(plan.shards))
+    pool = ThreadPoolExecutor(max_workers=worker_count)
+    try:
+        futures = [pool.submit(_execute_shard, shard) for shard in plan.shards]
+        for future in as_completed(futures):
+            future.result()
+    except BaseException:
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
+    return [future.result() for future in futures]
 
 
 def split_instrument(instrument: str) -> tuple[str, str]:
@@ -406,7 +457,7 @@ def _main_signal_sampling(args: argparse.Namespace) -> int:
     )
 
     if args.execute:
-        results = execute_plan(plan)
+        results = execute_plan(plan, max_workers=args.max_workers)
         print(
             json.dumps(
                 {
@@ -421,6 +472,16 @@ def _main_signal_sampling(args: argparse.Namespace) -> int:
 
     print(json.dumps(plan.to_dict(include_specs=args.include_specs), indent=2))
     return 0
+
+
+def _positive_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"must be an integer >= 1, got {raw!r}") from error
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {value}")
+    return value
 
 
 def _arg_parser() -> argparse.ArgumentParser:
@@ -461,6 +522,16 @@ def _arg_parser() -> argparse.ArgumentParser:
         "--execute",
         action="store_true",
         help="execute the plan; default is dry-run JSON output",
+    )
+    signal_sampling.add_argument(
+        "--max-workers",
+        type=_positive_int,
+        default=1,
+        help=(
+            "maximum number of shards to execute concurrently (default: 1; "
+            "values > 1 require a prebuilt signal_sampling_command when multiple "
+            "shards share a host/repo)"
+        ),
     )
     return parser
 

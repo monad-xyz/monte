@@ -174,6 +174,116 @@ pub(crate) fn read_all<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
     Ok(rows)
 }
 
+/// Read a single metadata value from an Avro object container file header
+/// without reading the body or parsing/validating `avro.schema`.
+///
+/// Validates the OCF magic, complete metadata map, presence of `avro.schema`,
+/// and the 16-byte sync marker so empty or half-written segments return `Err`,
+/// matching `apache_avro::Reader::new`'s readability check.
+pub(crate) fn read_header_metadata(path: &Path, target_key: &str) -> Result<Option<Vec<u8>>> {
+    use std::io::{BufRead, BufReader, Read};
+
+    const MAX_HEADER_BYTES: u64 = 16 * 1024 * 1024;
+
+    fn read_varint<R: Read>(reader: &mut R) -> Result<i64> {
+        let mut raw = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let mut byte = [0u8; 1];
+            reader.read_exact(&mut byte)?;
+            let b = byte[0];
+            raw |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return Ok(((raw >> 1) as i64) ^ -((raw & 1) as i64));
+            }
+            shift += 7;
+            ensure!(shift < 64, "Avro varint overflow");
+        }
+    }
+
+    fn read_len<R: Read>(reader: &mut R) -> Result<usize> {
+        let n = read_varint(reader)?;
+        usize::try_from(n).map_err(|_| anyhow!("negative Avro length {n}"))
+    }
+
+    fn skip_exact<R: BufRead>(reader: &mut R, mut remaining: usize) -> Result<()> {
+        while remaining > 0 {
+            let buf = reader.fill_buf()?;
+            ensure!(!buf.is_empty(), "unexpected EOF in Avro header");
+            let n = remaining.min(buf.len());
+            reader.consume(n);
+            remaining -= n;
+        }
+        Ok(())
+    }
+
+    fn read_exact_vec<R: BufRead>(reader: &mut R, len: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(len.min(8 * 1024));
+        let mut remaining = len;
+        while remaining > 0 {
+            let buf = reader.fill_buf()?;
+            ensure!(!buf.is_empty(), "unexpected EOF in Avro header");
+            let n = remaining.min(buf.len());
+            out.extend_from_slice(&buf[..n]);
+            reader.consume(n);
+            remaining -= n;
+        }
+        Ok(out)
+    }
+
+    let file =
+        std::fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut reader = BufReader::with_capacity(8 * 1024, file.take(MAX_HEADER_BYTES));
+    let mut magic = [0u8; 4];
+    reader.read_exact(&mut magic)?;
+    ensure!(&magic == MAGIC, "not an Avro object container file");
+
+    let target = target_key.as_bytes();
+    let mut key_buf = Vec::new();
+    let mut has_schema = false;
+    let mut found = None;
+    loop {
+        let raw_count = read_varint(&mut reader)?;
+        if raw_count == 0 {
+            break;
+        }
+        let count = if raw_count < 0 {
+            let _block_bytes = read_len(&mut reader)?;
+            usize::try_from(
+                raw_count
+                    .checked_neg()
+                    .ok_or_else(|| anyhow!("Avro block count overflow"))?,
+            )?
+        } else {
+            usize::try_from(raw_count)?
+        };
+        for _ in 0..count {
+            let key_len = read_len(&mut reader)?;
+            if key_len != b"avro.schema".len() && key_len != target.len() {
+                skip_exact(&mut reader, key_len)?;
+                let val_len = read_len(&mut reader)?;
+                skip_exact(&mut reader, val_len)?;
+                continue;
+            }
+            key_buf.resize(key_len, 0);
+            reader.read_exact(&mut key_buf)?;
+            let val_len = read_len(&mut reader)?;
+            if key_buf.as_slice() == b"avro.schema" {
+                has_schema = true;
+            }
+            if key_buf.as_slice() == target {
+                found = Some(read_exact_vec(&mut reader, val_len)?);
+            } else {
+                skip_exact(&mut reader, val_len)?;
+            }
+        }
+    }
+    ensure!(has_schema, "Avro header missing avro.schema");
+    let mut sync = [0u8; SYNC_LEN];
+    reader.read_exact(&mut sync)?;
+    Ok(found)
+}
+
 struct Header {
     schema: Arc<CompiledSchema>,
     codec: Codec,
@@ -235,8 +345,7 @@ impl Header {
         match self.codec {
             Codec::Null => Ok((count, Some(raw))),
             Codec::Zstandard(_) => {
-                block.clear();
-                zstd::stream::copy_decode(raw, &mut *block)
+                decompress_zstd_block(raw, block)
                     .context("failed to decompress zstd Avro block")?;
                 Ok((count, None))
             }
@@ -248,6 +357,54 @@ impl Header {
             }
         }
     }
+}
+
+fn decompress_zstd_block(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    use std::cell::RefCell;
+    use zstd::stream::raw::{Decoder as ZstdDecoder, InBuffer, Operation, OutBuffer};
+
+    thread_local! {
+        static ZSTD_DECODER: RefCell<Option<ZstdDecoder<'static>>> = const { RefCell::new(None) };
+    }
+
+    out.clear();
+    if raw.is_empty() {
+        return Ok(());
+    }
+    ZSTD_DECODER.with(|cell| -> Result<()> {
+        let mut guard = cell.borrow_mut();
+        let decoder = match guard.as_mut() {
+            Some(dec) => {
+                dec.reinit()?;
+                dec
+            }
+            None => guard.insert(ZstdDecoder::new()?),
+        };
+        let mut in_buf = InBuffer::around(raw);
+        loop {
+            if out.capacity() - out.len() < 4096 {
+                out.reserve(64 * 1024);
+            }
+            let prev_in = in_buf.pos;
+            let prev_out = out.len();
+            let mut out_buf = OutBuffer::around_pos(&mut *out, prev_out);
+            let remaining_hint = decoder.run(&mut in_buf, &mut out_buf)?;
+            let made_progress = in_buf.pos > prev_in || out.len() > prev_out;
+            if remaining_hint == 0 {
+                if in_buf.pos >= raw.len() {
+                    return Ok(());
+                }
+                decoder.reinit()?;
+                continue;
+            }
+            if !made_progress {
+                if in_buf.pos >= raw.len() {
+                    anyhow::bail!("truncated zstd Avro block");
+                }
+                anyhow::bail!("zstd decoder made no progress");
+            }
+        }
+    })
 }
 
 /// A writer schema compiled to what decoding needs: named references resolved

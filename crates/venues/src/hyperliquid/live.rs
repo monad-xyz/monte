@@ -1,14 +1,16 @@
 //! Hyperliquid order entry over its websocket, on a worker thread.
 //!
-//! Startup reads the perp from `meta`, checks that the configured instrument
-//! and tick fit it, cancels the orders the account already rests on it (see
-//! [`crate::resting_at_startup`]), sets the configured cross-margin leverage,
-//! and reads the account's position. It then opens the websocket and
-//! subscribes to the account's `orderUpdates` and `userFills`. From then on,
-//! the worker sends the strategy's requests as signed `post`s on that socket,
-//! batched per flush (see [`super::orders`]), and turns replies, updates, and
-//! fills into order events. Nothing paces requests here: one over the
-//! venue's limits comes back as a rejection like any other.
+//! Startup reads the market from `meta` (main-dex perps) or `outcomeMeta`
+//! (HIP-4 outcomes), checks that the configured instrument and tick fit it,
+//! cancels the orders the account already rests on it (see
+//! [`crate::resting_at_startup`]), sets cross-margin leverage for perps, and
+//! reads the account's position (`clearinghouseState` for perps,
+//! `spotClearinghouseState` for HIP-4 outcomes). It then opens the websocket
+//! and subscribes to the account's `orderUpdates` and `userFills`. From then
+//! on, the worker sends the strategy's requests as signed `post`s on that
+//! socket, batched per flush (see [`super::orders`]), and turns replies,
+//! updates, and fills into order events. Nothing paces requests here: one over
+//! the venue's limits comes back as a rejection like any other.
 //!
 //! A replace is one `batchModify` entry that names the old order by cloid and
 //! gives the new order its own cloid: the venue cancels the one and rests the
@@ -31,7 +33,7 @@ use super::orders::{CancelAction, HyperliquidOrders};
 use super::signing::HyperliquidSigner;
 use super::units::OrderUnits;
 use super::wire::Wire;
-use super::{MarketKind, fetch_metas, resolve};
+use super::{MarketKind, fetch_metas, outcome_asset_id, resolve};
 pub(crate) use crate::live_session::RecoveryLimits;
 use crate::live_session::{
     SessionEnd, Socket, connect, disconnected, next_json, post_json, read_frame, send_text,
@@ -83,11 +85,13 @@ fn is_volume_gate_error(error: &str) -> bool {
     error.to_ascii_lowercase().contains("enough volume traded")
 }
 
-/// Everything the venue needs to trade one Hyperliquid perp.
+/// Everything the venue needs to trade one Hyperliquid main-dex perp or HIP-4
+/// outcome market.
 #[derive(Clone)]
 pub struct HyperliquidLiveConfig {
     pub instrument: InstrumentId,
-    /// The perp's coin on the main dex, e.g. `BTC`.
+    /// The Hyperliquid coin: a main-dex perp (`BTC`) or a HIP-4 outcome side
+    /// (`#713380`).
     pub coin: String,
     pub tick_size: f64,
     /// The API root, e.g. `https://api.hyperliquid.xyz`, serving `/info`
@@ -100,9 +104,10 @@ pub struct HyperliquidLiveConfig {
     /// The account traded, when the key is an API wallet the account
     /// approved; `None` when the key is the account's own.
     pub account: Option<String>,
-    /// Cross-margin leverage for the coin, e.g. 5 for 5x. Startup sets it on
-    /// the account, so every order is margined at it.
-    pub leverage: u32,
+    /// Cross-margin leverage for a perp, e.g. `Some(5)` for 5x. Startup sets it
+    /// on the account, so every order is margined at it. Must be `None` for
+    /// fully-collateralized HIP-4 outcomes.
+    pub leverage: Option<u32>,
 }
 
 /// Check the account, open the session, and start the venue. Sends no order.
@@ -209,7 +214,9 @@ fn start(
     )
     .map_err(|error| error.message().to_owned())?;
     let (socket, dms_enabled) = runtime.block_on(async {
-        rest.set_leverage(&mut orders, config.leverage).await?;
+        if let Some(leverage) = config.leverage {
+            rest.set_leverage(&mut orders, leverage).await?;
+        }
         // Nothing rests yet, so nothing can move the position before the
         // session opens.
         orders.set_position(rest.position(&orders).await?);
@@ -705,57 +712,92 @@ impl Rest {
             .map(|_| ())
     }
 
-    /// The perp's units and mid price, after checking that `config` names a
-    /// listed main-dex perp under its instrument ID and leverage it allows.
+    /// The market's units and optional mid price (perps only), after checking
+    /// that `config` names a listed main-dex perp or HIP-4 outcome under its
+    /// instrument ID.
     async fn listing(
         &self,
         config: &HyperliquidLiveConfig,
         signer: String,
-    ) -> Result<(OrderUnits, f64), String> {
+    ) -> Result<(OrderUnits, Option<f64>), String> {
         let coin = config.coin.as_str();
         let coins = [coin.to_owned()];
-        let (spot, perps) = fetch_metas(&self.client, &self.info_url(), &coins).await?;
-        let definition = resolve(&coins, &spot, &perps)?.remove(0);
-        if definition.kind != MarketKind::Perp || definition.dex.is_some() {
-            return Err(format!(
-                "Hyperliquid {coin} is not a main-dex perp; order entry trades only those"
-            ));
-        }
+        let (spot, perps, outcomes) = fetch_metas(&self.client, &self.info_url(), &coins).await?;
+        let definition = resolve(&coins, &spot, &perps, outcomes.as_ref())?.remove(0);
         if definition.instrument != config.instrument.as_str() {
             return Err(format!(
                 "Hyperliquid names {coin} {}, not {}",
                 definition.instrument, config.instrument
             ));
         }
-        // A main-dex perp's asset index is its place in the dex's universe.
-        let (asset, listing) = perps[""]
-            .universe
-            .iter()
-            .enumerate()
-            .find(|(_, asset)| asset.name == coin)
-            .ok_or_else(|| format!("Hyperliquid lists no perp {coin}"))?;
-        if listing.is_delisted {
-            return Err(format!("Hyperliquid {coin} is delisted"));
-        }
-        if let Some(max) = listing.max_leverage
-            && config.leverage > max
-        {
-            return Err(format!(
-                "leverage {}x is above Hyperliquid's {max}x maximum for {coin}",
-                config.leverage
-            ));
-        }
-        let mids = self.info(json!({"type": "allMids"})).await?;
-        let mid = mids[coin]
-            .as_str()
-            .and_then(|text| text.parse::<f64>().ok())
-            .ok_or_else(|| format!("Hyperliquid has no mid price for {coin}"))?;
-        let asset = u32::try_from(asset).map_err(|_| format!("{coin} asset index out of range"))?;
+        let units = match definition.kind {
+            MarketKind::Perp if definition.dex.is_none() => {
+                let leverage = config.leverage.ok_or_else(|| {
+                    format!("Hyperliquid main-dex perp {coin} requires leverage")
+                })?;
+                // A main-dex perp's asset index is its place in the dex's universe.
+                let (asset, listing) = perps[""]
+                    .universe
+                    .iter()
+                    .enumerate()
+                    .find(|(_, asset)| asset.name == coin)
+                    .ok_or_else(|| format!("Hyperliquid lists no perp {coin}"))?;
+                if listing.is_delisted {
+                    return Err(format!("Hyperliquid {coin} is delisted"));
+                }
+                if let Some(max) = listing.max_leverage
+                    && leverage > max
+                {
+                    return Err(format!(
+                        "leverage {leverage}x is above Hyperliquid's {max}x maximum for {coin}"
+                    ));
+                }
+                let asset = u32::try_from(asset)
+                    .map_err(|_| format!("{coin} asset index out of range"))?;
+                OrderUnits::new(asset, coin, definition.sz_decimals)
+            }
+            MarketKind::Outcome => {
+                if config.leverage.is_some() {
+                    return Err(format!(
+                        "Hyperliquid HIP-4 outcome {coin} is fully collateralized and takes no leverage"
+                    ));
+                }
+                if definition.quote != "USDC" {
+                    return Err(format!(
+                        "Hyperliquid HIP-4 outcome {coin} quotes in {}, not USDC",
+                        definition.quote
+                    ));
+                }
+                let outcome_id = definition
+                    .outcome_id
+                    .ok_or_else(|| format!("Hyperliquid outcome {coin} missing outcome_id"))?;
+                let side = definition
+                    .outcome_side
+                    .ok_or_else(|| format!("Hyperliquid outcome {coin} missing outcome_side"))?;
+                let asset = outcome_asset_id(outcome_id, side)?;
+                OrderUnits::new_outcome(asset, coin)
+            }
+            MarketKind::Perp | MarketKind::Spot => {
+                return Err(format!(
+                    "Hyperliquid {coin} is neither a main-dex perp nor a HIP-4 outcome; order entry trades only those"
+                ));
+            }
+        };
+        let mid = if units.kind() == MarketKind::Outcome {
+            None
+        } else {
+            let mids = self.info(json!({"type": "allMids"})).await?;
+            let mid = mids[coin]
+                .as_str()
+                .and_then(|text| text.parse::<f64>().ok())
+                .ok_or_else(|| format!("Hyperliquid has no mid price for {coin}"))?;
+            Some(mid)
+        };
         eprintln!(
-            "Hyperliquid: trading {coin} (asset {asset}) for account {} with signer {signer}",
-            self.account
+            "Hyperliquid: trading {coin} (asset {}) for account {} with signer {signer}",
+            units.asset, self.account
         );
-        Ok((OrderUnits::new(asset, coin, definition.sz_decimals), mid))
+        Ok((units, mid))
     }
 
     /// Set the coin's cross-margin leverage.
@@ -780,12 +822,26 @@ impl Rest {
         Ok(())
     }
 
-    /// The account's position in the coin, in lots.
+    /// The account's position in the coin, in lots. Perps read `clearinghouseState`;
+    /// HIP-4 outcomes read the `+<encoding>` share balance from `spotClearinghouseState`.
     pub(crate) async fn position(&self, orders: &HyperliquidOrders) -> Result<i128, String> {
-        let state = self
-            .info(json!({"type": "clearinghouseState", "user": self.account}))
-            .await?;
-        orders.state_position(&state)
+        if orders.units().kind() == MarketKind::Outcome {
+            let balance_coin = orders.units().balance_coin().ok_or_else(|| {
+                format!(
+                    "Hyperliquid outcome {} has no balance token",
+                    orders.units().coin
+                )
+            })?;
+            let state = self
+                .info(json!({"type": "spotClearinghouseState", "user": self.account}))
+                .await?;
+            orders.spot_balance_position(&state, &balance_coin)
+        } else {
+            let state = self
+                .info(json!({"type": "clearinghouseState", "user": self.account}))
+                .await?;
+            orders.state_position(&state)
+        }
     }
 
     /// Log how much of the account's request budget is spent: past its cap,

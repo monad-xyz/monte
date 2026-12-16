@@ -18,9 +18,9 @@ On-chain order-by-order perpetuals feed for Aftermath Perpetuals on Sui mainnet,
 | **Config hot-reload** | No — restart `monte-recorder-aftermath-perps` after editing `instruments` |
 
 ::: warning Watch out
-- **Expired orders stay on-chain until touched:** Aftermath does not emit a cancel when an order's `expiration_timestamp_ms` passes. An expired order remains in the on-chain book (and in this feed) until a match removes it — arriving as a `FilledMakerOrders` entry with `filled_size == 0` (also used for expire-maker self-trade prevention) rather than a `CanceledOrder`, printing no trade. A top-of-book quote can therefore be an unfillable expired order.
+- **Expired orders stay on-chain until touched:** Aftermath does not emit a cancel when an order's `expiration_timestamp_ms` passes. An expired order remains in the on-chain book (and in this feed) until a match removes it — arriving as a `FilledMakerOrders` entry with `filled_size == 0` (also used for expire-maker self-trade prevention, which cancels an account's own resting maker order instead of letting it match its incoming taker order) rather than a `CanceledOrder`, printing no trade. A top-of-book quote can therefore be an unfillable expired order.
 - **Pre-checkpoint streaming is not live yet:** `SUI_FEED_MODE=executed` (`AftermathExecutedFeed` in `monte_venues::sui::chain`) currently returns `FeedError::NotYetAvailable` rather than falling back silently. Live market data and passive fill ingestion currently run on finalized Sui gRPC v2 checkpoints (~225 ms cadence); recorders never connect directly to Sui validators.
-- **Funding rows omit index/mark prices today:** `UpdatedFunding` and `SettledFunding` archive cumulative funding rates and per-account settlements to the `funding` stream, while `index_price_e9` and `mark_price_e9` are currently `null`.
+- **Funding rows omit index/mark prices today:** `UpdatedFunding` and `SettledFunding` archive cumulative funding rates and per-account settlements (periodic payments between longs and shorts that anchor a perpetual to its spot index price, while mark price serves as the liquidation reference) to the `funding` stream, while `index_price_e9` and `mark_price_e9` are currently `null`.
 :::
 
 Shared on-chain recording behavior (modes, windows, snapshots, resume): [On-chain Recording Engine](../../reference/market-data-spec/onchain-engine.md). Order entry: [Aftermath Perps Order Entry](../order-entry/aftermath-perps.md).
@@ -53,7 +53,7 @@ Book-building rules (`SourceExchange::AftermathPerps`):
 - **Order IDs:** a `u128` encoding side, price, and priority:
   - ask: `price << 64 | counter`
   - bid: `(price ^ u64::MAX) << 64 | counter`
-  The top bit distinguishes sides; a smaller ID has higher priority on either side, and `counter` orders two orders at the same price.
+  Bit-flipping bid prices with `u64::MAX` makes higher bids produce smaller keys so the best bid sorts first in the ascending B+ tree, matching how lower asks sort first. The top bit distinguishes sides, a smaller ID has higher priority on either side, and `counter` orders two orders at the same price.
 - **Scale:** prices in order IDs and sizes in events are raw integers with 9 decimals (`1e9` scale).
 - **Live stream subjects:** publishes on `md.afperps.<symbol>.default` (e.g. `md.afperps.btcusdcp.default`).
 
@@ -102,7 +102,7 @@ Zero-size `FilledMakerOrders` removals (`filled_size == 0`, `remaining_size == 0
 
 | Reason | Meaning |
 | --- | --- |
-| `4` | Reduce-only resting order clipped to maker's position |
+| `4` | Reduce-only resting order clipped to maker's position (an order restricted to shrinking an existing position is trimmed or canceled once it would exceed that position) |
 | `5` | Resting order's `expiration_timestamp_ms` has passed |
 | `6` | Resting order belongs to taker's own account (not expired) |
 | `7` | Maker fill restored due to bad debt |

@@ -23,7 +23,6 @@ class RepoInvariantsTests(unittest.TestCase):
             cfg = root / "crates/market_data/config"
             cfg.mkdir(parents=True)
             (cfg / "instrument-metadata.json").write_text("{}")
-            (cfg / "perpl-market-ids.json").write_text("{}")
             (cfg / "extra.json").write_text("{}")
             errors = inv.check_market_data_config_dir(root)
             self.assertEqual(len(errors), 1)

@@ -1,4 +1,4 @@
-//! Order entry's connection to an on-chain venue (Crystal, Perpl): each call
+//! Order entry's connection to an on-chain venue (Crystal): each call
 //! goes out on the shared [`SyncSender`], and polling reads back, in chain
 //! order, this account's receipts and the venue's logs that concern it, such
 //! as other users' fills of its resting orders.
@@ -34,7 +34,7 @@ fn error(message: impl Into<String>) -> ExecutionError {
     ExecutionError::new(message)
 }
 
-pub const MONAD_CHAIN_ID: u64 = 143;
+pub use super::chains::{MONAD_CHAIN_ID, MONAD_TESTNET_CHAIN_ID};
 
 pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often polling checks the account's confirmed nonce for another sender.
@@ -209,10 +209,8 @@ pub struct RpcTransport {
     rpc: JsonRpc,
     config: RpcTransportConfig,
     fees: GasFees,
-    /// `None` for a transport that only watches an account (see
-    /// [`RpcTransport::connect_watching`]), which refuses to send.
-    signer: Option<EvmLocalSigner>,
-    /// The account whose transactions this transport sends or watches.
+    signer: EvmLocalSigner,
+    /// The account whose transactions this transport sends and watches.
     address: String,
     sender: SyncSender,
     sent_tx: mpsc::Sender<Sent>,
@@ -277,43 +275,10 @@ impl RpcTransport {
         let signer = EvmLocalSigner::from_private_key_hex(&config.private_key_hex)
             .map_err(|_| error("invalid EVM signing key"))?;
         let topics = topics(&signer.address_hex())?;
-        let mut client = Self::unchecked(venue, chain_id, config, Some(signer), contract, topics)?;
-        if client.number("eth_chainId", json!([]))? != chain_id {
-            return Err(error(format!("{venue} RPC is not chain {chain_id}")));
-        }
+        let mut client = Self::unchecked(venue, chain_id, config, signer, contract, topics)?;
+        client.rpc.ensure_chain_id(venue, chain_id)?;
         let next_nonce = next_nonce_none_pending(&client.rpc, &client.address(), venue)?;
         client.sender.start_nonces_at(next_nonce);
-        client.start_reading()?;
-        Ok(client)
-    }
-
-    /// A transport that holds no key: it reads the chain and polls the
-    /// contract's logs for account `address` exactly as [`Self::connect`]
-    /// does, and refuses every send. For a venue whose orders another party
-    /// submits on chain (Perpl's order forwarding).
-    pub(crate) fn connect_watching(
-        venue: &'static str,
-        chain_id: u64,
-        rpc_url: String,
-        fees: FeeCaps,
-        contract: String,
-        address: &str,
-        topics: impl FnOnce(&str) -> Result<LogTopics>,
-    ) -> Result<Self> {
-        parse_contract_address(&contract).map_err(|e| error(format!("{venue}: {e}")))?;
-        let address = format!("0x{}", hex::encode(parse_contract_address(address)?));
-        let topics = topics(&address)?;
-        let config = RpcTransportConfig {
-            rpc_url,
-            private_key_hex: String::new(),
-            fees,
-            pending_timeout: MAX_SEND_DURATION + Duration::from_secs(1),
-        };
-        let mut client = Self::unchecked(venue, chain_id, config, None, contract, topics)?;
-        client.address = address;
-        if client.number("eth_chainId", json!([]))? != chain_id {
-            return Err(error(format!("{venue} RPC is not chain {chain_id}")));
-        }
         client.start_reading()?;
         Ok(client)
     }
@@ -341,13 +306,11 @@ impl RpcTransport {
         venue: &'static str,
         chain_id: u64,
         config: RpcTransportConfig,
-        signer: Option<EvmLocalSigner>,
+        signer: EvmLocalSigner,
         contract: String,
         topics: LogTopics,
     ) -> Result<Self> {
-        let address = signer
-            .as_ref()
-            .map_or_else(String::new, EvmLocalSigner::address_hex);
+        let address = signer.address_hex();
         let rpc = JsonRpc::new(config.rpc_url.clone(), Some(RPC_TIMEOUT))?;
         let sender = SyncSender::new(venue, &config.rpc_url, NonceSequence::default())?;
         let (sent_tx, sent_rx) = mpsc::channel();
@@ -832,12 +795,7 @@ impl ChainTransport for RpcTransport {
         if let Some(fault) = &self.fault {
             return Err(fault.clone());
         }
-        let Some(signer) = &self.signer else {
-            return Err(error(format!(
-                "{} transport only watches {}; it sends nothing",
-                self.venue, self.address
-            )));
-        };
+        let signer = &self.signer;
         let (max_fee_per_gas, max_priority_fee_per_gas) = self.fees.current();
         let to = parse_contract_address(&self.contract)?;
         // The sequence is local: a node's pending count can omit a transaction

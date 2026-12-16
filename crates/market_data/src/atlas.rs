@@ -1,16 +1,18 @@
-//! The ATLAS recorder: each recorded market's `order_book` (a snapshot on
-//! subscribe, then absolute level changes) and `trades` streams from
-//! `/market/ws`, archived per market and published to the live stream.
+//! The ATLAS recorder: each recorded market's real-time `bbo` (depth 1)
+//! arbitrated over 50 ms-conflated `order_book` (a snapshot on subscribe, then
+//! absolute level changes, up to 500 levels/side) via [`MergedBook`], plus
+//! `trades` from `/market/ws`, archived per market and published live.
 //!
 //! The venue numbers each subscription's frames (`seq`, from 1) and each
-//! book message (`updateId`, increasing, not contiguous; a delta names the
-//! one before it, `prevUpdateId`). A frame `seq` that skips, repeats or steps
-//! back, or a delta whose `prevUpdateId` is past the book's `updateId`, means
-//! frames were lost: the recorder drops that subscription's frames,
-//! unsubscribes and subscribes again, and the venue's new snapshot replaces
-//! the book. A delta at or before the book's `updateId` is stale and skipped.
-//! A trades snapshot (the last 50 trades, sent on subscribe) is history, not
-//! new trades, and is not recorded.
+//! `order_book` message (`updateId`, increasing, not contiguous; a delta names
+//! the one before it, `prevUpdateId`). A frame `seq` that skips, repeats or
+//! steps back, or a delta whose `prevUpdateId` is past the book's `updateId`,
+//! means frames were lost: the recorder drops that subscription's frames,
+//! invalidates that depth in `MergedBook` (keeping the surviving book depth
+//! live or emitting an empty `Snapshot` unseed marker if neither remains
+//! synced), and unsubscribes and subscribes again. A delta at or before the
+//! book's `updateId` is stale and skipped. A trades snapshot (the last 50
+//! trades, sent on subscribe) is history, not new trades, and is not recorded.
 //!
 //! The recorder exits with an error when the socket ends or the venue closes
 //! a subscription (`stream.closed`), so the service manager restarts it.
@@ -20,6 +22,7 @@ use crate::level_events::{ArchivedTradeSide, Level, LevelChange, LevelPayload, T
 use crate::live_publish::{
     BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
 };
+use crate::merged_book::{DepthSpec, MergedBook, MergedUpdate};
 use crate::recorded_instruments::load_recorded;
 use crate::recorder_common::{
     AvroCodecChoice, ShutdownSignal, WsLevel, WsStr, env_var_any, market_data_root_env,
@@ -52,6 +55,26 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 /// The venue as error messages name it.
 const VENUE: &str = "ATLAS";
 const DATA_DIR_NAME: &str = "atlas";
+const BBO_DEPTH: u16 = 1;
+const ORDER_BOOK_DEPTH: u16 = 500;
+const DEPTH_SPECS: &[DepthSpec] = &[
+    DepthSpec {
+        depth: BBO_DEPTH,
+        incremental: false,
+    },
+    DepthSpec {
+        depth: ORDER_BOOK_DEPTH,
+        incremental: true,
+    },
+];
+
+/// Parse `<core_seq>` from an ATLAS `tradeId` (`"core:<seq>:<idx>"`), which
+/// shares `order_book`'s monotonic `updateId` sequence space.
+pub(crate) fn parse_trade_core_seq(trade_id: &str) -> Option<u64> {
+    let rest = trade_id.strip_prefix("core:")?;
+    let (seq, _) = rest.split_once(':')?;
+    seq.parse().ok()
+}
 
 pub async fn run_from_env() -> Result<()> {
     dotenv().ok();
@@ -69,6 +92,7 @@ pub async fn run_from_env() -> Result<()> {
 enum Stream {
     OrderBook,
     Trades,
+    Bbo,
 }
 
 impl Stream {
@@ -76,6 +100,7 @@ impl Stream {
         match self {
             Self::OrderBook => "order_book",
             Self::Trades => "trades",
+            Self::Bbo => "bbo",
         }
     }
 }
@@ -131,7 +156,13 @@ impl App {
                             config.segment_duration,
                         )?,
                         config: market.clone(),
+                        book: MergedBook::new(DEPTH_SPECS),
                         book_update_id: None,
+                        last_book_ts_ns: None,
+                        last_book_merge_seq: None,
+                        last_bbo_ts_ms: None,
+                        last_bbo_ts_ns: None,
+                        bbo_sub_ms: 0,
                     },
                 ))
             })
@@ -163,7 +194,7 @@ impl App {
             .with_context(|| format!("failed to connect {url}"))?;
         let market_ids: Vec<u64> = self.markets.keys().copied().collect();
         for market_id in market_ids {
-            for stream in [Stream::OrderBook, Stream::Trades] {
+            for stream in [Stream::OrderBook, Stream::Trades, Stream::Bbo] {
                 self.subscribe(&mut ws, market_id, stream).await?;
             }
         }
@@ -229,7 +260,8 @@ impl App {
         self.next_id += 1;
         let mut params = json!({"stream": stream.name(), "marketId": market_id});
         if stream == Stream::OrderBook {
-            // Every change, not 50 ms conflations.
+            // Request unbatched deltas; ATLAS currently still serves 50 ms
+            // conflations for `"0ms"`, so `bbo` is arbitrated on top.
             params["interval"] = json!("0ms");
         }
         let request = json!({"jsonrpc": "2.0", "id": id, "method": "atlas.subscribe",
@@ -284,6 +316,10 @@ impl App {
                 if let Ok(message) = serde_json::from_str::<WsBookNotification<'_>>(text) {
                     return self.on_book_params(message.params, received_ns);
                 }
+            } else if rest.starts_with("bbo\"") {
+                if let Ok(message) = serde_json::from_str::<WsBboNotification<'_>>(text) {
+                    return self.on_bbo_params(message.params, received_ns);
+                }
             } else if rest.starts_with("trades\"")
                 && let Ok(message) = serde_json::from_str::<WsTradesNotification<'_>>(text)
             {
@@ -303,6 +339,14 @@ impl App {
                 let params: WsBookParams<'_> = serde_json::from_str(raw.get())
                     .with_context(|| format!("bad ATLAS order_book params: {text}"))?;
                 self.on_book_params(params, received_ns)
+            }
+            Some("stream.bbo") => {
+                let raw = route
+                    .params
+                    .ok_or_else(|| anyhow!("ATLAS bbo frame without params: {text}"))?;
+                let params: WsBboParams<'_> = serde_json::from_str(raw.get())
+                    .with_context(|| format!("bad ATLAS bbo params: {text}"))?;
+                self.on_bbo_params(params, received_ns)
             }
             Some("stream.trades") => {
                 let raw = route
@@ -365,16 +409,29 @@ impl App {
         subscription_id: &str,
         market_id: u64,
         stream: Stream,
-    ) -> (String, u64, Stream) {
+        received_ns: i64,
+    ) -> Result<(String, u64, Stream)> {
         self.subscriptions.remove(subscription_id);
         let owned = subscription_id.to_owned();
         self.unsubscribed.insert(owned.clone());
-        if stream == Stream::OrderBook
-            && let Some(market) = self.markets.get_mut(&market_id)
-        {
-            market.book_update_id = None;
+        if let Some(market) = self.markets.get_mut(&market_id) {
+            match stream {
+                Stream::OrderBook => {
+                    market.book_update_id = None;
+                    market.last_book_ts_ns = None;
+                    market.last_book_merge_seq = None;
+                    market.invalidate_depth(ORDER_BOOK_DEPTH, received_ns)?;
+                }
+                Stream::Bbo => {
+                    market.last_bbo_ts_ms = None;
+                    market.last_bbo_ts_ns = None;
+                    market.bbo_sub_ms = 0;
+                    market.invalidate_depth(BBO_DEPTH, received_ns)?;
+                }
+                Stream::Trades => {}
+            }
         }
-        (owned, market_id, stream)
+        Ok((owned, market_id, stream))
     }
 
     /// Check subscription existence and monotonic `seq`.
@@ -382,6 +439,7 @@ impl App {
         &mut self,
         subscription_id: &str,
         seq: Option<u64>,
+        received_ns: i64,
     ) -> Result<SeqCheck> {
         let Some(subscription) = self.subscriptions.get(subscription_id) else {
             return Ok(SeqCheck::Unknown);
@@ -391,9 +449,12 @@ impl App {
         let expected_seq = subscription.seq.map_or(1, |last| last + 1);
         let seq = seq.context("ATLAS frame without seq")?;
         if seq != expected_seq {
-            return Ok(SeqCheck::Lost(
-                self.drop_lost(subscription_id, market_id, stream),
-            ));
+            return Ok(SeqCheck::Lost(self.drop_lost(
+                subscription_id,
+                market_id,
+                stream,
+                received_ns,
+            )?));
         }
         if let Some(subscription) = self.subscriptions.get_mut(subscription_id) {
             subscription.seq = Some(seq);
@@ -411,16 +472,16 @@ impl App {
         received_ns: i64,
     ) -> Result<Option<(String, u64, Stream)>> {
         let subscription_id = params.subscription_id.as_deref().unwrap_or_default();
-        let (market_id, stream, seq) = match self.check_subscription_seq(subscription_id, params.seq)?
-        {
-            SeqCheck::Ready {
-                market_id,
-                stream,
-                seq,
-            } => (market_id, stream, seq),
-            SeqCheck::Unknown => return Ok(None),
-            SeqCheck::Lost(lost) => return Ok(Some(lost)),
-        };
+        let (market_id, stream, seq) =
+            match self.check_subscription_seq(subscription_id, params.seq, received_ns)? {
+                SeqCheck::Ready {
+                    market_id,
+                    stream,
+                    seq,
+                } => (market_id, stream, seq),
+                SeqCheck::Unknown => return Ok(None),
+                SeqCheck::Lost(lost) => return Ok(Some(lost)),
+            };
         ensure!(
             stream == Stream::OrderBook,
             "ATLAS order_book frame arrived for {} subscription {subscription_id:?}",
@@ -437,8 +498,41 @@ impl App {
         )? {
             Ok(None)
         } else {
-            Ok(Some(self.drop_lost(subscription_id, market_id, stream)))
+            Ok(Some(self.drop_lost(
+                subscription_id,
+                market_id,
+                stream,
+                received_ns,
+            )?))
         }
+    }
+
+    fn on_bbo_params(
+        &mut self,
+        params: WsBboParams<'_>,
+        received_ns: i64,
+    ) -> Result<Option<(String, u64, Stream)>> {
+        let subscription_id = params.subscription_id.as_deref().unwrap_or_default();
+        let (market_id, stream, seq) =
+            match self.check_subscription_seq(subscription_id, params.seq, received_ns)? {
+                SeqCheck::Ready {
+                    market_id,
+                    stream,
+                    seq,
+                } => (market_id, stream, seq),
+                SeqCheck::Unknown => return Ok(None),
+                SeqCheck::Lost(lost) => return Ok(Some(lost)),
+            };
+        ensure!(
+            stream == Stream::Bbo,
+            "ATLAS bbo frame arrived for {} subscription {subscription_id:?}",
+            stream.name()
+        );
+        let Some(market) = self.markets.get_mut(&market_id) else {
+            return Ok(None);
+        };
+        market.on_bbo(params.data, seq, received_ns)?;
+        Ok(None)
     }
 
     fn on_trades_params(
@@ -447,16 +541,16 @@ impl App {
         received_ns: i64,
     ) -> Result<Option<(String, u64, Stream)>> {
         let subscription_id = params.subscription_id.as_deref().unwrap_or_default();
-        let (market_id, stream, seq) = match self.check_subscription_seq(subscription_id, params.seq)?
-        {
-            SeqCheck::Ready {
-                market_id,
-                stream,
-                seq,
-            } => (market_id, stream, seq),
-            SeqCheck::Unknown => return Ok(None),
-            SeqCheck::Lost(lost) => return Ok(Some(lost)),
-        };
+        let (market_id, stream, seq) =
+            match self.check_subscription_seq(subscription_id, params.seq, received_ns)? {
+                SeqCheck::Ready {
+                    market_id,
+                    stream,
+                    seq,
+                } => (market_id, stream, seq),
+                SeqCheck::Unknown => return Ok(None),
+                SeqCheck::Lost(lost) => return Ok(Some(lost)),
+            };
         ensure!(
             stream == Stream::Trades,
             "ATLAS trades frame arrived for {} subscription {subscription_id:?}",
@@ -568,6 +662,36 @@ struct WsBookData<'a> {
 }
 
 #[derive(Deserialize)]
+struct WsBboNotification<'a> {
+    #[serde(borrow)]
+    params: WsBboParams<'a>,
+}
+
+#[derive(Deserialize)]
+struct WsBboParams<'a> {
+    #[serde(rename = "subscriptionId", default, borrow)]
+    subscription_id: Option<WsStr<'a>>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_or_str")]
+    seq: Option<u64>,
+    #[serde(borrow)]
+    data: WsBboData<'a>,
+}
+
+#[derive(Deserialize)]
+struct WsBboData<'a> {
+    #[serde(default, borrow)]
+    b: Option<WsStr<'a>>,
+    #[serde(rename = "B", default, borrow)]
+    bid_size: Option<WsStr<'a>>,
+    #[serde(default, borrow)]
+    a: Option<WsStr<'a>>,
+    #[serde(rename = "A", default, borrow)]
+    ask_size: Option<WsStr<'a>>,
+    #[serde(rename = "T", default)]
+    timestamp: Option<WsTimestampMs>,
+}
+
+#[derive(Deserialize)]
 struct WsTradesNotification<'a> {
     #[serde(borrow)]
     params: WsTradesParams<'a>,
@@ -675,12 +799,21 @@ impl<'de> Deserialize<'de> for WsTimestampMs {
 }
 
 /// A timestamp in milliseconds: absent/null falls back to `received_ns`,
+/// integer or decimal string converts to nanoseconds. Returns `(ts_ns, ts_ms)`.
+fn parse_timestamp_ns_and_ms(
+    value: Option<WsTimestampMs>,
+    received_ns: i64,
+) -> Result<(i64, i64)> {
+    match value {
+        None => Ok((received_ns, received_ns / 1_000_000)),
+        Some(WsTimestampMs(ms)) => Ok((timestamp_ms_to_ns(VENUE, ms)?, ms)),
+    }
+}
+
+/// A timestamp in milliseconds: absent/null falls back to `received_ns`,
 /// integer or decimal string converts to nanoseconds.
 fn parse_timestamp_ns(value: Option<WsTimestampMs>, received_ns: i64) -> Result<i64> {
-    match value {
-        None => Ok(received_ns),
-        Some(WsTimestampMs(ms)) => timestamp_ms_to_ns(VENUE, ms),
-    }
+    parse_timestamp_ns_and_ms(value, received_ns).map(|(ns, _)| ns)
 }
 
 fn parse_level(level: WsLevel<'_>) -> Result<Level> {
@@ -692,15 +825,117 @@ fn parse_level(level: WsLevel<'_>) -> Result<Level> {
     })
 }
 
+fn parse_bbo_side(price: Option<&str>, size: Option<&str>) -> Result<Vec<Level>> {
+    let (Some(price), Some(size)) = (price, size) else {
+        return Ok(Vec::new());
+    };
+    if price.is_empty() || size.is_empty() {
+        return Ok(Vec::new());
+    }
+    let size = parse_non_negative_decimal_f64(VENUE, size, "bbo size")?;
+    if size == 0.0 {
+        return Ok(Vec::new());
+    }
+    let price = parse_positive_decimal_f64(VENUE, price, "bbo price")?;
+    Ok(vec![Level { price, size }])
+}
+
+fn order_book_merge_seq(ts_ms: i64) -> i64 {
+    (ts_ms << 16) | 0xFFFF
+}
+
 struct MarketRuntime {
     config: MarketConfig,
     live: LiveBatcher,
     writer: BackgroundAvroWriter,
-    /// The book's last `updateId`, once a snapshot set it.
+    /// Multi-depth arbitrator: real-time `bbo` (depth 1) over 50 ms
+    /// `order_book` (depth 500), ordered by venue millisecond timestamp.
+    book: MergedBook,
+    /// The `order_book` stream's last `updateId`, once a snapshot set it.
     book_update_id: Option<u64>,
+    /// Last venue timestamp (ns) seen on `order_book`.
+    last_book_ts_ns: Option<i64>,
+    /// Monotonic floor for `order_book` `MergedBook` sequence so a venue clock
+    /// step backward cannot let an older `bbo` reclaim ownership.
+    last_book_merge_seq: Option<i64>,
+    /// Last millisecond timestamp accepted from `bbo`, paired with a sub-ms
+    /// tie-breaker so multiple real-time `bbo` updates within one millisecond
+    /// are all applied rather than dropped as stale.
+    last_bbo_ts_ms: Option<i64>,
+    /// Last venue timestamp (ns) accepted from `bbo`.
+    last_bbo_ts_ns: Option<i64>,
+    bbo_sub_ms: u16,
 }
 
 impl MarketRuntime {
+    fn next_bbo_merge_seq(&mut self, ts_ms: i64) -> i64 {
+        match self.last_bbo_ts_ms {
+            Some(prev) if ts_ms == prev => {
+                self.bbo_sub_ms = self.bbo_sub_ms.saturating_add(1).min(0xFFFE);
+                (ts_ms << 16) | i64::from(self.bbo_sub_ms)
+            }
+            Some(prev) if ts_ms < prev => ts_ms << 16,
+            _ => {
+                self.last_bbo_ts_ms = Some(ts_ms);
+                self.bbo_sub_ms = 0;
+                ts_ms << 16
+            }
+        }
+    }
+
+    fn emit_merged_update(
+        &mut self,
+        update: MergedUpdate,
+        timestamp_ns: i64,
+        received_ns: i64,
+        source_sequence: Option<i64>,
+        prev_update_id: Option<i64>,
+        stream_seq: Option<i64>,
+    ) {
+        let payload = match update {
+            MergedUpdate::Snapshot { bids, asks } => AtlasPayload::Snapshot { bids, asks },
+            MergedUpdate::Changes(changes) if changes.is_empty() => return,
+            MergedUpdate::Changes(changes) => AtlasPayload::L2Update { changes },
+        };
+        self.append(AtlasEvent {
+            timestamp_ns,
+            received_timestamp_ns: received_ns,
+            kind: self.config.kind,
+            symbol: Arc::clone(&self.config.symbol),
+            market_id: self.config.market_id,
+            source_sequence,
+            prev_update_id,
+            stream_seq,
+            payload,
+        });
+    }
+
+    fn invalidate_depth(&mut self, depth: u16, received_ns: i64) -> Result<()> {
+        if !self.book.is_depth_synced(depth) {
+            return Ok(());
+        }
+        let update = self.book.invalidate_depth(depth)?;
+        let (timestamp_ns, source_sequence) = match &update {
+            // Empty unseed snapshot carries no venue timestamp or sequence.
+            MergedUpdate::Snapshot { .. } => (received_ns, None),
+            // Surviving depth remains synced: stamp with its venue timestamp
+            // (and `book_update_id` if `order_book` survived) rather than
+            // local `received_ns`, which would poison venue-time trade gating.
+            MergedUpdate::Changes(_) => {
+                if self.book.is_depth_synced(ORDER_BOOK_DEPTH) {
+                    (
+                        self.last_book_ts_ns.unwrap_or(received_ns),
+                        self.book_update_id.and_then(|id| i64::try_from(id).ok()),
+                    )
+                } else {
+                    (self.last_bbo_ts_ns.unwrap_or(received_ns), None)
+                }
+            }
+        };
+        self.emit_merged_update(update, timestamp_ns, received_ns, source_sequence, None, None);
+        Ok(())
+    }
+
     /// One `order_book` frame. `false` when the book lost messages.
     fn on_book(
         &mut self,
@@ -711,8 +946,15 @@ impl MarketRuntime {
     ) -> Result<bool> {
         let update_id = data.update_id.context("ATLAS book without updateId")?;
         let prev_update_id = data.prev_update_id;
-        let timestamp_ns = parse_timestamp_ns(data.timestamp, received_ns)?;
-        let payload = if snapshot {
+        let (timestamp_ns, ts_ms) = parse_timestamp_ns_and_ms(data.timestamp, received_ns)?;
+        let raw_merge_seq = order_book_merge_seq(ts_ms);
+        let merge_seq = if snapshot {
+            raw_merge_seq
+        } else {
+            self.last_book_merge_seq
+                .map_or(raw_merge_seq, |prev| prev.max(raw_merge_seq))
+        };
+        let merged = if snapshot {
             let raw_bids = data
                 .bids
                 .ok_or_else(|| anyhow!("ATLAS order_book bids is not an array"))?;
@@ -727,7 +969,8 @@ impl MarketRuntime {
             for level in raw_asks {
                 asks.push(parse_level(level)?);
             }
-            AtlasPayload::Snapshot { bids, asks }
+            self.book
+                .apply_incremental_snapshot(ORDER_BOOK_DEPTH, merge_seq, &bids, &asks)?
         } else {
             let Some(book) = self.book_update_id else {
                 // No snapshot yet: nothing to apply the change to.
@@ -761,21 +1004,62 @@ impl MarketRuntime {
                     size: level.size,
                 });
             }
-            AtlasPayload::L2Update { changes }
+            self.book
+                .apply_incremental_delta(ORDER_BOOK_DEPTH, merge_seq, &changes)?
         };
         self.book_update_id = Some(update_id);
-        self.append(AtlasEvent {
-            timestamp_ns,
-            received_timestamp_ns: received_ns,
-            kind: self.config.kind,
-            symbol: Arc::clone(&self.config.symbol),
-            market_id: self.config.market_id,
-            source_sequence: i64::try_from(update_id).ok(),
-            prev_update_id: prev_update_id.and_then(|id| i64::try_from(id).ok()),
-            stream_seq: i64::try_from(seq).ok(),
-            payload,
-        });
+        self.last_book_ts_ns = Some(timestamp_ns);
+        self.last_book_merge_seq = Some(merge_seq);
+        // If `order_book` snapshots while a fresher `bbo` is already synced,
+        // `MergedBook` retains `bbo`'s fresher top-of-book; stamp the merged
+        // snapshot with the fresher venue timestamp so downstream trade gating
+        // does not step `last_book_venue_timestamp_ns` backward.
+        let emit_ts_ns = match (&merged, self.last_bbo_ts_ns) {
+            (MergedUpdate::Snapshot { .. }, Some(bbo_ts))
+                if self.book.is_depth_synced(BBO_DEPTH) =>
+            {
+                timestamp_ns.max(bbo_ts)
+            }
+            _ => timestamp_ns,
+        };
+        self.emit_merged_update(
+            merged,
+            emit_ts_ns,
+            received_ns,
+            i64::try_from(update_id).ok(),
+            prev_update_id.and_then(|id| i64::try_from(id).ok()),
+            i64::try_from(seq).ok(),
+        );
         Ok(true)
+    }
+
+    fn on_bbo(&mut self, data: WsBboData<'_>, seq: u64, received_ns: i64) -> Result<()> {
+        // Never mix local `received_ns` into the venue-ms `merge_seq` space.
+        let Some(ts_ms) = data.timestamp.map(|WsTimestampMs(ms)| ms).or(self.last_bbo_ts_ms) else {
+            return Ok(());
+        };
+        let timestamp_ns = timestamp_ms_to_ns(VENUE, ts_ms)?;
+        let bids = parse_bbo_side(data.b.as_deref(), data.bid_size.as_deref())?;
+        let asks = parse_bbo_side(data.a.as_deref(), data.ask_size.as_deref())?;
+        let merge_seq = self.next_bbo_merge_seq(ts_ms);
+        let applied = self
+            .book
+            .apply_fast_snapshot(BBO_DEPTH, merge_seq, &bids, &asks)?;
+        if applied.accepted {
+            self.last_bbo_ts_ns = Some(
+                self.last_bbo_ts_ns
+                    .map_or(timestamp_ns, |prev| prev.max(timestamp_ns)),
+            );
+            self.emit_merged_update(
+                applied.update,
+                timestamp_ns,
+                received_ns,
+                None,
+                None,
+                i64::try_from(seq).ok(),
+            );
+        }
+        Ok(())
     }
 
     fn on_trade(&mut self, trade: WsTrade<'_>, seq: u64, received_ns: i64) -> Result<()> {
@@ -788,13 +1072,15 @@ impl MarketRuntime {
                 .unwrap_or_else(|| raw.get().to_owned()),
             None => "null".to_owned(),
         };
+        let source_sequence =
+            parse_trade_core_seq(&trade_id).and_then(|core_seq| i64::try_from(core_seq).ok());
         self.append(AtlasEvent {
             timestamp_ns,
             received_timestamp_ns: received_ns,
             kind: self.config.kind,
             symbol: Arc::clone(&self.config.symbol),
             market_id: self.config.market_id,
-            source_sequence: None,
+            source_sequence,
             prev_update_id: None,
             stream_seq: i64::try_from(seq).ok(),
             payload: AtlasPayload::Trade {
@@ -820,6 +1106,11 @@ impl MarketRuntime {
 
     fn append(&mut self, event: AtlasEvent) {
         let updates = event.payload.live_updates(ArchivedTradeSide::Aggressor);
+        // Keep distinct `(event_ts_ns, source_sequence)` in separate live
+        // envelopes so `order_book`, `bbo`, and `trades` drained in one read
+        // never clobber each other's venue timestamp or sequence.
+        self.live
+            .flush_if_metadata_differs(event.timestamp_ns, event.source_sequence);
         let sequence_number = self.live.add(
             event.timestamp_ns,
             event.received_timestamp_ns,

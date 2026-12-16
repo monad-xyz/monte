@@ -161,6 +161,30 @@ impl HyperliquidOrders {
         Ok(total)
     }
 
+    /// This HIP-4 outcome side's share balance (`+<encoding>`) in a
+    /// `spotClearinghouseState` reply, in lots (whole shares). Missing entry
+    /// means zero shares held.
+    pub(crate) fn spot_balance_position(
+        &self,
+        state: &Value,
+        balance_coin: &str,
+    ) -> Result<i128, String> {
+        let balances = state["balances"]
+            .as_array()
+            .ok_or_else(|| format!("Hyperliquid spot state without balances: {state}"))?;
+        let mut total = 0i128;
+        for entry in balances {
+            if entry["coin"].as_str() != Some(balance_coin) {
+                continue;
+            }
+            let size = entry["total"]
+                .as_str()
+                .ok_or_else(|| format!("Hyperliquid spot balance without total: {entry}"))?;
+            total += i128::from(self.units.reported_quantity(size)?);
+        }
+        Ok(total)
+    }
+
     pub(crate) fn position_text(&self, position: i128) -> String {
         self.units.signed_quantity_text(position)
     }

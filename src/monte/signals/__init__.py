@@ -27,7 +27,7 @@ from .component import (
     VolumeClockedEMA,
     WeightedEMA,
 )
-from .market_update import BlockchainAttr, ExternalScalar, MarketDataCounter
+from .market_update import BlockchainAttr, CandleField, ExternalScalar, MarketDataCounter
 from .serde import (
     SIGNAL_MODULES_ENV,
     deserialize_signal,
@@ -49,6 +49,7 @@ __all__ = [
     "BlockchainAttr",
     "BollingerBand",
     "BookField",
+    "CandleField",
     "Cond",
     "Constant",
     "EMA",

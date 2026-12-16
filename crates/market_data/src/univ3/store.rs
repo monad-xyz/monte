@@ -253,6 +253,8 @@ pub(crate) fn from_stored_snapshot(snapshot: &StoredSnapshot) -> Result<PoolStat
             .parse()
             .context("invalid stored liquidity")?,
         protocol_fee: 0,
+        dynamic_fee_pips: None,
+        unstaked_fee_pips: None,
         net,
     })
 }
@@ -319,6 +321,8 @@ mod tests {
             tick: -323_660,
             liquidity: 3_749_703_481_471_636_580,
             protocol_fee: 0,
+            dynamic_fee_pips: None,
+            unstaked_fee_pips: None,
             net: BTreeMap::from([(-324_540, 5), (-323_640, -5)]),
         };
         let row = to_stored_snapshot(&pool, 9, 126_600_889, "0xabc").unwrap();

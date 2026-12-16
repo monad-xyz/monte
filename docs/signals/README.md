@@ -2,7 +2,9 @@
 
 Built-in Signals in the `signals` crate and how to choose and compose them in
 Python without writing Rust. New to how Signals work (validity, impulses,
-callbacks)? Read [Signals](../concepts/signals.md) first.
+callbacks)? Read [Signals](../concepts/signals.md) first, and see the
+[Trading & Market-Making Primer](../trading-primer.md) for trading terms like
+BBO, bps, and notional.
 
 Every Signal config has an `id` and a `type`; the Python wrappers in
 `src/monte/signals` compute deterministic IDs as:
@@ -29,8 +31,11 @@ Key rules:
 - **Fit signals** (`monte.fit_signals`) add fitting metadata and a
   stable feature name around a Signal or recipe; `get_signal()` returns the
   concrete graph. See [Fit Signals](fit-signals.md).
-- **Limit book walks on thin books with `max_depth_bps`.** Without it a stray
-  far-away order can dominate [`PriceForNotional`](price-for-notional.md) or
+- **Limit book walks on thin books with `max_depth_bps`.** A **book walk**
+  simulates filling an order across successive book levels to compute a
+  size-weighted fill price; without `max_depth_bps` (in basis points;
+  `1 bps = 0.01%`), a stray far-away order can dominate
+  [`PriceForNotional`](price-for-notional.md) or
   [`PriceForSize`](price-for-size.md). The fit signals and signal families
   default to 25 bps, so their feature names carry `_d25`; deep walks may need a
   wider limit.
@@ -68,13 +73,14 @@ instrument's order book.
 
 ## Trade And Metadata Signals
 
-Feed subscribers that expose trades, chain metadata, or packet/update counts.
+Signals that expose trades, completed candles, chain metadata, or packet/update counts.
 
 | Signal | Description |
 | --- | --- |
 | [`TradeAttrImpulse`](trade-attr-impulse.md) | Per-trade impulse emitting `side`, `price`, `quantity`, or `signed_quantity`. |
 | [`TradePacketAccumulatorImpulse`](trade-packet-accumulator-impulse.md) | Packet-local trade aggregate impulse (`count`, `quantity`, `signed_quantity`, `average_price`, `notional`, `buy_notional`, `sell_notional`, `min_price`, `max_price`). |
 | [`AggressorTradeImpulse`](aggressor-trade-impulse.md) | Running-mode aggressor trade impulse combining multi-fill sweeps by venue aggressor key (`count`, `quantity`, `signed_quantity`, `average_price`, `notional`, `buy_notional`, `sell_notional`, `min_price`, `max_price`, `side`, `aggressor_key`). |
+| [`CandleField`](candle-field.md) | Open, high, low, close or base volume in historical candle replay. |
 | [`BlockchainAttr`](blockchain-attr.md) | Chain metadata carried by an on-chain feed (`BlockNumber`, `TransactionIndex`, `LogIndex`, `TransactionHash`). |
 | [`ExternalScalar`](external-scalar.md) | Keyed numeric scalar carried on an instrument's feed via `ScalarUpdate` events, with explicit invalidation. |
 | [`MarketDataCounter`](market-data-counter.md) | Cumulative count of subscribed packets or book/trade updates for an instrument. |
@@ -164,6 +170,7 @@ from monte.signals import BookField, Cond, Expression, Invalid, Midpoint
 instrument = "KURU2.MONUSDC"
 bid = BookField(instrument, side="bid", field="price")
 ask = BookField(instrument, side="ask", field="price")
+# Relative spread (ask - bid) / midpoint <= 1%; wide spreads make midpoint unreliable.
 spread_ok = Expression("(s1 - s0) * 2 / (s1 + s0) <= 0.01", [bid, ask])
 fair_value = Cond(spread_ok, Midpoint(instrument), Invalid())
 ```
@@ -173,20 +180,27 @@ The same construction is available as `SpreadFilteredMidpointFitSignal` in
 
 ## Subscriptions, Dependencies, And Impulses
 
-Signals that read directly from market data explicitly subscribe to a feed:
+Signals that read market data subscribe to the updates they need.
 
 - **Book-update subscribers:** [`Midpoint`](midpoint.md),
   [`Microprice`](microprice.md), [`PriceForSize`](price-for-size.md),
   [`PriceForNotional`](price-for-notional.md),
   [`PriceForRestingQuantity`](price-for-resting-quantity.md),
-  [`BookField`](book-field.md), [`BlockchainAttr`](blockchain-attr.md),
+  [`BookField`](book-field.md), [`PassiveOFIImpulse`](passive-ofi-impulse.md),
+  [`BlockchainAttr`](blockchain-attr.md),
   [`MarketDataCounter`](market-data-counter.md). Book-update subscribers receive
   both single-level and multi-level book callbacks; see
   [Market-Data Callbacks](../concepts/signal-callbacks.md#market-data-callbacks).
 - **Trade-update subscribers:** [`TradeAttrImpulse`](trade-attr-impulse.md),
   [`TradePacketAccumulatorImpulse`](trade-packet-accumulator-impulse.md),
+  [`PassiveOFIImpulse`](passive-ofi-impulse.md),
   [`MarketDataCounter`](market-data-counter.md).
 - **Scalar-update subscribers:** [`ExternalScalar`](external-scalar.md).
+- **Direct `MarketDataUpdate` subscribers:**
+  [`AggressorTradeImpulse`](aggressor-trade-impulse.md) (reads raw trade
+  updates before `Feed` applies them so it can access venue-specific aggressor
+  identifiers).
+- [`CandleField`](candle-field.md) subscribes to completed candles during historical replay.
 - **Signal-dependency Signals:** [`Cond`](cond.md),
   [`Accumulator`](accumulator.md), [`Aggregate`](aggregate.md),
   [`Hold`](hold.md), [`PreviousPacket`](previous-packet.md),
@@ -195,10 +209,12 @@ Signals that read directly from market data explicitly subscribe to a feed:
   [`BollingerBand`](bollinger-band.md),
   [`LinearCombination`](linear-combination.md),
   [`TreeEnsemble`](tree-ensemble.md).
-- **Impulse Signals:** [`TradeAttrImpulse`](trade-attr-impulse.md) and
-  [`TradePacketAccumulatorImpulse`](trade-packet-accumulator-impulse.md). Their
-  value lasts only for the packet that produced it and resets during
-  after-packet cleanup. See [Impulses](../concepts/signals.md#impulses).
+- **Impulse Signals:** [`PassiveOFIImpulse`](passive-ofi-impulse.md),
+  [`TradeAttrImpulse`](trade-attr-impulse.md),
+  [`TradePacketAccumulatorImpulse`](trade-packet-accumulator-impulse.md), and
+  [`AggressorTradeImpulse`](aggressor-trade-impulse.md). Their value lasts only
+  for the packet that produced it and resets during after-packet cleanup. See
+  [Impulses](../concepts/signals.md#impulses).
 
 How subscriptions and dependencies differ is in
 [Dependencies Vs Feed Subscriptions](../concepts/signals.md#dependencies-vs-feed-subscriptions);

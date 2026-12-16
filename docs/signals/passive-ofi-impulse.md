@@ -1,8 +1,18 @@
 # PassiveOFIImpulse
 
 Packet-local [impulse](../concepts/signals.md#impulses) Signal that measures
-near-touch passive order-flow imbalance (net additions minus cancellations on
-bids vs. asks within a price band or top-N book levels).
+near-touch (close to the best bid and ask) passive order-flow imbalance (net
+additions minus cancellations on bids vs. asks within a price band in basis
+points, `1 bps = 0.01%`, or top-N book levels).
+
+Positive values reflect upward buying pressure (new bids added or resting asks
+pulled), and negative values reflect downward selling pressure (bids pulled or
+new asks added). Setting `passive_only=true` subtracts same-packet trades so
+voluntary maker cancellations are isolated from aggressive fills instead of
+double-counting trade flow. Splitting `component` into `queue_*` vs.
+`reprice_*` separates pre-move queue pulling at existing levels from post-move
+level shifts, while `decay_bps` emphasizes levels near the touch and
+`power < 1` dampens large outlier order changes.
 
 - **Feed subscription:** book and trade updates for `instrument`
 - **Impulse:** yes (resets to `0.0` during after-packet cleanup)
@@ -37,12 +47,13 @@ packet and compares it against the end-of-packet book:
     already existed on that side at the start of the packet.
   - `"reprice_add"` / `"reprice_cancel"`: quantity appearing at newly quoted
     price levels or disappearing from levels that were completely pulled.
-- `unit="notional"` weights each level's delta by its price, `unit="base"` uses
-  base quantity, and `unit="normalized"` divides by the packet's starting
-  visible depth inside the scope.
+- `unit="notional"` weights each level's delta by its price (quote currency
+  value, `price * Δqty`), `unit="base"` uses base quantity, and
+  `unit="normalized"` divides by the packet's starting visible depth inside the
+  scope.
 - `power` transforms each level's unsigned contribution as `x^power` before
   applying sign (`power=0` yields a signed count of active levels; `power=0.5`
-  dampens whale prints).
+  dampens large outlier order changes).
 
 **Reset and validity:**
 

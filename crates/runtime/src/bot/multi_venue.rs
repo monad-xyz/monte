@@ -512,13 +512,13 @@ pub(super) fn live_runtime(
             VenueConfig::AftermathPerps(_)
             | VenueConfig::Atlas(_)
             | VenueConfig::Crystal(_)
-            | VenueConfig::Perpl(_)
             | VenueConfig::HelloTrade(_)
             | VenueConfig::Hyperliquid(_)
             | VenueConfig::Extended(_)
             | VenueConfig::Kraken(_)
             | VenueConfig::Lighter(_)
             | VenueConfig::Okx(_)
+            | VenueConfig::Based(_)
             | VenueConfig::Binance(_)
             | VenueConfig::Bybit(_)
             | VenueConfig::Coinbase(_)
@@ -573,7 +573,7 @@ pub(super) fn live_runtime(
 }
 
 /// Venues signing with one key must not collide on its nonces: two that send
-/// their own transactions would take each other's nonces, and Perpl stops when
+/// their own transactions would take each other's nonces, and Crystal stops when
 /// that happens. Config validation applies the rule to key names; this
 /// applies it to the keys they hold, before any venue claims a wallet or
 /// reads the chain. A KURU2 venue through Relay sends no transaction, so it
@@ -591,6 +591,11 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                 let key = strategy_key::from_env_named(okx.api_key_env())
                     .map_err(|error| CliError::Live(format!("Okx: {error}")))?;
                 format!("okx:{}", strategy_key::api_key_fingerprint(&key))
+            }
+            VenueConfig::Based(based) => {
+                let key = strategy_key::from_env_named(based.api_key_env())
+                    .map_err(|error| CliError::Live(format!("Based: {error}")))?;
+                format!("based:{}", strategy_key::api_key_fingerprint(&key))
             }
             VenueConfig::Binance(binance) => {
                 let key = strategy_key::from_env_named(binance.api_key_env())
@@ -670,6 +675,15 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                     strategy_key::api_key_fingerprint(&creds.api_key)
                 )
             }
+            VenueConfig::Hyperliquid(hl) => {
+                let signer_addr = strategy_key::from_env_named(venue.private_key_env())
+                    .and_then(|key| strategy_key::address(&key))
+                    .map_err(|error| CliError::Live(format!("Hyperliquid: {error}")))?;
+                let account = crate::hyperliquid::hyperliquid_account(hl, &signer_addr);
+                let acct_key = format!("hyperliquid:account:{account}");
+                by_address.entry(acct_key).or_default().push(venue);
+                signer_addr
+            }
             _ if venue.signs_with_key() => strategy_key::from_env_named(venue.private_key_env())
                 .and_then(|key| strategy_key::address(&key))
                 .map_err(|error| CliError::Live(format!("{}: {error}", venue.venue_type())))?,
@@ -686,6 +700,7 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                     let key_env = match venue {
                         VenueConfig::Kraken(kraken) => kraken.api_key_env(),
                         VenueConfig::Okx(okx) => okx.api_key_env(),
+                        VenueConfig::Based(based) => based.api_key_env(),
                         VenueConfig::Binance(binance) => binance.api_key_env(),
                         VenueConfig::Bybit(bybit) => bybit.api_key_env(),
                         VenueConfig::Coinbase(cb) => cb.api_key_name_env(),
@@ -698,6 +713,11 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                         }
                         VenueConfig::Polymarket(_) if address.starts_with("polymarket:funder:") => {
                             "funder_address"
+                        }
+                        VenueConfig::Hyperliquid(_)
+                            if address.starts_with("hyperliquid:account:") =>
+                        {
+                            "account_address"
                         }
                         VenueConfig::Qfex(_) if address.starts_with("qfex:account:") => {
                             "account_id"

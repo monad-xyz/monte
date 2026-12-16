@@ -12,7 +12,7 @@ Live trading on Bybit Spot (`category: "spot"`) and linear perpetuals (`category
 | **Native modify** | No (`price_change_mode: modify` refused at startup) |
 | **Fills** | `execution.<category>` Private WS stream |
 | **Fees** | Reported per fill (`fills_report_fees: true`; fee config keys refused) |
-| **Position & margin** | UTA one-way mode (`positionIdx = 0`); linear requires `leverage`; spot uses `isLeverage = 0` and `target_base_quantity` |
+| **Position & margin** | Unified Trading Account (UTA) one-way mode (`positionIdx = 0`); linear requires `leverage`; spot uses `isLeverage = 0` and `target_base_quantity` |
 | **Startup** | Cancels own symbol; resting orders in another category/symbol stop startup |
 | **Shutdown** | REST `cancel-all` per `(category, symbol)` (`shutdown_grace_secs`: `10` s) |
 | **Dead-man switch** | None |
@@ -20,10 +20,10 @@ Live trading on Bybit Spot (`category: "spot"`) and linear perpetuals (`category
 | **Market data** | [Bybit Market Data](../market-data/bybit.md) |
 
 ::: warning Watch out
-- **No native modify:** `price_change_mode: modify` is refused at startup; use `cancel_and_submit`, `cancel_then_submit`, or `submit_then_cancel`.
+- **No native modify:** `price_change_mode: modify` is refused at startup; use `cancel_and_submit`, `cancel_then_submit`, or `submit_then_cancel` (see [Price change modes](../../concepts/actors/quoter.md#price-change-modes)).
 - **Asynchronous acceptance:** Trade WS `order.create` `retCode: 0` only confirms gateway receipt—a crossing `PostOnly` order still returns `retCode: 0` there before rejecting on the private `order` stream with `EC_PostOnlyWillTakeLiquidity`. The adapter waits for the private stream to emit `Accepted`.
 - **One subaccount and API key per strategy:** startup locks both the API key and Bybit UID (`userID`), and refuses to start if any order rests on another category or symbol.
-- **Linear requires one-way mode:** Hedge mode (`positionIdx != 0`) aborts startup.
+- **Linear requires one-way mode:** One-way holds a single net signed position per symbol, whereas hedge mode (`positionIdx != 0`) holds separate simultaneous long and short legs; hedge mode aborts startup.
 :::
 
 Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.md) · Comparison: [Order Entry](README.md#comparison).
@@ -56,9 +56,9 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 | | Spot (`category: "spot"`) | Linear perpetual (`category: "linear"`) |
 | --- | --- | --- |
-| **Margin mode** | Cash without borrowing (`isLeverage = 0`) | UTA cross margin, one-way mode (`positionIdx = 0`; hedge aborts startup) |
+| **Margin mode** | Cash without borrowing (`isLeverage = 0`) | UTA (Unified Trading Account) cross margin, one-way mode (`positionIdx = 0`; hedge aborts startup) |
 | **Leverage** | Refused in config | Required in config; validated against `leverageFilter`, set via `POST /v5/position/set-leverage` (tolerating `110043`) |
-| **Starting position** | Base `walletBalance` − `target_base_quantity` (`target_base_quantity` required live) | Read from `GET /v5/position/list` |
+| **Starting position** | Base `walletBalance` − `target_base_quantity` (`target_base_quantity` required live; see [Position At Startup](../../operations/live-strategies.md#position-at-startup)) | Read from `GET /v5/position/list` ([Position At Startup](../../operations/live-strategies.md#position-at-startup)) |
 
 ## Startup and Shutdown
 
@@ -86,7 +86,7 @@ Shutdown:
 | **Rate limits** (`10006`, `10018`, `10403`, `10429`) | Backoff | `RejectReason::RateLimited` → strategy rate-limit backoff |
 | **Lost/silent WS or Trade WS `10019` restart** | Recoverable | Rejects unsent queued requests as `NotSent`, reconnects Private WS and Trade WS with backoff, sends REST `POST /v5/order/cancel-all`, settles open orders from `/v5/execution/list` + `/v5/order/realtime` + `/v5/order/history`, and confirms linear position or spot base balance matches `initial + fills` |
 | **Unknown order or fill** | Fatal | REST `cancel-all` sweep and stop |
-| **Liquidation, ADL, or delivery** (`BustTrade`, `AdlTrade`, `Delivery`, `CancelAllBeforeLiq`, `CancelAllBeforeAdl`) | Fatal | REST `cancel-all` sweep and stop |
+| **Liquidation, ADL, or delivery** (Auto-Deleveraging forced unwind or contract expiry settlement: `BustTrade`, `AdlTrade`, `Delivery`, `CancelAllBeforeLiq`, `CancelAllBeforeAdl`) | Fatal | REST `cancel-all` sweep and stop |
 | **Unsettled acknowledged order** | Fatal | REST `cancel-all` sweep and stop |
 | **Balance or position mismatch** | Fatal | REST `cancel-all` sweep and stop |
 

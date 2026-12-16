@@ -711,6 +711,10 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
     // ordering in production and another in research: the recorder's receive
     // time, for an on-chain venue too, whose recorder also archives it on each
     // row (see `replay::receive_time`). Block time is the fallback.
+    let envelope_source_sequence = envelope.source.and_then(|source| source.source_sequence);
+    // Match `replay::venue_time`: a recorder writes `received_ts_ns` as
+    // `event_ts_ns` when the venue sent no timestamp (e.g. unseed snapshots).
+    let venue_ts_ns = event_ts_ns.filter(|ts| Some(*ts) != received_ts_ns);
     let timestamp_ns = received_ts_ns
         .or(normalized_ts_ns)
         .or(event_ts_ns)
@@ -738,7 +742,7 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
         return Ok(Some(ParsedEnvelope { meta, packet: None }));
     }
 
-    let parsed_updates = decode_wire_update_list(updates, &meta.instrument, timestamp_ns)?;
+    let parsed_updates = decode_wire_update_list(updates, &meta.instrument, timestamp_ns, envelope_source_sequence, venue_ts_ns)?;
     let packet = if let Some(first) = parsed_updates.first() {
         let first_ts = first.timestamp();
         anyhow::ensure!(
@@ -770,15 +774,19 @@ pub(crate) fn decode_wire_updates(
                 .context("invalid canonical wire updates JSON")?,
         }
     };
-    decode_wire_update_list(updates, instrument, timestamp_ns)
+    decode_wire_update_list(updates, instrument, timestamp_ns, None, None)
 }
 
 fn decode_wire_update_list(
     updates: Vec<WireUpdate>,
     instrument: &InstrumentId,
     timestamp_ns: Timestamp,
+    envelope_source_sequence: Option<u64>,
+    venue_ts_ns: Option<i64>,
 ) -> Result<Vec<MarketDataUpdate>> {
-    let onchain = SourceExchange::from_instrument(instrument).is_onchain();
+    let source = SourceExchange::from_instrument(instrument);
+    let seq_gated = source.trades_lead_the_book_by_sequence();
+    let onchain = source.is_onchain();
     let mut parsed_updates = Vec::with_capacity(updates.len());
     let mut pending_book_updates = Vec::new();
     for update in updates {
@@ -808,17 +816,30 @@ fn decode_wire_update_list(
                 side,
                 price,
                 quantity,
-            }) => vec![MarketDataUpdate::trade_update(
-                instrument.clone(),
-                TradeUpdate::new(timestamp_ns, side, price, quantity),
-            )],
+                trade_id_core_seq,
+            }) => {
+                let mut u = MarketDataUpdate::trade_update(
+                    instrument.clone(),
+                    TradeUpdate::new(timestamp_ns, side, price, quantity),
+                );
+                if seq_gated {
+                    u.header.source_sequence = trade_id_core_seq.or(envelope_source_sequence);
+                    u.header.venue_timestamp_ns = venue_ts_ns;
+                }
+                vec![u]
+            }
             WireUpdate::Flat(FlatUpdate::BookSnapshot { bids, asks }) => {
-                vec![MarketDataUpdate::book_snapshot(BookSnapshot::new(
+                let mut u = MarketDataUpdate::book_snapshot(BookSnapshot::new(
                     timestamp_ns,
                     instrument.clone(),
                     flat_levels(bids),
                     flat_levels(asks),
-                ))]
+                ));
+                if seq_gated {
+                    u.header.source_sequence = envelope_source_sequence;
+                    u.header.venue_timestamp_ns = venue_ts_ns;
+                }
+                vec![u]
             }
             WireUpdate::Flat(FlatUpdate::Scalar { key, value }) => {
                 vec![MarketDataUpdate::scalar_update(ScalarUpdate::new(
@@ -834,7 +855,22 @@ fn decode_wire_update_list(
                     pending_book_updates.push(book_update_from_value(&value, timestamp_ns)?);
                     continue;
                 }
-                parse_normalized_update(&value, instrument.clone(), timestamp_ns)?
+                let mut legacy = parse_normalized_update(&value, instrument.clone(), timestamp_ns)?;
+                if seq_gated {
+                    let trade_seq = value
+                        .get("trade_id")
+                        .and_then(JsonValue::as_str)
+                        .and_then(crate::atlas::parse_trade_core_seq);
+                    for u in &mut legacy {
+                        if u.header.source_sequence.is_none() {
+                            u.header.source_sequence = trade_seq.or(envelope_source_sequence);
+                        }
+                        if u.header.venue_timestamp_ns.is_none() {
+                            u.header.venue_timestamp_ns = venue_ts_ns;
+                        }
+                    }
+                }
+                legacy
             }
         };
         flush_pending_book_updates(
@@ -842,6 +878,7 @@ fn decode_wire_update_list(
             &mut pending_book_updates,
             instrument.clone(),
             timestamp_ns,
+            seq_gated.then_some((envelope_source_sequence, venue_ts_ns)),
         );
         if onchain {
             // An on-chain recorder publishes whole updates stamped with block
@@ -857,6 +894,7 @@ fn decode_wire_update_list(
         &mut pending_book_updates,
         instrument.clone(),
         timestamp_ns,
+        seq_gated.then_some((envelope_source_sequence, venue_ts_ns)),
     );
     Ok(parsed_updates)
 }
@@ -877,14 +915,20 @@ fn flush_pending_book_updates(
     pending_book_updates: &mut Vec<BookUpdate>,
     instrument: InstrumentId,
     timestamp_ns: Timestamp,
+    seq_meta: Option<(Option<u64>, Option<Timestamp>)>,
 ) {
     if pending_book_updates.is_empty() {
         return;
     }
-    parsed_updates.push(MarketDataUpdate::multi_level_book_update(
+    let mut update = MarketDataUpdate::multi_level_book_update(
         instrument,
         MultiLevelBookUpdate::new(timestamp_ns, std::mem::take(pending_book_updates)),
-    ));
+    );
+    if let Some((source_sequence, venue_timestamp_ns)) = seq_meta {
+        update.header.source_sequence = source_sequence;
+        update.header.venue_timestamp_ns = venue_timestamp_ns;
+    }
+    parsed_updates.push(update);
 }
 
 fn parse_normalized_update(

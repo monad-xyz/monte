@@ -67,9 +67,9 @@ const HEARTBEAT_PERIOD: Duration = Duration::from_secs(20);
 /// supervisor restarts a half-open connection.
 const SILENCE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 
-mod book_sync;
+pub(crate) mod book_sync;
 mod config;
-mod depth_snapshot;
+pub(crate) mod depth_snapshot;
 mod diff_book;
 mod sbe;
 

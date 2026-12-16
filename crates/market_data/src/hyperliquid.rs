@@ -83,7 +83,7 @@ impl App {
                             LiveEnvelopeHeader::for_market(
                                 "HYPERLIQUID",
                                 &market.symbol,
-                                Some("perp"),
+                                Some(market.kind.live_product_kind()),
                                 &publisher_session_id,
                             ),
                         ),
@@ -217,11 +217,15 @@ impl App {
     where
         S: Sink<Message, Error = WsError> + Unpin,
     {
-        for (channel, subscription) in [
-            ("l2", json!({ "type": "l2", "c": market.coin })),
-            ("bbo", json!({ "type": "bbo", "coin": market.coin })),
-            ("trades", json!({ "type": "trades", "coin": market.coin })),
-        ] {
+        let mut subscriptions = vec![("l2", json!({ "type": "l2", "c": market.coin }))];
+        // On HIP-4 outcome markets, `bbo` reports only direct-side orders while
+        // `l2` carries the merged/complemented book; overlaying `bbo` onto `l2`
+        // strips tighter complemented levels on every update.
+        if market.kind != hyperliquid::MarketKind::Outcome {
+            subscriptions.push(("bbo", json!({ "type": "bbo", "coin": market.coin })));
+        }
+        subscriptions.push(("trades", json!({ "type": "trades", "coin": market.coin })));
+        for (channel, subscription) in subscriptions {
             ws.send(Message::Text(
                 json!({
                     "method": "subscribe",
@@ -251,7 +255,7 @@ impl App {
                     LiveEnvelopeHeader::for_market(
                         "HYPERLIQUID",
                         &market.symbol,
-                        Some("perp"),
+                        Some(market.kind.live_product_kind()),
                         &self.publisher_session_id,
                     ),
                 ),
@@ -437,6 +441,9 @@ impl App {
         let Some(market) = self.markets.get_mut(&*data.coin) else {
             return Ok(());
         };
+        if market.config.kind == hyperliquid::MarketKind::Outcome {
+            return Ok(());
+        }
         let timestamp_ns = timestamp_ms_to_ns(VENUE, data.time)?;
         let [raw_bid, raw_ask] = data.bbo;
         // Unlike trades, bbo updates are not dropped as older than the
@@ -645,8 +652,9 @@ impl Config {
 }
 
 /// One entry of the recorded instruments file: a coin as Hyperliquid spells
-/// it, `MON`, `xyz:ANT`, or `@107`. The instrument ID comes from the naming
-/// rule in `monte_venues::hyperliquid`, never from the host.
+/// it, `MON`, `xyz:ANT`, `@107`, or `#538920` (HIP-4 outcome). The instrument
+/// ID comes from the naming rule in `monte_venues::hyperliquid`, never from
+/// the host.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RecordedCoin {
@@ -673,6 +681,7 @@ fn recorded_coins() -> Result<Vec<String>> {
 struct MarketConfig {
     coin: String,
     symbol: String,
+    kind: hyperliquid::MarketKind,
     /// `HYPERLIQUID.<symbol>`, as the market's definition names it.
     instrument: String,
     /// The market's definition, as each segment's `market_definition` header
@@ -685,6 +694,7 @@ impl MarketConfig {
         Ok(Self {
             coin: definition.coin.clone(),
             symbol: definition.symbol().to_owned(),
+            kind: definition.kind,
             instrument: definition.instrument.clone(),
             definition_json: serde_json::to_string(&definition)
                 .context("failed to encode a Hyperliquid market definition")?,

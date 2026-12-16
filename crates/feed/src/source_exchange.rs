@@ -7,6 +7,7 @@ pub enum SourceExchange {
     /// ATLAS: absolute level changes from its `order_book` stream after a
     /// snapshot on subscribe, and trades.
     Atlas,
+    Based,
     Binance,
     Bitget,
     Bybit,
@@ -24,7 +25,6 @@ pub enum SourceExchange {
     Kuru2,
     Lighter,
     Okx,
-    Perpl,
     Polymarket,
     Qfex,
     Crystal,
@@ -34,6 +34,8 @@ pub enum SourceExchange {
     Univ3,
     /// Uniswap v4 pools, drawn as a book of one-tick levels.
     Univ4,
+    /// Aerodrome/Velodrome Slipstream CLMM pools, drawn as a book of one-tick levels.
+    Slipstream,
     Upbit,
     /// Databento order-by-order subscriptions (`XNAS.DBMBO.*`, `ARCX.DBMBO.*`,
     /// `BATS.DBMBO.*`, `XNYS.DBMBO.*`, `EDGX.DBMBO.*`), carrying the exchange
@@ -55,7 +57,7 @@ impl SourceExchange {
     /// `SourceExchange::from_instrument(instrument).is_order_by_order()`.
     pub fn instrument_is_order_by_order(instrument: &InstrumentId) -> bool {
         match instrument.as_str().split_once('.') {
-            Some(("AFPERPS" | "KURU1" | "KURU2" | "PERPL" | "CRYSTAL", _)) => true,
+            Some(("AFPERPS" | "KURU1" | "KURU2" | "CRYSTAL", _)) => true,
             Some((venue, rest)) if is_databento_mbo_instrument(venue, rest) => true,
             _ => false,
         }
@@ -65,6 +67,7 @@ impl SourceExchange {
         match instrument.as_str().split_once('.') {
             Some(("AFPERPS", _)) => Self::AftermathPerps,
             Some(("ATLAS", _)) => Self::Atlas,
+            Some(("BASED", _)) => Self::Based,
             Some(("BINANCE", _)) => Self::Binance,
             Some(("BITGET", _)) => Self::Bitget,
             Some(("BYBIT", _)) => Self::Bybit,
@@ -79,7 +82,6 @@ impl SourceExchange {
             Some(("KURU2", _)) => Self::Kuru2,
             Some(("LIGHTER", _)) => Self::Lighter,
             Some(("OKX", _)) => Self::Okx,
-            Some(("PERPL", _)) => Self::Perpl,
             Some(("POLYMARKET", _)) => Self::Polymarket,
             Some(("QFEX", _)) => Self::Qfex,
             Some(("CRYSTAL", _)) => Self::Crystal,
@@ -87,6 +89,7 @@ impl SourceExchange {
             Some(("TRAVIX", _)) => Self::Travix,
             Some(("UNIV3", _)) => Self::Univ3,
             Some(("UNIV4", _)) => Self::Univ4,
+            Some(("SLIPSTREAM", _)) => Self::Slipstream,
             Some(("UPBIT", _)) => Self::Upbit,
             Some((venue, rest)) if is_databento_mbo_instrument(venue, rest) => {
                 Self::DatabentoMbo(venue.to_owned())
@@ -105,11 +108,12 @@ impl SourceExchange {
             Self::AftermathPerps
             | Self::Kuru
             | Self::Kuru2
-            | Self::Perpl
             | Self::Crystal
             | Self::Univ3
-            | Self::Univ4 => true,
+            | Self::Univ4
+            | Self::Slipstream => true,
             Self::Atlas
+            | Self::Based
             | Self::Binance
             | Self::Bitget
             | Self::Bybit
@@ -141,10 +145,10 @@ impl SourceExchange {
             Self::AftermathPerps
             | Self::Kuru
             | Self::Kuru2
-            | Self::Perpl
             | Self::Crystal
             | Self::DatabentoMbo(_) => true,
             Self::Atlas
+            | Self::Based
             | Self::Binance
             | Self::Bitget
             | Self::Bybit
@@ -163,8 +167,10 @@ impl SourceExchange {
             | Self::Travix
             | Self::Univ3
             | Self::Univ4
+            | Self::Slipstream
             | Self::Upbit
             | Self::Other(_) => false,
+
         }
     }
 
@@ -172,8 +178,8 @@ impl SourceExchange {
     /// enough that a feed of it is worth capping, rather than the shallow
     /// image Hyperliquid sends on every message. A Coinbase ETH-USD book runs
     /// to about 19,500 levels, and a Binance BTCUSDT perp book from the
-    /// diff-depth recorder to thousands, and a UNIV3 or UNIV4 pool's drawn
-    /// book to 501 levels a side. See `max_book_depth_bps` in
+    /// diff-depth recorder to thousands, and a UNIV3, UNIV4, or SLIPSTREAM
+    /// pool's drawn book to 501 levels a side. See `max_book_depth_bps` in
     /// `docs/concepts/strategies/README.md`.
     ///
     /// A Binance recording from the 20-level partial stream takes the cap too,
@@ -181,6 +187,7 @@ impl SourceExchange {
     pub fn caps_book_depth(&self) -> bool {
         match self {
             Self::Atlas
+            | Self::Based
             | Self::Binance
             | Self::Bitget
             | Self::Bybit
@@ -194,12 +201,12 @@ impl SourceExchange {
             | Self::Okx
             | Self::Travix
             | Self::Univ3
-            | Self::Univ4 => true,
+            | Self::Univ4
+            | Self::Slipstream => true,
             Self::AftermathPerps
             | Self::Hyperliquid
             | Self::Kuru
             | Self::Kuru2
-            | Self::Perpl
             | Self::Polymarket
             | Self::Qfex
             | Self::Crystal
@@ -229,7 +236,7 @@ impl SourceExchange {
     /// own book every minute and publish it as a venue snapshot (Bitget's,
     /// CDC's, Extended's, Gate's, KuCoin's, Kraken's, Polymarket's, and
     /// Travix's from their first recording), and the order-keyed recorders and
-    /// the UNIV3 and UNIV4 recorders publish one a minute as a recorder
+    /// the UNIV3, UNIV4, and SLIPSTREAM recorders publish one a minute as a recorder
     /// snapshot (`MarketDataUpdate::is_recorder_book_snapshot`). All three
     /// wait. See `Feed::is_valid` and `docs/architecture/feed-validity.md`.
     ///
@@ -246,6 +253,7 @@ impl SourceExchange {
     pub fn feed_waits_for_a_snapshot(&self) -> bool {
         match self {
             Self::AftermathPerps
+            | Self::Based
             | Self::Binance
             | Self::Bitget
             | Self::Cdc
@@ -257,13 +265,13 @@ impl SourceExchange {
             | Self::Kucoin
             | Self::Kuru
             | Self::Kuru2
-            | Self::Perpl
             | Self::Polymarket
             | Self::Qfex
             | Self::Crystal
             | Self::Travix
             | Self::Univ3
             | Self::Univ4
+            | Self::Slipstream
             | Self::Upbit
             | Self::DatabentoMbo(_) => true,
             // ATLAS, like Lighter, snapshots only on subscribe.
@@ -290,9 +298,11 @@ impl SourceExchange {
             | Self::Lighter
             | Self::Okx
             | Self::Qfex => true,
-            // Not measured yet for ATLAS.
+            // ATLAS uses sequence-gated cleaning (`trades_lead_the_book_by_sequence`);
+            // Based is not measured yet.
             Self::AftermathPerps
             | Self::Atlas
+            | Self::Based
             | Self::Coinbase
             | Self::Extended
             | Self::Gate
@@ -300,15 +310,27 @@ impl SourceExchange {
             | Self::Kucoin
             | Self::Kuru
             | Self::Kuru2
-            | Self::Perpl
             | Self::Polymarket
             | Self::Crystal
             | Self::Travix
             | Self::Univ3
             | Self::Univ4
+            | Self::Slipstream
             | Self::Upbit
             | Self::DatabentoMbo(_)
             | Self::Other(_) => false,
         }
+    }
+
+    /// Whether a public trade may be applied to the local book only when its
+    /// source sequence (and venue timestamp, when present) proves the book has
+    /// not yet reflected it.
+    ///
+    /// Used for ATLAS, where `trades` carries `core:<seq>:<idx>` in the same
+    /// sequence space as `order_book`'s `updateId` and usually leads the 50 ms
+    /// `order_book` flush (~88–90%), but trails on fills occurring within ~5–6 ms
+    /// before a flush tick (and trails real-time `bbo` updates).
+    pub fn trades_lead_the_book_by_sequence(&self) -> bool {
+        matches!(self, Self::Atlas)
     }
 }

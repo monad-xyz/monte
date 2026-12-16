@@ -18,6 +18,10 @@ pub(crate) struct PoolState {
     /// The protocol's cut, zero-for-one in the low 12 bits and one-for-zero
     /// in the next 12.
     pub protocol_fee: u32,
+    /// Dynamic swap fee in pips for Slipstream pools (`None` for fixed-fee v3/v4).
+    pub dynamic_fee_pips: Option<u32>,
+    /// Unstaked LP fee skim in pips for Slipstream pools (`None` for v3/v4).
+    pub unstaked_fee_pips: Option<u32>,
     /// `liquidityNet` by tick: what crossing the tick upwards adds to the
     /// active liquidity. Only nonzero entries are kept.
     pub net: BTreeMap<i32, i128>,
@@ -32,6 +36,8 @@ impl PoolState {
             tick: 0,
             liquidity: 0,
             protocol_fee: 0,
+            dynamic_fee_pips: None,
+            unstaked_fee_pips: None,
             net: BTreeMap::new(),
         }
     }
@@ -166,6 +172,8 @@ mod tests {
             tick,
             liquidity,
             protocol_fee: 0,
+            dynamic_fee_pips: None,
+            unstaked_fee_pips: None,
             net: BTreeMap::new(),
         }
     }

@@ -8,7 +8,6 @@ use monte_market_data::replay::units_per_step;
 use monte_strategy::OrderSizeRules;
 use monte_venues::hellotrade::Instrument as HelloTradeInstrument;
 use monte_venues::kuru::KuruOrderBookParams;
-use monte_venues::perpl::PerplMarketParams;
 
 /// KURU2: `size_precision` raw size units per unit of base, and the
 /// market's minimum order value in quote atoms.
@@ -21,26 +20,17 @@ pub fn kuru2_order_rules(params: &KuruOrderBookParams) -> OrderSizeRules {
     }
 }
 
-/// Perpl: whole lots of `10^-lot_decimals`. Its exchange also sets a minimum
-/// amount for an order to post or settle, applied differently to orders that
-/// open and close a position; both are zero today, so none is modelled
-/// (see [`crate::perpl`], which warns if either is set).
-pub fn perpl_order_rules(params: &PerplMarketParams) -> OrderSizeRules {
-    OrderSizeRules {
-        size_units: Some(10f64.powi(params.lot_decimals as i32)),
-        min_notional: 0.0,
-        min_quantity: 0.0,
-    }
-}
-
-/// Hyperliquid: whole lots of `10^-sz_decimals`, and an order must be worth
-/// at least 10 USDC, which the venue refuses as a local check would, so a
-/// reducing order under it is not sent at all. Strategy simulation applies
-/// the same minimum and size grid.
-pub fn hyperliquid_order_rules(sz_decimals: u32) -> OrderSizeRules {
+/// Hyperliquid: whole lots of `10^-sz_decimals`. Main-dex perps enforce a
+/// 10 USDC minimum notional; HIP-4 outcomes size in whole shares (`sz_decimals = 0`)
+/// with a 1 USDC minimum notional, matching `min_order_notional` in simulation.
+pub fn hyperliquid_order_rules(sz_decimals: u32, is_outcome: bool) -> OrderSizeRules {
     OrderSizeRules {
         size_units: Some(10f64.powi(sz_decimals as i32)),
-        min_notional: monte_venues::hyperliquid::MIN_ORDER_NOTIONAL,
+        min_notional: if is_outcome {
+            monte_venues::hyperliquid::OUTCOME_MIN_ORDER_NOTIONAL
+        } else {
+            monte_venues::hyperliquid::MIN_ORDER_NOTIONAL
+        },
         min_quantity: 0.0,
     }
 }
@@ -100,6 +90,28 @@ pub fn okx_order_rules(info: &monte_venues::okx::OkxStartupInfo) -> OrderSizeRul
         min_notional: 0.0,
         min_quantity,
     }
+}
+
+/// Based: whole lots of `LOT_SIZE.stepSize`, at least `minQty`, and worth at
+/// least the `MIN_NOTIONAL` / `NOTIONAL` minimum, matching what simulation
+/// reads from the recorded market definition (including Atlas markets with
+/// `step_size > 1`, such as `100`).
+pub fn based_order_rules(
+    definition: &monte_venues::based::MarketDefinition,
+) -> Result<OrderSizeRules, String> {
+    let step: f64 = definition
+        .step_size
+        .parse()
+        .map_err(|e| format!("invalid step_size {:?}: {e}", definition.step_size))?;
+    if !step.is_finite() || step <= 0.0 {
+        return Err(format!("step_size {step} is not a positive finite number"));
+    }
+    let size_units = units_per_step(step).unwrap_or(1.0 / step);
+    Ok(OrderSizeRules {
+        size_units: Some(size_units),
+        min_notional: minimum(&definition.min_notional),
+        min_quantity: minimum(&definition.min_qty),
+    })
 }
 
 /// Binance: whole lots of `LOT_SIZE.stepSize`, at least `minQty`, and worth at
@@ -244,7 +256,6 @@ pub fn extended_order_rules(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use monte_core::InstrumentId;
 
     /// The KURU2 cbBTC market: 1e8 size units and a minimum of 10,000,000
     /// quote atoms at six decimals, so 10 USDC.
@@ -271,30 +282,21 @@ mod tests {
         assert!(!rules.meets_minimum(0.00000117, 61_256.0));
     }
 
-    #[test]
-    fn perpl_sizes_are_whole_lots() {
-        let params = PerplMarketParams {
-            instrument: InstrumentId::from("PERPL.BTCAUSDP"),
-            perp_id: 1,
-            price_decimals: 1,
-            lot_decimals: 5,
-            collateral_decimals: 6,
-        };
-        let rules = perpl_order_rules(&params);
-        assert_eq!(rules.size_units, Some(100_000.0));
-        assert_eq!(rules.on_grid(0.00009000000000000021), 0.00009);
-        assert_eq!(rules.min_notional, 0.0);
-    }
-
     /// A 0.0001 BTC position near 60,000 is worth 6 USDC, under the minimum,
     /// so the strategy sends no order to reduce it. Sizes snap to `10^-sz_decimals`.
     #[test]
     fn hyperliquid_orders_must_be_worth_ten_usdc_and_on_size_grid() {
-        let rules = hyperliquid_order_rules(5);
+        let rules = hyperliquid_order_rules(5, false);
         assert_eq!(rules.size_units, Some(100_000.0));
         assert!(!rules.meets_minimum(0.0001, 60_000.0));
         assert!(rules.meets_minimum(0.0002, 60_000.0));
         assert_eq!(rules.on_grid(0.00009000000000000021), 0.00009);
+
+        let outcome = hyperliquid_order_rules(0, true);
+        assert_eq!(outcome.size_units, Some(1.0));
+        assert_eq!(outcome.min_notional, 1.0);
+        assert!(!outcome.meets_minimum(1.0, 0.5));
+        assert!(outcome.meets_minimum(2.0, 0.5));
     }
 
     #[test]

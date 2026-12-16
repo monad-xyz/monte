@@ -35,7 +35,8 @@ From the repo root:
 PYTHONPATH=src python3 examples/signal_viewer.py
 ```
 
-- Builds a `PriceForSize` Signal for `KURU2.MONUSDC`, replays one minute of
+- Builds a `PriceForSize` Signal (the average execution price to fill a target
+  base quantity on the book) for `KURU2.MONUSDC`, replays one minute of
   historical data, prints a local URL, and opens the browser.
 - The server blocks the Python process; press Ctrl-C to stop it.
 - Under the hood it writes a temporary spec and runs the Rust
@@ -93,7 +94,7 @@ Options:
 | `init_time` | Warm up Signals before the displayed start time. |
 | `market_data_root` | Override `MARKET_DATA_ROOT` for this run. |
 | `binary_path` | Use a prebuilt `signal_sampling` binary or command. |
-| `book_depth` | Book levels recorded for every book. If omitted, traded books get `traded_book_depth` (default 20) and the rest `reference_book_depth` (default 8). Traded books are those named by `traded_instruments`, else those in the simulation CSVs, else the first instrument. |
+| `book_depth` | Book levels recorded for every book. If omitted, traded books (instruments the strategy places orders on) get `traded_book_depth` (default 20) and reference books (other venues feeding cross-venue signals) get `reference_book_depth` (default 8). Traded books are those named by `traded_instruments`, else those in the simulation CSVs, else the first instrument. |
 | `actions_csv` | Overlay a strategy simulation's `actions.csv`. When neither `responses_csv` nor `fills_csv` is given, responses load from a sibling `responses.csv`, and fills from a sibling `fills.csv`, or failing that `responses.csv` (from runs before simulations wrote fills separately). |
 | `responses_csv` | Overlay a simulation's `responses.csv` (accepts and cancel accepts). |
 | `fills_csv` | Overlay a simulation's fills: a `fills.csv`, or a `responses.csv` with `fill` rows. Once `responses_csv` or `fills_csv` is given, only the files given are read, so a stale CSV beside `actions_csv` is never picked up. |
@@ -195,7 +196,8 @@ Order books:
 
 - Each panel shows bid quantity, price, and ask quantity; multiple panels sit
   side by side.
-- Dense ladders for instruments with close midpoints and the same inferred
+- Dense ladders (vertical price grids showing every price tick, including
+  empty levels) for instruments with close midpoints and the same inferred
   price granularity share one aligned price grid and one vertical scroll.
 - Quantities use a compact inferred decimal precision, round away tiny
   floating-point artifacts, and align on the decimal point (including whole
@@ -207,7 +209,7 @@ Order books:
 - With simulation events loaded, the traded book shows active simulated
   orders: heavier marker for orders submitted on the current packet, lighter
   dashed marker at the previous price for orders cancelled on it. The book
-  header shows the current strategy position (with a tooltip saying so).
+  header shows the current instrument position (with a tooltip saying so).
 
 Signals:
 
@@ -221,8 +223,8 @@ Timeline (above the Signal tree):
 - Step lines for the first displayed book's best bid and best ask and the
   first top-level Signal, sampled at each end-of-packet frame.
 - With `actions_csv`: new orders are triangles, cancels squares; bid side
-  blue, offer side red. Fills are triangles at fill price and packet time,
-  green for buys, purple for sells.
+  blue, ask (offer) side red. Fills are triangles at fill price and packet
+  time, green for buys, purple for sells.
 - Dotted y-grid lines and left-edge ticks at visible book price levels.
 - Hover snaps to the nearest packet and shows the packet number, valuation
   value, and timestamp a click will navigate to; the hovered (or else

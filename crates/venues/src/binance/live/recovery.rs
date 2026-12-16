@@ -181,6 +181,9 @@ impl Session {
                     }
                 };
                 if confirmed {
+                    // Refuse anything queued during the final position/balance read
+                    // so stale pre-recovery orders never enter `trade()`.
+                    self.reject_queued_commands()?;
                     eprintln!("Binance: connection recovered");
                     return Ok(());
                 }

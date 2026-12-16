@@ -22,14 +22,15 @@ Each venue's book messages and book lead are set in
 | Binance (spot, perpetual) | Changes every 100 ms (image of 20 levels before 2026-10-28) | Trades first | none |
 | Bitget (spot, perpetual) | Changes every 20 ms | Trades first | none |
 | Bybit (spot, perpetual) | Changes every 20 ms | Trades first | none |
-| OKX (spot, swap) | Changes every 100 ms | Trades first | none |
-| Lighter | Changes | Trades first | none |
-| Extended (spot, perpetual) | Changes (100 ms full + 10 ms BBO) | Mixed (7/9 trades first, 2/9 book first up to 3.2 ms) | 5 ms |
-| Kraken (spot) | Changes | Trades first | none |
 | Coinbase | Changes | Book usually first | 100 ms |
+| Extended (spot, perpetual) | Changes (100 ms full + 10 ms BBO) | Mixed (7/9 trades first, 2/9 book first up to 3.2 ms) | 5 ms |
 | Gate (spot, perpetual) | Changes every 20 ms | Mixed; book leads in bursts | 200 ms |
-| Polymarket (prediction market) | Changes (`price_change`) + post-match `book` | Book first (90–95% of trades, p50 21.6 ms, p90 39.5 ms) | 50 ms |
 | Hyperliquid | Image of 20 levels a side | Book first | 5 ms |
+| Kraken (spot) | Changes | Trades first | none |
+| Lighter | Changes | Trades first | none |
+| OKX (spot, swap) | Changes every 100 ms | Trades first | none |
+| Polymarket (prediction market) | Changes (`price_change`) + post-match `book` | Book first (90–95% of trades, p50 21.6 ms, p90 39.5 ms) | 50 ms |
+| QFEX | Image of 20 levels a side, every 500 ms | Trades first | none |
 
 ## How trades were matched
 
@@ -51,8 +52,9 @@ Each venue's book messages and book lead are set in
 - **One order per level.** A level is almost always one order at a price with
   eight decimals, so an order of ours on a coarser tick is usually at the
   front of its own level.
-- **No modify priority.** Live HelloTrade order entry sends a modify as a
-  cancel and a new order, so it keeps no priority there either.
+- **No modify priority** (keeping queue position when amending a resting order
+  in place). Live HelloTrade order entry sends a modify as a cancel and a new
+  order, so it loses queue priority there too.
 
 ### Binance (spot and perpetual)
 
@@ -92,8 +94,9 @@ Each venue's book messages and book lead are set in
   perpetual trades over 25 s each, 100.0% arrived with `T >= last_book_ts`
   (0.0% after a book update stamped past the trade).
 - **Depth.** 50 levels a side (`books50`), with zero-size updates for levels
-  leaving depth; zero locked or crossed books across 3,155 spot packets and
-  3,875 perpetual packets in the 65 s validation recordings.
+  leaving depth; zero [locked (`best_bid == best_ask`) or crossed](../../trading-primer.md#7-quant-jargon-cheat-sheet)
+  books across 3,155 spot packets and 3,875 perpetual packets in the 65 s
+  validation recordings.
 - **Book lead:** none (`0`).
 
 ### Bybit (spot and perpetual)
@@ -106,7 +109,8 @@ Each venue's book messages and book lead are set in
 ### OKX (spot and swap)
 
 - **Trades first.** All 399 matched spot BTC-USDT trades came first, and
-  3,264 of 3,545 swap ones. Their changes followed within about 100 ms.
+  3,264 of 3,545 swap (OKX's name for perpetual futures) ones. Their changes
+  followed within about 100 ms.
 - **The other 281 swap matches** came 250 ms apart at the median: too slow to
   be the book leading rather than a cancel and a later trade at the same
   price.
@@ -130,7 +134,8 @@ Each venue's book messages and book lead are set in
   10 ms BBO update that already reflected them (-0.7 ms and -3.2 ms). Because
   over 20% of trades arrive after the BBO tick, `trades_lead_the_book` is
   `false` on the live Engine.
-- **Book lead:** `5 ms` (`5_000_000` ns), `crossing_spares_canceling: false`.
+- **Book lead:** `5 ms` (`5_000_000` ns),
+  [`crossing_spares_canceling`](level-venues.md#book-messages-that-cross-our-orders): `false`.
 
 ### Kraken (spot)
 

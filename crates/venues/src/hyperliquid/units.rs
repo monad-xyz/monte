@@ -9,6 +9,7 @@
 //! 10,000.5. A price or size off the grid is refused, never rounded: a
 //! rounded order would trade a price or size the strategy did not ask for.
 
+use super::{MarketKind, outcome_balance_coin, parse_outcome_coin};
 use crate::units::{decimal_text, to_raw};
 
 /// Significant figures a price that is not a whole number may have.
@@ -16,10 +17,12 @@ const PRICE_SIGNIFICANT_FIGURES: usize = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OrderUnits {
-    /// The perp's index in the dex's `meta` universe: the `a` an order signs.
+    /// The asset ID an order signs: perp universe index or
+    /// `100_000_000 + 10 * outcome + side` for HIP-4 outcomes.
     pub asset: u32,
-    /// The coin, e.g. `BTC`.
+    /// The coin, e.g. `BTC` or `#713380`.
     pub coin: String,
+    kind: MarketKind,
     sz_decimals: u32,
     max_price_decimals: u32,
 }
@@ -29,9 +32,34 @@ impl OrderUnits {
         Self {
             asset,
             coin: coin.to_owned(),
+            kind: MarketKind::Perp,
             sz_decimals,
             max_price_decimals: 6u32.saturating_sub(sz_decimals),
         }
+    }
+
+    pub(crate) fn new_outcome(asset: u32, coin: &str) -> Self {
+        Self {
+            asset,
+            coin: coin.to_owned(),
+            kind: MarketKind::Outcome,
+            sz_decimals: 0,
+            max_price_decimals: 5,
+        }
+    }
+
+    pub(crate) fn kind(&self) -> MarketKind {
+        self.kind
+    }
+
+    /// For HIP-4 outcomes (`#<encoding>`), the `spotClearinghouseState`
+    /// balance token name (`+<encoding>`). `None` for perps.
+    pub(crate) fn balance_coin(&self) -> Option<String> {
+        if self.kind != MarketKind::Outcome {
+            return None;
+        }
+        let (outcome, side) = parse_outcome_coin(&self.coin).ok()?;
+        outcome_balance_coin(outcome, side).ok()
     }
 
     pub(crate) fn sz_decimals(&self) -> u32 {
@@ -40,10 +68,22 @@ impl OrderUnits {
 
     /// `price` as the exchange takes it, or why it is off the price grid.
     pub(crate) fn price(&self, price: f64) -> Result<String, String> {
+        if self.kind == MarketKind::Outcome && !(price > 0.0 && price < 1.0) {
+            return Err(format!(
+                "price {price} must be strictly between 0 and 1 (Hyperliquid {} outcome)",
+                self.coin
+            ));
+        }
         let raw = to_raw(price, self.max_price_decimals)
             .map_err(|error| format!("price {price} {error} (Hyperliquid {} prices)", self.coin))?;
         if raw == 0 {
             return Err(format!("price {price} must be positive"));
+        }
+        if self.kind == MarketKind::Outcome && raw >= 10u128.pow(self.max_price_decimals) {
+            return Err(format!(
+                "price {price} must be strictly between 0 and 1 (Hyperliquid {} outcome)",
+                self.coin
+            ));
         }
         let text = decimal_text(raw, self.max_price_decimals);
         if text.contains('.') && significant_figures(&text) > PRICE_SIGNIFICANT_FIGURES {
@@ -95,19 +135,25 @@ impl OrderUnits {
     }
 
     /// Every price the strategy quotes is a multiple of `tick_size`, so the
-    /// tick must have no more decimals than a price may, and the prices
-    /// around `mid` must pass the significant-figure rule. A tick of 0.5 on
-    /// BTC near 60,000 fails: 60,000.5 has six significant figures.
-    pub(crate) fn check_tick_size(&self, tick_size: f64, mid: f64) -> Result<(), String> {
+    /// tick must have no more decimals than a price may, and for perps the
+    /// prices around `mid` must pass the significant-figure rule. A tick of 0.5
+    /// on BTC near 60,000 fails: 60,000.5 has six significant figures.
+    /// For HIP-4 outcomes, any price in `(0, 1)` with `<= 5` decimal places
+    /// already has `<= 5` significant figures, so `self.price(tick_size)` is
+    /// sufficient and `mid` is not required.
+    pub(crate) fn check_tick_size(&self, tick_size: f64, mid: Option<f64>) -> Result<(), String> {
         self.price(tick_size).map_err(|error| {
             format!(
                 "tick_size {tick_size} is off Hyperliquid {}'s price grid ({error})",
                 self.coin
             )
         })?;
-        if !(mid.is_finite() && mid > 0.0) {
-            return Err(format!("Hyperliquid {} has no mid price", self.coin));
+        if self.kind == MarketKind::Outcome {
+            return Ok(());
         }
+        let Some(mid) = mid.filter(|m| m.is_finite() && *m > 0.0) else {
+            return Err(format!("Hyperliquid {} has no mid price", self.coin));
+        };
         let near = (mid / tick_size).round();
         for ticks in [near, near + 1.0] {
             let price = ticks * tick_size;
@@ -152,6 +198,7 @@ mod tests {
     #[test]
     fn prices_follow_the_decimal_and_significant_figure_rules() {
         let btc = btc();
+        assert_eq!(btc.balance_coin(), None);
         assert_eq!(btc.price(60_123.0).unwrap(), "60123");
         assert_eq!(btc.price(123_456.0).unwrap(), "123456");
         assert_eq!(btc.price(6_012.3).unwrap(), "6012.3");
@@ -190,15 +237,42 @@ mod tests {
     #[test]
     fn the_tick_must_fit_the_grid_near_the_mid() {
         let btc = btc();
-        btc.check_tick_size(1.0, 60_123.4).unwrap();
-        btc.check_tick_size(0.1, 6_012.3).unwrap();
-        let error = btc.check_tick_size(0.5, 60_123.4).unwrap_err();
+        btc.check_tick_size(1.0, Some(60_123.4)).unwrap();
+        btc.check_tick_size(0.1, Some(6_012.3)).unwrap();
+        let error = btc.check_tick_size(0.5, Some(60_123.4)).unwrap_err();
         assert!(error.contains("near 60123.4"), "{error}");
-        assert!(btc.check_tick_size(0.05, 60.0).is_err());
+        assert!(btc.check_tick_size(0.05, Some(60.0)).is_err());
         let units = OrderUnits::new(1, "ETH", 4);
-        units.check_tick_size(0.01, 2_345.67).unwrap_err();
-        units.check_tick_size(0.1, 2_345.67).unwrap();
-        units.check_tick_size(0.01, 345.67).unwrap();
-        assert!(btc.check_tick_size(1.0, f64::NAN).is_err());
+        units.check_tick_size(0.01, Some(2_345.67)).unwrap_err();
+        units.check_tick_size(0.1, Some(2_345.67)).unwrap();
+        units.check_tick_size(0.01, Some(345.67)).unwrap();
+        assert!(btc.check_tick_size(1.0, Some(f64::NAN)).is_err());
+        assert!(btc.check_tick_size(1.0, None).is_err());
+    }
+
+    #[test]
+    fn outcome_units_enforce_probability_bounds_and_whole_shares() {
+        let outcome = OrderUnits::new_outcome(100_713_380, "#713380");
+        assert_eq!(outcome.kind(), MarketKind::Outcome);
+        assert_eq!(outcome.balance_coin().as_deref(), Some("+713380"));
+        assert_eq!(outcome.price(0.00024).unwrap(), "0.00024");
+        assert_eq!(outcome.price(0.49729).unwrap(), "0.49729");
+        assert_eq!(outcome.price(0.99976).unwrap(), "0.99976");
+        for bad in [0.0, -0.1, f64::NAN, f64::INFINITY, 1.0, 1.0 - 1e-16, 1.05, 0.123456] {
+            assert!(outcome.price(bad).is_err(), "{bad}");
+        }
+        assert_eq!(outcome.quantity(10.0).unwrap(), 10);
+        assert_eq!(outcome.quantity_text(10), "10");
+        assert!(outcome.quantity(0.0).is_err());
+        assert!(outcome.quantity(0.5).is_err());
+        assert_eq!(outcome.reported_quantity("15").unwrap(), 15);
+        assert!(outcome.reported_quantity("15.5").is_err());
+        // Outcome tick checks do not depend on mid and work near 0, 1, or empty books.
+        outcome.check_tick_size(0.001, None).unwrap();
+        outcome.check_tick_size(0.001, Some(0.0004)).unwrap();
+        outcome.check_tick_size(0.001, Some(0.999)).unwrap();
+        outcome.check_tick_size(0.00001, None).unwrap();
+        assert!(outcome.check_tick_size(0.000001, None).is_err());
+        assert!(outcome.check_tick_size(1.0, None).is_err());
     }
 }

@@ -19,7 +19,7 @@ US equities market data on NYSE Arca recorded via Databento under venue ID `ARCX
 ::: warning Watch out
 - **Not simulatable for execution:** `ARCX.*` instruments drive signals in signal sampling and simulation, but `QueueModel::for_instrument` returns none, so the simulator refuses orders placed on NYSE Arca instruments.
 - **Replay clock is Databento's gateway (`ts_recv`), not our host:** unlike every other WebSocket venue (which replays on local recorder receive time), `tsRecvNs` reflects arrival at Databento's gateway. Live runs still use the strategy's local receive time.
-- **Unknown trade sides (`N`) are inferred:** some equity prints arrive with side `N`; raw `N` is archived, and live/replay infer buy/sell from the current BBO and then the tick rule.
+- **Unknown trade sides (`N`) are inferred:** some equity prints (such as hidden midpoint fills or unattributed reports) arrive with aggressor side `N`; raw `N` is archived, and live/replay infer buy/sell from the current BBO and fall back to the tick rule (comparing the print price to the previous trade).
 - **MBO backfills download pre-window volume:** seeding `MBO` defaults to the prior `20:30 America/New_York` maintenance pause, which incurs metered historical data volume before `WRITE_START_NS`.
 :::
 
@@ -31,8 +31,8 @@ Each `(dataset, schema)` subscription is its own namespace, so the same share re
 
 | Dataset | Schema (`DATABENTO_SCHEMA`) | Namespace | Book | Trades |
 | --- | --- | --- | --- | --- |
-| `ARCX.PILLAR` | `mbp-10` *(default)* | `DBMBP10` | 10-level depth on NYSE Arca Integrated (`MBP-10`) | NYSE Arca Integrated prints (publisher 43) |
-| `ARCX.PILLAR` | `mbo` | `DBMBO` | Full L3 order-by-order book on NYSE Arca Integrated (`MBO`) + 1-minute snapshots in `snapshots/` | Inline `MBO` `Trade` records (`Fill` records are archived without emitting duplicate trades or book reductions) |
+| `ARCX.PILLAR` | `mbp-10` *(default)* | `DBMBP10` | Market-by-Price top 10 aggregated levels on NYSE Arca Integrated (`MBP-10`) | NYSE Arca Integrated prints (publisher 43) |
+| `ARCX.PILLAR` | `mbo` | `DBMBO` | Full L3 Market-by-Order (`MBO`, individual resting orders with queue position) on NYSE Arca Integrated + 1-minute snapshots in `snapshots/` | Inline `MBO` `Trade` records (`Fill` records are archived without emitting duplicate trades or book reductions) |
 
 Other DBN schemas (`MBP-1`, `OHLCV`, `TBBO`, `BBO`, `Imbalance`, `Statistics`, `Status`) are not recorded. Databento does not offer a separate `ARCX.BASIC` dataset; `ARCX.PILLAR` is the single NYSE Arca feed. (Sibling NYSE Group equities exchanges — [NYSE](nyse.md) `XNYS.PILLAR`, NYSE American `XASE.PILLAR`, NYSE National `XCIS.PILLAR` / `XCIS.TRADESBBO`, and NYSE Texas `XCHI.PILLAR` — are separate datasets.)
 
@@ -62,9 +62,9 @@ Live gateway-to-host delivery latency has not yet been benchmarked.
 
 ### Trades and book alignment
 
-- **One trade per message:** from `Trades` (`MBP-10`) or inline `Action::Trade` (`MBO`). `MBO` `Action::Fill` records are archived without emitting a second trade or mutating the book (Databento pairs fills with `Cancel` records).
+- **One trade per message:** from `Trades` (`MBP-10`) or inline `Action::Trade` (`MBO`). `MBO` `Action::Fill` records are archived but ignored downstream because Databento already pairs each fill with a `Cancel` for book removal and a `Trade` for the execution print.
 - **Publishers:** `ARCX.PILLAR` has a single publisher (publisher 43, NYSE Arca Integrated), so `trade_publishers` is empty in `crates/venues/src/databento.rs` and the instrument carries every trade.
-- **Side inference:** prints with side `N` are archived raw; live and replay infer `Buy`/`Sell` from the current BBO, falling back to the tick rule. Prints without positive price and size are dropped (`level_events::is_print`); see [Trades](../../architecture/venue-book-messages.md#trades).
+- **Side inference:** prints with side `N` (unattributed or hidden executions) are archived raw; live and replay infer `Buy`/`Sell` from the current BBO, falling back to the tick rule (whether the print price moved up or down from the prior trade). Prints without positive price and size are dropped (`level_events::is_print`); see [Trades](../../architecture/venue-book-messages.md#trades).
 - **Simulation:** no queue model or trading adapter is wired in (`QueueModel::for_instrument` returns none for `SourceExchange::Other` and `SourceExchange::DatabentoMbo`).
 
 ### Clock and latency

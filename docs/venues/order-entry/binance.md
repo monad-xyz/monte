@@ -9,7 +9,7 @@ Live trading on Binance Spot and USD-M perpetuals over Binance's WebSocket API a
 | **Auth & gas** | `BINANCE_API_KEY` + `BINANCE_API_SECRET` (HMAC-SHA256 or Ed25519 PEM) · no gas |
 | **Order types** | Limit `GTC`, post-only (`LIMIT_MAKER` spot / `GTX` USD-M), `IOC` (`post_only` not required) |
 | **Client order IDs** | Yes (`newClientOrderId`, pre-ack cancels supported) |
-| **Native modify** | Spot: `order.cancelReplace` (`STOP_ON_FAILURE`) · USD-M: in-place `order.modify` (same IDs) |
+| **Native modify** | Spot: `order.cancelReplace` (`STOP_ON_FAILURE`) · USD-M: in-place `order.modify` (same IDs) · crossing post-only cancels parent on both (`rejected_modify_keeps_parent: false`) |
 | **Fills** | Spot: `executionReport` · USD-M: `ORDER_TRADE_UPDATE` |
 | **Fees** | Reported per fill (`fills_report_fees: true`; fee config keys refused) |
 | **Position & margin** | Spot: base balance − `target_base_quantity` · USD-M: One-way mode (`positionSide=BOTH`), `leverage` required |
@@ -20,9 +20,10 @@ Live trading on Binance Spot and USD-M perpetuals over Binance's WebSocket API a
 | **Market data** | [Binance Market Data](../market-data/binance.md) |
 
 ::: warning Watch out
+- **Crossing post-only modifies cancel the parent on both Spot and USD-M (`rejected_modify_keeps_parent: false`):** moving a resting post-only order to a crossing price does **not** leave the old quote on the book — Binance cancels the parent and rejects the child (`PostOnlyWouldCross`).
 - **Disable BNB fee discounts on strategy accounts:** fees must be denominated in base or quote. Any fill reporting commission in a third asset (such as `BNB`) logs a warning and falls back to the default fee schedule rather than booking zero.
-- **Spot buy commissions reduce actual base balance:** base-asset commissions are converted to quote at the fill price, so tracked inventory drifts slightly above exchange balance over long sessions (recovery accounts for base commissions; restarting re-seeds from actual balance).
-- **USD-M must be in One-way mode:** Hedge mode aborts startup.
+- **Spot buy commissions reduce actual base balance:** Binance deducts Spot buy fees from the received base asset rather than quote currency (e.g. buying 1 BTC nets slightly less than 1 BTC), while `monte` converts that fee to quote at the fill price so tracked inventory drifts slightly above venue balance over long sessions (recovery accounts for base commissions; restarting re-seeds from actual balance).
+- **USD-M must be in One-way mode:** One-way holds a single net signed position per symbol, whereas Hedge mode holds separate simultaneous long and short legs; Hedge mode aborts startup.
 - **Futures-only API keys cannot lock the account UID:** only Spot's `/api/v3/account` returns `uid`, so a futures-only key (such as a USD-M testnet key) claims only the API key lock and logs a warning.
 :::
 
@@ -48,14 +49,14 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | --- | --- |
 | **Client order IDs** | Run-scoped `newClientOrderId` (`monte_<run_hex>_<seq>`, ≤ 27 ASCII chars) assigned before send; cancels and modifies name it via `origClientOrderId` |
 | **Pre-ack cancels** | Supported. If an early cancel races ahead of placement (`-2011 Unknown order sent`), the adapter defers it and resends on placement ack |
-| **Spot modify** | `order.cancelReplace` (`STOP_ON_FAILURE`) cancels parent's `origClientOrderId` and places child under a new `newClientOrderId`. If a `LIMIT_MAKER` child would cross (`-2010`), parent is cancelled and child rejects with `PostOnlyWouldCross` |
-| **USD-M modify** | In-place `order.modify` transfers `orderId` and `clientOrderId` to child; sends `quantity = cumulative_fills + requested_remaining`. Crossing `GTX` returns `status: CANCELED` (parent cancelled, child `PostOnlyWouldCross`). Quantity ≤ filled cancels order (`InvalidSize`). No-op returns `-5027` (child takes over). `x: AMENDMENT` on User Data Stream (or fill/query proving the new total) hands over early if it beats the reply |
+| **Spot modify** | `order.cancelReplace` (`STOP_ON_FAILURE`) cancels parent's `origClientOrderId` first and then places child under a new `newClientOrderId`. Because the cancel runs first, a crossing `LIMIT_MAKER` child (`-2010`) leaves the **parent cancelled** and rejects the child with `PostOnlyWouldCross` |
+| **USD-M modify** | In-place `order.modify` transfers `orderId` and `clientOrderId` to child. Because Binance expects the order's *total* original size (not just the open remainder), the adapter sends `quantity = cumulative_fills + requested_remaining` — i.e. what has already filled plus what you still want resting. A crossing `GTX` modify returns `status: CANCELED` (**parent cancelled**, child `PostOnlyWouldCross`). Total quantity ≤ already filled cancels the order (`InvalidSize`). No-op returns `-5027` (child takes over). `x: AMENDMENT` on User Data Stream (or fill/query proving the new total) hands over early if it beats the reply |
 | **Local filter checks** | Prices, quantities, and quote notionals checked against `PRICE_FILTER`, `LOT_SIZE`, and `NOTIONAL` / `MIN_NOTIONAL` from `exchangeInfo` before signing (`InvalidPrice`, `InvalidSize`, `BelowMinimumValue`) |
 
 ## Fills and Fees
 
 - **Fills:** delivered with exact commission (`n`) and commission asset (`N`) on the User Data Stream (`executionReport` on Spot, `ORDER_TRADE_UPDATE` on USD-M) and REST trade history during recovery (`/api/v3/myTrades` / `/fapi/v1/userTrades`), deduplicated by trade ID (`t` / `id`).
-- **Commission conversion:** quote-denominated commissions are recorded directly; base-denominated commissions (standard on Spot buys) are converted to quote at the fill price. Third-asset commissions (e.g. `BNB`) log a warning and fall back to the default fee schedule.
+- **Commission conversion:** quote-denominated commissions are recorded directly; base-denominated commissions (standard on Spot buys, where the fee is withheld from the purchased base asset) are converted to quote at the fill price. Third-asset commissions (e.g. `BNB`) log a warning and fall back to the default fee schedule.
 - **No fee overrides:** because `fills_report_fees: true`, `maker_fee_bps` and `taker_fee_bps` are refused in `runtime.json`.
 
 ## Position and Margin
@@ -63,8 +64,8 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | | Spot | USD-M perpetuals |
 | --- | --- | --- |
 | **Account endpoint** | `GET /api/v3/account` | `GET /fapi/v2/account` |
-| **Starting position** | Total (`free + locked`) base balance − `target_base_quantity` | `positions[].positionAmt` for `positionSide=BOTH` |
-| **Margin mode** | Spot wallet (no margin) | One-way mode verified (`GET /fapi/v1/positionSide/dual`; Hedge refused) |
+| **Starting position** | Total (`free + locked`) base balance − `target_base_quantity` ([Position At Startup](../../operations/live-strategies.md#position-at-startup)) | `positions[].positionAmt` for `positionSide=BOTH` ([Position At Startup](../../operations/live-strategies.md#position-at-startup)) |
+| **Margin mode** | Spot wallet (no margin) | One-way mode verified (`GET /fapi/v1/positionSide/dual`; Hedge mode refused) |
 | **Leverage** | Refused | Required; set via `POST /fapi/v1/leverage` |
 | **Wallet telemetry (30 s)** | `[base, quote]` (`deposited`) | `[collateral, position]` (`totalWalletBalance` / `position`) |
 
@@ -96,7 +97,7 @@ Shutdown:
 | **Planned 24 h rotation** | Seamless | At 23 h (once no WS API requests are in flight), opens fresh socket(s) before closing old ones so resting orders stay live; drains old socket(s) up to 5 s with deduplication |
 | **Disconnect or silence** (20 s pings; 60 s silence; keepalive failure; `listenKeyExpired`; `eventStreamTerminated`; `serverShutdown`) | Recoverable | Reconnects WS API + User Data Stream, cancels all open orders on the symbol over REST, queries tracked orders (`/api/v3/order` or `/fapi/v1/order`) and pages trades via `fromId` (`limit=1000`), and verifies position/balance |
 | **Unknown order or fill** (or foreign-symbol fill) | Fatal | Final REST cancel-all sweep for the symbol and stop |
-| **USD-M liquidation or ADL** (`x=CALCULATED`, `autoclose-*`, `adl_autoclose`) | Fatal | Final REST cancel-all sweep for the symbol and stop |
+| **USD-M liquidation or ADL** (Auto-Deleveraging, forced position reduction when a liquidated counterparty leaves a deficit; `x=CALCULATED`, `autoclose-*`, `adl_autoclose`) | Fatal | Final REST cancel-all sweep for the symbol and stop |
 | **Balance or position mismatch** | Fatal | Final REST cancel-all sweep for the symbol and stop |
 | **Failed recovery** | Fatal | Final REST cancel-all sweep for the symbol and stop |
 

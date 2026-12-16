@@ -29,6 +29,15 @@ fn info_response(request: &JsonValue) -> JsonValue {
             ],
             "collateralToken": 0
         }),
+        (Some("outcomeMeta"), _) => json!({
+            "outcomes": [{
+                "outcome": 71338,
+                "name": "Recurring",
+                "description": "class:priceBinary|underlying:BTC|expiry:20261215-0600|targetPrice:47448|period:1d",
+                "sideSpecs": [{"name": "Yes"}, {"name": "No"}],
+                "quoteToken": "USDC"
+            }]
+        }),
         _ => json!(null),
     }
 }
@@ -932,4 +941,93 @@ fn recorded_duplicate_initial_l2_diff_preserves_book_and_replay() {
         },
     );
 }
+
+/// HIP-4 outcome markets resolve via `outcomeMeta`, subscribe only to `l2` and
+/// `trades` (omitting `bbo` because `bbo` lacks complemented liquidity), ignore
+/// any unsolicited `bbo` frame, and replay both `l2` snapshots and `trades`.
+#[test]
+fn hip4_outcome_omits_bbo_and_replays_l2_and_trades() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let l2_snapshot = json!({
+        "channel": "l2",
+        "data": {
+            "s": {
+                "coin": "#713380",
+                "time": now_ms,
+                "levels": [
+                    [{"px": "0.49729", "sz": "159", "n": 1}, {"px": "0.49", "sz": "50", "n": 1}],
+                    [{"px": "0.49772", "sz": "1000", "n": 1}, {"px": "0.518", "sz": "50", "n": 1}]
+                ]
+            }
+        }
+    });
+    // Unsolicited direct-only bbo that would have stripped 0.49772 if applied.
+    let unsolicited_bbo = json!({
+        "channel": "bbo",
+        "data": {
+            "coin": "#713380",
+            "time": now_ms + 50,
+            "bbo": [
+                {"px": "0.49729", "sz": "159", "n": 1},
+                {"px": "0.518", "sz": "50", "n": 1}
+            ]
+        }
+    });
+    let trade = json!({
+        "channel": "trades",
+        "data": [{
+            "coin": "#713380",
+            "side": "B",
+            "px": "0.49772",
+            "sz": "25",
+            "time": now_ms + 100,
+            "hash": "0xfeed",
+            "tid": 42,
+            "users": ["0x1", "0x2"]
+        }]
+    });
+    // Outcome markets subscribe to only 2 channels (`l2` and `trades`, no `bbo`).
+    let socket = runtime.block_on(scripted_socket(2, vec![l2_snapshot, unsolicited_bbo, trade]));
+    with_recorder_env(
+        &runtime,
+        "hyperliquid_hip4_outcome",
+        &["#713380"],
+        &[("HYPERLIQUID_WS_URL", Some(socket.url.as_str()))],
+        |root| {
+            let before = now_timestamp_ns().unwrap() - 60_000_000_000;
+            let error = runtime
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
+                })
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("closed by the venue"),
+                "{error:#}"
+            );
+            let after = now_timestamp_ns().unwrap() + 60_000_000_000;
+            let reader =
+                crate::replay::HistoricalMarketDataReader::new(Some(root.join("market_data")))
+                    .unwrap();
+            let instrument = InstrumentId::from("HYPERLIQUID.OUTCOME.71338_YES");
+            let packets = reader
+                .load_packets(&instrument, before as u64, after as u64)
+                .unwrap();
+            let updates: Vec<_> = packets.into_iter().flat_map(|p| p.into_updates()).collect();
+            // Exactly 1 BookSnapshot and 1 PublicTrade (unsolicited bbo ignored).
+            assert_eq!(updates.len(), 2, "{updates:?}");
+            let snap = updates[0].as_book_snapshot().expect("first update is l2 snapshot");
+            assert_eq!(snap.bids[0].price, 0.49729);
+            assert_eq!(snap.asks[0].price, 0.49772);
+            let trade = updates[1]
+                .as_trade_update()
+                .expect("second update is trade");
+            assert_eq!(trade.price, 0.49772);
+            assert_eq!(trade.size, 25.0);
+            assert_eq!(trade.side, monte_core::Side::Buy);
+        },
+    );
+}
+
 

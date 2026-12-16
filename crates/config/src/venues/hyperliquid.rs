@@ -6,10 +6,10 @@ use crate::validation::{
 use monte_core::InstrumentId;
 use serde::Deserialize;
 
-/// A Hyperliquid perp on the main dex, traded over Hyperliquid's websocket
-/// with actions the strategy key signs. The asset index and size decimals are
-/// read from Hyperliquid at startup, so only what it cannot say is configured
-/// here.
+/// A Hyperliquid main-dex perp or HIP-4 outcome market, traded over
+/// Hyperliquid's websocket with actions the strategy key signs. The asset ID
+/// and size decimals are read from Hyperliquid at startup, so only what it
+/// cannot say is configured here.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HyperliquidVenueConfig {
@@ -19,13 +19,19 @@ pub struct HyperliquidVenueConfig {
     /// near the market fit Hyperliquid's price grid.
     #[serde(default)]
     pub tick_size: Option<f64>,
-    /// The perp's coin, e.g. `BTC`.
+    /// The coin as Hyperliquid spells it: a main-dex perp (`BTC`) or a HIP-4
+    /// outcome side (`#713380`, where `encoding = 10 * outcome + side`).
     #[serde(default)]
     pub native_id: Option<String>,
-    /// Cross-margin leverage, a whole number such as 5 for 5x. Startup sets it
-    /// on the account. Required.
+    /// Cross-margin leverage for a main-dex perp, a whole number such as 5 for
+    /// 5x. Startup sets it on the account. Required for perps; refused for
+    /// fully-collateralized HIP-4 outcomes.
     #[serde(default)]
     pub leverage: Option<f64>,
+    /// Neutral outcome-share balance held when flat (`>= 0`) for HIP-4
+    /// outcomes. Required for outcomes; refused for perps.
+    #[serde(default)]
+    pub target_base_quantity: Option<f64>,
     /// Defaults to mainnet (production).
     #[serde(default)]
     pub network: Option<HyperliquidNetworkConfig>,
@@ -47,12 +53,37 @@ pub struct HyperliquidVenueConfig {
     pub private_key_env: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum HyperliquidNetworkConfig {
-    #[default]
-    Mainnet,
-    Testnet,
+impl HyperliquidVenueConfig {
+    /// Whether this config targets a HIP-4 outcome market (`#<encoding>` or
+    /// `HYPERLIQUID.OUTCOME.*`).
+    pub fn is_outcome(&self) -> bool {
+        self.native_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|coin| coin.starts_with('#'))
+            || self
+                .instrument
+                .as_ref()
+                .is_some_and(|inst| inst.as_str().starts_with("HYPERLIQUID.OUTCOME."))
+    }
+}
+
+pub type HyperliquidNetworkConfig = super::NetworkConfig;
+
+fn is_valid_outcome_coin(coin: &str) -> bool {
+    const OUTCOME_ASSET_ID_OFFSET: u32 = 100_000_000;
+    let Some(digits) = coin.strip_prefix('#') else {
+        return false;
+    };
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+    {
+        return false;
+    }
+    digits.parse::<u32>().is_ok_and(|encoding| {
+        encoding % 10 <= 1 && OUTCOME_ASSET_ID_OFFSET.checked_add(encoding).is_some()
+    })
 }
 
 pub(crate) fn validate_hyperliquid_venue(
@@ -67,18 +98,85 @@ pub(crate) fn validate_hyperliquid_venue(
     );
     validate_positive_option(venue.tick_size, "venue.tick_size", errors);
     validate_required_string_option(venue.native_id.as_deref(), "venue.native_id", errors);
-    // Order entry trades main-dex perps only: a spot pair (`@107`,
-    // `PURR/USDC`) or a builder-dex perp (`xyz:TSLA`) has other asset IDs.
-    if let Some(coin) = venue.native_id.as_deref()
-        && (coin.starts_with('@') || coin.contains('/') || coin.contains(':'))
+    if let Some(raw) = venue.native_id.as_deref()
+        && !raw.trim().is_empty()
+        && raw != raw.trim()
     {
         errors.push(ValidationError::new(
             "venue.native_id",
-            "must be a perp on Hyperliquid's main dex, such as BTC",
+            "must not have leading or trailing whitespace",
         ));
     }
-    // Hyperliquid takes whole leverage; its cap is checked at startup.
-    validate_whole_leverage(venue.leverage, errors);
+    let trimmed_coin = venue.native_id.as_deref().map(str::trim);
+    let coin_is_outcome = trimmed_coin.is_some_and(|coin| coin.starts_with('#'));
+    let inst_is_outcome = venue
+        .instrument
+        .as_ref()
+        .is_some_and(|inst| inst.as_str().starts_with("HYPERLIQUID.OUTCOME."));
+
+    // Order entry trades main-dex perps (`BTC`) and HIP-4 outcomes (`#713380`).
+    // Spot pairs (`@107`, `PURR/USDC`) and builder-dex perps (`xyz:TSLA`) are
+    // refused.
+    if let Some(coin) = trimmed_coin {
+        if coin_is_outcome {
+            if !is_valid_outcome_coin(coin) {
+                errors.push(ValidationError::new(
+                    "venue.native_id",
+                    "HIP-4 outcome coin must be canonical '#<encoding>' with side 0 or 1",
+                ));
+            }
+            if venue.instrument.is_some() && !inst_is_outcome {
+                errors.push(ValidationError::new(
+                    "venue.instrument",
+                    "HIP-4 outcome coin requires a HYPERLIQUID.OUTCOME.* instrument",
+                ));
+            }
+        } else if coin.starts_with('@') || coin.contains('/') || coin.contains(':') {
+            errors.push(ValidationError::new(
+                "venue.native_id",
+                "must be a perp on Hyperliquid's main dex (such as BTC) or a HIP-4 outcome (#<encoding>)",
+            ));
+        } else if inst_is_outcome {
+            errors.push(ValidationError::new(
+                "venue.native_id",
+                "HYPERLIQUID.OUTCOME.* instrument requires a HIP-4 '#<encoding>' native_id",
+            ));
+        }
+    }
+
+    if coin_is_outcome || inst_is_outcome {
+        if let Some(tick) = venue.tick_size
+            && tick.is_finite()
+            && tick >= 1.0
+        {
+            errors.push(ValidationError::new(
+                "venue.tick_size",
+                "must be less than 1 for Hyperliquid HIP-4 outcome markets",
+            ));
+        }
+        if venue.leverage.is_some() {
+            errors.push(ValidationError::new(
+                "venue.leverage",
+                "Hyperliquid HIP-4 outcomes are fully collateralized and do not take leverage",
+            ));
+        }
+        if venue.target_base_quantity.is_none() {
+            errors.push(ValidationError::new(
+                "venue.target_base_quantity",
+                "required for Hyperliquid HIP-4 outcome markets",
+            ));
+        }
+    } else {
+        // Hyperliquid perps take whole leverage; its cap is checked at startup.
+        validate_whole_leverage(venue.leverage, errors);
+        if venue.target_base_quantity.is_some() {
+            errors.push(ValidationError::new(
+                "venue.target_base_quantity",
+                "not used for Hyperliquid perps",
+            ));
+        }
+    }
+
     if let Some(account) = venue.account_address.as_deref()
         && !is_address(account)
     {

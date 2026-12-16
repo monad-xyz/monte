@@ -22,9 +22,9 @@ Live trading on ATLAS perpetuals with orders an instruction key signs, sent over
 ::: warning Watch out
 - **The owner binds the key first:** the instruction key must be bound to the account with the Full scope and increasing nonces before startup (`atlas_bind_key`, below). Startup refuses an unbound key or one with another scope or nonce mode.
 - **One writer per nonce channel:** the venue takes a nonce only above the highest it has applied on the channel, so each writer on one key needs its own `nonce_channel` (0 to 3). The wallet lock claims the key's channel and the account's market.
-- **Aggressive collar:** a taking order's limit must lie within the market's collar around the mark (`aggressiveCollarBps` in `getSymbols`: 125 bps on BTC, 250 on ETH, 500 on most others). The venue refuses an order past it whole; the adapter does not track the mark, so it cannot check this locally.
+- **Aggressive collar:** a taking order's limit must lie within the market's price band around the mark price (the index-anchored reference price used for margin and liquidations; `aggressiveCollarBps` in `getSymbols`: 125 bps on BTC, 250 on ETH, 500 on most others). The venue refuses an order past it whole; the adapter does not track the mark, so it cannot check this locally.
 - **Host clock:** increasing nonces carry the Unix millisecond, which must stay within the venue's window (60 s behind, 10 s ahead).
-- **No simulator queue model:** ATLAS has no level-queue measurement yet, so a strategy cannot be simulated on its recordings; see [ATLAS Market Data](../market-data/atlas.md).
+- **No simulator queue model:** ATLAS has no [level-queue measurement](../../concepts/simulator-fill-model/level-venue-measurements.md) yet, so a strategy cannot be simulated on its recordings; see [ATLAS Market Data](../market-data/atlas.md).
 :::
 
 Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.md) · Comparison: [Order Entry](README.md#comparison).
@@ -35,7 +35,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 - The price must be a whole number of the market's tick and the size a whole number of its lot, within its minimum and maximum size and notional; each is checked locally (`InvalidPrice`, `InvalidSize`, `BelowMinimumValue`).
 - Each order carries a client order ID the adapter assigns before sending: the tag `MNTE`, the nonce channel, and a counter. Cancels name the order by it, so an order can be cancelled before its answer.
 - The venue matches an order on arrival and answers with `placeOrderAccepted`: how much filled and how much rests. An IOC's answer always rests nothing. The answer carries no fees or fill prices.
-- The venue has a `replaceOrder`, but it always rests a GTC order and loses queue priority, so the adapter sends no modify.
+- The venue has a `replaceOrder`, but it always rests a GTC order and loses queue priority (the order moves to the back of the FIFO fill queue at that price), so the adapter sends no modify.
 - A refusal is a JSON-RPC error, and its code decides the reason: 40, 55 (outside the collar) and 176 `InvalidPrice`; 42 and 43 `InvalidSize`; 59 `PostOnlyWouldCross`; 65 `NoFreeSlot`; -20001 `RateLimited`; codes that mean nothing was submitted (-10006, -10007, -10008, -10009, -20015, -11018, -11030, -11031, -11049, -11195, 227) `NotSent`; malformed or impossible orders (32, 33, 34, 38, 45, 46, 47, 49, 50, -32602, -10013, -10015, -10022) `InvalidOrder`; anything else, margin and nonce refusals included, `VenueError`.
 
 ## Fills and Fees
@@ -47,7 +47,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 ## Position and Margin
 
 - The position is the account's cross position on the market (`atlas.getPositions`), read at startup once this writer's orders are cancelled, and again after each recovery, where it must equal what the fills add up to.
-- A fill on the market that this venue did not place, or a liquidation or assignment fill, is fatal. Fills on the account's other markets are not this venue's and are ignored.
+- A fill on the market that this venue did not place, or a liquidation or assignment fill (a forced counterparty match used to unwind a liquidated account), is fatal. Fills on the account's other markets are not this venue's and are ignored.
 - Self-trade prevention is the venue's, always on and wallet-wide: an incoming order is never cancelled, and an order of the same account (or of the wallet, with the owner's `setStpLevel wallet`) resting against it is. Nothing per order keeps an order from matching another wallet's orders.
 
 ## Startup and Shutdown
@@ -75,6 +75,8 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 - On a fatal, the worker cancels open orders by client order ID and sweeps this writer's orders on the market over HTTP.
 
 ## Timestamps
+
+See [Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps) for stage definitions:
 
 - Send (#7, #8): the signed transaction's write to `/seq/ws`; a write resent in recovery keeps its first timing.
 - Answer (#10): when the worker had the answer (a write's reply or a `stream.orders` report). Venue time (#11): a fill report's `timestamp`; a write's reply carries no time.

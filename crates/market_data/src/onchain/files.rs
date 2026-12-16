@@ -433,26 +433,6 @@ pub(crate) fn published_through(market_dir: &Path) -> Result<Option<i64>> {
     Ok(newest)
 }
 
-/// Publish `rows` as one window file under `market_dir`, as the engine does,
-/// for tests that build a venue's archive by hand.
-#[cfg(test)]
-pub(crate) fn write_test_window(
-    market_dir: PathBuf,
-    schema: &Schema,
-    window_ns: (i64, i64),
-    rows: &[AvroValue],
-) -> PathBuf {
-    let file = WindowFile {
-        market_dir,
-        start_ns: window_ns.0,
-        end_ns: window_ns.1,
-        schema,
-        rows,
-        metadata: &[],
-    };
-    publish(&file, Codec::Null, None).unwrap()
-}
-
 /// How far back to look for an event when the target day holds none. A
 /// snapshot is taken by a running engine, so events are normally in the same
 /// day; this only covers a venue that went quiet across a boundary.

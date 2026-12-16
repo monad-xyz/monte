@@ -1,11 +1,11 @@
 # On-chain Venue Recording
 
-What the KURU2, Crystal, Perpl, UNIV3, and UNIV4 recorders share. Each
+What the KURU2, Crystal, SLIPSTREAM, UNIV3, and UNIV4 recorders share. Each
 venue's recorded instruments key, naming rule, and environment are on its
 page:
 [KURU2](../../venues/market-data/kuru2.md#recording-and-development),
 [Crystal](../../venues/market-data/crystal.md#recording-and-development),
-[Perpl](../../venues/market-data/perpl.md#recording-and-development),
+[SLIPSTREAM](../../venues/market-data/slipstream.md#recording-and-development),
 [UNIV3](../../venues/market-data/univ3.md#recording-and-development),
 [UNIV4](../../venues/market-data/univ4.md#recording-and-development). The
 retired Kuru's `kuru_recorder` no longer follows the chain but still runs
@@ -22,12 +22,11 @@ Each file lists the venue's native IDs, and nothing else:
 
 ```json
 {"instruments": [{"market_address": "0xc9dE998e272d59a19CEA3783C8dd44f87A86405D"}]}
-{"instruments": [{"market_id": 10}, {"market_id": 31}]}
 ```
 
-- **Lookup:** at startup the recorder reads each market's views on chain. It
-  refuses a market the venue does not list, or two the naming rule gives one
-  name.
+- **Lookup:** at startup the recorder reads each market's smart-contract view
+  calls on chain. It refuses a market the venue does not list, or two the
+  naming rule gives one name.
 - **As of which block:** a bounded backfill reads them as of `START_BLOCK`,
   or `END_BLOCK` for a market deployed inside the range; following the chain,
   at the latest block.
@@ -37,11 +36,14 @@ Each file lists the venue's native IDs, and nothing else:
 ## Market definition
 
 - **Every segment of every stream** carries the market's definition as JSON
-  under `market_definition`: the native ID, kind, base and quote, and the
-  scales replay needs, so a market any installation recorded replays and
-  registers.
+  under `market_definition`: the native ID, kind, base and quote assets (the
+  traded asset and pricing currency, e.g. `MON` and `USDC`), and the token
+  decimal and price scales replay needs to turn raw on-chain integers into
+  human-readable prices and sizes, so a market any installation recorded
+  replays and registers.
 - **Older segments** name their market, and the units replay needs, through
-  their market directory's sidecar.
+  their market directory's `legacy-market.json` sidecar (see
+  [Older segments: sidecars](../../architecture/market-definitions.md#older-segments-sidecars)).
 
 ## Follow vs backfill
 

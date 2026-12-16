@@ -451,3 +451,114 @@ fn decimals_and_hex_convert_as_the_general_routes_do() {
         assert_eq!(hex.0.as_slice(), bytes.as_slice());
     }
 }
+
+#[test]
+fn read_header_metadata_reads_key_and_rejects_incomplete_headers() {
+    let schema = Schema::Long;
+
+    // Valid Avro file with custom metadata key.
+    let with_meta = temp_path("header_meta_present");
+    let mut writer = Writer::with_codec(&schema, Vec::new(), Codec::Null);
+    writer
+        .add_user_metadata("market_definition".to_owned(), r#"{"instrument":"TEST"}"#)
+        .unwrap();
+    writer.append(Value::Long(1)).unwrap();
+    let full_bytes = writer.into_inner().unwrap();
+    fs::write(&with_meta, &full_bytes).unwrap();
+    assert_eq!(
+        read_header_metadata(&with_meta, "market_definition").unwrap(),
+        Some(br#"{"instrument":"TEST"}"#.to_vec())
+    );
+    assert_eq!(read_header_metadata(&with_meta, "other_key").unwrap(), None);
+
+    // Valid Avro file without custom metadata.
+    let without_meta = temp_path("header_meta_absent");
+    write_rows(&without_meta, Codec::Null, [row(1)]);
+    assert_eq!(
+        read_header_metadata(&without_meta, "market_definition").unwrap(),
+        None
+    );
+
+    // Empty file (e.g. open recorder segment).
+    let empty = temp_path("header_meta_empty");
+    fs::write(&empty, []).unwrap();
+    assert!(read_header_metadata(&empty, "market_definition").is_err());
+
+    // Bad magic bytes.
+    let bad_magic = temp_path("header_meta_bad_magic");
+    fs::write(&bad_magic, b"not an avro file at all").unwrap();
+    assert!(read_header_metadata(&bad_magic, "market_definition").is_err());
+
+    // Truncated header (mid-map and missing last byte of sync marker).
+    let truncated = temp_path("header_meta_truncated");
+    fs::write(&truncated, &full_bytes[..20]).unwrap();
+    assert!(read_header_metadata(&truncated, "market_definition").is_err());
+
+    let mut header_only_writer = Writer::with_codec(&schema, Vec::new(), Codec::Null);
+    header_only_writer
+        .add_user_metadata("market_definition".to_owned(), r#"{"instrument":"TEST"}"#)
+        .unwrap();
+    let header_only = header_only_writer.into_inner().unwrap();
+    let truncated_sync = temp_path("header_meta_truncated_sync");
+    fs::write(&truncated_sync, &header_only[..header_only.len() - 1]).unwrap();
+    assert!(read_header_metadata(&truncated_sync, "market_definition").is_err());
+
+    // Corrupt varint declaring i64::MAX key length (must return Err, not OOM).
+    // Zigzag(i64::MAX) = u64::MAX - 1 = 0xff..fe -> varint [0xfe, 0xff x 8, 0x01].
+    let huge_varint: [u8; 10] = [0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+    let corrupt_key_len = temp_path("header_meta_corrupt_key_len");
+    let mut bytes = Vec::from(*b"Obj\x01");
+    bytes.push(0x02); // zigzag(1) = 2 (1 map entry)
+    bytes.extend_from_slice(&huge_varint);
+    fs::write(&corrupt_key_len, &bytes).unwrap();
+    assert!(read_header_metadata(&corrupt_key_len, "market_definition").is_err());
+
+    // Corrupt varint declaring i64::MAX value length for matching key (must return Err, not OOM).
+    let corrupt_val_len = temp_path("header_meta_corrupt_val_len");
+    let mut bytes = Vec::from(*b"Obj\x01");
+    bytes.push(0x02); // 1 map entry
+    let key = b"market_definition";
+    bytes.push((key.len() << 1) as u8);
+    bytes.extend_from_slice(key);
+    bytes.extend_from_slice(&huge_varint);
+    fs::write(&corrupt_val_len, &bytes).unwrap();
+    assert!(read_header_metadata(&corrupt_val_len, "market_definition").is_err());
+}
+
+#[test]
+fn decompress_zstd_block_handles_edge_cases() {
+    let mut out = Vec::new();
+
+    // Empty input clears `out` and succeeds.
+    out.extend_from_slice(b"stale");
+    decompress_zstd_block(&[], &mut out).unwrap();
+    assert!(out.is_empty());
+
+    // Multi-frame (concatenated) zstd block.
+    let part1 = b"first zstd frame payload";
+    let part2 = b" - second zstd frame payload";
+    let mut multi_frame = zstd::bulk::compress(part1, 1).unwrap();
+    multi_frame.extend_from_slice(&zstd::bulk::compress(part2, 1).unwrap());
+    decompress_zstd_block(&multi_frame, &mut out).unwrap();
+    let mut expected_multi = Vec::new();
+    expected_multi.extend_from_slice(part1);
+    expected_multi.extend_from_slice(part2);
+    assert_eq!(out, expected_multi);
+
+    // Output larger than the 64 KiB reserve step spans multiple loop iterations.
+    let large_plain: Vec<u8> = (0..(200 * 1024)).map(|i| (i % 251) as u8).collect();
+    let large_compressed = zstd::bulk::compress(&large_plain, 1).unwrap();
+    decompress_zstd_block(&large_compressed, &mut out).unwrap();
+    assert_eq!(out, large_plain);
+
+    // Truncated zstd frame returns an error.
+    let valid_compressed = zstd::bulk::compress(b"hello world zstd recovery", 1).unwrap();
+    let truncated = &valid_compressed[..valid_compressed.len() - 1];
+    assert!(decompress_zstd_block(truncated, &mut out).is_err());
+
+    // Corrupt frame returns an error, and the thread-local decoder recovers cleanly
+    // for a subsequent valid block on the same thread.
+    assert!(decompress_zstd_block(b"not a valid zstd frame", &mut out).is_err());
+    decompress_zstd_block(&valid_compressed, &mut out).unwrap();
+    assert_eq!(out, b"hello world zstd recovery");
+}

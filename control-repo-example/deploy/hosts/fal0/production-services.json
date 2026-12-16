@@ -555,63 +555,6 @@
       }
     },
     {
-      "name": "perpl",
-      "binary": "perpl_recorder",
-      "instruments": [
-        {
-          "market_id": 1,
-          "comment": "PERPL.BTCAUSDP"
-        },
-        {
-          "market_id": 10,
-          "comment": "PERPL.MONAUSDP"
-        },
-        {
-          "market_id": 20,
-          "comment": "PERPL.ETHAUSDP"
-        },
-        {
-          "market_id": 31,
-          "comment": "PERPL.SOLAUSDP"
-        },
-        {
-          "market_id": 40,
-          "comment": "PERPL.HYPEAUSDP"
-        },
-        {
-          "market_id": 50,
-          "comment": "PERPL.ZECAUSDP"
-        },
-        {
-          "market_id": 60,
-          "comment": "PERPL.LITAUSDP"
-        },
-        {
-          "market_id": 90,
-          "comment": "PERPL.PUMPAUSDP"
-        },
-        {
-          "market_id": 70,
-          "comment": "PERPL.VVVAUSDP"
-        },
-        {
-          "market_id": 100,
-          "comment": "PERPL.NEARAUSDP"
-        },
-        {
-          "market_id": 110,
-          "comment": "PERPL.UNIAUSDP"
-        }
-      ],
-      "extra_env": {
-        "FOLLOW": "true",
-        "BATCH_BLOCKS": "100",
-        "SEGMENT_SECONDS": "900",
-        "START_BLOCK": "54773010",
-        "AVRO_ZSTD_LEVEL": "9"
-      }
-    },
-    {
       "name": "univ3",
       "binary": "univ3_recorder",
       "extra_env": {

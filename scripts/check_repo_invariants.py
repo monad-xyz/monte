@@ -23,7 +23,6 @@ REPO = Path(__file__).resolve().parent.parent
 
 ALLOWED_MARKET_DATA_CONFIG_FILES = {
     "instrument-metadata.json",
-    "perpl-market-ids.json",
 }
 
 SECRET_FIELD_RE = re.compile(

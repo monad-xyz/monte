@@ -117,6 +117,12 @@ opt-level = 1
 [profile.dev.package.monte-signal-sampling]
 opt-level = 1
 
+# Enable cross-crate inlining across the hot-loop workspace crates (feed,
+# signals, engine, simulator, strategy, runtime) while keeping release link
+# times modest.
+[profile.release]
+lto = "thin"
+
 # Release code, rebuilt incrementally, with debug assertions and integer
 # overflow checks left on, for running the live-bot simulation_test over many
 # seeds (`--profile dst`). `release` strips `debug_assert!`s and recompiles each
@@ -125,6 +131,7 @@ opt-level = 1
 # `release`, not this.
 [profile.dst]
 inherits = "release"
+lto = false
 incremental = true
 codegen-units = 256
 debug-assertions = true

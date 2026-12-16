@@ -57,9 +57,8 @@ fn unchunked_csv(config: SignalSamplingConfig) -> String {
 fn chunks_preserve_books_signals_clocks_and_lookaheads_across_feeds() {
     for instruments in [
         vec!["KURU1.MONUSDC"],
-        vec!["PERPL.MONAUSDP"],
         vec!["COINBASE.MONUSD"],
-        vec!["KURU1.MONUSDC", "PERPL.MONAUSDP", "COINBASE.MONUSD"],
+        vec!["KURU1.MONUSDC", "COINBASE.MONUSD"],
     ] {
         let expected = unchunked_csv(config(&instruments));
         assert!(expected.lines().count() > 60);

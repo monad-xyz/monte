@@ -58,13 +58,7 @@ pub enum BinanceCategoryConfig {
     Perp,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BinanceNetworkConfig {
-    #[default]
-    Mainnet,
-    Testnet,
-}
+pub type BinanceNetworkConfig = super::NetworkConfig;
 
 pub const DEFAULT_BINANCE_API_KEY_ENV: &str = "BINANCE_API_KEY";
 pub const DEFAULT_BINANCE_API_SECRET_ENV: &str = "BINANCE_API_SECRET";

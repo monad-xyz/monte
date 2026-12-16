@@ -13,7 +13,7 @@ use monte_core::{InstrumentId, Timestamp};
 use monte_engine::{MarketDataPacket, MarketDataUpdate};
 use monte_venues::aftermath_perps::definition::MarketDefinition;
 use serde::Deserialize;
-use serde::de::IgnoredAny;
+use serde::de::{IgnoredAny, Visitor};
 
 use crate::avro_decode::RawBytes;
 use crate::replay::continuation::ReplayContinuation;
@@ -69,7 +69,7 @@ impl AftermathPerpsHistoricalSource {
         end_ns: Timestamp,
         require_end_coverage: bool,
         continuation: Option<&mut ReplayContinuation>,
-        #[cfg(feature = "profiling")] _profile: Option<&mut HistoricalReplayProfile>,
+        #[cfg(feature = "profiling")] profile: Option<&mut HistoricalReplayProfile>,
     ) -> Result<Vec<MarketDataPacket>> {
         let venue = AftermathPerpsReplay {
             config: self.market(market_data_root, instrument)?,
@@ -82,6 +82,8 @@ impl AftermathPerpsHistoricalSource {
             end_ns,
             require_end_coverage,
             continuation,
+            #[cfg(feature = "profiling")]
+            profile,
         )
     }
 }
@@ -152,7 +154,7 @@ impl OnchainReplay for AftermathPerpsReplay {
     }
 
     fn apply(state: &mut Self::Book, row: Self::Row) -> Result<Vec<MarketDataUpdate>> {
-        let event = to_replay_event(&row, &state.config)?;
+        let event = to_replay_event(row, &state.config)?;
         apply_replay_event(&mut state.book, &state.config, event)
     }
 }
@@ -164,10 +166,12 @@ struct ArchivedOrderEvent {
     transaction_digest: String,
     transaction_index: i64,
     timestamp_ns: i64,
-    order_id: String,
+    #[serde(deserialize_with = "deserialize_u128_str")]
+    order_id: u128,
     account_id: i64,
     taker_account_id: Option<i64>,
-    client_order_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_str")]
+    client_order_id: Option<u64>,
     size_raw: i64,
     remaining_size_raw: Option<i64>,
     canceled_size_raw: Option<i64>,
@@ -186,6 +190,62 @@ struct ArchivedOrderEvent {
     event_sub_index: i64,
     #[serde(default)]
     received_timestamp_ns: Option<i64>,
+}
+
+fn deserialize_u128_str<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<u128, D::Error> {
+    struct U128StrVisitor;
+    impl Visitor<'_> for U128StrVisitor {
+        type Value = u128;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a decimal u128 string")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            v.parse::<u128>()
+                .map_err(|_| E::custom(format!("invalid orderId {v:?}")))
+        }
+    }
+    deserializer.deserialize_str(U128StrVisitor)
+}
+
+fn deserialize_opt_u64_str<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error> {
+    struct OptU64StrVisitor;
+    struct U64StrVisitor;
+
+    impl Visitor<'_> for U64StrVisitor {
+        type Value = u64;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a decimal u64 string")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            v.parse::<u64>()
+                .map_err(|_| E::custom(format!("invalid clientOrderId {v:?}")))
+        }
+    }
+
+    impl<'de> Visitor<'de> for OptU64StrVisitor {
+        type Value = Option<u64>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("optional decimal u64 string")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> std::result::Result<Self::Value, D2::Error> {
+            deserializer.deserialize_str(U64StrVisitor).map(Some)
+        }
+    }
+
+    deserializer.deserialize_option(OptU64StrVisitor)
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -231,29 +291,15 @@ fn decode_ifixed(bytes: Option<&RawBytes>, field: &str) -> Result<IFixed> {
     }
 }
 
-fn parse_optional_u64_str(value: Option<&str>, field: &str) -> Result<Option<u64>> {
-    value
-        .map(|s| {
-            s.parse::<u64>()
-                .with_context(|| format!("invalid {field} {s:?}"))
-        })
-        .transpose()
-}
-
-fn to_replay_event(row: &ArchivedOrderEvent, config: &MarketConfig) -> Result<ReplayEvent> {
+fn to_replay_event(row: ArchivedOrderEvent, config: &MarketConfig) -> Result<ReplayEvent> {
     let checkpoint = non_negative_u64(row.checkpoint, "checkpoint")?;
     let transaction_index = non_negative_u64(row.transaction_index, "transactionIndex")?;
     let event_index = non_negative_u64(row.event_index, "eventIndex")?;
     let sub_index = u32::try_from(row.event_sub_index)
         .with_context(|| format!("invalid eventSubIndex {}", row.event_sub_index))?;
     let timestamp_u64 = non_negative_u64(row.timestamp_ns, "timestampNs")?;
-    let order_id: u128 = row
-        .order_id
-        .parse()
-        .with_context(|| format!("invalid orderId {:?}", row.order_id))?;
     let account_id = non_negative_u64(row.account_id, "accountId")?;
     let size_raw = non_negative_u64(row.size_raw, "sizeRaw")?;
-    let client_order_id = parse_optional_u64_str(row.client_order_id.as_deref(), "clientOrderId")?;
     let book_price = row
         .book_price_raw
         .map(|v| non_negative_u64(v, "bookPriceRaw"))
@@ -267,8 +313,8 @@ fn to_replay_event(row: &ArchivedOrderEvent, config: &MarketConfig) -> Result<Re
         ArchivedEventType::Posted => ReplayPayload::Posted(PostedOrder {
             market: config.market_id,
             account_id,
-            order_id,
-            client_order_id,
+            order_id: row.order_id,
+            client_order_id: row.client_order_id,
             order_size: size_raw,
             reduce_only: row.reduce_only.unwrap_or(false),
             expiration_timestamp_ms: row
@@ -288,8 +334,8 @@ fn to_replay_event(row: &ArchivedOrderEvent, config: &MarketConfig) -> Result<Re
             market: config.market_id,
             account_id,
             size: size_raw,
-            order_id,
-            client_order_id,
+            order_id: row.order_id,
+            client_order_id: row.client_order_id,
             cancelation_reason: row
                 .cancelation_reason
                 .map(|v| u8::try_from(v).with_context(|| format!("invalid cancelationReason {v}")))
@@ -321,8 +367,8 @@ fn to_replay_event(row: &ArchivedOrderEvent, config: &MarketConfig) -> Result<Re
                 market: config.market_id,
                 maker_account_id: account_id,
                 taker_account_id,
-                order_id,
-                client_order_id,
+                order_id: row.order_id,
+                client_order_id: row.client_order_id,
                 filled_size: size_raw,
                 remaining_size,
                 canceled_size,
@@ -345,7 +391,7 @@ fn to_replay_event(row: &ArchivedOrderEvent, config: &MarketConfig) -> Result<Re
             checkpoint,
             transaction_index,
             event_index,
-            transaction_digest: row.transaction_digest.clone(),
+            transaction_digest: row.transaction_digest,
         },
         sub_index,
         payload,

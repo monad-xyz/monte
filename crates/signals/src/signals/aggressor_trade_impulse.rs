@@ -386,7 +386,6 @@ fn extract_trade_only(event: &MarketDataUpdate) -> Option<TradeUpdate> {
             TradeOrderUpdate::AftermathPerps(u) => u.trade_update,
             TradeOrderUpdate::Kuru(u) => u.trade_update,
             TradeOrderUpdate::Kuru2(u) => u.trade_update,
-            TradeOrderUpdate::Perpl(u) => u.trade_update,
             TradeOrderUpdate::Crystal(u) => u.trade_update,
         }),
         _ => None,
@@ -476,15 +475,6 @@ fn extract_aggressor_trade(event: &MarketDataUpdate) -> Option<(u64, TradeUpdate
                         u.trade_update.side,
                         u.order_book_update.book_update.blockchain_attrs.as_ref(),
                         &u.taker_account_id.to_le_bytes(),
-                        fallback_ts,
-                    ),
-                ),
-                TradeOrderUpdate::Perpl(u) => (
-                    u.trade_update,
-                    onchain_key(
-                        u.trade_update.side,
-                        u.order_book_update.book_update.blockchain_attrs.as_ref(),
-                        &[],
                         fallback_ts,
                     ),
                 ),

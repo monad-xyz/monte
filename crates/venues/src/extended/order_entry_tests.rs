@@ -63,6 +63,10 @@ struct FakeState {
     dms_countdowns: Vec<u64>,
     next_venue_id: u64,
     reject_next_place: Option<(u16, Value)>,
+    hold_next_dms: Option<(
+        std::sync::mpsc::SyncSender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
 }
 
 struct FakeServer {
@@ -113,6 +117,14 @@ impl FakeServer {
                             let method = parts.next().unwrap_or("");
                             let path = parts.next().unwrap_or("");
                             let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+
+                            if method == "POST" && path.starts_with("/api/v1/user/deadmanswitch") {
+                                let hold = st.lock().unwrap().hold_next_dms.take();
+                                if let Some((arrived_tx, release_rx)) = hold {
+                                    let _ = arrived_tx.send(());
+                                    let _ = release_rx.await;
+                                }
+                            }
 
                             let (code, resp_body) = handle_http(method, path, body_str, &st);
                             let response = format!(
@@ -818,4 +830,57 @@ fn wallet_balances_return_spot_base_first_and_perp_deposited_collateral() {
     assert_eq!(spot[1].asset, "USDC");
     assert_eq!(spot[1].amount, "1000.5");
     assert_eq!(spot[1].kind, "deposited");
+}
+
+#[test]
+fn submits_queued_during_reconnect_dms_rearm_are_refused() {
+    let server = FakeServer::start(FakeState::default());
+    let (mut venue, _) = connect_extended_live_venue(server.config()).unwrap();
+
+    // Hold the reconnect dead-man switch re-arm reply, then close the account WS.
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    server.state.lock().unwrap().hold_next_dms = Some((arrived_tx, release_rx));
+    server.close_ws();
+
+    // Wait until recovery has finished reconnecting + settling and is awaiting DMS re-arm.
+    arrived_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reconnect DMS re-arm request did not arrive");
+
+    // Queue a stale quote while recovery is awaiting the DMS re-arm reply.
+    venue
+        .submit(submit_req("stale-bid", Side::Buy, 50_000.0, 0.01, true))
+        .unwrap();
+    let _ = release_tx.send(());
+
+    let events = poll_events(&mut venue, 1);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            OrderEvent::Rejected { internal_order_id, reason, .. }
+                if internal_order_id.as_str() == "stale-bid"
+                    && matches!(reason, RejectReason::NotSent(text) if text.contains("recovering"))
+        )),
+        "expected NotSent(recovering) for stale-bid, got {events:?}"
+    );
+    assert_eq!(
+        crate::worker::wait_for_timings(&mut venue, 1),
+        [("stale-bid".to_owned(), false)]
+    );
+    assert!(
+        server.state.lock().unwrap().placed_bodies.is_empty(),
+        "stale quote queued during DMS re-arm must not be placed"
+    );
+
+    // A fresh post-recovery quote must succeed normally.
+    venue
+        .submit(submit_req("fresh-bid", Side::Buy, 49_990.0, 0.01, true))
+        .unwrap();
+    assert_eq!(
+        crate::worker::wait_for_timings(&mut venue, 1),
+        [("fresh-bid".to_owned(), true)]
+    );
+    assert_eq!(server.state.lock().unwrap().placed_bodies.len(), 1);
+    assert!(venue.check_health().is_ok());
 }

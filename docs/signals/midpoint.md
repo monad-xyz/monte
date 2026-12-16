@@ -6,6 +6,14 @@ Best bid/ask midpoint for a single instrument:
 (best_bid_price + best_ask_price) / 2
 ```
 
+Because `Midpoint` looks only at the two top prices, it ignores top-of-book
+size imbalance, wide spreads, and tiny dust orders sitting at the touch. When
+those matter, prefer [`Microprice`](microprice.md) for top-of-book size
+imbalance,
+[`SpreadFilteredMidpointFitSignal`](fit-signals.md#spreadfilteredmidpointfitsignal)
+to gate out wide spreads, or [`PriceForNotional`](price-for-notional.md) /
+[`PriceForSize`](price-for-size.md) to walk past tiny top-of-book orders.
+
 - **Feed subscription:** book updates for `instrument`
 - **Impulse:** no
 

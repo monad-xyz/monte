@@ -1,5 +1,12 @@
 # Global Position
 
+When a Strategy trades the same asset (or correlated instruments) across
+multiple venues, opposite positions hedge directional price risk while
+same-direction positions compound it. For example, holding `+1,000 MON` on spot
+and `-1,000 MON` on a perpetual is net flat to MON's price, whereas `+1,000 MON`
+on both venues doubles your exposure — so Actors need a combined net position,
+not just their own venue's inventory.
+
 - **A global position projector converts every instrument's position into an
   equivalent position in each configured instrument,** so an Actor can react
   to the Strategy's total inventory, not just its own instrument's.
@@ -68,7 +75,9 @@ global_iterations = abs(global_position) / quantity
 - **Independent of local skew.** A long instrument position and a short global
   position put the local entry skew on the bid and the global entry skew on
   the ask. Either limit can stop a side.
-- **Usually larger than local skew** when trading several instruments.
+- **Usually larger than local skew** when trading several instruments, because
+  net directional price risk across venues dominates the risk of rebalancing
+  per-venue inventory or margin.
 
 ## Python Construction
 

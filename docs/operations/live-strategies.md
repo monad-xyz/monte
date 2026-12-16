@@ -5,6 +5,9 @@ production host — from offline validation and shadow mode to live trading,
 startup safety checks, and output logs.
 
 Related docs:
+- [Trading & Market-Making Primer](../trading-primer.md) — plain-English guide
+  to trading terms (`BBO`, `bps`, `maker`/`taker`, `post-only`, `skew`,
+  `markout`, `drawdown`).
 - [Order Entry](../venues/order-entry/README.md) — per-venue rules, funding,
   and tuning variables.
 - [Prod Strategy Architecture](../architecture/prod-strategy-architecture.md) —
@@ -79,16 +82,16 @@ Key guarantees:
 | Mode | Flag | Orders |
 | --- | --- | --- |
 | Shadow | `--shadow-live` | Never sent. A local client acknowledges them. |
-| Live simulation | `--live-sim` | Never sent. Executed locally against the live NATS order book by `MultiInstrumentOrderBookExchangeSimulator` with queue modeling, latencies, and venue fees. |
-| Live | `--live` | Signed and sent to the venue `runtime.json` names: on chain, over ATLAS's, HelloTrade's, Hyperliquid's, Kraken's, OKX's, Binance's, Bybit's, or QFEX's websocket, or over Coinbase's, Extended's, Lighter's, Polymarket's, or Travix's REST API. |
+| Live simulation | `--live-sim` | Never sent. Executed locally against the live NATS order book by `MultiInstrumentOrderBookExchangeSimulator` with queue modeling (order-book price-time priority), latencies, and venue fees. |
+| Live | `--live` | Signed and sent to the venue `runtime.json` names: on chain, over ATLAS's, HelloTrade's, Hyperliquid's, Kraken's, OKX's, Binance's, Bybit's, or QFEX's websocket, or over Based's, Coinbase's, Extended's, Lighter's, Polymarket's, or Travix's REST API. |
 
 - All three live-stream modes share the runtime config, signal graph, actor
   logic, post-trade action records, and `VenueEventLoop::process_live_packet`
   path; only the execution client differs.
 - All start in `Stopped` unless `--initial-strategy-mode normal` is passed.
 - There is no per-venue flag: `--live` reads each venue's `type` from
-  `runtime.json` (`Kuru2`, `Crystal`, `Perpl`, `AftermathPerps`, `HelloTrade`, `Hyperliquid`,
-  `Kraken`, `Lighter`, `Atlas`, `Extended`, `Okx`, `Binance`, `Bybit`, `Coinbase`,
+  `runtime.json` (`Kuru2`, `Crystal`, `AftermathPerps`, `HelloTrade`, `Hyperliquid`,
+  `Kraken`, `Lighter`, `Atlas`, `Based`, `Extended`, `Okx`, `Binance`, `Bybit`, `Coinbase`,
   `Polymarket`, `Qfex`, or `Travix`). Retired KURU1 (`Kuru1` / `Kuru`) configs are refused.
 
 ## Shadow Mode
@@ -155,10 +158,11 @@ empty because shadow mode creates no fills.
 ## Live Simulation Mode
 
 Runs a strategy through the full live loop (`LiveRuntime`, feed validity checks,
-LiveViewer telemetry, operator controls, fill markouts, and post-trade logs)
+LiveViewer telemetry, operator controls, fill markouts — post-fill price
+movement measuring whether fills made or lost money — and post-trade logs)
 against live NATS market data while executing orders in Monte's order-book
 exchange simulator (`MultiInstrumentOrderBookExchangeSimulator`). No signing
-keys, wallet locks, or exchange connections are used.
+keys, wallet locks, or venue connections are used.
 
 ```sh
 target/release/monte_bot \
@@ -171,8 +175,9 @@ target/release/monte_bot \
 ```
 
 Optional `--sim-config` JSON (defaults to `50 ms` order latencies, `0 ms` fill
-delta, backlog recovery disabled, and each venue's default maker/taker fees
-from `monte_venues::fees` when omitted):
+delta, backlog recovery disabled, and each venue's default maker/taker fees in
+`bps` — passive resting-order vs. aggressive spread-crossing fees, where
+`1 bps = 0.01%` — from `monte_venues::fees` when omitted):
 
 ```json
 {
@@ -215,8 +220,9 @@ from `monte_venues::fees` when omitted):
   waiting).
 - **Known limits:** simulated orders never impact the real order book, on-chain
   KURU2 gas is not metered in live-sim, and venue order size rules are not
-  queried from exchange APIs (pass `size_steps` / `min_order_notionals` in
-  `--sim-config` to enforce them).
+  queried from venue APIs (pass `size_steps` / `min_order_notionals` — minimum
+  order value in quote currency, `price × quantity` — in `--sim-config` to
+  enforce them).
 
 ## Live Mode
 
@@ -255,26 +261,25 @@ are uniform across venues:
 
 | Variable | Venues | Required | When unset |
 | --- | --- | --- | --- |
-| `STRATEGY_PRIVATE_KEY` | Kuru2, Crystal, Perpl (`direct`), Univ3, Univ4, Aftermath Perps, HelloTrade, Hyperliquid, Lighter, ATLAS, Extended, Kraken, Coinbase, Travix, Polymarket | Yes, or each venue's `private_key_env` (Aftermath Perps accepts Ed25519 or ML-DSA-65 `suiprivkey1...` / Base64 / 32-byte hex, plus optional `pq_private_key_env` for Hybrid multisig) | |
+| `STRATEGY_PRIVATE_KEY` | Kuru2, Crystal, Univ3, Univ4, Aftermath Perps, HelloTrade, Hyperliquid, Lighter, ATLAS, Extended, Kraken, Coinbase, Travix, Polymarket | Yes, or each venue's `private_key_env` (Aftermath Perps accepts Ed25519 or ML-DSA-65 `suiprivkey1...` / Base64 / 32-byte hex, plus optional `pq_private_key_env` for Hybrid multisig) | |
 | `EXTENDED_API_KEY` | Extended | Yes, or `api_key_env` | |
 | `POLYMARKET_API_KEY`, `POLYMARKET_API_SECRET`, `POLYMARKET_API_PASSPHRASE` | Polymarket | Yes, or `api_*_env` | |
 | `KRAKEN_API_KEY` | Kraken | Yes, or `api_key_env` | |
 | `COINBASE_API_KEY_NAME` | Coinbase | Yes, or `api_key_name_env` | |
 | `OKX_API_KEY`, `OKX_API_SECRET`, `OKX_API_PASSPHRASE` | OKX | Yes, or `api_*_env` | |
 | `BINANCE_API_KEY`, `BINANCE_API_SECRET` | Binance | Yes, or `api_*_env` | |
+| `BASED_API_KEY`, `BASED_API_SECRET` | Based | Yes, or `api_*_env` | |
 | `BYBIT_API_KEY`, `BYBIT_API_SECRET` | Bybit | Yes, or `api_*_env` | |
 | `QFEX_API_KEY`, `QFEX_API_SECRET` | QFEX | Yes, or `api_*_env` | |
-| `PERPL_API_KEY`, `PERPL_API_SECRET` | Perpl (`forwarded`) | Yes, or `api_*_env` | |
-| `RPC_URL` (or `<CHAIN>_RPC_URL`) | Kuru2, Crystal, Perpl, Univ3, Univ4 | Yes (`https://` required; `RPC_URL` on Monad, or `ETHEREUM_RPC_URL` / `HYPEREVM_RPC_URL` / `BASE_RPC_URL` / `ARBITRUM_RPC_URL` / `ELYSIUM_RPC_URL` for non-Monad Univ3/Univ4) | |
+| `RPC_URL` (or `<CHAIN>_RPC_URL`) | Kuru2, Crystal, Univ3, Univ4 | Yes (`https://` required; `RPC_URL` on Monad, or `ETHEREUM_RPC_URL` / `HYPEREVM_RPC_URL` / `BASE_RPC_URL` / `ARBITRUM_RPC_URL` / `ELYSIUM_RPC_URL` for non-Monad Univ3/Univ4) | |
 | `RECONCILE_RPC_URL` | Kuru2 | Yes (`https://`, independent host from `RPC_URL`; optional with `--disable-kuru2-reconcile`) | |
-| `MAX_FEE_PER_GAS_WEI` | Kuru2, Crystal, Perpl, Univ3, Univ4 | No | `eth_gasPrice`, capped at 500 gwei |
-| `MAX_PRIORITY_FEE_PER_GAS_WEI` | Kuru2, Crystal, Perpl, Univ3, Univ4 | No | 2 gwei (capped at `max_fee_per_gas`) |
+| `MAX_FEE_PER_GAS_WEI` | Kuru2, Crystal, Univ3, Univ4 | No | `eth_gasPrice`, capped at 500 gwei |
+| `MAX_PRIORITY_FEE_PER_GAS_WEI` | Kuru2, Crystal, Univ3, Univ4 | No | 2 gwei (capped at `max_fee_per_gas`) |
 
 - On-chain strategies need `STRATEGY_PRIVATE_KEY` and an `https://` RPC URL
   (`RPC_URL` on Monad; for Univ3/Univ4 on other supported EVM chains, the
   chain-specific `<CHAIN>_RPC_URL` variable) (Kuru2 also requires an
-  independent `https://` `RECONCILE_RPC_URL`; Perpl
-  `forwarded` uses `PERPL_API_KEY`, `PERPL_API_SECRET`, and `RPC_URL`);
+  independent `https://` `RECONCILE_RPC_URL`);
   HelloTrade, Hyperliquid, Lighter, and ATLAS strategies need only the key (on
   Lighter, the API key's private key; on ATLAS, the instruction key's); Extended needs `EXTENDED_API_KEY` and
   `STRATEGY_PRIVATE_KEY` (the Stark private key); Kraken needs `KRAKEN_API_KEY` and
@@ -282,7 +287,7 @@ are uniform across venues:
   `COINBASE_API_KEY_NAME` and `STRATEGY_PRIVATE_KEY` (the CDP private key);
   Polymarket needs `STRATEGY_PRIVATE_KEY` (Polygon EVM key) and
   `POLYMARKET_API_KEY`, `POLYMARKET_API_SECRET`, `POLYMARKET_API_PASSPHRASE`;
-  OKX, Binance, Bybit, and QFEX use their own API credential variables instead of
+  OKX, Based, Binance, Bybit, and QFEX use their own API credential variables instead of
   `STRATEGY_PRIVATE_KEY`.
 - **Monad gas fees** (`gas_limit * min(max_fee, base_fee + priority_fee)`):
   - Neither gas variable set: `max_fee` follows `eth_gasPrice` (refreshed every
@@ -342,7 +347,7 @@ are uniform across venues:
 
 A run that terminates without landing its cancels (for example, a fatal venue
 error while RPC is down) can leave orders resting on the book. Before trading on
-KURU2, Crystal, Perpl, Aftermath Perps, HelloTrade, Hyperliquid, Kraken, Lighter, ATLAS, Extended,
+KURU2, Crystal, Aftermath Perps, HelloTrade, Hyperliquid, Kraken, Lighter, ATLAS, Based, Extended,
 OKX, Binance, Bybit, Coinbase, Travix, or Polymarket, startup:
 
 - cancels every order its account rests in the strategy's market (on ATLAS,
@@ -364,7 +369,7 @@ Startup **refuses to start** when it detects:
   writer's resting order on its own market). Startup cancels
   and confirms its own market's resting orders first so they are not left
   unmanaged, leaves the foreign-market order untouched, and then refuses to
-  trade. Fatal-error sweeps on Crystal and Perpl filter to their own market so
+  trade. Fatal-error sweeps on Crystal filter to their own market so
   a foreign-market order never blocks cancelling the strategy's own quotes.
 - **A pending transaction:** startup refuses without cancelling anything,
   because an earlier run's in-flight transaction could land after startup
@@ -372,7 +377,7 @@ Startup **refuses to start** when it detects:
 
 **Graceful shutdown** cancels every open order. Venues with cancel-all support
 (`cancel_all` in `crates/core/src/venue_capabilities.rs`, currently HelloTrade,
-Lighter, Extended, Binance, Bybit, and Polymarket) send one cancel-all per instrument so even untracked orders are
+Lighter, Extended, Binance, Based, Bybit, and Polymarket) send one cancel-all per instrument so even untracked orders are
 cleared, while still reporting each order individually.
 
 On **KURU2 through Relay**, graceful shutdown also runs a post-cancel sweep: it
@@ -388,14 +393,23 @@ it.
 ### Position At Startup
 
 Because a strategy tracks position from its own fills, a restart without an
-account read would quote as if flat. After clearing resting orders, startup
-reads the account and initializes position from it (feeding the Quoter's
-position limits, skew, and PnL starting position):
+account read would trade as if **flat** (zero net exposure). After clearing
+resting orders, startup reads the account and initializes position from it
+(feeding the Quoter's position limits, inventory **skew** — shifting bid/ask
+prices to steer back toward flat — and PnL starting position).
 
-- **Perps** (Perpl, Aftermath Perps, HelloTrade, Hyperliquid, Lighter, ATLAS, Extended perps, OKX perps,
+How the venue reports that position differs between perpetuals and spot. A
+perpetual venue tracks a signed net position natively (positive when long,
+negative when short, zero when flat). A spot venue holds only raw token
+balances, and you must pre-fund base tokens to be able to sell — so
+`target_base_quantity` defines the base balance that represents your neutral
+flat (zero-position) baseline, and any balance above or below it is your long
+or short position:
+
+- **Perps** (Aftermath Perps, HelloTrade, Hyperliquid perps, Lighter, ATLAS, Based perps, Extended perps, OKX perps,
   Binance perps, Bybit linear, Travix): account position in the instrument.
-- **Spot** (KURU2, Crystal, Kraken, Extended spot, OKX spot, Binance spot, Bybit
-  spot, Coinbase, Polymarket): account base balance minus `target_base_quantity` in `runtime.json`
+- **Spot & outcomes** (KURU2, Crystal, Kraken, Extended spot, OKX spot, Binance spot, Based spot, Bybit
+  spot, Coinbase, Polymarket, Hyperliquid HIP-4 outcomes): account base balance minus `target_base_quantity` in `runtime.json`
   (the base balance held when flat):
   - Fills move base balance by exact fill size, so restarts preserve inventory;
     quote deposits and price moves do not affect it.
@@ -409,12 +423,12 @@ position limits, skew, and PnL starting position):
   position.
 
 The read uses the same venue queries as wallet balances (HelloTrade
-`account_summary`, Hyperliquid `clearinghouseState`, Kraken `Balance`, Lighter
+`account_summary`, Hyperliquid `clearinghouseState` / `spotClearinghouseState`, Kraken `Balance`, Lighter
 `account`, ATLAS `getBalances` and `getPositions`, Extended `balance` / `positions` / `spot/balances`, OKX `balance` /
-`positions`, Binance `/api/v3/account` or `/fapi/v2/account`, Bybit
+`positions`, Binance and Based `/api/v3/account` or `/fapi/v2/account`, Bybit
 `wallet-balance` and `position/list`, Coinbase `accounts`, Polymarket
 `/balance-allowance`, Travix
-`account/balance` and `position`, Perpl `getPosition`, Aftermath Perps
+`account/balance` and `position`, Aftermath Perps
 `/api/perpetuals/accounts/positions`, KURU2 AccountCore balances, Crystal
 deposited/wallet balances) and logs the result:
 
@@ -447,28 +461,30 @@ KURU2.WETHUSDC: starting from the account's position 0.006
 ### Several Venues
 
 One strategy can trade multiple venues (one per instrument its actors trade),
-such as a KURU2 Quoter and a Perpl Quoter sharing a
-[global position projector](../concepts/actors/global-position.md). List them
+such as a KURU2 Quoter and a Crystal Quoter sharing a
+[global position projector](../concepts/actors/global-position.md) (which nets
+inventory across venues trading the same underlying asset). List them
 under `venues` instead of `venue` in `runtime.json`:
 
 ```json
 {
-  "strategy_id": "Strategy:kuru2_perpl_btc",
+  "strategy_id": "Strategy:kuru2_crystal_mon",
   "venues": [
-    {"type": "Kuru2", "instrument": "KURU2.CBBTCUSDC", "tick_size": 0.1,
+    {"type": "Kuru2", "instrument": "KURU2.MONUSDC", "tick_size": 0.000001,
      "market_address": "0x...", "account_id": 12,
-     "target_base_quantity": 0.002},
-    {"type": "Perpl", "instrument": "PERPL.BTCAUSDP", "tick_size": 0.1,
-     "leverage": 10}
+     "target_base_quantity": 2000},
+    {"type": "Crystal", "instrument": "CRYSTAL.MONUSDC", "tick_size": 0.000001,
+     "market_address": "0x...", "deposited_balances": false,
+     "target_base_quantity": 2000}
   ]
 }
 ```
 
 In this example, KURU2 uses Relay so both venues can sign with
-`STRATEGY_PRIVATE_KEY` (trading key for KURU2, account owner on Perpl).
+`STRATEGY_PRIVATE_KEY` (trading key for KURU2, account owner on Crystal).
 
 - **Key-sharing rule (no nonce collisions):** venues that send on-chain
-  transactions directly (Perpl, Crystal, KURU2 `direct`) consume the key's
+  transactions directly (Crystal, KURU2 `direct`) consume the key's
   account nonce and cannot share a key with each other. KURU2 via Relay signs
   intents on separate intent nonces, so it may share a key with one direct
   on-chain venue (but not another Relay venue). Aftermath Perps, HelloTrade, Hyperliquid,
@@ -479,12 +495,14 @@ In this example, KURU2 uses Relay so both venues can sign with
   resting-order cancels, position read). Any failure leaves no orders resting.
 - **1-to-1 instrument mapping:** every actor's instrument maps to one venue,
   and every listed venue is traded. Each actor is validated against its venue's
-  rules (post-only, `modify` support).
+  rules (post-only — orders that must rest passively as a maker rather than
+  cross the spread — and `modify` support).
 - **Unified risk unit:** a fatal error on any venue, an invalid feed, reject
-  policies, or drawdown limits pause or stop all venues together.
+  policies, or drawdown limits (loss from peak PnL) pause or stop all venues
+  together.
 - **Shutdown:** drains each venue in parallel; a previously failed venue is set
   aside so others still cancel, then shutdown reports it
-  (`failed_venues=[perpl(...)]`). Graceful shutdown waits for the slowest
+  (`failed_venues=[crystal(...)]`). Graceful shutdown waits for the slowest
   venue's grace period.
 - **Status & pre-checks:** status reports `wallets` in list order (keeping
   `wallet` as the first venue for older viewers). `--live --max-messages 0`
@@ -494,7 +512,7 @@ In this example, KURU2 uses Relay so both venues can sign with
 
 ### Proposed Blocks
 
-On-chain feeds (KURU2, Crystal, Perpl) default to `"finalized"` blocks. To
+On-chain feeds (KURU2, Crystal) default to `"finalized"` blocks. To
 subscribe to proposed blocks (~0.55 s earlier), set in `runtime.json` and
 restart:
 

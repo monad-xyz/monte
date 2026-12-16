@@ -5,10 +5,10 @@
 //! `docs/venues/market-data/univ3.md`. The archive keeps the pool's events as
 //! logged and its whole state every minute; replay and the live stream both
 //! draw the book from those.
-mod chain;
-mod events;
+pub(crate) mod chain;
+pub(crate) mod events;
 pub(crate) mod protocol;
-mod store;
+pub(crate) mod store;
 
 pub(crate) use protocol::Univ3;
 

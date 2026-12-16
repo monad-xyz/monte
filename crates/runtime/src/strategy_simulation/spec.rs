@@ -179,9 +179,9 @@ impl SimulationSpec {
 
     /// The rules of every simulated instrument and every one the spec gives
     /// rules for, each field from the spec if it gives it, else from the
-    /// recording. A Hyperliquid main-dex perp's minimum, which its recording
-    /// does not carry, is the one live order entry applies. An instrument
-    /// with none of these has none.
+    /// recording. Hyperliquid main-dex perp (10 USDC) and HIP-4 outcome (1 USDC)
+    /// minimums, which recordings do not carry, are the ones live order entry
+    /// applies. An instrument with none of these has none.
     fn resolve_order_rules(&self) -> Result<BTreeMap<InstrumentId, OrderSizeRules>> {
         let instruments: BTreeSet<&InstrumentId> = self
             .simulators
@@ -623,12 +623,12 @@ mod tests {
                     r#"{{
                       "strategy_path": "strategy.json",
                       "market_data_root": {market_data:?},
-                      "instruments": ["PERPL.MONAUSDP", "KURU2.MONUSDC"],
+                      "instruments": ["CRYSTAL.MONUSDC", "KURU2.MONUSDC"],
                       "start_ns": 1,
                       "end_ns": 2,
                       "default_tick_size": 0.000001,
                       {rules}
-                      "simulators": [{{"instrument": "PERPL.MONAUSDP"}}, {{"instrument": "KURU2.MONUSDC"}}],
+                      "simulators": [{{"instrument": "CRYSTAL.MONUSDC"}}, {{"instrument": "KURU2.MONUSDC"}}],
                       "output": {{"actions_csv": "actions.csv", "responses_csv": "responses.csv"}}
                     }}"#
                 ),
@@ -641,14 +641,6 @@ mod tests {
 
         let recorded = spec("");
         assert_eq!(
-            recorded[&InstrumentId::from("PERPL.MONAUSDP")],
-            OrderSizeRules {
-                size_units: Some(1.0),
-                min_notional: 0.0,
-                min_quantity: 0.0,
-            }
-        );
-        assert_eq!(
             recorded[&InstrumentId::from("KURU2.MONUSDC")],
             OrderSizeRules {
                 size_units: Some(1e10),
@@ -658,7 +650,7 @@ mod tests {
         );
 
         let given = spec(
-            r#""min_order_notionals": {"KURU2.MONUSDC": 25}, "size_steps": {"PERPL.MONAUSDP": 0.1},"#,
+            r#""min_order_notionals": {"KURU2.MONUSDC": 25}, "size_steps": {"CRYSTAL.MONUSDC": 0.1},"#,
         );
         assert_eq!(
             given[&InstrumentId::from("KURU2.MONUSDC")],
@@ -669,18 +661,18 @@ mod tests {
             }
         );
         assert_eq!(
-            given[&InstrumentId::from("PERPL.MONAUSDP")].size_units,
+            given[&InstrumentId::from("CRYSTAL.MONUSDC")].size_units,
             Some(10.0)
         );
     }
 
-    /// A Hyperliquid main-dex perp's recording carries no minimum, so it
-    /// takes the 10 USDC live order entry applies, unless the spec gives one.
+    /// Hyperliquid main-dex perps default to 10 USDC and HIP-4 outcomes to
+    /// 1 USDC, unless the spec overrides `min_order_notionals`.
     #[test]
-    fn hyperliquid_perps_take_the_live_minimum() {
+    fn hyperliquid_markets_take_the_live_minimum() {
         let dir = test_dir("hyperliquid-order-rules");
         std::fs::write(dir.join("strategy.json"), minimal_strategy_json()).unwrap();
-        let spec = |rules: &str| {
+        let spec = |instrument: &str, rules: &str| {
             let simulation_path = dir.join("simulation.json");
             std::fs::write(
                 &simulation_path,
@@ -688,12 +680,12 @@ mod tests {
                     r#"{{
                       "strategy_path": "strategy.json",
                       "market_data_root": "market_data",
-                      "instruments": ["HYPERLIQUID.BTCUSDCP"],
+                      "instruments": ["{instrument}"],
                       "start_ns": 1,
                       "end_ns": 2,
-                      "default_tick_size": 1,
+                      "default_tick_size": 0.001,
                       {rules}
-                      "simulators": [{{"instrument": "HYPERLIQUID.BTCUSDCP"}}],
+                      "simulators": [{{"instrument": "{instrument}"}}],
                       "output": {{"actions_csv": "actions.csv", "responses_csv": "responses.csv"}}
                     }}"#
                 ),
@@ -701,12 +693,25 @@ mod tests {
             .unwrap();
             SimulationSpec::from_path(&simulation_path)
                 .unwrap()
-                .order_rules[&InstrumentId::from("HYPERLIQUID.BTCUSDCP")]
+                .order_rules[&InstrumentId::from(instrument)]
         };
-        assert_eq!(spec("").min_notional, 10.0);
+        assert_eq!(spec("HYPERLIQUID.BTCUSDCP", "").min_notional, 10.0);
         assert_eq!(
-            spec(r#""min_order_notionals": {"HYPERLIQUID.BTCUSDCP": 25},"#).min_notional,
+            spec(
+                "HYPERLIQUID.BTCUSDCP",
+                r#""min_order_notionals": {"HYPERLIQUID.BTCUSDCP": 25},"#,
+            )
+            .min_notional,
             25.0
+        );
+        assert_eq!(spec("HYPERLIQUID.OUTCOME.71338_YES", "").min_notional, 1.0);
+        assert_eq!(
+            spec(
+                "HYPERLIQUID.OUTCOME.71338_YES",
+                r#""min_order_notionals": {"HYPERLIQUID.OUTCOME.71338_YES": 2.5},"#,
+            )
+            .min_notional,
+            2.5
         );
     }
 
@@ -923,7 +928,7 @@ mod tests {
             r#"{
               "strategy_path": "strategy.json",
               "market_data_root": "/data/market_data",
-              "instruments": ["KURU1.MONUSDC", "PERPL.MONAUSDP"],
+              "instruments": ["KURU1.MONUSDC", "CRYSTAL.MONUSDC"],
               "start_ns": 1,
               "end_ns": 2,
               "default_tick_size": 0.000001,
@@ -933,7 +938,7 @@ mod tests {
                   "submit_latency_to_md_ms": 1
                 },
                 {
-                  "instrument": "PERPL.MONAUSDP",
+                  "instrument": "CRYSTAL.MONUSDC",
                   "submit_latency_to_md_ms": 2
                 }
               ],
@@ -950,7 +955,7 @@ mod tests {
         assert_eq!(spec.simulators.len(), 2);
         assert_eq!(spec.simulators[0].instrument, "KURU1.MONUSDC".into());
         assert_eq!(spec.simulators[0].submit_latency_to_md_ms, 1);
-        assert_eq!(spec.simulators[1].instrument, "PERPL.MONAUSDP".into());
+        assert_eq!(spec.simulators[1].instrument, "CRYSTAL.MONUSDC".into());
         assert_eq!(spec.simulators[1].submit_latency_to_md_ms, 2);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1012,7 +1017,7 @@ mod tests {
     fn accepts_a_simulator_on_an_order_by_order_or_level_venue() {
         for instrument in [
             "AFPERPS.BTCUSDCP",
-            "PERPL.MONAUSDP",
+            "CRYSTAL.MONUSDC",
             "HELLOTRADE.BTCUSDCP",
             "BINANCE.BTCUSDT",
             "BINANCE.BTCUSDTP",
@@ -1026,6 +1031,7 @@ mod tests {
             "GATE.BTCUSDT",
             "GATE.BTCUSDTP",
             "HYPERLIQUID.BTCUSDCP",
+            "HYPERLIQUID.OUTCOME.53892_YES",
             "KRAKEN.BTCUSD",
             "LIGHTER.BTCUSDCP",
             "OKX.BTCUSDT",
@@ -1099,7 +1105,7 @@ mod tests {
             "GATE.BTCUSDT",
             "GATE.BTCUSDTP",
             "LIGHTER.BTCUSDCP",
-            "PERPL.MONAUSDP",
+            "CRYSTAL.MONUSDC",
             "HELLOTRADE.BTCUSDCP",
         ] {
             let message = on_venue_time(instrument).unwrap_err().to_string();

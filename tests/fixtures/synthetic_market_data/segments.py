@@ -18,8 +18,8 @@ MARKET_DATA = SYNTHETIC.parent / "market_data"
 SYNTHETIC_VENUES = ("binance", "bybit", "okx", "coinbase", "kraken", "hyperliquid", "lighter")
 # Recordings that stay real, and so anchor any window they share: on-chain
 # venues, whose data is public, first.
-REAL_VENUES = ("kuru", "kuru2", "perpl", "hellotrade")
-REAL_ANCHORS = ("KURU2", "KURU1", "PERPL", "HELLOTRADE")
+REAL_VENUES = ("kuru", "kuru2", "hellotrade")
+REAL_ANCHORS = ("KURU2", "KURU1", "HELLOTRADE")
 # Among synthetic instruments, the one that anchors a window with no real
 # one: the most liquid first. Each entry is a venue and whether it is a perp.
 SYNTHETIC_ANCHOR_ORDER = (
@@ -47,6 +47,7 @@ VENUE_LAG_NS = {
     "HYPERLIQUID": 250_000_000,
     "KURU1": 1_000_000_000,
     "KURU2": 1_000_000_000,
+    # Retained for MON_1782204300 in params.json (whose anchor was PERPL.MONAUSDP).
     "PERPL": 1_000_000_000,
     "HELLOTRADE": 1_000_000_000,
 }
@@ -161,7 +162,7 @@ def discover(venues: tuple[str, ...]) -> list[SegmentFile]:
     found = []
     for venue in venues:
         for path in sorted((MARKET_DATA / venue).rglob("*.avro")):
-            if "snapshot" in path.parts or "orderbook_snapshots" in path.parts:
+            if "snapshot" in path.parts:
                 continue
             segment = segment_file(path)
             if segment is not None:

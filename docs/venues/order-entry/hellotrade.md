@@ -33,23 +33,23 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | Aspect | Behavior |
 | --- | --- |
 | **Trader order IDs** | Chosen before send (centiseconds since 2026, never reused across restarts); cancels name it, enabling pre-ack cancels |
-| **Modify** | Refused (`price_change_mode: modify`): HelloTrade's `replaceOrder` keeps the old order's IDs, incompatible with the order manager's separate parent/child |
+| **Modify** | Refused (`price_change_mode: modify`): HelloTrade's `replaceOrder` keeps the old order's IDs, incompatible with the order manager's separate parent/child ([Modify](../../glossary.md#orders)) |
 | **Post-only** | Crossing post-only orders are cancelled by HelloTrade and reported as rejections (counted toward [submit-reject policy](../../architecture/prod-strategy-architecture.md#submit-rejects)) |
 | **Price grid** | Precision read from public `instruments` channel at startup; `tick_size` must land on price grid (excess decimals rejected, never rounded) |
-| **Size grid** | Quantity precision, minimum size, and quantity increment read at startup; reducing orders sized by increment + min size (matching simulation). Non-unit-fraction increments (e.g. `0.3`) fail startup |
+| **Size grid** | Quantity precision, minimum size, and quantity increment read at startup; reducing orders (orders that shrink an existing position) are sized by increment + min size (matching simulation). Non-unit-fraction increments (e.g. `0.3`) fail startup |
 | **Send times** | `send_start_ts` and `send_done_ts` around WS write ([Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps)); a cancel waiting on placement reply is timed when sent |
 | **Rate limits** | No local pacing. Docs: 20 req / rolling 1 s and 3,000 signed req / rolling 5 min (cancels 2×); production effective limit ~20 req / 2 s. Over-limit (`4029`, `4035`) maps to `rate_limited` backoff (counts toward submit/cancel reject policies) |
 
 ## Fills and Fees
 
-- **Execution reports:** `Add` (or first fill) accepts the order; `Executed` reports fills; `Cancelled` ends it (unrequested cancels such as STP map to `Expired`).
+- **Execution reports:** `Add` (or first fill) accepts the order; `Executed` reports fills; `Cancelled` ends it (unrequested cancels such as STP — self-trade prevention — map to `Expired`).
 - **Fees:** execution reports carry no fee (`fills_report_fees: false`). Each fill's `fee_quote` is computed from `maker_fee_bps` (default `0`) and `taker_fee_bps` (default `2`), matching tier 0 (`default_fee_bps` in `crates/venues/src/fees.rs`). Higher-tier next-day rebates do not show in post-trade.
 - **Legacy keys refused:** `maker_fee_rate` and `taker_fee_rate` are rejected (rename to `*_bps` and multiply by 10,000).
 
 ## Position and Margin
 
 - **Cross margin:** `leverage` (whole number, e.g. `5` for 5x) is set via signed REST `update_leverage` before session open; exceeding `maxLeverage` stops startup. When holding a position, startup waits until account summary reflects the new leverage.
-- **Margin reservation:** `free collateral / leverage` caps what the strategy can hold and quote (exceeding rejects with `4100 Insufficient margin`), without moving cross-margin liquidation price.
+- **Margin reservation:** `free collateral * leverage` caps the total notional the strategy can hold and quote — each order reserves `notional / leverage` of free collateral (exceeding it rejects with `4100 Insufficient margin`), without moving the cross-margin liquidation price.
 - **Starting position:** read from the account; see [Position At Startup](../../operations/live-strategies.md#position-at-startup).
 
 ## Startup and Shutdown
@@ -76,12 +76,12 @@ Shutdown:
 | Condition | Severity | Behavior |
 | --- | --- | --- |
 | **Rate limits** (`4029`, `4035`) | Backoff | `rate_limited` → strategy backoff |
-| **Insufficient margin** (`4100`) | Reject | Order rejection when exceeding `free collateral / leverage` |
+| **Insufficient margin** (`4100`) | Reject | Order rejection when notional exceeds `free collateral * leverage` (not enough free collateral to reserve `notional / leverage`) |
 | **Auth `4015` / `region_restricted`** | Startup failure | Missing invite code on wallet / disallowed host region |
 | **Lost or silent connection** | Fatal (no reconnect) | Sends `cancelAll` for the instrument over a new session and stops |
-| **Unknown or busted fill** | Fatal | Sends `cancelAll` for the instrument and stops |
+| **Unknown or busted fill** (voided/reversed trade) | Fatal | Sends `cancelAll` for the instrument and stops |
 | **Liquidation** | Fatal | Sends `cancelAll` for the instrument and stops |
-| **Orderless error** | Fatal | Sends `cancelAll` for the instrument and stops |
+| **Orderless error** (a WS error frame with no `trader_order_id` tying it to an order) | Fatal | Sends `cancelAll` for the instrument and stops |
 
 ## Configuration
 

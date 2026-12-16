@@ -19,7 +19,7 @@ Live-only full-snapshot level book and trade feed for HelloTrade perpetuals on M
 ::: warning Watch out
 - **No aggressor side or trade ID:** direction is inferred from the BBO and tick rule (`infer_side`); trades with no inferable direction are archived but never reach signals.
 - **Negative quantities are trade cancellations, not sell prints:** they are archived as typed correction records and skipped in replay (the Engine never retracts earlier trades or subtracts their volume).
-- **Tiny `1e-8` BTC prints:** arrive roughly twice a minute (the simulator's trade-through cap exists for them).
+- **Tiny `1e-8` BTC prints:** arrive roughly twice a minute; the simulator's trade-through cap prevents a dust print trading past your resting price from unrealistically filling your entire resting order.
 - **Live-only & manual crash finalization:** a stopped recorder leaves a permanent gap, and HelloTrade's custom archive writer does not yet finalize a crashed run's open file on restart (run the [finalizer](../../operations/recorder-setup/repair.md)).
 :::
 
@@ -35,15 +35,15 @@ Live-only full-snapshot level book and trade feed for HelloTrade perpetuals on M
 ### Book
 
 - **Full venue snapshots:** every book message is a full snapshot of the top levels a side at the subscribed depth and interval (default 20 levels, 100 ms), recorded from HelloTrade's unauthenticated public websocket. In practice, about 10 levels a side and ~0.2 book messages/s are seen on BTC (2026-10-24), since HelloTrade trades rarely; see [Venue Book Messages](../../architecture/venue-book-messages.md).
-- **Order counts, no order-by-order depth:** levels carry order counts, with no order-by-order data. A level is almost always one order at a price with eight decimals, so an order of ours on a coarser tick is usually at the front of its own level. This feed suits snapshot-based research, not exact order-level queue reconstruction.
+- **Order counts, no order-by-order depth:** levels carry order counts, with no order-by-order data. Because HelloTrade permits 8-decimal prices, almost every level holds just one order at an arbitrary sub-cent price — so an order of ours quoted on a coarser tick rarely collides with an existing resting order and sits alone at the front of its own level. This feed suits snapshot-based research, not exact order-level queue reconstruction.
 - **No seeding step:** every book message replays as a `BookSnapshot`, so a feed is complete from the first book packet; see [How each venue seeds](../../architecture/market-data-feeds.md#how-each-venue-seeds). A book checkpoint also seeds each new segment (checkpoint rows are marked).
 - **No depth cap:** unlike most level venues, the Engine does not cut HelloTrade's book to `max_book_depth_bps` from the midpoint, though it still waits for a book image and applies leading trades; see [How Much Book The Engine Keeps](../../concepts/market-data.md#how-much-book-the-engine-keeps).
 
 ### Trades and book alignment
 
 - **One trade per message:** identical prints are kept, not deduplicated by price and time.
-- **Inferred direction:** trades carry no aggressor side and no trade ID. Direction is inferred from the BBO and tick rule (`infer_side`; a trade at the touch takes its side from the touch) and stored in the archive. A trade with no inferable direction is archived but omitted from signals.
-- **Tiny prints:** `1e-8` BTC prints arrive about twice a minute; the simulator's trade-through cap exists for them.
+- **Inferred direction:** trades carry no aggressor side and no trade ID. Direction is inferred from the BBO and tick rule (`infer_side`: a trade at the touch — the best bid or best ask — takes its side from that touch, falling back to the tick rule comparing the print price against the prior trade) and stored in the archive. A trade with no inferable direction is archived but omitted from signals.
+- **Tiny prints:** `1e-8` BTC prints arrive about twice a minute; the simulator's trade-through cap prevents one of these dust prints trading past our resting price from unrealistically filling our entire order.
 - **Trade cancellations (negative quantities):** negative trade quantities are cancellations, never sell prints. They are archived as typed correction records and reported as live status events. Replay skips corrections and reports their count per instrument and requested interval — it does not retract canceled trades or subtract their volume, because the Engine cannot undo earlier trades. Corrections never generate trade signals or modify the snapshot book.
 - **Non-positive filtering:** any trade without a positive price and size is dropped by the normalizer, as on every level venue; see [Trades](../../architecture/venue-book-messages.md#trades).
 - **Trades lead the book:** over 2026-10-20 to 2026-10-22, 8,233 BTC trades arrived 50 ms (median) before the book image that showed them, and 89 after. Smaller samples at the touch (about a minute each) put the lead at 43 to 48 ms median, with every trade taken off its level by the next image; see [Handling Leading Trades](../../analysis/leading-trades.md#hellotrade).

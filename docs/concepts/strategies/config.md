@@ -33,7 +33,7 @@ The generated Strategy JSON fully specifies the Strategy. Top-level keys:
 | `feeds` | Generated feed subscriptions. |
 | `feed_settings` | Optional instrument-to-settings map; see [Feed settings](#feed-settings). |
 | `max_short_position` | Optional absolute maximum short exposure in base units, per instrument; see [Position Model](README.md#position-model). |
-| `max_order_price_deviation_bps` | Optional per-instrument price collar in basis points against the instrument's own book (excluding own resting orders). |
+| `max_order_price_deviation_bps` | Optional per-instrument price collar (safety bound blocking orders priced too far from the instrument's own book, excluding own resting orders), in basis points. |
 | `global_position_projectors` | Optional position conversion definitions. |
 | `pnl_mark_signal` | Optional Signal ID, or instrument-to-Signal-ID map. Without it, the runtime uses the first Actor valuation for each instrument. |
 | `pnl_monitor_params` | [PnL monitor](README.md#pnl-monitor) parameters. |
@@ -68,13 +68,13 @@ from monte.signals import Midpoint
 from monte.strategy import LinearProjector, Quoter, Strategy
 
 KURU2_INSTRUMENT = "KURU2.MONUSDC"
-PERPL_INSTRUMENT = "PERPL.MONAUSDP"
+CRYSTAL_INSTRUMENT = "CRYSTAL.MONUSDC"
 FIT_INSTRUMENT = "COINBASE.MONUSD"
 
 fair_value = Midpoint(FIT_INSTRUMENT)
 
 global_position_projector = LinearProjector(
-    instruments=[KURU2_INSTRUMENT, PERPL_INSTRUMENT],
+    instruments=[KURU2_INSTRUMENT, CRYSTAL_INSTRUMENT],
     weights=[1, 1],
 )
 
@@ -101,18 +101,18 @@ kuru2_quoter = Quoter(
     **common_quoter_params,
 )
 
-perpl_quoter = Quoter(
-    instrument=PERPL_INSTRUMENT,
+crystal_quoter = Quoter(
+    instrument=CRYSTAL_INSTRUMENT,
     baseline_edge_bps=5,
     global_position_projector_output_index=1,
     **common_quoter_params,
 )
 
 strategy = Strategy(
-    actors=[kuru2_quoter, perpl_quoter],
+    actors=[kuru2_quoter, crystal_quoter],
     pnl_mark_signal={
         KURU2_INSTRUMENT: fair_value,
-        PERPL_INSTRUMENT: fair_value,
+        CRYSTAL_INSTRUMENT: fair_value,
     },
     pnl_monitor_params={
         "drawdown_reduce": 500,
@@ -139,10 +139,10 @@ beyond subscribing to it. The feeds themselves stay generated.
 ### `max_book_depth_bps`
 
 Venues that stream absolute level quantities (Binance, Bybit, Coinbase, Gate,
-Kraken, Lighter, OKX), and UNIV3 and UNIV4 pools, whose drawn books run to 501
+Kraken, Lighter, OKX), and SLIPSTREAM, UNIV3, and UNIV4 pools, whose drawn books run to 501
 levels a side, can send far more book than a Strategy prices against.
-Holding it is not free: every change near the touch shifts the side, and every
-read of the book copies it.
+Holding it is not free: every change near the BBO (top of book) shifts the
+side, and every read of the book copies it.
 
 - A Coinbase ETH-USD book runs to about 19,500 levels, the furthest beyond a
   hundred times the midpoint.

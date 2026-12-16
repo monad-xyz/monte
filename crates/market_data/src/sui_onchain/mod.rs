@@ -28,7 +28,6 @@ pub mod source;
 pub(crate) mod test_chain;
 pub(crate) mod windows;
 
-pub(crate) use crate::onchain::window_writer::Persisted;
 pub(crate) use crate::onchain::{
     DatasetSpec, Datasets, HeldMarkets, MarketKey, RECEIVED_TIMESTAMP_FIELD, Seed, SeedBlock,
 };
@@ -294,13 +293,6 @@ pub(crate) trait SuiVenue {
         market: usize,
         timestamp_ns: i64,
     ) -> Option<MarketDataUpdate>;
-
-    /// Whatever a venue cannot rebuild from its archive, taken as of a
-    /// window's end and written after that window's files. Most venues need
-    /// nothing.
-    fn persisted(&self, _root: &Path, _state: &Self::State) -> Option<Persisted> {
-        None
-    }
 
     /// Compare the book with the chain after checkpoint `at` and repair
     /// drift. Called once per window, but not while any market is held (see

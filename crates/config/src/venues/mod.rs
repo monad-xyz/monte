@@ -10,10 +10,21 @@ pub(crate) mod kraken;
 pub(crate) mod kuru;
 pub(crate) mod lighter;
 pub(crate) mod okx;
-pub(crate) mod perpl;
 pub(crate) mod polymarket;
 pub(crate) mod qfex;
 pub(crate) mod travix;
+
+use serde::Deserialize;
+
+/// Which exchange deployment a venue connects to: production (`mainnet`, the
+/// default) or its public test/demo environment (`testnet`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NetworkConfig {
+    #[default]
+    Mainnet,
+    Testnet,
+}
 
 pub use binance::{
     BinanceCategoryConfig, BinanceNetworkConfig, BinanceVenueConfig, DEFAULT_BINANCE_API_KEY_ENV,
@@ -25,7 +36,7 @@ pub use bybit::{
 };
 pub use clmm::{Univ3VenueConfig, Univ4VenueConfig};
 pub use coinbase::{CoinbaseVenueConfig, DEFAULT_COINBASE_API_KEY_NAME_ENV};
-pub use crystal::CrystalVenueConfig;
+pub use crystal::{CrystalNetworkConfig, CrystalVenueConfig};
 pub use extended::{DEFAULT_EXTENDED_API_KEY_ENV, ExtendedNetworkConfig, ExtendedVenueConfig};
 pub use hellotrade::{HelloTradeNetworkConfig, HelloTradeVenueConfig};
 pub use hyperliquid::{HyperliquidNetworkConfig, HyperliquidVenueConfig};
@@ -35,10 +46,6 @@ pub use lighter::{LighterNetworkConfig, LighterVenueConfig};
 pub use okx::{
     DEFAULT_OKX_API_KEY_ENV, DEFAULT_OKX_API_PASSPHRASE_ENV, DEFAULT_OKX_API_SECRET_ENV,
     OkxNetworkConfig, OkxVenueConfig,
-};
-pub use perpl::{
-    DEFAULT_PERPL_API_KEY_ENV, DEFAULT_PERPL_API_SECRET_ENV, PerplNetworkConfig, PerplOrderEntry,
-    PerplVenueConfig,
 };
 pub use polymarket::{
     DEFAULT_POLYMARKET_API_KEY_ENV, DEFAULT_POLYMARKET_API_PASSPHRASE_ENV,

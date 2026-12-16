@@ -15,6 +15,7 @@ Live-only top-30 snapshot level-book and trade feed for Upbit spot markets.
 | **Simulation & trading** | Market-data-only |
 | **Units** | Base units (spot only, `BASE_UNIT_VENUES`; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
+| **Tardis support** | [Yes](tardis.md) |
 
 ::: warning Watch out
 - **`QUOTE-BASE` native market codes flip in canonical IDs:** Upbit spells markets quote-first (`KRW-BTC`, `USDT-BTC`, `BTC-ETH`), while canonical instrument IDs follow repo-wide base-first order (`UPBIT.BTCKRW`, `UPBIT.BTCUSDT`, `UPBIT.ETHBTC`).

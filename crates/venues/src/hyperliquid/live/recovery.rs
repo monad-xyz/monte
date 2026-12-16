@@ -70,10 +70,7 @@ impl Session {
             }
         }
         // Refuse what queued while reconnecting, as settling refused the rest.
-        while let Ok(command) = self.commands.try_recv() {
-            self.output.answered_locally(&command);
-            self.on_recovery_command(command);
-        }
+        self.drain_recovery_commands()?;
         self.drain_dead_man_refresh().await;
         if self.dms_enabled
             && let Err(error) = self
@@ -88,6 +85,9 @@ impl Session {
                 connected: true,
             });
         }
+        // Refuse anything queued while waiting for the dead-man switch refresh
+        // or re-arm so stale pre-recovery quotes never reach `trade()`.
+        self.drain_recovery_commands()?;
         self.last_frame = Instant::now();
         eprintln!(
             "Hyperliquid reconnected after {:.1}s; position {}",
@@ -95,6 +95,21 @@ impl Session {
             self.orders.position_text(self.orders.position())
         );
         Ok(())
+    }
+
+    fn drain_recovery_commands(&mut self) -> Result<(), SessionEnd> {
+        loop {
+            match self.commands.try_recv() {
+                Ok(command) => {
+                    self.output.answered_locally(&command);
+                    self.on_recovery_command(command);
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return Ok(()),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    return Err(SessionEnd::Shutdown);
+                }
+            }
+        }
     }
 
     /// Open a subscribed session and cancel every open order, retrying with

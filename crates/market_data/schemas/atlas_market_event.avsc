@@ -30,7 +30,7 @@
         "long"
       ],
       "default": null,
-      "doc": "The order_book updateId (a book row) when available; null on a trade."
+      "doc": "The order_book updateId (on order_book rows) or core sequence parsed from tradeId (`core:<seq>:<idx>` on trade rows); null on bbo and unseed rows."
     },
     {
       "name": "prevUpdateId",
@@ -39,7 +39,7 @@
         "long"
       ],
       "default": null,
-      "doc": "The order_book delta's prevUpdateId; null on a snapshot or trade."
+      "doc": "The order_book delta's prevUpdateId; null on a snapshot, bbo, or trade."
     },
     {
       "name": "streamSeq",
@@ -53,7 +53,7 @@
     {
       "name": "timestampNs",
       "type": "long",
-      "doc": "ATLAS source timestamp (the message's `timestamp`, ms) in Unix epoch nanoseconds."
+      "doc": "ATLAS source timestamp (`timestamp` ms on order_book/trades, `T` ms on bbo, or receive time on empty unseed snapshots) in Unix epoch nanoseconds."
     },
     {
       "name": "receivedTimestampNs",

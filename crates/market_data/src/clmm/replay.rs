@@ -122,6 +122,42 @@ impl<P: ClmmProtocol> OnchainReplay for PoolReplay<P> {
         let (event, ctx) = P::from_row(&row)?;
         book.apply(&P::change(&event)?, &ctx)
     }
+
+    fn refresh_on_continue(
+        &self,
+        root: &Path,
+        book: &mut PoolBook,
+        last_position: Option<Self::Position>,
+        start_ns: i64,
+    ) -> Result<Option<MarketDataPacket>> {
+        if !P::HAS_DYNAMIC_FEES {
+            return Ok(None);
+        }
+        let Some(last_pos) = last_position else {
+            return Ok(None);
+        };
+        let Some(snapshot) = self.newest_snapshot(root, start_ns)? else {
+            return Ok(None);
+        };
+        let snap_block = u64::try_from(P::snapshot_block(&snapshot))?;
+        if (snap_block, u64::MAX) <= last_pos {
+            return Ok(None);
+        }
+        let snap_state = P::from_snapshot(&snapshot)?;
+        if snap_state.unstaked_fee_pips != book.pool().unstaked_fee_pips {
+            book.set_unstaked_fee_pips(snap_state.unstaked_fee_pips);
+        }
+        if snap_state.dynamic_fee_pips != book.pool().dynamic_fee_pips {
+            let snap_ts = P::snapshot_timestamp_ns(&snapshot);
+            let emit_ts = u64::try_from(snap_ts.max(start_ns))?;
+            if let Some(update) =
+                book.set_dynamic_fee_pips(snap_state.dynamic_fee_pips, emit_ts, snap_block)?
+            {
+                return Ok(Some(MarketDataPacket::new(vec![update])));
+            }
+        }
+        Ok(None)
+    }
 }
 
 fn instrument_chain_segment(instrument: &InstrumentId) -> Option<&str> {
@@ -178,6 +214,7 @@ fn market<P: ClmmProtocol>(root: &Path, instrument: &InstrumentId) -> Result<P::
 }
 
 /// The packets `instrument`'s pool replays over `start_ns..end_ns`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn load_pool_packets<P: ClmmProtocol>(
     root: &Path,
     instrument: &InstrumentId,
@@ -185,6 +222,7 @@ pub(crate) fn load_pool_packets<P: ClmmProtocol>(
     end_ns: Timestamp,
     require_end_coverage: bool,
     continuation: Option<&mut ReplayContinuation>,
+    #[cfg(feature = "profiling")] profile: Option<&mut crate::replay::HistoricalReplayProfile>,
 ) -> Result<Vec<MarketDataPacket>> {
     let venue = PoolReplay::<P> {
         market: market::<P>(root, instrument)?,
@@ -197,5 +235,7 @@ pub(crate) fn load_pool_packets<P: ClmmProtocol>(
         end_ns,
         require_end_coverage,
         continuation,
+        #[cfg(feature = "profiling")]
+        profile,
     )
 }

@@ -20,7 +20,7 @@ mod live;
 mod order_entry_tests;
 mod orders;
 pub(crate) mod signing;
-mod units;
+pub(crate) mod units;
 
 pub use live::{BinanceLiveConfig, connect_binance_live_venue};
 

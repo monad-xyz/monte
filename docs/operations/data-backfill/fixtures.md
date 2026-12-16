@@ -1,6 +1,6 @@
 # Fixture Data
 
-How to generate checked-in Kuru or Perpl market-data fixtures for
+How to generate checked-in Kuru market-data fixtures for
 replay, Signal Viewer, or strategy-simulation tests. Read
 [Data Backfill](README.md) first for the shared backfill flow.
 
@@ -23,7 +23,7 @@ warmup horizon is not persisted in the fixture.
 - **Segments:** `SEGMENT_SECONDS=900`, so files use 15-minute segments.
 - **Warm book required:** needs `--seed-checkpoint` or
   `--replay-start-block`, avoiding cold books.
-- **Venues:** `--exchange kuru` and `--exchange perpl`.
+- **Venues:** `--exchange kuru`.
 
 ## Kuru fixture example (retired venue)
 

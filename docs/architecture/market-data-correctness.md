@@ -5,8 +5,9 @@
   parser still keeps source order and produces book, trade, and packet
   semantics that agree with each other.
 - **A trade's side is the aggressor's.** A buy trades against asks, a sell
-  against bids; a source that reports the maker side is flipped in
-  normalization. A flipped side is a common bug.
+  against bids; a source that reports the maker side (the resting
+  counterparty's side) is flipped in normalization. A flipped side is a common
+  bug.
 - **Events atomic in the source stay in one packet,** live as in replay, and
   replaying the same segments is deterministic. A recorder publishes the
   frames of one socket read as one envelope per market, the packet replay
@@ -22,7 +23,9 @@
 
 How each venue maps onto updates: [Market Update Types](market-update-types.md).
 Inspecting a book: [Feed Replay](../core-workflow/feed-replay.md). Before
-accepting a new feed: the [Review Checklist](#review-checklist).
+accepting a new feed: the [Review Checklist](#review-checklist). Terminology:
+[Glossary](../glossary.md) and
+[Trading & Market-Making Primer](../trading-primer.md).
 
 ## Contents
 
@@ -70,7 +73,7 @@ See [Live recording setup](../operations/recorder-setup/README.md).
 - Displayed book quantities are non-negative.
 - Trade sizes are strictly positive.
 - Price and quantity precision does not silently round source values across
-  tick or lot boundaries.
+  tick (minimum price increment) or lot (minimum quantity step) boundaries.
 
 ### Ordering
 
@@ -93,7 +96,8 @@ After every book-affecting update:
 - Aggregate quantity at each price is non-negative.
 - An order-level book has no negative order quantity, no duplicate resting
   order id, and no level total that disagrees with its orders.
-- Once both sides are initialized, the book is never locked or crossed:
+- Once both sides are initialized, the book is never locked
+  (`best_bid == best_ask`) or crossed (`best_bid > best_ask`):
   `best_bid < best_ask`.
 
 A locked or crossed book is usually a parser bug: side inversion,
@@ -154,15 +158,16 @@ produced.
 
 **Heuristic check**, where trades and book arrive on separate streams:
 
-- With both sides present, a buy prints at or above the best ask and a sell at
-  or below the best bid.
-- A buy at the bid or a sell at the offer is strong evidence of a flipped
-  sign.
-- Trades inside the spread, far through the book, or outside displayed depth
-  are counted and sampled for inspection, not assumed wrong.
+- With both sides present, a buy prints (executes) at or above the best ask and
+  a sell at or below the best bid.
+- A buy at the bid or a sell at the ask is strong evidence of a flipped sign.
+- Trades inside the spread (between best bid and best ask), far through the
+  book (past multiple resting levels), or outside displayed depth are counted
+  and sampled for inspection, not assumed wrong.
 - Report mismatch rates by instrument and window. A few may be stream
-  latency, hidden liquidity, aggregation, or throttled books; a systematic
-  mismatch is a parser bug until proven otherwise.
+  latency, hidden liquidity (unshown resting orders such as iceberg or
+  non-displayed orders), aggregation, or throttled books; a systematic mismatch
+  is a parser bug until proven otherwise.
 
 ## Statistical Sanity Checks
 
@@ -208,7 +213,7 @@ window, emit:
 - **Invariant failures**: counts and first examples for invalid numbers,
   non-monotonic ordering, sequence gaps, duplicate levels, negative
   quantities, locked books, and crossed books.
-- **Trade direction**: counts of buy-at-offer, sell-at-bid, inside-spread,
+- **Trade direction**: counts of buy-at-ask, sell-at-bid, inside-spread,
   through-book, outside-depth, and side-mismatch examples.
 - **Book health**: time to first valid book, percent of packets with a valid
   BBO, and spread, midpoint-jump, and top-level quantity distributions.

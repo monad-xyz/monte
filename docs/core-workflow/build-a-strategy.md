@@ -2,9 +2,11 @@
 
 This page shows how to wire a valuation Signal into one or more Actors
 (`Quoter`, `Aggressor`), configure risk and drawdown limits in a `Strategy`, and
-backtest it with `StrategySimulation` / `StrategySimulationBatch`. For a
-zero-setup runnable example on bundled fixtures, see
+simulate it with `StrategySimulation` / `StrategySimulationBatch`. For a
+zero-setup runnable example on bundled test data, see
 `examples/local_quickstart.py` and the [5-Minute Quickstart](../quickstart.md).
+New to market-making concepts (`edge`, `skew`, `iterations`, `GTC`/`IOC`,
+`drawdown`)? See the [Trading & Market-Making Primer](../trading-primer.md).
 
 Key rules:
 
@@ -71,15 +73,15 @@ fair_value = LinearCombination(
 )
 
 quoter = Quoter(
-    valuation=fair_value,
-    instrument=instrument,
-    quantity=1_000,
-    iterations_widen=50,
-    iterations_max=100,
-    baseline_edge_bps=2,
-    prop_skew_entry=0.5,
-    prop_skew_exit=0.25,
-    prop_maintain=0.3,
+    valuation=fair_value,        # fair-value Signal to price resting orders around
+    instrument=instrument,       # traded instrument
+    quantity=1_000,              # order size in base units (MON)
+    iterations_widen=50,         # inventory (in order multiples) where skew reaches full strength
+    iterations_max=100,          # hard inventory cap (in order multiples) stopping the growing side
+    baseline_edge_bps=2,         # target half-spread from fair value when flat (bps)
+    prop_skew_entry=0.5,         # fraction of baseline edge added to widen the risk-increasing side
+    prop_skew_exit=0.25,         # fraction of baseline edge subtracted to tighten the risk-reducing side
+    prop_maintain=0.3,           # tolerance band before canceling/replacing a resting order (avoids churn)
 )
 
 pnl_mark_signal = SpreadFilteredMidpointFitSignal(
@@ -89,11 +91,11 @@ pnl_mark_signal = SpreadFilteredMidpointFitSignal(
 
 strategy = Strategy(
     actors=[quoter],
-    pnl_mark_signal=pnl_mark_signal,
+    pnl_mark_signal=pnl_mark_signal,  # marks open inventory for PnL & drawdown monitoring
     pnl_monitor_params={
-        "drawdown_reduce": 500,
-        "drawdown_shutdown": 1_500,
-        "pnl_mark_resume_delay_seconds": 10,
+        "drawdown_reduce": 500,               # enter ReducePosition mode after $500 drawdown from peak PnL
+        "drawdown_shutdown": 1_500,           # enter Stopped mode after $1,500 drawdown from peak PnL
+        "pnl_mark_resume_delay_seconds": 10,  # wait 10s of valid mark after a pause before resuming
     },
 )
 ```
@@ -123,7 +125,7 @@ next to the requested outputs, and runs the `strategy_simulation` binary from
 - Which of the action, response, fill, and state CSVs to write, and where;
   a run writes only the ones it names (see [Outputs](#outputs)).
 
-The example below replays the checked-in `KURU2.MONUSDC` fixture window using
+The example below replays the checked-in `KURU2.MONUSDC` test-data window using
 the traded instrument's own midpoint as a minimal valuation. In practice, a
 strategy's valuation can use signals from the traded instrument itself (such as
 book imbalance or trade flow), reference venues (as in the config example
@@ -201,23 +203,26 @@ print(states)
   venue does.
 - **Latency is set per instrument** in `SimulatorConfig`:
   `submit_latency_to_md_ms`, `cancel_latency_to_md_ms`,
-  `modify_latency_to_md_ms`, and `fill_delta_vs_md_ms`, all `0` by default.
+  `modify_latency_to_md_ms`, and `fill_delta_vs_md_ms` (`_to_md_` means latency
+  relative to market-data arrival; all `0` by default).
   On Hyperliquid, Binance perps, Bitget, Bybit, and OKX, `clock="venue"` matches on
   the venue's own time instead, with
   `response_latency_ms` from the venue to the Strategy; see
   [Venue Time](../concepts/execution-and-simulator-semantics.md#venue-time).
-- **Passive orders queue behind real orders** at their price, and fill from
-  recorded trades: a trade through our price fills us, up to the trade's size.
-  On a level venue the queue ahead is an estimate.
-- **Crossing orders fill against visible recorded liquidity** at its prices,
-  and liquidity a simulated order takes stays taken.
+- **Passive orders queue behind real orders (FIFO queue priority)** at their
+  price, and fill from recorded trades: a trade through our price (executing at
+  or past our limit price) fills us, up to the trade's size. On a level venue
+  the queue ahead is an estimate.
+- **Crossing orders** (orders whose price meets or passes the opposite BBO,
+  executing immediately as a taker) **fill against visible recorded liquidity**
+  at its prices, and liquidity a simulated order takes stays taken.
 - **Fees:** a passive fill pays its instrument's maker fee and any other its
-  taker fee, in bps of notional, as its `fee_quote`. Defaults are each
-  venue's lowest-volume tier (`default_fee_bps` in
+  taker fee, in bps of notional (`price × quantity`), as its `fee_quote`.
+  Defaults are each venue's lowest-volume tier (`default_fee_bps` in
   `crates/venues/src/fees.rs`); `fees_bps` overrides them per instrument,
   for example to see what a better tier is worth.
 - **Simplifications:** no gas, simulated orders never match each other, and
-  only GTC limit and IOC orders.
+  only GTC (Good-Til-Canceled) limit and IOC (Immediate-or-Cancel) orders.
 
 The full rules: [Execution And Simulator Semantics](../concepts/execution-and-simulator-semantics.md)
 and the [Simulator Fill Model](../concepts/simulator-fill-model/README.md).
@@ -283,8 +288,10 @@ print(batch_result.summary["strategies"])
 `simulation.run(...)` returns a `SimulationResult`:
 
 - `summary`: parsed summary JSON with aggregate counts, PnL, and
-  per-instrument stats. Single-case top-level fields are `pnl`, `closed_usd`,
-  and `instr_stats`; a batch summary maps each case name to its summary under `strategies`.
+  per-instrument stats. Single-case top-level fields are `pnl`, `closed_usd`
+  (realized cash flow in quote currency from fills, excluding unrealized
+  open-position value), and `instr_stats`; a batch summary maps each case name
+  to its summary under `strategies`.
 - `summary_json`: the path of the same summary on disk, `summary.json` in the
   run's directory. Every run writes it; a batch writes each case's own summary
   in that case's directory.
@@ -308,9 +315,10 @@ earlier run behind; other files there are kept.
 - `fills_csv`: `fill` rows, with the same columns as `responses_csv`,
   including `position_instr_after_fill`.
 - `states_csv`: one row when the run is ready and one per Strategy mode
-  change (for example `normal` to `normal_paused`), with PnL, high-water mark,
-  drawdown, fair value, and fair value validity at that moment. Positions are
-  per instrument, so they are in the action and fill CSVs instead.
+  change (for example `normal` to `normal_paused`), with PnL, high-water mark
+  (peak PnL reached so far), drawdown (`high-water mark - current PnL`), fair
+  value, and fair value validity at that moment. Positions are per instrument,
+  so they are in the action and fill CSVs instead.
 
 Read the paths with `csv.DictReader`, pandas, DuckDB, or any CSV reader. Row
 contents are described in [Post-Trade Analysis](post-trade-analysis.md).

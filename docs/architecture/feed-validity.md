@@ -39,7 +39,8 @@ valid when it is seeded, not stale, not gapped, and not crossed. While any
 feed in a strategy's config is invalid:
 
 - No Actor is evaluated, so no Actor submits, modifies, or cancels an order.
-- PnL is still marked, so an operator sees a position carried in.
+- PnL is still marked, so an operator sees the current value of any position
+  carried in (inventory already held when the feed went invalid).
 - The strategy keeps its mode. When every feed is valid again, the first cycle
   evaluates every Actor rather than waiting for a Signal to move, so the
   strategy quotes straight away.
@@ -68,7 +69,8 @@ strategy requotes in the mode it was in.
 
 Every feed starts invalid. A book built from a few deltas lacks what was
 already resting when the consumer connected, which is the depth nearest the
-touch, so it is too thin and usually too wide. Per-venue timing:
+touch (best bid and ask), so it is too thin (missing liquidity) and usually too
+wide (an artificially large bid-ask spread). Per-venue timing:
 [How each venue seeds](market-data-feeds.md#how-each-venue-seeds).
 
 A feed seeds in one of two ways:
@@ -77,7 +79,7 @@ A feed seeds in one of two ways:
   subscription reaches (Databento's `MBP-1`/`CMBP-1` is the best bid and ask
   alone, `MBP-10` is 10 levels, and `MBO` is order-by-order). Either a venue
   snapshot, or a recorder's book snapshot for an order-by-order venue (Kuru,
-  KURU2, Perpl, Crystal, Databento MBO), which a live strategy waits up to
+  KURU2, Crystal, Databento MBO), which a live strategy waits up to
   about a minute for. After seeding, the live runtime ignores a recorder's
   later book snapshots. Venue snapshots are applied, except on a seeded
   order-by-order feed: its recorder sends its own, so a venue snapshot there
@@ -112,7 +114,8 @@ Seeding is not a latch:
   checksum it publishes that pair's trades alone until the snapshot its
   resubscribe brings replaces the book, so a seeded feed stays seeded and
   holds a stale book for that gap. Three mismatches with no verified update
-  between them end the recorder, which goes stale rather than invalid.
+  between them end the recorder, so the feed goes stale after the silence
+  timeout rather than unseeding immediately.
 - A one-sided book is still a book, and seeds.
 
 Replay holds a strategy the same way, seeding from the newest archived book
@@ -167,7 +170,7 @@ stale when **no envelope has arrived for it** for longer than its limit:
 | Feed | Default limit | Why |
 | --- | --- | --- |
 | Off-chain venue (Binance, Bitget, Bybit, CDC, Coinbase, Extended, Gate, KuCoin, OKX, Kraken, Hyperliquid, Lighter, Polymarket, QFEX, Travix, Upbit, Databento, HelloTrade, Pyth Pro) | 30 s | Each recorder publishes every venue stream message it receives, and a venue stream keeps sending while its market trades. The same 30 s that makes arriving data stale. |
-| On chain (Kuru, KURU2, Perpl, Crystal, UNIV3, UNIV4) | 90 s | The recorder publishes only blocks that touch the market, so a quiet market can send no update for minutes. It also publishes the whole book every minute of block time, which is the signal a healthy quiet feed always sends: one minute, plus the same 30 s. |
+| On chain (Kuru, KURU2, Crystal, SLIPSTREAM, UNIV3, UNIV4) | 90 s | The recorder publishes only blocks that touch the market, so a quiet market can send no update for minutes. It also publishes the whole book every minute of block time, which is the signal a healthy quiet feed always sends: one minute, plus the same 30 s. |
 
 In the committed fixture recordings, no off-chain venue feed goes longer than about
 11 s without an envelope (Binance and Coinbase MON), and a quiet Crystal MON
@@ -326,8 +329,8 @@ What counts:
   change is logged (`publisher session changed from <old> to <new>`) but does
   not hold the feed or cancel orders. Anyone who can publish to NATS can
   start a session too, so until NATS authentication is on, a forged session
-  can replace a book this way, a risk accepted in exchange for not pulling
-  quotes on every recorder restart. A new
+  can replace a book this way, a risk accepted in exchange for not canceling
+  resting orders on every recorder restart. A new
   session numbers from zero, so one whose first envelope here is past zero
   lost the ones before it, and is a gap like any other (logged as
   `publisher_sequence began a new session at <seen>`).
@@ -337,8 +340,8 @@ What counts:
 - **Strategy status** (`strategy.<id>.status`): `feeds_valid`, and a `feeds`
   list with `valid`, `stale`, `crossed`, and `gapped` per instrument.
 - **Viewer**: a held strategy is badged `crossed`, `stale`, `gapped`, or
-  `unseeded`, naming the feeds holding it; an unseeded ladder is marked rather
-  than shown as a thin book.
+  `unseeded`, naming the feeds holding it; an unseeded ladder (order-book view)
+  is marked rather than shown as a thin book.
 - **Strategy log** (the viewer's log pane and the strategy log file): going
   stale or crossed is an `ERROR` line, becoming fresh or uncrossed an `INFO`
   line, and a feed removing stale orders a `WARN` line. "Errors only" hides the
