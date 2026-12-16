@@ -130,14 +130,10 @@ impl HyperliquidOrders {
                 ("type", Wire::StaticStr("batchModify")),
                 ("modifies", Wire::Array(entries)),
             ]);
-            for (parent, child) in &chunk {
+            for (parent, _) in &chunk {
                 if let Some(order) = self.orders.get_mut(parent) {
                     order.cancel_early = order.placing;
                 }
-                self.orders
-                    .get_mut(child)
-                    .expect("filtered open")
-                    .placement_sent = true;
             }
             posts.push(self.post(action, Some(Batch::Modify(chunk)), now)?);
         }

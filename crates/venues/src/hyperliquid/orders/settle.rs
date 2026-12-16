@@ -25,42 +25,42 @@ impl HyperliquidOrders {
                 order.cancel = CancelState::Sent;
             }
         }
-        let mut events = Vec::new();
-        // A modify never sent: its old order is already marked cancelled,
-        // which recovery's cancel-all carries out, and its new order never
-        // existed.
-        let unsent_children: Vec<Cloid> = std::mem::take(&mut self.queued_modifies)
-            .into_iter()
-            .map(|(_, child)| child)
+        self.reject_unsent(now)
+    }
+
+    /// Include posts removed from the queues for signing but never written.
+    /// For a modify only its child is unsent. The parent still needs a cancel.
+    pub(crate) fn reject_unsent(&mut self, now: Timestamp) -> Vec<OrderEvent> {
+        self.queued_places.clear();
+        self.queued_modifies.clear();
+        let mut unsent: Vec<_> = self
+            .orders
+            .iter()
+            .filter_map(|(&key, order)| (!order.placement_sent).then_some(key))
             .collect();
-        for cloid in unsent_children
+        unsent.sort_unstable();
+        unsent
             .into_iter()
-            .chain(std::mem::take(&mut self.queued_places))
-        {
-            if self.orders.contains_key(&cloid) {
-                let order = self.remove(cloid);
-                events.push(OrderEvent::Rejected {
-                    timestamp: now,
-                    internal_order_id: order.internal_order_id,
-                    reason: RejectReason::NotSent(
-                        "Hyperliquid connection lost before the order was sent".to_owned(),
-                    ),
-                    transaction_hash: None,
-                });
-            }
-        }
-        events
+            .map(|key| OrderEvent::Rejected {
+                timestamp: now,
+                internal_order_id: self.remove(key).internal_order_id,
+                reason: RejectReason::NotSent(
+                    "Hyperliquid session ended before the order was sent".to_owned(),
+                ),
+                transaction_hash: None,
+            })
+            .collect()
     }
 
     /// Websocket posts cancelling every open order by cloid, chunked to at most
     /// [`super::MAX_BATCH_SIZE`] cancels per signed action, with each post's
-    /// ID. Empty when nothing is open. Its caller reads each reply. Each order
+    /// ID and cancel count. Empty when nothing is open. Its caller reads each reply. Each order
     /// still ends by its own update: cancelled as requested if the strategy
     /// asked, expired if not.
     pub(crate) fn cancel_all_posts(
         &mut self,
         now: Timestamp,
-    ) -> Result<Vec<(u64, String)>, String> {
+    ) -> Result<Vec<(u64, String, usize)>, String> {
         let mut seen = std::collections::HashSet::new();
         let mut cloids = self.open_orders();
         cloids.retain(|key| seen.insert(self.orders[key].wire_cloid));
@@ -68,7 +68,7 @@ impl HyperliquidOrders {
         for chunk in cloids.chunks(super::MAX_BATCH_SIZE) {
             let action = self.cancel_action(chunk.iter().map(|key| self.orders[key].wire_cloid));
             let id = self.next_post_id;
-            posts.push((id, self.post(action, None, now)?.text));
+            posts.push((id, self.post(action, None, now)?.text, chunk.len()));
         }
         Ok(posts)
     }
@@ -95,6 +95,7 @@ impl HyperliquidOrders {
                 history = true;
             }
         }
+        queries.extend(self.unexpected_oids.iter().copied().map(Value::from));
         (queries, history)
     }
 
@@ -235,40 +236,43 @@ impl HyperliquidOrders {
         Ok(events)
     }
 
-    /// The venue never showed this order after a lost connection: it never
-    /// arrived, so it is rejected. One the venue acknowledged did arrive, and
-    /// losing it is fatal.
-    pub(crate) fn lose(
-        &mut self,
-        cloid: Cloid,
-        now: Timestamp,
-    ) -> Result<OrderEvent, ExecutionError> {
-        let order = &self.orders[&cloid];
-        // An unbound open or terminal update proves the venue saw a
-        // request even if history never returns the corresponding oid.
-        let observed = self.groups.get(&order.wire_cloid).is_some_and(|group| {
-            group.waiting.iter().any(|update| {
-                let status = update["status"].as_str().unwrap_or_default();
-                status != "rejected"
-                    && !status.ends_with("Rejected")
-                    && update["order"]["oid"].as_u64().is_some_and(|oid| {
-                        !self.oids.contains_key(&oid) && !group.retired.contains(&oid)
-                    })
+    /// A sent placement or modify can still arrive. A terminal update
+    /// waiting for its last fill also needs reconciliation before restart.
+    pub(crate) fn has_unresolved_transmission(&self) -> bool {
+        self.orders
+            .values()
+            .any(|order| order.placement_sent && (!order.accepted || order.ending.is_some()))
+    }
+
+    /// A shared wire cloid can represent several unanswered modifies.
+    /// Keep every internal ID and any known venue ID for reconciliation.
+    pub(crate) fn unsettled_orders(&self) -> String {
+        self.open_orders()
+            .into_iter()
+            .filter(|key| self.orders[key].placement_sent)
+            .map(|key| {
+                let order = &self.orders[&key];
+                format!(
+                    "{} (cloid {}, oid {}, {} {:?} {} at {}, submitted {} ms)",
+                    order.internal_order_id,
+                    super::cloid_text(order.wire_cloid),
+                    order
+                        .oid
+                        .map_or_else(|| "unknown".to_owned(), |oid| oid.to_string()),
+                    self.units.coin,
+                    order.side,
+                    self.units.quantity_text(order.quantity),
+                    order.price,
+                    order.submitted_ms
+                )
             })
-        });
-        if order.accepted || observed {
-            return Err(fatal(format!(
-                "Hyperliquid order {} is still unsettled after the cancel-all",
-                order.internal_order_id
-            )));
-        }
-        let order = self.remove(cloid);
-        Ok(OrderEvent::Rejected {
-            timestamp: now,
-            internal_order_id: order.internal_order_id,
-            reason: RejectReason::NotSent("Hyperliquid never received the order".to_owned()),
-            transaction_hash: None,
-        })
+            .chain(
+                self.unexpected_oids
+                    .iter()
+                    .map(|oid| format!("untracked oid {oid}")),
+            )
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// Fills that waited for an `oid` the venue never named are fills this

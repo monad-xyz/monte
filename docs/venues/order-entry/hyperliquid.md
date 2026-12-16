@@ -16,7 +16,7 @@ Live trading on Hyperliquid main-dex perpetuals (cross margin) and HIP-4 outcome
 | **Startup** | Cancels own coin; resting orders on another coin stop startup |
 | **Shutdown** | Per-order `cancelByCloid` in one batch (`shutdown_grace_secs`: `10` s) |
 | **Dead-man switch** | `scheduleCancel` (30 s horizon, refreshed every 15 s) |
-| **Reconnect & recovery** | Reconnects, cancels open orders by cloid, settles via `orderStatus`, `historicalOrders` and fill history, verifies position (`clearinghouseState` or `spotClearinghouseState`), re-arms `scheduleCancel` |
+| **Reconnect & recovery** | Reconnects, cancels open orders by cloid, checks `openOrders`, settles via WebSocket updates, `orderStatus`, `historicalOrders` and fill history, verifies position (`clearinghouseState` or `spotClearinghouseState`), re-arms `scheduleCancel` |
 | **Market data** | [Hyperliquid Market Data](../market-data/hyperliquid.md) |
 
 ::: warning Watch out
@@ -60,23 +60,24 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 ## Startup and Shutdown
 
-Startup, before any order:
+Every startup reconciles the account before allowing new orders.
 
 1. Reads coin from `meta` (perps) or `outcomeMeta` (HIP-4 outcomes), checks instrument ID, USDC quote (outcomes), leverage (perps), and `tick_size` (for perps, checked against `allMids`; for outcomes, any tick in `(0, 1)` with ≤ 5 decimals is valid without requiring a mid).
-2. Lists `openOrders`; any order on another coin stops startup.
-3. Cancels resting orders on this coin by `oid` and re-reads the account.
-4. Sets cross-margin leverage (perps only; skipped for HIP-4 outcomes), reads starting position (`clearinghouseState` for perps, `spotClearinghouseState` under `+<encoding>` for outcomes), and logs request budget used.
-5. Opens WebSocket and subscribes to `orderUpdates` and `userFills`.
-6. Arms `scheduleCancel` dead-man switch (30 s horizon; warns and continues disabled if below 1,000,000 USDC cumulative volume).
+2. Lists `openOrders`, cancels orders on this coin by `oid`, and confirms they are gone. Orders on other coins stop startup.
+3. Sets cross-margin leverage for perps and logs the request budget.
+4. Opens the WebSocket and subscribes to `orderUpdates` and `userFills`.
+5. Repeats the open-order check and cancellation to catch orders that became visible during setup.
+6. Reads the current position as the new session's starting position (`clearinghouseState` for perps, `spotClearinghouseState` under `+<encoding>` for outcomes). A failed position read stops startup.
+7. Arms `scheduleCancel` dead-man switch (30 s horizon; warns and continues disabled if below 1,000,000 USDC cumulative volume).
 
 Shutdown:
 
 | Event | Behavior |
 | --- | --- |
-| **Graceful shutdown** | Per-order `cancelByCloid` in one batch (Hyperliquid has no immediate cancel-all) |
+| **Graceful shutdown** | Per-order `cancelByCloid` in batches (Hyperliquid has no immediate cancel-all) |
 | **Shutdown grace** | `shutdown_grace_secs` (default `10` s) |
-| **Dead-man switch** | `scheduleCancel` (30 s horizon), refreshed every 15 s (5 s timeout); disarmed (omitting `time`) only after a clean shutdown or successful fatal REST sweep |
-| **Fatal / drop sweep** | `cancelByCloid` over socket (if connected), then REST sweep of open orders on the coin; switch stays armed if REST sweep fails |
+| **Dead-man switch** | `scheduleCancel` (30 s horizon), refreshed every 15 s (5 s timeout); disarmed (omitting `time`) only when `openOrders` confirms an empty account and no reconciliation is pending |
+| **Fatal / drop sweep** | `cancelByCloid` over socket (if connected), then a REST sweep even when no local orders remain. If it finds resting orders, shutdown requires a fresh empty read after canceling them. A failed read or remaining order prevents disarm. |
 
 ## Failures and Recovery
 
@@ -85,13 +86,34 @@ Shutdown:
 | **Rate limits** (budget / L1 congestion) | Backoff | Text-matched (`is_rate_limited`) → `rate_limited` backoff; other refusals map to `venue_error` |
 | **Missing post reply** | Recoverable | After 15 seconds, reconnect and settle outstanding orders even if other WebSocket traffic continues. |
 | **Ambiguous modify history** | Fatal | If multiple unanswered requests match the same venue order after reconnect, cancel and stop to avoid misattributing fills. |
-| **Lost or silent WS** | Recoverable | Routine (Hyperliquid drops sockets without notice): rejects submits meanwhile, reconnects, cancels open orders by cloid, settles via `orderStatus`, `historicalOrders` and fill history, verifies position, and re-arms `scheduleCancel` |
+| **Lost or silent WS** | Recoverable | Routine (Hyperliquid drops sockets without notice): rejects submits meanwhile, reconnects, cancels open orders by cloid, checks `openOrders`, settles via WebSocket updates, `orderStatus`, `historicalOrders` and fill history, verifies position, and re-arms `scheduleCancel` |
 | **Failed `scheduleCancel` refresh** | Recoverable | Treated as health failure: triggers reconnect recovery; fatal if `scheduleCancel` cannot be re-armed |
-| **Unknown fill or unexplained state** | Fatal | Socket cancels + REST open-orders sweep (disarming switch only if sweep succeeds) and stop |
+| **Unexpected open order on this coin** | Recoverable | Block new orders, cancel by venue order ID, and reconcile. An unresolved order or unexpected fill stops the worker. |
+| **Unknown fill or unexplained state** | Fatal | Socket cancels + REST open-orders sweep and stop |
 | **Account liquidation** | Fatal | Socket cancels + REST sweep and stop (fills against another user's liquidation are normal) |
-| **Unsettled acknowledged order** | Fatal | Socket cancels + REST sweep and stop |
+| **Unsettled sent order** | Fatal | Keep the remaining quantity reserved, report unresolved IDs, attempt socket cancels and a REST sweep, and stop |
 | **Position mismatch after recovery** | Fatal | Socket cancels + REST sweep and stop |
 | **Reused ECDSA `r`** | Fatal | Never sent; stops the venue (see [Nonces](#implementation-notes)) |
+
+### Reconnect and restart
+
+Orders whose socket write never started are rejected as unsent on disconnect,
+including later batches after a failed write. The failed write itself has an
+unknown outcome. A `MissingOrder` cancel reply, `unknownOid` lookup, failed read, empty book or
+flat position cannot establish the outcome of a sent placement or modify.
+During recovery the worker retries cancels by venue order ID for resting
+orders on the coin. Trading resumes only after terminal outcomes and fills
+agree, the position matches and a fresh read shows no orders resting on the coin.
+
+A new process runs the startup checks automatically. It has no record of the
+previous process's unresolved client order IDs. The checks cover orders visible
+at the exchange and the current position. An earlier request could still
+arrive after the final check. If the WebSocket reports an unexpected open
+order, the worker can cancel it by venue order ID even when the client ID
+is missing or `openOrders` has yet to list it. Trading stays blocked until
+the venue confirms cancellation, the position matches and the account has
+no resting orders. If recovery stopped with unresolved orders, use
+the IDs in the shutdown log to check order history and fills before restarting.
 
 ## Timestamps
 

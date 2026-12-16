@@ -59,7 +59,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Posts awaiting a reply, below the venue's limit of 100 per connection.
 pub(crate) const MAX_POSTS_IN_FLIGHT: usize = 64;
@@ -202,6 +202,7 @@ impl Batch {
 /// order, in the order it sends them: for a modify, the new order.
 #[derive(Debug)]
 pub(crate) struct Post {
+    pub(crate) id: u64,
     pub(crate) text: String,
     pub(crate) requests: Vec<InternalOrderId>,
 }
@@ -232,9 +233,12 @@ pub(crate) struct HyperliquidOrders {
     // Keys here and in batches are local, unique even across modifies.
     orders: HashMap<Cloid, Order>,
     groups: HashMap<Cloid, modify::ModifyGroup>,
-    changed_groups: std::collections::BTreeSet<Cloid>,
+    changed_groups: BTreeSet<Cloid>,
     cloids: HashMap<InternalOrderId, Cloid>,
     oids: HashMap<u64, Cloid>,
+    /// Live orders on this coin with no local request, e.g. from a previous run.
+    /// Reconcile by venue ID without creating a strategy order or emitting an ack.
+    unexpected_oids: BTreeSet<u64>,
     queued_places: Vec<Cloid>,
     /// Wire cloid and local target. The target may end before a slot opens.
     queued_cancels: Vec<CancelTarget>,
@@ -277,6 +281,7 @@ impl HyperliquidOrders {
             changed_groups: Default::default(),
             cloids: HashMap::new(),
             oids: HashMap::new(),
+            unexpected_oids: Default::default(),
             queued_places: Vec::new(),
             queued_cancels: Vec::new(),
             queued_modifies: Vec::new(),
@@ -294,7 +299,11 @@ impl HyperliquidOrders {
     }
 
     pub(crate) fn has_open_orders(&self) -> bool {
-        !self.orders.is_empty()
+        !self.orders.is_empty() || !self.unexpected_oids.is_empty()
+    }
+
+    pub(crate) fn unexpected_oids(&self) -> &BTreeSet<u64> {
+        &self.unexpected_oids
     }
 
     pub(crate) fn position(&self) -> i128 {
@@ -548,18 +557,29 @@ impl HyperliquidOrders {
                     ("orders", Wire::Array(orders)),
                     ("grouping", Wire::StaticStr("na")),
                 ]);
-                for cloid in &chunk {
-                    self.orders
-                        .get_mut(cloid)
-                        .expect("filtered open")
-                        .placement_sent = true;
-                }
                 posts.push(self.post(action, Some(Batch::Place(chunk)), now)?);
             }
             batch.extend(rest);
             self.queued_places = batch;
         }
         Ok(posts)
+    }
+
+    /// A failed write has an unknown outcome. Later signed posts in the
+    /// same flush are still local until their own write starts.
+    pub(crate) fn mark_sending(&mut self, id: u64) {
+        let orders = &mut self.orders;
+        let mut mark = |key| {
+            orders
+                .get_mut(key)
+                .expect("prepared order is open")
+                .placement_sent = true;
+        };
+        match &self.in_flight[&id].1 {
+            Batch::Place(keys) => keys.iter().for_each(mark),
+            Batch::Modify(pairs) => pairs.iter().for_each(|(_, child)| mark(child)),
+            Batch::Cancel(_) => {}
+        }
     }
 
     /// Sign a non-empty chunk of cancels into one websocket post.
@@ -642,6 +662,7 @@ impl HyperliquidOrders {
             self.in_flight.insert(id, (now, batch));
         }
         Ok(Post {
+            id,
             text: post_message(id, &signed),
             requests,
         })
@@ -1003,6 +1024,42 @@ impl HyperliquidOrders {
         self.on_order_update_view(&view, now, events)
     }
 
+    fn untracked_update(&mut self, update: &OrderUpdateView<'_>) -> Result<(), ExecutionError> {
+        if update.status == "open" {
+            let oid = update.oid.ok_or_else(|| {
+                fatal(format!(
+                    "Hyperliquid open order without oid: {}",
+                    update.raw
+                ))
+            })?;
+            if self.unexpected_oids.insert(oid) {
+                eprintln!(
+                    "Hyperliquid unexpected open order {oid} on {}",
+                    self.units.coin
+                );
+            }
+        } else if let Some(oid) = update.oid
+            && self.unexpected_oids.contains(&oid)
+        {
+            match update.status {
+                "filled" | "liquidatedCanceled" => {
+                    return Err(fatal(format!(
+                        "Hyperliquid unexpected order {oid} ended as {}",
+                        update.status
+                    )));
+                }
+                status
+                    if matches!(status, "canceled" | "scheduledCancel")
+                        || status.ends_with("Canceled") =>
+                {
+                    self.unexpected_oids.remove(&oid);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn on_order_update_view(
         &mut self,
         update: &OrderUpdateView<'_>,
@@ -1013,7 +1070,10 @@ impl HyperliquidOrders {
             return Ok(());
         }
         let Some(wire) = update.cloid.and_then(parse_cloid) else {
-            return Ok(());
+            if update.oid.is_some_and(|oid| self.oids.contains_key(&oid)) {
+                return Ok(());
+            }
+            return self.untracked_update(update);
         };
         let cloid = if let Some(group) = self.groups.get_mut(&wire) {
             if let Some(&key) = update.oid.and_then(|oid| self.oids.get(&oid)) {
@@ -1031,8 +1091,12 @@ impl HyperliquidOrders {
                     let value = serde_json::from_str(&update.raw.to_string())
                         .map_err(|e| fatal(format!("invalid order update: {e}")))?;
                     group.waiting.push(value);
+                    return Ok(());
                 }
-                return Ok(());
+                if update.oid.is_some_and(|oid| group.retired.contains(&oid)) {
+                    return Ok(());
+                }
+                return self.untracked_update(update);
             }
         } else if self
             .orders
@@ -1041,7 +1105,7 @@ impl HyperliquidOrders {
         {
             wire
         } else {
-            return Ok(());
+            return self.untracked_update(update);
         };
         let at = Stamp::from_ms(update.status_timestamp, now);
         let Some(oid) = update.oid else {

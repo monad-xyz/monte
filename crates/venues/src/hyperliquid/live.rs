@@ -3,10 +3,10 @@
 //! Startup reads the market from `meta` (main-dex perps) or `outcomeMeta`
 //! (HIP-4 outcomes), checks that the configured instrument and tick fit it,
 //! cancels the orders the account already rests on it (see
-//! [`crate::resting_at_startup`]), sets cross-margin leverage for perps, and
+//! [`crate::resting_at_startup`]), and sets cross-margin leverage for perps.
+//! After subscribing to `orderUpdates` and `userFills`, it sweeps again and
 //! reads the account's position (`clearinghouseState` for perps,
-//! `spotClearinghouseState` for HIP-4 outcomes). It then opens the websocket
-//! and subscribes to the account's `orderUpdates` and `userFills`. From then
+//! `spotClearinghouseState` for HIP-4 outcomes). From then
 //! on, the worker sends the strategy's requests as signed `post`s on that
 //! socket, batched per flush (see [`super::orders`]), and turns replies,
 //! updates, and fills into order events. Nothing paces requests here: one over
@@ -19,12 +19,14 @@
 //! recovered: the worker reconnects, cancels every order, and settles them
 //! from the venue's order status and fill history (see [`recovery`]).
 //! Anything the order state cannot account for is fatal, and so is a
-//! recovery that fails. On a fatal, and when the strategy drops the venue
-//! with orders open, the worker cancels them over the socket and then sweeps
-//! the coin over REST, so nothing is left resting while the strategy shuts
-//! down. Startup also arms Hyperliquid's `scheduleCancel` dead-man switch
+//! recovery that fails. On a fatal or shutdown the worker cancels its
+//! open orders over the socket and sweeps the coin over REST. A sweep
+//! cannot rule out a late placement. Each startup
+//! reconciles visible orders and the current position afresh.
+//! Startup also arms Hyperliquid's `scheduleCancel` dead-man switch
 //! (when the account meets Hyperliquid's volume threshold), refreshes it on
-//! the heartbeat loop, and disarms it only after a clean sweep.
+//! the heartbeat loop, and disarms it only after a clean sweep with no
+//! pending reconciliation.
 
 mod recovery;
 
@@ -206,44 +208,59 @@ fn start(
         &account,
         now_timestamp_ns(),
     );
-    cancel_resting_at_startup(
-        &mut RestingHyperliquidOrders {
-            runtime,
-            rest: &rest,
-            orders: &mut orders,
-        },
-        "Hyperliquid",
-    )
-    .map_err(|error| error.message().to_owned())?;
-    let (socket, dms_enabled) = runtime.block_on(async {
+    let sweep = |orders: &mut HyperliquidOrders| {
+        cancel_resting_at_startup(
+            &mut RestingHyperliquidOrders {
+                runtime,
+                rest: &rest,
+                orders,
+            },
+            "Hyperliquid",
+        )
+        .map_err(|error| error.message().to_owned())
+    };
+    sweep(&mut orders)?;
+    let mut updates = Vec::new();
+    let socket = runtime.block_on(async {
         if let Some(leverage) = config.leverage {
             rest.set_leverage(&mut orders, leverage).await?;
         }
-        // Nothing rests yet, so nothing can move the position before the
-        // session opens.
-        orders.set_position(rest.position(&orders).await?);
         rest.log_request_budget().await;
-        let socket = open_session(&config.websocket_url, &rest.account).await?;
-        let dms_enabled = match rest
+        open_session(&config.websocket_url, &rest.account, |message| {
+            if message["channel"] == "orderUpdates" {
+                updates.push(message);
+            }
+        })
+        .await
+    })?;
+    for update in updates {
+        orders
+            .on_text(&update.to_string(), now_timestamp_ns())
+            .map_err(|error| error.to_string())?;
+    }
+    // An order from an earlier process may become visible during startup.
+    // Sweep again after subscribing, then take the position as our baseline.
+    sweep(&mut orders)?;
+    let dms_enabled = runtime.block_on(async {
+        orders.set_position(rest.position(&orders).await?);
+        match rest
             .schedule_cancel(&mut orders, Some(DEAD_MAN_SWITCH_TIMEOUT))
             .await
         {
-            Ok(()) => true,
+            Ok(()) => Ok(true),
             Err(error) if is_volume_gate_error(&error) => {
                 eprintln!(
                     "WARNING: Hyperliquid dead-man switch disabled because account is below \
                      Hyperliquid's cumulative volume threshold ({error}); relying on process \
                      liveness and alerting"
                 );
-                false
+                Ok(false)
             }
-            Err(error) => {
-                return Err(format!("cannot arm Hyperliquid dead-man switch: {error}"));
-            }
-        };
-        Ok::<(Socket, bool), String>((socket, dms_enabled))
+            Err(error) => Err(format!("cannot arm Hyperliquid dead-man switch: {error}")),
+        }
     })?;
     Ok(Session {
+        settling_orders: false,
         websocket_url: config.websocket_url,
         rest,
         limits,
@@ -260,6 +277,8 @@ fn start(
 }
 
 struct Session {
+    /// Keep the dead-man switch armed if settlement is interrupted.
+    settling_orders: bool,
     websocket_url: String,
     rest: Rest,
     limits: RecoveryLimits,
@@ -285,6 +304,20 @@ impl Session {
                 Err(end) => end,
             };
         }
+        // Signing can fail after draining queues but before any write.
+        let unsent = self.orders.reject_unsent(now_timestamp_ns());
+        self.output.emit_all(unsent);
+        // Fatal errors and a dropped command channel can bypass recover().
+        // An empty sweep cannot settle a placement that might still arrive.
+        let unresolved = self.settling_orders
+            || !self.orders.unexpected_oids().is_empty()
+            || self.orders.has_unresolved_transmission();
+        if unresolved && self.orders.has_open_orders() {
+            eprintln!(
+                "Hyperliquid stopping with unresolved orders: {}",
+                self.orders.unsettled_orders()
+            );
+        }
         // No `open` update comes after this, so the accepts waiting for one
         // are written without it.
         self.orders.release_all_venue_times();
@@ -293,12 +326,8 @@ impl Session {
             SessionEnd::Disconnected(_) => unreachable!("recovered above"),
             SessionEnd::Shutdown => {
                 // Graceful shutdown cancels each order; this catches any left.
-                let clean = if self.orders.has_open_orders() {
-                    self.cancel_everything(true).await
-                } else {
-                    true
-                };
-                if clean {
+                let clean = self.cancel_everything(true).await;
+                if clean && !unresolved {
                     self.disarm_dead_man_switch().await;
                 }
                 let _ = self.socket.close(None).await;
@@ -308,7 +337,7 @@ impl Session {
                 self.output.stop(error);
                 self.untimed.drain(&self.output);
                 let clean = self.cancel_everything(connected).await;
-                if clean {
+                if clean && !unresolved {
                     self.disarm_dead_man_switch().await;
                 }
                 // Requests already queued are dropped; the venue refuses more.
@@ -325,6 +354,14 @@ impl Session {
         );
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
+            // Check before flushing any strategy request, including on the first
+            // iteration after startup or recovery.
+            if !self.orders.unexpected_oids().is_empty() {
+                return disconnected(format!(
+                    "unexpected open orders {:?}",
+                    self.orders.unexpected_oids()
+                ));
+            }
             if let Err(end) = self.flush().await {
                 return end;
             }
@@ -488,13 +525,14 @@ impl Session {
         else {
             return Ok(());
         };
-        let events = self
-            .orders
-            .on_text(&text, now_timestamp_ns())
-            .map_err(|error| SessionEnd::Fatal {
-                error,
-                connected: true,
-            })?;
+        self.apply_update(&text).map_err(|error| SessionEnd::Fatal {
+            error,
+            connected: true,
+        })
+    }
+
+    fn apply_update(&mut self, text: &str) -> Result<(), ExecutionError> {
+        let events = self.orders.on_text(text, now_timestamp_ns())?;
         self.emit_venue_times();
         self.output.emit_all(events);
         Ok(())
@@ -522,6 +560,7 @@ impl Session {
                 connected: true,
             })?;
         for post in posts {
+            self.orders.mark_sending(post.id);
             // Signing is done: the time is the write's alone. The reply is
             // the venue's answer, timed as each event is.
             let started = now_timestamp_ns();
@@ -549,7 +588,14 @@ impl Session {
         } else {
             Err("connection lost".to_owned())
         };
-        match self.rest.cancel_resting(&mut self.orders).await {
+        let sweep = async {
+            let visible = self.rest.cancel_resting(&mut self.orders).await?;
+            if visible != 0 && !self.rest.open_orders().await?.is_empty() {
+                return Err("openOrders still contains orders after shutdown cancels".to_owned());
+            }
+            Ok::<(), String>(())
+        };
+        match sweep.await {
             Ok(()) => true,
             Err(error) => {
                 let socket = on_socket.err().unwrap_or_else(|| "cancelled".to_owned());
@@ -605,11 +651,11 @@ impl Session {
     /// Cancel every open order over the socket and wait for each reply.
     async fn cancel_all_on_socket(&mut self) -> Result<(), String> {
         let mut first_error = None;
-        for (id, post) in self.orders.cancel_all_posts(now_timestamp_ns())? {
+        for (id, post, count) in self.orders.cancel_all_posts(now_timestamp_ns())? {
             send_text(&mut self.socket, post).await?;
-            let reply = expect_post_reply(&mut self.socket, id, CANCEL_ALL_TIMEOUT).await?;
-            if reply["response"]["payload"]["status"] != "ok" && first_error.is_none() {
-                first_error = Some(format!("Hyperliquid cancel-all failed: {reply}"));
+            let reply = expect_post_reply(&mut self.socket, id, CANCEL_ALL_TIMEOUT, |_| {}).await?;
+            if let Err(error) = check_cancel_reply(&reply, count) {
+                first_error.get_or_insert(error);
             }
         }
         match first_error {
@@ -617,6 +663,33 @@ impl Session {
             None => Ok(()),
         }
     }
+}
+
+fn check_cancel_reply(reply: &Value, count: usize) -> Result<(), String> {
+    let payload = &reply["response"]["payload"];
+    if payload["status"] != "ok" {
+        return Err(format!("Hyperliquid refused the cancel-all: {reply}"));
+    }
+    check_cancel_statuses(&payload["response"], count)
+}
+
+/// MissingOrder can mean the cancel overtook the placement. Both it and
+/// success allow reconciliation to proceed, but neither settles an order.
+fn check_cancel_statuses(response: &Value, count: usize) -> Result<(), String> {
+    let statuses = response["data"]["statuses"]
+        .as_array()
+        .filter(|statuses| statuses.len() == count)
+        .ok_or_else(|| format!("Hyperliquid malformed cancel reply: {response}"))?;
+    for status in statuses {
+        if status != "success"
+            && !status["error"].as_str().is_some_and(|error| {
+                error.contains("already canceled") || error.contains("never placed")
+            })
+        {
+            return Err(format!("Hyperliquid cancel failed: {status}"));
+        }
+    }
+    Ok(())
 }
 
 /// Build a Hyperliquid `scheduleCancel` L1 action. Passing `Some(trigger_ms)`
@@ -633,7 +706,11 @@ pub(crate) fn schedule_cancel_action(trigger_ms: Option<u64>) -> Wire {
 }
 
 /// Connect and subscribe to the account's order updates and fills.
-async fn open_session(url: &str, account: &str) -> Result<Socket, String> {
+async fn open_session(
+    url: &str,
+    account: &str,
+    mut on_update: impl FnMut(Value),
+) -> Result<Socket, String> {
     let mut socket = connect(url).await?;
     for kind in ["orderUpdates", "userFills"] {
         let subscribe =
@@ -655,7 +732,7 @@ async fn open_session(url: &str, account: &str) -> Result<Socket, String> {
                         message["data"]
                     ));
                 }
-                _ => {}
+                _ => on_update(message),
             }
         }
         Ok(())
@@ -664,14 +741,20 @@ async fn open_session(url: &str, account: &str) -> Result<Socket, String> {
     Ok(socket)
 }
 
-/// Read until the reply to post `id`, skipping everything else.
-async fn expect_post_reply(socket: &mut Socket, id: u64, limit: Duration) -> Result<Value, String> {
+/// Forward intervening account updates while waiting for the post reply.
+async fn expect_post_reply(
+    socket: &mut Socket,
+    id: u64,
+    limit: Duration,
+    mut on_update: impl FnMut(Value),
+) -> Result<Value, String> {
     within(limit, "a post reply", async {
         loop {
             let message = next_json(socket, VENUE).await?;
             if message["channel"] == "post" && message["data"]["id"].as_u64() == Some(id) {
                 return Ok(message["data"].clone());
             }
+            on_update(message);
         }
     })
     .await
@@ -930,25 +1013,12 @@ impl Rest {
                 ("type", Wire::str("cancel")),
                 ("cancels", Wire::Array(cancels)),
             ]);
-            let response = match self.exchange(orders, action).await {
-                Ok(response) => response,
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                    continue;
-                }
-            };
-            if let Some(statuses) = response["data"]["statuses"].as_array() {
-                for status in statuses {
-                    if let Some(error) = status["error"].as_str()
-                        && !error.contains("already canceled")
-                        && !error.contains("never placed")
-                        && first_error.is_none()
-                    {
-                        first_error = Some(format!("Hyperliquid cancel failed: {error}"));
-                    }
-                }
+            if let Err(error) = self
+                .exchange(orders, action)
+                .await
+                .and_then(|response| check_cancel_statuses(&response, chunk.len()))
+            {
+                first_error.get_or_insert(error);
             }
         }
         match first_error {
@@ -957,19 +1027,42 @@ impl Rest {
         }
     }
 
-    /// Cancel everything the account rests on the coin.
-    async fn cancel_resting(&self, orders: &mut HyperliquidOrders) -> Result<(), String> {
+    /// Cancel orders observed on the coin through either stream. Count all
+    /// visible rows so only a fresh, empty account snapshot can disarm.
+    async fn cancel_resting(&self, orders: &mut HyperliquidOrders) -> Result<usize, String> {
         let coin = orders.units().coin.clone();
-        let oids: Vec<u64> = self
-            .open_orders()
-            .await?
-            .iter()
-            .filter(|order| order["coin"] == coin.as_str())
-            .filter_map(|order| order["oid"].as_u64())
-            .collect();
+        let mut oids = Vec::new();
+        let mut malformed = false;
+        let snapshot = self.open_orders().await;
+        for order in snapshot.iter().flatten() {
+            match order["coin"].as_str() {
+                Some(name) if name == coin => match order["oid"].as_u64() {
+                    Some(oid) => oids.push(oid),
+                    None => malformed = true,
+                },
+                Some(name) if !name.trim().is_empty() => {}
+                _ => malformed = true,
+            }
+        }
+        // A failed or lagging snapshot must not prevent cancellation of an
+        // unexpected order reported on the WebSocket.
+        if !orders.unexpected_oids().is_empty() {
+            oids.extend(orders.unexpected_oids().iter().copied());
+            oids.sort_unstable();
+            oids.dedup();
+        }
         self.cancel_oids(orders, &oids).await?;
-        eprintln!("Hyperliquid cancelled {} resting {coin} orders", oids.len());
-        Ok(())
+        let visible = snapshot?.len();
+        if malformed {
+            return Err("Hyperliquid openOrders missing coin or venue order ID".to_owned());
+        }
+        if !oids.is_empty() {
+            eprintln!(
+                "Hyperliquid requested cancellation of {} resting {coin} orders",
+                oids.len()
+            );
+        }
+        Ok(visible)
     }
 }
 
@@ -1021,6 +1114,12 @@ impl RestingAtStartup for RestingHyperliquidOrders<'_> {
             .collect();
         self.runtime
             .block_on(self.rest.cancel_oids(self.orders, &oids))
-            .map_err(ExecutionError::new)
+            .map_err(ExecutionError::new)?;
+        if oids.len() != resting.len() {
+            return Err(ExecutionError::new(
+                "Hyperliquid openOrders missing venue order ID",
+            ));
+        }
+        Ok(())
     }
 }

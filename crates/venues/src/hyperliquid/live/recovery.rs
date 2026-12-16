@@ -4,8 +4,8 @@
 //! gone, so recovery first makes the account's orders final, then reads how
 //! each ended:
 //!
-//! 1. Reconnect, subscribe, and cancel every open order by cloid. After that
-//!    no order of ours can fill or change.
+//! 1. Reconnect, subscribe, and cancel every open order by cloid. Retry
+//!    orders still visible in `openOrders` by venue order ID.
 //! 2. Settle each open order from `orderStatus` or `historicalOrders`, and count the
 //!    fills it missed from `userFillsByTime`, read back to the oldest open
 //!    order's submission. Fills already counted are skipped by trade ID. An
@@ -16,8 +16,8 @@
 //!
 //! A placement still queued when the connection dropped never went out, so it
 //! is rejected at once. One sent but never acknowledged may or may not have
-//! arrived; if `orderStatus` never knows its cloid, it is rejected, and the
-//! position check covers the case where it filled after all.
+//! arrived. Keep its exposure until the venue confirms a terminal outcome.
+//! A flat position cannot rule out resting orders.
 //!
 //! While recovering, the session still answers the venue's pings. The
 //! strategy's submits are refused rather than queued, so no quote goes out at
@@ -32,8 +32,8 @@ use crate::live_session::{
     Interrupt, SessionEnd, Socket, fatal, position_confirmed, read_frame, retry_until, send_text,
 };
 use crate::worker::{WorkerCommand, now_timestamp_ns};
-use monte_execution::{ExecutionError, OrderEvent, RejectReason};
 use futures_util::StreamExt;
+use monte_execution::{ExecutionError, OrderEvent, RejectReason};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
@@ -48,11 +48,21 @@ impl Session {
     pub(super) async fn recover(&mut self, reason: String) -> Result<(), SessionEnd> {
         eprintln!(
             "Hyperliquid connection lost ({reason}); reconnecting to settle {} open orders",
-            self.orders.open_orders().len()
+            self.orders.open_orders().len() + self.orders.unexpected_oids().len()
         );
         let lost = self.orders.lose_connection(now_timestamp_ns());
+        self.untimed.drain(&self.output);
         self.output.emit_all(lost);
+        self.settling_orders = self.orders.has_open_orders();
         let started = Instant::now();
+        // A late order can arrive before REST lists it. Cancel by its known
+        // venue ID without first waiting for a fresh WebSocket connection.
+        if !self.orders.unexpected_oids().is_empty() {
+            let oids: Vec<_> = self.orders.unexpected_oids().iter().copied().collect();
+            if let Err(error) = self.rest.cancel_oids(&mut self.orders, &oids).await {
+                eprintln!("Hyperliquid unexpected order cancel failed: {error}");
+            }
+        }
         loop {
             self.reconnect(started + self.limits.reconnect).await?;
             let deadline = Instant::now() + self.limits.settle;
@@ -62,13 +72,19 @@ impl Session {
             };
             match interrupt {
                 Interrupt::Shutdown => return Err(SessionEnd::Shutdown),
-                Interrupt::Failed(error) => return Err(fatal(error)),
+                Interrupt::Failed(error) => {
+                    return Err(SessionEnd::Fatal {
+                        error,
+                        connected: true,
+                    });
+                }
                 Interrupt::Lost(reason) => {
                     eprintln!("Hyperliquid connection lost again ({reason}); reconnecting");
                     self.orders.lose_connection(now_timestamp_ns());
                 }
             }
         }
+        self.settling_orders = false;
         // Refuse what queued while reconnecting, as settling refused the rest.
         self.drain_recovery_commands()?;
         self.drain_dead_man_refresh().await;
@@ -115,11 +131,16 @@ impl Session {
     /// Open a subscribed session and cancel every open order, retrying with
     /// backoff until `deadline`.
     async fn reconnect(&mut self, deadline: Instant) -> Result<(), SessionEnd> {
-        self.socket = retry_until(deadline, "Hyperliquid reconnect", async || {
-            self.open_and_cancel_all().await
+        // Preserve updates even if a later step of the handshake fails.
+        let mut updates = Vec::new();
+        let socket = retry_until(deadline, "Hyperliquid reconnect", async || {
+            self.open_and_cancel_all(&mut updates).await
         })
-        .await
-        .map_err(|error| {
+        .await;
+        for update in updates {
+            self.apply_update(&update.to_string()).map_err(fatal)?;
+        }
+        self.socket = socket.map_err(|error| {
             fatal(ExecutionError::new(format!(
                 "Hyperliquid could not reconnect: {error}"
             )))
@@ -127,19 +148,23 @@ impl Session {
         Ok(())
     }
 
-    async fn open_and_cancel_all(&mut self) -> Result<Socket, String> {
-        let mut socket = open_session(&self.websocket_url, &self.rest.account).await?;
-        for (id, post) in self.orders.cancel_all_posts(now_timestamp_ns())? {
+    async fn open_and_cancel_all(&mut self, updates: &mut Vec<Value>) -> Result<Socket, String> {
+        let mut socket =
+            open_session(&self.websocket_url, &self.rest.account, |v| updates.push(v)).await?;
+        let mut first_error = None;
+        for (id, post, count) in self.orders.cancel_all_posts(now_timestamp_ns())? {
             send_text(&mut socket, post).await?;
-            let reply = expect_post_reply(&mut socket, id, HANDSHAKE_TIMEOUT).await?;
-            // A refused action comes back as an `action` reply with status
-            // `err`, a malformed one as an `error`. Each cancel's own status
-            // may say its order already ended, which is fine.
-            if reply["response"]["payload"]["status"] != "ok" {
-                return Err(format!("Hyperliquid refused the cancel-all: {reply}"));
+            let reply =
+                expect_post_reply(&mut socket, id, HANDSHAKE_TIMEOUT, |v| updates.push(v)).await?;
+            if let Err(error) = super::check_cancel_reply(&reply, count) {
+                // A refusal in one chunk must not strand the next chunk.
+                first_error.get_or_insert(error);
             }
         }
-        Ok(socket)
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(socket),
+        }
     }
 
     /// Settle the open orders, then confirm the position, reading again each
@@ -149,14 +174,13 @@ impl Session {
             .orders
             .oldest_open_ms()
             .map(|ms| ms.saturating_sub(FILL_LOOKBACK_MS));
-        let mut read_history = false;
         while self.orders.has_open_orders() {
+            self.settling_orders = true;
             let (queries, history) = self.orders.status_queries();
             if history {
                 let request = json!({"type":"historicalOrders","user":self.rest.account});
                 match self.rest.info(request).await {
                     Ok(reply) => {
-                        read_history = true;
                         let events = self
                             .orders
                             .settle_history(&reply, now_timestamp_ns())
@@ -198,18 +222,14 @@ impl Session {
                 break;
             }
             if Instant::now() >= deadline {
-                if history && !read_history {
-                    return Err(Interrupt::Failed(ExecutionError::new(
-                        "Hyperliquid could not read order history for unanswered modifies",
-                    )));
-                }
-                for cloid in self.orders.open_orders() {
-                    match self.orders.lose(cloid, now_timestamp_ns()) {
-                        Ok(rejected) => self.output.emit(rejected),
-                        Err(error) => return Err(Interrupt::Failed(error)),
-                    }
-                }
-                break;
+                return Err(Interrupt::Failed(ExecutionError::new(format!(
+                    "Hyperliquid orders still unsettled after cancel-all; reconcile before restart: {}",
+                    self.orders.unsettled_orders()
+                ))));
+            }
+            // A newly resting order may have missed the initial cancel by cloid.
+            if let Err(error) = self.rest.cancel_resting(&mut self.orders).await {
+                eprintln!("Hyperliquid recovery sweep failed: {error}");
             }
             self.idle(self.limits.poll).await?;
         }
@@ -224,9 +244,26 @@ impl Session {
             if position_confirmed(VENUE, read, expected, past_deadline, text)
                 .map_err(Interrupt::Failed)?
             {
-                return Ok(());
+                if !self.settling_orders {
+                    return Ok(());
+                }
+                match self.rest.cancel_resting(&mut self.orders).await {
+                    Ok(0) => return Ok(()),
+                    Ok(count) => eprintln!("Hyperliquid still showed {count} resting orders"),
+                    Err(error) => eprintln!("Hyperliquid recovery sweep failed: {error}"),
+                }
+                if Instant::now() >= deadline {
+                    return Err(Interrupt::Failed(ExecutionError::new(
+                        "Hyperliquid could not confirm empty openOrders after recovery",
+                    )));
+                }
             }
             self.idle(self.limits.poll).await?;
+            if self.orders.has_open_orders() {
+                return Err(Interrupt::Lost(
+                    "unexpected order during position check".to_owned(),
+                ));
+            }
         }
     }
 
@@ -260,12 +297,13 @@ impl Session {
         loop {
             tokio::select! {
                 _ = &mut until => return Ok(()),
-                // Updates and fills for orders being settled are dropped:
-                // order status and the fill history account for them.
                 frame = self.socket.next() => {
-                    read_frame(&mut self.socket, frame, VENUE)
+                    if let Some(text) = read_frame(&mut self.socket, frame, VENUE)
                         .await
-                        .map_err(Interrupt::Lost)?;
+                        .map_err(Interrupt::Lost)?
+                    {
+                        self.apply_update(&text).map_err(Interrupt::Failed)?;
+                    }
                 }
                 command = self.commands.recv() => match command {
                     Some(command) => {
