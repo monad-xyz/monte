@@ -1,5 +1,5 @@
-//! Wire types shared between the strategy runtime (publisher) and the live
-//! viewer (subscriber) on `strategy.<id>.status`.
+//! Wire types shared between the strategy runtime (publisher) and its
+//! subscribers (the live viewer, the risk monitor) on `strategy.<id>.status`.
 
 use crate::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -54,9 +54,107 @@ pub struct StrategyOrderSnapshot {
     pub updated_timestamp: Timestamp,
 }
 
+/// The part of a `strategy.<id>.status` message a separate control process,
+/// such as the risk monitor, reads. The full message the strategy process
+/// publishes has many more fields; unknown ones are ignored.
+#[derive(Clone, Debug, Deserialize)]
+pub struct StrategyStatusMessage {
+    pub strategy_id: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub control_subject: Option<String>,
+    pub timestamp_ns: Timestamp,
+    pub sequence: u64,
+    pub mode: String,
+    #[serde(default)]
+    pub pnl: Option<f64>,
+    #[serde(default)]
+    pub pnl_mark_valid: bool,
+    #[serde(default)]
+    pub high_water_mark: f64,
+    #[serde(default)]
+    pub drawdown: Option<f64>,
+    #[serde(default)]
+    pub active_orders: Vec<StrategyOrderSnapshot>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_message_reads_a_full_payload_and_ignores_unknown_fields() {
+        let status: StrategyStatusMessage = serde_json::from_str(
+            r#"{
+                "schema_version": 1,
+                "message_type": "strategy_status",
+                "strategy_id": "Strategy:test",
+                "prod_strategy_id": 7,
+                "session_id": "test-20261218T000000Z-1",
+                "status_subject": "strategy.test.status",
+                "control_subject": "strategy.test.control",
+                "timestamp_ns": 123,
+                "sequence": 9,
+                "mode": "Normal",
+                "positions": [],
+                "pnl": -12.5,
+                "high_water_mark": 3.0,
+                "drawdown": 15.5,
+                "drawdown_reduce": 100.0,
+                "drawdown_shutdown": 200.0,
+                "pnl_mark_valid": true,
+                "feeds": [{"instrument": "KURU2.MONUSDC", "valid": true}],
+                "active_orders": [{
+                    "internal_order_id": "oid-1",
+                    "venue_order_id": null,
+                    "actor_id": "Quoter:q",
+                    "instrument": "KURU2.MONUSDC",
+                    "side": "buy",
+                    "order_type": "limit",
+                    "time_in_force": "gtc",
+                    "price": 0.03,
+                    "quantity": 10.0,
+                    "remaining_quantity": 10.0,
+                    "filled_quantity": 0.0,
+                    "fee_quote": 0.0,
+                    "status": "resting",
+                    "created_timestamp": 1,
+                    "updated_timestamp": 2
+                }],
+                "some_future_field": {"nested": [1, 2, 3]}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(status.strategy_id, "Strategy:test");
+        assert_eq!(status.session_id, "test-20261218T000000Z-1");
+        assert_eq!(
+            status.control_subject.as_deref(),
+            Some("strategy.test.control")
+        );
+        assert_eq!(status.timestamp_ns, 123);
+        assert_eq!(status.sequence, 9);
+        assert_eq!(status.mode, "Normal");
+        assert_eq!(status.pnl, Some(-12.5));
+        assert!(status.pnl_mark_valid);
+        assert_eq!(status.high_water_mark, 3.0);
+        assert_eq!(status.drawdown, Some(15.5));
+        assert_eq!(status.active_orders.len(), 1);
+        assert_eq!(status.active_orders[0].internal_order_id, "oid-1");
+    }
+
+    #[test]
+    fn status_message_defaults_optional_fields() {
+        let status: StrategyStatusMessage = serde_json::from_str(
+            r#"{"strategy_id":"Strategy:test","session_id":"s1","timestamp_ns":1,"sequence":0,"mode":"Stopped"}"#,
+        )
+        .unwrap();
+        assert_eq!(status.control_subject, None);
+        assert_eq!(status.pnl, None);
+        assert!(!status.pnl_mark_valid);
+        assert_eq!(status.high_water_mark, 0.0);
+        assert_eq!(status.drawdown, None);
+        assert!(status.active_orders.is_empty());
+    }
 
     #[test]
     fn feed_snapshot_defaults_optional_fault_flags_for_legacy_payloads() {
