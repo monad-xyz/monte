@@ -109,6 +109,24 @@ fn recorded_pools_keep_their_names() {
     );
 }
 
+#[test]
+fn a_listed_pool_with_invalid_token_metadata_is_refused() {
+    let mut views = recorded(MONAD_FACTORY, MON_USDC_POOL);
+    let invalid = format!("0x{:0<64}", "3c555344433e"); // <USDC> as bytes32
+    let token = RecordedViews::new(&[(USDC, "symbol()", &[], &invalid)]);
+    views.0.extend(token.0);
+    let error = block_on(fetch_definition(
+        &views,
+        MONAD_CHAIN_ID,
+        MONAD_FACTORY,
+        MON_USDC_POOL,
+    ))
+    .unwrap_err();
+    assert!(error.contains("symbol()"), "{error}");
+    assert!(error.contains(USDC), "{error}");
+    assert!(!error.contains("<USDC>"));
+}
+
 /// A fork's pool reports its own factory, and is refused.
 #[test]
 fn a_pool_from_another_factory_is_refused() {

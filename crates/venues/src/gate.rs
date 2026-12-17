@@ -18,7 +18,7 @@
 //! that value. Spot sizes are in the base asset.
 
 use crate::market_rest::{
-    DistinctNames, get_json, is_symbol, normalize_optional_positive, parse_positive_decimal,
+    DistinctNames, get_json, normalize_optional_positive, parse_positive_decimal, validate_symbol,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -118,21 +118,15 @@ pub fn split_pair(symbol: &str) -> Result<(&str, &str), String> {
     let Some((base, quote)) = symbol.split_once('_') else {
         return Err(format!("Gate symbol {symbol:?} must be BASE_QUOTE"));
     };
-    if !is_symbol(base) || !is_symbol(quote) {
-        return Err(format!(
-            "Gate symbol {symbol:?} must have uppercase ASCII alphanumeric base and quote"
-        ));
-    }
+    validate_symbol("Gate base", base)?;
+    validate_symbol("Gate quote", quote)?;
     Ok((base, quote))
 }
 
 /// The instrument ID the naming rule gives a market.
 pub fn instrument_id(category: Category, base: &str, quote: &str) -> Result<String, String> {
-    if !is_symbol(base) || !is_symbol(quote) {
-        return Err(format!(
-            "Gate base {base:?} and quote {quote:?} must be uppercase ASCII letters and digits"
-        ));
-    }
+    validate_symbol("Gate base", base)?;
+    validate_symbol("Gate quote", quote)?;
     Ok(match category {
         Category::Spot => format!("{VENUE}.{base}{quote}"),
         Category::Perp => format!("{VENUE}.{base}{quote}P"),
@@ -192,13 +186,13 @@ pub fn resolve_spot(
         let Some(info) = by_id.get(market.symbol.as_str()) else {
             return Err(format!("Gate spot does not list {}", market.symbol));
         };
+        let instrument = instrument_id(Category::Spot, &info.base, &info.quote)?;
         if info.base != expected_base || info.quote != expected_quote {
             return Err(format!(
                 "Gate spot {} lists base/quote {}/{}, expected {expected_base}/{expected_quote}",
                 market.symbol, info.base, info.quote
             ));
         }
-        let instrument = instrument_id(Category::Spot, &info.base, &info.quote)?;
         names.insert(&instrument, &market.symbol)?;
         definitions.push(MarketDefinition {
             schema_version: DEFINITION_SCHEMA_VERSION,
@@ -386,6 +380,19 @@ mod tests {
         "order_size_min": 1
       }
     ]"#;
+
+    #[test]
+    fn invalid_listing_metadata_stays_out_of_mismatch_errors() {
+        let mut rows: Vec<SpotCurrencyPair> = serde_json::from_str(SPOT_LISTING).unwrap();
+        let market = MarketId {
+            category: Category::Spot,
+            symbol: rows[0].id.clone(),
+        };
+        rows[0].base = "<BTC>".into();
+        let error = resolve_spot(&[market], &rows).unwrap_err();
+        assert!(error.contains("Gate base"), "{error}");
+        assert!(!error.contains("<BTC>"));
+    }
 
     #[test]
     fn resolves_spot_and_perp_definitions() {

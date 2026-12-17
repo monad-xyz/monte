@@ -73,11 +73,15 @@ pub fn word_address(data: &[u8], index: usize, field: &str) -> Result<[u8; 20], 
     Ok(word[12..].try_into().unwrap())
 }
 
-/// The string an ABI `string` return holds, or a `bytes32` padded with
-/// zeros, as some older tokens return from `symbol()`.
+/// Decode and validate ERC-20 `symbol()`. Only legacy `bytes32` returns
+/// use NUL padding. Dynamic strings have an explicit byte length.
 pub fn decode_string(data: &[u8]) -> Result<String, String> {
     let text = if data.len() == 32 {
-        data
+        let end = data
+            .iter()
+            .rposition(|&byte| byte != 0)
+            .map_or(0, |i| i + 1);
+        &data[..end]
     } else {
         let offset = usize::try_from(word_u128(data, 0, "string offset")?)
             .map_err(|_| "string offset is too large".to_owned())?;
@@ -95,8 +99,12 @@ pub fn decode_string(data: &[u8]) -> Result<String, String> {
         data.get(len_end..str_end)
             .ok_or_else(|| "string is truncated".to_owned())?
     };
-    let text: Vec<u8> = text.iter().copied().take_while(|byte| *byte != 0).collect();
-    String::from_utf8(text).map_err(|_| "string is not UTF-8".to_owned())
+    if text.len() > crate::asset_symbol::MAX_BYTES {
+        return Err("token symbol is too long".to_owned());
+    }
+    let symbol = std::str::from_utf8(text).map_err(|_| "string is not UTF-8".to_owned())?;
+    crate::asset_symbol::validate("ERC-20", symbol)?;
+    Ok(symbol.to_owned())
 }
 
 /// A token as a market names it.
@@ -159,6 +167,7 @@ pub async fn fetch_token_with_native(
 /// only, normalizing Tether's `"USD₮0"` (`₮` -> `T`) so omnichain USDT0 keeps
 /// its canonical quote name (`USDT0`), while `XAUt0` is `XAUT0` and `cbBTC` is `CBBTC`.
 pub fn symbol_part(venue: &str, value: &str) -> Result<String, String> {
+    crate::asset_symbol::validate(venue, value)?;
     let part: String = value
         .chars()
         .filter_map(|ch| {
@@ -171,9 +180,6 @@ pub fn symbol_part(venue: &str, value: &str) -> Result<String, String> {
             }
         })
         .collect();
-    if part.is_empty() {
-        return Err(format!("{venue} name {value:?} has no letters or digits"));
-    }
     Ok(part)
 }
 
@@ -317,6 +323,37 @@ mod tests {
         padded[..3].copy_from_slice(b"MKR");
         assert_eq!(decode_string(&padded).unwrap(), "MKR");
         assert!(decode_string(&[]).is_err());
+    }
+
+    #[test]
+    fn token_symbols_are_checked_before_copying_or_normalizing() {
+        fn dynamic(bytes: &[u8]) -> Vec<u8> {
+            let mut data = vec![0; 64];
+            data[31] = 32;
+            data[63] = u8::try_from(bytes.len()).unwrap();
+            data.extend_from_slice(bytes);
+            data.resize(data.len().next_multiple_of(32), 0);
+            data
+        }
+
+        for bytes in [
+            b"".as_slice(),
+            b"A\0B",
+            b"A\0",
+            b"\xff",
+            b"<USDC>",
+            &[b'A'; 65],
+        ] {
+            assert!(decode_string(&dynamic(bytes)).is_err());
+        }
+        let mut padded = [0; 32];
+        padded[..3].copy_from_slice(b"A\0B");
+        assert!(decode_string(&padded).is_err());
+        assert_eq!(
+            decode_string(&dynamic("USD₮0".as_bytes())).unwrap(),
+            "USD₮0"
+        );
+        assert!(symbol_part("TEST", "<USDC>").is_err());
     }
 
     #[test]

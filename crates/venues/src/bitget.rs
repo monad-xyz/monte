@@ -19,7 +19,7 @@
 //! a base-unit venue (`BASE_UNIT_VENUES`).
 
 use crate::market_rest::{
-    DistinctNames, get_json, is_symbol, normalize_optional_positive, parse_positive_decimal,
+    DistinctNames, get_json, normalize_optional_positive, parse_positive_decimal, validate_symbol,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -110,11 +110,7 @@ impl MarketDefinition {
 
 /// The instrument ID the naming rule gives a market.
 pub fn instrument_id(category: Category, symbol: &str) -> Result<String, String> {
-    if !is_symbol(symbol) {
-        return Err(format!(
-            "Bitget symbol {symbol:?} must be uppercase ASCII letters and digits"
-        ));
-    }
+    validate_symbol("Bitget symbol", symbol)?;
     Ok(match category {
         Category::Spot => format!("{VENUE}.{symbol}"),
         Category::Perp => format!("{VENUE}.{symbol}P"),
@@ -202,12 +198,7 @@ pub fn resolve_category(
                 market.category, market.symbol
             ));
         }
-        if !is_symbol(&market.symbol) {
-            return Err(format!(
-                "Bitget symbol {:?} must be uppercase ASCII letters and digits",
-                market.symbol
-            ));
-        }
+        let instrument = instrument_id(category, &market.symbol)?;
         let Some(info) = by_symbol.get(market.symbol.as_str()) else {
             return Err(format!("{label} does not list {}", market.symbol));
         };
@@ -217,12 +208,8 @@ pub fn resolve_category(
                 market.symbol, info.category
             ));
         }
-        if !is_symbol(&info.base_coin) || !is_symbol(&info.quote_coin) {
-            return Err(format!(
-                "{label} {} has invalid base/quote {:?}/{:?}",
-                market.symbol, info.base_coin, info.quote_coin
-            ));
-        }
+        validate_symbol("Bitget base", &info.base_coin)?;
+        validate_symbol("Bitget quote", &info.quote_coin)?;
         if category == Category::Perp {
             if info.quote_coin != "USDT" {
                 return Err(format!(
@@ -250,7 +237,6 @@ pub fn resolve_category(
             info.quantity_multiplier.as_deref(),
             &info.quantity_precision,
         )?;
-        let instrument = instrument_id(category, &info.symbol)?;
         names.insert(&instrument, &market.symbol)?;
         definitions.push(MarketDefinition {
             schema_version: DEFINITION_SCHEMA_VERSION,

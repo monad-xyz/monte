@@ -5,6 +5,7 @@
 //! `InstrumentId`, stored under colo `trds` so strategies and signals use the
 //! exact same symbols as live recordings.
 
+use crate::market_rest::validate_symbol;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -382,8 +383,9 @@ pub fn resolve_market(
             expect_kind(exchange, &tardis_symbol, &ds.kind, "spot")?;
             let (base, quote) = split_pair(&tardis_symbol, '-')?;
             let (base, quote) = (base.to_owned(), quote.to_owned());
+            validate_symbol("Tardis Coinbase base", &base)?;
+            validate_symbol("Tardis Coinbase quote", &quote)?;
             let symbol_part = format!("{base}{quote}");
-            validate_ascii_alnum(&tardis_symbol, &symbol_part)?;
             Ok(MarketDefinition {
                 schema_version: DEFINITION_SCHEMA_VERSION,
                 instrument: format!("{}.{symbol_part}", crate::coinbase::VENUE),
@@ -496,8 +498,9 @@ pub fn resolve_market(
                 other => other.to_owned(),
             };
             let (base, quote) = (norm(raw_base), norm(raw_quote));
+            validate_symbol("Tardis Kraken base", &base)?;
+            validate_symbol("Tardis Kraken quote", &quote)?;
             let symbol_part = format!("{base}{quote}");
-            validate_ascii_alnum(&tardis_symbol, &symbol_part)?;
             Ok(MarketDefinition {
                 schema_version: DEFINITION_SCHEMA_VERSION,
                 instrument: format!("{}.{symbol_part}", crate::kraken::VENUE),
@@ -576,7 +579,7 @@ pub fn resolve_market(
             let (base, quote) = split_pair(&tardis_symbol, '-')?;
             let (base, quote) = (base.to_owned(), quote.to_owned());
             let symbol_part = format!("{base}{quote}");
-            validate_ascii_alnum(&tardis_symbol, &symbol_part)?;
+            validate_symbol("Tardis OKX symbol", &symbol_part)?;
             Ok(MarketDefinition {
                 schema_version: DEFINITION_SCHEMA_VERSION,
                 instrument: format!("{}.{symbol_part}", crate::okx::VENUE),
@@ -601,7 +604,7 @@ pub fn resolve_market(
             }
             let (base, quote) = (base.to_owned(), quote.to_owned());
             let symbol_part = format!("{base}{quote}P");
-            validate_ascii_alnum(&tardis_symbol, &symbol_part)?;
+            validate_symbol("Tardis OKX symbol", &symbol_part)?;
             Ok(MarketDefinition {
                 schema_version: DEFINITION_SCHEMA_VERSION,
                 instrument: format!("{}.{symbol_part}", crate::okx::VENUE),
@@ -617,8 +620,9 @@ pub fn resolve_market(
             // Upbit names pairs as `QUOTE-BASE` (e.g. `KRW-BTC` -> `UPBIT.BTCKRW`).
             let (quote, base) = split_pair(&tardis_symbol, '-')?;
             let (base, quote) = (base.to_owned(), quote.to_owned());
+            validate_symbol("Tardis Upbit base", &base)?;
+            validate_symbol("Tardis Upbit quote", &quote)?;
             let symbol_part = format!("{base}{quote}");
-            validate_ascii_alnum(&tardis_symbol, &symbol_part)?;
             Ok(MarketDefinition {
                 schema_version: DEFINITION_SCHEMA_VERSION,
                 instrument: format!("{}.{symbol_part}", crate::upbit::VENUE),
@@ -684,11 +688,13 @@ fn resolve_hyperliquid_fallback(
         let (base, quote) = tardis_symbol.split_once('-').ok_or_else(|| {
             format!("Hyperliquid spot symbol {tardis_symbol:?} is not in BASE-QUOTE form")
         })?;
-        let symbol_part = format!("{base}{quote}").to_ascii_uppercase();
-        validate_ascii_alnum(tardis_symbol, &symbol_part)?;
+        let upper_base = base.to_ascii_uppercase();
+        let upper_quote = quote.to_ascii_uppercase();
+        validate_symbol("Tardis Hyperliquid base", &upper_base)?;
+        validate_symbol("Tardis Hyperliquid quote", &upper_quote)?;
         return Ok(MarketDefinition {
             schema_version: DEFINITION_SCHEMA_VERSION,
-            instrument: format!("{}.{symbol_part}", crate::hyperliquid::VENUE),
+            instrument: format!("{}.{upper_base}{upper_quote}", crate::hyperliquid::VENUE),
             tardis_exchange: TardisExchange::Hyperliquid,
             tardis_symbol: tardis_symbol.to_owned(),
             kind: MarketKind::Spot,
@@ -705,7 +711,7 @@ fn resolve_hyperliquid_fallback(
         ));
     }
     let base = tardis_symbol.to_ascii_uppercase();
-    validate_ascii_alnum(tardis_symbol, &base)?;
+    validate_symbol("Tardis Hyperliquid base", &base)?;
     Ok(MarketDefinition {
         schema_version: DEFINITION_SCHEMA_VERSION,
         instrument: format!("{}.{base}USDCP", crate::hyperliquid::VENUE),
@@ -759,19 +765,6 @@ fn split_known_quote<'a>(core: &'a str, quotes: &[&'static str]) -> Option<(&'a 
         }
     }
     None
-}
-
-fn validate_ascii_alnum(raw: &str, symbol: &str) -> Result<(), String> {
-    if symbol.is_empty()
-        || !symbol
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-    {
-        return Err(format!(
-            "Tardis symbol {raw:?} produced invalid canonical symbol {symbol:?}"
-        ));
-    }
-    Ok(())
 }
 
 /// External metadata API URLs used when resolving opaque-ID venues.
@@ -1072,6 +1065,40 @@ mod tests {
                     })
                     .collect(),
             },
+        }
+    }
+
+    #[test]
+    fn symbol_limits_match_the_live_venue() {
+        use TardisExchange::{Coinbase, Hyperliquid, Kraken, Okex, OkexSwap, Upbit};
+
+        let accepts = |exchange: TardisExchange, id: String, kind| {
+            let metadata = meta(exchange.as_str(), &[(&id, kind)]);
+            resolve_market(exchange, &id, &metadata, None).is_ok()
+        };
+        // OKX limits the entire symbol, including the perpetual suffix.
+        for (len, valid) in [(60, true), (61, false)] {
+            assert_eq!(
+                accepts(Okex, format!("{}-USDT", "A".repeat(len)), "spot"),
+                valid
+            );
+            assert_eq!(
+                accepts(
+                    OkexSwap,
+                    format!("{}-USDT-SWAP", "A".repeat(len - 1)),
+                    "perpetual"
+                ),
+                valid
+            );
+        }
+        // Each asset has its own limit on these venues.
+        for (len, valid) in [(64, true), (65, false)] {
+            let asset = "A".repeat(len);
+            for exchange in [Coinbase, Kraken, Hyperliquid, Upbit] {
+                assert_eq!(accepts(exchange, format!("{asset}-USD"), "spot"), valid);
+                assert_eq!(accepts(exchange, format!("USD-{asset}"), "spot"), valid);
+            }
+            assert_eq!(accepts(Hyperliquid, asset, "perpetual"), valid);
         }
     }
 

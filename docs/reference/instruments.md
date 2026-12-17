@@ -200,6 +200,24 @@ flowchart LR
 Full contract and legacy sidecar fallback:
 [Market Definitions](../architecture/market-definitions.md).
 
+### Validating asset symbols
+
+The shared ERC-20 `symbol()` decoder and the venue resolvers that use
+`symbol_part` check the original spelling before deriving an instrument ID.
+They accept 1–64 UTF-8 bytes of ASCII letters, digits and `₮`, with periods,
+hyphens, underscores and spaces allowed internally. This preserves spellings
+such as `USD₮0`, `PT-sUSDE-28JAN2027` and `BRK B`. A required symbol that fails
+validation stops market resolution. Existing archive headers are unchanged.
+
+Venues that require uppercase ASCII letters and digits keep that stricter
+rule. Tardis applies the same length limits as live recording. For example,
+OKX counts the full symbol including the perpetual suffix, while Coinbase
+checks the base and quote separately.
+
+A valid symbol does not authenticate a token. Check the chain ID and contract
+address when identifying an asset. Keep escaping labels for their output
+context, including when displaying historical data.
+
 ## Which instruments exist
 
 Because no master list of instruments is checked in and no venue config defines

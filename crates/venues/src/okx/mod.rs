@@ -27,7 +27,7 @@ mod order_entry_tests;
 pub use live::{OkxLiveConfig, OkxStartupInfo, connect_okx_live_venue, fetch_okx_account_uid};
 pub use signing::{OkxCredentials, api_key_fingerprint, ws_timestamp_now};
 
-use crate::market_rest::{get_json, is_symbol};
+use crate::market_rest::{get_json, validate_symbol};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -258,6 +258,8 @@ fn resolve_one(
             (&row.ct_val_ccy, &row.settle_ccy, Some(row.ct_val.clone()))
         }
     };
+    validate_symbol("OKX base", base)?;
+    validate_symbol("OKX quote", quote)?;
     let pair = format!("{base}-{quote}");
     let expected = match kind {
         MarketKind::Spot => pair.clone(),
@@ -272,15 +274,11 @@ fn resolve_one(
     if kind == MarketKind::Perp {
         symbol.push('P');
     }
+    validate_symbol("OKX symbol", &symbol)?;
     // The name alone tells a swap, whose sizes are contracts, from spot.
     if sizes_in_contracts(&symbol) != (kind == MarketKind::Perp) {
         return Err(format!(
             "OKX {inst_id} would be named {symbol:?}, which reads as the other kind of market"
-        ));
-    }
-    if !is_symbol(&symbol) {
-        return Err(format!(
-            "OKX {inst_id} would be named {symbol:?}, not uppercase ASCII letters and digits"
         ));
     }
     let min_size = (!row.min_sz.trim().is_empty()).then(|| row.min_sz.clone());
@@ -481,6 +479,24 @@ mod tests {
         assert_eq!(definitions[1].contract_value, None);
         assert_eq!(definitions[1].quantity_multiplier().unwrap(), 1.0);
         assert_eq!(definitions[1].instrument_symbol(), "XAUTUSDT");
+    }
+
+    #[test]
+    fn validates_both_assets_before_comparing_the_pair() {
+        for (id, base, quote) in [
+            ("-USDT", "", "USDT"),
+            ("BTC-", "BTC", ""),
+            ("BTC-USDT", "<BTC>", "USDT"),
+        ] {
+            let mut rows = listed();
+            let spot = &mut rows.get_mut(&MarketKind::Spot).unwrap()[0];
+            spot.inst_id = id.into();
+            spot.base_ccy = base.into();
+            spot.quote_ccy = quote.into();
+            let error = resolve(&markets(&[id]), &rows).unwrap_err();
+            assert!(error.contains("not uppercase"), "{error}");
+            assert!(!error.contains("<BTC>"));
+        }
     }
 
     #[test]

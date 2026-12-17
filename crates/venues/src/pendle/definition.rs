@@ -164,6 +164,8 @@ fn canonical_asset_part(sy_symbol: &str, pt_symbol: &str) -> Result<String, Stri
     let symbol = sy_symbol.trim().to_ascii_uppercase();
     let trimmed = symbol.strip_prefix("SY-").unwrap_or(&symbol);
     let trimmed = trimmed.strip_suffix("-SCALED18").unwrap_or(trimmed);
+    // Removing the affixes can expose internal separators in a valid SY symbol.
+    let trimmed = trimmed.trim_matches(['.', '-', '_', ' ']);
     symbol_part(VENUE, trimmed).or_else(|_| symbol_part(VENUE, pt_symbol))
 }
 
@@ -290,6 +292,8 @@ pub fn resolve(
         ));
     }
 
+    crate::asset_symbol::validate(VENUE, &chain.sy_symbol)?;
+    crate::asset_symbol::validate(VENUE, &chain.pt_symbol)?;
     let asset_part = canonical_asset_part(&chain.sy_symbol, &chain.pt_symbol)?;
     let date_part = format_expiry_date(chain.expiry);
     let addr6 = market_hex[2..8].to_ascii_uppercase();
@@ -304,7 +308,10 @@ pub fn resolve(
             && chain.accounting_asset_decimals < 18);
 
     let accounting_asset_symbol = match chain.accounting_asset_symbol.as_deref() {
-        Some(sym) if !sym.trim().is_empty() => sym.trim().to_owned(),
+        Some(sym) if !sym.is_empty() => {
+            crate::asset_symbol::validate(VENUE, sym)?;
+            sym.to_owned()
+        }
         _ if accounting_bytes == [0u8; 20] => chain_spec.native_symbol.to_owned(),
         _ => asset_part,
     };

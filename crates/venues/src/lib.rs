@@ -1,4 +1,5 @@
 pub mod aftermath_perps;
+mod asset_symbol;
 pub mod atlas;
 pub mod based;
 pub mod binance;

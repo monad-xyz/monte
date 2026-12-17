@@ -20,7 +20,7 @@ pub(crate) mod units;
 
 pub use live::{BasedLiveConfig, connect_based_live_venue};
 
-use crate::market_rest::{get_json, is_symbol};
+use crate::market_rest::{get_json, validate_symbol};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -134,12 +134,7 @@ impl MarketDefinition {
 
 /// The instrument ID the naming rule gives a market.
 pub fn instrument_id(market: &MarketId) -> Result<String, String> {
-    if !is_symbol(&market.symbol) {
-        return Err(format!(
-            "Based symbol {:?} is not uppercase ASCII letters and digits",
-            market.symbol
-        ));
-    }
+    validate_symbol("Based symbol", &market.symbol)?;
     Ok(match market.category {
         Category::Spot => format!("{VENUE}.{}", market.symbol),
         Category::Perp => format!("{VENUE}.{}P", market.symbol),
@@ -230,6 +225,8 @@ pub fn resolve(
                         market.symbol
                     )
                 })?;
+            crate::asset_symbol::validate(VENUE, &info.base_asset)?;
+            crate::asset_symbol::validate(VENUE, &info.quote_asset)?;
             if market.category == Category::Perp {
                 if info.contract_type.as_deref() != Some("PERPETUAL") {
                     return Err(format!(
@@ -239,8 +236,8 @@ pub fn resolve(
                 }
                 if info.margin_asset.as_deref() != Some(info.quote_asset.as_str()) {
                     return Err(format!(
-                        "Based perpetual {} margins in {:?}, not its quote {}",
-                        market.symbol, info.margin_asset, info.quote_asset
+                        "Based perpetual {} margin asset differs from its quote",
+                        market.symbol
                     ));
                 }
             }

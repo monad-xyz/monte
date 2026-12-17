@@ -24,7 +24,7 @@ pub(crate) mod units;
 
 pub use live::{BinanceLiveConfig, connect_binance_live_venue};
 
-use crate::market_rest::{get_json, is_symbol};
+use crate::market_rest::{get_json, validate_symbol};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -161,12 +161,7 @@ impl MarketDefinition {
 
 /// The instrument ID the naming rule gives a market.
 pub fn instrument_id(market: &MarketId) -> Result<String, String> {
-    if !is_symbol(&market.symbol) {
-        return Err(format!(
-            "Binance symbol {:?} is not uppercase ASCII letters and digits",
-            market.symbol
-        ));
-    }
+    validate_symbol("Binance symbol", &market.symbol)?;
     Ok(match market.category {
         Category::Spot => format!("{VENUE}.{}", market.symbol),
         Category::Perp => format!("{VENUE}.{}P", market.symbol),
@@ -251,6 +246,8 @@ pub fn resolve(
                         market.symbol
                     )
                 })?;
+            crate::asset_symbol::validate(VENUE, &info.base_asset)?;
+            crate::asset_symbol::validate(VENUE, &info.quote_asset)?;
             if market.category == Category::Perp {
                 if info.contract_type.as_deref() != Some("PERPETUAL") {
                     return Err(format!(
@@ -260,8 +257,8 @@ pub fn resolve(
                 }
                 if info.margin_asset.as_deref() != Some(info.quote_asset.as_str()) {
                     return Err(format!(
-                        "Binance USD-M {} margins in {:?}, not its quote {}",
-                        market.symbol, info.margin_asset, info.quote_asset
+                        "Binance USD-M {} margin asset differs from its quote",
+                        market.symbol
                     ));
                 }
             }
@@ -523,6 +520,21 @@ mod tests {
             .map(|(_, _, instrument)| (*instrument).to_owned())
             .collect();
         assert_eq!(instruments, expected);
+    }
+
+    #[test]
+    fn a_valid_market_symbol_does_not_exempt_its_assets_from_validation() {
+        let mut listing = perp();
+        let market = market(Category::Perp, "MONUSDT");
+        let row = listing
+            .symbols
+            .iter_mut()
+            .find(|s| s.symbol == market.symbol)
+            .unwrap();
+        row.base_asset = "<MON>".into();
+        let error = resolve(&[market], &spot(), &listing).unwrap_err();
+        assert!(error.contains("BINANCE symbol"));
+        assert!(!error.contains("<MON>"));
     }
 
     #[test]

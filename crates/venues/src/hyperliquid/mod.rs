@@ -529,6 +529,7 @@ fn resolve_outcome(coin: &str, outcomes: &OutcomeMeta) -> Result<MarketDefinitio
         .quote_token
         .clone()
         .unwrap_or_else(|| "USDC".to_owned());
+    crate::asset_symbol::validate(VENUE, &quote)?;
     let symbol = format!("OUTCOME.{outcome_id}_{side_label}");
     Ok(MarketDefinition {
         schema_version: DEFINITION_SCHEMA_VERSION,

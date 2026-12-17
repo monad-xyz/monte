@@ -24,7 +24,7 @@
 //! Spot sizes are in the base asset.
 
 use crate::market_rest::{
-    DistinctNames, get_json, is_symbol, normalize_optional_positive, parse_positive_decimal,
+    DistinctNames, get_json, normalize_optional_positive, parse_positive_decimal, validate_symbol,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -136,11 +136,8 @@ pub fn split_spot_pair(symbol: &str) -> Result<(&str, &str), String> {
     let Some((base, quote)) = symbol.split_once('-') else {
         return Err(format!("KuCoin spot symbol {symbol:?} must be BASE-QUOTE"));
     };
-    if !is_symbol(base) || !is_symbol(quote) {
-        return Err(format!(
-            "KuCoin spot symbol {symbol:?} must have uppercase ASCII alphanumeric base and quote"
-        ));
-    }
+    validate_symbol("KuCoin base", base)?;
+    validate_symbol("KuCoin quote", quote)?;
     Ok((base, quote))
 }
 
@@ -150,11 +147,8 @@ pub fn instrument_id(category: Category, base: &str, quote: &str) -> Result<Stri
         Category::Spot => base,
         Category::Perp => canonical_base(base),
     };
-    if !is_symbol(base) || !is_symbol(quote) {
-        return Err(format!(
-            "KuCoin base {base:?} and quote {quote:?} must be uppercase ASCII letters and digits"
-        ));
-    }
+    validate_symbol("KuCoin base", base)?;
+    validate_symbol("KuCoin quote", quote)?;
     Ok(match category {
         Category::Spot => format!("{VENUE}.{base}{quote}"),
         Category::Perp => format!("{VENUE}.{base}{quote}P"),
@@ -230,6 +224,7 @@ pub fn resolve_spot(
         let Some(info) = by_symbol.get(market.symbol.as_str()) else {
             return Err(format!("KuCoin spot does not list {}", market.symbol));
         };
+        let instrument = instrument_id(Category::Spot, &info.base_currency, &info.quote_currency)?;
         if info.base_currency != expected_base || info.quote_currency != expected_quote {
             return Err(format!(
                 "KuCoin spot {} lists base/quote {}/{}, expected {expected_base}/{expected_quote}",
@@ -249,7 +244,6 @@ pub fn resolve_spot(
             ));
         }
         let base = info.base_currency.clone();
-        let instrument = instrument_id(Category::Spot, &base, &info.quote_currency)?;
         names.insert(&instrument, &market.symbol)?;
         let min_notional = normalize_optional_positive(info.min_quote_order_size.as_deref())
             .or_else(|| normalize_optional_positive(info.min_funds.as_deref()));
@@ -304,8 +298,8 @@ pub fn resolve_perp(
         }
         if info.settlement_currency != info.quote_currency {
             return Err(format!(
-                "KuCoin perp {} settles in {:?} rather than quote {:?}",
-                market.symbol, info.settlement_currency, info.quote_currency
+                "KuCoin perp {} settlement currency differs from its quote",
+                market.symbol
             ));
         }
         if parse_positive_decimal(&info.unit_size).is_none() {
@@ -511,6 +505,19 @@ mod tests {
         "unitSize": "1.0"
       }
     ]"#;
+
+    #[test]
+    fn invalid_listing_metadata_stays_out_of_mismatch_errors() {
+        let mut rows: Vec<SpotInstrument> = serde_json::from_str(SPOT_LISTING).unwrap();
+        let market = MarketId {
+            category: Category::Spot,
+            symbol: rows[0].symbol.clone(),
+        };
+        rows[0].base_currency = "<BTC>".into();
+        let error = resolve_spot(&[market], &rows).unwrap_err();
+        assert!(error.contains("KuCoin base"), "{error}");
+        assert!(!error.contains("<BTC>"));
+    }
 
     #[test]
     fn resolves_spot_and_perp_definitions() {

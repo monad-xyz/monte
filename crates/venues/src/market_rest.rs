@@ -27,13 +27,24 @@ pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(
     serde_json::from_str(&body).map_err(|error| format!("bad {venue} response from {url}: {error}"))
 }
 
-/// Whether `symbol` is a non-empty run of uppercase ASCII letters and digits,
-/// which is all an instrument symbol may hold.
+/// Strict spelling for venues that use uppercase alphanumeric symbols.
 pub(crate) fn is_symbol(symbol: &str) -> bool {
     !symbol.is_empty()
         && symbol
             .bytes()
             .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+}
+
+/// Use a static field label so errors never include rejected metadata.
+pub(crate) fn validate_symbol(field: &'static str, symbol: &str) -> Result<(), String> {
+    let limit = crate::asset_symbol::MAX_BYTES;
+    if symbol.len() > limit {
+        return Err(format!("{field} exceeds {limit} bytes"));
+    }
+    if !is_symbol(symbol) {
+        return Err(format!("{field} is not uppercase ASCII alphanumeric"));
+    }
+    Ok(())
 }
 
 /// The part of an instrument ID after its first dot, or the whole ID if it
@@ -80,6 +91,18 @@ pub(crate) use crate::evm::market_definition::DistinctNames;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_symbol_errors_identify_the_field_without_echoing_input() {
+        let symbol = "A".repeat(64);
+        validate_symbol("TEST base", &symbol).unwrap();
+        let error = validate_symbol("TEST base", &format!("{symbol}A")).unwrap_err();
+        assert_eq!(error, "TEST base exceeds 64 bytes");
+        for invalid in ["", "lowercase", "<USD>"] {
+            let error = validate_symbol("TEST quote", invalid).unwrap_err();
+            assert_eq!(error, "TEST quote is not uppercase ASCII alphanumeric");
+        }
+    }
 
     #[test]
     fn decimal_step_formats_and_bounds_precision() {

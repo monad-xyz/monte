@@ -217,7 +217,7 @@ fn detects_scaled18_and_handles_cross_chain_and_native_accounting_assets() {
 }
 
 #[test]
-fn rejects_invalid_factory_unlisted_market_and_bad_decimals() {
+fn rejects_invalid_market_metadata() {
     let valid = ChainMarket {
         factory_address: MONAD_MARKET_FACTORY.to_owned(),
         is_valid_market: true,
@@ -238,6 +238,22 @@ fn rejects_invalid_factory_unlisted_market_and_bad_decimals() {
         scalar_root: SUSDE_SCALAR_ROOT,
         market_version: 7,
     };
+
+    // The derived asset would fit, but the full SY symbol exceeds the limit.
+    let oversized = ChainMarket {
+        sy_symbol: format!("SY-{}", "A".repeat(62)),
+        ..valid.clone()
+    };
+    let error = resolve(
+        MONAD_CHAIN_ID,
+        MONAD_MARKET_FACTORY,
+        MONAD_ROUTER,
+        SUSDE_MARKET,
+        PendleTokenKind::Pt,
+        &oversized,
+    )
+    .unwrap_err();
+    assert!(error.contains("64 bytes"), "{error}");
 
     let unlisted = ChainMarket {
         is_valid_market: false,
@@ -349,6 +365,13 @@ fn rejects_invalid_factory_unlisted_market_and_bad_decimals() {
             )
             .is_err()
     );
+}
+
+#[test]
+fn removing_affixes_keeps_the_sy_asset_instead_of_falling_back_to_pt() {
+    for sy in ["SY--ABC", "SY-ABC_-scaled18", "SY- ABC -scaled18"] {
+        assert_eq!(canonical_asset_part(sy, "PT-ABC-28JAN2027").unwrap(), "ABC");
+    }
 }
 
 #[test]

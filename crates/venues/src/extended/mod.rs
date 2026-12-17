@@ -190,8 +190,8 @@ pub fn instrument_id_for_market(info: &MarketInfo) -> Result<(MarketKind, String
     }
     if !matches!(info.collateral_asset_name.as_str(), "USD" | "USDC") {
         return Err(format!(
-            "Extended market {} has unsupported collateral asset {:?} (expected USD or USDC)",
-            info.name, info.collateral_asset_name
+            "Extended market {} has unsupported collateral (expected USD or USDC)",
+            info.name
         ));
     }
     let kind = match info.market_type.as_str() {
@@ -204,6 +204,7 @@ pub fn instrument_id_for_market(info: &MarketInfo) -> Result<(MarketKind, String
             ));
         }
     };
+    crate::asset_symbol::validate(VENUE, &info.asset_name)?;
     let raw_base = match kind {
         MarketKind::Perp => info.asset_name.as_str(),
         MarketKind::Spot => info
@@ -214,10 +215,7 @@ pub fn instrument_id_for_market(info: &MarketInfo) -> Result<(MarketKind, String
     };
     let base = sanitize_token(raw_base);
     if base.is_empty() {
-        return Err(format!(
-            "Extended market {} has empty base asset name {:?}",
-            info.name, info.asset_name
-        ));
+        return Err("Extended base has no ASCII letters or digits".to_owned());
     }
     let suffix = match kind {
         MarketKind::Perp => "P",
@@ -370,6 +368,31 @@ mod tests {
         assert_eq!(defs[2].base, "BTC");
         assert_eq!(defs[2].market_dir(), "BTCUSDC");
         assert_eq!(defs[3].instrument, "EXTENDED.ETHUSDC");
+    }
+
+    #[test]
+    fn validates_before_applying_extended_ascii_only_naming() {
+        let market = sample_market("USD₮0-USD", "PERPETUAL", "USD₮0", false);
+        let (_, base, id) = instrument_id_for_market(&market).unwrap();
+        assert_eq!(base, "USD0");
+        assert_eq!(id, "EXTENDED.USD0USDCP");
+        for asset in ["₮", "<BTC>"] {
+            let invalid = sample_market("BTC-USD", "PERPETUAL", asset, false);
+            assert!(instrument_id_for_market(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn validates_the_full_spot_name_before_stripping_the_suffix() {
+        let market = sample_market("ABC-SPOT-USD", "SPOT", "ABC-SPOT", false);
+        let (_, base, id) = instrument_id_for_market(&market).unwrap();
+        assert_eq!(base, "ABC");
+        assert_eq!(id, "EXTENDED.ABCUSDC");
+        for (len, valid) in [(60, true), (61, false)] {
+            let name = format!("{}SPOT", "A".repeat(len));
+            let market = sample_market("ABC-USD", "SPOT", &name, false);
+            assert_eq!(instrument_id_for_market(&market).is_ok(), valid);
+        }
     }
 
     #[test]
