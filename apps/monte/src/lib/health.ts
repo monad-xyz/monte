@@ -2,6 +2,7 @@
 // the same rules can be tested without a browser.
 
 import { duration } from "./format.ts";
+import type { StrategyView } from "./prefs.ts";
 import type { Alert, Feed, LogLine, Severity, Strategy, Wallet } from "./types.ts";
 
 export const TELEMETRY_STALE_MS = 3000;
@@ -59,6 +60,18 @@ export function telemetry(strategy: Strategy | null | undefined, nowMs: number):
   if (ageMs <= TELEMETRY_STALE_MS) return { state: "online", label: "Online", ageMs };
   if (ageMs <= TELEMETRY_OFFLINE_MS) return { state: "stale", label: "Stale", ageMs };
   return { state: "offline", label: "Offline", ageMs };
+}
+
+/** Table membership depends on live telemetry and mode, never on acknowledgement. */
+export function strategyLists(strategies: Iterable<Strategy>, liveNow: number | null): Record<StrategyView, Strategy[]> {
+  const lists: Record<StrategyView, Strategy[]> = { all: [], online: [], running: [] };
+  for (const strategy of strategies) {
+    lists.all.push(strategy);
+    if (liveNow == null || telemetry(strategy, liveNow).state !== "online") continue;
+    lists.online.push(strategy);
+    if (strategy.mode === "Normal" || strategy.mode === "ReducePosition") lists.running.push(strategy);
+  }
+  return lists;
 }
 
 export function countsAsError(line: LogLine | null | undefined): boolean {

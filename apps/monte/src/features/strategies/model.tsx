@@ -4,8 +4,8 @@
 import type { ReactNode } from "react";
 import { Meter, Sparkline } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
-import { netMarkouts, telemetry, SEVERITY_RANK, DRAWDOWN_WARN_SHARE, isStopped } from "../../lib/health.ts";
-import { changeKey, dataNow, midOffsets, severityOf, state, onlyPosition, tradedInstruments, ui, type StrategyView, type TableView } from "../../lib/store.ts";
+import { netMarkouts, telemetry, SEVERITY_RANK, DRAWDOWN_WARN_SHARE, strategyLists } from "../../lib/health.ts";
+import { changeKey, dataLive, dataNow, midOffsets, severityOf, state, onlyPosition, tradedInstruments, ui, type StrategyView, type TableView } from "../../lib/store.ts";
 import type { Strategy } from "../../lib/types.ts";
 import { parseMarket, quoteOf } from "../../lib/market.ts";
 
@@ -189,18 +189,20 @@ function sortValue(s: Strategy, key: string) {
 }
 
 export const VIEW_LABEL: Record<StrategyView, { label: string; hint: string }> = {
-  online: { label: "Online", hint: "Strategies reporting now, and any with an open alert" },
-  running: { label: "Running", hint: "Online and not in Stopped mode, and any with an open alert" },
+  online: { label: "Online", hint: "Strategies reporting now, including stopped strategies" },
+  running: { label: "Running", hint: "Online in Normal or Reduce mode, excluding pauses and off hours" },
   all: { label: "All", hint: "Every strategy seen, including those that went quiet" },
 };
 
-/** Whether a strategy belongs in a view of the table. */
-export function inView(s: Strategy, view: StrategyView): boolean {
-  if (view === "all") return true;
-  // A strategy with an open alert is never hidden: the view trims the quiet ones.
-  if (severityOf(s.strategy_id) !== "ok") return true;
-  if (telemetry(s, dataNow()).state === "offline") return false;
-  return view === "online" || !isStopped(s.mode);
+let membership: { key: string; lists: ReturnType<typeof strategyLists> } | undefined;
+
+/** Counts, rows and keyboard navigation share one telemetry timestamp. */
+export function strategiesIn(view: StrategyView): readonly Strategy[] {
+  const key = changeKey("strategies", "status", "tick");
+  if (membership?.key !== key) {
+    membership = { key, lists: strategyLists(state.strategies.values(), dataLive() ? dataNow() : null) };
+  }
+  return membership.lists[view];
 }
 
 /** Whether a strategy trades one of the markets the table is narrowed to (any, with no filter). */
@@ -223,12 +225,12 @@ const sortCache = new Map<string, { key: string; filter: Set<string> | null; lis
  */
 export function sortedStrategies(filter: string | null, view: StrategyView = "all", markets: Set<string> | null = null): readonly Strategy[] {
   const cacheKey = `${filter ?? ""}|${view}`;
-  const key = changeKey("strategies", "alerts", "prefs", "tick");
+  const key = changeKey("strategies", "alerts", "prefs", "tick", "status");
   const cached = sortCache.get(cacheKey);
   if (cached && cached.key === key && cached.filter === markets) return cached.list;
   const { key: sortKey, dir } = state.prefs.sort;
-  const rows = Array.from(state.strategies.values())
-    .filter(s => inView(s, view) && onChosenMarkets(s, markets) && (!filter || severityOf(s.strategy_id) === filter))
+  const rows = strategiesIn(view)
+    .filter(s => onChosenMarkets(s, markets) && (!filter || severityOf(s.strategy_id) === filter))
     // Each value is worked out once, not once per comparison.
     .map(s => ({ s, value: sortValue(s, sortKey), name: f.strategyName(s.strategy_id) }));
   rows.sort((a, b) => {

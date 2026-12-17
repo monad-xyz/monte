@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  telemetry, strategyAlerts, worstSeverity, netMarkouts, countsAsError, AlertClock, drawdownLevel,
+  telemetry, strategyLists, strategyAlerts, worstSeverity, netMarkouts, countsAsError, AlertClock, drawdownLevel,
   walletState, gasBalance, gasRunwayMs, emaStep, ackId, parseModeChange, BALANCE_STALE_MS, GAS_WARN_MS, GAS_CRITICAL_MS,
   RESTART_ALERT_MS,
 } from "../src/lib/health.ts";
@@ -29,6 +29,23 @@ test("telemetry ages through online, stale and offline", () => {
   assert.equal(telemetry(strategy({ received_unix_ms: NOW - 5000 }), NOW).state, "stale");
   assert.equal(telemetry(strategy({ received_unix_ms: NOW - 20000 }), NOW).state, "offline");
   assert.equal(telemetry(strategy({ received_unix_ms: 0 }), NOW).state, "unknown");
+});
+
+test("open alerts do not add an offline strategy to Online or Running", () => {
+  const stopped = strategy({ mode: "Stopped", received_unix_ms: NOW - 20000 });
+  const alerts = strategyAlerts(stopped, NOW);
+  assert.equal(worstSeverity(alerts), "critical");
+  const active = ["Normal", "ReducePosition", "Normal"].map((mode, i) => strategy({ strategy_id: String(i), mode }));
+  const fleet = [stopped, ...active];
+  assert.deepEqual(strategyLists(fleet, NOW), { all: fleet, online: active, running: active });
+  assert.deepEqual(strategyLists(fleet, null), { all: fleet, online: [], running: [] });
+});
+
+test("only current telemetry is online and only active modes are running", () => {
+  const inactive = ["Stopped", "NormalPaused", "ReducePositionOutsideTradingHours", undefined]
+    .map(mode => strategy({ mode }));
+  const fleet = [...inactive, strategy({ received_unix_ms: NOW - 3001 }), strategy({ received_unix_ms: 0 })];
+  assert.deepEqual(strategyLists(fleet, NOW), { all: fleet, online: inactive, running: [] });
 });
 
 test("a healthy strategy raises nothing", () => {

@@ -11,7 +11,7 @@ export const TABLE_VIEWS = ["overview", "risk", "execution", "markouts"] as cons
 export type TableView = (typeof TABLE_VIEWS)[number];
 export const STRATEGY_TABS = ["performance", "orders", "log", "controls"] as const;
 export type StrategyTab = (typeof STRATEGY_TABS)[number];
-/** Which strategies the table lists: reporting, reporting and not stopped, or every one seen. */
+/** Which strategies the table lists: reporting, actively running, or every one seen. */
 export type StrategyView = "online" | "running" | "all";
 export const STRATEGY_VIEWS: StrategyView[] = ["online", "running", "all"];
 

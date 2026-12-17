@@ -18,7 +18,7 @@ import { backendLabel, checkStrategyCount, controlsEnabled } from "../../lib/api
 import { connectionActions } from "../../app/connection.ts";
 import { navigate, routeHref } from "../../app/router.ts";
 import { LadderCard } from "../books/Ladder.tsx";
-import { COLUMNS, VIEWS, VIEW_KEYS, VIEW_LABEL, firstDirection, inView, onChosenMarkets, sortedStrategies } from "../strategies/model.tsx";
+import { COLUMNS, VIEWS, VIEW_KEYS, VIEW_LABEL, firstDirection, strategiesIn, onChosenMarkets, sortedStrategies } from "../strategies/model.tsx";
 import { MarketName } from "../assets/MarketIdentity.tsx";
 import { ModeState, SEVERITY_ICON, SEVERITY_LABEL, SeverityDot, StrategyTitle, TelemetryLabel } from "../strategies/bits.tsx";
 import { MODE_CHOICES, controlState, settableMode, useStrategyControl } from "../../app/controls.tsx";
@@ -254,7 +254,7 @@ function StrategyFilter({ shown, counts, total }: { shown: StrategyView; counts:
   const [query, setQuery] = useState("");
   const chosen = ui.instrumentFilter;
   const health = ui.healthFilter;
-  const strategies = Array.from(state.strategies.values()).filter(s => inView(s, shown));
+  const strategies = strategiesIn(shown);
   const all = Array.from(new Set([
     ...Array.from(state.strategies.values()).flatMap(s => tradedInstruments(s)),
     ...(chosen ?? []),
@@ -374,9 +374,10 @@ function StrategiesCard() {
   const shown = prefs.strategyView;
   const rows = sortedStrategies(filter, shown, ui.instrumentFilter);
   const mixedQuotes = new Set(Array.from(state.strategies.values()).map(s => quoteOf(tradedInstruments(s)))).size > 1;
-  const listed = Array.from(state.strategies.values()).filter(s => inView(s, shown) && onChosenMarkets(s));
+  const listed = strategiesIn(shown).filter(s => onChosenMarkets(s));
   const counts = countBySeverity(listed);
-  const viewCounts = Object.fromEntries(STRATEGY_VIEWS.map(v => [v, Array.from(state.strategies.values()).filter(s => inView(s, v) && onChosenMarkets(s)).length])) as Record<StrategyView, number>;
+  const viewCounts = Object.fromEntries(STRATEGY_VIEWS.map(v => [v, ui.instrumentFilter
+    ? strategiesIn(v).filter(s => onChosenMarkets(s)).length : strategiesIn(v).length])) as Record<StrategyView, number>;
   const hidden = state.strategies.size - listed.length;
 
   const columns: Column<Strategy>[] = [
@@ -446,6 +447,10 @@ function StrategiesCard() {
                 ? <EmptyState icon="pulse" title={`Connecting to ${backendLabel}…`}>Strategies appear as soon as it answers.</EmptyState>
                 : state.connection.state === "live" ? <EmptyStream key={state.connectionEpoch} />
                   : <EmptyState icon="pulse" title="Waiting for the backend to reconnect" />
+            : shown !== "all" && state.connection.state !== "live"
+              ? <EmptyState icon="pulse" title="Waiting for live data" action={<Button size="sm" onClick={() => setPref("strategyView", "all")}>Show all</Button>}>
+                  Open All to see the last reported status of each strategy.
+                </EmptyState>
             : <EmptyState icon="check" title={`No ${filter ? SEVERITY_LABEL[filter].toLowerCase() : ""} strategies ${shown === "all" ? "" : VIEW_LABEL[shown].label.toLowerCase()}`.replace(/\s+/g, " ").trim()}>
                 {ui.instrumentFilter ? "Other instruments are filtered out. " : null}
                 {hidden ? `${hidden} more under All${ui.instrumentFilter ? " instruments" : ""}.` : null}
