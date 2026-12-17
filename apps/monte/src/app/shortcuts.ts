@@ -15,7 +15,8 @@ import {
 import * as f from "../lib/format.ts";
 import { STRATEGY_TABS, neighbour } from "../features/strategy/navigation.ts";
 import { NARROW_RAIL, openSection } from "../features/strategy/openSection.ts";
-import { VIEW_KEYS, VIEWS, sortedStrategies } from "../features/strategies/model.tsx";
+import { sortedStrategies } from "../features/strategies/model.tsx";
+import { PRESET_KEYS, PRESETS } from "../lib/strategyColumns.ts";
 import { toggleExpanded } from "../features/books/Ladder.tsx";
 import { navigate, type Route } from "./router.ts";
 import { openConnectionSettings } from "./connection.ts";
@@ -257,8 +258,8 @@ export function buildShortcuts(deps: ShortcutDeps): Shortcut[] {
       run: () => { const id = visibleSelection(); if (!id) return false; navigate({ page: "strategy", id }); },
     },
     {
-      id: "ov-views", keys: "1", also: ["2", "3", "4"], label: `Columns: ${VIEW_KEYS.map(k => VIEWS[k].label).join(", ")}`, group: "Strategies table", scope: "overview",
-      run: event => setPref("tableView", VIEW_KEYS[Number(event.key) - 1]),
+      id: "ov-views", keys: "1", also: ["2", "3", "4"], label: `Columns: ${PRESET_KEYS.map(k => PRESETS[k].label).join(", ")}`, group: "Strategies table", scope: "overview",
+      run: event => setPref("tableView", PRESET_KEYS[Number(event.key) - 1]),
     },
     { id: "ov-scope-next", keys: "]", label: "Next list: online, running, all", group: "Strategies table", scope: "overview", run: () => setPref("strategyView", cycle(STRATEGY_VIEWS, state.prefs.strategyView, 1)) },
     { id: "ov-scope-prev", keys: "[", label: "Previous list", group: "Strategies table", scope: "overview", run: () => setPref("strategyView", cycle(STRATEGY_VIEWS, state.prefs.strategyView, -1)) },

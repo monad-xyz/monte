@@ -5,16 +5,17 @@ import type { ReactNode } from "react";
 import { Meter, Sparkline } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
 import { netMarkouts, telemetry, SEVERITY_RANK, DRAWDOWN_WARN_SHARE, strategyLists } from "../../lib/health.ts";
-import { changeKey, dataLive, dataNow, midOffsets, severityOf, state, onlyPosition, tradedInstruments, ui, type StrategyView, type TableView } from "../../lib/store.ts";
+import { changeKey, dataLive, dataNow, midOffsets, severityOf, state, onlyPosition, tradedInstruments, ui, type StrategyView } from "../../lib/store.ts";
 import type { Strategy } from "../../lib/types.ts";
 import { parseMarket, quoteOf } from "../../lib/market.ts";
 
 export interface MetricColumn {
   label: string;
   title?: string;
+  header?: ReactNode;
   align?: "left" | "right";
   value: (s: Strategy) => number | string | null;
-  render: (s: Strategy) => ReactNode;
+  render: (s: Strategy, mixedQuotes?: boolean) => ReactNode;
 }
 
 const HORIZONS = [0, 1, 2, 4, 8, 16];
@@ -60,7 +61,37 @@ const numeric = (
 
 const count = (v: number) => v.toLocaleString("en-US");
 
+function pair(first: string, second: string, primary: keyof Strategy, secondary: keyof Strategy): MetricColumn {
+  const text = (value: unknown) => {
+    const n = f.finite(value);
+    return n == null ? "—" : count(n);
+  };
+  return {
+    label: `${first} / ${second}`,
+    title: `${first} above ${second.toLowerCase()}. Sort by ${first.toLowerCase()}.`,
+    header: <span className="metric-pair"><span>{first}</span><span>{second}</span></span>,
+    align: "right",
+    value: s => f.finite(s[primary]),
+    render: s => (
+      <span className="metric-pair">
+        <span><span className="sr-only">{first} </span>{text(s[primary])}</span>
+        <span className="muted"><span className="sr-only">{second} </span>{text(s[secondary])}</span>
+      </span>
+    ),
+  };
+}
+
 export const COLUMNS: Record<string, MetricColumn> = {
+  pnl: {
+    label: "PnL", title: "Net of fees, in the strategy's quote currency", align: "right",
+    value: s => f.finite(s.pnl),
+    render: (s, mixedQuotes) => {
+      const unit = mixedQuotes ? quoteOf(tradedInstruments(s)) : "";
+      return <span className={`pnl-cell ${f.tone(s.pnl)}`}>{f.signed(s.pnl, 2)}{unit ? <span className="pnl-cell__unit"> {unit}</span> : null}</span>;
+    },
+  },
+  activity: pair("Submits", "Cancels", "submit_actions_sent", "cancel_actions_sent"),
+  rejections: pair("Rejects", "Cxl rejects", "rejects", "cancel_rejects"),
   position: {
     label: "Position",
     title: "Position in base units, one per instrument: positions are never added across instruments",
@@ -162,26 +193,16 @@ export const COLUMNS: Record<string, MetricColumn> = {
     h === 0 ? "MO at fill" : `MO ${h}s`,
     s => netMarkouts(s).get(h) ?? null,
     v => f.signed(v, 2),
-    `Markout ${h === 0 ? "at the fill" : `${h} s after each fill`}, net of fees, marked to the strategy's PnL mark`,
+    `Markout ${h === 0 ? "at the fill" : `${h} s after each fill`}, net of fees, marked to the instrument's microprice excluding own orders`,
     v => f.tone(v),
   )])),
 };
-
-export const VIEWS: Record<TableView, { label: string; hint: string; columns: string[] }> = {
-  overview: { label: "Overview", hint: "Position, drawdown, fills, trend", columns: ["position", "drawdown", "fills", "volume", "mo16", "trend"] },
-  risk: { label: "Risk", hint: "Limits, high water, fair value", columns: ["position", "drawdown", "hwm", "reduce", "shutdown", "fairValue", "midOffset"] },
-  execution: { label: "Execution", hint: "Orders, fills, rejects, gas", columns: ["orders", "submits", "cancels", "fills", "fillRatio", "rejects", "cancelRejects", "errors", "gas"] },
-  markouts: { label: "Markouts", hint: "Net markout by horizon", columns: ["mo0", "mo1", "mo2", "mo4", "mo8", "mo16", "fees"] },
-};
-
-export const VIEW_KEYS = Object.keys(VIEWS) as TableView[];
 
 const FIXED_SORTS: Record<string, (s: Strategy) => number | string | null> = {
   severity: s => SEVERITY_RANK[severityOf(s.strategy_id)],
   name: s => f.strategyName(s.strategy_id),
   telemetry: s => ({ online: 0, stale: 1, offline: 2, unknown: 3 })[telemetry(s, dataNow()).state],
   mode: s => s.mode ?? "",
-  pnl: s => f.finite(s.pnl),
 };
 
 function sortValue(s: Strategy, key: string) {
@@ -225,10 +246,10 @@ const sortCache = new Map<string, { key: string; filter: Set<string> | null; lis
  */
 export function sortedStrategies(filter: string | null, view: StrategyView = "all", markets: Set<string> | null = null): readonly Strategy[] {
   const cacheKey = `${filter ?? ""}|${view}`;
-  const key = changeKey("strategies", "alerts", "prefs", "tick", "status");
+  const { key: sortKey, dir } = state.prefs.sort;
+  const key = changeKey("strategies", "alerts", "prefs", "tick", "status") + (sortKey === "midOffset" ? `:${changeKey("books")}` : "");
   const cached = sortCache.get(cacheKey);
   if (cached && cached.key === key && cached.filter === markets) return cached.list;
-  const { key: sortKey, dir } = state.prefs.sort;
   const rows = strategiesIn(view)
     .filter(s => onChosenMarkets(s, markets) && (!filter || severityOf(s.strategy_id) === filter))
     // Each value is worked out once, not once per comparison.

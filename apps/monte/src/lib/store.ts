@@ -5,6 +5,7 @@
 // component re-renders only when a topic it reads has changed (`useTopics`).
 
 import { activePanels, editPanels, selectView, type Panel } from "./instrumentViews.ts";
+import { validSort } from "./strategyColumns.ts";
 import type { Access } from "./controlPolicy.ts";
 import { resolveMode, type ThemeMode } from "./appearance.ts";
 import { LEVELS, MARKET_VIEWS, MARKET_WINDOWS, PREFS_KEY, RAIL_WIDTH, STRATEGY_TABS, STRATEGY_VIEWS, TABLE_VIEWS, loadPrefs, validPrefs, type MarketView, type Prefs, type StrategyTab, type StrategyView, type TableView } from "./prefs.ts";
@@ -307,6 +308,11 @@ const LAYOUT_PREFS = new Set<keyof Prefs>(["instrumentViews", "levels", "bookLev
 export function setPref<K extends keyof Prefs>(key: K, value: Prefs[K]) {
   if (LAYOUT_PREFS.has(key) && value !== state.prefs[key]) beforeLayout?.({ kind: "cards", exits: key === "instrumentViews" });
   state.prefs = { ...state.prefs, [key]: value };
+  if (key === "customColumns") state.prefs.tableView = state.prefs.customColumns ? "custom" : "overview";
+  if (key === "tableView" || key === "customColumns") {
+    if (state.prefs.tableView === "custom" && !state.prefs.customColumns) state.prefs.tableView = "overview";
+    state.prefs.sort = validSort(state.prefs, state.prefs.sort);
+  }
   // Choosing light or dark (the toggle, Shift+T) stops following the system.
   if (key === "theme") state.prefs.themeMode = value as Prefs["theme"];
   if (key === "themeMode") state.prefs.theme = resolveMode(value as ThemeMode);

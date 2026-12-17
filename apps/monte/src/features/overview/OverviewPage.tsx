@@ -10,7 +10,7 @@ import * as f from "../../lib/format.ts";
 import { feedProblems, telemetry } from "../../lib/health.ts";
 import {
   countBySeverity, dataFrozen, dataNow, notConnected, now, setAcked, setHealthFilter, setInstrumentFilter, workspace, setPref, severityOf, shownBooks, state, strategyInstruments, tradedInstruments, ui, useTopics,
-  STRATEGY_VIEWS, type StrategyView, type TableView,
+  STRATEGY_VIEWS, type StrategyView,
 } from "../../lib/store.ts";
 import { parseMarket, quoteOf, sumByCurrency, venueName } from "../../lib/market.ts";
 import type { Alert, Severity, Strategy } from "../../lib/types.ts";
@@ -18,11 +18,13 @@ import { backendLabel, checkStrategyCount, controlsEnabled } from "../../lib/api
 import { connectionActions } from "../../app/connection.ts";
 import { navigate, routeHref } from "../../app/router.ts";
 import { LadderCard } from "../books/Ladder.tsx";
-import { COLUMNS, VIEWS, VIEW_KEYS, VIEW_LABEL, firstDirection, strategiesIn, onChosenMarkets, sortedStrategies } from "../strategies/model.tsx";
+import { COLUMNS, VIEW_LABEL, firstDirection, strategiesIn, onChosenMarkets, sortedStrategies } from "../strategies/model.tsx";
 import { MarketName } from "../assets/MarketIdentity.tsx";
 import { ModeState, SEVERITY_ICON, SEVERITY_LABEL, SeverityDot, StrategyTitle, TelemetryLabel } from "../strategies/bits.tsx";
 import { MODE_CHOICES, controlState, settableMode, useStrategyControl } from "../../app/controls.tsx";
 import { addPanels } from "../markets/panels.ts";
+import { visibleColumns } from "../../lib/strategyColumns.ts";
+import { ColumnPicker } from "./ColumnPicker.tsx";
 import "./overview.css";
 
 function fleetTotals() {
@@ -365,12 +367,12 @@ function EmptyStream() {
 }
 
 function StrategiesCard() {
-  useTopics("status", state.prefs.tableView === "risk" ? "books" : "strategies");
+  const metrics = visibleColumns(state.prefs);
+  useTopics("status", metrics.includes("midOffset") ? "books" : "strategies");
   const { prefs } = state;
   // A filter or another list changes the row count: the table eases to it.
   const tableBox = useAutoHeight();
   const filter = ui.healthFilter;
-  const view = VIEWS[prefs.tableView] ?? VIEWS.overview;
   const shown = prefs.strategyView;
   const rows = sortedStrategies(filter, shown, ui.instrumentFilter);
   const mixedQuotes = new Set(Array.from(state.strategies.values()).map(s => quoteOf(tradedInstruments(s)))).size > 1;
@@ -385,17 +387,12 @@ function StrategiesCard() {
     { key: "name", header: "Strategy", sortable: true, render: s => <StrategyTitle strategy={s} markets={tradedInstruments(s)} link /> },
     { key: "telemetry", header: "Status", sortable: true, render: s => <TelemetryLabel strategy={s} /> },
     { key: "mode", header: "Mode", sortable: true, render: s => <ModeCell strategy={s} /> },
-    {
-      key: "pnl", header: "PnL", title: "Net of fees, in the strategy's quote currency", sortable: true, align: "right",
-      // With several quote currencies in the fleet, each figure says which it is in.
-      render: s => {
-        const unit = mixedQuotes ? quoteOf(tradedInstruments(s)) : "";
-        return <span className={`pnl-cell ${f.tone(s.pnl)}`}>{f.signed(s.pnl, 2)}{unit ? <span className="pnl-cell__unit"> {unit}</span> : null}</span>;
-      },
-    },
-    ...view.columns.map(key => {
+    ...metrics.map(key => {
       const column = COLUMNS[key];
-      return { key, header: column.label, title: column.title, sortable: true, align: column.align ?? "left", render: column.render } satisfies Column<Strategy>;
+      return {
+        key, header: column.header ?? column.label, title: column.title, sortable: true,
+        align: column.align ?? "left", render: s => column.render(s, mixedQuotes),
+      } satisfies Column<Strategy>;
     }),
     { key: "ladder", header: <span className="sr-only">Ladders</span>, width: 40, align: "right", render: s => <LadderButton strategy={s} /> },
   ];
@@ -419,12 +416,7 @@ function StrategiesCard() {
               options={STRATEGY_VIEWS.map(v => ({ value: v, label: <>{VIEW_LABEL[v].label} <span className="subtle">{viewCounts[v]}</span></>, title: VIEW_LABEL[v].hint }))}
             />
             <StrategyFilter shown={shown} counts={counts} total={listed.length} />
-            <Select<TableView>
-              label="Columns"
-              value={prefs.tableView}
-              onChange={value => setPref("tableView", value)}
-              options={VIEW_KEYS.map((key, i) => ({ value: key, label: VIEWS[key].label, hint: VIEWS[key].hint, shortcut: String(i + 1) }))}
-            />
+            <ColumnPicker />
           </>
         }
       />

@@ -28,6 +28,8 @@ export function Modal({ onClose, onEscape = onClose, children, label, wide, clas
     first?.focus();
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        // A picked-up item consumes the first Escape to cancel its move.
+        if (panel.current?.querySelector('[data-reorder-grip][aria-pressed="true"], [data-lifted]')) return;
         event.preventDefault();
         event.stopPropagation();
         onEscape?.();

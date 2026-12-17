@@ -1,0 +1,59 @@
+// The first three columns and alert indicator stay in place in every layout.
+export const PRESETS = {
+  overview: {
+    label: "Overview", hint: "Position, activity, rejects, fills and trend",
+    columns: ["pnl", "position", "activity", "rejections", "fills", "volume", "mo16", "trend"],
+  },
+  risk: {
+    label: "Risk", hint: "Limits, high water, fair value",
+    columns: ["pnl", "position", "drawdown", "hwm", "reduce", "shutdown", "fairValue", "midOffset"],
+  },
+  execution: {
+    label: "Execution", hint: "Orders, fills, rejects, gas",
+    columns: ["pnl", "orders", "submits", "cancels", "fills", "fillRatio", "rejects", "cancelRejects", "errors", "gas"],
+  },
+  markouts: {
+    label: "Markouts", hint: "Net markout by horizon",
+    columns: ["pnl", "mo0", "mo1", "mo2", "mo4", "mo8", "mo16", "fees"],
+  },
+} as const;
+
+export const PRESET_KEYS = Object.keys(PRESETS) as (keyof typeof PRESETS)[];
+export const TABLE_VIEWS = [...PRESET_KEYS, "custom"] as const;
+export type TableView = (typeof TABLE_VIEWS)[number];
+export type MetricKey = (typeof PRESETS)[keyof typeof PRESETS]["columns"][number];
+export const METRICS = [...new Set<MetricKey>(PRESET_KEYS.flatMap(key => PRESETS[key].columns))];
+
+interface Layout {
+  tableView: TableView;
+  customColumns: MetricKey[] | null;
+}
+
+export function visibleColumns({ tableView, customColumns }: Layout): readonly MetricKey[] {
+  return tableView === "custom" ? customColumns ?? PRESETS.overview.columns : PRESETS[tableView].columns;
+}
+
+// A metric can be displayed on its own or in a pair, never twice.
+const pairs: Partial<Record<MetricKey, MetricKey[]>> = {
+  activity: ["submits", "cancels"],
+  rejections: ["rejects", "cancelRejects"],
+};
+
+export function canAdd(columns: readonly MetricKey[], key: MetricKey): boolean {
+  return !columns.some(other => other === key || pairs[key]?.includes(other) || pairs[other]?.includes(key));
+}
+
+export function readColumns(value: unknown): MetricKey[] | null {
+  if (!Array.isArray(value)) return null;
+  const columns: MetricKey[] = [];
+  for (const key of value) {
+    if (METRICS.includes(key) && canAdd(columns, key)) columns.push(key);
+  }
+  // An empty selection intentionally keeps just the fixed columns.
+  return value.length && !columns.length ? null : columns;
+}
+
+export function validSort(layout: Layout, sort: { key: string; dir: 1 | -1 }) {
+  const keys: readonly string[] = ["severity", "name", "telemetry", "mode", ...visibleColumns(layout)];
+  return keys.includes(sort?.key) && (sort.dir === 1 || sort.dir === -1) ? sort : { key: "severity", dir: 1 as const };
+}

@@ -98,11 +98,12 @@ function useMenuKeys() {
 }
 
 /** A pill that opens a list of options: "Columns  Overview ⌄". */
-export function Select<T extends string>({ label, value, options, onChange, align = "end" }: {
+export function Select<T extends string>({ label, value, options, onChange, align = "end", action }: {
   label: string;
   value: T;
   options: SelectOption<T>[];
   onChange: (value: T) => void;
+  action?: { label: string; onClick: () => void };
   align?: "start" | "end";
 }) {
   const [open, setOpen] = useState(false);
@@ -175,6 +176,13 @@ export function Select<T extends string>({ label, value, options, onChange, alig
             <span className="ds-menu__check"><Icon name="check" size={14} /></span>
           </button>
         ))}
+        {action && <>
+          <div className="ds-menu__divider" role="separator" />
+          <button type="button" className="ds-menu__item" role="menuitem" tabIndex={-1}
+            onClick={() => { close(true); action.onClick(); }}>
+            {action.label}
+          </button>
+        </>}
       </div>
     </Popover>
   );

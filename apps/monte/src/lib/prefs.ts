@@ -4,11 +4,11 @@
 import { DEFAULT_CUSTOM, resolveMode, type Density, type MarketColors, type PaletteId, type PnlColors, type ThemeMode } from "./appearance.ts";
 import { readViews, type InstrumentViews } from "./instrumentViews.ts";
 import { isDesktop } from "./desktop.ts";
+import { TABLE_VIEWS, readColumns, validSort, type MetricKey, type TableView } from "./strategyColumns.ts";
 
 export const PREFS_KEY = "monte.prefs.v2";
 
-export const TABLE_VIEWS = ["overview", "risk", "execution", "markouts"] as const;
-export type TableView = (typeof TABLE_VIEWS)[number];
+export { TABLE_VIEWS, type TableView };
 export const STRATEGY_TABS = ["performance", "orders", "log", "controls"] as const;
 export type StrategyTab = (typeof STRATEGY_TABS)[number];
 /** Which strategies the table lists: reporting, actively running, or every one seen. */
@@ -28,6 +28,7 @@ export interface Prefs {
   density: Density;
   selected: string | null;
   tableView: TableView;
+  customColumns: MetricKey[] | null;
   sort: { key: string; dir: 1 | -1 };
   strategyTab: StrategyTab;
   chartRange: number;
@@ -102,6 +103,7 @@ export const DEFAULT_PREFS: Prefs = {
   density: "comfortable",
   selected: null,
   tableView: "overview",
+  customColumns: null,
   sort: { key: "severity", dir: 1 },
   strategyTab: "performance",
   chartRange: 60 * 60 * 1000,
@@ -148,6 +150,9 @@ export function validPrefs(prefs: Prefs): Prefs {
   const out = { ...prefs };
   if (!(STRATEGY_TABS as readonly string[]).includes(out.strategyTab)) out.strategyTab = DEFAULT_PREFS.strategyTab;
   if (!(TABLE_VIEWS as readonly string[]).includes(out.tableView)) out.tableView = DEFAULT_PREFS.tableView;
+  out.customColumns = readColumns(out.customColumns);
+  if (out.tableView === "custom" && !out.customColumns) out.tableView = "overview";
+  out.sort = validSort(out, out.sort);
   out.instrumentViews = readViews(out.instrumentViews);
   out.instrumentViewTipSeen = out.instrumentViewTipSeen === true;
   if (!out.layouts || typeof out.layouts !== "object" || Array.isArray(out.layouts)) out.layouts = {};

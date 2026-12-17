@@ -7,7 +7,7 @@ export function arrange(saved: readonly string[] | undefined, ids: readonly stri
 }
 
 /** Applies a move to an order: `swap` trades the two places, otherwise the card is taken out and put back at `to`. */
-export function moved(order: readonly string[], from: number, to: number, swap: boolean): string[] {
+export function moved<T extends string>(order: readonly T[], from: number, to: number, swap: boolean): T[] {
   const next = order.slice();
   if (swap) [next[from], next[to]] = [next[to], next[from]];
   else next.splice(to, 0, ...next.splice(from, 1));

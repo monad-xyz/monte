@@ -11,7 +11,8 @@ import { OverviewPage } from "../features/overview/OverviewPage.tsx";
 import { STRATEGY_TABS } from "../features/strategy/navigation.ts";
 import { addPanels } from "../features/markets/panels.ts";
 import { simulationPageName } from "../lib/simulations.ts";
-import { VIEWS, VIEW_KEYS, sortedStrategies } from "../features/strategies/model.tsx";
+import { sortedStrategies } from "../features/strategies/model.tsx";
+import { PRESETS, PRESET_KEYS, visibleColumns } from "../lib/strategyColumns.ts";
 import { ConnectionBanner, SideNav, TopBar } from "./Shell.tsx";
 import { toggleNotifications } from "./notifications.ts";
 import { RightPanel } from "../features/strategy/StrategyRail.tsx";
@@ -62,8 +63,7 @@ function useBackend(route: Route) {
   const needs: store.BookNeeds = route.page === "strategy" ? { strategy: route.id, traded: true }
     : route.page === "overview" ? {
       strategy: state.prefs.overviewBooks ? state.prefs.selected : null,
-      // The risk columns compare each strategy's fair value with its book, so they need every traded book.
-      everyTraded: state.prefs.tableView === "risk",
+      everyTraded: visibleColumns(state.prefs).includes("midOffset"),
     }
       : route.page === "markets" ? { strategy: null, workspace: true }
         : { strategy: null };
@@ -236,11 +236,11 @@ function commands(toast: ToastFn, shortcuts: Shortcut[], scope: Scope): Command[
       });
     }
   }
-  VIEW_KEYS.forEach((key, index) => list.push({
+  PRESET_KEYS.forEach((key, index) => list.push({
     id: `v-${key}`,
     group: "Table columns",
-    label: `${VIEWS[key].label} columns`,
-    hint: VIEWS[key].hint,
+    label: `${PRESETS[key].label} columns`,
+    hint: PRESETS[key].hint,
     icon: "layers",
     shortcut: scope === "overview" ? String(index + 1) : undefined,
     run: () => {
