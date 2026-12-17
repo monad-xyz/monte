@@ -18,14 +18,6 @@
 .sims__swatch { width: 14px; flex: none; }
 .sims__table .ds-swatch--line { height: 3px; }
 
-/* While nothing is picked, the first boxes pulse three times, one after another, then rest. */
-.sims__pulse { animation: sims-pulse 1.8s var(--ease-out) 3 both; animation-delay: calc(400ms + var(--pulse-order, 0) * 180ms); }
-@keyframes sims-pulse {
-  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-accent) 55%, transparent); }
-  45% { box-shadow: 0 0 0 7px color-mix(in srgb, var(--color-accent) 0%, transparent); }
-  100% { box-shadow: 0 0 0 0 transparent; }
-}
-
 .sims__case { display: flex; flex-direction: column; gap: var(--space-0-5); min-width: 0; }
 .sims__name { width: fit-content; max-width: 32ch; white-space: normal; overflow-wrap: anywhere; color: inherit; font-weight: var(--weight-medium); text-decoration: none; }
 @media (hover: hover) { .sims__name:hover { text-decoration: underline; text-underline-offset: 3px; } }
@@ -46,36 +38,21 @@
 .sims__open { display: inline-flex; }
 .sims__open .ds-button.ds-button--ghost { --button-fg: var(--color-text-subtle); }
 
-/* ---- What is picked, floating at the foot of the list ---- */
-.sims__dock {
-  position: sticky;
-  bottom: var(--space-4);
-  z-index: var(--z-sticky);
-  display: flex;
-  justify-content: center;
-  margin-top: var(--space-2);
-  pointer-events: none;
+/* Comparison actions stay in the page header, clear of the figures. */
+.sims__selection { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); font-size: var(--text-md); }
+.sims__swatches { display: inline-flex; gap: var(--space-1); }
+.sims__compare { scroll-margin-top: 72px; }
+/* Once actions wrap below the heading, let the heading scroll away instead
+   of folding it down on top of the comparison buttons. */
+@container main (max-width: 1160px) {
+  .simulations-page .ds-page-header:has(.sims__selection) .ds-page-header__titles { flex-basis: 100%; }
+  .simulations-page .ds-page-header:has(.sims__selection) .ds-page-header__title { transform: none; }
 }
-.sims__dock-bar {
-  pointer-events: auto;
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  min-height: 48px;
-  padding: var(--space-1-5) var(--space-1-5) var(--space-1-5) var(--space-4);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-pill);
-  background: var(--color-surface-raised);
-  box-shadow: var(--shadow-popover);
-  color: var(--color-text);
-  animation: motion-enter var(--duration-move) var(--ease-drawer) backwards;
+@container main (max-width: 900px) {
+  .sims__swatches { display: none; }
 }
-.sims__dock-bar--hint { padding-right: var(--space-5); color: var(--color-text-muted); }
-.sims__dock-bar--hint .ds-icon { color: var(--color-accent); }
-.sims__dock-swatches { display: inline-flex; gap: var(--space-1); }
 @container main (max-width: 520px) {
-  .sims__dock-swatches { display: none; }
-  .sims__dock-bar { gap: var(--space-1); font-size: var(--text-sm); }
+  .sims__selection { gap: var(--space-1); font-size: var(--text-sm); }
   .sims__compare .ds-card__actions { margin-left: 0; min-width: 0; }
   .sims__compare .ds-menu__trigger-label { font-size: var(--text-sm); }
 }
@@ -183,10 +160,20 @@
 @container main (max-width: 900px) { .sim__pair { grid-template-columns: minmax(0, 1fr); } }
 .sim__pair > .ds-card { height: 100%; }
 
-.sim-fall { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-1); }
-.sim-fall__row { display: grid; grid-template-columns: minmax(120px, 0.9fr) minmax(0, 1.6fr) minmax(84px, auto); align-items: center; gap: var(--space-3); min-height: 32px; font-size: var(--text-md); }
+/* Every step shares a plot and zero, even when the amounts differ in length. */
+.sim-fall, .sim-days { list-style: none; margin: 0; padding: 0 var(--card-pad) var(--card-pad); }
+.sim-fall {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.6fr) fit-content(45%);
+  gap: var(--space-1) var(--space-3);
+}
+.sim-fall__row {
+  display: grid; grid-column: 1 / -1; grid-template-columns: subgrid;
+  align-items: center; min-height: 32px; font-size: var(--text-md);
+  overflow-wrap: anywhere;
+}
 .sim-fall__row--total { margin-top: var(--space-1); padding-top: var(--space-2); border-top: 1px solid var(--color-divider); font-weight: var(--weight-semibold); }
-.sim-fall__name { color: var(--color-text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sim-fall__name { color: var(--color-text-muted); }
 .sim-fall__row--total .sim-fall__name { color: var(--color-text); }
 .sim-fall__track { position: relative; height: 14px; }
 .sim-fall__zero { position: absolute; top: -4px; bottom: -4px; width: 1px; background: var(--color-border-strong); }
@@ -199,8 +186,8 @@
 .sim-fall__value.pos { color: var(--color-pos); }
 .sim-fall__value.neg { color: var(--color-neg); }
 
-.sim-days { list-style: none; margin: 0; padding: 0; display: flex; gap: var(--space-2); height: 196px; }
-.sim-days__day { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: var(--space-2); border-radius: var(--radius-sm); }
+.sim-days { display: flex; gap: var(--space-2); height: calc(196px + var(--card-pad)); overflow-x: auto; }
+.sim-days__day { flex: 1 1 0; min-width: 6ch; display: flex; flex-direction: column; gap: var(--space-2); border-radius: var(--radius-sm); }
 .sim-days__day:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
 /* Gains rise from the middle line, losses hang from it, on one scale. */
 .sim-days__plot { position: relative; flex: 1; border-radius: var(--radius-sm); }

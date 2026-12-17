@@ -28,6 +28,7 @@ import { AlertDock } from "./AlertSlot.tsx";
 import { MarketChart } from "./MarketChart.tsx";
 import { openSection } from "./openSection.ts";
 import { useSortable } from "../../app/sortable.tsx";
+import "../charts.css";
 import "./strategy.css";
 
 const PerformanceTab = lazy(() => import("./PerformanceTab.tsx").then(m => ({ default: m.PerformanceTab })));
@@ -264,7 +265,7 @@ export function StrategyPage({ id }: { id: string }) {
         }
         subtitle={
           <>
-            <TelemetryLabel strategy={strategy} />
+            <TelemetryLabel strategy={strategy} pulse />
             <ModeState strategy={strategy} />
             {/* Frozen, the age would stop at the last update and look current: the time says what it is. */}
             <span>{tele.ageMs == null ? "Status never received" : dataFrozen() ? `Status as of ${statusClock(strategy) ?? "—"}` : `Status ${f.age(tele.ageMs)}`}</span>

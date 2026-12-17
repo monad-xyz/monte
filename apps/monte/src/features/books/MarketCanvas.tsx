@@ -7,6 +7,7 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import * as f from "../../lib/format.ts";
+import { priceTicks, quoteTags } from "../../lib/priceAxis.ts";
 import { timeTicks } from "../../lib/timeTicks.ts";
 import type { InstrumentHistory, MarketSample } from "../../lib/marketHistory.ts";
 import { lowerBound } from "../../lib/search.ts";
@@ -28,32 +29,6 @@ interface DrawOptions {
 }
 
 const FV_COLORS = ["--chart-1", "--chart-2", "--chart-3", "--chart-4", "--chart-5"];
-
-/** Gridline prices a tick apart when ticks are far enough apart, labelled every few. */
-function priceTicks(min: number, max: number, tick: number | null, height: number) {
-  const span = Math.max(max - min, 1e-12);
-  let step: number;
-  let every = 1;
-  if (tick && tick > 0) {
-    const pxPerTick = (tick / span) * height;
-    step = Number(((pxPerTick >= 3 ? 1 : Math.ceil(3 / Math.max(pxPerTick, 1e-9))) * tick).toPrecision(10));
-    const pxPerStep = (step / span) * height;
-    if (pxPerStep < 13) {
-      const needed = Math.ceil(13 / Math.max(pxPerStep, 1e-9));
-      every = [2, 5, 10, 20, 25, 50, 100, 200, 500, 1000].find(n => n >= needed) ?? needed;
-    }
-  } else {
-    const raw = span / Math.max(1, Math.floor(height / 32));
-    const magnitude = 10 ** Math.floor(Math.log10(raw));
-    step = Number((([1, 2, 2.5, 5, 10].find(m => m * magnitude >= raw) ?? 10) * magnitude).toPrecision(10));
-  }
-  const out: { value: number; label: boolean }[] = [];
-  const first = Math.ceil(min / step - 1e-9);
-  const last = Math.floor(max / step + 1e-9);
-  if (last - first > 2000) return out;
-  for (let i = first; i <= last; i++) out.push({ value: Number((i * step).toPrecision(10)), label: every === 1 || ((i % every) + every) % every === 0 });
-  return out;
-}
 
 // Reading custom properties forces a style pass, so the colours are read
 // once per theme, not on every frame: any change to the root's attributes
@@ -127,6 +102,7 @@ function draw(canvas: HTMLCanvasElement, width: number, height: number, o: DrawO
     ? color("--chart-neutral", "#9ca3af")
     : color(FV_COLORS[i % FV_COLORS.length], "#a78bfa")]));
 
+  let tags: ReturnType<typeof quoteTags> = [];
   let yOf: (price: number) => number;
   if (o.layout.kind === "aligned") {
     yOf = o.layout.yOf;
@@ -157,20 +133,18 @@ function draw(canvas: HTMLCanvasElement, width: number, height: number, o: DrawO
     yOf = v => pad.top + ((hi - v) / (hi - lo)) * plotH;
     ctx.strokeStyle = colors.grid;
     ctx.lineWidth = 1;
+    const last = samples[samples.length - 1];
+    if (last) tags = quoteTags(last.ask, last.bid, yOf, pad.top, pad.top + plotH);
     for (const tick of priceTicks(lo, hi, entry?.tick ?? null, plotH)) {
-      const y = Math.round(yOf(tick.value)) + 0.5;
+      const y = Math.round(yOf(tick)) + 0.5;
       if (y < pad.top + 3 || y > pad.top + plotH - 3) continue;
-      ctx.globalAlpha = tick.label ? 1 : 0.45;
       ctx.beginPath();
       ctx.moveTo(pad.left, y);
       ctx.lineTo(pad.left + plotW, y);
       ctx.stroke();
-      ctx.globalAlpha = 1;
-      const last = samples[samples.length - 1];
-      const underTag = [last?.ask, last?.bid].some(v => v != null && Number.isFinite(v) && Math.abs(yOf(v) - y) < 12);
-      if (tick.label && !underTag) {
+      if (!tags.some(tag => Math.abs(tag.y - y) < 16)) {
         ctx.fillStyle = colors.muted;
-        ctx.fillText(o.format(tick.value), pad.left + plotW + 6, y + 3);
+        ctx.fillText(o.format(tick), pad.left + plotW + 6, y + 3);
       }
     }
   }
@@ -413,25 +387,14 @@ function draw(canvas: HTMLCanvasElement, width: number, height: number, o: DrawO
   ctx.restore();
 
   // On its own price axis, the latest bid and ask sit in tags at the edge.
-  const latest = samples[samples.length - 1];
-  if (!aligned && latest) {
-    const tags = [
-      { v: latest.ask, fill: colors.ask },
-      { v: latest.bid, fill: colors.bid },
-    ].filter((tag): tag is { v: number; fill: string } => tag.v != null && Number.isFinite(tag.v));
-    let previousY = -Infinity;
-    for (const tag of tags) {
-      // Ask first: it is the higher price, so it sits above.
-      const y = Math.max(yOf(tag.v), previousY + 16);
-      previousY = y;
-      const x = pad.left + plotW + 2;
-      ctx.fillStyle = tag.fill;
-      ctx.beginPath();
-      ctx.roundRect(x, y - 8, pad.right - 4, 16, 3);
-      ctx.fill();
-      ctx.fillStyle = colors.surface;
-      ctx.fillText(o.format(tag.v), x + 4, y + 3.5);
-    }
+  for (const { side, price, y } of tags) {
+    const x = pad.left + plotW + 2;
+    ctx.fillStyle = colors[side];
+    ctx.beginPath();
+    ctx.roundRect(x, y - 8, pad.right - 4, 16, 3);
+    ctx.fill();
+    ctx.fillStyle = colors.surface;
+    ctx.fillText(o.format(price), x + 4, y + 3.5);
   }
   return tip;
 }

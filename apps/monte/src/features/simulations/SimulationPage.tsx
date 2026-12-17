@@ -23,6 +23,7 @@ import { ImportedResults, baseQuantity } from "./ImportedResults.tsx";
 import { PhaseTag } from "./ResearchHistory.tsx";
 import { useImportedRun } from "./library.ts";
 import type { ImportedRun } from "./importResults.ts";
+import "../charts.css";
 import "./simulations.css";
 
 const MS_PER_NS = 1e-6;

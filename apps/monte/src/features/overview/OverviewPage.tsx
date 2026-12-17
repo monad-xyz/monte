@@ -23,7 +23,7 @@ import { MarketName } from "../assets/MarketIdentity.tsx";
 import { ModeState, SEVERITY_ICON, SEVERITY_LABEL, SeverityDot, StrategyTitle, TelemetryLabel } from "../strategies/bits.tsx";
 import { MODE_CHOICES, controlState, settableMode, useStrategyControl } from "../../app/controls.tsx";
 import { addPanels } from "../markets/panels.ts";
-import { visibleColumns } from "../../lib/strategyColumns.ts";
+import { metricWidth, visibleColumns } from "../../lib/strategyColumns.ts";
 import { ColumnPicker } from "./ColumnPicker.tsx";
 import "./overview.css";
 
@@ -383,18 +383,19 @@ function StrategiesCard() {
   const hidden = state.strategies.size - listed.length;
 
   const columns: Column<Strategy>[] = [
-    { key: "severity", header: <span className="sr-only">Severity</span>, sortable: true, restingDir: 1, title: "Sort by severity", width: 20, render: s => <SeverityDot severity={severityOf(s.strategy_id)} /> },
-    { key: "name", header: "Strategy", sortable: true, render: s => <StrategyTitle strategy={s} markets={tradedInstruments(s)} link /> },
-    { key: "telemetry", header: "Status", sortable: true, render: s => <TelemetryLabel strategy={s} /> },
-    { key: "mode", header: "Mode", sortable: true, render: s => <ModeCell strategy={s} /> },
+    { key: "severity", header: <span className="sr-only">Severity</span>, sortable: true, restingDir: 1, title: "Sort by severity", width: 50, render: s => <SeverityDot severity={severityOf(s.strategy_id)} /> },
+    { key: "name", header: "Strategy", sortable: true, width: 224, render: s => <StrategyTitle strategy={s} markets={tradedInstruments(s)} link /> },
+    { key: "telemetry", header: "Status", sortable: true, width: 98, render: s => <TelemetryLabel strategy={s} /> },
+    { key: "mode", header: "Mode", sortable: true, width: controlsEnabled ? 192 : 92, render: s => <ModeCell strategy={s} /> },
     ...metrics.map(key => {
       const column = COLUMNS[key];
       return {
         key, header: column.header ?? column.label, title: column.title, sortable: true,
+        width: key === "pnl" && mixedQuotes ? 144 : metricWidth(key),
         align: column.align ?? "left", render: s => column.render(s, mixedQuotes),
       } satisfies Column<Strategy>;
     }),
-    { key: "ladder", header: <span className="sr-only">Ladders</span>, width: 40, align: "right", render: s => <LadderButton strategy={s} /> },
+    { key: "ladder", header: <span className="sr-only">Ladders</span>, width: 66, align: "right", render: s => <LadderButton strategy={s} /> },
   ];
 
   const onSort = (key: string) => {

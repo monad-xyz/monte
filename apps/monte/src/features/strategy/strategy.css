@@ -9,13 +9,26 @@
 .strategy__tabs-bar .ds-grip { margin-left: 0; }
 
 .performance, .controls { display: flex; flex-direction: column; gap: var(--space-4); }
+/* Order updates and elapsed times must not resize adjacent columns. */
+.orders .ds-table { table-layout: fixed; font-feature-settings: "ss01", "ss03", "tnum"; }
+.orders .ds-table-scroll { scrollbar-gutter: stable; }
+.orders .ds-table th { width: 128px; }
+.orders .ds-table th[data-col="side"] { width: 84px; }
+.orders .ds-table th[data-col="instrument"] { width: 190px; }
+.orders .ds-table th[data-col="remaining"] { width: 196px; }
+.orders .ds-table th[data-col="status"] { width: 202px; }
+.orders .ds-table th[data-col="actor"], .orders .ds-table th[data-col="amount"] { width: 160px; }
+.orders .ds-table th[data-col="tif"] { width: 80px; }
+.orders .ds-table td, .orders .market-name__pair { white-space: normal; overflow-wrap: anywhere; }
+.orders .market-name { max-width: 100%; }
+.orders .market-name__pair { flex-wrap: wrap; }
+.orders td[data-col="status"] .ds-tag { white-space: normal; height: auto; min-height: 22px; }
+
 /* Movable cards in slots: full width unless marked half; halves side by side when there is room. */
 .card-slots { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); align-items: start; }
 .card-slots > .ds-slot { grid-column: 1 / -1; }
 .card-slots > .ds-slot.card-slots__half { grid-column: auto; align-self: stretch; }
 @container main (max-width: 760px) { .card-slots > .ds-slot.card-slots__half { grid-column: 1 / -1; } }
-.chart-pad { padding: 0 var(--space-5) var(--space-5); display: flex; flex-direction: column; gap: var(--space-3); }
-.footnote { color: var(--color-text-subtle); font-size: var(--text-sm); }
 
 .log-search { width: 200px; max-width: 100%; }
 .log {
@@ -60,8 +73,6 @@ a.log__hash { text-decoration: none; }
   .limits { grid-template-columns: 1fr; }
 }
 
-.market-chart { display: flex; flex-direction: column; gap: var(--space-3); padding: 0 var(--space-5) var(--space-4); }
-
 /* ---- Performance cards: the first in the big slot; the others take what is left ---- */
 .performance__cards { display: grid; gap: var(--space-4); grid-template-columns: minmax(0, 1.5fr) minmax(300px, 1fr); }
 /* PnL (or whichever card is first) as tall as the two beside it. */
@@ -76,9 +87,6 @@ a.log__hash { text-decoration: none; }
 }
 
 /* ---- PnL: the curve, its drawdown beneath on the same clock ---- */
-.pnl-stack { display: flex; flex-direction: column; gap: var(--space-2); }
-.pnl-stack__drawdown { position: relative; }
-.pnl-stack__label { position: absolute; top: 0; left: 6px; z-index: 1; color: var(--color-text-subtle); font-size: var(--text-xs); pointer-events: none; }
 .pnl-figures { gap: var(--space-5); margin: 0; font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
 .pnl-figures > div { display: flex; gap: var(--space-2); align-items: baseline; }
 .pnl-figures dt { color: var(--color-text-muted); }
@@ -107,7 +115,6 @@ a.log__hash { text-decoration: none; }
   .books-flat__head .muted { flex: 1 1 auto; min-width: 0; }
   .books-flat__head .books-flat__actions { flex: 1 0 100%; margin-left: 0; }
 }
-
 
 /* The arrows that move a whole section up or down the page. */
 .section-move { display: inline-flex; align-items: center; gap: var(--space-0-5); flex: none; }

@@ -24,6 +24,17 @@ export type TableView = (typeof TABLE_VIEWS)[number];
 export type MetricKey = (typeof PRESETS)[keyof typeof PRESETS]["columns"][number];
 export const METRICS = [...new Set<MetricKey>(PRESET_KEYS.flatMap(key => PRESETS[key].columns))];
 
+// Include padding and the sort arrow. Each layout keeps its column widths
+// as live counts, signs and decimal places change.
+const widths: Partial<Record<MetricKey, number>> = {
+  position: 94, activity: 90, fills: 80, volume: 120, trend: 112,
+  drawdown: 170, midOffset: 114, fairValue: 116, hwm: 108, errors: 116, gas: 128,
+};
+
+export function metricWidth(key: MetricKey): number {
+  return widths[key] ?? 100;
+}
+
 interface Layout {
   tableView: TableView;
   customColumns: MetricKey[] | null;

@@ -11,6 +11,7 @@ import { RANGES } from "./ranges.ts";
 const DEFAULT_HORIZONS = [0, 1, 2, 4, 8, 16];
 const RAMP_STEPS = 6;
 const DRAWDOWN_PX = 64;
+const DRAWDOWN_LABEL_PX = 16;
 
 const PERFORMANCE_CARDS = ["pnl", "markout", "horizon"];
 const PERFORMANCE_LABEL: Record<string, string> = { pnl: "PnL", markout: "Cumulative markout", horizon: "Markout by horizon" };
@@ -107,7 +108,7 @@ export function PerformanceTab({ strategyId }: { strategyId: string }) {
     <div className="pnl-stack">
       <TimeChart
         label="PnL against its high water mark"
-        height={Math.max(160, height - DRAWDOWN_PX - 8)}
+        height={Math.max(144, height - DRAWDOWN_PX - DRAWDOWN_LABEL_PX - 8)}
         format={money}
         baseline={0}
         hideTime

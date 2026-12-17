@@ -43,7 +43,7 @@ export function statusAsOf(strategy: Strategy): string | null {
   return at ? `As of ${at}` : "No status yet";
 }
 
-export function TelemetryLabel({ strategy }: { strategy: Strategy }) {
+export function TelemetryLabel({ strategy, pulse = false }: { strategy: Strategy; pulse?: boolean }) {
   // With the feed frozen the console cannot tell how the strategy is: saying
   // Online, with a live pulse, would be a guess dressed as a reading.
   if (!dataLive()) {
@@ -58,7 +58,7 @@ export function TelemetryLabel({ strategy }: { strategy: Strategy }) {
   const tone = tele.state === "online" ? "ok" : tele.state === "stale" ? "warning" : tele.state === "offline" ? "critical" : "neutral";
   return (
     <span className={`telemetry telemetry--${tele.state}`} data-tip={`Last status ${tele.ageMs == null ? "never" : f.age(tele.ageMs)}`}>
-      <StatusDot tone={tone} pulse={tele.state === "online"} />
+      <StatusDot tone={tone} pulse={pulse && tele.state === "online"} />
       {tele.label}
     </span>
   );

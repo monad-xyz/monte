@@ -6,7 +6,7 @@ import type React from "react";
 import { isStopped } from "../../lib/health.ts";
 import { parseMarket } from "../../lib/market.ts";
 import {
-  Button, EmptyState, MenuItem, MenuLabel, Grip, IconButton, cx, PageHeader, Popover, ScrollRow, SearchField, Segmented, Stepper, useConfirm, useReorder, useToast, type Reorderable,
+  Button, EmptyState, Kbd, MenuItem, MenuLabel, Grip, IconButton, cx, PageHeader, Popover, ScrollRow, SearchField, Segmented, Stepper, useConfirm, useReorder, useToast, type Reorderable,
 } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
 import { LEVELS, MARKET_WINDOWS, now, workspace, setWorkspace, setPref, state, strategyInstruments, useTopics, type MarketView } from "../../lib/store.ts";
@@ -159,7 +159,7 @@ export function MarketsPage() {
         subtitle={`${panels.length} ${f.plural(panels.length, "instrument")}`}
         actions={
           <>
-            <Stepper label="Levels" value={state.prefs.levels} min={LEVELS.min} max={LEVELS.max} onChange={value => setPref("levels", value)} />
+            {panels.length > 0 && view !== "price" && <Stepper label="Levels" value={state.prefs.levels} min={LEVELS.min} max={LEVELS.max} onChange={value => setPref("levels", value)} />}
             {panels.length ? (
               <Button
                 variant="ghost"
@@ -213,9 +213,8 @@ export function MarketsPage() {
           <EmptyState
             icon="markets"
             title="Build your instrument view"
-            action={<Button variant="primary" icon="plus" onClick={() => setCatalogOpen(true)}>Add instrument</Button>}
           >
-            Add instruments to this view, then drag their headers to reorder them.
+            Choose Add instrument above or press <Kbd>A</Kbd> to search. Drag instrument headers to reorder them.
           </EmptyState>
         </div>
       ) : (

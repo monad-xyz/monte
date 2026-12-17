@@ -6,7 +6,7 @@
 
 import { useEffect, useState, type CSSProperties } from "react";
 import {
-  Button, Card, CardHeader, DataTable, EmptyState, Icon, IconButton, Legend, Notice, PageHeader, Segmented, Select, Sparkline, Tag, TimeChart, cx,
+  Button, Card, CardHeader, DataTable, EmptyState, IconButton, Legend, Notice, PageHeader, Segmented, Select, Sparkline, Tag, TimeChart, cx,
   prefersReducedMotion, useToast, type Column, type Series, type ToastFn,
 } from "../../ds/index.ts";
 import * as f from "../../lib/format.ts";
@@ -28,8 +28,6 @@ import { loadDetail, reloadList, useListReload, useSimulationList, useSimulation
 import "./simulations.css";
 
 const MS_PER_NS = 1e-6;
-/** Boxes that pulse while nothing is picked: enough to show the gesture. */
-const PULSING = 3;
 
 /** "01 Dec → 08 Dec", or one day when the run fits in it. */
 export function windowLabel(startNs: number, endNs: number, replay?: SimulationCase["replay"]): string {
@@ -66,7 +64,7 @@ function CaseSwatch({ id }: { id: string }) {
 /** A case's row: its figures worked out once per render. */
 interface Row { sim: SimulationCase; fig: CaseFigures }
 
-function columns(run: SimulationRun, chosen: string[], pulse: Map<string, number>, toast: ToastFn): Column<Row>[] {
+function columns(run: SimulationRun, chosen: string[], toast: ToastFn): Column<Row>[] {
   const local = run.cases.some(sim => isImported(sim.id));
   const context = local && "title" in run ? ` in ${run.title} (${run.id.slice(-6)})` : "";
   const gas = run.cases.some(sim => sim.summary?.gas_quote != null);
@@ -78,15 +76,12 @@ function columns(run: SimulationRun, chosen: string[], pulse: Map<string, number
       width: 44,
       render: ({ sim }) => {
         const on = chosen.includes(sim.id);
-        const order = pulse.get(sim.id);
         return (
           // The row ticks it too; the box is there for the keyboard and to show the state.
           // Full, it stays focusable (aria-disabled, not disabled): its tip is reachable, and a press says why.
           <span className="sims__pick" onClick={event => event.stopPropagation()}>
             <input
               type="checkbox"
-              className={cx(order != null && "sims__pulse")}
-              style={order != null ? ({ "--pulse-order": order } as CSSProperties) : undefined}
               checked={on}
               aria-disabled={!on && full ? true : undefined}
               aria-label={`Compare ${sim.name}${context}`}
@@ -147,7 +142,7 @@ function columns(run: SimulationRun, chosen: string[], pulse: Map<string, number
   return local ? fields.filter(column => column.key !== "trend" && column.key !== "dd") : fields;
 }
 
-function RunCard({ run, chosen, pulse }: { run: SimulationRun | ImportedRun; chosen: string[]; pulse: Map<string, number> }) {
+function RunCard({ run, chosen }: { run: SimulationRun | ImportedRun; chosen: string[] }) {
   const toast = useToast();
   const imported = run.cases.some(sim => isImported(sim.id)) && "specHash" in run ? run : undefined;
   if (imported && imported.cases.some(sim => !sim.replay)) {
@@ -178,7 +173,7 @@ function RunCard({ run, chosen, pulse }: { run: SimulationRun | ImportedRun; cho
       {imported?.notes.hypothesis && <p className="sims__hypothesis">{imported.notes.hypothesis}</p>}
       <DataTable
         label={`Cases of ${imported?.title ?? run.id}`}
-        columns={columns(run, chosen, pulse, toast)}
+        columns={columns(run, chosen, toast)}
         rows={rows}
         rowKey={row => row.sim.id}
         selectedKeys={picked}
@@ -420,7 +415,6 @@ function CompareCard({ ids, runs, figuresView }: { ids: string[]; runs: Simulati
             {reference && <Select align="start" label="Baseline" value={reference.id} onChange={setBaseline}
               options={cases.map(sim => ({ value: sim.id, label: <span className="sims__baseline-name" title={sim.name}>{sim.name}</span> }))} />}
             {!mismatch && <Segmented label="Figures as" value={figuresView} onChange={setCompareView} options={FIGURE_VIEWS} />}
-            <Button size="sm" variant="ghost" onClick={() => setCompare([])}>Clear</Button>
           </>
         }
       />
@@ -468,11 +462,8 @@ function CompareCard({ ids, runs, figuresView }: { ids: string[]; runs: Simulati
   );
 }
 
-/**
- * Floats at the foot of the list: how to compare while nothing is picked,
- * then what is picked and the way to it.
- */
-function CompareDock({ chosen }: { chosen: string[] }) {
+/** The sticky header keeps comparison actions within reach as the list scrolls. */
+function CompareActions({ chosen }: { chosen: string[] }) {
   const count = chosen.length;
   const show = () => {
     const card = document.getElementById("sims-compare");
@@ -480,26 +471,11 @@ function CompareDock({ chosen }: { chosen: string[] }) {
     card?.focus({ preventScroll: true });
   };
   return (
-    <div className="sims__dock">
-      <div className={cx("sims__dock-bar", count === 0 && "sims__dock-bar--hint")} role="status">
-        {count === 0 ? (
-          <>
-            <Icon name="flask" size={16} />
-            <span>Pick two or more cases to compare them</span>
-          </>
-        ) : (
-          <>
-            <span className="sims__dock-swatches" aria-hidden="true">{chosen.map(id => <CaseSwatch key={id} id={id} />)}</span>
-            <span>
-              {count === 1 ? "Pick one more to compare"
-                : count >= COMPARE_LIMIT ? `Comparing ${count}, the most at once`
-                : `Comparing ${count} cases`}
-            </span>
-            {count >= 2 ? <Button size="sm" variant="secondary" onClick={show}>Show</Button> : null}
-            <Button size="sm" variant="ghost" onClick={() => setCompare([])}>Clear</Button>
-          </>
-        )}
-      </div>
+    <div className="sims__selection">
+      <span className="sims__swatches" aria-hidden="true">{chosen.map(id => <CaseSwatch key={id} id={id} />)}</span>
+      <span role="status">{count === 1 ? "Pick one more to compare" : `${count} of ${COMPARE_LIMIT} selected`}</span>
+      {count >= 2 && <Button size="sm" variant="secondary" onClick={show}>Show comparison</Button>}
+      <Button size="sm" variant="ghost" aria-label="Clear comparison" onClick={() => setCompare([])}>Clear</Button>
     </div>
   );
 }
@@ -542,11 +518,6 @@ export function SimulationsPage() {
     document.getElementById("sims-compare")?.focus();
     setReview(undefined);
   }, [review, compare, library.failed, library.loadedComparison]);
-  // While nothing is picked, the first boxes pulse a few times, one after another.
-  const pulse = new Map<string, number>(chosen.length ? [] : cases.slice(0, PULSING).map((sim, i) => [sim.id, i]));
-  // A comparison that appears is not scrolled to: the page stays where the
-  // ticking happened, and the dock's Show goes to it.
-
   let body;
   if (!library.ready || list.status === "loading") {
     body = <EmptyState icon="flask" title="Reading simulations…" />;
@@ -579,16 +550,15 @@ export function SimulationsPage() {
         {chosen.length >= 2 ? <CompareCard ids={chosen} runs={runs} figuresView={compareView} /> : null}
         {hasHistory && <HistoryNav groups={library.groups} history={history} />}
         {local && !index && library.loadingGroup && <span role="status">Reading runs…</span>}
-        {!index && visible.map(run => <RunCard key={run.id} run={run} chosen={chosen} pulse={pulse} />)}
+        {!index && visible.map(run => <RunCard key={run.id} run={run} chosen={chosen} />)}
         {local && !index && visible.length < library.total &&
           <Button variant="ghost" onClick={library.showMore}>Show more runs ({library.total - visible.length} remaining)</Button>}
-        {chosen.length || (!index && cases.length >= 2) ? <CompareDock chosen={chosen} /> : null}
       </>
     );
   }
 
   return (
-    <div className="page">
+    <div className="page simulations-page">
       <PageHeader
         title="Simulations"
         subtitle={
@@ -599,6 +569,7 @@ export function SimulationsPage() {
                 <span>{local && !index && visible.length < library.total ? `${visible.length} of ${library.total}` : visible.length} {f.plural(visible.length, "run")}</span>
                 <span className="dot-sep" />
                 <span>{visibleCount} {f.plural(visibleCount, "case")}</span>
+                {!index && cases.length >= 2 && <><span className="dot-sep" /><span>Select 2–{COMPARE_LIMIT} cases to compare</span></>}
                 {list.data.root ? <><span className="dot-sep" /><code className="sims__spec">{list.data.root}</code></> : null}
               </>
             ) : null}
@@ -609,6 +580,7 @@ export function SimulationsPage() {
             options={[{ value: "local", label: "Imported" }, { value: "backend", label: "Backend" }]} onChange={switchTo} />}
           {!local && list.status === "ready" && <Button variant="ghost" busy={reload.busy} onClick={() => void reloadList()}>Reload</Button>}
           <ImportButton onImported={() => { setHistory(); switchTo("local"); }} onError={setError} />
+          {chosen.length > 0 && <CompareActions chosen={chosen} />}
         </>}
       />
       <div className="sims">

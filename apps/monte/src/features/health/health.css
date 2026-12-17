@@ -8,8 +8,8 @@
 .health-item__users { overflow: hidden; text-overflow: ellipsis; color: var(--color-text-subtle); }
 .health__none { padding-inline: var(--space-4); }
 
-/* The top bar's pill: only a dot and "Live" while all is well. */
-.health-button { cursor: pointer; font: inherit; }
+/* Reserve space when the feed count replaces the connection label. */
+.health-button { cursor: pointer; font: inherit; min-width: 10em; justify-content: center; }
 .health-button__state { display: inline-flex; align-items: center; gap: inherit; }
 .health-button--quiet { background: transparent; color: var(--color-text-muted); }
 @media (hover: hover) {
