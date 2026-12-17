@@ -68,6 +68,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: rust-checks
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Configure shared sccache
         if: ${{ env.HAS_SCCACHE_CREDS == 'true' }}
         env:
@@ -111,6 +112,8 @@ jobs:
           tool: nextest,mold,sccache
       # Before sccache is configured, so fork PRs share main's cache key.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Configure shared sccache
         if: ${{ env.HAS_SCCACHE_CREDS == 'true' }}
         env:
@@ -145,8 +148,9 @@ jobs:
             cargo nextest run --workspace --locked --run-ignored ignored-only \
               -E 'package(monte-runtime) and test(simulation_test)'
 
-  # Its own job, in parallel with the Rust tests: the binaries build under the
-  # non-test feature set, so they share nothing with the nextest build anyway.
+  # Its own job, in parallel with the Rust tests: `cargo build --bin` resolves
+  # features without dev-dependencies, so after nextest it rebuilds several
+  # workspace crates; on its own runner that is off the critical path.
   python-tests:
     name: Python tests
     runs-on: ubuntu-latest
@@ -162,6 +166,8 @@ jobs:
           tool: mold,sccache
       # Before sccache is configured, so fork PRs share main's cache key.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Configure shared sccache
         if: ${{ env.HAS_SCCACHE_CREDS == 'true' }}
         env:
