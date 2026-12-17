@@ -1,0 +1,499 @@
+//! The risk monitor's state machine, with no NATS connection of its own:
+//! it reads strategy status messages, keeps each strategy's ledger, queues
+//! `set_mode: Stopped` requests for a latched strategy until its status
+//! shows `Stopped` mode, and answers `clear_latch` requests. The run loop
+//! feeds it messages, control results, and ticks.
+
+use crate::audit::{AuditLog, AuditRecord, now_unix_ns};
+use crate::config::RiskMonitorConfig;
+use crate::control::{ControlJob, ControlKind, ControlOutcome, ControlResult, stop_payload};
+use crate::evaluator::{Evaluation, EvaluatorEvent, Ledger};
+use crate::state_file::{self, PersistedLedger, StateFile};
+use monte_core::strategy_subjects::default_control_subject;
+use monte_core::strategy_telemetry::StrategyStatusMessage;
+use serde::Deserialize;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::mpsc::{SyncSender, TrySendError};
+use std::time::{Duration, Instant};
+
+const STOP_MODE: &str = "Stopped";
+const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(5);
+/// How long an accepted stop waits for a status in `Stopped` mode.
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long after a confirmed stop resting orders are worth a record: the
+/// first statuses in `Stopped` mode still show the orders it is canceling.
+const ORDERS_RESTING_GRACE: Duration = Duration::from_secs(5);
+/// The longest an unchanged-but-dirty ledger waits to be saved.
+const SAVE_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Default)]
+struct StopState {
+    in_flight: bool,
+    next_attempt_at: Option<Instant>,
+    backoff: Option<Duration>,
+    confirm_deadline: Option<Instant>,
+    /// The latest status showed `Stopped` mode while latched.
+    stop_confirmed: bool,
+    confirmed_at: Option<Instant>,
+    resting_warned: bool,
+}
+
+impl StopState {
+    fn schedule_retry(&mut self, now: Instant) {
+        let backoff = self.backoff.unwrap_or(INITIAL_BACKOFF);
+        self.next_attempt_at = Some(now + backoff);
+        self.backoff = Some((backoff * 2).min(MAX_BACKOFF));
+    }
+}
+
+/// What the monitor knows about a strategy it has heard from in this run.
+#[derive(Debug)]
+struct Tracker {
+    last_receipt: Instant,
+    stale: bool,
+    offline: bool,
+    stop: StopState,
+}
+
+pub struct Monitor {
+    config: RiskMonitorConfig,
+    observe_only: bool,
+    /// `None` in observe-only mode, which neither loads nor saves state.
+    state_path: Option<PathBuf>,
+    ledgers: BTreeMap<String, Ledger>,
+    trackers: BTreeMap<String, Tracker>,
+    unmonitored: BTreeSet<String>,
+    audit: AuditLog,
+    jobs: SyncSender<ControlJob>,
+    state_dirty: bool,
+    last_save: Instant,
+}
+
+#[derive(Deserialize)]
+struct MonitorControlRequest {
+    command: String,
+    #[serde(default)]
+    strategy_id: Option<String>,
+}
+
+impl Monitor {
+    pub fn new(
+        config: RiskMonitorConfig,
+        observe_only: bool,
+        state_path: Option<PathBuf>,
+        state: StateFile,
+        audit: AuditLog,
+        jobs: SyncSender<ControlJob>,
+        now: Instant,
+    ) -> Self {
+        let ledgers = state
+            .strategies
+            .into_iter()
+            .map(|(id, persisted)| (id, Ledger::from(persisted)))
+            .collect();
+        Self {
+            config,
+            observe_only,
+            state_path: if observe_only { None } else { state_path },
+            ledgers,
+            trackers: BTreeMap::new(),
+            unmonitored: BTreeSet::new(),
+            audit,
+            jobs,
+            state_dirty: false,
+            last_save: now,
+        }
+    }
+
+    pub fn ledger(&self, strategy_id: &str) -> Option<&Ledger> {
+        self.ledgers.get(strategy_id)
+    }
+
+    pub fn audit(&mut self, record: AuditRecord) {
+        self.audit.write(record);
+    }
+
+    pub fn audit_path(&self) -> PathBuf {
+        self.audit.path().to_owned()
+    }
+
+    /// Evaluate one status message.
+    pub fn handle_status(&mut self, msg: &StrategyStatusMessage, now: Instant) {
+        let id = msg.strategy_id.as_str();
+        let Some(threshold) = self.config.threshold_for(id) else {
+            if self.unmonitored.insert(id.to_owned()) {
+                self.audit
+                    .write(status_record("strategy_unmonitored", msg).detail("not in config"));
+            }
+            return;
+        };
+        match self.trackers.get_mut(id) {
+            Some(tracker) => {
+                tracker.last_receipt = now;
+                tracker.stale = false;
+                tracker.offline = false;
+            }
+            None => {
+                self.trackers.insert(
+                    id.to_owned(),
+                    Tracker {
+                        last_receipt: now,
+                        stale: false,
+                        offline: false,
+                        stop: StopState::default(),
+                    },
+                );
+                self.audit.write(AuditRecord {
+                    threshold: Some(threshold),
+                    ..status_record("strategy_discovered", msg)
+                });
+            }
+        }
+
+        let ledger = self.ledgers.entry(id.to_owned()).or_default();
+        let evaluation = ledger.on_status(msg, threshold, now_unix_ns(), self.observe_only);
+        let latched = ledger.latched;
+        let mut save_now = evaluation.high_water_mark_raised;
+        for event in &evaluation.events {
+            save_now |= matches!(
+                event,
+                EvaluatorEvent::LatchSet { .. } | EvaluatorEvent::SessionChanged { .. }
+            );
+            if matches!(event, EvaluatorEvent::SessionChanged { .. }) {
+                self.tracker(id).stop.resting_warned = false;
+            }
+            if matches!(event, EvaluatorEvent::LatchSet { .. }) {
+                self.tracker(id).stop = StopState::default();
+            }
+            self.audit.write(event_record(event, msg, &evaluation));
+        }
+        if evaluation.accepted {
+            self.state_dirty = true;
+        }
+        if save_now {
+            self.save_state(now);
+        }
+        if latched && evaluation.accepted && !self.observe_only {
+            self.confirm_or_enforce(msg, now);
+        }
+        self.send_stop_if_due(id, now);
+    }
+
+    fn tracker(&mut self, id: &str) -> &mut Tracker {
+        self.trackers
+            .get_mut(id)
+            .expect("tracked before evaluation")
+    }
+
+    fn confirm_or_enforce(&mut self, msg: &StrategyStatusMessage, now: Instant) {
+        let stop = &mut self
+            .trackers
+            .get_mut(&msg.strategy_id)
+            .expect("tracked")
+            .stop;
+        let mut records = Vec::new();
+        if msg.mode == STOP_MODE {
+            if !stop.stop_confirmed {
+                *stop = StopState {
+                    stop_confirmed: true,
+                    confirmed_at: Some(now),
+                    resting_warned: stop.resting_warned,
+                    ..StopState::default()
+                };
+                records.push(status_record("stop_confirmed", msg));
+            }
+            let settled = stop
+                .confirmed_at
+                .is_some_and(|at| now.duration_since(at) >= ORDERS_RESTING_GRACE);
+            if settled && !msg.active_orders.is_empty() && !stop.resting_warned {
+                stop.resting_warned = true;
+                records.push(status_record("orders_still_resting", msg).detail(format!(
+                    "{} active orders in Stopped mode",
+                    msg.active_orders.len()
+                )));
+            }
+        } else if stop.stop_confirmed {
+            // Out of `Stopped` mode while latched: an operator or a restart
+            // set another mode. Stop it again at once.
+            stop.stop_confirmed = false;
+            stop.confirmed_at = None;
+            stop.next_attempt_at = None;
+            records.push(status_record("latch_enforced", msg));
+        }
+        for record in records {
+            self.audit.write(record);
+        }
+    }
+
+    fn send_stop_if_due(&mut self, id: &str, now: Instant) {
+        if self.observe_only {
+            return;
+        }
+        let Some(ledger) = self.ledgers.get(id) else {
+            return;
+        };
+        let Some(tracker) = self.trackers.get_mut(id) else {
+            return;
+        };
+        let stop = &mut tracker.stop;
+        if !ledger.latched
+            || ledger.mode.as_deref() == Some(STOP_MODE)
+            || stop.in_flight
+            || stop.confirm_deadline.is_some()
+            || stop.next_attempt_at.is_some_and(|at| now < at)
+        {
+            return;
+        }
+        let reason = format!(
+            "risk_monitor: {}",
+            ledger.latch_reason.as_deref().unwrap_or("latched")
+        );
+        let control_subject = ledger
+            .control_subject
+            .clone()
+            .unwrap_or_else(|| default_control_subject(id));
+        let job = ControlJob {
+            strategy_id: id.to_owned(),
+            kind: ControlKind::Stop,
+            control_subject: control_subject.clone(),
+            payload: stop_payload(id, &reason),
+        };
+        let record = AuditRecord {
+            session_id: ledger.session_id.clone(),
+            mode: ledger.mode.clone(),
+            ..AuditRecord::strategy("control_sent", id)
+        };
+        match self.jobs.try_send(job) {
+            Ok(()) => {
+                stop.in_flight = true;
+                self.audit.write(
+                    record.detail(format!("set_mode Stopped on {control_subject}: {reason}")),
+                );
+            }
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                stop.schedule_retry(now);
+                self.audit.write(
+                    AuditRecord::strategy("control_error", id).detail("control queue unavailable"),
+                );
+            }
+        }
+    }
+
+    /// Take in a control request's result.
+    pub fn handle_control_result(&mut self, result: ControlResult, now: Instant) {
+        let ControlKind::Stop = result.kind;
+        let id = result.strategy_id.as_str();
+        let latched = self.ledgers.get(id).is_some_and(|ledger| ledger.latched);
+        let Some(tracker) = self.trackers.get_mut(id) else {
+            return;
+        };
+        let stop = &mut tracker.stop;
+        stop.in_flight = false;
+        let (event, detail, accepted) = match result.outcome {
+            ControlOutcome::Accepted { message } => ("control_accepted", message, true),
+            ControlOutcome::Rejected { message } => ("control_rejected", message, false),
+            ControlOutcome::Timeout => ("control_timeout", "no reply".to_owned(), false),
+            ControlOutcome::Error(error) => ("control_error", error, false),
+        };
+        // A latch cleared while the request was out: record the result and
+        // follow it no further.
+        if !latched {
+            *stop = StopState::default();
+        } else if accepted {
+            stop.confirm_deadline = Some(now + CONFIRM_TIMEOUT);
+        } else {
+            stop.schedule_retry(now);
+        }
+        self.audit
+            .write(AuditRecord::strategy(event, id).detail(detail));
+        self.send_stop_if_due(id, now);
+    }
+
+    /// Staleness, unconfirmed stops, retries, and the periodic save.
+    pub fn tick(&mut self, now: Instant) {
+        let warn = Duration::from_secs_f64(self.config.stale_warn_seconds);
+        let offline = Duration::from_secs_f64(self.config.stale_offline_seconds);
+        let mut records = Vec::new();
+        for (id, tracker) in &mut self.trackers {
+            let age = now.saturating_duration_since(tracker.last_receipt);
+            if age > offline && !tracker.offline {
+                tracker.offline = true;
+                tracker.stale = true;
+                records.push(
+                    AuditRecord::strategy("status_offline", id)
+                        .detail(format!("no status for {:.1}s", age.as_secs_f64())),
+                );
+            } else if age > warn && !tracker.stale {
+                tracker.stale = true;
+                records.push(
+                    AuditRecord::strategy("status_stale", id)
+                        .detail(format!("no status for {:.1}s", age.as_secs_f64())),
+                );
+            }
+            let stop = &mut tracker.stop;
+            if stop
+                .confirm_deadline
+                .is_some_and(|deadline| now >= deadline)
+            {
+                stop.confirm_deadline = None;
+                stop.schedule_retry(now);
+                records.push(
+                    AuditRecord::strategy("stop_unconfirmed", id).detail(format!(
+                        "no status in Stopped mode within {}s of an accepted stop",
+                        CONFIRM_TIMEOUT.as_secs()
+                    )),
+                );
+            }
+        }
+        for record in records {
+            self.audit.write(record);
+        }
+        let ids: Vec<String> = self.trackers.keys().cloned().collect();
+        for id in ids {
+            self.send_stop_if_due(&id, now);
+        }
+        if self.state_dirty && now.duration_since(self.last_save) >= SAVE_INTERVAL {
+            self.save_state(now);
+        }
+    }
+
+    /// Answer a request on the monitor's own control subject.
+    pub fn handle_monitor_control(&mut self, payload: &[u8], now: Instant) -> Vec<u8> {
+        let (accepted, message) = self.apply_monitor_control(payload, now);
+        json!({"accepted": accepted, "message": message})
+            .to_string()
+            .into_bytes()
+    }
+
+    fn apply_monitor_control(&mut self, payload: &[u8], now: Instant) -> (bool, String) {
+        let request = match serde_json::from_slice::<MonitorControlRequest>(payload) {
+            Ok(request) => request,
+            Err(error) => return (false, format!("invalid request: {error}")),
+        };
+        if request.command != "clear_latch" {
+            return (false, format!("unknown command {:?}", request.command));
+        }
+        let Some(id) = request.strategy_id else {
+            return (false, "clear_latch requires strategy_id".to_owned());
+        };
+        let rejected = |reason: &str| {
+            (
+                AuditRecord::strategy("clear_latch_rejected", &id).detail(reason),
+                (false, reason.to_owned()),
+            )
+        };
+        let (record, reply) = if self.observe_only {
+            rejected("an observe-only monitor holds no latch")
+        } else if let Some(ledger) = self.ledgers.get_mut(&id) {
+            let previous = ledger.latch_reason.clone();
+            ledger.clear_latch();
+            if let Some(tracker) = self.trackers.get_mut(&id) {
+                tracker.stop = StopState::default();
+            }
+            (
+                AuditRecord {
+                    session_id: ledger.session_id.clone(),
+                    mode: ledger.mode.clone(),
+                    cum_pnl: ledger.cum_pnl(),
+                    ..AuditRecord::strategy("latch_cleared", &id)
+                }
+                .detail(format!(
+                    "high_water_mark reset to {}; was: {}",
+                    ledger.high_water_mark,
+                    previous.as_deref().unwrap_or("not latched")
+                )),
+                (true, "latch cleared".to_owned()),
+            )
+        } else {
+            rejected("unknown strategy_id")
+        };
+        self.audit.write(record);
+        if reply.0 {
+            self.save_state(now);
+        }
+        reply
+    }
+
+    fn save_state(&mut self, now: Instant) {
+        let Some(path) = &self.state_path else {
+            return;
+        };
+        let state = StateFile {
+            strategies: self
+                .ledgers
+                .iter()
+                .map(|(id, ledger)| (id.clone(), PersistedLedger::from(ledger)))
+                .collect(),
+            ..StateFile::default()
+        };
+        match state_file::save(path, &state) {
+            Ok(()) => {
+                self.state_dirty = false;
+                self.last_save = now;
+            }
+            Err(error) => {
+                eprintln!("risk_monitor: failed to save state: {error:#}");
+                self.audit
+                    .write(AuditRecord::new("state_save_failed").detail(format!("{error:#}")));
+            }
+        }
+    }
+}
+
+fn status_record(event: &'static str, msg: &StrategyStatusMessage) -> AuditRecord {
+    AuditRecord {
+        session_id: Some(msg.session_id.clone()),
+        sequence: Some(msg.sequence),
+        mode: Some(msg.mode.clone()),
+        pnl: msg.pnl.filter(|pnl| pnl.is_finite()),
+        ..AuditRecord::strategy(event, &msg.strategy_id)
+    }
+}
+
+fn event_record(
+    event: &EvaluatorEvent,
+    msg: &StrategyStatusMessage,
+    evaluation: &Evaluation,
+) -> AuditRecord {
+    let record = AuditRecord {
+        cum_pnl: evaluation.cum_pnl,
+        drawdown: evaluation.drawdown,
+        ..status_record(event.name(), msg)
+    };
+    match event {
+        EvaluatorEvent::SessionChanged {
+            from,
+            to,
+            carried_pnl,
+        } => record.detail(format!("{from} -> {to}; carried_pnl {carried_pnl}")),
+        EvaluatorEvent::StatusSequenceRegressed { last, received } => {
+            record.detail(format!("sequence {received} after {last}"))
+        }
+        EvaluatorEvent::StatusSequenceGap { dropped } => {
+            record.detail(format!("{dropped} statuses missed"))
+        }
+        EvaluatorEvent::PnlMarkInvalid => record.detail("no valid PnL mark"),
+        EvaluatorEvent::LatchSet {
+            drawdown,
+            threshold,
+            reason,
+        } => AuditRecord {
+            drawdown: Some(*drawdown),
+            threshold: Some(*threshold),
+            ..record
+        }
+        .detail(reason.clone()),
+        EvaluatorEvent::WouldStop {
+            drawdown,
+            threshold,
+        } => AuditRecord {
+            drawdown: Some(*drawdown),
+            threshold: Some(*threshold),
+            ..record
+        }
+        .detail("observe-only: would set Stopped mode"),
+    }
+}
