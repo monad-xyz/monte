@@ -48,7 +48,9 @@ PYTHONPATH=src python3 -m unittest discover -s tests
 - Python signal sampling and simulation tests run `cargo build` and the Rust
   binaries themselves, so a Rust-only change can break them.
 - CI (`.github/workflows/tests.yml`) runs both suites on every PR and on
-  pushes to `main`, on Python 3.12, with `cargo test --workspace --locked`.
+  pushes to `main`, as parallel jobs: Rust with
+  `cargo nextest run --workspace --locked`, Python on 3.12 with
+  `pytest -n auto`.
   It downloads no data: every input is checked in.
 - Rust tests that call live venue APIs or a chain are `#[ignore]`d. Run one
   with `cargo test -p <crate> -- --ignored <test path>`.
