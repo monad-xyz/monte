@@ -1,10 +1,11 @@
 # Risk Monitor
 
 The **Risk Monitor** (`risk_monitor`, package `monte-risk-monitor`) is an
-independent process that runs on a production host alongside NATS, watches live
-strategy telemetry, tracks its own cumulative per-strategy drawdown across
-strategy restarts, and enforces `Stopped` mode through the strategy control bus
-when a strategy breaches its configured drawdown limit.
+independent process that runs on a production host or on a separate host for
+redundancy, watches live strategy telemetry over NATS, tracks its own
+cumulative per-strategy drawdown across strategy restarts, and enforces
+`Stopped` mode through the strategy control bus when a strategy breaches its
+configured drawdown limit.
 
 - **Last line of defense:** strategies still enforce their own in-process
   `pnl_monitor_params` (`drawdown_reduce` and `drawdown_shutdown`). The Risk
@@ -38,6 +39,7 @@ Related docs:
 - [Telemetry And Control Fit](#telemetry-and-control-fit)
 - [Running The Risk Monitor](#running-the-risk-monitor)
   - [CLI Flags](#cli-flags)
+  - [Separate Host](#separate-host)
   - [Example Systemd Unit](#example-systemd-unit)
   - [NATS Permissions](#nats-permissions)
 - [Configuration](#configuration)
@@ -184,6 +186,17 @@ target/release/risk_monitor \
 | `--validate-only` | off | Load and validate `--config`, then exit without connecting to NATS or touching state/output files. |
 | `--help`, `-h` | — | Print usage and exit. |
 
+### Separate Host
+
+The monitor can run on a different host from the strategies for redundancy. It
+has no localhost assumption: point `--nats-url` at a NATS endpoint the monitor
+host can reach (with credentials), and keep `--state-path` and `--output-dir`
+on the monitor host's own disk. A prod host's NATS listens on `127.0.0.1` by
+default, so this needs a NATS listener and user permissions reachable from the
+second host; the permissions under [NATS Permissions](#nats-permissions) still
+apply. The monitor evaluates only the statuses that reach it, so its ledger is
+as fresh as that NATS link.
+
 ### Example Systemd Unit
 
 This is an **example** unit for running `risk_monitor` manually on a production
@@ -248,6 +261,10 @@ Policy configuration is a single JSON file passed with `--config`:
   }
 }
 ```
+
+The `drawdown_shutdown` here is the monitor's own limit, independent of the
+strategy's `pnl_monitor_params`. It can be stricter than the strategy's; a good
+starting point is to set it to the same `drawdown_shutdown` the strategy uses.
 
 ### Policy Fields
 
