@@ -15,6 +15,7 @@ flags.
 - [Market Data Maintenance](#market-data-maintenance)
 - [Market Stats](#market-stats)
 - [Deployment](#deployment)
+- [Risk Monitor](#risk-monitor)
 - [Related Docs](#related-docs)
 
 ## Environment
@@ -426,6 +427,73 @@ cargo run -q -p monte-runtime --bin kuru2_onboard -- \
   --secrets-env /path/to/onboard.env --submit
 ```
 
+## Risk Monitor
+
+Build the release binary:
+
+```sh
+cargo build --release -p monte-risk-monitor --bin risk_monitor
+```
+
+Validate a policy config offline:
+
+```sh
+target/release/risk_monitor \
+  --config /etc/monte/risk-monitor.json \
+  --validate-only
+```
+
+Run in observe-only mode (evaluates and logs audit events; never latches,
+writes `state.json`, sends controls, or runs venue cancels):
+
+```sh
+target/release/risk_monitor \
+  --config /etc/monte/risk-monitor.json \
+  --nats-url nats://127.0.0.1:4222 \
+  --output-dir /data/risk_monitor \
+  --observe-only
+```
+
+Run enforcing against an authenticated NATS server (add
+`--allow-unauthenticated-nats` for local unauthenticated NATS):
+
+```sh
+target/release/risk_monitor \
+  --config /etc/monte/risk-monitor.json \
+  --nats-url nats://risk_monitor:secret@127.0.0.1:4222 \
+  --output-dir /data/risk_monitor
+```
+
+Clear a persisted risk latch for a strategy (prints the reply; exits `0` if
+accepted, `1` otherwise):
+
+```sh
+target/release/risk_monitor \
+  --clear-latch Strategy:example \
+  --nats-url nats://operator:secret@127.0.0.1:4222
+```
+
+Other flags:
+
+- `--nats-url <URL>`: falls back to `NATS_URL`, then `NATS_ADDR`, then
+  `nats://127.0.0.1:4222`.
+- `--strategy-subject <SUBJECT>`: repeatable status subject (default
+  `strategy.*.status`).
+- `--state-path <PATH>`: override persisted state file path (default
+  `<output-dir>/state.json`).
+- `--control-subject <SUBJECT>`: monitor request subject for `clear_latch`
+  (default `risk_monitor.control`).
+- `--monte-bot-bin <PATH>`: `monte_bot` binary spawned for offline venue cancel
+  (default: sibling `monte_bot` next to `risk_monitor`, falling back to
+  `monte_bot` on `PATH`).
+
+Offline venue cancel (`venue_cancel` in `--config`) requires `monte_bot` and
+each configured strategy's `runtime.json`, `strategy.json`, and `secrets.env`
+on the monitor host (recommended on the same host as the strategy so wallet and
+API-key locks apply).
+
+See [Risk Monitor](../operations/risk-monitor.md).
+
 ## Related Docs
 
 - [Config Schema](config-schema.md)
@@ -434,3 +502,4 @@ cargo run -q -p monte-runtime --bin kuru2_onboard -- \
 - [Build A Strategy](../core-workflow/build-a-strategy.md)
 - [Market Stats](../operations/market-stats.md)
 - [Data Backfill](../operations/data-backfill/README.md)
+- [Risk Monitor](../operations/risk-monitor.md)

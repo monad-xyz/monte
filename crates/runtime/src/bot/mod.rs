@@ -2388,6 +2388,7 @@ mod tests {
             None,
             &strategy_control::StrategyControlCommand::SetMode {
                 mode: "normal".to_owned(),
+                reason: None,
             },
         )
         .unwrap();
@@ -2396,6 +2397,34 @@ mod tests {
         assert_eq!(
             changes[0].message(),
             "strategy mode Stopped -> Normal: set by control command"
+        );
+    }
+
+    /// A control command's `reason` is what the mode-change log shows.
+    #[test]
+    fn a_set_mode_reason_is_the_mode_change_reason() {
+        let config = RuntimeConfig::from_json(runtime_config_json()).unwrap();
+        let sink = open_post_trade_sink(&config, &test_output()).unwrap();
+        let mut runtime = ShadowRuntime::from_config(&config, sink, 0).unwrap();
+        runtime.apply_initial_mode(Some(StrategyMode::Normal));
+        runtime.runner.engine.take_mode_changes();
+
+        strategy_control::apply_control_command(
+            &mut runtime.runner.engine,
+            None,
+            &strategy_control::StrategyControlCommand::SetMode {
+                mode: "Stopped".to_owned(),
+                reason: Some(
+                    "risk_monitor: drawdown 600 reached drawdown_shutdown 500".to_owned(),
+                ),
+            },
+        )
+        .unwrap();
+        let changes = runtime.runner.engine.take_mode_changes();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(
+            changes[0].message(),
+            "strategy mode Normal -> Stopped: risk_monitor: drawdown 600 reached drawdown_shutdown 500"
         );
     }
 

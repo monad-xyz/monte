@@ -43,6 +43,7 @@ producers and `envelope_archiver`:
 | Envelope archiver | Optional standalone binary (`envelope_archiver`) subscribing to configured NATS subjects and writing canonical `CanonicalMarketEvent` Avro segments under `MARKET_DATA_ROOT/external/`. See [External Feeds & Archiving](../operations/external-feeds.md). |
 | Live strategy | Reads the live stream and runs signals and actors. Live mode sends real orders; shadow mode does not. |
 | LiveViewer | Reads the live stream and strategy status. Sends operator controls. |
+| Risk Monitor | Independent process (`risk_monitor`) subscribing to `strategy.*.status`, tracking cumulative per-strategy drawdown across sessions, and sending `set_mode: Stopped` on breach. See [Risk Monitor](../operations/risk-monitor.md). |
 | Spool ingestion | Registers finalized local segments in the segment index (Postgres). |
 | Upload | Copies pending segments to object storage. Records progress per file. |
 | Manifest export | Exports uploaded or verified segment rows for historical fetch. |
@@ -61,6 +62,7 @@ flowchart LR
     Recorder --> NATS[Best-effort Core NATS]
     NATS --> Strategy[Live strategy]
     NATS --> Viewer[LiveViewer]
+    NATS --> RiskMon[Risk Monitor]
     Avro --> Spool[Segment spool]
     Spool --> DB[Segment index]
     Avro --> Upload[Upload job]

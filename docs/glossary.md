@@ -329,6 +329,11 @@ Name each activity by what it does, and qualify it with **replay** or
   the quote currency. This is what PnL uses.
 - **Strategy process**: the `monte_bot` process running one strategy.
   - Replaces: bot, live runner.
+- **PnL monitor**: the in-strategy drawdown monitor configured by
+  `pnl_monitor_params` inside a strategy process, which moves the strategy to
+  `ReducePosition` or `Stopped` when session drawdown reaches
+  `drawdown_reduce` or `drawdown_shutdown`. Separate from the external
+  **Risk Monitor**.
 
 ## Strategy Status
 
@@ -466,6 +471,23 @@ telemetry, and accepting control commands, but not trading.
   UI. It has two parts: the **viewer server** (`crates/live_viewer`, unit
   `monte-live-viewer`) and the **viewer web app** (`apps/live-viewer`).
   - Replaces: Market Data Viewer, market data viewer, `market_data_viewer`.
+- **Risk Monitor**: the independent process (`risk_monitor`, package
+  `monte-risk-monitor`) that subscribes to `strategy.*.status` over NATS,
+  tracks cumulative per-strategy drawdown across strategy restarts, and puts a
+  strategy in `Stopped` mode through its control subject when its own
+  `drawdown_shutdown` limit is reached. When `venue_cancel` is configured for a
+  strategy, it can also cancel an offline strategy's resting venue orders via
+  its live startup pre-check. See [Risk Monitor](operations/risk-monitor.md).
+  - Replaces: risk watcher, PnL watcher, external PnL monitor.
+- **Risk latch**: the persisted state set by the **Risk Monitor** in
+  `state.json` when a strategy's cumulative drawdown reaches
+  `drawdown_shutdown`. While latched, any non-`Stopped` status triggers
+  `set_mode: Stopped` again; only an explicit `clear_latch` command
+  (`risk_monitor --clear-latch`) clears it and resets the monitor's high-water
+  mark to current cumulative PnL.
+- **Observe-only mode**: running `risk_monitor --observe-only` to subscribe to
+  strategy status, evaluate drawdown, and write audit events without latching,
+  touching `state.json`, sending control requests, or running venue cancels.
 - **Data Dashboard**: `data-dashboard`: segment availability and market stats.
   "The dashboard" means this.
   - Replaces: availability dashboard, capture dashboard.

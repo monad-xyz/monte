@@ -1711,6 +1711,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "monte-risk-monitor"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "monte-core",
+ "monte-market-data",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "monte-runtime"
 version = "0.1.0"
 dependencies = [
