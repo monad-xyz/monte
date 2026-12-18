@@ -112,6 +112,39 @@ def trade_cancel_components_spec(output_path: Path) -> SignalSamplingSpec:
 
 
 class PassiveOFISignalSamplingTests(unittest.TestCase):
+    def test_kuru2_trade_attribution(self) -> None:
+        instrument = "KURU2.MONUSDC"
+        fields = [
+            TradeAttrImpulse(instrument, "signed_quantity"),
+            TradeAttrImpulse(instrument, "price"),
+            *(
+                PassiveOFIImpulse(instrument, component=component, **params)
+                for params in (
+                    dict(band_bps=50, unit="base"),
+                    dict(levels=3, unit="normalized", power=0.5),
+                )
+                for component in ("cancel", "queue_cancel", "reprice_cancel")
+            ),
+        ]
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "samples.csv"
+            spec = SignalSamplingSpec(
+                signals=fields,
+                output_signals=fields,
+                samplers=[TradeSampler(instrument)],
+                start_ts="2026-10-19T14:47:00 GMT",
+                end_ts="2026-10-19T14:57:00 GMT",
+                output_path=str(output),
+                output_format="csv",
+            )
+            SignalSampling.run(
+                spec,
+                binary_path=os.environ.get("MONTE_SIGNAL_SAMPLING_BINARY"),
+                env={"MARKET_DATA_ROOT": FIXTURES / "market_data"},
+            )
+            expected = FIXTURES / "kuru2_monusdc_passive_ofi_2026-10-19_144700_145700.csv"
+            assert_matches_fixture(self, output.read_text(), expected, min_rows=26)
+
     def test_passive_ofi_sampling(self) -> None:
         with TemporaryDirectory() as tmp:
             output = Path(tmp) / "samples.csv"
