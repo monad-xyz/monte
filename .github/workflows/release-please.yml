@@ -1,0 +1,201 @@
+name: Release Please
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  release-please:
+    name: Manage release PR and tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: release-please
+      cancel-in-progress: false
+    # Environment restricted to main without required reviewers so merges stay
+    # automatic while keeping RELEASE_APP credentials off feature branches.
+    environment: release-pr
+    permissions:
+      contents: read
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      sha: ${{ steps.release.outputs.sha }}
+    steps:
+      - name: Mint release app token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      # Cargo.toml and Cargo.lock are both updated atomically by release-please
+      # via extra-files GenericToml, so no runner git commit is needed.
+      - name: Run release-please
+        id: release
+        uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  build-binaries:
+    name: Build release binaries (${{ matrix.target }})
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            use_mold: true
+          - target: aarch64-apple-darwin
+            os: macos-15
+            use_mold: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Read Rust toolchain version
+        id: toolchain
+        run: |
+          python3 - <<'PY'
+          import os, re
+          with open("rust-toolchain.toml", encoding="utf-8") as f:
+              match = re.search(r'(?m)^\s*channel\s*=\s*"([^"]+)"\s*(?:#.*)?$', f.read())
+          if not match:
+              raise SystemExit("channel not found in rust-toolchain.toml")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"channel={match.group(1)}\n")
+          PY
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Install mold linker (Linux)
+        if: ${{ matrix.use_mold }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold
+
+      # Clean-room build: omits rust-cache and sccache so PR caches cannot
+      # influence release binaries.
+      - name: Build and package release binaries
+        env:
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+          TARGET: ${{ matrix.target }}
+          USE_MOLD: ${{ matrix.use_mold }}
+        run: |
+          set -euo pipefail
+          export CARGO_INCREMENTAL=0
+          if [ "${USE_MOLD}" = "true" ]; then
+            export RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+          fi
+
+          STAGE_NAME="monte-${TAG}-${TARGET}"
+          STAGE_DIR="dist/${STAGE_NAME}"
+          rm -rf dist
+
+          sh scripts/deployment/build-release.sh --stage "${STAGE_DIR}"
+          cp LICENSE "${STAGE_DIR}/LICENSE"
+
+          "${STAGE_DIR}/bin/live_viewer" --help >/dev/null
+          "${STAGE_DIR}/bin/signal_sampling" --help >/dev/null
+
+          ARCHIVE="${STAGE_NAME}.tar.gz"
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${ARCHIVE}" "${STAGE_NAME}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && LC_ALL=C sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          else
+            (cd dist && LC_ALL=C shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          fi
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/monte-*.tar.gz
+            dist/monte-*.tar.gz.sha256
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+  publish-release:
+    name: Attest and publish immutable release
+    needs: [release-please, build-binaries]
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Protected environment restricted to main with required reviewers and
+    # prevent_self_review before locking the immutable release.
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify checksums and build combined SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          for f in *.tar.gz.sha256; do
+            LC_ALL=C sha256sum -c "$f"
+          done
+          LC_ALL=C sha256sum *.tar.gz > SHA256SUMS
+
+      - name: Generate SLSA build provenance attestations
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/monte-*.tar.gz
+            dist/SHA256SUMS
+
+      - name: Mint release app token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+
+      - name: Upload assets and publish immutable release
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          gh release upload "${TAG}" \
+            dist/monte-*.tar.gz \
+            dist/monte-*.tar.gz.sha256 \
+            dist/SHA256SUMS \
+            --clobber
+          gh release edit "${TAG}" --draft=false
+          immutable=$(gh api "repos/${GH_REPO}/releases/tags/${TAG}" --jq '.immutable')
+          if [ "${immutable}" != "true" ]; then
+            echo "ERROR: release ${TAG} is not immutable (enable Immutable Releases)" >&2
+            exit 1
+          fi
