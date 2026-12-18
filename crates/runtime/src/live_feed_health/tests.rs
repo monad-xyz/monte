@@ -132,7 +132,12 @@ fn stale_bbo_rejected_before_and_after_publisher_restart_while_recorder_images_p
     assert_eq!(health.observe_envelope(&mut market_data, &env0, base), None);
     let PreparePacketOutcome::Processed {
         packet: Some(pkt0), ..
-    } = health.prepare_packet(&mut market_data, env0.packet.unwrap(), Some(&env0.meta), base)
+    } = health.prepare_packet(
+        &mut market_data,
+        env0.packet.unwrap(),
+        Some(&env0.meta),
+        base,
+    )
     else {
         panic!("initial snapshot must be accepted");
     };
@@ -260,8 +265,12 @@ fn simultaneous_gap_hold_and_silence_expiry_keeps_feed_invalid() {
     health.observe_envelope(&mut market_data, &env0, base);
     if let PreparePacketOutcome::Processed {
         packet: Some(pkt), ..
-    } = health.prepare_packet(&mut market_data, env0.packet.unwrap(), Some(&env0.meta), base)
-    {
+    } = health.prepare_packet(
+        &mut market_data,
+        env0.packet.unwrap(),
+        Some(&env0.meta),
+        base,
+    ) {
         market_data.on_packet(pkt);
     }
     assert!(market_data.feed_is_valid(&btc));
@@ -282,16 +291,128 @@ fn simultaneous_gap_hold_and_silence_expiry_keeps_feed_invalid() {
     ));
     assert!(!market_data.feed_is_valid(&btc));
 
-    // Jump straight past BOTH deadlines (base + 6s): release_expired_holds and
-    // hold_silent_feeds both fire; the feed stays invalid at the end.
+    // Jump straight past BOTH deadlines (base + 6s) with no book update after
+    // the gap: the gap hold stays latched (no wake expiry scheduled), silence
+    // also fires, and the feed remains invalid throughout.
+    assert_eq!(health.next_hold_expiry_ns(), None);
     let t_late = base + 6 * SECOND;
     let released = health.release_expired_holds(&mut market_data, t_late);
     let silent = health.hold_silent_feeds(&mut market_data, t_late);
-    assert_eq!(released.len(), 1);
+    assert!(released.is_empty());
     assert_eq!(silent.len(), 1);
     assert!(market_data.feed_is_stale(&btc));
-    assert!(!market_data.feed_is_gapped(&btc));
+    assert!(market_data.feed_is_gapped(&btc));
     assert!(!market_data.feed_is_valid(&btc));
+
+    // A fresh book snapshot arriving after expiry clears the hold on release.
+    let heal_env = ParsedEnvelope {
+        meta: make_meta("BINANCE.BTCUSDT", t_late, 6, "sess-1"),
+        packet: Some(snapshot_packet("BINANCE.BTCUSDT", t_late, 100.0, 101.0)),
+    };
+    health.observe_envelope(&mut market_data, &heal_env, t_late);
+    if let PreparePacketOutcome::Processed {
+        packet: Some(pkt), ..
+    } = health.prepare_packet(
+        &mut market_data,
+        heal_env.packet.unwrap(),
+        Some(&heal_env.meta),
+        t_late,
+    ) {
+        market_data.on_packet(pkt);
+    }
+    assert_eq!(health.next_hold_expiry_ns(), Some(t_gap + 2 * SECOND));
+    assert_eq!(
+        health.release_expired_holds(&mut market_data, t_late).len(),
+        1
+    );
+    assert!(!market_data.feed_is_gapped(&btc));
+    assert!(market_data.feed_is_valid(&btc));
+}
+
+#[test]
+fn gap_hold_requires_book_update_not_trades_empty_or_gap_envelope_delta() {
+    use monte_core::Side;
+    use monte_feed::{BookUpdate, TradeUpdate};
+
+    let inst = InstrumentId::from("OKX.ETHUSDT");
+    let mut market_data = MarketDataEngine::from_signal_configs(
+        &[],
+        [inst.clone()],
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+    let policy = FeedAgePolicy::new(30 * SECOND, BTreeMap::new());
+    let mut health = LiveFeedHealth::new(policy, &BTreeMap::new(), 2 * SECOND);
+    let base = 1_000 * SECOND;
+
+    let deliver = |health: &mut LiveFeedHealth,
+                   md: &mut MarketDataEngine,
+                   seq: u64,
+                   ts: u64,
+                   pkt: Option<MarketDataPacket>| {
+        let env = ParsedEnvelope {
+            meta: make_meta("OKX.ETHUSDT", ts, seq, "s1"),
+            packet: pkt,
+        };
+        let ev = health.observe_envelope(md, &env, ts);
+        if let Some(p) = env.packet
+            && let PreparePacketOutcome::Processed {
+                packet: Some(kept), ..
+            } = health.prepare_packet(md, p, Some(&env.meta), ts)
+        {
+            md.on_packet(kept);
+        }
+        ev
+    };
+
+    // Seed at seq 0.
+    deliver(
+        &mut health,
+        &mut market_data,
+        0,
+        base,
+        Some(snapshot_packet("OKX.ETHUSDT", base, 10.0, 11.0)),
+    );
+    assert!(market_data.feed_is_valid(&inst));
+
+    // Gap 0 -> 2 carrying an incremental level delta on the gap envelope itself.
+    let t_gap = base + SECOND;
+    let delta = |ts: u64| {
+        MarketDataPacket::single(MarketDataUpdate::book_update(
+            inst.clone(),
+            BookUpdate::new(ts, Side::Buy, 10.0, 5.0, 7.0),
+        ))
+    };
+    deliver(&mut health, &mut market_data, 2, t_gap, Some(delta(t_gap)));
+    assert!(market_data.feed_is_gapped(&inst));
+    assert_eq!(health.next_hold_expiry_ns(), None);
+
+    // Trade-only and empty envelopes after the gap must not satisfy the hold.
+    let t_trade = t_gap + SECOND;
+    let trade = MarketDataPacket::single(MarketDataUpdate::trade_update(
+        inst.as_str(),
+        TradeUpdate::new(t_trade, Side::Buy, 11.0, 1.0),
+    ));
+    deliver(&mut health, &mut market_data, 3, t_trade, Some(trade));
+    deliver(&mut health, &mut market_data, 4, t_trade + 1, None);
+    assert_eq!(health.next_hold_expiry_ns(), None);
+    assert!(
+        health
+            .release_expired_holds(&mut market_data, t_gap + 5 * SECOND)
+            .is_empty()
+    );
+    assert!(market_data.feed_is_gapped(&inst));
+
+    // A subsequent envelope's book delta satisfies the hold; next release clears it.
+    let t_fix = t_gap + 6 * SECOND;
+    deliver(&mut health, &mut market_data, 5, t_fix, Some(delta(t_fix)));
+    assert_eq!(health.next_hold_expiry_ns(), Some(t_gap + 2 * SECOND));
+    assert_eq!(
+        health.release_expired_holds(&mut market_data, t_fix).len(),
+        1
+    );
+    assert!(!market_data.feed_is_gapped(&inst));
+    assert!(market_data.feed_is_valid(&inst));
 }
 
 #[test]
@@ -391,11 +512,7 @@ fn out_of_order_guard_preserves_unseed_markers_and_deltas_and_checks_seeded_stat
     let mut market_data =
         MarketDataEngine::from_signal_configs(&[], [btc.clone()], &SignalRegistry::with_builtins())
             .unwrap();
-    let mut health = LiveFeedHealth::new(
-        FeedAgePolicy::default(),
-        &BTreeMap::new(),
-        10 * SECOND,
-    );
+    let mut health = LiveFeedHealth::new(FeedAgePolicy::default(), &BTreeMap::new(), 10 * SECOND);
     let base = 1_700_000_000 * SECOND;
 
     // Seed BTCUSDT at base.
@@ -406,7 +523,12 @@ fn out_of_order_guard_preserves_unseed_markers_and_deltas_and_checks_seeded_stat
     health.observe_envelope(&mut market_data, &seed, base);
     let PreparePacketOutcome::Processed {
         packet: Some(pkt), ..
-    } = health.prepare_packet(&mut market_data, seed.packet.unwrap(), Some(&seed.meta), base)
+    } = health.prepare_packet(
+        &mut market_data,
+        seed.packet.unwrap(),
+        Some(&seed.meta),
+        base,
+    )
     else {
         panic!("seed snapshot must be processed");
     };
@@ -419,7 +541,12 @@ fn out_of_order_guard_preserves_unseed_markers_and_deltas_and_checks_seeded_stat
     assert!(!market_data.feed_is_valid(&btc));
     let older_bbo = ParsedEnvelope {
         meta: make_meta("BINANCE.BTCUSDT", base - SECOND, 1, "sess-1"),
-        packet: Some(snapshot_packet("BINANCE.BTCUSDT", base - SECOND, 90.0, 91.0)),
+        packet: Some(snapshot_packet(
+            "BINANCE.BTCUSDT",
+            base - SECOND,
+            90.0,
+            91.0,
+        )),
     };
     health.observe_envelope(&mut market_data, &older_bbo, base + 10_000_000);
     assert!(matches!(
@@ -437,13 +564,7 @@ fn out_of_order_guard_preserves_unseed_markers_and_deltas_and_checks_seeded_stat
         meta: make_meta("BINANCE.BTCUSDT", base - 2 * SECOND, 2, "sess-1"),
         packet: Some(MarketDataPacket::single(MarketDataUpdate::book_update(
             "BINANCE.BTCUSDT",
-            monte_feed::BookUpdate::new(
-                base - 2 * SECOND,
-                monte_core::Side::Buy,
-                99.5,
-                0.0,
-                1.0,
-            ),
+            monte_feed::BookUpdate::new(base - 2 * SECOND, monte_core::Side::Buy, 99.5, 0.0, 1.0),
         ))),
     };
     health.observe_envelope(&mut market_data, &older_delta, base + 20_000_000);
@@ -454,7 +575,10 @@ fn out_of_order_guard_preserves_unseed_markers_and_deltas_and_checks_seeded_stat
             Some(&older_delta.meta),
             base + 20_000_000,
         ),
-        PreparePacketOutcome::Processed { packet: Some(_), .. }
+        PreparePacketOutcome::Processed {
+            packet: Some(_),
+            ..
+        }
     ));
 
     // Strictly older empty BookSnapshot unseed marker must NOT be dropped.
@@ -477,6 +601,9 @@ fn out_of_order_guard_preserves_unseed_markers_and_deltas_and_checks_seeded_stat
             Some(&empty_unseed.meta),
             base + 30_000_000,
         ),
-        PreparePacketOutcome::Processed { packet: Some(_), .. }
+        PreparePacketOutcome::Processed {
+            packet: Some(_),
+            ..
+        }
     ));
 }

@@ -475,9 +475,18 @@ fn feed_gap_staleness_silence_and_recovery_emit_validity_transitions_per_output(
     assert!(!sink.envelopes[2].valid);
     assert_eq!(sink.envelopes[2].value, None);
 
-    // 2. Gap hold expires at t_gap + 2s -> btc recovers and emits immediately!
+    // 2. Gap hold expires at t_gap + 2s: without a book update after the empty
+    //    gap envelope, btc stays invalid. Once a fresh snapshot arrives, the
+    //    hold releases and btc emits immediately!
     let t_release = t_gap + 2_000_000_000;
     clock.advance_to(t_release);
+    runner.on_timed_event(t_release, &mut sink);
+    assert_eq!(sink.envelopes.len(), 3);
+    runner.on_envelope(
+        snapshot_envelope("BINANCE.BTCUSDT", t_release, 4, 100.0, 102.0),
+        t_release,
+        &mut sink,
+    );
     runner.on_timed_event(t_release, &mut sink);
     assert_eq!(sink.envelopes.len(), 4);
     assert_eq!(sink.envelopes[3].name, "btc");
@@ -487,9 +496,9 @@ fn feed_gap_staleness_silence_and_recovery_emit_validity_transitions_per_output(
         Some(SignalOutputValue::Number(101.0))
     );
 
-    // 3. Silence timeout on BTC (limit 4s since last heard at t_gap):
-    //    at t_gap + 4.5s, timed event marks BTC stale and immediately emits valid=false!
-    let t_silent = t_gap + 4_500_000_000;
+    // 3. Silence timeout on BTC (limit 4s since last heard at t_release):
+    //    at t_release + 4.5s, timed event marks BTC stale and immediately emits valid=false!
+    let t_silent = t_release + 4_500_000_000;
     clock.advance_to(t_silent);
     runner.on_timed_event(t_silent, &mut sink);
     assert_eq!(sink.envelopes.len(), 5);
@@ -504,7 +513,7 @@ fn feed_gap_staleness_silence_and_recovery_emit_validity_transitions_per_output(
         snapshot_envelope(
             "BINANCE.BTCUSDT",
             t_still_stale - 6_000_000_000,
-            4,
+            5,
             103.0,
             105.0,
         ),
@@ -517,7 +526,7 @@ fn feed_gap_staleness_silence_and_recovery_emit_validity_transitions_per_output(
     let t_fresh = t_still_stale + 100_000_000;
     clock.advance_to(t_fresh);
     runner.on_envelope(
-        snapshot_envelope("BINANCE.BTCUSDT", t_fresh, 5, 104.0, 106.0),
+        snapshot_envelope("BINANCE.BTCUSDT", t_fresh, 6, 104.0, 106.0),
         t_fresh,
         &mut sink,
     );
@@ -2702,12 +2711,21 @@ fn rejected_emit_backoff_is_honored_across_intermediate_packets() {
     for step in 1..=5 {
         let ts = base_ns + step * 5_000_000; // +5ms..+25ms
         runner.on_envelope(
-            snapshot_envelope("BINANCE.BTCUSDT", ts, step, 100.0 + step as f64, 102.0 + step as f64),
+            snapshot_envelope(
+                "BINANCE.BTCUSDT",
+                ts,
+                step,
+                100.0 + step as f64,
+                102.0 + step as f64,
+            ),
             ts,
             &mut sink,
         );
     }
-    assert_eq!(sink.attempts, 1, "backoff must suppress retries before due time");
+    assert_eq!(
+        sink.attempts, 1,
+        "backoff must suppress retries before due time"
+    );
 
     // Once due (+50ms), retry fires and succeeds with latest state.
     sink.accept = true;
@@ -2716,7 +2734,10 @@ fn rejected_emit_backoff_is_honored_across_intermediate_packets() {
     assert_eq!(emitted, 1);
     assert_eq!(sink.attempts, 2);
     assert_eq!(sink.emitted.len(), 1);
-    assert_eq!(sink.emitted[0].value, Some(SignalOutputValue::Number(106.0)));
+    assert_eq!(
+        sink.emitted[0].value,
+        Some(SignalOutputValue::Number(106.0))
+    );
 }
 
 #[test]
@@ -2801,7 +2822,10 @@ fn raw_market_data_subscriptions_are_inferred_and_gate_dependents() {
     let instrument = InstrumentId::from("COINBASE.BTCUSD");
     assert_eq!(runner.feed_instruments(), std::slice::from_ref(&instrument));
     for id in ["AggressorTradeImpulse:q", "Accumulator:a"] {
-        let required = runner.market_data().signal_graph.required_instruments_for(&SignalId::from(id));
+        let required = runner
+            .market_data()
+            .signal_graph
+            .required_instruments_for(&SignalId::from(id));
         assert_eq!(required, [instrument.clone()].into_iter().collect());
     }
 }
@@ -2819,13 +2843,19 @@ fn throttled_impulses_keep_their_value_and_event_time_after_packet_cleanup() {
     }));
     let mut runner = SignalRunner::new(&config, &SignalRegistry::with_builtins()).unwrap();
     let mut sink = RecordingSink::default();
-    runner.on_envelope(snapshot_envelope("BINANCE.BTCUSDT", base, 0, 100.0, 102.0), base, &mut sink);
+    runner.on_envelope(
+        snapshot_envelope("BINANCE.BTCUSDT", base, 0, 100.0, 102.0),
+        base,
+        &mut sink,
+    );
     for seq in 1..=2 {
         let due = base + seq * 100_000_000;
         let ts = due - 50_000_000;
         clock.advance_to(ts);
         runner.on_envelope(
-            trade_envelope("BINANCE.BTCUSDT", ts, seq, Side::Buy, 101.5, 2.0), ts, &mut sink,
+            trade_envelope("BINANCE.BTCUSDT", ts, seq, Side::Buy, 101.5, 2.0),
+            ts,
+            &mut sink,
         );
         assert_eq!(sink.envelopes.len(), seq as usize);
         clock.advance_to(due);

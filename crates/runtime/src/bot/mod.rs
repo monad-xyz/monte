@@ -2216,6 +2216,16 @@ mod tests {
         );
         assert!(market_data.feed_is_gapped(&okx));
 
+        // Without a book update after the gap, expiry alone must not release it.
+        assert!(
+            sequences
+                .release_expired(&mut market_data, now + 5_000_000_000 + FEED_GAP_HOLD_NS)
+                .is_empty(),
+            "a quiet feed stays held until a book update arrives"
+        );
+        assert!(market_data.feed_is_gapped(&okx));
+
+        sequences.note_book_update(&okx, true);
         let released =
             sequences.release_expired(&mut market_data, now + 5_000_000_000 + FEED_GAP_HOLD_NS);
         assert_eq!(
