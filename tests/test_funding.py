@@ -101,32 +101,89 @@ class FundingTests(unittest.TestCase):
         self.assertNotIn("funding_quote", self.simulate())
 
     def test_universal_collector(self):
-        def host(name, **kwargs):
-            path = self.root / name / "production-services.json"
-            path.parent.mkdir()
-            path.write_text(json.dumps(dict(repo_path="/srv/monte", colo=name, **kwargs)))
-            return path
+        import os
+        import shlex
+        import subprocess
+        import sys
 
-        for name in ("tok", "fal"):
-            host(
-                name,
-                recorders=[
-                    dict(
-                        binary="binance_recorder",
-                        instruments=[dict(category="spot", symbol="ETHUSDT"), dict(category="perp", symbol="BTCUSDT")],
-                    ),
-                    dict(binary="hyperliquid_recorder", instruments=[dict(coin="@1"), dict(coin="BTC")]),
-                ],
-            )
-        config = DeploymentConfig.from_file(host("univ", funding_sync=True))
-        generate_deployment(config, self.root / "out")
-        timer = self.root / "out/systemd/monte-funding-sync.timer"
-        self.assertIn("*:05:00 UTC", timer.read_text())
-        markets = self.root / "out/etc/recorded-instruments/funding-sync.json"
-        self.assertEqual(
-            json.loads(markets.read_text())["instruments"],
-            [dict(venue="BINANCE", native="BTCUSDT"), dict(venue="HYPERLIQUID", native="BTC")],
+        # Use the actual generated commands with a local object store.
+        rclone = self.root / "rclone"
+        rclone.write_text(f"""#!{sys.executable}
+from pathlib import Path
+import sys, shutil
+command, path, *args = sys.argv[1:]
+path = Path(path)
+if command == "rcat":
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(sys.stdin.read())
+else:
+    assert command == "copy"
+    for file in path.glob("*.json"):
+        shutil.copy(file, args[0])
+""")
+        rclone.chmod(0o755)
+        settings = dict(
+            repo_path=str(REPO),
+            python_bin=sys.executable,
+            rclone_bin=str(rclone),
+            rclone_remote=str(self.root / "archive"),
         )
+        out = self.root / "collector"
+        generate_deployment(DeploymentConfig.from_dict(dict(settings, colo="univ", funding_sync=True)), out)
+        timer = out / "systemd/monte-funding-sync.timer"
+        self.assertIn("*:05:00 UTC", timer.read_text())
+        unit = (out / "systemd/monte-funding-sync.service").read_text()
+        self.assertLess(unit.index("ExecStartPre="), unit.index("ExecStart="))
+        refresh = shlex.split(unit.split("ExecStartPre=")[1].splitlines()[0])
+        markets = self.root / "funding-sync.json"
+        env = dict(os.environ, PYTHONPATH=str(REPO / "src"), MARKET_DATA_RECORDED_INSTRUMENTS=str(markets))
+
+        def sync():
+            subprocess.run(refresh, env=env, check=True)
+            return json.loads(markets.read_text())["instruments"]
+
+        def publish(colo, ids):
+            bundle = self.root / colo
+            folder = bundle / "etc/recorded-instruments"
+            if not folder.exists():
+                config = DeploymentConfig.from_dict(
+                    dict(
+                        settings,
+                        colo=colo,
+                        recorded_instruments_dir=str(folder),
+                        recorders=[
+                            dict(
+                                name="swaps",
+                                binary="okx_recorder",
+                                instruments=[dict(inst_id="BTC-USDT-SWAP")],
+                                extra_env={"OKX_CATEGORY": "perp"},
+                            )
+                        ],
+                    )
+                )
+                generate_deployment(config, bundle)
+            (folder / "swaps.json").write_text(json.dumps({"instruments": [dict(inst_id=i) for i in ids]}))
+            script = (bundle / "bin/monte-catalog-upload.sh").read_text()
+            line = next(line for line in script.splitlines() if "funding publish" in line)
+            subprocess.run(["bash", "-ec", line], check=True, env=dict(env, REMOTE=settings["rclone_remote"]))
+
+        btc = dict(venue="OKX", native="BTC-USDT-SWAP")
+        eth = dict(venue="OKX", native="ETH-USDT-SWAP")
+        publish("fal", [btc["native"]])
+        self.assertEqual(sync(), [btc])
+        publish("tok", [btc["native"]])
+        publish("fal", [btc["native"], eth["native"]])
+        self.assertEqual(sync(), [btc, eth])
+        publish("fal", ["BTC-USDT"])
+        self.assertEqual(sync(), [btc])
+        publish("tok", ["BTC-USDT"])
+        self.assertEqual(sync(), [])
+
+        saved = markets.read_bytes()
+        next((self.root / "archive").rglob("*.json")).write_text("invalid")
+        result = subprocess.run(refresh, env=env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(markets.read_bytes(), saved)
 
     def test_registered_perpetuals_match_prefetch(self):
         from monte.deployment.funding import registered_markets
@@ -164,11 +221,14 @@ class FundingTests(unittest.TestCase):
             ("gate", {"category": "spot", "symbol": "BTC_USDT"}),
         ]:
             recorders.append(dict(binary=f"{venue}_recorder", instruments=[spot]))
-        path = self.root / "host/production-services.json"
-        path.parent.mkdir()
-        path.write_text(json.dumps({"recorders": recorders}))
+        sources = []
+        for index, recorder in enumerate(recorders):
+            path = self.root / f"{index}.json"
+            path.write_text(json.dumps({"instruments": recorder["instruments"]}))
+            sources.append((recorder["binary"], path))
         self.assertEqual(
-            registered_markets(self.root), tuple(dict(venue=v, native=native) for v, (_, native, _) in examples.items())
+            json.loads(registered_markets(sources))["instruments"],
+            [dict(venue=v, native=native) for v, (_, native, _) in examples.items()],
         )
         ids = [f"{v}.{symbol}" for v, (_, _, symbol) in examples.items()]
         payload = dict(

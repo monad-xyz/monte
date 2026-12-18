@@ -323,7 +323,7 @@ def install_services_commands(
         ),
         *(
             [f"{become}systemctl enable --now monte-funding-sync.timer"]
-            if services_config.funding_markets is not None
+            if services_config.funding_sync
             else [
                 f"if test -f /etc/systemd/system/monte-funding-sync.timer; then "
                 f"{become}systemctl disable --now monte-funding-sync.timer; fi"

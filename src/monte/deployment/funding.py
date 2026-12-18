@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
 import json
+import os
+import shlex
+import socket
+import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 from monte.market_data.funding import FUNDING_VENUES
@@ -14,24 +20,33 @@ if TYPE_CHECKING:
     from .services import DeploymentConfig
 
 
-def registered_markets(hosts: Path) -> tuple[dict[str, str], ...]:
+REGISTRY = "univ/funding-registrations/v1"
+
+
+def _venue(binary: str) -> str:
+    name = binary.removesuffix("_recorder").upper()
+    return "AFPERPS" if name == "AFTERMATH_PERPS" else name
+
+
+def _contents(markets: set[tuple[str, str]]) -> str:
+    return recorded_instruments.file_contents(
+        tuple({"venue": venue, "native": native} for venue, native in sorted(markets))
+    )
+
+
+def registered_markets(sources: list[tuple[str, Path]]) -> str:
+    """Read only the installed files still assigned to recorder units."""
     markets = set()
-    files = sorted(hosts.glob("*/production-services.json"))
-    if not files:
-        raise ValueError(f"funding_sync found no host service configs under {hosts}")
-    for path in files:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        for recorder in data.get("recorders", []):
-            venue = recorder["binary"].removesuffix("_recorder").upper()
-            if venue == "AFTERMATH_PERPS":
-                venue = "AFPERPS"
-            if venue not in FUNDING_VENUES:
-                continue
-            for item in recorder["instruments"]:
-                native = _perp_native(venue, item)
-                if native is not None:
-                    markets.add((venue, native))
-    return tuple({"venue": venue, "native": native} for venue, native in sorted(markets))
+    for binary, path in sources:
+        venue = _venue(binary)
+        if venue not in FUNDING_VENUES:
+            continue
+        items = json.loads(path.read_text(encoding="utf-8"))["instruments"]
+        for item in recorded_instruments.parse_instruments(path.stem, binary, items):
+            native = _perp_native(venue, item)
+            if native is not None:
+                markets.add((venue, native))
+    return _contents(markets)
 
 
 def _perp_native(venue: str, item: dict) -> str | None:
@@ -60,15 +75,86 @@ def _perp_native(venue: str, item: dict) -> str | None:
     return item["symbol"] if item["category"] == category else None
 
 
+def publish_lines(config: DeploymentConfig) -> list[str]:
+    """Publish before the normal upload, even when the final perp was removed."""
+    if config.colo == "univ" and not config.recorders:
+        return []
+    command = [
+        config.python_bin,
+        "-m",
+        "monte.deployment.funding",
+        "publish",
+        "--rclone-bin",
+        config.rclone_bin,
+        "--publisher",
+        config.colo,
+    ]
+    for recorder in config.recorders:
+        if _venue(recorder.binary) in FUNDING_VENUES:
+            command.extend(
+                [
+                    "--source",
+                    recorder.binary,
+                    recorded_instruments.env_value(config.recorded_instruments_dir, recorder.name),
+                ]
+            )
+    return [
+        f'{shlex.join(command)} --remote "$REMOTE" || '
+        'echo "funding registration upload failed, retaining previous registrations" >&2'
+    ]
+
+
+def refresh(rclone: str, registry: str, output: Path) -> None:
+    """Replace the input only after downloading and validating all host lists."""
+    with TemporaryDirectory(dir=output.parent) as tmp:
+        subprocess.run([rclone, "copy", registry, tmp, "--max-depth", "1", "--include", "*.json"], check=True)
+        files = list(Path(tmp).glob("*.json"))
+        if not files:
+            raise ValueError(f"no recorder registrations under {registry}")
+        markets = set()
+        for path in files:
+            items = json.loads(path.read_text(encoding="utf-8"))["instruments"]
+            if not isinstance(items, list):
+                raise ValueError(f"invalid funding registrations in {path.name}")
+            for item in items:
+                venue, native = item["venue"], item["native"]
+                if venue not in FUNDING_VENUES or not isinstance(native, str) or not native:
+                    raise ValueError(f"invalid funding market in {path.name}")
+                markets.add((venue, native))
+        merged = Path(tmp) / "merged.tmp"
+        merged.write_text(_contents(markets), encoding="utf-8")
+        merged.replace(output)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("publish", "refresh"))
+    parser.add_argument("--remote", default=os.environ.get("MONTE_RCLONE_REMOTE"))
+    parser.add_argument("--rclone-bin", default="rclone")
+    parser.add_argument("--publisher")
+    parser.add_argument("--source", nargs=2, action="append", default=[])
+    args = parser.parse_args()
+    if not args.remote:
+        parser.error("set MONTE_RCLONE_REMOTE or --remote")
+    registry = f"{args.remote.rstrip('/')}/{REGISTRY}"
+    if args.action == "publish":
+        if not args.publisher:
+            parser.error("publish requires --publisher")
+        payload = registered_markets([(binary, Path(path)) for binary, path in args.source])
+        key = f"{args.publisher}-{socket.gethostname()}.json"
+        subprocess.run([args.rclone_bin, "rcat", f"{registry}/{key}"], input=payload, text=True, check=True, timeout=60)
+    else:
+        refresh(args.rclone_bin, registry, Path(os.environ["MARKET_DATA_RECORDED_INSTRUMENTS"]))
+
+
 def generate(config: DeploymentConfig, output: Path) -> list[Path]:
-    if config.funding_markets is None:
+    if not config.funding_sync:
         return []
     if config.colo != "univ":
         raise ValueError("funding_sync requires colo univ")
-    directory = output / recorded_instruments.BUNDLE_DIR
-    directory.mkdir(parents=True, exist_ok=True)
-    markets = directory / "funding-sync.json"
-    markets.write_text(recorded_instruments.file_contents(config.funding_markets), encoding="utf-8")
+    command = [config.python_bin, "-m", "monte.deployment.funding", "refresh", "--rclone-bin", config.rclone_bin]
+    if config.rclone_remote:
+        command.extend(["--remote", config.rclone_remote])
     service = output / "systemd/monte-funding-sync.service"
     timer = service.with_suffix(".timer")
     service.write_text(
@@ -83,8 +169,12 @@ User={config.user}
 Group={config.group}
 WorkingDirectory={config.repo_path}
 Environment=MARKET_DATA_ROOT={config.market_data_root}
-Environment=MARKET_DATA_RECORDED_INSTRUMENTS={config.recorded_instruments_dir}/{markets.name}
+EnvironmentFile={config.env_file}
+Environment=PYTHONPATH={config.repo_path}/src
+RuntimeDirectory=monte-funding-sync
+Environment=MARKET_DATA_RECORDED_INSTRUMENTS=/run/monte-funding-sync/funding-sync.json
 Environment=MARKET_DATA_SEGMENT_SPOOL={config.segment_spool_root}
+ExecStartPre={shlex.join(command)}
 ExecStart={config.repo_path}/target/release/funding_sync
 TimeoutStartSec=12h
 """,
@@ -103,4 +193,8 @@ WantedBy=timers.target
 """,
         encoding="utf-8",
     )
-    return [markets, service, timer]
+    return [service, timer]
+
+
+if __name__ == "__main__":
+    main()

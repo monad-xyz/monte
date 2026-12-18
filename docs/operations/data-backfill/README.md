@@ -231,13 +231,27 @@ and already included in `pnl`. Funding does not change positions or fill fees.
 Register `univ` in the control repo's `deploy/colos.csv` and set
 `"colo": "univ"` and `"funding_sync": true` in one designated host's
 `deploy/hosts/<host>/production-services.json`. Generate and deploy the host
-with the usual spool, segment index and upload settings. Bundle generation
-unions the native perpetual IDs in all sibling host recorder lists. Redeploy
-this host when those lists change. Deregistration stops collection and retains
-existing history.
+with the usual spool, segment index and upload settings. Deploy the updated
+catalog upload job once on each recorder host. All hosts must use the same
+archive remote. The recorder hosts need write access to their own
+`univ/funding-registrations/v1/<colo>-<hostname>.json` object. The collector
+needs list and read access there.
 
-`monte-funding-sync.timer` runs at five minutes past every UTC hour. Start
-`monte-funding-sync.service` manually to run the first sync immediately.
+At each catalog upload the host reads the installed instrument files for
+its configured units and publishes just venue and native ID pairs. A failed
+publication logs an error and retries at the next upload. When retiring or
+renaming a host, remove its old registration object after its last upload.
+
+`monte-funding-sync.timer` runs at five minutes past every UTC hour. Each run
+downloads and combines the host lists before starting the collector. A missing
+registry, failed download or invalid list fails that run. The next run retries.
+After a recorder publishes a new perpetual, the next sync backfills its
+available history without a collector deployment. Removing the last registration
+stops collection and retains archived history.
+
+For immediate collection, start `monte-catalog-upload.service` on the changed
+recorder host and then `monte-funding-sync.service` on the collector.
+
 If a backfill is already in object storage, seed this host with the existing
 closed segments before starting collection. This preserves their checksums.
 The first run pages through all available history. Subsequent runs catch up,
