@@ -967,21 +967,15 @@ impl MarketDataEngine {
             )) => {
                 self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
             }
-            MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::AftermathPerps(update)) => {
-                self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
-                self.apply_trade_update(instrument, update.trade_update, None, NO_EVIDENCE, out);
-            }
-            MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Kuru(update)) => {
-                self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
-                self.apply_trade_update(instrument, update.trade_update, None, NO_EVIDENCE, out);
-            }
-            MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Kuru2(update)) => {
-                self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
-                self.apply_trade_update(instrument, update.trade_update, None, NO_EVIDENCE, out);
-            }
-            MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Crystal(update)) => {
-                self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
-                self.apply_trade_update(instrument, update.trade_update, None, NO_EVIDENCE, out);
+            MarketDataUpdatePayload::TradeOrder(update) => {
+                let (order, trade) = match update {
+                    TradeOrderUpdate::AftermathPerps(u) => (u.order_book_update, u.trade_update),
+                    TradeOrderUpdate::Kuru(u) => (u.order_book_update, u.trade_update),
+                    TradeOrderUpdate::Kuru2(u) => (u.order_book_update, u.trade_update),
+                    TradeOrderUpdate::Crystal(u) => (u.order_book_update, u.trade_update),
+                };
+                self.apply_order_book_update_inner(instrument, order, evidence, true, out);
+                self.apply_trade_update(instrument, trade, None, NO_EVIDENCE, out);
             }
             MarketDataUpdatePayload::PublicTrade(trade) => {
                 self.apply_trade_update(
@@ -1459,6 +1453,17 @@ impl MarketDataEngine {
         evidence: [Option<CrossingEvidence>; 2],
         out: &mut CycleSink<'_>,
     ) {
+        self.apply_order_book_update_inner(instrument, update, evidence, false, out);
+    }
+
+    fn apply_order_book_update_inner(
+        &mut self,
+        instrument: FeedIndex,
+        update: OrderBookUpdate,
+        evidence: [Option<CrossingEvidence>; 2],
+        is_trade_order: bool,
+        out: &mut CycleSink<'_>,
+    ) {
         let book_update = update.book_update.clone();
         #[cfg(feature = "profiling")]
         let profiling_enabled = self.profile.enabled();
@@ -1490,7 +1495,8 @@ impl MarketDataEngine {
             let elapsed = feed_start.elapsed();
             self.profile.feed_apply.record(elapsed);
         }
-        let feed_update = FeedBookUpdate::new(self.feeds.at(instrument), book_update);
+        let mut feed_update = FeedBookUpdate::new(self.feeds.at(instrument), book_update);
+        feed_update.is_trade_order = is_trade_order;
         #[cfg(feature = "profiling")]
         let signal_graph_start = self.profile.enabled().then(Instant::now);
         match out {

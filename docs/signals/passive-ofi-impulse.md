@@ -28,32 +28,39 @@ level shifts, while `decay_bps` emphasizes levels near the touch and
 | `passive_only` | `bool` | `true` | When `true`, subtracts same-packet trade quantities from near-touch book decreases |
 | `decay_bps` | `float \| None` | `None` | Optional `> 0`; exponential distance decay `exp(-dist_bps / decay_bps)` from the inside level (band mode) |
 | `levels` | `int \| None` | `None` | Optional `>= 1`; restricts tracking to the top `levels` price levels on each side instead of `band_bps` |
-| `power` | `float` | `1.0` | `>= 0`; concave/event exponent applied to each level's unsigned delta (`0` counts events, `0.5` is square-root dampening, `1.0` is linear) |
+| `power` | `float` | `1.0` | `>= 0`; exponent applied to the magnitude of each transition (`0` counts events, `0.5` is square-root dampening, `1.0` is linear) |
 
 ## Behavior And Validity
 
-Snapshots the visible order book inside `band_bps` of the best bid/ask (or the
-top `levels` levels on each side when `levels` is set) at the start of each
-packet and compares it against the end-of-packet book:
+The signal compares the visible book before and after each update and adds
+the resulting contributions within the packet.
 
 - Bid quantity increases and ask quantity decreases contribute positively; bid
   quantity decreases and ask quantity increases contribute negatively.
-- When `passive_only` is `true`, quantities matched by trades in the same packet
-  are attributed to aggressive fills rather than passive cancellations.
+- With `passive_only=true`, match trades to decreases in base quantity at the
+  same resting side and price within a packet. A linked order update takes
+  priority. Otherwise match in arrival order. Unlinked trades and independent
+  cancellations at the same price can be ambiguous.
+- Either update may arrive first. A trade without a matching decrease publishes
+  a provisional deduction immediately. A later match revises the original
+  contribution using the observed queue reduction or level wipe, its original
+  weight and depth, and only the remaining passive quantity. For example, two
+  buys of 2 and 3 followed by a 5-unit ask wipe leave both cancel components at
+  zero. Other levels swept by a leading trade remain passive cancellations.
+- Apply `power` to each transition's signed residual after weighting and
+  normalization. The queue and reprice components sum to `cancel` for linear
+  output (`power=1`). Nonlinear compression need not preserve that identity.
 - `component` selects either the signed total (`"net"`), all passive additions
   (`"add"`), all passive cancellations (`"cancel"`), or the 4-way
   queue-vs.-reprice decomposition:
   - `"queue_add"` / `"queue_cancel"`: quantity changes at price levels that
-    already existed on that side at the start of the packet.
+    already existed on that side before the update.
   - `"reprice_add"` / `"reprice_cancel"`: quantity appearing at newly quoted
     price levels or disappearing from levels that were completely pulled.
 - `unit="notional"` weights each level's delta by its price (quote currency
   value, `price * Δqty`), `unit="base"` uses base quantity, and
-  `unit="normalized"` divides by the packet's starting visible depth inside the
-  scope.
-- `power` transforms each level's unsigned contribution as `x^power` before
-  applying sign (`power=0` yields a signed count of active levels; `power=0.5`
-  dampens large outlier order changes).
+  `unit="normalized"` divides a book contribution by the larger of the
+  pre-update and post-update weighted notional depths inside the scope.
 
 **Reset and validity:**
 

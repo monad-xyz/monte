@@ -80,6 +80,7 @@ proptest! {
                 feed: &feed,
                 timestamp: ts,
                 update: Some(book_update),
+                is_trade_order: false,
                 is_synthetic: false,
             };
             graph.on_book_update(&event);

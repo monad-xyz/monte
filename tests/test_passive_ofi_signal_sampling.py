@@ -144,6 +144,17 @@ class PassiveOFISignalSamplingTests(unittest.TestCase):
             )
             expected = FIXTURES / "kuru2_monusdc_passive_ofi_2026-10-19_144700_145700.csv"
             assert_matches_fixture(self, output.read_text(), expected, min_rows=26)
+            with output.open() as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(len(rows), 26)
+            for row in rows:
+                cancel, queue, reprice = (float(row[field.id]) for field in fields[2:5])
+                self.assertAlmostEqual(cancel, queue + reprice, places=8)
+            # At 14:48:30 the fill accounts for the entire reduction. Using
+            # post-fill depth to subtract it leaves a false normalized impulse.
+            pure_fill = next(row for row in rows if row["timestamp"] == "1792421310000000000")
+            for field in fields[2:]:
+                self.assertEqual(float(pure_fill[field.id]), 0.0)
 
     def test_passive_ofi_sampling(self) -> None:
         with TemporaryDirectory() as tmp:
