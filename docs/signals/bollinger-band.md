@@ -45,7 +45,8 @@ percent_b = (input - lower) / (upper - lower)
   - `upper` / `lower`: `middle ± num_std * sqrt(variance)`.
   - `percent_b`: `(input - lower) / (upper - lower)` for the last sampled input
     (`0` at `lower`, `1` at `upper`). Invalid while the band has zero width
-    (`upper == lower`).
+    (`upper == lower`), `upper - lower` overflows, or standard deviation is
+    within floating-point rounding noise (`<= |middle| * 1e-12`).
 - **Invalidation and restart:**
   - A clocked update where `input` or `length` is invalid invalidates the
     output and restarts from the next valid sample.

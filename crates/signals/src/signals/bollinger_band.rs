@@ -20,7 +20,8 @@
 //!   mean to the input and the variance to zero.
 //! - `upper` and `lower` are `middle ± num_std * sqrt(variance)`.
 //!   `percent_b` is `(input - lower) / (upper - lower)` for the last sampled
-//!   input, invalid while the band has zero width.
+//!   input, invalid while the band has zero width or standard deviation is
+//!   within floating-point rounding noise (`<= |middle| * 1e-12`).
 //! - A clocked update while `input` or `length` is invalid or non-finite
 //!   invalidates the output and drops the state, so the next valid sample
 //!   starts over, as `EMA` does.
@@ -151,9 +152,16 @@ impl Band {
             Some(previous) => {
                 let alpha = ema_alpha(length);
                 let diff = input - previous.mean;
+                // Keep variance at exact zero while every sample so far is identical
+                // so 1-ULP mean rounding does not invent a nonzero band width.
+                let variance = if previous.variance == 0.0 && input == previous.last_input {
+                    0.0
+                } else {
+                    (1.0 - alpha) * (previous.variance + alpha * diff * diff)
+                };
                 BandState {
                     mean: alpha * input + (1.0 - alpha) * previous.mean,
-                    variance: (1.0 - alpha) * (previous.variance + alpha * diff * diff),
+                    variance,
                     last_input: input,
                 }
             }
@@ -193,11 +201,18 @@ impl Band {
             BollingerBandOutput::Upper => state.mean + self.half_width?,
             BollingerBandOutput::Lower => state.mean - self.half_width?,
             BollingerBandOutput::PercentB => {
-                let half_width = self.half_width?;
-                if half_width <= 0.0 {
+                if self.std_dev <= state.mean.abs() * 1e-12 {
                     return None;
                 }
-                (state.last_input - (state.mean - half_width)) / (2.0 * half_width)
+                let half_width = self.half_width?;
+                let width = 2.0 * half_width;
+                if !width.is_finite()
+                    || half_width <= 0.0
+                    || state.mean + half_width <= state.mean - half_width
+                {
+                    return None;
+                }
+                (state.last_input - (state.mean - half_width)) / width
             }
         };
         Some(value).filter(|value| value.is_finite())
@@ -670,6 +685,133 @@ mod tests {
         assert!(
             matches!(&error, BuildError::InvalidField { field, .. } if field == "output"),
             "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn constant_price_keeps_percent_b_invalid_despite_ema_rounding() {
+        for num_std in [1.0, 2.0] {
+            let mut configs = vec![
+                signal_config(
+                    "Midpoint:a",
+                    "Midpoint",
+                    vec![("instrument", Value::String("EX.A".to_owned()))],
+                ),
+                signal_config(
+                    "TimeClock:clk",
+                    "TimeClock",
+                    vec![("interval_seconds", Value::from(1.0))],
+                ),
+                signal_config(
+                    "Constant:length",
+                    "Constant",
+                    vec![("value", Value::from(5.0))],
+                ),
+                signal_config(
+                    "Constant:num_std",
+                    "Constant",
+                    vec![("value", Value::from(num_std))],
+                ),
+            ];
+            configs.extend(
+                OUTPUTS
+                    .iter()
+                    .map(|output| band_config(output, "Midpoint:a", "TimeClock:clk")),
+            );
+            let mut runtime =
+                SignalGraph::from_configs(&configs, &SignalRegistry::with_builtins()).unwrap();
+            apply_book(&mut runtime, "EX.A", 195.5, 196.0);
+            let interval = 1_000_000_000_u64;
+            for k in 1..=5_u64 {
+                runtime.on_time_clock(k * interval, &[interval]);
+                runtime.on_before_end_of_packet();
+                runtime.on_time_clock_cleanup();
+                runtime.on_after_packet();
+            }
+            let upper = runtime
+                .signal_snapshot(&SignalId::from(band_id("upper")))
+                .unwrap()
+                .value
+                .as_f64()
+                .unwrap();
+            let lower = runtime
+                .signal_snapshot(&SignalId::from(band_id("lower")))
+                .unwrap()
+                .value
+                .as_f64()
+                .unwrap();
+            let percent_b = runtime
+                .signal_snapshot(&SignalId::from(band_id("percent_b")))
+                .unwrap();
+            assert_eq!(upper, lower, "num_std={num_std}: flat series has zero width");
+            assert!(
+                !percent_b.is_valid,
+                "num_std={num_std}: percent_b must stay invalid on constant price, got {:?}",
+                percent_b.value
+            );
+        }
+
+        // After an initial price move, a long constant run whose variance decays
+        // into floating-point noise must also invalidate percent_b.
+        let mut configs = vec![
+            signal_config(
+                "Midpoint:a",
+                "Midpoint",
+                vec![("instrument", Value::String("EX.A".to_owned()))],
+            ),
+            signal_config(
+                "TimeClock:clk",
+                "TimeClock",
+                vec![("interval_seconds", Value::from(1.0))],
+            ),
+            signal_config(
+                "Constant:length",
+                "Constant",
+                vec![("value", Value::from(5.0))],
+            ),
+            signal_config(
+                "Constant:num_std",
+                "Constant",
+                vec![("value", Value::from(1.0))],
+            ),
+        ];
+        configs.extend(
+            OUTPUTS
+                .iter()
+                .map(|output| band_config(output, "Midpoint:a", "TimeClock:clk")),
+        );
+        let mut runtime =
+            SignalGraph::from_configs(&configs, &SignalRegistry::with_builtins()).unwrap();
+        let interval = 1_000_000_000_u64;
+        apply_book(&mut runtime, "EX.A", 195.5, 196.0);
+        runtime.on_time_clock(interval, &[interval]);
+        runtime.on_before_end_of_packet();
+        runtime.on_time_clock_cleanup();
+        runtime.on_after_packet();
+        apply_book(&mut runtime, "EX.A", 196.5, 197.0);
+        runtime.on_time_clock(2 * interval, &[interval]);
+        runtime.on_before_end_of_packet();
+        runtime.on_time_clock_cleanup();
+        runtime.on_after_packet();
+        apply_book(&mut runtime, "EX.A", 195.5, 196.0);
+        for k in 3..=400_u64 {
+            runtime.on_time_clock(k * interval, &[interval]);
+            runtime.on_before_end_of_packet();
+            runtime.on_time_clock_cleanup();
+            runtime.on_after_packet();
+        }
+        assert!(
+            !runtime.is_valid(&SignalId::from(band_id("percent_b"))),
+            "percent_b must be invalid once variance decays to floating-point noise"
+        );
+
+        // Overflowing 2.0 * half_width to +inf must invalidate percent_b rather than emitting 0.0.
+        let mut overflow_runtime = midpoint_runtime(1.0, 3.0, 1e308);
+        apply_book(&mut overflow_runtime, "EX.A", -1.0, 1.0);
+        apply_book(&mut overflow_runtime, "EX.A", 1.0, 3.0);
+        assert!(
+            !overflow_runtime.is_valid(&SignalId::from(band_id("percent_b"))),
+            "percent_b must be invalid when 2.0 * half_width overflows to infinity"
         );
     }
 
