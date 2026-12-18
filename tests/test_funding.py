@@ -128,6 +128,74 @@ class FundingTests(unittest.TestCase):
             [dict(venue="BINANCE", native="BTCUSDT"), dict(venue="HYPERLIQUID", native="BTC")],
         )
 
+    def test_registered_perpetuals_match_prefetch(self):
+        from monte.deployment.funding import registered_markets
+        from monte.market_data.funding import FUNDING_VENUES, funding_instruments
+
+        examples = {
+            "AFPERPS": ({"clearing_house_id": "0x" + "a" * 64}, "0x" + "a" * 64, "BTCUSDCP"),
+            "ATLAS": ({"market_id": 4294967297}, "4294967297", "BTCUSDTP"),
+            "BASED": ({"category": "perp", "symbol": "BTCUSDT"}, "BTCUSDT", "BTCUSDTP"),
+            "BITGET": ({"category": "perp", "symbol": "BTCUSDT"}, "BTCUSDT", "BTCUSDTP"),
+            "CDC": ({"instrument_name": "BTCUSD-PERP"}, "BTCUSD-PERP", "BTCUSDP"),
+            "EXTENDED": ({"market": "BTC-USD"}, "BTC-USD", "BTCUSDCP"),
+            "GATE": ({"category": "perp", "symbol": "BTC_USDT"}, "BTC_USDT", "BTCUSDTP"),
+            "KALSHI": ({"category": "perp", "ticker": "KXBTCPERP"}, "KXBTCPERP", "PERP.BTCUSDP"),
+            "KUCOIN": ({"category": "perp", "symbol": "XBTUSDTM"}, "XBTUSDTM", "BTCUSDTP"),
+            "LIGHTER": ({"market_index": 4097}, "4097", "PRLUSDCP"),
+            "OKX": ({"inst_id": "BTC-USDT-SWAP"}, "BTC-USDT-SWAP", "BTCUSDTP"),
+            "QFEX": ({"symbol": "AAPL-USD"}, "AAPL-USD", "AAPLUSDP"),
+            "TRAVIX": ({"symbol": "BTC-USDC"}, "BTC-USDC", "BTCUSDCP"),
+        }
+        self.assertEqual(set(examples) | {"BINANCE", "BYBIT", "HYPERLIQUID"}, FUNDING_VENUES)
+        recorders = [
+            dict(
+                binary="aftermath_perps_recorder" if venue == "AFPERPS" else f"{venue.lower()}_recorder",
+                instruments=[item],
+            )
+            for venue, (item, _, _) in examples.items()
+        ]
+        for venue, spot in [
+            ("atlas", {"market_id": 1}),
+            ("okx", {"inst_id": "BTC-USDT"}),
+            ("kalshi", {"category": "event", "ticker": "KXTESTP"}),
+            ("cdc", {"instrument_name": "BTC_USD"}),
+            ("extended", {"market": "BTCSPOT-USD"}),
+            ("gate", {"category": "spot", "symbol": "BTC_USDT"}),
+        ]:
+            recorders.append(dict(binary=f"{venue}_recorder", instruments=[spot]))
+        path = self.root / "host/production-services.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps({"recorders": recorders}))
+        self.assertEqual(
+            registered_markets(self.root), tuple(dict(venue=v, native=native) for v, (_, native, _) in examples.items())
+        )
+        ids = [f"{v}.{symbol}" for v, (_, _, symbol) in examples.items()]
+        payload = dict(
+            include_funding=True,
+            simulators=[dict(instrument=name) for name in ids + ["KALSHI.KXTESTP", "LIGHTER.ETHUSDC", "OKX.BTCUSDT"]],
+        )
+        self.assertEqual(funding_instruments(payload), ids)
+
+    def test_new_funding_streams_are_cataloged(self):
+        from monte.market_data.catalog import segment_from_path
+
+        day = self.start // DAY * DAY
+        for prefix, native, instrument in [
+            ("atlas/perp", "4294967297", "ATLAS.BTCUSDTP"),
+            ("lighter/perp", "1", "LIGHTER.BTCUSDCP"),
+            ("okx/swap", "BTC-USDT-SWAP", "OKX.BTCUSDTP"),
+            ("qfex", "AAPL-USD", "QFEX.AAPLUSDP"),
+            ("kalshi/perp", "KXBTCPERP", "KALSHI.PERP.BTCUSDP"),
+            ("travix", "BTC-USDC", "TRAVIX.BTCUSDCP"),
+        ]:
+            path = self.root / f"{prefix}/funding/{native}/2026/10/22/{day}_{day + DAY}.avro"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(_avro_header({"market_definition": json.dumps({"instrument": instrument}).encode()}))
+            segment = segment_from_path(self.root, path, closed_only=True)
+            self.assertEqual(segment.partition.instrument_id, instrument)
+            self.assertEqual(segment.source_stream, "funding")
+
     def test_local_prefetch_only_on_missing_coverage(self):
         from unittest.mock import patch
 

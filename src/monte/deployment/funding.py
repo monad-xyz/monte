@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from monte.market_data.funding import FUNDING_VENUES
+
 from . import recorded_instruments
 
 if TYPE_CHECKING:
@@ -20,17 +22,42 @@ def registered_markets(hosts: Path) -> tuple[dict[str, str], ...]:
     for path in files:
         data = json.loads(path.read_text(encoding="utf-8"))
         for recorder in data.get("recorders", []):
-            binary = recorder["binary"]
-            if binary not in {"hyperliquid_recorder", "binance_recorder", "bybit_recorder"}:
+            venue = recorder["binary"].removesuffix("_recorder").upper()
+            if venue == "AFTERMATH_PERPS":
+                venue = "AFPERPS"
+            if venue not in FUNDING_VENUES:
                 continue
             for item in recorder["instruments"]:
-                if binary == "hyperliquid_recorder":
-                    coin = item["coin"]
-                    if not coin.startswith(("@", "#")) and "/" not in coin:
-                        markets.add(("HYPERLIQUID", coin))
-                elif item["category"] == ("perp" if binary == "binance_recorder" else "linear"):
-                    markets.add((binary.removesuffix("_recorder").upper(), item["symbol"]))
+                native = _perp_native(venue, item)
+                if native is not None:
+                    markets.add((venue, native))
     return tuple({"venue": venue, "native": native} for venue, native in sorted(markets))
+
+
+def _perp_native(venue: str, item: dict) -> str | None:
+    if venue == "AFPERPS":
+        return item["clearing_house_id"].lower()
+    if venue == "HYPERLIQUID":
+        coin = item["coin"]
+        return coin if not coin.startswith(("@", "#")) and "/" not in coin else None
+    if venue == "LIGHTER":
+        # Perpetual and spot IDs overlap in range. The collector resolves
+        # the type from orderBooks before requesting funding history.
+        return str(item["market_index"])
+    if venue == "ATLAS":
+        return str(item["market_id"]) if item["market_id"] >= 1 << 32 else None
+    if venue == "OKX":
+        return item["inst_id"] if item["inst_id"].endswith("-SWAP") else None
+    if venue == "CDC":
+        return item["instrument_name"] if item["instrument_name"].endswith("-PERP") else None
+    if venue == "EXTENDED":
+        return item["market"] if not item["market"].endswith("SPOT-USD") else None
+    if venue in {"QFEX", "TRAVIX"}:
+        return item["symbol"]
+    if venue == "KALSHI":
+        return item["ticker"] if item["category"] == "perp" else None
+    category = "linear" if venue == "BYBIT" else "perp"
+    return item["symbol"] if item["category"] == category else None
 
 
 def generate(config: DeploymentConfig, output: Path) -> list[Path]:

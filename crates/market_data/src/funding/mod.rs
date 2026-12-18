@@ -41,6 +41,19 @@ fn stream(venue: &str) -> Option<&'static str> {
         "BINANCE" => Some("binance/usdm/funding"),
         "BYBIT" => Some("bybit/linear/funding"),
         "HYPERLIQUID" => Some("hyperliquid/funding"),
+        "AFPERPS" => Some("afperps/funding"),
+        "ATLAS" => Some("atlas/perp/funding"),
+        "BASED" => Some("based/perp/funding"),
+        "BITGET" => Some("bitget/perp/funding"),
+        "CDC" => Some("cdc/funding"),
+        "EXTENDED" => Some("extended/perp/funding"),
+        "GATE" => Some("gate/perp/funding"),
+        "KALSHI" => Some("kalshi/perp/funding"),
+        "KUCOIN" => Some("kucoin/perp/funding"),
+        "LIGHTER" => Some("lighter/perp/funding"),
+        "OKX" => Some("okx/swap/funding"),
+        "QFEX" => Some("qfex/funding"),
+        "TRAVIX" => Some("travix/funding"),
         _ => None,
     }
 }
@@ -121,9 +134,18 @@ pub fn load<'a>(
             continue;
         };
         let stream_root = root.join(prefix);
+        let selector = match venue {
+            "AFPERPS" | "LIGHTER" | "ATLAS" | "KUCOIN" | "KALSHI" => {
+                format!("--venue {venue} --native <recorder-native-id>")
+            }
+            "HYPERLIQUID" if name.matches('.').count() > 1 => {
+                format!("--venue {venue} --native <coin>")
+            }
+            _ => format!("--instrument {name}"),
+        };
         let hint = || {
             format!(
-                "missing or invalid funding coverage for {name} [{start},{end}) under {}. Run MARKET_DATA_ROOT={} MARKET_DATA_SEGMENT_SPOOL=none target/release/funding_sync --instrument {name} --start-ns {start} --end-ns {end}",
+                "missing or invalid funding coverage for {name} [{start},{end}) under {}. Run MARKET_DATA_ROOT={} MARKET_DATA_SEGMENT_SPOOL=none target/release/funding_sync {selector} --start-ns {start} --end-ns {end}",
                 stream_root.display(),
                 root.display()
             )

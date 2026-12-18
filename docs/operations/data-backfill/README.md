@@ -206,8 +206,7 @@ PYTHONPATH=src python3 scripts/market_data/backfill.py run \
 ## Perpetual Funding
 
 Set `include_funding=True` on `StrategySimulation` or `StrategySimulationBatch`
-to replay settled funding for Binance USD-M, Bybit linear and Hyperliquid
-perpetuals. Only simulated instruments on those venues participate. Reference
+to replay historical funding for simulated perpetuals on the venues below. Reference
 feeds, spot markets and other venues incur no funding. Leave it off to reproduce
 runs made before the archive was available.
 
@@ -247,9 +246,34 @@ markets are retried on the next run. The collector reads public settlement
 history, preserving the reported timestamp and rate. Download time plays
 no part in replay.
 
-Under `/data/market_data/univ`, the market directories are
-`binance/usdm/funding/<symbol>`, `bybit/linear/funding/<symbol>` and
-`hyperliquid/funding/<coin>`. Sparse settlements use one daily Avro segment
+Each market directory under `/data/market_data/univ` uses the following
+path and native ID. Numeric IDs come from the recorder configuration.
+
+| Venue | Directory | Rate used |
+| --- | --- | --- |
+| Aftermath | `afperps/funding/<clearing_house_id>` | Per-period change in the cumulative funding index, in USD per base unit. The price multiplier is one. Different long and short rates fail collection. |
+| Atlas | `atlas/perp/funding/<market_id>` | Completed session basis points divided by 10,000 |
+| Based | `based/perp/funding/<symbol>` | Settled rate |
+| Binance USD-M | `binance/usdm/funding/<symbol>` | Settled rate |
+| Bitget | `bitget/perp/funding/<symbol>` | USDT futures history |
+| Bybit linear | `bybit/linear/funding/<symbol>` | Linear funding history |
+| Crypto.com | `cdc/funding/<instrument_name>` | Hourly `funding_hist` valuation |
+| Extended | `extended/perp/funding/<market>` | Settled rate |
+| Gate | `gate/perp/funding/<symbol>` | USDT futures history |
+| Hyperliquid | `hyperliquid/funding/<coin>` | Per-coin history including builder-deployed perpetuals |
+| Kalshi | `kalshi/perp/funding/<ticker>` | Margin funding history, with the replay mark because the reported price is per contract |
+| KuCoin | `kucoin/perp/funding/<symbol>` | Linear contract history |
+| Lighter | `lighter/perp/funding/<market_index>` | Hourly percentage divided by 100, positive when longs pay. A positive per-unit payment divided by the unsigned rate supplies the reference price. When the payment rounds to zero, use the replay mark. |
+| OKX | `okx/swap/funding/<inst_id>` | Realized swap rate |
+| QFEX | `qfex/funding/<symbol>` | Hourly historical buckets, subject to the coverage limitation below |
+| Travix | `travix/funding/<symbol>` | Hourly settlement rate and oracle price |
+
+HelloTrade exposes wallet payments and is outside this collector. Aftermath
+uses the public market funding history in `univ`. Its separate on-chain
+recorder stream contains cumulative indices and account settlements and
+cannot be substituted for these files.
+
+Sparse settlements use one daily Avro segment
 per instrument at `YYYY/MM/DD/<start_ns>_<end_ns>.avro`. The current day's
 `<start_ns>.avro` is replaced atomically and readable locally through the last
 query. Closed days enter the segment spool and become available remotely
@@ -258,7 +282,9 @@ after upload and manifest export.
 To backfill an individual instrument, including an unregistered one, run
 the following from the checkout with the release binary built. Use
 `--venue HYPERLIQUID --native xyz:ANT` in place of `--instrument` for a
-builder-dex coin. The range expands to whole UTC days, capped at query time.
+builder-dex coin. The same `--venue` and `--native` form works for every row
+in the table, for example `--venue LIGHTER --native 1` or
+`--venue OKX --native BTC-USDT-SWAP`. The range expands to whole UTC days, capped at query time.
 
 ```bash
 MARKET_DATA_ROOT=/data/market_data/univ \
@@ -270,6 +296,16 @@ target/release/funding_sync --instrument BINANCE.BTCUSDTP \
 For a private local archive, set `MARKET_DATA_SEGMENT_SPOOL=none`.
 
 ### Coverage
+
+Several APIs return only a rolling history. The collector keeps archived
+days after the exchange stops serving them. When a rolling history starts
+partway through a UTC day, the initial day may be withheld.
+
+[QFEX history](https://docs.qfex.com/api-reference/rest/2026-10-29/market-data/funding-historic)
+can carry a previous rate forward through missing hours. The collector
+withholds a day if a nonzero hourly rate repeats from the preceding hour.
+This can reject legitimate repeated rates. A run of zero rates has no
+cash flow. The archive cannot distinguish all missing observations.
 
 The collector checks observed settlement intervals, allowing changes between
 one, two, four and eight hours. It withholds days with unexpected gaps,

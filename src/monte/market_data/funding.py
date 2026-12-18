@@ -4,6 +4,28 @@ from pathlib import Path
 from typing import Any
 
 
+FUNDING_VENUES = frozenset(
+    {
+        "AFPERPS",
+        "BINANCE",
+        "BYBIT",
+        "HYPERLIQUID",
+        "ATLAS",
+        "BASED",
+        "BITGET",
+        "CDC",
+        "EXTENDED",
+        "GATE",
+        "KALSHI",
+        "KUCOIN",
+        "LIGHTER",
+        "OKX",
+        "QFEX",
+        "TRAVIX",
+    }
+)
+
+
 def funding_instruments(payload: dict[str, Any]) -> list[str]:
     if not payload.get("include_funding"):
         return []
@@ -12,7 +34,8 @@ def funding_instruments(payload: dict[str, Any]) -> list[str]:
     return sorted(
         name
         for name in ids
-        if name.startswith(("BINANCE.", "BYBIT.", "HYPERLIQUID."))
+        if name.partition(".")[0] in FUNDING_VENUES
+        and (not name.startswith("KALSHI.") or name.startswith("KALSHI.PERP."))
         and name.endswith("P")
         and not name.endswith("GBP")
         and not name.startswith("HYPERLIQUID.OUTCOME.")

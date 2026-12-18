@@ -2,7 +2,11 @@ use super::*;
 use crate::avro_files::{require_segment_spool, write_segment_spool_event};
 use anyhow::{anyhow, bail};
 use apache_avro::{Schema, Writer};
-use monte_venues::{binance, bybit, hyperliquid};
+use monte_venues::{
+    aftermath_perps::definition as af, atlas, based, binance, bitget, bybit, cdc, extended, gate,
+    hyperliquid, kalshi, kucoin, lighter, okx, qfex, travix,
+};
+mod history;
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, env, fs, time::Duration};
@@ -15,19 +19,35 @@ struct Market {
     native: String,
 }
 
+fn one_definition<T: Serialize>(response: Result<Vec<T>, String>) -> Result<Value> {
+    let [definition]: [T; 1] = response
+        .map_err(anyhow::Error::msg)?
+        .try_into()
+        .map_err(|_| anyhow!("expected exactly one funding market definition"))?;
+    Ok(serde_json::to_value(definition)?)
+}
+
 impl Market {
     fn explicit(id: &str) -> Result<Self> {
         let (venue, symbol) = id.split_once('.').context("expected VENUE.SYMBOL")?;
         ensure!(is_perp_instrument(id), "expected a perpetual instrument");
-        let native = match venue {
-            "BINANCE" | "BYBIT" => symbol.strip_suffix('P'),
-            "HYPERLIQUID" if !symbol.contains('.') => symbol.strip_suffix("USDCP"),
-            _ => None,
-        }
-        .context("use --venue and --native for this market")?;
+        let suffix = match venue {
+            "BINANCE" | "BYBIT" | "BASED" | "BITGET" => ("P", ""),
+            "HYPERLIQUID" if !symbol.contains('.') => ("USDCP", ""),
+            "OKX" => ("USDTP", "-USDT-SWAP"),
+            "GATE" => ("USDTP", "_USDT"),
+            "QFEX" => ("USDP", "-USD"),
+            "EXTENDED" => ("USDCP", "-USD"),
+            "CDC" => ("USDP", "USD-PERP"),
+            "TRAVIX" => ("USDCP", "-USDC"),
+            _ => bail!("use --venue and --native for this market"),
+        };
+        let base = symbol
+            .strip_suffix(suffix.0)
+            .context("use --venue and --native for this market")?;
         Ok(Self {
             venue: venue.into(),
-            native: native.into(),
+            native: format!("{base}{}", suffix.1),
         })
     }
 
@@ -38,7 +58,7 @@ impl Market {
             "invalid native ID"
         );
         match self.venue.as_str() {
-            "BINANCE" => Ok(serde_json::to_value(
+            "BINANCE" => one_definition(
                 binance::fetch_definitions(
                     http,
                     binance::DEFAULT_SPOT_REST_URL,
@@ -48,11 +68,9 @@ impl Market {
                         symbol,
                     }],
                 )
-                .await
-                .map_err(anyhow::Error::msg)?
-                .remove(0),
-            )?),
-            "BYBIT" => Ok(serde_json::to_value(
+                .await,
+            ),
+            "BYBIT" => one_definition(
                 bybit::fetch_definitions(
                     http,
                     bybit::DEFAULT_REST_URL,
@@ -61,27 +79,122 @@ impl Market {
                         symbol,
                     }],
                 )
-                .await
-                .map_err(anyhow::Error::msg)?
-                .remove(0),
-            )?),
+                .await,
+            ),
             "HYPERLIQUID" => {
                 ensure!(
                     !hyperliquid::is_spot_coin(&symbol) && !hyperliquid::is_outcome_coin(&symbol),
                     "expected a perp coin"
                 );
-                Ok(serde_json::to_value(
+                one_definition(
                     hyperliquid::fetch_definitions(http, hyperliquid::DEFAULT_INFO_URL, &[symbol])
-                        .await
-                        .map_err(anyhow::Error::msg)?
-                        .remove(0),
-                )?)
+                        .await,
+                )
             }
+            "AFPERPS" => Ok(serde_json::to_value(
+                crate::aftermath_perps::fetch_market_definition(
+                    &env::var("SUI_GRAPHQL_URL").unwrap_or_else(|_| {
+                        monte_venues::sui::chain::objects::MAINNET_GRAPHQL.into()
+                    }),
+                    af::DEFAULT_API_URL,
+                    &symbol,
+                )
+                .await?,
+            )?),
+            "ATLAS" => one_definition(
+                atlas::fetch_definitions(http, atlas::DEFAULT_API_URL, &[symbol.parse()?]).await,
+            ),
+            "LIGHTER" => one_definition(
+                lighter::fetch_definitions(http, lighter::DEFAULT_REST_URL, &[symbol.parse()?])
+                    .await,
+            ),
+            "OKX" => one_definition(
+                okx::fetch_definitions(
+                    http,
+                    okx::DEFAULT_REST_URL,
+                    &[okx::MarketId { inst_id: symbol }],
+                )
+                .await,
+            ),
+            "CDC" => one_definition(
+                cdc::fetch_definitions(
+                    http,
+                    cdc::DEFAULT_REST_URL,
+                    &[cdc::MarketId {
+                        instrument_name: symbol,
+                    }],
+                )
+                .await,
+            ),
+            "EXTENDED" => one_definition(
+                extended::fetch_definitions(extended::DEFAULT_REST_URL, &[symbol]).await,
+            ),
+            "GATE" => one_definition(
+                gate::fetch_definitions(
+                    http,
+                    gate::DEFAULT_REST_URL,
+                    &[gate::MarketId {
+                        category: gate::Category::Perp,
+                        symbol,
+                    }],
+                )
+                .await,
+            ),
+            "BITGET" => one_definition(
+                bitget::fetch_definitions(
+                    http,
+                    bitget::DEFAULT_REST_URL,
+                    &[bitget::MarketId {
+                        category: bitget::Category::Perp,
+                        symbol,
+                    }],
+                )
+                .await,
+            ),
+            "KUCOIN" => one_definition(
+                kucoin::fetch_definitions(
+                    http,
+                    kucoin::DEFAULT_REST_URL,
+                    &[kucoin::MarketId {
+                        category: kucoin::Category::Perp,
+                        symbol,
+                    }],
+                )
+                .await,
+            ),
+            "BASED" => one_definition(
+                based::fetch_definitions(
+                    http,
+                    based::DEFAULT_MAINNET_REST_URL,
+                    based::DEFAULT_MAINNET_REST_URL,
+                    &[based::MarketId {
+                        category: based::Category::Perp,
+                        symbol,
+                    }],
+                )
+                .await,
+            ),
+            "TRAVIX" => one_definition(
+                travix::fetch_definitions(http, travix::DEFAULT_REST_URL, &[symbol]).await,
+            ),
+            "QFEX" => Ok(serde_json::to_value(
+                qfex::resolve_market(http, qfex::DEFAULT_REST_URL, &symbol)
+                    .await
+                    .map_err(anyhow::Error::msg)?,
+            )?),
+            "KALSHI" => Ok(serde_json::to_value(
+                kalshi::KalshiRestClient::new(kalshi::DEFAULT_REST_URL, None)
+                    .map_err(anyhow::Error::msg)?
+                    .fetch_market(kalshi::KalshiCategory::Perp, &symbol)
+                    .await
+                    .map_err(anyhow::Error::msg)?
+                    .definition,
+            )?),
             _ => bail!("unsupported funding venue"),
         }
     }
 
-    fn parse(&self, data: &Value) -> Result<Vec<Settlement>> {
+    fn parse_bounded(&self, data: &Value) -> Result<Vec<Settlement>> {
         let (list, key) = match self.venue.as_str() {
             "BYBIT" => {
                 ensure!(
@@ -91,7 +204,7 @@ impl Market {
                 );
                 (&data["result"]["list"], "fundingRateTimestamp")
             }
-            "BINANCE" => (data, "fundingTime"),
+            "BINANCE" | "BASED" => (data, "fundingTime"),
             _ => (data, "time"),
         };
         let mut rows = Vec::new();
@@ -123,7 +236,7 @@ impl Market {
         Ok(rows)
     }
 
-    async fn history(&self, http: &Client, from: u64, to: u64) -> Result<Vec<Settlement>> {
+    async fn bounded_history(&self, http: &Client, from: u64, to: u64) -> Result<Vec<Settlement>> {
         let mut start = from / MS;
         // Binance reused PUMPUSDT. Earlier rows belong to PumpBTC. The
         // current contract opened 2025-07-10 at 07:30 UTC (exchangeInfo).
@@ -145,11 +258,15 @@ impl Market {
             };
             tokio::time::sleep(Duration::from_millis(pause_ms)).await;
             let request = match self.venue.as_str() {
-                "BINANCE" | "BYBIT" => {
-                    let request = if self.venue == "BINANCE" {
+                "BINANCE" | "BASED" | "BYBIT" => {
+                    let request = if self.venue != "BYBIT" {
                         http.get(format!(
                             "{}/fapi/v1/fundingRate",
-                            binance::DEFAULT_USDM_REST_URL
+                            if self.venue == "BASED" {
+                                based::DEFAULT_MAINNET_REST_URL
+                            } else {
+                                binance::DEFAULT_USDM_REST_URL
+                            }
                         ))
                         .query(&[("limit", 1000)])
                     } else {
@@ -163,24 +280,24 @@ impl Market {
                         .query(&[("symbol", &self.native)])
                         .query(&[("startTime", start), ("endTime", end)])
                 }
+                "AFPERPS" => http
+                    .post(format!(
+                        "{}/api/perpetuals/market/funding-history",
+                        af::DEFAULT_API_URL
+                    ))
+                    .json(&json!({
+                        "marketId":self.native,"fromTimestamp":start,"toTimestamp":end,"limit":256
+                    })),
                 _ => http.post(hyperliquid::DEFAULT_INFO_URL).json(&json!({
                     "type":"fundingHistory","coin":self.native,"startTime":start,"endTime":end
                 })),
             };
-            let mut retries = 0;
-            let response = loop {
-                let response = request
-                    .try_clone()
-                    .context("unrepeatable funding request")?
-                    .send()
-                    .await?;
-                if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS || retries == 3 {
-                    break response.error_for_status()?.json::<Value>().await?;
-                }
-                retries += 1;
-                tokio::time::sleep(Duration::from_secs(60)).await;
+            let response = history::fetch(request).await?;
+            let mut page = if self.venue == "AFPERPS" {
+                self.decode(&response)?
+            } else {
+                self.parse_bounded(&response)?
             };
-            let mut page = self.parse(&response)?;
             if page.is_empty() {
                 break;
             }
@@ -250,6 +367,18 @@ fn uncovered_days(rows: &[Settlement], start: u64, end: u64) -> Result<BTreeSet<
     Ok(gaps)
 }
 
+// QFEX emits hourly buckets with the preceding observation carried
+// forward, including across outages. An unchanged nonzero rate could
+// charge a position repeatedly. Withhold the ambiguous day even though
+// the rate could also have rounded to the same value twice.
+fn withhold_forward_fills(rows: &[Settlement], gaps: &mut BTreeSet<u64>) {
+    for pair in rows.windows(2) {
+        if pair[0].funding_rate != 0. && pair[0].funding_rate == pair[1].funding_rate {
+            gaps.insert(pair[1].timestamp_ns / DAY * DAY);
+        }
+    }
+}
+
 fn publish(
     dir: &Path,
     definition: &Value,
@@ -311,9 +440,18 @@ struct Job {
 impl Job {
     async fn sync(&self, market: &Market) -> Result<()> {
         let definition = market.definition(&self.http).await?;
+        // Lighter recorder entries contain only a numeric ID. Both spot
+        // and perpetual IDs can be above 2048, so use the resolved kind.
+        if self.range.is_none() && market.venue == "LIGHTER" && definition["kind"] == "spot" {
+            return Ok(());
+        }
         let instrument = definition["instrument"]
             .as_str()
             .context("missing instrument")?;
+        ensure!(
+            is_perp_instrument(instrument),
+            "expected perpetual, got {instrument}"
+        );
         let dir = self
             .root
             .join(stream(&market.venue).unwrap())
@@ -363,7 +501,19 @@ impl Job {
             to = if day == 0 { stop } else { to.min(stop) };
             let from = day.saturating_sub(DAY).max(MS);
             let until = (to + DAY).min(self.now);
-            let rows = market.history(&self.http, from, until).await?;
+            let rows = market.history(&self.http, &definition, from, until).await?;
+            // An expired retention window must not block later days forever.
+            if day != 0
+                && self.range.is_none()
+                && rows.first().is_none_or(|r| r.timestamp_ns >= day + DAY)
+            {
+                let resume = rows
+                    .first()
+                    .map_or(to, |r| (r.timestamp_ns / DAY * DAY).min(to));
+                withheld.extend((day..resume).step_by(DAY as usize));
+                day = resume;
+                continue;
+            }
             let first = rows
                 .first()
                 .context("no historical funding rates")?
@@ -371,7 +521,25 @@ impl Job {
             if day == 0 {
                 day = first / DAY * DAY;
             }
-            let gaps = uncovered_days(&rows, day, until)?;
+            let mut gaps = uncovered_days(&rows, day, until)?;
+            if market.venue == "QFEX" {
+                withhold_forward_fills(&rows, &mut gaps);
+            }
+            // A rolling history limit can cut through the first UTC day.
+            // Do not attest coverage of the hours preceding the first rate.
+            if first >= day
+                && first / DAY == day / DAY
+                && !matches!(market.venue.as_str(), "BINANCE" | "BYBIT" | "HYPERLIQUID")
+            {
+                let hours = rows
+                    .get(1)
+                    .map(|r| (r.timestamp_ns - first + HOUR / 2) / HOUR)
+                    .unwrap_or(1)
+                    .clamp(1, 8);
+                if first - day >= hours * HOUR {
+                    gaps.insert(day);
+                }
+            }
             let initial = day;
             while day < to {
                 if gaps.contains(&day) {
@@ -465,7 +633,10 @@ pub async fn run() -> Result<()> {
     let job = Job {
         root: env::var("MARKET_DATA_ROOT")?.into(),
         spool: require_segment_spool()?,
-        http: Client::builder().timeout(Duration::from_secs(45)).build()?,
+        http: Client::builder()
+            .user_agent("monte-funding-sync/1")
+            .timeout(Duration::from_secs(45))
+            .build()?,
         now: chrono::Utc::now().timestamp_nanos_opt().unwrap() as u64,
         range: if explicit {
             Some((arg("--start-ns")?.parse()?, arg("--end-ns")?.parse()?))
@@ -509,7 +680,10 @@ mod tests {
                 None,
             ),
         ] {
-            let rows = Market::explicit(id).unwrap().parse(&response).unwrap();
+            let rows = Market::explicit(id)
+                .unwrap()
+                .parse_bounded(&response)
+                .unwrap();
             assert_eq!(
                 rows,
                 vec![Settlement {
@@ -522,12 +696,12 @@ mod tests {
         let bybit = Market::explicit("BYBIT.BTCUSDTP").unwrap();
         assert!(
             bybit
-                .parse(&json!({"retCode":10006,"result":{"list":[]}}))
+                .parse_bounded(&json!({"retCode":10006,"result":{"list":[]}}))
                 .is_err()
         );
         let hl = Market::explicit("HYPERLIQUID.BTCUSDCP").unwrap();
         assert!(
-            hl.parse(&json!([{"coin":"BTC","time":1,"fundingRate":"NaN"}]))
+            hl.parse_bounded(&json!([{"coin":"BTC","time":1,"fundingRate":"NaN"}]))
                 .is_err()
         );
     }
