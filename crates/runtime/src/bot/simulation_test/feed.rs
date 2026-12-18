@@ -11,7 +11,7 @@
 use super::market::{MarketEvent, MarketEventKind};
 use super::plan::Plan;
 use super::rng::Rng;
-use super::safety::SafetyMonitor;
+use super::safety::{ControlAnswer, SafetyMonitor};
 use super::*;
 use monte_core::clock::SimulatedClock;
 use monte_engine::{BookSnapshot, MarketDataUpdate};
@@ -343,17 +343,22 @@ impl Operator {
         let Some((handed_ns, command, response_rx)) = &self.in_flight else {
             return;
         };
-        let (accepted, answer) = match response_rx.try_recv() {
+        let (outcome, answer) = match response_rx.try_recv() {
             Ok(response) => (
-                response.accepted,
+                if response.accepted {
+                    ControlAnswer::Accepted
+                } else {
+                    ControlAnswer::Refused
+                },
                 format!("accepted={} {}", response.accepted, response.message),
             ),
             Err(TryRecvError::Empty) if now < handed_ns + RESPONSE_TIMEOUT_NS => return,
-            Err(_) => (false, "timed out".to_owned()),
+            // The strategy may still apply the command: it stays queued.
+            Err(_) => (ControlAnswer::None, "timed out".to_owned()),
         };
         self.safety
             .borrow_mut()
-            .on_control_answered(command, accepted);
+            .on_control_answered(command, outcome);
         self.log.push(format!(
             "{handed_ns} control {command} answered at {now}: {answer}"
         ));

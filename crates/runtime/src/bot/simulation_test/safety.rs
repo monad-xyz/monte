@@ -28,19 +28,41 @@ struct ProcessSafety {
     process: usize,
     delivered_position: f64,
     submitted_ids: BTreeSet<InternalOrderId>,
-    operator_mode: OperatorMode,
+    operator_modes: OperatorModes,
     feeds: BTreeMap<InstrumentId, FeedSafety>,
 }
 
-/// Mode known by the operator from startup and accepted `set_mode` commands.
-/// While a `set_mode` command is in flight, the strategy may be in `from` or `to`.
+/// The modes the strategy may be in, as the operator knows them from
+/// startup and the answers to its `set_mode` commands.
+///
+/// A command handed over adds its mode. An answer settles it: accepted, the
+/// strategy is in that mode; refused, it is wherever it was before. A
+/// command the listener stops waiting for keeps its mode possible for good,
+/// because the strategy still applies a command it has queued: the live loop
+/// discards the late answer, but not the change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OperatorModes {
+    possible: Vec<StrategyMode>,
+    /// `possible` before the command in flight was handed over.
+    before_in_flight: Option<Vec<StrategyMode>>,
+}
+
+impl OperatorModes {
+    fn known(mode: StrategyMode) -> Self {
+        Self {
+            possible: vec![mode],
+            before_in_flight: None,
+        }
+    }
+}
+
+/// What came back for a `set_mode` command handed to the strategy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OperatorMode {
-    Known(StrategyMode),
-    InFlight {
-        from: StrategyMode,
-        to: StrategyMode,
-    },
+pub(super) enum ControlAnswer {
+    Accepted,
+    Refused,
+    /// The listener gave up waiting, or the answer channel closed.
+    None,
 }
 
 #[derive(Default)]
@@ -131,7 +153,7 @@ impl SafetyMonitor {
             process,
             delivered_position: starting_position,
             submitted_ids: BTreeSet::new(),
-            operator_mode: OperatorMode::Known(initial_mode),
+            operator_modes: OperatorModes::known(initial_mode),
             feeds,
         });
     }
@@ -181,22 +203,35 @@ impl SafetyMonitor {
         else {
             return;
         };
-        let from = match proc_state.operator_mode {
-            OperatorMode::Known(mode) | OperatorMode::InFlight { from: mode, .. } => mode,
-        };
-        proc_state.operator_mode = OperatorMode::InFlight { from, to };
+        let modes = &mut proc_state.operator_modes;
+        modes.before_in_flight = Some(modes.possible.clone());
+        if !modes.possible.contains(&to) {
+            modes.possible.push(to);
+        }
     }
 
-    /// Observe the strategy's response (or timeout) to the in-flight control command.
-    pub(super) fn on_control_answered(&mut self, command: &serde_json::Value, accepted: bool) {
-        let Some(proc_state) = self.process.as_mut() else {
+    /// Observe what came back for the in-flight control command.
+    pub(super) fn on_control_answered(
+        &mut self,
+        command: &serde_json::Value,
+        answer: ControlAnswer,
+    ) {
+        let (Some(proc_state), Some(to)) = (self.process.as_mut(), parse_set_mode_command(command))
+        else {
             return;
         };
-        if parse_set_mode_command(command).is_none() {
-            return;
-        }
-        if let OperatorMode::InFlight { from, to } = proc_state.operator_mode {
-            proc_state.operator_mode = OperatorMode::Known(if accepted { to } else { from });
+        let modes = &mut proc_state.operator_modes;
+        let before = modes.before_in_flight.take();
+        match answer {
+            // The strategy applies commands in the order handed over, so an
+            // answer also settles every earlier command left unanswered.
+            ControlAnswer::Accepted => modes.possible = vec![to],
+            ControlAnswer::Refused => {
+                if let Some(before) = before {
+                    modes.possible = before;
+                }
+            }
+            ControlAnswer::None => {}
         }
     }
 
@@ -368,22 +403,28 @@ impl SafetyMonitor {
             _ => {}
         }
 
-        // Operator-enforced mode obedience (`Stopped` and `ReducePosition`).
-        match proc_state.operator_mode {
-            OperatorMode::Known(mode) => {
-                if let Some(reason) = mode_violation(mode, submit, pos) {
-                    fail(format!("sent while {reason}"));
-                }
-            }
-            OperatorMode::InFlight { from, to } => {
-                if let (Some(r_from), Some(r_to)) = (
-                    mode_violation(from, submit, pos),
-                    mode_violation(to, submit, pos),
-                ) {
-                    fail(format!(
-                        "violates both in-flight modes ({from:?}: {r_from}; {to:?}: {r_to})"
-                    ));
-                }
+        // Operator-enforced mode obedience (`Stopped` and `ReducePosition`):
+        // a violation only if the order breaks every mode the strategy may be in.
+        let violations: Vec<_> = proc_state
+            .operator_modes
+            .possible
+            .iter()
+            .map(|&mode| (mode, mode_violation(mode, submit, pos)))
+            .collect();
+        if violations.iter().all(|(_, reason)| reason.is_some()) {
+            match violations.as_slice() {
+                [(_, Some(reason))] => fail(format!("sent while {reason}")),
+                _ => fail(format!(
+                    "violates every mode the strategy may be in ({})",
+                    violations
+                        .iter()
+                        .map(|(mode, reason)| format!(
+                            "{mode:?}: {}",
+                            reason.as_deref().unwrap_or_default()
+                        ))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                )),
             }
         }
 
