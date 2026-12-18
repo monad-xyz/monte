@@ -364,8 +364,7 @@ impl Quoter {
         desired_quantity: f64,
         intents: &mut Vec<OrderIntent>,
     ) {
-        if self.price_change_mode == QuoterPriceChangeMode::Modify
-            && !(self.post_only && post_only_price_crosses_book(ctx, side, desired_price))
+        if !(self.post_only && post_only_price_crosses_book(ctx, side, desired_price))
             && same_grid_value(resting.price, desired_price)
             && same_grid_value(resting.quantity, desired_quantity)
         {

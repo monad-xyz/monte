@@ -1476,6 +1476,104 @@ mod tests {
     }
 
     #[test]
+    fn quoter_all_modes_skip_noop_same_quote_reprice_on_rounding_boundary() {
+        let modes = [
+            QuoterPriceChangeMode::Modify,
+            QuoterPriceChangeMode::CancelThenSubmit,
+            QuoterPriceChangeMode::CancelAndSubmit,
+            QuoterPriceChangeMode::SubmitThenCancel,
+        ];
+        // Case 1: Buy with baseline_edge_bps=0 where snap_to_grid_index snaps a
+        // fair value a few ULPs below a tick up onto the resting tick.
+        for mode in modes {
+            let mut params = sample_actor_params("Quoter:q1");
+            params.baseline_edge_bps = 0.0;
+            let quoter = Quoter::with_price_change_mode(params, 0.0, mode);
+            let mut context = ctx(
+                0.0,
+                StrategyMode::Normal,
+                true,
+                vec![
+                    resting_order(Side::Buy, 0.031_197, 1000.0),
+                    resting_order(Side::Sell, 0.031_197, 1000.0),
+                ],
+            );
+            context.tick_size = 0.000_001;
+            context.fair_value.value = SignalValue::Number(0.031_196_999_999_999_996);
+            assert!(
+                quoter.on_signal_update(&context).is_empty(),
+                "{mode:?} emitted a no-op reprice for zero-edge Buy/Sell: {:?}",
+                quoter.on_signal_update(&context)
+            );
+        }
+        // Case 2: Sell with prop_maintain=0 on exact tick where IEEE-754
+        // edge_bps(100.03, 100.0) = 2.99999999999967 < 3.0.
+        for mode in modes {
+            let mut params = sample_actor_params("Quoter:q1");
+            params.baseline_edge_bps = 3.0;
+            let quoter = Quoter::with_price_change_mode(params, 0.0, mode);
+            let mut context = ctx(
+                0.0,
+                StrategyMode::Normal,
+                true,
+                vec![
+                    resting_order(Side::Buy, 99.97, 1000.0),
+                    resting_order(Side::Sell, 100.03, 1000.0),
+                ],
+            );
+            context.fair_value.value = SignalValue::Number(100.0);
+            for muted in [false, true] {
+                context.side_submits_muted = [false, muted];
+                let intents = side_intents(
+                    &quoter.on_signal_update(&context),
+                    Side::Sell,
+                    &context.resting_orders,
+                );
+                assert!(
+                    intents.is_empty(),
+                    "{mode:?} (muted={muted}) emitted a no-op Sell reprice: {intents:?}"
+                );
+            }
+        }
+        // Case 3: post_only crossing the book still cancels even when resting == desired.
+        for mode in [
+            QuoterPriceChangeMode::Modify,
+            QuoterPriceChangeMode::CancelThenSubmit,
+            QuoterPriceChangeMode::CancelAndSubmit,
+        ] {
+            let mut params = sample_actor_params("Quoter:q1");
+            params.baseline_edge_bps = 3.0;
+            let quoter = Quoter::with_price_change_mode_prop_improve_and_post_only(
+                params, 0.0, 0.0, mode, true,
+            );
+            let mut context = ctx(
+                0.0,
+                StrategyMode::Normal,
+                true,
+                vec![
+                    resting_order(Side::Buy, 99.97, 1000.0),
+                    resting_order(Side::Sell, 100.03, 1000.0),
+                ],
+            );
+            context.fair_value.value = SignalValue::Number(100.0);
+            context.book = Cow::Owned(BookEvent::new(
+                "KURU1.MONUSDC",
+                vec![BookLevel::new(100.03, 700.0)],
+                vec![BookLevel::new(100.04, 600.0)],
+            ));
+            let intents = side_intents(
+                &quoter.on_signal_update(&context),
+                Side::Sell,
+                &context.resting_orders,
+            );
+            assert!(
+                !intents.is_empty(),
+                "{mode:?} must still cancel a post-only order crossing the book"
+            );
+        }
+    }
+
+    #[test]
     fn quoter_keeps_quotes_inside_prop_improve_band() {
         let quoter = Quoter::with_price_change_mode_prop_improve_and_post_only(
             sample_actor_params("Quoter:q1"),
@@ -2223,10 +2321,7 @@ mod tests {
         ));
         assert_eq!(
             intents,
-            vec![
-                cancel_order(&resting_buy),
-                submit_limit(Side::Sell, 200.0),
-            ]
+            vec![cancel_order(&resting_buy), submit_limit(Side::Sell, 200.0),]
         );
     }
 
