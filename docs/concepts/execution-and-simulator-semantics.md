@@ -84,8 +84,8 @@ Each simulator config has one executable instrument and these timing fields:
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `submit_latency_to_md_ms` | `0` | Delay from a submit decision until the order is visible on the replay timeline. |
-| `cancel_latency_to_md_ms` | `0` | Delay from a cancel decision until the cancel reaches the simulated exchange. |
+| `submit_latency_to_md_ms` | required | Delay from a submit decision until the order is visible on the replay timeline. Explicit `0` is valid. |
+| `cancel_latency_to_md_ms` | required | Delay from a cancel decision until the cancel reaches the simulated exchange. Explicit `0` is valid. |
 | `modify_latency_to_md_ms` | `cancel_latency_to_md_ms` | Delay from a modify decision until it reaches the simulated exchange. |
 | `fill_delta_vs_md_ms` | `0` | Shift of the fill response timestamp relative to the market-data event that caused the fill. May be negative. |
 | `level_cancel_ahead_exponent` | `2` | On a level venue, the share of a level's cancel taken from ahead of a simulated order is `(ahead / level) ^ exponent`. See [fills](#submit-cancel-modify-and-fill-behavior). |

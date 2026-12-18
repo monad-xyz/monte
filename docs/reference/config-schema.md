@@ -446,8 +446,8 @@ are split into calls as live KURU2 order entry splits them.
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `instrument` | required | Instrument whose order book the simulator executes against. |
-| `submit_latency_to_md_ms` | `0` | Delay from Strategy submit decision to simulated exchange visibility. |
-| `cancel_latency_to_md_ms` | `0` | Delay from Strategy cancel decision to simulated exchange visibility. |
+| `submit_latency_to_md_ms` | required | Delay from Strategy submit decision to simulated exchange visibility. Explicit `0` is valid. |
+| `cancel_latency_to_md_ms` | required | Delay from Strategy cancel decision to simulated exchange visibility. Explicit `0` is valid. |
 | `modify_latency_to_md_ms` | `cancel_latency_to_md_ms` | Delay for modify-style requests. |
 | `fill_delta_vs_md_ms` | `0` | Timestamp delta between the market-data event that caused a fill and when the fill response is visible to Strategy. Negative values model venues where your private fill acknowledgement arrives faster than the public market-data trade print; they use simulator lookahead and require submit, cancel, and modify latencies to be at least `-fill_delta_vs_md_ms`. |
 | `level_cancel_ahead_exponent` | `2` | Level (L2) venues only: because aggregate level feeds do not reveal whether a cancel came from ahead of or behind your order in the price queue, the simulator models the share of a level's canceled quantity taken from ahead of a simulated order as `(ahead / level) ^ exponent`. Must be positive and finite; `1` spreads cancels evenly through the queue. |
