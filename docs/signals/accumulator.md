@@ -25,7 +25,11 @@ end-of-packet boundary whenever `snap_signal` is nonzero, with an optional
      (and does not add `input_signal` on that packet).
   2. Otherwise, if `snap_signal` is nonzero, `input_signal` is added to the
      running total.
-- **Invalid when:** a required dependency is invalid or non-numeric.
+- **Invalid when:** a required dependency is invalid or non-numeric, or the
+  running total overflows to a non-finite value. Before any valid snap has
+  accumulated, the accumulator recovers cleanly once startup dependencies seed.
+  Once invalidated after accumulating (or on overflow), it remains invalid
+  until `reset_signal` resets it to `0.0`.
 
 ## Python Usage
 
