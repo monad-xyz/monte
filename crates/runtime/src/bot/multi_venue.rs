@@ -68,19 +68,36 @@ impl LiveVenueSlot {
     }
 
     /// Through Relay, sweep the KURU2 account's slots (see
-    /// `KuruAsyncExecutionClient::sweep_after_shutdown`); other venues have
-    /// nothing to sweep.
-    fn sweep_after_shutdown(&mut self) -> Result<Option<String>, CliError> {
-        let Self::Kuru2(venue) = self else {
-            return Ok(None);
-        };
-        let swept = venue
-            .inner
-            .client_mut()
-            .inner_mut()
-            .sweep_after_shutdown()
-            .map_err(|error| CliError::Live(format!("KURU2 shutdown sweep failed: {error}")))?;
-        Ok(swept.map(|cancels| format!("kuru2_shutdown_sweep_cancels={cancels}")))
+    /// `KuruAsyncExecutionClient::sweep_after_shutdown`). For a `Worker` venue
+    /// with unresolved orders after shutdown grace expires, run its on-chain
+    /// sweep hook so slow cancels do not leave resting orders unmanaged.
+    fn sweep_after_shutdown(&mut self, sweep_worker: bool) -> Result<Option<String>, CliError> {
+        match self {
+            Self::Kuru2(venue) => {
+                let swept = venue
+                    .inner
+                    .client_mut()
+                    .inner_mut()
+                    .sweep_after_shutdown()
+                    .map_err(|error| {
+                        CliError::Live(format!("KURU2 shutdown sweep failed: {error}"))
+                    })?;
+                Ok(swept.map(|cancels| format!("kuru2_shutdown_sweep_cancels={cancels}")))
+            }
+            Self::Worker(venue) if sweep_worker => {
+                let label = venue.inner().name().to_ascii_lowercase();
+                let swept = venue
+                    .inner_mut()
+                    .sweep_after_shutdown()
+                    .map_err(|error| {
+                        CliError::Live(format!("{label} shutdown sweep failed: {error}"))
+                    })?;
+                Ok(swept.map(|cancels| format!("{label}_shutdown_sweep_cancels={cancels}")))
+            }
+            Self::Worker(_) => Ok(None),
+            #[cfg(test)]
+            Self::Test { .. } => Ok(None),
+        }
     }
 }
 
@@ -372,6 +389,79 @@ impl ExecutionVenue for MultiLiveVenue {
             sent_internal_order_ids,
         })
     }
+
+    /// Forward `cancel_all` to each inner venue so venues with native cancel-all
+    /// send one batch request rather than falling back to per-order cancels.
+    fn cancel_all(&mut self, cancels: Vec<CancelOrderRequest>) -> Result<(), BatchSendError> {
+        if cancels.is_empty() {
+            return Ok(());
+        }
+        if let [venue] = self.venues.as_mut_slice()
+            && venue.failed.is_none()
+        {
+            return venue.slot.venue().cancel_all(cancels);
+        }
+        let refused = |error| BatchSendError {
+            error,
+            sent_internal_order_ids: Vec::new(),
+        };
+        let first_index = self.index_of(&cancels[0].instrument).map_err(refused)?;
+        let mut one_venue = true;
+        for cancel in &cancels[1..] {
+            if self.index_of(&cancel.instrument).map_err(refused)? != first_index {
+                one_venue = false;
+            }
+        }
+        if one_venue {
+            let shutting_down = self.shutting_down;
+            let venue = &mut self.venues[first_index];
+            if venue.failed.is_some() {
+                return Ok(());
+            }
+            return match venue.slot.venue().cancel_all(cancels) {
+                Err(error) if shutting_down => {
+                    Self::set_aside(venue, &error.error);
+                    Ok(())
+                }
+                result => result,
+            };
+        }
+        let mut batches: Vec<Vec<CancelOrderRequest>> = vec![Vec::new(); self.venues.len()];
+        for cancel in cancels {
+            let index = self.index_of(&cancel.instrument).map_err(refused)?;
+            batches[index].push(cancel);
+        }
+        let shutting_down = self.shutting_down;
+        let mut sent_internal_order_ids = Vec::new();
+        let mut first_error = None;
+        for (venue, batch) in self.venues.iter_mut().zip(batches) {
+            if batch.is_empty() || venue.failed.is_some() {
+                continue;
+            }
+            let ids: Vec<InternalOrderId> = batch
+                .iter()
+                .map(|cancel| cancel.internal_order_id.clone())
+                .collect();
+            match venue.slot.venue().cancel_all(batch) {
+                Ok(()) => sent_internal_order_ids.extend(ids),
+                Err(error) => {
+                    sent_internal_order_ids.extend(error.sent_internal_order_ids);
+                    if shutting_down {
+                        Self::set_aside(venue, &error.error);
+                    } else if first_error.is_none() {
+                        first_error = Some(error.error);
+                    }
+                }
+            }
+        }
+        match first_error {
+            None => Ok(()),
+            Some(error) => Err(BatchSendError {
+                error,
+                sent_internal_order_ids,
+            }),
+        }
+    }
 }
 
 impl LiveVenue for MultiLiveVenue {
@@ -460,11 +550,16 @@ impl LiveVenue for MultiLiveVenue {
     }
 
     /// Every venue's sweep, even after one fails.
-    fn sweep_after_shutdown(&mut self) -> Result<Option<String>, CliError> {
+    fn sweep_after_shutdown(
+        &mut self,
+        unresolved: Option<&BTreeSet<InstrumentId>>,
+    ) -> Result<Option<String>, CliError> {
         let mut swept = Vec::new();
         let mut errors = Vec::new();
-        for slot in self.venues_mut() {
-            match slot.sweep_after_shutdown() {
+        for venue in &mut self.venues {
+            let sweep_worker =
+                unresolved.is_none_or(|instruments| instruments.contains(&venue.instrument));
+            match venue.slot.sweep_after_shutdown(sweep_worker) {
                 Ok(Some(summary)) => swept.push(summary),
                 Ok(None) => {}
                 Err(error) => errors.push(error.to_string()),

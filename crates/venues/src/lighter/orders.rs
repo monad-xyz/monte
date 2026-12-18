@@ -124,12 +124,12 @@ struct Order {
 }
 
 /// What one transaction of a batch does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Carried {
     Place(ClientIndex),
     Cancel(ClientIndex),
-    /// Cancelling every order on the market.
-    CancelAll,
+    /// Only the cancels sent by this transaction roll back if it fails.
+    CancelAll(Vec<ClientIndex>),
 }
 
 /// The most transactions kept in flight across pipelined batches at once,
@@ -595,7 +595,7 @@ impl LighterOrders {
             .collect();
         carried.extend(places.iter().map(|index| Carried::Place(*index)));
         if std::mem::take(&mut self.queued_cancel_all) {
-            carried.push(Carried::CancelAll);
+            carried.push(Carried::CancelAll(Vec::new()));
         }
         // Anything past the batch limit (or remaining pipelining window when
         // another batch is already in flight) waits for the next flush, in order.
@@ -611,7 +611,7 @@ impl LighterOrders {
             match entry {
                 Carried::Place(index) => self.queued_places.push(index),
                 Carried::Cancel(index) => self.queued_cancels.push(index),
-                Carried::CancelAll => self.queued_cancel_all = true,
+                Carried::CancelAll(_) => self.queued_cancel_all = true,
             }
         }
         if carried.is_empty() {
@@ -625,12 +625,12 @@ impl LighterOrders {
     pub(crate) fn cancel_all_batch(&mut self, now: Timestamp) -> Result<OutgoingBatch, String> {
         for order in self.orders.values_mut() {
             if order.cancel == CancelState::Queued {
-                order.cancel = CancelState::Sent;
+                order.in_cancel_all = true;
             }
         }
         self.queued_cancels.clear();
         self.queued_cancel_all = false;
-        self.sign_batch(vec![Carried::CancelAll], now)
+        self.sign_batch(vec![Carried::CancelAll(Vec::new())], now)
     }
 
     /// A batch cancelling `order_indexes` by the venue's order index, for the
@@ -685,8 +685,8 @@ impl LighterOrders {
         let mut txs = Vec::with_capacity(carried.len());
         let mut entries = Vec::with_capacity(carried.len());
         let mut requests = Vec::new();
-        for (offset, entry) in carried.into_iter().enumerate() {
-            let tx = self.tx_for(entry, now_ms);
+        for (offset, mut entry) in carried.into_iter().enumerate() {
+            let tx = self.tx_for(&entry, now_ms);
             let signed = tx.sign(
                 &self.context,
                 &mut self.signer,
@@ -700,9 +700,10 @@ impl LighterOrders {
                         requests.push(order.internal_order_id.clone());
                     }
                 }
-                Carried::CancelAll => {
-                    for order in self.orders.values_mut() {
+                Carried::CancelAll(ref mut covered) => {
+                    for (&index, order) in &mut self.orders {
                         if order.in_cancel_all && order.cancel == CancelState::Queued {
+                            covered.push(index);
                             order.cancel = CancelState::Sent;
                             requests.push(order.internal_order_id.clone());
                         }
@@ -725,9 +726,9 @@ impl LighterOrders {
         Ok(OutgoingBatch { id, txs, requests })
     }
 
-    fn tx_for(&self, entry: Carried, now_ms: i64) -> Tx {
+    fn tx_for(&self, entry: &Carried, now_ms: i64) -> Tx {
         let market_index = self.units.market_index;
-        match entry {
+        match *entry {
             Carried::Place(index) => {
                 let order = &self.orders[&index];
                 Tx::CreateOrder {
@@ -747,7 +748,7 @@ impl LighterOrders {
                 market_index,
                 index,
             },
-            Carried::CancelAll => Tx::CancelAllOrders {
+            Carried::CancelAll(_) => Tx::CancelAllOrders {
                 market_index: Some(market_index),
             },
         }
@@ -934,9 +935,10 @@ impl LighterOrders {
                 }
             }
             // Each order the strategy's cancel-all covered keeps resting.
-            Carried::CancelAll => {
-                for order in self.orders.values_mut() {
-                    if order.in_cancel_all
+            Carried::CancelAll(covered) => {
+                for index in covered {
+                    if let Some(order) = self.orders.get_mut(&index)
+                        && order.in_cancel_all
                         && order.cancel == CancelState::Sent
                         && order.ending.is_none()
                     {

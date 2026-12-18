@@ -568,6 +568,26 @@ fn failed_replace_emits_cancel_rejected_for_parent_and_rest_ws_rejects_map() {
         "expected InvalidPrice reject for child, got {evs:?}"
     );
 
+    // Shutdown queued a cancel for the replacement before seeing its
+    // rejection. The market-wide cancel closes the restored parent too.
+    let before = server.state.lock().unwrap().mass_cancel_count;
+    venue.cancel_all(vec![cancel_req("child-bad", Side::Buy)]).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while server.state.lock().unwrap().mass_cancel_count == before {
+        assert!(std::time::Instant::now() < deadline, "missing massCancel");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    server.push_ws(json!({
+        "type": "ORDER",
+        "data": {"orders": [{
+            "id": 301, "externalId": ext_p, "market": "BTC-USD",
+            "side": "BUY", "status": "CANCELLED", "updatedTime": 1700000000200u64
+        }]}
+    }));
+    assert!(matches!(poll_events(&mut venue, 1).as_slice(),
+        [OrderEvent::Expired { internal_order_id, .. }] if internal_order_id.as_str() == "parent-1"
+    ));
+
     // 2. REST 429 rate-limit reject on submit.
     server.state.lock().unwrap().reject_next_place = Some((
         429,

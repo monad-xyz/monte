@@ -76,7 +76,10 @@ impl LiveVenue for ThreadedVenue {
         Ok(Vec::new())
     }
 
-    fn sweep_after_shutdown(&mut self) -> Result<Option<String>, CliError> {
+    fn sweep_after_shutdown(
+        &mut self,
+        _unresolved: Option<&BTreeSet<InstrumentId>>,
+    ) -> Result<Option<String>, CliError> {
         self.state().sweeps += 1;
         Ok(None)
     }

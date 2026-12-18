@@ -26,7 +26,7 @@ use monte_execution::{
 };
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Requests queued ahead of the worker; a full queue is an error, never a block.
 pub(crate) const COMMAND_CAPACITY: usize = 1024;
@@ -418,11 +418,15 @@ impl UntimedRequests {
     }
 }
 
+pub(crate) type SweepResult = Result<Option<usize>, ExecutionError>;
+
 /// A venue whose client runs on its own thread. See the module docs.
 pub struct WorkerVenue {
     name: &'static str,
-    /// `None` only while dropping, so the worker sees the queue close.
+    /// Closed on drop or when requesting the final sweep.
     commands: Option<Box<dyn CommandQueue>>,
+    /// Post-shutdown sweep hook, run once if shutdown leaves orders unresolved.
+    shutdown_sweep: Option<Sender<Sender<SweepResult>>>,
     events: Receiver<TimedOrderEvent>,
     timings: Receiver<TimedActionLifecycle>,
     venue_times: Receiver<VenueTime>,
@@ -460,6 +464,7 @@ impl WorkerVenue {
         Ok(Self {
             name,
             commands: Some(Box::new(commands)),
+            shutdown_sweep: None,
             events,
             timings,
             venue_times,
@@ -474,6 +479,38 @@ impl WorkerVenue {
     pub(crate) fn with_gas_spent(mut self, gas_spent: GasSpent) -> Self {
         self.gas_spent = gas_spent;
         self
+    }
+
+    pub(crate) fn with_shutdown_sweep(mut self, sweep: Sender<Sender<SweepResult>>) -> Self {
+        self.shutdown_sweep = Some(sweep);
+        self
+    }
+
+    /// Request the final sweep once. Bound the wait before other venues get
+    /// their turn. Drop still joins the worker while it may be signing.
+    pub fn sweep_after_shutdown(&mut self) -> SweepResult {
+        self.request_sweep(Duration::from_secs(60))
+    }
+
+    fn request_sweep(&mut self, timeout: Duration) -> SweepResult {
+        let Some(sweep) = self.shutdown_sweep.take() else {
+            return Ok(None);
+        };
+        // Publish the request separately before closing the command queue.
+        // Even a full queue can then drain in order before the worker sweeps.
+        let (reply, result) = mpsc::channel();
+        sweep
+            .send(reply)
+            .map_err(|_| self.error("worker stopped before shutdown sweep"))?;
+        self.commands = None;
+        result.recv_timeout(timeout).map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => self.error(&format!(
+                "worker shutdown sweep timed out after {timeout:?}"
+            )),
+            mpsc::RecvTimeoutError::Disconnected => {
+                self.error("worker exited during shutdown sweep")
+            }
+        })?
     }
 
     /// What the worker's sends have spent on gas so far.
@@ -624,6 +661,30 @@ mod tests {
             post_only: true,
             reference_price: None,
         }
+    }
+
+    #[test]
+    fn full_command_queue_does_not_block_the_shutdown_sweep_deadline() {
+        let (commands, command_rx) = mpsc::sync_channel(1);
+        let (sweep, requests) = mpsc::channel::<Sender<SweepResult>>();
+        let (release, blocked) = mpsc::channel();
+        let (done, completed) = mpsc::channel();
+        let mut venue = WorkerVenue::spawn("Test", "test-full-queue", commands, move |_| {
+            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(command_rx.recv().is_ok());
+            assert!(command_rx.recv().is_err());
+            let reply = requests.try_recv().unwrap();
+            assert!(reply.send(Ok(Some(1))).is_err());
+            done.send(()).unwrap();
+        })
+        .unwrap()
+        .with_shutdown_sweep(sweep);
+        venue.submit(submit("a")).unwrap();
+        assert!(venue.submit(submit("b")).is_err());
+        let error = venue.request_sweep(Duration::ZERO).unwrap_err();
+        assert!(error.message().contains("timed out"), "{error}");
+        release.send(()).unwrap();
+        completed.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
     /// The worker times each request it handles; the strategy side reports

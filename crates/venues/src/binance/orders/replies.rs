@@ -107,7 +107,9 @@ impl BinanceOrders {
             let Some(order) = self.orders.get(internal_order_id) else {
                 return Vec::new();
             };
-            if order.terminal {
+            // Cancel-all or the stream may have confirmed closure before
+            // this reply. Keep the pending outcome until the last fill.
+            if order.terminal || order.ending.is_some() {
                 return Vec::new();
             }
             order.client_order_id.clone()
@@ -149,10 +151,16 @@ impl BinanceOrders {
             return Vec::new();
         }
         let order = self.orders.get_mut(internal_order_id).expect("checked above");
+        // REST cancel-all may have succeeded before the targeted retry.
+        // Keep the cancel pending until the stream reports the actual outcome.
+        if matches!(code, -2011 | -2013) && order.cancel == CancelState::RetryAfterRestCancelAll {
+            return Vec::new();
+        }
         // Cancel sent before placement ack raced ahead of the placement: defer
         // until the placement ack arrives.
         if code == -2011 && order.cancel_early && order.placing {
             order.cancel = CancelState::Deferred;
+            self.has_deferred_cancels = true;
             order.cancel_early = false;
             return Vec::new();
         }
@@ -329,6 +337,16 @@ impl BinanceOrders {
             return events;
         }
         if code == -5027 {
+            // A no-op has no AMENDMENT. If cancel-all already ended the
+            // shared order, leave any outstanding fills with the parent.
+            if let Some(parent) = self.orders.get_mut(parent_id)
+                && (parent.terminal || parent.ending.is_some())
+                && parent.pending_replace.as_ref() == Some(child_id)
+            {
+                parent.pending_replace = None;
+                self.reject_child_order(child_id, RejectReason::ReplacedOrderGone, now_ns, &mut events);
+                return events;
+            }
             // "No need to modify the order": the requested price and total
             // quantity are what already rests, so the order is unchanged and
             // the child takes it over as a successful modify would.
@@ -373,6 +391,25 @@ impl BinanceOrders {
         events
     }
 
+    // Cancel-all can reach the book before a placement. Retry only the
+    // early orders that the reply or stream has not already closed.
+    fn defer_missed_placements(&mut self, ids: &[InternalOrderId]) {
+        for id in ids {
+            if let Some(order) = self.orders.get_mut(id)
+                && order.cancel_early
+                && !order.terminal
+                && order.ending.is_none()
+            {
+                order.cancel_early = false;
+                order.cancel = match self.category {
+                    crate::binance::Category::Spot => CancelState::Deferred,
+                    crate::binance::Category::Perp => CancelState::DeferredAfterRestCancelAll,
+                };
+                self.has_deferred_cancels = true;
+            }
+        }
+    }
+
     fn on_cancel_all_reply(
         &mut self,
         internal_order_ids: &[InternalOrderId],
@@ -392,11 +429,13 @@ impl BinanceOrders {
                     }
                 }
             }
+            self.defer_missed_placements(internal_order_ids);
             return events;
         }
         let (code, err_msg) = parse_error(msg, status);
         // `-2011` on openOrders.cancelAll means no orders were open.
         if code == -2011 {
+            self.defer_missed_placements(internal_order_ids);
             return events;
         }
         if is_ambiguous_reply(status, code) {
@@ -410,6 +449,7 @@ impl BinanceOrders {
         for id in internal_order_ids {
             if let Some(order) = self.orders.get_mut(id)
                 && !order.terminal
+                && order.ending.is_none()
             {
                 order.cancel = CancelState::None;
                 events.push(VenueEvent::local(OrderEvent::CancelRejected {
@@ -433,7 +473,10 @@ impl BinanceOrders {
         match result {
             // Each cancelled order receives its own `ORDER_TRADE_UPDATE`
             // (`CANCELED`) on the user data stream.
-            Ok(()) => Vec::new(),
+            Ok(()) => {
+                self.defer_missed_placements(internal_order_ids);
+                Vec::new()
+            }
             Err((status, code, err_msg)) => {
                 if is_ambiguous_rest_error(status, code) {
                     self.needs_recovery = Some(format!(
@@ -447,6 +490,7 @@ impl BinanceOrders {
                 for id in internal_order_ids {
                     if let Some(order) = self.orders.get_mut(id)
                         && !order.terminal
+                        && order.ending.is_none()
                     {
                         order.cancel = CancelState::None;
                         events.push(VenueEvent::local(OrderEvent::CancelRejected {
@@ -593,21 +637,16 @@ impl BinanceOrders {
             .and_then(|s| self.units.qty_from_str(s).ok())
             .unwrap_or(cum_filled);
         let parent = self.orders.get_mut(parent_id).expect("checked above");
-        if cum_filled >= venue_filled {
-            parent.terminal = true;
-            parent.ending = None;
-            events.push(stamp.event(OrderEvent::CancelAccepted {
-                timestamp: stamp.timestamp(),
-                internal_order_id: parent_id.clone(),
-                transaction_hash: None,
-            }));
-        } else {
-            parent.ending = Some(Ending {
-                kind: EndKind::Cancelled,
-                venue_filled,
-                at: stamp,
-            });
-        }
+        parent.ending = Some(Ending {
+            kind: if parent.cancel == CancelState::None {
+                EndKind::Expired
+            } else {
+                EndKind::Cancelled
+            },
+            venue_filled,
+            at: stamp,
+        });
+        events.extend(self.maybe_flush_ending(parent_id));
     }
 
     fn accept_child_order(
@@ -680,8 +719,10 @@ impl BinanceOrders {
         };
         if let Some(parent) = self.orders.get_mut(parent_id) {
             parent.pending_replace = None;
-            parent.cancel = CancelState::None;
-            if !parent.terminal {
+            // A cancel-all reply may have already closed the parent. While
+            // waiting for its last fills, keep that confirmed cancellation.
+            if !parent.terminal && parent.ending.is_none() {
+                parent.cancel = CancelState::None;
                 events.push(VenueEvent::local(OrderEvent::CancelRejected {
                     timestamp: now_ns,
                     internal_order_id: parent_id.clone(),

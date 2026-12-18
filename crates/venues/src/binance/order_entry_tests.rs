@@ -1721,14 +1721,7 @@ fn rotation_applies_a_fill_sent_on_the_old_connection() {
     }
 }
 
-/// USD-M orders for `BTCUSDT` (step 0.001) with one resting order `p1` of
-/// `qty`, Binance `orderId` 500, and a modify of it to `p2` for `child_qty`
-/// sent but unanswered. Returns the orders, the shared `clientOrderId`, and
-/// the modify's request ID.
-fn perp_orders_with_modify_in_flight(
-    qty: f64,
-    child_qty: f64,
-) -> (super::orders::BinanceOrders, String, Value) {
+fn perp_orders_with_submit_in_flight(qty: f64) -> (super::orders::BinanceOrders, Value) {
     use super::MarketDefinition;
     use super::orders::BinanceOrders;
     use super::signing::BinanceSigner;
@@ -1764,6 +1757,228 @@ fn perp_orders_with_modify_in_flight(
         )
         .unwrap();
     let place: Value = serde_json::from_str(&place.payload).unwrap();
+    (orders, place)
+}
+
+#[test]
+fn perp_cancel_all_retries_a_placement_acknowledged_after_rest_success() {
+    let (mut orders, place) = perp_orders_with_submit_in_flight(0.010);
+    let super::orders::CancelAllAction::Rest { internal_order_ids } = orders.prepare_cancel_all(
+        &[cancel("p1", "BINANCE.BTCUSDTP", Side::Buy)],
+        1_700_000_000_001,
+    ) else {
+        panic!("expected USD-M REST cancel-all");
+    };
+    assert!(
+        orders
+            .on_rest_cancel_all_result(&internal_order_ids, Ok(()), 2_000)
+            .is_empty()
+    );
+    assert!(orders.drain_deferred_cancels(1_700_000_000_002).is_empty());
+
+    orders
+        .on_ws_reply(
+            &json!({"id": place["id"], "status": 200, "result": {"orderId": 500}}),
+            3_000,
+        )
+        .unwrap();
+    let retries = orders.drain_deferred_cancels(1_700_000_000_003);
+    assert_eq!(retries.len(), 1);
+    let retry: Value = serde_json::from_str(&retries[0].payload).unwrap();
+    assert_eq!(retry["method"], "order.cancel");
+    assert_eq!(
+        retry["params"]["origClientOrderId"],
+        place["params"]["newClientOrderId"]
+    );
+    assert!(orders.drain_deferred_cancels(1_700_000_000_004).is_empty());
+
+    // The REST request may have canceled the order before the follow-up.
+    // Its user stream report can arrive after the follow-up reply.
+    let missing = json!({
+        "id": retry["id"], "status": 400,
+        "error": {"code": -2011, "msg": "Unknown order"}
+    });
+    assert!(orders.on_ws_reply(&missing, 4_000).unwrap().is_empty());
+    let cloid = place["params"]["newClientOrderId"].as_str().unwrap();
+    let update = perp_update(cloid, "CANCELED", "CANCELED", "0", "0", "0.010", 0);
+    let events = orders.on_perp_stream_event(&update, 5_000).unwrap();
+    assert_eq!(summary(&events), ["CancelAccepted p1"]);
+}
+
+#[test]
+fn perp_cancel_all_retries_on_stream_new_before_the_placement_reply() {
+    let (mut orders, place) = perp_orders_with_submit_in_flight(0.010);
+    let super::orders::CancelAllAction::Rest { internal_order_ids } = orders.prepare_cancel_all(
+        &[cancel("p1", "BINANCE.BTCUSDTP", Side::Buy)],
+        1_700_000_000_001,
+    ) else {
+        panic!("expected USD-M REST cancel-all");
+    };
+    assert!(
+        orders
+            .on_rest_cancel_all_result(&internal_order_ids, Ok(()), 2_000)
+            .is_empty()
+    );
+    let cloid = place["params"]["newClientOrderId"].as_str().unwrap();
+    let update = perp_update(cloid, "NEW", "NEW", "0", "0", "0.010", 0);
+    let events = orders.on_perp_stream_event(&update, 3_000).unwrap();
+    assert_eq!(summary(&events), ["Accepted p1"]);
+    assert_eq!(orders.drain_deferred_cancels(1_700_000_000_003).len(), 1);
+    orders
+        .on_ws_reply(
+            &json!({"id": place["id"], "status": 200, "result": {"orderId": 500}}),
+            4_000,
+        )
+        .unwrap();
+    assert!(orders.drain_deferred_cancels(1_700_000_000_004).is_empty());
+}
+
+#[test]
+fn spot_cancel_all_and_failed_modify_settle_the_parent_once() {
+    for (rollback_first, late_fill) in [(false, false), (true, false), (false, true)] {
+        let mut orders = spot_orders_machine();
+        let instrument = "BINANCE.BTCUSDT";
+        let place = orders
+            .prepare_submit(
+                &submit("parent", instrument, Side::Buy, 80000.0, 0.01, false),
+                1000,
+                1_700_000_000_000,
+            )
+            .unwrap();
+        let place: Value = serde_json::from_str(&place.payload).unwrap();
+        orders
+            .on_ws_reply(
+                &json!({
+                    "id": place["id"], "status": 200, "result": {"orderId": 500}
+                }),
+                2000,
+            )
+            .unwrap();
+        let modify = orders
+            .prepare_replace(
+                &ReplaceOrderRequest {
+                    cancel: cancel("parent", instrument, Side::Buy),
+                    submit: submit("child", instrument, Side::Buy, 80010.0, 0.01, false),
+                },
+                3000,
+                1_700_000_000_003,
+            )
+            .unwrap();
+        let modify: Value = serde_json::from_str(&modify.payload).unwrap();
+        let rollback = json!({
+            "id": modify["id"], "status": 400, "error": {"code": -1013, "msg": "PRICE_FILTER"}
+        });
+        if rollback_first {
+            orders.on_ws_reply(&rollback, 4000).unwrap();
+        }
+        let super::orders::CancelAllAction::Ws(batch) =
+            orders.prepare_cancel_all(&[cancel("child", instrument, Side::Buy)], 1_700_000_000_005)
+        else {
+            panic!("expected Spot cancel-all");
+        };
+        if !rollback_first && !late_fill {
+            orders.on_ws_reply(&rollback, 6000).unwrap();
+        }
+        let batch: Value = serde_json::from_str(&batch.payload).unwrap();
+        let closed = orders
+            .on_ws_reply(
+                &json!({
+                    "id": batch["id"], "status": 200,
+                    "result": [{
+                        "origClientOrderId": place["params"]["newClientOrderId"],
+                        "executedQty": if late_fill { "0.003" } else { "0" }
+                    }]
+                }),
+                7000,
+            )
+            .unwrap();
+        if !late_fill {
+            assert_eq!(summary(&closed), ["Expired parent"]);
+            continue;
+        }
+        assert!(closed.is_empty());
+        let rejected = orders.on_ws_reply(&rollback, 8000).unwrap();
+        assert!(matches!(rejected.as_slice(), [event] if matches!(
+            &event.event, OrderEvent::Rejected { internal_order_id, .. }
+                if internal_order_id.as_str() == "child"
+        )));
+        let filled = orders.on_spot_stream_event(&json!({
+            "e": "executionReport", "s": "BTCUSDT", "c": place["params"]["newClientOrderId"],
+            "i": 500, "x": "TRADE", "X": "PARTIALLY_FILLED", "l": "0.003", "L": "80000.0",
+            "z": "0.003", "n": "0", "N": "USDT", "m": true, "t": 101, "T": 1_700_000_000_010u64
+        }), 9000).unwrap();
+        assert_eq!(
+            summary(&filled),
+            [
+                "Filled parent 0.003 left_book=false",
+                "CancelAccepted parent"
+            ]
+        );
+    }
+}
+
+#[test]
+fn spot_cancel_all_retries_only_missed_placements() {
+    for (status, included, ack_first) in
+        [(400, false, false), (200, false, true), (200, true, true)]
+    {
+        let mut orders = spot_orders_machine();
+        let place = orders
+            .prepare_submit(
+                &submit("s1", "BINANCE.BTCUSDT", Side::Buy, 80000.0, 0.01, false),
+                1_000,
+                1_700_000_000_000,
+            )
+            .unwrap();
+        let place: Value = serde_json::from_str(&place.payload).unwrap();
+        let super::orders::CancelAllAction::Ws(batch) = orders.prepare_cancel_all(
+            &[cancel("s1", "BINANCE.BTCUSDT", Side::Buy)],
+            1_700_000_000_001,
+        ) else {
+            panic!("expected Spot WebSocket cancel-all");
+        };
+        let batch: Value = serde_json::from_str(&batch.payload).unwrap();
+        let ack = json!({"id": place["id"], "status": 200, "result": {"orderId": 500}});
+        if ack_first {
+            orders.on_ws_reply(&ack, 2_000).unwrap();
+            assert!(orders.drain_deferred_cancels(1_700_000_000_002).is_empty());
+        }
+        let result = if included {
+            json!([{"origClientOrderId": place["params"]["newClientOrderId"]}])
+        } else {
+            json!([])
+        };
+        let mut reply = json!({"id": batch["id"], "status": status, "result": result});
+        if status == 400 {
+            reply["error"] = json!({"code": -2011, "msg": "Unknown order"});
+        }
+        orders.on_ws_reply(&reply, 3_000).unwrap();
+        if !ack_first {
+            assert!(orders.drain_deferred_cancels(1_700_000_000_003).is_empty());
+            orders.on_ws_reply(&ack, 4_000).unwrap();
+        }
+        let retries = orders.drain_deferred_cancels(1_700_000_000_004);
+        assert_eq!(retries.len(), usize::from(!included));
+    }
+}
+
+/// USD-M orders for `BTCUSDT` (step 0.001) with one resting order `p1` of
+/// `qty`, Binance `orderId` 500, and a modify of it to `p2` for `child_qty`
+/// sent but unanswered. Returns the orders, the shared `clientOrderId`, and
+/// the modify's request ID.
+fn perp_orders_with_modify_in_flight(
+    qty: f64,
+    child_qty: f64,
+) -> (super::orders::BinanceOrders, String, Value) {
+    perp_modify_at_price(qty, child_qty, 80010.0)
+}
+
+fn perp_modify_at_price(
+    qty: f64,
+    child_qty: f64,
+    price: f64,
+) -> (super::orders::BinanceOrders, String, Value) {
+    let (mut orders, place) = perp_orders_with_submit_in_flight(qty);
     let cloid = place["params"]["newClientOrderId"].as_str().unwrap().to_owned();
     let accepted = orders
         .on_ws_reply(
@@ -1776,7 +1991,7 @@ fn perp_orders_with_modify_in_flight(
         .prepare_replace(
             &ReplaceOrderRequest {
                 cancel: cancel("p1", "BINANCE.BTCUSDTP", Side::Buy),
-                submit: submit("p2", "BINANCE.BTCUSDTP", Side::Buy, 80010.0, child_qty, false),
+                submit: submit("p2", "BINANCE.BTCUSDTP", Side::Buy, price, child_qty, false),
             },
             3_000,
             1_700_000_000_010,
@@ -1815,6 +2030,30 @@ fn summary(events: &[crate::worker::VenueEvent]) -> Vec<String> {
             other => format!("{other:?}"),
         })
         .collect()
+}
+
+#[test]
+fn perp_late_no_op_modify_does_not_reopen_an_order_closed_by_cancel_all() {
+    let (mut orders, cloid, modify_id) = perp_modify_at_price(0.010, 0.010, 80000.0);
+    let super::orders::CancelAllAction::Rest { internal_order_ids } = orders.prepare_cancel_all(
+        &[cancel("p2", "BINANCE.BTCUSDTP", Side::Buy)],
+        1_700_000_000_011,
+    ) else {
+        panic!("expected USD-M REST cancel-all");
+    };
+    assert!(orders.on_rest_cancel_all_result(&internal_order_ids, Ok(()), 4000).is_empty());
+    let canceled = perp_update(&cloid, "CANCELED", "CANCELED", "0", "0", "0.010", 0);
+    let events = orders.on_perp_stream_event(&canceled, 5000).unwrap();
+    assert_eq!(summary(&events), ["CancelAccepted p1"]);
+
+    let reply = json!({
+        "id": modify_id, "status": 400,
+        "error": {"code": -5027, "msg": "No need to modify the order."}
+    });
+    let events = orders.on_ws_reply(&reply, 6000).unwrap();
+    assert_eq!(summary(&events), ["Rejected p2 ReplacedOrderGone"]);
+    assert!(orders.drain_deferred_cancels(1_700_000_000_012).is_empty());
+    assert!(!orders.has_open_orders());
 }
 
 /// The stream's `AMENDMENT` can arrive before the modify's reply. The order is
@@ -2634,3 +2873,54 @@ fn graceful_shutdown_sweeps_open_orders_even_when_none_tracked() {
     );
 }
 
+#[test]
+fn spot_cancel_all_waits_for_partial_fill_despite_late_individual_rejection() {
+    let mut orders = spot_orders_machine();
+    let instrument = "BINANCE.BTCUSDT";
+    let mut client_ids = Vec::new();
+    for (id, order_id) in [("a", 500), ("b", 501)] {
+        let request = submit(id, instrument, Side::Buy, 80_000.0, 0.010, false);
+        let place = orders
+            .prepare_submit(&request, 1000, 1_700_000_000_000)
+            .unwrap();
+        let place: Value = serde_json::from_str(&place.payload).unwrap();
+        client_ids.push(place["params"]["newClientOrderId"].clone());
+        let ack = json!({"id": place["id"], "status": 200, "result": {"orderId": order_id}});
+        orders.on_ws_reply(&ack, 2000).unwrap();
+    }
+    let one = orders
+        .prepare_cancel(&cancel("a", instrument, Side::Buy), 3000, 1_700_000_000_002)
+        .unwrap();
+    let one: Value = serde_json::from_str(&one.payload).unwrap();
+    let super::orders::CancelAllAction::Ws(batch) =
+        orders.prepare_cancel_all(&[cancel("b", instrument, Side::Buy)], 1_700_000_000_003)
+    else {
+        panic!("expected Spot WebSocket cancel-all");
+    };
+    let batch: Value = serde_json::from_str(&batch.payload).unwrap();
+    let confirmed = json!({
+        "id": batch["id"], "status": 200, "result": [
+            {"origClientOrderId": client_ids[0], "executedQty": "0.003"},
+            {"origClientOrderId": client_ids[1], "executedQty": "0"}
+        ]
+    });
+    assert_eq!(
+        summary(&orders.on_ws_reply(&confirmed, 4000).unwrap()),
+        ["CancelAccepted b"]
+    );
+    let late = json!({
+        "id": one["id"], "status": 400, "error": {"code": -2011, "msg": "Unknown order"}
+    });
+    assert!(orders.on_ws_reply(&late, 5000).unwrap().is_empty());
+    let trade = json!({
+        "e": "executionReport", "s": "BTCUSDT", "c": client_ids[0], "i": 500,
+        "x": "TRADE", "X": "PARTIALLY_FILLED", "l": "0.003", "L": "80000.0",
+        "z": "0.003", "n": "0", "N": "USDT", "m": true, "t": 101, "T": 1_700_000_000_010u64
+    });
+    let events = orders.on_spot_stream_event(&trade, 6000).unwrap();
+    assert_eq!(
+        summary(&events),
+        ["Filled a 0.003 left_book=false", "CancelAccepted a"]
+    );
+    assert!(!orders.has_open_orders());
+}
