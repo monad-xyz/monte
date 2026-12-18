@@ -38,6 +38,7 @@ Read [Recording](../../architecture/recording.md) first. Fixtures:
 - [Databento](#databento)
 - [Pyth Pro](#pyth-pro)
 - [Tardis](#tardis)
+- [Perpetual Funding](#perpetual-funding)
 - [References](#references)
 
 ## Entry Points
@@ -201,6 +202,91 @@ PYTHONPATH=src python3 scripts/market_data/backfill.py run \
   --market-data-root /data/market_data/trds \
   --segment-seconds 900
 ```
+
+## Perpetual Funding
+
+Set `include_funding=True` on `StrategySimulation` or `StrategySimulationBatch`
+to replay settled funding for Binance USD-M, Bybit linear and Hyperliquid
+perpetuals. Only simulated instruments on those venues participate. Reference
+feeds, spot markets and other venues incur no funding. Leave it off to reproduce
+runs made before the archive was available.
+
+At each settlement in `[start_ns, end_ns)`, after packets, clock ticks and
+responses delivered by that timestamp, each case applies the following cash flow
+to its own position.
+
+```text
+payment = -signed_position * reference_price * funding_rate
+```
+
+The reference price is the venue's historical mark when supplied. Otherwise
+we approximate it with the latest valid strategy PnL mark for the instrument.
+For example, Hyperliquid settles using an oracle price, so the resulting
+payment can differ from the actual charge. A nonzero payment requiring a
+missing or invalid mark fails the run. Simultaneous settlements lead to one
+drawdown check, even between packets. The summary's `funding_quote` is signed
+and already included in `pnl`. Funding does not change positions or fill fees.
+
+### Collection
+
+Register `univ` in the control repo's `deploy/colos.csv` and set
+`"colo": "univ"` and `"funding_sync": true` in one designated host's
+`deploy/hosts/<host>/production-services.json`. Generate and deploy the host
+with the usual spool, segment index and upload settings. Bundle generation
+unions the native perpetual IDs in all sibling host recorder lists. Redeploy
+this host when those lists change. Deregistration stops collection and retains
+existing history.
+
+`monte-funding-sync.timer` runs at five minutes past every UTC hour. Start
+`monte-funding-sync.service` manually to run the first sync immediately.
+If a backfill is already in object storage, seed this host with the existing
+closed segments before starting collection. This preserves their checksums.
+The first run pages through all available history. Subsequent runs catch up,
+and the first successful run each UTC day checks for missing days. Failed
+markets are retried on the next run. The collector reads public settlement
+history, preserving the reported timestamp and rate. Download time plays
+no part in replay.
+
+Under `/data/market_data/univ`, the market directories are
+`binance/usdm/funding/<symbol>`, `bybit/linear/funding/<symbol>` and
+`hyperliquid/funding/<coin>`. Sparse settlements use one daily Avro segment
+per instrument at `YYYY/MM/DD/<start_ns>_<end_ns>.avro`. The current day's
+`<start_ns>.avro` is replaced atomically and readable locally through the last
+query. Closed days enter the segment spool and become available remotely
+after upload and manifest export.
+
+To backfill an individual instrument, including an unregistered one, run
+the following from the checkout with the release binary built. Use
+`--venue HYPERLIQUID --native xyz:ANT` in place of `--instrument` for a
+builder-dex coin. The range expands to whole UTC days, capped at query time.
+
+```bash
+MARKET_DATA_ROOT=/data/market_data/univ \
+MARKET_DATA_SEGMENT_SPOOL=/data/monte-segment-spool \
+target/release/funding_sync --instrument BINANCE.BTCUSDTP \
+  --start-ns 1735689600000000000 --end-ns 1735776000000000000
+```
+
+For a private local archive, set `MARKET_DATA_SEGMENT_SPOOL=none`.
+
+### Coverage
+
+The collector checks observed settlement intervals, allowing changes between
+one, two, four and eight hours. It withholds days with unexpected gaps,
+isolated longer intervals or overdue settlements based on the last interval.
+The scheduled job continues with the remaining days and retries gaps daily.
+An explicit backfill reports an error for incomplete days. A sustained
+change in cadence can resemble missing rows, so this check cannot prove
+the historical schedule was complete. Each header stores the queried
+interval and row count independently of the events. A covered window with
+zero settlements is valid.
+
+Simulations read the sibling `univ` tree or an explicit `funding_root`.
+The Python wrapper can fetch missing partitions via the configured object
+store (`MARKET_DATA_RCLONE_REMOTE`, `MONTE_RCLONE_REMOTE` or S3 settings).
+Remote research prefetch includes `univ`. The Rust CLI reads local files.
+Uncovered intervals fail before replay, with the instrument, range and
+backfill command. Simulations never query venue APIs.
 
 ## References
 

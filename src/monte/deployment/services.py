@@ -9,7 +9,7 @@ import re
 import shlex
 from typing import Any
 
-from . import recorded_instruments
+from . import funding, recorded_instruments
 from .recorded_instruments import (
     DEFAULT_RECORDED_INSTRUMENTS_DIR,
     RECORDED_INSTRUMENTS_ENV,
@@ -134,6 +134,7 @@ class DeploymentConfig:
     python_bin: str = "python3"
     rclone_bin: str = "rclone"
     recorders: tuple[RecorderService, ...] = ()
+    funding_markets: tuple[dict[str, str], ...] | None = None
     market_stats_job: MarketStatsJob = MarketStatsJob()
     viewer_service: ViewerService = ViewerService()
     segment_compaction: SegmentCompaction = SegmentCompaction()
@@ -158,10 +159,10 @@ class DeploymentConfig:
     @classmethod
     def from_file(cls, path: str | Path) -> "DeploymentConfig":
         with Path(path).open(encoding="utf-8") as handle:
-            return cls.from_dict(json.load(handle))
+            return cls.from_dict(json.load(handle), hosts_dir=Path(path).resolve().parent.parent)
 
     @classmethod
-    def from_dict(cls, data: JsonObject) -> "DeploymentConfig":
+    def from_dict(cls, data: JsonObject, *, hosts_dir: Path | None = None) -> "DeploymentConfig":
         if not isinstance(data, dict):
             raise ValueError("deployment config must be a JSON object")
         repo_path = data.get("repo_path")
@@ -173,9 +174,14 @@ class DeploymentConfig:
             if key in data:
                 raise ValueError(f"{key} is derived from colo; remove it")
         colo = require_colo(data.get("colo"))
+        enabled = data.get("funding_sync", False)
+        if not isinstance(enabled, bool) or (enabled and (colo != "univ" or hosts_dir is None)):
+            raise ValueError("funding_sync must be a boolean enabled only on a univ host")
+
         return cls(
             repo_path=repo_path,
             colo=colo,
+            funding_markets=funding.registered_markets(hosts_dir) if enabled else None,
             user=str(data.get("user", DEFAULT_USER)),
             group=str(data.get("group", DEFAULT_GROUP)),
             env_file=str(data.get("env_file", DEFAULT_ENV_FILE)),
@@ -235,6 +241,7 @@ def generate_deployment(config: DeploymentConfig, output_dir: str | Path) -> lis
         )
         written.append(instruments_path)
 
+    written.extend(funding.generate(config, output_dir))
     written.extend(generate_spool_ingest(config, output_dir))
 
     upload_script = bin_dir / "monte-catalog-upload.sh"

@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import itertools
 import json
@@ -32,6 +32,7 @@ from monte.market_data.colo import (
     colo_root,
     require_colo,
 )
+from monte.market_data.funding import funding_instruments
 from monte.market_data.fallback import (
     allows_tardis_fallback,
     prefetch_tardis_gaps,
@@ -804,7 +805,8 @@ class RemoteHistoricalResearchClient:
                                     end=str(end),
                                     channel=channel,
                                     refresh_manifest=refresh_manifest,
-                                )
+                                ),
+                                *self._funding_prefetch_commands(payload, refresh_manifest),
                             ],
                         )
                     )
@@ -949,7 +951,8 @@ class RemoteHistoricalResearchClient:
                                     end=str(end),
                                     channel=channel,
                                     refresh_manifest=refresh_manifest,
-                                )
+                                ),
+                                *self._funding_prefetch_commands(payload, refresh_manifest),
                             ],
                         )
                     )
@@ -1012,6 +1015,23 @@ class RemoteHistoricalResearchClient:
             stdout=json.dumps(summary, separators=(",", ":")),
             stderr="",
         )
+
+    def _funding_prefetch_commands(
+        self, payload: JsonObject, refresh_manifest: bool,
+    ) -> list[str]:
+        instruments = funding_instruments(payload)
+        if not instruments:
+            return []
+        universal = replace(
+            self.config, colo="univ", fallback_colos=(),
+            market_data_root=payload.get("funding_root") or Path(self.config.market_data_root).parent / "univ",
+            catalog_root=Path(self.config.catalog_root).parent / "univ",
+            fallback_market_data_root=None, fallback_catalog_root=None,
+        )
+        return [RemoteHistoricalResearchClient(universal)._remote_prefetch_command(
+            instruments=instruments, start=str(payload["start_ns"]), end=str(payload["end_ns"]),
+            channel=DEFAULT_CHANNEL, refresh_manifest=refresh_manifest,
+        )]
 
     def _remote_prefetch_command(
         self,

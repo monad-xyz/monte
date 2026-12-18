@@ -321,6 +321,14 @@ def install_services_commands(
             if runs_stats
             else retire_market_stats_job_command(become)
         ),
+        *(
+            [f"{become}systemctl enable --now monte-funding-sync.timer"]
+            if services_config.funding_markets is not None
+            else [
+                f"if test -f /etc/systemd/system/monte-funding-sync.timer; then "
+                f"{become}systemctl disable --now monte-funding-sync.timer; fi"
+            ]
+        ),
         *segment_compaction.install_commands(services_config, become),
         enable_recording,
     ]
