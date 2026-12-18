@@ -502,7 +502,14 @@ so unknown keys or invalid thresholds fail at load time.
   "stale_warn_seconds": 3.0,
   "stale_offline_seconds": 10.0,
   "strategies": {
-    "Strategy:example": { "drawdown_shutdown": 250.0 }
+    "Strategy:example": {
+      "drawdown_shutdown": 250.0,
+      "venue_cancel": {
+        "runtime_config": "/etc/monte/strategies/example/runtime.json",
+        "strategy_config": "/etc/monte/strategies/example/strategy.json",
+        "secrets_env": "/etc/monte/strategies/example/secrets.env"
+      }
+    }
   }
 }
 ```
@@ -511,12 +518,16 @@ so unknown keys or invalid thresholds fail at load time.
 | --- | --- | --- | --- |
 | `drawdown_shutdown` | yes | — | Finite positive quote-currency loss from the monitor's cumulative high-water mark at which a strategy is latched and put in `Stopped` mode. Default for unlisted strategies. |
 | `monitor_unlisted` | no | `true` | When `false`, only strategy IDs listed under `strategies` are evaluated. |
-| `stale_warn_seconds` | no | `3.0` | Finite positive seconds without status telemetry before emitting `status_stale` (alert-only). |
-| `stale_offline_seconds` | no | `10.0` | Finite seconds without status telemetry before emitting `status_offline` (alert-only). Must exceed `stale_warn_seconds`. |
-| `strategies` | no | `{}` | Per-strategy overrides keyed by `strategy_id`. Each entry accepts only `drawdown_shutdown` (required, finite, positive). |
+| `stale_warn_seconds` | no | `3.0` | Finite positive seconds without status telemetry while connected to NATS before emitting `status_stale` (alert-only). |
+| `stale_offline_seconds` | no | `10.0` | Finite seconds without status telemetry while connected to NATS before marking the strategy offline (`status_offline`) and triggering offline venue cancel if `venue_cancel` is configured. Must exceed `stale_warn_seconds`. |
+| `strategies` | no | `{}` | Per-strategy entries keyed by `strategy_id`. Each entry takes `drawdown_shutdown` (required, finite, positive) and optional `venue_cancel`. |
+| `strategies.<id>.venue_cancel` | no | *(none)* | Per-strategy only (rejected at top level). Strategy inputs for [Offline Venue Cancel](../operations/risk-monitor.md#offline-venue-cancel). Absent: offline is alert-only. |
+| `venue_cancel.runtime_config` | yes (in `venue_cancel`) | — | Non-empty absolute path to the strategy's `runtime.json`. Not checked for existence at config load. |
+| `venue_cancel.strategy_config` | yes (in `venue_cancel`) | — | Non-empty absolute path to the strategy's `strategy.json`. Not checked for existence at config load. |
+| `venue_cancel.secrets_env` | yes (in `venue_cancel`) | — | Non-empty absolute path to the strategy's `secrets.env`. Not checked for existence at config load. |
 
-See [Risk Monitor](../operations/risk-monitor.md) for ledger, latch, and audit
-output behavior.
+See [Risk Monitor](../operations/risk-monitor.md) for ledger, latch, offline
+venue cancel, and audit output behavior.
 
 ## Validation Notes
 
@@ -536,6 +547,9 @@ output behavior.
 - Risk Monitor configs require finite positive `drawdown_shutdown` (top-level
   and per-strategy) and `stale_warn_seconds`, with `stale_offline_seconds`
   strictly greater than `stale_warn_seconds`, and reject unknown keys.
+  `venue_cancel` is per-strategy only (rejected at top level), requires
+  `runtime_config`, `strategy_config`, and `secrets_env` as non-empty absolute
+  paths, rejects extra keys, and does not check file existence at load time.
 
 ## Related Docs
 

@@ -475,8 +475,9 @@ telemetry, and accepting control commands, but not trading.
   `monte-risk-monitor`) that subscribes to `strategy.*.status` over NATS,
   tracks cumulative per-strategy drawdown across strategy restarts, and puts a
   strategy in `Stopped` mode through its control subject when its own
-  `drawdown_shutdown` limit is reached. See
-  [Risk Monitor](operations/risk-monitor.md).
+  `drawdown_shutdown` limit is reached. When `venue_cancel` is configured for a
+  strategy, it can also cancel an offline strategy's resting venue orders via
+  its live startup pre-check. See [Risk Monitor](operations/risk-monitor.md).
   - Replaces: risk watcher, PnL watcher, external PnL monitor.
 - **Risk latch**: the persisted state set by the **Risk Monitor** in
   `state.json` when a strategy's cumulative drawdown reaches
@@ -486,7 +487,7 @@ telemetry, and accepting control commands, but not trading.
   mark to current cumulative PnL.
 - **Observe-only mode**: running `risk_monitor --observe-only` to subscribe to
   strategy status, evaluate drawdown, and write audit events without latching,
-  touching `state.json`, or sending control requests.
+  touching `state.json`, sending control requests, or running venue cancels.
 - **Data Dashboard**: `data-dashboard`: segment availability and market stats.
   "The dashboard" means this.
   - Replaces: availability dashboard, capture dashboard.

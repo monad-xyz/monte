@@ -444,7 +444,7 @@ target/release/risk_monitor \
 ```
 
 Run in observe-only mode (evaluates and logs audit events; never latches,
-writes `state.json`, or sends controls):
+writes `state.json`, sends controls, or runs venue cancels):
 
 ```sh
 target/release/risk_monitor \
@@ -483,6 +483,14 @@ Other flags:
   `<output-dir>/state.json`).
 - `--control-subject <SUBJECT>`: monitor request subject for `clear_latch`
   (default `risk_monitor.control`).
+- `--monte-bot-bin <PATH>`: `monte_bot` binary spawned for offline venue cancel
+  (default: sibling `monte_bot` next to `risk_monitor`, falling back to
+  `monte_bot` on `PATH`).
+
+Offline venue cancel (`venue_cancel` in `--config`) requires `monte_bot` and
+each configured strategy's `runtime.json`, `strategy.json`, and `secrets.env`
+on the monitor host (recommended on the same host as the strategy so wallet and
+API-key locks apply).
 
 See [Risk Monitor](../operations/risk-monitor.md).
 

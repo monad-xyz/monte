@@ -3,9 +3,10 @@
 The **Risk Monitor** (`risk_monitor`, package `monte-risk-monitor`) is an
 independent process that runs on a production host or on a separate host for
 redundancy, watches live strategy telemetry over NATS, tracks its own
-cumulative per-strategy drawdown across strategy restarts, and enforces
-`Stopped` mode through the strategy control bus when a strategy breaches its
-configured drawdown limit.
+cumulative per-strategy drawdown across strategy restarts, enforces `Stopped`
+mode through the strategy control bus when a strategy breaches its configured
+drawdown limit, and can optionally cancel an offline strategy's resting venue
+orders via its live startup pre-check.
 
 - **Last line of defense:** strategies still enforce their own in-process
   `pnl_monitor_params` (`drawdown_reduce` and `drawdown_shutdown`). The Risk
@@ -15,8 +16,15 @@ configured drawdown limit.
 - **Persistent latch:** once drawdown reaches `drawdown_shutdown`, the monitor
   latches that strategy, writes state atomically to `state.json`, and keeps
   re-enforcing `Stopped` mode until an operator explicitly clears the latch.
-- **Cancel-only stop:** putting a strategy in `Stopped` mode cancels resting
-  orders and blocks new ones, but it does **not** flatten open inventory; see
+- **Offline venue cancel (opt-in):** `monte_bot` publishes
+  `strategy.<id>.status` every 250 ms as a heartbeat. If a strategy with
+  `venue_cancel` configured goes silent for `stale_offline_seconds` while the
+  monitor is connected to NATS, the monitor runs the strategy's live startup
+  pre-check (`monte_bot --live --max-messages 0`) to cancel its resting orders
+  on every configured venue.
+- **Cancel-only stop:** putting a strategy in `Stopped` mode — or running an
+  offline venue cancel — cancels resting orders and blocks new ones, but does
+  **not** flatten open inventory; see
   [Risk And Shutdown Behavior](../architecture/prod-strategy-architecture.md#risk-and-shutdown-behavior).
 
 Related docs:
@@ -51,6 +59,7 @@ Related docs:
   - [Control Retries And Confirmation](#control-retries-and-confirmation)
   - [Observe-Only Mode](#observe-only-mode)
   - [Staleness Monitoring](#staleness-monitoring)
+  - [Offline Venue Cancel](#offline-venue-cancel)
   - [Invalid PnL Marks](#invalid-pnl-marks)
   - [Status Sequence Handling](#status-sequence-handling)
 - [Audit Output](#audit-output)
@@ -81,15 +90,20 @@ The **Risk Monitor** runs out of process in `crates/risk_monitor`:
 
 ### What It Does Not Do
 
-- **It does not flatten inventory.** Sending `set_mode: Stopped` cancels
-  resting orders and prevents new orders, matching `monte_bot`'s `Stopped` mode
+- **It does not flatten inventory.** Sending `set_mode: Stopped` — or running
+  an offline venue cancel — cancels resting orders and prevents new orders,
+  matching `monte_bot`'s `Stopped` mode
   ([Risk And Shutdown Behavior](../architecture/prod-strategy-architecture.md#risk-and-shutdown-behavior)).
   Open positions remain exposed to market moves, so drawdown can continue
   growing after a stop.
 - **It does not recompute PnL independently yet.** It evaluates the `pnl` and
   `pnl_mark_valid` fields published by each strategy on `strategy.<id>.status`.
-- **It does not stop strategies on staleness.** Missing or stale status
-  messages emit `status_stale` and `status_offline` audit events only.
+- **It does not send control commands on staleness.** Stale warnings
+  (`status_stale`) are alert-only, and offline detection never sends NATS
+  controls. When a strategy goes offline (no status for `stale_offline_seconds`
+  while the monitor is connected to NATS), the monitor runs the strategy's
+  venue-cancel pre-check only if `venue_cancel` is configured for that
+  strategy; otherwise `status_offline` is alert-only too.
 - **It does not replace in-process risk limits.** Keep `drawdown_reduce` and
   `drawdown_shutdown` configured inside each strategy's `pnl_monitor_params` as
   the primary, lowest-latency guard.
@@ -102,20 +116,25 @@ LiveViewer (see
 
 ```mermaid
 flowchart LR
-    Strat["Strategies (monte_bot)"] -->|"strategy.<id>.status"| NATS["nats-server"]
+    Strat["Strategies (monte_bot)"] -->|"strategy.<id>.status (250 ms)"| NATS["nats-server"]
     NATS -->|"strategy.*.status"| RM["Risk Monitor (risk_monitor)"]
     RM -->|"strategy.<id>.control (set_mode: Stopped)"| NATS
     NATS -->|"strategy.<id>.control"| Strat
     Op["Operator (--clear-latch)"] <-->|"risk_monitor.control"| NATS
     NATS <-->|"risk_monitor.control"| RM
+    RM -.->|"offline (venue_cancel): monte_bot pre-check"| Venues["Venues (resting orders)"]
 ```
 
-- **Status input:** subscribes to `strategy.*.status` by default (configurable
-  with `--strategy-subject`). Each status payload carries `strategy_id`,
-  `session_id`, `sequence`, `mode`, `pnl`, `pnl_mark_valid`, and the strategy's
-  `control_subject`.
-- **Strategy control output:** when enforcing a latch, sends the existing
-  operator control request to the strategy's reported `control_subject`:
+- **Status input (heartbeat):** subscribes to `strategy.*.status` by default
+  (configurable with `--strategy-subject`). `monte_bot` publishes a status
+  every `250 ms`, carrying `strategy_id`, `session_id`, `sequence`, `mode`,
+  `pnl`, `pnl_mark_valid`, and the strategy's `control_subject`. The monitor
+  uses this stream as each strategy's heartbeat: silence past
+  `stale_offline_seconds` while connected to NATS marks the strategy
+  **offline** (the monitor's own NATS disconnect never counts).
+- **Strategy control output:** when enforcing a drawdown latch on an online
+  strategy, sends the existing operator control request to the strategy's
+  reported `control_subject`:
 
   ```json
   {
@@ -126,6 +145,12 @@ flowchart LR
   }
   ```
 
+- **Offline venue cancel (opt-in):** when a strategy with `venue_cancel`
+  configured goes offline, the monitor does not send a NATS control (the
+  strategy may be dead or unreachable). Instead, it runs `monte_bot`'s local
+  live startup pre-check (`--live --max-messages 0`) to cancel resting orders
+  directly on the strategy's configured venue(s); see
+  [Offline Venue Cancel](#offline-venue-cancel).
 - **Monitor control input:** subscribes to `risk_monitor.control` (configurable
   with `--control-subject`) to serve `clear_latch` requests from operators.
 
@@ -178,10 +203,11 @@ target/release/risk_monitor \
 | `--nats-url <URL>` | `NATS_URL`, then `NATS_ADDR`, then `nats://127.0.0.1:4222` | NATS server URL. |
 | `--allow-unauthenticated-nats` | off | Permit connecting without credentials in the NATS URL. Enforcing runs reject unauthenticated URLs unless this flag is set; `--observe-only` does not require credentials. |
 | `--strategy-subject <SUBJECT>` | `strategy.*.status` | NATS subject to subscribe to for strategy status telemetry. Repeatable. |
-| `--output-dir <DIR>` | `/data/risk_monitor` | Directory for the JSONL audit event log and default `state.json` location. |
+| `--output-dir <DIR>` | `/data/risk_monitor` | Directory for the JSONL audit event log, default `state.json` location, and temporary per-attempt `venue_cancel/` directories. |
 | `--state-path <PATH>` | `<output-dir>/state.json` | Explicit path for the persisted ledger and latch state file. |
-| `--observe-only` | off | Subscribe, evaluate drawdown, and write audit events only. Never latches, never reads or writes `state.json`, and never sends control requests. |
+| `--observe-only` | off | Subscribe, evaluate drawdown, and write audit events only. Never latches, never reads or writes `state.json`, never sends control requests, and never runs offline venue cancels (audits `observe_only_would_cancel` instead). |
 | `--control-subject <SUBJECT>` | `risk_monitor.control` | NATS request subject the monitor listens on for `clear_latch` commands (and that `--clear-latch` sends to). |
+| `--monte-bot-bin <PATH>` | sibling `monte_bot` beside `risk_monitor`, else `monte_bot` on `PATH` | Path to the `monte_bot` binary spawned for offline venue cancel (`venue_cancel`). Defaults to `monte_bot` in the same directory as the running `risk_monitor` executable, falling back to `monte_bot` on `PATH` when the executable path is unavailable. |
 | `--clear-latch <STRATEGY_ID>` | *(none)* | One-shot operator command. Sends `{"command":"clear_latch","strategy_id":"<STRATEGY_ID>"}` to `--control-subject`, prints the reply, and exits `0` if accepted or `1` otherwise. |
 | `--validate-only` | off | Load and validate `--config`, then exit without connecting to NATS or touching state/output files. |
 | `--help`, `-h` | — | Print usage and exit. |
@@ -196,6 +222,15 @@ default, so this needs a NATS listener and user permissions reachable from the
 second host; the permissions under [NATS Permissions](#nats-permissions) still
 apply. The monitor evaluates only the statuses that reach it, so its ledger is
 as fresh as that NATS link.
+
+**Venue-cancel caveat on a separate host:** wallet and API-key locks are per
+host, so enabling `venue_cancel` on a host other than the strategy's loses the
+same-host lock fence — a monitor-side NATS outage or partition could make a
+live strategy look offline and run its pre-check against it (and race on-chain
+transaction nonces). It also requires `monte_bot` and each configured
+strategy's `runtime.json`, `strategy.json`, and `secrets.env` on the monitor
+host. See [Offline Venue Cancel](#offline-venue-cancel) before configuring
+`venue_cancel` off-host.
 
 ### Example Systemd Unit
 
@@ -257,7 +292,14 @@ Policy configuration is a single JSON file passed with `--config`:
   "stale_warn_seconds": 3.0,
   "stale_offline_seconds": 10.0,
   "strategies": {
-    "Strategy:example": { "drawdown_shutdown": 250.0 }
+    "Strategy:example": {
+      "drawdown_shutdown": 250.0,
+      "venue_cancel": {
+        "runtime_config": "/etc/monte/strategies/example/runtime.json",
+        "strategy_config": "/etc/monte/strategies/example/strategy.json",
+        "secrets_env": "/etc/monte/strategies/example/secrets.env"
+      }
+    }
   }
 }
 ```
@@ -272,16 +314,24 @@ starting point is to set it to the same `drawdown_shutdown` the strategy uses.
 | --- | --- | --- | --- | --- |
 | `drawdown_shutdown` | number | Yes | — | Quote-currency loss from the monitor's cumulative high-water mark at which a strategy is latched and forced to `Stopped` mode. Must be finite and positive. Applies to all unlisted strategies when `monitor_unlisted` is `true`. |
 | `monitor_unlisted` | boolean | No | `true` | When `true`, every strategy discovered on the status subject is evaluated using top-level `drawdown_shutdown` unless overridden in `strategies`. When `false`, only strategy IDs listed under `strategies` are evaluated. |
-| `stale_warn_seconds` | number | No | `3.0` | Elapsed seconds without a status message before emitting `status_stale`. Must be finite and positive. |
-| `stale_offline_seconds` | number | No | `10.0` | Elapsed seconds without a status message before emitting `status_offline`. Must be finite and strictly greater than `stale_warn_seconds`. |
-| `strategies` | map `<strategy_id> -> object` | No | `{}` | Per-strategy threshold overrides. Each entry accepts only `drawdown_shutdown` (required, finite, positive). |
+| `stale_warn_seconds` | number | No | `3.0` | Elapsed seconds without a status message while connected to NATS before emitting `status_stale` (alert-only). Must be finite and positive. |
+| `stale_offline_seconds` | number | No | `10.0` | Elapsed seconds without a status message while connected to NATS before marking the strategy offline (`status_offline`) and triggering offline venue cancel if `venue_cancel` is configured. Must be finite and strictly greater than `stale_warn_seconds`. |
+| `strategies` | map `<strategy_id> -> object` | No | `{}` | Per-strategy policy entries keyed by exact `strategy_id`. Each entry requires `drawdown_shutdown` (finite, positive) and optionally takes `venue_cancel`. |
+| `strategies.<id>.venue_cancel` | object | No | *(none)* | Per-strategy only (rejected at top level). Configures the strategy's `monte_bot` inputs for [Offline Venue Cancel](#offline-venue-cancel). When omitted, offline is alert-only. |
+| `venue_cancel.runtime_config` | string | Yes (in `venue_cancel`) | — | Non-empty absolute path to the strategy's `runtime.json`. Existence is not checked at config load. |
+| `venue_cancel.strategy_config` | string | Yes (in `venue_cancel`) | — | Non-empty absolute path to the strategy's `strategy.json`. Existence is not checked at config load. |
+| `venue_cancel.secrets_env` | string | Yes (in `venue_cancel`) | — | Non-empty absolute path to the strategy's `secrets.env`. Existence is not checked at config load. |
 
 ### Validation
 
-Parsing is strict (`deny_unknown_fields`): unknown keys anywhere in the file,
-non-finite or non-positive thresholds, or `stale_offline_seconds <=
-stale_warn_seconds` are rejected at load time. Always run `--validate-only`
-before starting or restarting the monitor after a config edit.
+Parsing is strict (`deny_unknown_fields`): unknown keys anywhere in the file
+(including top-level `venue_cancel` or extra keys inside `venue_cancel`),
+non-finite or non-positive thresholds, `stale_offline_seconds <=
+stale_warn_seconds`, or missing, empty, or relative `venue_cancel` paths are
+rejected at load time. File existence for `venue_cancel` paths is **not**
+checked at config load (a missing file fails the cancel attempt at runtime).
+Always run `--validate-only` before starting or restarting the monitor after a
+config edit.
 
 ## Behavior And Safety Semantics
 
@@ -345,22 +395,112 @@ While a strategy is latched:
 ### Observe-Only Mode
 
 Running with `--observe-only` subscribes to status telemetry and runs the full
-ledger and threshold evaluation, with three strict safety boundaries:
+ledger and threshold evaluation, with strict safety boundaries:
 
 - It **never** sets a latch and **never** sends any control request to any
   strategy; instead, breaching `drawdown_shutdown` logs
   `observe_only_would_stop`.
+- It **never** spawns an offline venue-cancel pre-check; instead, when a
+  strategy with `venue_cancel` configured goes offline, it logs
+  `observe_only_would_cancel` once per offline episode.
 - It **never** reads or writes `state.json`, so an observe-only run cannot
   mutate production state or be blocked by an enforcing monitor's state file.
 - It does not require NATS credentials in `--nats-url`.
 
 ### Staleness Monitoring
 
-If no status message arrives for a discovered strategy within
-`stale_warn_seconds` (default `3.0` s), the monitor writes `status_stale`; once
-silence reaches `stale_offline_seconds` (default `10.0` s), it writes
-`status_offline`. Staleness tracking is **alert-only** and never sends a control
-command.
+The status stream (`strategy.<id>.status`, published by `monte_bot` every
+`250 ms`) is each strategy's heartbeat:
+
+- While the monitor is connected to NATS, if no status arrives for a discovered
+  strategy for `stale_warn_seconds` (default `3.0` s), the monitor writes
+  `status_stale` (alert-only).
+- If connected silence reaches `stale_offline_seconds` (default `10.0` s), the
+  strategy transitions to **offline** and the monitor writes `status_offline`.
+- **Monitor disconnect never counts:** while the monitor's own NATS connection
+  is down, staleness/offline transitions and offline venue cancels are
+  suspended. On reconnect, every tracked strategy gets a fresh full
+  `stale_offline_seconds` silence window before it can count as offline.
+- Staleness never sends NATS control commands. Offline triggers a venue-cancel
+  pre-check only for strategies with `venue_cancel` configured; all other
+  strategies remain alert-only.
+
+### Offline Venue Cancel
+
+When a strategy with `venue_cancel` configured transitions to **offline** and
+the monitor is not running with `--observe-only`, the monitor runs the
+strategy's own live startup pre-check in a short-lived subprocess on a worker
+thread:
+
+```sh
+<monte-bot-bin> \
+  --config <runtime_config> \
+  --strategy <strategy_config> \
+  --secrets-env <secrets_env> \
+  --live \
+  --max-messages 0 \
+  --allow-unauthenticated-nats \
+  --output-dir <output_dir>/venue_cancel/<strategy_token>-<nanos>-<counter>
+```
+
+- **What the pre-check does:** this is the documented
+  [venue pre-check](live-strategies.md#check-before-trading). It builds every
+  venue from `runtime.json` (claiming the same wallet and API-key locks a live
+  strategy holds; see
+  [One Wallet Per Strategy](live-strategies.md#one-wallet-per-strategy)),
+  cancels the resting orders each account has in the strategy's market(s)
+  ([Orders Resting At Startup](live-strategies.md#orders-resting-at-startup)),
+  reads account position, and exits `0` without connecting to NATS or sending
+  new orders. `--allow-unauthenticated-nats` is passed because `--live` CLI
+  parsing requires it without NATS credentials even though `--max-messages 0`
+  exits before any NATS connection.
+- **Environment, secrets, and temp directory:**
+  - The subprocess inherits the monitor's environment, so lock settings such as
+    `MONTE_WALLET_LOCK_DIR` must match the strategy's.
+  - Secrets are passed only via the `--secrets-env` file path, never on the
+    command line; `risk_monitor` itself never reads `secrets.env` and omits its
+    path from `venue_cancel_started` audit records.
+  - Each attempt uses a fresh directory under
+    `<output_dir>/venue_cancel/<strategy_token>-<nanos>-<counter>` and removes
+    it after the subprocess exits.
+- **Timeout, retry, backoff, and episodes:**
+  - One pre-check may run for up to `60 s`; on timeout the child is killed and
+    the attempt counts as failed.
+  - While the strategy remains offline, any failed attempt (spawn failure,
+    missing file, non-zero exit, timeout, or full worker queue) is retried with
+    exponential backoff starting at `5 s`, doubling on each failure, and capped
+    at `60 s`.
+  - After one `venue_cancel_succeeded` in an offline episode, no further
+    attempts run for that episode.
+  - Once status messages resume, the episode resets; if the strategy later goes
+    silent again, the new offline episode cancels again. Reconnecting the
+    monitor's own NATS connection also resets episodes and starts a fresh full
+    `stale_offline_seconds` silence window.
+- **Observe-only mode:** `--observe-only` never starts the cancel worker and
+  never spawns `monte_bot`; on the offline transition for a strategy with
+  `venue_cancel` configured it writes `observe_only_would_cancel` once per
+  offline episode.
+- **No cancel on a drawdown latch:** a `drawdown_shutdown` latch does **not**
+  run `venue_cancel`. The strategy is online there, and `set_mode: Stopped`
+  makes it cancel its own resting orders.
+- **Same-host lock safety vs. separate host:** on the same host, `monte_bot`'s
+  venue builders claim the same wallet and API-key locks as the live strategy
+  (sharing `MONTE_WALLET_LOCK_DIR`, default `/run/monte-wallets`), so the
+  pre-check refuses while the strategy process is still alive and cannot touch
+  its orders. On a separate host, those locks are per host: a monitor-side NATS
+  outage or network partition could make an online strategy look offline and
+  run its pre-check against it — canceling its live orders and, on on-chain
+  venues, racing the live strategy's transaction nonce with the shared wallet
+  key. Run `venue_cancel` only when the monitor shares the host with the
+  strategy (or only if you explicitly accept that risk). The monitor host also
+  needs `monte_bot` and each configured strategy's `runtime.json`,
+  `strategy.json`, and `secrets.env`.
+- **Coverage caveat:** what gets canceled is whatever the strategy's own
+  startup pre-check cancels — resting orders in the strategy's market(s) on
+  every configured venue. If a venue's startup refuses (for example, orders
+  resting on another market of the same account or a pending transaction),
+  `monte_bot` exits non-zero and the monitor logs `venue_cancel_failed`. It
+  does **not** flatten open positions.
 
 ### Invalid PnL Marks
 
@@ -402,6 +542,7 @@ applicable: `strategy_id`, `session_id`, `sequence`, `mode`, `pnl`, `cum_pnl`,
 | `latch_set` | Cumulative drawdown reached `drawdown_shutdown`; strategy latched and state persisted. |
 | `latch_cleared` | Operator cleared the latch via `clear_latch`; monitor high-water mark reset to current `cum_pnl`. |
 | `observe_only_would_stop` | Drawdown breached `drawdown_shutdown` while running with `--observe-only` (no latch or control sent). |
+| `observe_only_would_cancel` | Strategy with `venue_cancel` configured went offline while running with `--observe-only` (emitted once per offline episode; no pre-check spawned). |
 | `control_sent` | `set_mode: Stopped` request sent to the strategy's `control_subject`. |
 | `control_accepted` | Strategy accepted the `set_mode: Stopped` request. |
 | `control_rejected` | Strategy rejected the control request (will retry with backoff). |
@@ -414,8 +555,11 @@ applicable: `strategy_id`, `session_id`, `sequence`, `mode`, `pnl`, `cum_pnl`,
 | `strategy_unmonitored` | A status arrived for a strategy the config does not monitor (`monitor_unlisted: false` and no entry). |
 | `clear_latch_rejected` | A `clear_latch` request was refused (unknown strategy, bad request, or observe-only monitor). |
 | `status_invalid` | A status-subject message could not be parsed. |
-| `status_stale` | No status received from the strategy for `stale_warn_seconds`. |
-| `status_offline` | No status received from the strategy for `stale_offline_seconds`. |
+| `status_stale` | No status received from the strategy for `stale_warn_seconds` while connected to NATS. |
+| `status_offline` | No status received from the strategy for `stale_offline_seconds` while connected to NATS (triggers offline venue cancel when `venue_cancel` is configured). |
+| `venue_cancel_started` | Offline venue-cancel pre-check started for a strategy (`detail` records `runtime_config` and `strategy_config` paths). |
+| `venue_cancel_succeeded` | Offline venue-cancel pre-check exited `0` (no further attempts run during this offline episode). |
+| `venue_cancel_failed` | Offline venue-cancel pre-check failed to spawn, exited non-zero, timed out after `60 s`, or could not be queued (`detail` includes exit status/timeout and capped last stderr/stdout lines; retried with `5 s`–`60 s` backoff while offline). |
 | `status_sequence_gap` | Skipped `sequence` observed within the same `session_id`; newer status still applied. |
 | `status_sequence_regressed` | An older `sequence` arrived within the same `session_id`; ignored (once per episode). |
 | `pnl_mark_invalid` | Strategy reported `pnl_mark_valid: false` or `pnl: null` (emitted once per invalid episode). |
@@ -455,9 +599,16 @@ What happens:
   `monte_bot` on `strategy.<id>.status`. Independent PnL recomputation from
   fills and live market data — alongside external order-size, resting-notional,
   and order-rate limits — is planned as a later phase.
-- **No automatic inventory flattening:** `Stopped` mode cancels resting orders
-  and stops new quotes, leaving any open inventory exposed until an operator
-  reduces or hedges it.
+- **No automatic inventory flattening:** `Stopped` mode and offline venue
+  cancel only cancel resting orders and block new quotes, leaving any open
+  inventory exposed until an operator reduces or hedges it.
+- **Offline venue cancel caveats:** offline cancellation runs `monte_bot`'s
+  live startup pre-check (`--live --max-messages 0`), so the monitor host needs
+  `monte_bot` plus each configured strategy's `runtime.json`, `strategy.json`,
+  and `secrets.env`. Its live-strategy safety fence relies on same-host wallet
+  and API-key locks (`MONTE_WALLET_LOCK_DIR`), it fails when venue startup
+  refuses (such as orders resting on another market of the same account), and
+  it does not flatten open positions.
 - **Inter-session price moves:** price changes on open inventory while a
   strategy process is down between sessions are not captured in `carried_pnl`.
 - **Manual deployment for now:** managed systemd unit generation and automated
