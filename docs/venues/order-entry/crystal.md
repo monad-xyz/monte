@@ -1,6 +1,6 @@
 # Crystal Order Entry
 
-Live trading on Crystal's on-chain spot Central Limit Order Book (CLOB) on Monad (chain 143), sending each order as the strategy wallet's own transaction through Crystal's router.
+Live trading on Crystal's on-chain spot Central Limit Order Book (CLOB) on Monad (chain 143), sending orders as the strategy wallet's own transactions through Crystal's router: one `batchOrders` transaction for a strategy cycle's limits and cancels, one transaction for a request on its own.
 
 | | |
 | --- | --- |
@@ -14,7 +14,7 @@ Live trading on Crystal's on-chain spot Central Limit Order Book (CLOB) on Monad
 | **Fees** | Reported on chain logs (`fills_report_fees: true`) · default sim fees: `-0.5` / `3.5` bps (stable `0` / `1`) |
 | **Position & margin** | Spot (`target_base_quantity` required); `deposited_balances` required (`true` = Crystal deposits, `false` = wallet approval) |
 | **Startup** | Cancels own market's cloid orders; other market or pending tx stops startup |
-| **Shutdown** | Individual cancel per resting order (`shutdown_grace_secs`: `30` s) |
+| **Shutdown** | One cancel per resting order, sent together as `batchOrders` transactions (`shutdown_grace_secs`: `30` s) |
 | **Dead-man switch** | None |
 | **Reconnect & recovery** | Retries failed polls (20 consecutive stops worker); fatal error triggers worker sweep of cloid orders |
 | **Market data** | [Crystal Market Data](../market-data/crystal.md) (not used for fills — polling reads venue logs directly) |
@@ -37,6 +37,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **No gas estimate** | Calls that would revert (e.g. crossing post-only) revert on chain and map to rejections; off-tick / below-min fail before send (both count toward [submit-reject policy](../../architecture/prod-strategy-architecture.md#submit-rejects)) |
 | **Client order IDs (`cloid`)** | Assigned at submit before sending |
 | **Pre-ack cancels** | Cancels can be sent while submit is pending (later nonce lands after submit). If submit reverts, `cancelOrder` succeeds with no event and only the submit reject is reported; cloid stays reserved until cancel receipt |
+| **Batches** | A strategy cycle's limits and cancels (a Quoter's levels, a re-quote, shutdown's cancels) go out as one `batchOrders` transaction, at most 100 actions each. A request refused before sending is left out and rejected alone. Crystal skips a batch action that changes nothing instead of reverting the others: a limit that would cross is reported rejected from the receipt (`PostOnlyWouldCross`, no revert), a cancel of an order already filled is reported accepted. A reverted batch rejects its limits and rolls back its cancels (`BatchRolledBack`), so those orders still rest and are canceled again one by one. A cycle of one request, or one with a replace or an IOC, goes out one transaction per request |
 | **Cancel-all** | None (`batchOrders` takes one cancel action per order) |
 
 ### Modify
@@ -74,7 +75,7 @@ Shutdown:
 
 | Event | Behavior |
 | --- | --- |
-| **Graceful shutdown** | Individual cancel per resting order |
+| **Graceful shutdown** | One cancel per resting order, sent together as `batchOrders` transactions of at most 100 |
 | **Shutdown grace** | `shutdown_grace_secs` (default `30` s) |
 | **Dead-man switch** | None |
 | **Fatal sweep** | Once unhealthy, refuses all requests (including shutdown cancels); waits for in-flight txs, reads cloid orders, cancels them, and confirms none remain (`Crystal swept its resting orders after its fatal error`; check by hand if sweep fails) |
@@ -130,6 +131,6 @@ Shutdown:
 | --- | --- |
 | Code | `crates/venues/src/crystal/` (`crystal-oe` thread); shared worker/sweep in `crates/venues/src/evm/live.rs` |
 | Send timing | One thread per tx via `eth_sendRawTransactionSync` ([Sending](../../architecture/prod-strategy-architecture.md#sending), [Nonces](../../architecture/prod-strategy-architecture.md#nonces)); `send_start_ts` / `send_done_ts` are call start and receipt times |
-| Gas limits (`abi.rs`) | Limit / replace `350,000` · Cancel `250,000` · IOC `600,000` |
+| Gas limits (`abi.rs`) | Limit / replace `350,000` · Cancel `250,000` · IOC `600,000` · Batch `300,000` + `140,000` per limit + `40,000` per cancel (52 limits: 7.58M in one transaction instead of 18.2M in 52) |
 | Capabilities (`CRYSTAL`) | `client_order_ids: true` (`replaceOrder` keeps cloid), `modify: Supported` (`rejected_modify_keeps_parent: true`), `requires_post_only: true`, `fills_report_fees: true`, `cancel_all: false` |
 | Checked live | No funded order has been placed through the adapter yet |

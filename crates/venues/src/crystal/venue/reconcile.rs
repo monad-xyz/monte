@@ -1,5 +1,6 @@
 use super::*;
 use crate::crystal::events::decode;
+use crate::evm::transport::ChainLog;
 use monte_execution::RejectReason;
 
 pub(super) fn apply(
@@ -9,7 +10,14 @@ pub(super) fn apply(
     owner: &str,
     receipt: ChainReceipt,
 ) -> Result<Vec<OrderEvent>> {
-    let pending = state.pending.remove(&receipt.transaction_hash);
+    let mut actions = state
+        .pending
+        .remove(&receipt.transaction_hash)
+        .unwrap_or_default();
+    if actions.len() > 1 {
+        return apply_batch(state, params, router, owner, receipt, actions);
+    }
+    let pending = actions.pop();
     let timestamp = receipt.timestamp;
     let tx = Some(receipt.transaction_hash.clone());
     let mut events = Vec::new();
@@ -36,19 +44,7 @@ pub(super) fn apply(
         }
         return Ok(events);
     }
-    let mut decoded = Vec::new();
-    let mut last_index = None;
-    for log in receipt.logs {
-        let index = u64::from_str_radix(log.log_index.trim_start_matches("0x"), 16)
-            .map_err(|_| error("invalid log index"))?;
-        if last_index.is_some_and(|prev| index <= prev) {
-            return Err(error("Crystal logs duplicate or out of order"));
-        }
-        last_index = Some(index);
-        for event in decode(&log, router, &params.market_address, owner)? {
-            decoded.push((index, event));
-        }
-    }
+    let decoded = decode_logs(receipt.logs, params, router, owner)?;
     if let Some((id, Action::Submit)) = &pending {
         let order = state.orders.get_mut(id).unwrap();
         if order.ioc {
@@ -294,6 +290,153 @@ pub(super) fn apply(
                     "successful Crystal cancel of live order made no matching order change",
                 ));
             }
+        }
+    }
+    Ok(events)
+}
+
+/// This account's events in a receipt's logs, each with its log's index.
+fn decode_logs(
+    logs: Vec<ChainLog>,
+    params: &CrystalMarketParams,
+    router: &str,
+    owner: &str,
+) -> Result<Vec<(u64, CrystalEvent)>> {
+    let mut decoded = Vec::new();
+    let mut last_index = None;
+    for log in logs {
+        let index = u64::from_str_radix(log.log_index.trim_start_matches("0x"), 16)
+            .map_err(|_| error("invalid log index"))?;
+        if last_index.is_some_and(|prev| index <= prev) {
+            return Err(error("Crystal logs duplicate or out of order"));
+        }
+        last_index = Some(index);
+        for event in decode(&log, router, &params.market_address, owner)? {
+            decoded.push((index, event));
+        }
+    }
+    Ok(decoded)
+}
+
+/// Apply the receipt of a `batchOrders` transaction: `actions` are its limits
+/// and cancels in the order they were sent, and Crystal logs one order update
+/// for each that changed the book.
+fn apply_batch(
+    state: &mut State,
+    params: &CrystalMarketParams,
+    router: &str,
+    owner: &str,
+    receipt: ChainReceipt,
+    actions: Vec<(InternalOrderId, Action)>,
+) -> Result<Vec<OrderEvent>> {
+    let timestamp = receipt.timestamp;
+    let tx = Some(receipt.transaction_hash.clone());
+    if !receipt.success {
+        // The cancels were rolled back with the batch: their orders still
+        // rest, and each needs a cancel of its own.
+        return Ok(actions
+            .into_iter()
+            .map(|(id, action)| {
+                let reason = match action {
+                    Action::Cancel => RejectReason::BatchRolledBack,
+                    _ => reverted(),
+                };
+                rejected(id, &action, timestamp, tx.clone(), reason)
+            })
+            .collect());
+    }
+    let mut events = Vec::new();
+    let mut applied = vec![false; actions.len()];
+    for (_, event) in decode_logs(receipt.logs, params, router, owner)? {
+        let CrystalEvent::Order {
+            kind,
+            side,
+            price,
+            id: pointer,
+            size,
+        } = event
+        else {
+            return Err(error("unexpected Crystal trade in an order batch"));
+        };
+        let cloid = (pointer >> 41) as u16;
+        let rests = kind == 2 || kind == 3;
+        // The first action not yet applied that this update can be for.
+        let Some(position) = actions.iter().enumerate().position(|(i, (id, action))| {
+            !applied[i]
+                && state.orders[id].cloid == cloid
+                && match action {
+                    Action::Submit => rests,
+                    Action::Cancel => kind <= 1,
+                    Action::Replace { .. } => false,
+                }
+        }) else {
+            return Err(error("unexpected Crystal order mutation"));
+        };
+        applied[position] = true;
+        let id = actions[position].0.clone();
+        let order = state.orders.get_mut(&id).unwrap();
+        if order.side != side {
+            return Err(error("Crystal order side mismatch"));
+        }
+        if price != order.raw_price || size != order.raw_size {
+            return Err(error(if rests {
+                "Crystal placement differs from request"
+            } else {
+                "Crystal cancel differs from tracked order"
+            }));
+        }
+        if rests {
+            order.live = true;
+            order.placed = true;
+            events.push(OrderEvent::Accepted {
+                timestamp,
+                internal_order_id: id,
+                venue_order_id: VenueOrderId::from(cloid.to_string()),
+                transaction_hash: tx.clone(),
+            });
+        } else {
+            if !order.live {
+                return Err(error("Crystal cancel differs from tracked order"));
+            }
+            order.live = false;
+            events.push(OrderEvent::CancelAccepted {
+                timestamp,
+                internal_order_id: id,
+                transaction_hash: tx.clone(),
+            });
+        }
+    }
+    for ((id, action), applied) in actions.into_iter().zip(applied) {
+        if applied {
+            continue;
+        }
+        let order = &state.orders[&id];
+        match action {
+            // Crystal skipped it: it would cross the book or the pool. The
+            // other reasons it skips a limit for (price out of range, size
+            // below the minimum, cloid in use) are refused before sending.
+            Action::Submit => events.push(OrderEvent::Rejected {
+                timestamp,
+                internal_order_id: id,
+                reason: RejectReason::PostOnlyWouldCross(
+                    "Crystal did not rest the order".to_owned(),
+                ),
+                transaction_hash: tx.clone(),
+            }),
+            Action::Cancel if order.live => {
+                return Err(error(
+                    "successful Crystal cancel of live order made no matching order change",
+                ));
+            }
+            // The order left the book before the batch landed. One that
+            // never rested was already reported rejected.
+            Action::Cancel if order.placed => events.push(OrderEvent::CancelAccepted {
+                timestamp,
+                internal_order_id: id,
+                transaction_hash: tx.clone(),
+            }),
+            Action::Cancel => {}
+            Action::Replace { .. } => return Err(error("Crystal batch holds a replace")),
         }
     }
     Ok(events)

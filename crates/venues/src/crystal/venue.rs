@@ -1,12 +1,13 @@
 mod reconcile;
+use super::abi::MAX_BATCH_ACTIONS;
 use super::{
-    ChainReceipt, ChainTransport, CrystalCall, CrystalEvent, CrystalMarketParams, Result, error,
-    invalid_order, not_live,
+    BatchAction, ChainReceipt, ChainTransport, CrystalCall, CrystalEvent, CrystalMarketParams,
+    Result, error, invalid_order, not_live,
 };
 use monte_core::{InternalOrderId, OrderType, Side, TimeInForce, VenueOrderId};
 use monte_execution::{
-    CancelOrderRequest, ExecutionError, ExecutionVenue, FillLiquidity, OrderEvent, RejectReason,
-    ReplaceOrderRequest, Replacement, SubmitOrderRequest, TimedActionLifecycle,
+    CancelOrderRequest, ExecutionError, ExecutionVenue, FillLiquidity, OrderEvent, OrderRequest,
+    RejectReason, ReplaceOrderRequest, Replacement, SubmitOrderRequest, TimedActionLifecycle,
 };
 use reconcile::apply;
 use std::collections::{BTreeMap, HashMap};
@@ -35,8 +36,37 @@ pub(super) enum Action {
 #[derive(Clone, Default)]
 pub(super) struct State {
     orders: BTreeMap<InternalOrderId, Order>,
-    pending: HashMap<String, (InternalOrderId, Action)>,
+    /// What each unconfirmed transaction does, by hash: one action, or the
+    /// limits and cancels of a batch in the order they were sent.
+    pending: HashMap<String, Vec<(InternalOrderId, Action)>>,
+    /// The actions of a batch that is being put together. They count as
+    /// pending for the requests that follow them into it.
+    unsent: Vec<(InternalOrderId, Action)>,
     next_cloid: u16,
+}
+
+impl State {
+    fn pending_actions(&self) -> impl Iterator<Item = &(InternalOrderId, Action)> {
+        self.pending.values().flatten().chain(&self.unsent)
+    }
+
+    /// The lowest free cloid at or after `next_cloid`. One is free once its
+    /// order is off the book with nothing pending for it.
+    fn free_cloid(&self) -> Result<u16> {
+        (0..1023)
+            .map(|offset| 1 + (self.next_cloid - 1 + offset) % 1023)
+            .find(|candidate| {
+                !self.orders.iter().any(|(id, order)| {
+                    order.cloid == *candidate
+                        && (order.live || self.pending_actions().any(|(pending, _)| pending == id))
+                })
+            })
+            .ok_or_else(|| {
+                ExecutionError::rejecting(RejectReason::NoFreeSlot(
+                    "all 1023 Crystal cloids are in use".to_owned(),
+                ))
+            })
+    }
 }
 
 /// Submission returns once the transaction is sent; its receipt and maker
@@ -130,7 +160,7 @@ impl<T: ChainTransport> CrystalExecutionVenue<T> {
         self.state.orders.get(id).is_some_and(|order| {
             !order.live
                 && !order.ioc
-                && !self.state.pending.values().any(|(pending, action)| {
+                && !self.state.pending_actions().any(|(pending, action)| {
                     pending == id || matches!(action, Action::Replace { parent } if parent == id)
                 })
         })
@@ -160,8 +190,7 @@ impl<T: ChainTransport> CrystalExecutionVenue<T> {
         // a replace of it, keyed by the new order.
         let actions: Vec<(bool, &Action)> = self
             .state
-            .pending
-            .values()
+            .pending_actions()
             .filter(|(pending, action)| {
                 pending == id || matches!(action, Action::Replace { parent } if parent == id)
             })
@@ -233,7 +262,7 @@ impl<T: ChainTransport> CrystalExecutionVenue<T> {
 
     fn collect_timings(&mut self) {
         for (hash, timing) in self.transport.send_timings() {
-            if let Some((id, _)) = self.state.pending.get(&hash) {
+            for (id, _) in self.state.pending.get(&hash).into_iter().flatten() {
                 self.timings
                     .push(TimedActionLifecycle::new(id.clone(), timing));
             }
@@ -251,12 +280,176 @@ impl<T: ChainTransport> CrystalExecutionVenue<T> {
             .transport
             .send(data, call.gas_limit())
             .map_err(|error| error.rejecting_as(RejectReason::NotSent))?;
-        if self.state.pending.insert(hash, (id, action)).is_some() {
+        self.sent(hash, vec![(id, action)]);
+        Ok(())
+    }
+
+    fn sent(&mut self, hash: String, actions: Vec<(InternalOrderId, Action)>) {
+        if self.state.pending.insert(hash, actions).is_some() {
             self.health = Some(error("duplicate Crystal transaction hash"));
             // The transaction has already been submitted. Do not report a safe
             // rejection to the order manager; check_health stops the runner.
         }
-        Ok(())
+    }
+
+    /// The raw price and collateral size of a resting limit order.
+    fn limit_units(&self, request: &SubmitOrderRequest) -> Result<(u128, u128)> {
+        let price = self
+            .params
+            .raw_price(request.price)
+            .map_err(|error| error.rejecting_as(RejectReason::InvalidPrice))?;
+        let base = self
+            .params
+            .raw_base(request.quantity)
+            .map_err(|error| error.rejecting_as(RejectReason::InvalidSize))?;
+        let size = self
+            .params
+            .resting_size(request.side, price, base)
+            .map_err(|error| error.or_rejecting_as(RejectReason::InvalidSize))?;
+        Ok((price, size))
+    }
+
+    /// Send one strategy cycle's resting limits and cancels as `batchOrders`
+    /// transactions, a hundred actions to each, and say for each request
+    /// whether it went out. A request refused here is left out without
+    /// holding back the others.
+    ///
+    /// `None`, with nothing sent, for requests that go out one at a time as
+    /// before: a single request, or a cycle with a replace or an IOC.
+    ///
+    /// Crystal skips a batch action that changes nothing: a limit that would
+    /// cross is reported rejected from the receipt, where on its own it would
+    /// revert.
+    pub fn send_together(&mut self, requests: &[OrderRequest]) -> Option<Vec<Result<()>>> {
+        let rests = |submit: &SubmitOrderRequest| {
+            submit.post_only
+                && submit.order_type != OrderType::Ioc
+                && submit.time_in_force != TimeInForce::Ioc
+        };
+        if requests.len() < 2
+            || !requests.iter().all(|request| match request {
+                OrderRequest::Submit(submit) => rests(submit),
+                OrderRequest::Cancel(_) => true,
+                OrderRequest::Replace(_) => false,
+            })
+        {
+            return None;
+        }
+        if let Err(error) = self.check_health() {
+            return Some(requests.iter().map(|_| Err(error.clone())).collect());
+        }
+        // Each request is pending as soon as it is taken, so that the next
+        // one sees its cloid in use and can cancel the order it rests.
+        let next_cloid = self.state.next_cloid;
+        let mut taken = Vec::new();
+        let mut results: Vec<Result<()>> = requests
+            .iter()
+            .enumerate()
+            .map(|(index, request)| {
+                let (id, action, call) = match request {
+                    OrderRequest::Submit(submit) => self.take_limit(submit)?,
+                    OrderRequest::Cancel(cancel) => {
+                        let cloid = self
+                            .existing(
+                                &cancel.internal_order_id,
+                                &cancel.venue_order_id,
+                                &cancel.instrument,
+                                cancel.side,
+                                true,
+                            )?
+                            .cloid;
+                        (
+                            cancel.internal_order_id.clone(),
+                            Action::Cancel,
+                            BatchAction::Cancel { cloid },
+                        )
+                    }
+                    OrderRequest::Replace(_) => unreachable!("checked above"),
+                };
+                self.state.unsent.push((id.clone(), action.clone()));
+                taken.push((index, id, action, call));
+                Ok(())
+            })
+            .collect();
+        self.state.unsent.clear();
+        // A send that fails leaves nothing on chain. The batches after it are
+        // not sent either: one of them may cancel an order it was to rest.
+        let mut failed: Option<ExecutionError> = None;
+        for batch in taken.chunks(MAX_BATCH_ACTIONS) {
+            let call = CrystalCall::Batch(batch.iter().map(|(_, _, _, call)| *call).collect());
+            let sent = match &failed {
+                Some(error) => Err(error.clone()),
+                None => call
+                    .encode(&self.params.market_address, self.deposited_balances)
+                    .map_err(|error| error.or_rejecting_as(RejectReason::InvalidOrder))
+                    .and_then(|data| {
+                        self.transport
+                            .send(data, call.gas_limit())
+                            .map_err(|error| error.rejecting_as(RejectReason::NotSent))
+                    }),
+            };
+            match sent {
+                Ok(hash) => self.sent(
+                    hash,
+                    batch
+                        .iter()
+                        .map(|(_, id, action, _)| (id.clone(), action.clone()))
+                        .collect(),
+                ),
+                Err(error) => {
+                    for (index, id, action, _) in batch {
+                        if matches!(action, Action::Submit) {
+                            self.state.orders.remove(id);
+                        }
+                        results[*index] = Err(error.clone());
+                    }
+                    failed = Some(error);
+                }
+            }
+        }
+        if results.iter().all(Result::is_err) {
+            self.state.next_cloid = next_cloid;
+        }
+        Some(results)
+    }
+
+    /// Track a resting limit order under the next free cloid.
+    fn take_limit(
+        &mut self,
+        request: &SubmitOrderRequest,
+    ) -> Result<(InternalOrderId, Action, BatchAction)> {
+        if request.instrument != self.params.instrument {
+            return Err(invalid_order("Crystal instrument mismatch"));
+        }
+        if self.state.orders.contains_key(&request.internal_order_id) {
+            return Err(invalid_order("internal order ID cannot be reused"));
+        }
+        let (price, size) = self.limit_units(request)?;
+        let cloid = self.state.free_cloid()?;
+        self.state.next_cloid = 1 + cloid % 1023;
+        self.state.orders.insert(
+            request.internal_order_id.clone(),
+            Order {
+                cloid,
+                side: request.side,
+                raw_price: price,
+                raw_size: size,
+                remaining: request.quantity,
+                live: false,
+                placed: false,
+                ioc: false,
+            },
+        );
+        Ok((
+            request.internal_order_id.clone(),
+            Action::Submit,
+            BatchAction::Limit {
+                side: request.side,
+                price,
+                size,
+                cloid,
+            },
+        ))
     }
 }
 
@@ -286,28 +479,7 @@ impl<T: ChainTransport> ExecutionVenue for CrystalExecutionVenue<T> {
             .params
             .raw_base(request.quantity)
             .map_err(|error| error.rejecting_as(RejectReason::InvalidSize))?;
-        let cloid = if ioc {
-            0
-        } else {
-            (0..1023)
-                .map(|offset| 1 + (self.state.next_cloid - 1 + offset) % 1023)
-                .find(|candidate| {
-                    !self.state.orders.iter().any(|(id, order)| {
-                        order.cloid == *candidate
-                            && (order.live
-                                || self
-                                    .state
-                                    .pending
-                                    .values()
-                                    .any(|(pending, _)| pending == id))
-                    })
-                })
-                .ok_or_else(|| {
-                    ExecutionError::rejecting(RejectReason::NoFreeSlot(
-                        "all 1023 Crystal cloids are in use".to_owned(),
-                    ))
-                })?
-        };
+        let cloid = if ioc { 0 } else { self.state.free_cloid()? };
         let size = if ioc {
             base
         } else {
