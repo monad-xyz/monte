@@ -51,15 +51,17 @@ use super::*;
 
 mod book_truth;
 mod feed;
+mod feed_validity;
 mod market;
 mod plan;
 mod rng;
 mod safety;
+mod stream;
 mod venue;
 mod world;
 
 pub(super) use feed::Crashed;
-use plan::{Plan, REFERENCE, TICK_SIZE, TRADED};
+use plan::{Plan, TICK_SIZE};
 
 #[test]
 #[ignore = "run with SEED, SEEDS or PLAN and --ignored"]
@@ -257,14 +259,9 @@ fn check(plan: &Plan, determinism: bool) -> Result<(), String> {
 /// A Quoter on the traded instrument, valued off the plan's instrument.
 fn runtime_config(plan: &Plan) -> RuntimeConfig {
     let strategy = &plan.strategy;
-    let traded = TRADED;
-    let venue = serde_json::json!({
-        "type": "Hyperliquid",
-        "instrument": traded,
-        "tick_size": TICK_SIZE,
-        "native_id": "MON",
-        "leverage": 1
-    });
+    let traded = plan.market.traded_instrument.as_str();
+    let reference = plan.market.reference_instrument.as_str();
+    let venue = venue_config_json(traded);
     let config = serde_json::json!({
         "strategy_id": "Strategy:simulation",
         "venue": venue,
@@ -289,7 +286,7 @@ fn runtime_config(plan: &Plan) -> RuntimeConfig {
                 "type": "Midpoint",
                 "instrument": strategy.valuation_instrument
             }],
-            "feeds": [{"instrument": traded}, {"instrument": REFERENCE}],
+            "feeds": [{"instrument": traded}, {"instrument": reference}],
             "pnl_mark_signal": "Midpoint:fair",
             // Drawdown limits out of reach, so drawdown never stops the
             // strategy unless an operator lowers them. A short resume delay:
@@ -303,4 +300,85 @@ fn runtime_config(plan: &Plan) -> RuntimeConfig {
         }
     });
     RuntimeConfig::from_json(&config.to_string()).expect("the plan's runtime config is valid")
+}
+
+/// The `venue` section of a runtime config for any sampled simulation traded
+/// instrument.
+fn venue_config_json(traded: &str) -> serde_json::Value {
+    let (exchange, _) = traded
+        .split_once('.')
+        .expect("traded instrument names its venue");
+    match exchange {
+        "HYPERLIQUID" => serde_json::json!({
+            "type": "Hyperliquid",
+            "instrument": traded,
+            "tick_size": TICK_SIZE,
+            "native_id": "MON",
+            "leverage": 1
+        }),
+        "HELLOTRADE" => serde_json::json!({
+            "type": "HelloTrade",
+            "instrument": traded,
+            "tick_size": TICK_SIZE,
+            "native_id": "MON-USD",
+            "leverage": 1
+        }),
+        "COINBASE" => serde_json::json!({
+            "type": "Coinbase",
+            "instrument": traded,
+            "tick_size": TICK_SIZE,
+            "product_id": "MON-USD"
+        }),
+        "OKX" => serde_json::json!({
+            "type": "Okx",
+            "instrument": traded,
+            "tick_size": TICK_SIZE,
+            "native_id": "MON-USDT"
+        }),
+        "LIGHTER" => serde_json::json!({
+            "type": "Lighter",
+            "instrument": traded,
+            "tick_size": TICK_SIZE,
+            "market_index": 1,
+            "account_index": 1,
+            "api_key_index": 4
+        }),
+        "BINANCE" => serde_json::json!({
+            "type": "Binance",
+            "instrument": traded,
+            "tick_size": TICK_SIZE,
+            "symbol": "MONUSDT",
+            "category": "perp",
+            "leverage": 1
+        }),
+        "KRAKEN" => serde_json::json!({
+            "type": "Kraken",
+            "instrument": traded,
+            "tick_size": TICK_SIZE,
+            "native_id": "MON/USD"
+        }),
+        "BYBIT" => serde_json::json!({
+            "type": "Bybit",
+            "instrument": traded,
+            "tick_size": TICK_SIZE,
+            "symbol": "MONUSDT",
+            "category": "linear",
+            "leverage": 1
+        }),
+        "KURU2" => serde_json::json!({
+            "type": "Kuru2",
+            "instrument": traded,
+            "tick_size": TICK_SIZE,
+            "market_address": "0x0000000000000000000000000000000000000001",
+            "account_id": 1
+        }),
+        "CRYSTAL" => serde_json::json!({
+            "type": "Crystal",
+            "instrument": traded,
+            "tick_size": TICK_SIZE,
+            "market_address": "0x0000000000000000000000000000000000000002",
+            "deposited_balances": true
+        }),
+        other => panic!("unsupported simulation traded venue: {other} ({traded})"),
+    }
 }

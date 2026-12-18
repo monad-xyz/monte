@@ -5,11 +5,12 @@
 //! that packet's source timestamp (including trade impact on leading-trade
 //! venues), with strictly ordered, positive, finite, uncrossed levels.
 
+use super::feed::BookFaults;
 use super::market::{Book, MarketEvent, MarketEventKind};
 use monte_core::{InstrumentId, Side};
 use monte_engine::{MarketDataEngine, MarketDataPacket};
 use monte_feed::{FeedBookLevel, SourceExchange};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const PRICE_TOLERANCE: f64 = 1e-12;
 /// Matches `TRADE_IMPACT_QTY_EPSILON` in `monte_feed`.
@@ -23,13 +24,20 @@ pub(super) struct BookTruthOracle {
     /// Key into `truth[inst]` for the last packet applied in the current process.
     last_expected: BTreeMap<InstrumentId, (u64, bool)>,
     /// Queued packet verified once `StrategyRunner` finishes applying it.
-    pending: Option<(InstrumentId, u64, bool)>,
+    pending: Option<(InstrumentId, u64, bool, bool)>,
+    faults: BookFaults,
+    /// Last applied book timestamp per instrument in the current process.
+    last_book_ts: BTreeMap<InstrumentId, u64>,
+    /// Stateful instruments whose book diverged due to a synthetic drop/garble,
+    /// an injected crossed fault on an incremental stream, or a mid-stream
+    /// restart without a snapshot; cleared on the next clean full snapshot.
+    tainted_until_snapshot: BTreeSet<InstrumentId>,
     process: usize,
     violations: Vec<String>,
 }
 
 impl BookTruthOracle {
-    pub(super) fn new(market: &[MarketEvent]) -> Self {
+    pub(super) fn new(market: &[MarketEvent], faults: BookFaults) -> Self {
         let mut truth: BTreeMap<InstrumentId, BTreeMap<(u64, bool), Book>> = BTreeMap::new();
         for event in market {
             let instrument = InstrumentId::from(AsRef::<str>::as_ref(&event.instrument));
@@ -55,6 +63,7 @@ impl BookTruthOracle {
         }
         Self {
             truth,
+            faults,
             ..Self::default()
         }
     }
@@ -62,6 +71,15 @@ impl BookTruthOracle {
     pub(super) fn begin_process(&mut self, process: usize) {
         self.process = process;
         self.last_expected.clear();
+        self.last_book_ts.clear();
+        self.tainted_until_snapshot.clear();
+        if process > 0 {
+            for inst in &self.faults.stateful {
+                if !SourceExchange::from_instrument(inst).feed_waits_for_a_snapshot() {
+                    self.tainted_until_snapshot.insert(inst.clone());
+                }
+            }
+        }
         self.pending = None;
     }
 
@@ -80,12 +98,18 @@ impl BookTruthOracle {
             .updates()
             .iter()
             .any(|u| u.as_trade_update().is_some());
-        self.pending = Some((packet.instrument().clone(), packet.timestamp(), is_trade));
+        let is_snapshot = packet.updates().iter().any(|u| u.as_book_snapshot().is_some());
+        self.pending = Some((
+            packet.instrument().clone(),
+            packet.timestamp(),
+            is_trade,
+            is_snapshot,
+        ));
     }
 
     /// Verify the last queued packet once it has been applied to `market_data`.
     pub(super) fn flush_pending(&mut self, market_data: &MarketDataEngine) {
-        let Some((instrument, packet_ts, is_trade)) = self.pending.take() else {
+        let Some((instrument, packet_ts, is_trade, is_snapshot)) = self.pending.take() else {
             return;
         };
         let Some(matched) = self
@@ -100,6 +124,21 @@ impl BookTruthOracle {
             ));
             return;
         };
+        let is_crossed_fault = self.faults.crossed.contains(&(instrument.clone(), packet_ts));
+        if !is_trade {
+            if let Some(prev_ts) = self.last_book_ts.insert(instrument.clone(), packet_ts)
+                && let Some(lost) = self.faults.lost_stateful.get(&instrument)
+                && lost.iter().any(|&ts| ts > prev_ts && ts < packet_ts)
+            {
+                self.tainted_until_snapshot.insert(instrument.clone());
+            }
+            if is_crossed_fault && self.faults.stateful.contains(&instrument) {
+                self.tainted_until_snapshot.insert(instrument.clone());
+            }
+            if is_snapshot && !is_crossed_fault {
+                self.tainted_until_snapshot.remove(&instrument);
+            }
+        }
         self.last_expected.insert(instrument.clone(), matched);
 
         for (inst, feed) in market_data.feeds.iter() {
@@ -116,6 +155,14 @@ impl BookTruthOracle {
                 ));
                 continue;
             }
+            for (side, actual, descending) in [("bids", bids, true), ("asks", asks, false)] {
+                if let Some(err) = check_side_structure(side, actual, descending) {
+                    self.violations.push(format!(
+                        "process {} {inst} valid at {instrument}@{packet_ts}: {err}",
+                        self.process
+                    ));
+                }
+            }
             let Some(&expected_key) = self.last_expected.get(inst) else {
                 self.violations.push(format!(
                     "process {} {inst} valid at {instrument}@{packet_ts} before any packet applied",
@@ -123,12 +170,17 @@ impl BookTruthOracle {
                 ));
                 continue;
             };
+            if self.tainted_until_snapshot.contains(inst)
+                || self.faults.crossed.contains(&(inst.clone(), expected_key.0))
+            {
+                continue;
+            }
             let expected = &self.truth[inst][&expected_key];
-            for (side, actual, want, descending) in [
-                ("bids", bids, expected.bids.as_slice(), true),
-                ("asks", asks, expected.asks.as_slice(), false),
+            for (side, actual, want) in [
+                ("bids", bids, expected.bids.as_slice()),
+                ("asks", asks, expected.asks.as_slice()),
             ] {
-                if let Some(err) = check_side(side, actual, want, descending) {
+                if let Some(err) = check_side_values(side, actual, want) {
                     self.violations.push(format!(
                         "process {} {inst} (book@{}, trigger {instrument}@{packet_ts} trade={is_trade}): {err}",
                         self.process, expected_key.0
@@ -163,10 +215,9 @@ fn apply_trade_impact(book: &mut Book, aggressor_side: Side, price: f64, size: f
     }
 }
 
-fn check_side(
+fn check_side_structure(
     side: &str,
     actual: &VecDeque<FeedBookLevel>,
-    expected: &[(f64, f64)],
     descending: bool,
 ) -> Option<String> {
     let mut prev = None::<f64>;
@@ -182,6 +233,14 @@ fn check_side(
         }
         prev = Some(p);
     }
+    None
+}
+
+fn check_side_values(
+    side: &str,
+    actual: &VecDeque<FeedBookLevel>,
+    expected: &[(f64, f64)],
+) -> Option<String> {
     if actual.len() != expected.len() {
         let pairs: Vec<_> = actual.iter().map(|l| (l.price, l.quantity())).collect();
         return Some(format!(

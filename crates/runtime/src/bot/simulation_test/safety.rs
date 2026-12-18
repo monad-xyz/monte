@@ -8,6 +8,7 @@
 //!
 //! Nothing reads internal strategy, actor, order-manager, or feed structs.
 
+use super::feed_validity::FeedValidity;
 use super::plan::Plan;
 use super::*;
 use monte_core::Side;
@@ -29,7 +30,7 @@ struct ProcessSafety {
     delivered_position: f64,
     submitted_ids: BTreeSet<InternalOrderId>,
     operator_modes: OperatorModes,
-    feeds: BTreeMap<InstrumentId, FeedSafety>,
+    feeds: BTreeMap<InstrumentId, FeedValidity>,
 }
 
 /// The modes the strategy may be in, as the operator knows them from
@@ -63,24 +64,6 @@ pub(super) enum ControlAnswer {
     Refused,
     /// The listener gave up waiting, or the answer channel closed.
     None,
-}
-
-#[derive(Default)]
-struct FeedSafety {
-    seeded: bool,
-    crossed: bool,
-}
-
-impl FeedSafety {
-    fn invalid_reason(&self) -> Option<&'static str> {
-        if !self.seeded {
-            Some("unseeded")
-        } else if self.crossed {
-            Some("crossed")
-        } else {
-            None
-        }
-    }
 }
 
 impl SafetyMonitor {
@@ -146,8 +129,7 @@ impl SafetyMonitor {
         let feeds = self
             .required_feeds
             .iter()
-            .cloned()
-            .map(|instrument| (instrument, FeedSafety::default()))
+            .map(|instrument| (instrument.clone(), FeedValidity::new(instrument)))
             .collect();
         self.process = Some(ProcessSafety {
             process,
@@ -158,42 +140,16 @@ impl SafetyMonitor {
         });
     }
 
-    /// Observe a wire message `SimFeed` is handing to `drive_live`.
-    pub(super) fn on_message_delivered(&mut self, message: &NatsMessage) {
+    /// Observe a wire message `SimFeed` hands to `drive_live` at `now_ns`.
+    pub(super) fn on_message_delivered(&mut self, now_ns: u64, message: &NatsMessage) {
         let Some(proc_state) = self.process.as_mut() else {
             return;
         };
         let Ok(Some(envelope)) = parse_market_data_envelope(&message.payload) else {
             return;
         };
-        let Some(feed) = proc_state.feeds.get_mut(&envelope.meta.instrument) else {
-            return;
-        };
-        let Some(packet) = envelope.packet else {
-            return;
-        };
-
-        for update in packet.updates() {
-            if let Some(snapshot) = update.as_book_snapshot() {
-                let best_bid = snapshot
-                    .bids
-                    .iter()
-                    .filter(|l| l.quantity() > 0.0)
-                    .map(|l| l.price)
-                    .max_by(f64::total_cmp);
-                let best_ask = snapshot
-                    .asks
-                    .iter()
-                    .filter(|l| l.quantity() > 0.0)
-                    .map(|l| l.price)
-                    .min_by(f64::total_cmp);
-                if best_bid.is_some() || best_ask.is_some() {
-                    feed.seeded = true;
-                }
-                feed.crossed = matches!((best_bid, best_ask), (Some(b), Some(a)) if b > a);
-            } else if update.updates_book() {
-                feed.seeded = true;
-            }
+        if let Some(feed) = proc_state.feeds.get_mut(&envelope.meta.instrument) {
+            feed.on_envelope(now_ns, &envelope.meta, envelope.packet.as_ref());
         }
     }
 
@@ -378,9 +334,9 @@ impl SafetyMonitor {
             ));
         }
 
-        // Feed-validity gating (unseeded or strictly crossed required feeds).
+        // Feed-validity gating (unseeded, gapped, or strictly crossed required feeds).
         for (instrument, feed) in &proc_state.feeds {
-            if let Some(reason) = feed.invalid_reason() {
+            if let Some(reason) = feed.invalid_reason(now_ns) {
                 fail(format!("sent while feed {instrument} is {reason}"));
             }
         }

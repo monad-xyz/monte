@@ -23,7 +23,7 @@
 
 use super::book_truth::BookTruthOracle;
 use super::market::{MarketEvent, MarketEventKind};
-use super::plan::{Plan, TRADED, VenuePlan};
+use super::plan::{Plan, VenuePlan};
 use super::rng::Rng;
 use super::safety::SafetyMonitor;
 use super::*;
@@ -53,7 +53,7 @@ struct Resting {
 }
 
 pub(super) struct Venue {
-    traded: &'static str,
+    traded: String,
     plan: VenuePlan,
     safety: Rc<RefCell<SafetyMonitor>>,
     latency_rng: Rng,
@@ -91,7 +91,7 @@ impl Venue {
     ) -> Self {
         let rng = |name: &str| Rng::new(plan.seed, &format!("venue:{name}"));
         Self {
-            traded: TRADED,
+            traded: plan.market.traded_instrument.clone(),
             plan: plan.venue.clone(),
             safety,
             latency_rng: rng("latency"),

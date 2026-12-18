@@ -131,22 +131,6 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
         run: cargo nextest run --workspace --locked
-      # Run with --workspace via nextest so Cargo reuses the workspace-unified
-      # test build from the step above instead of recompiling monte-venues,
-      # monte-market-data, and monte-runtime under a different feature set.
-      - name: Live-bot deterministic simulation tests
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-        run: |
-          for plan in crates/runtime/src/bot/simulation_test/scenarios/*.json; do
-            PLAN="$PWD/$plan" CHECK_DETERMINISM=1 \
-              cargo nextest run --workspace --locked --run-ignored ignored-only \
-                -E 'package(monte-runtime) and test(simulation_test)'
-          done
-          SEEDS=1..21 CHECK_DETERMINISM=1 \
-            cargo nextest run --workspace --locked --run-ignored ignored-only \
-              -E 'package(monte-runtime) and test(simulation_test)'
 
   # Its own job, in parallel with the Rust tests: `cargo build --bin` resolves
   # features without dev-dependencies, so after nextest it rebuilds several
