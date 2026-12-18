@@ -430,6 +430,20 @@ impl OrderManager {
     ) -> Result<Option<OrderEvent>, OrderManagerError> {
         let internal_order_id = event.internal_order_id().clone();
         if !self.orders.contains_key(&internal_order_id) && self.was_pruned(&internal_order_id) {
+            if let OrderEvent::Filled {
+                side,
+                price,
+                quantity,
+                ..
+            } = event
+            {
+                return Err(OrderManagerError::PrunedOrderFill {
+                    internal_order_id,
+                    side,
+                    price,
+                    quantity,
+                });
+            }
             return Ok(None);
         }
         let index_update = {
@@ -551,8 +565,9 @@ impl OrderManager {
 
     /// Whether `internal_order_id` names an order this manager created that
     /// is no longer kept: its id has this strategy's prefix and a nonce
-    /// already issued, and it was not reverted as unsent. A late event for a
-    /// pruned order is ignored rather than failing.
+    /// already issued, and it was not reverted as unsent. Late non-fill events
+    /// for a pruned order are ignored; late fills fail so real position
+    /// changes are never dropped.
     fn was_pruned(&self, internal_order_id: &InternalOrderId) -> bool {
         if self.reverted_order_ids.contains(internal_order_id) {
             return false;

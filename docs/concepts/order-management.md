@@ -85,7 +85,8 @@ ID.
 | `PendingSubmitAndCancel` | Accepted | `PendingCancel` |
 | `PendingSubmitAndCancel` | Rejected | `Rejected` |
 | `PendingSubmitAndCancel` | Cancel accepted | `Canceled` |
-| `PendingSubmitAndCancel` | Cancel rejected | `PendingSubmit` |
+| `PendingSubmitAndCancel` | Cancel rejected as `order already filled` | `PendingFill` |
+| `PendingSubmitAndCancel` | Cancel rejected for any other reason | `PendingSubmit` |
 | `Resting` | Cancel or modify sent | `PendingCancel` |
 | `PendingCancel` | Cancel accepted | `Canceled` |
 | `PendingCancel` | Cancel rejected as `order already filled` | `PendingFill` |
@@ -101,8 +102,10 @@ ID.
   state, in market time, so a long run does not keep every order it placed.
   A fill that arrives for a canceled order later than that no longer
   matches it.
-- A later event for a pruned order is ignored. An event for an order the
-  manager never created is still an error.
+- A later non-fill event for a pruned order is ignored. A late fill for a
+  pruned order returns `OrderManagerError::PrunedOrderFill` (failing closed so
+  position cannot drift silently). An event for an order the manager never
+  created is still `OrderManagerError::UnknownOrder`.
 - `Filled` orders are kept.
 
 ```mermaid
@@ -113,6 +116,7 @@ stateDiagram-v2
         PendingSubmit --> Resting: accepted, or partial fill
         PendingSubmit --> PendingSubmitAndCancel: cancel sent, if the venue allows it
         PendingSubmitAndCancel --> PendingSubmit: cancel rejected
+        PendingSubmitAndCancel --> PendingFill: cancel rejected as already filled
         PendingSubmitAndCancel --> PendingCancel: accepted, or partial fill
         Resting --> PendingCancel: cancel or modify sent
         PendingCancel --> Resting: cancel rejected

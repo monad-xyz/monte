@@ -98,7 +98,11 @@ pub(crate) fn apply_cancel_rejected(
             Ok(true)
         }
         OrderStatus::PendingSubmitAndCancel => {
-            order.status = OrderStatus::PendingSubmit;
+            order.status = if *reason == RejectReason::OrderAlreadyFilled {
+                OrderStatus::PendingFill
+            } else {
+                OrderStatus::PendingSubmit
+            };
             order.replaced_by = None;
             order.updated_timestamp = timestamp;
             Ok(true)

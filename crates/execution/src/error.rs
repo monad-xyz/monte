@@ -1,5 +1,5 @@
 use crate::{OrderStatus, RejectReason};
-use monte_core::InternalOrderId;
+use monte_core::{InternalOrderId, Side};
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -9,6 +9,12 @@ pub enum OrderManagerError {
         message: String,
     },
     UnknownOrder(InternalOrderId),
+    PrunedOrderFill {
+        internal_order_id: InternalOrderId,
+        side: Side,
+        price: f64,
+        quantity: f64,
+    },
     InvalidTransition {
         internal_order_id: InternalOrderId,
         status: OrderStatus,
@@ -24,6 +30,17 @@ impl fmt::Display for OrderManagerError {
             }
             Self::UnknownOrder(internal_order_id) => {
                 write!(f, "unknown order {internal_order_id}")
+            }
+            Self::PrunedOrderFill {
+                internal_order_id,
+                side,
+                price,
+                quantity,
+            } => {
+                write!(
+                    f,
+                    "fill received for pruned order {internal_order_id} ({side:?} {quantity} @ {price}); reconciliation required"
+                )
             }
             Self::InvalidTransition {
                 internal_order_id,
