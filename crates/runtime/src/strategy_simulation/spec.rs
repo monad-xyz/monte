@@ -25,6 +25,9 @@ use std::{
 #[serde(deny_unknown_fields)]
 struct RawSimulationSpec {
     #[serde(default)]
+    include_funding: bool,
+    funding_root: Option<PathBuf>,
+    #[serde(default)]
     strategy_path: Option<PathBuf>,
     market_data_root: PathBuf,
     instruments: Vec<InstrumentId>,
@@ -81,6 +84,7 @@ struct RawSimulationCaseSpec {
 
 #[derive(Clone, Debug)]
 pub(crate) struct SimulationSpec {
+    pub(crate) funding: Option<monte_market_data::funding::Schedule>,
     pub(crate) strategy_cases: Vec<SimulationStrategyCaseSpec>,
     pub(crate) market_data_root: PathBuf,
     pub(crate) instruments: Vec<InstrumentId>,
@@ -140,6 +144,7 @@ impl SimulationSpec {
         let strategy_cases = raw.load_strategy_cases(path)?;
         let simulators = raw.load_simulators()?;
         let spec = Self {
+            funding: None,
             strategy_cases,
             market_data_root: raw.market_data_root,
             // Two names for one market (`KURU1.MONUSDC`, `KURU1.MONUSDC`) read
@@ -165,6 +170,19 @@ impl SimulationSpec {
             .iter()
             .map(|simulator| &simulator.instrument)
             .collect();
+        let funding = if raw.include_funding {
+            let root = raw
+                .funding_root
+                .unwrap_or_else(|| spec.market_data_root.with_file_name("univ"));
+            Some(monte_market_data::funding::load(
+                &root,
+                simulated.iter().copied(),
+                spec.start_ns,
+                spec.end_ns,
+            )?)
+        } else {
+            None
+        };
         let gas = resolve_gas(&simulated, &raw.gas, |instrument| {
             recorded_base_asset(&spec.market_data_root, instrument.as_str())
                 .with_context(|| format!("failed to read {instrument}'s recorded base asset"))
@@ -173,6 +191,7 @@ impl SimulationSpec {
             order_rules,
             fees,
             gas,
+            funding,
             ..spec
         })
     }

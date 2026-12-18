@@ -1,3 +1,4 @@
+use super::funding::{next_deadline, settle};
 use super::lookahead::LookaheadReplayHandler;
 use super::output::SimulationPostTradeSink;
 #[cfg(feature = "profiling")]
@@ -6,6 +7,7 @@ use super::records::{SimulationStateRecord, record_latest_metrics_and_state};
 use monte_core::{BookEvent, InstrumentId, SignalId, Timestamp};
 use monte_engine::{ClockTick, EventLoopHandler, MarketDataEngine, MarketDataPacket};
 use monte_execution::{ExecutionVenue, OrderEvent, OrderRequest};
+use monte_market_data::funding::Schedule;
 use monte_post_trade::ActionTriggerType;
 use monte_signals::SignalSnapshot;
 use monte_simulator::{MultiInstrumentOrderBookExchangeSimulator, SimulatorTimeline};
@@ -18,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct SimulationReplayHandler {
     pub(crate) runner:
         StrategyRunner<MultiInstrumentOrderBookExchangeSimulator, SimulationPostTradeSink>,
+    pub(crate) funding: Schedule,
     pub(crate) start_ns: Timestamp,
     pub(crate) submitted_orders: usize,
     pub(crate) cancel_requests: usize,
@@ -45,6 +48,7 @@ impl SimulationReplayHandler {
         profile.set_enabled(profile_enabled);
         Self {
             runner,
+            funding: Schedule::new(),
             start_ns,
             submitted_orders: 0,
             cancel_requests: 0,
@@ -155,14 +159,20 @@ impl SimulationReplayHandler {
         Ok(())
     }
 
-    /// The cycle for a PnL-mark resume or trading hours boundary that came
-    /// due, unless an order event polled since already ran the mark that
-    /// resumed the strategy.
+    /// Funding and any coincident engine deadlines share one cycle.
     fn run_deadline_cycle(&mut self, timestamp: Timestamp) -> Result<()> {
-        if !deadline_due(self.runner.engine.next_deadline_ns(), timestamp) {
+        let engine = &mut self.runner.engine;
+        let trigger = if let Some(rows) = self.funding.remove(&timestamp) {
+            let marks = engine
+                .market_data
+                .signal_snapshots_for(engine.pnl_mark_signals.values());
+            settle(engine, &rows, &marks)?;
+            ActionTriggerType::Funding
+        } else if deadline_due(engine.next_deadline_ns(), timestamp) {
+            engine.deadline_trigger_at(timestamp)
+        } else {
             return Ok(());
-        }
-        let trigger = self.runner.engine.deadline_trigger_at(timestamp);
+        };
         let cycle = self
             .runner
             .on_deadline(timestamp, trigger)
@@ -311,7 +321,7 @@ impl LookaheadReplayHandler for SimulationReplayHandler {
     }
 
     fn next_deadline_ns(&self) -> Option<Timestamp> {
-        self.runner.engine.next_deadline_ns()
+        next_deadline(&self.funding, self.runner.engine.next_deadline_ns())
     }
 
     fn on_public_deadline(&mut self, timestamp: Timestamp) -> Result<()> {
@@ -323,7 +333,7 @@ impl EventLoopHandler for SimulationReplayHandler {
     type Error = anyhow::Error;
 
     fn next_deadline_ns(&self) -> Option<Timestamp> {
-        self.runner.engine.next_deadline_ns()
+        next_deadline(&self.funding, self.runner.engine.next_deadline_ns())
     }
 
     fn on_deadline(&mut self, timestamp: Timestamp) -> Result<()> {
@@ -552,6 +562,7 @@ pub(crate) struct MultiSimulationReplayHandler {
     /// reason: `books()` runs just as often, and a reference feed's book is
     /// never looked up.
     actor_instruments: Vec<InstrumentId>,
+    pub(crate) funding: Schedule,
     pub(crate) start_ns: Timestamp,
     pub(crate) packets_in_window: usize,
     #[cfg(feature = "profiling")]
@@ -590,6 +601,7 @@ impl MultiSimulationReplayHandler {
             cases,
             fair_value_signal_ids,
             actor_instruments,
+            funding: Schedule::new(),
             start_ns,
             packets_in_window: 0,
             #[cfg(feature = "profiling")]
@@ -679,20 +691,29 @@ impl MultiSimulationReplayHandler {
         self.cases
             .iter()
             .filter_map(|case| case.runner.engine.next_deadline_ns())
+            .chain(self.funding.keys().next().copied())
             .min()
     }
 
-    /// A cycle for each case whose PnL-mark resume or trading hours boundary
-    /// came due by `timestamp`, against the shared engine advanced to it. The
-    /// other cases run nothing, as each would alone.
+    /// Settle all cases against the same pre-cycle marks, then run the
+    /// shared deadline cycle just as each case would run alone.
     fn run_deadline_cycles(&mut self, timestamp: Timestamp) -> Result<()> {
+        let funding = self.funding.remove(&timestamp);
         let due = self
             .cases
             .iter()
-            .map(|case| deadline_due(case.runner.engine.next_deadline_ns(), timestamp))
+            .map(|case| {
+                funding.is_some() || deadline_due(case.runner.engine.next_deadline_ns(), timestamp)
+            })
             .collect::<Vec<_>>();
         if !due.contains(&true) {
             return Ok(());
+        }
+        if let Some(rows) = &funding {
+            let marks = self.fair_value_snapshots();
+            for case in &mut self.cases {
+                settle(&mut case.runner.engine, rows, &marks)?;
+            }
         }
         let signal_notifications = self.market_data.set_now_ns(timestamp);
         let fair_values = self.snapshots();
@@ -701,7 +722,11 @@ impl MultiSimulationReplayHandler {
             if !due {
                 continue;
             }
-            let trigger = case.runner.engine.deadline_trigger_at(timestamp);
+            let trigger = if funding.is_some() {
+                ActionTriggerType::Funding
+            } else {
+                case.runner.engine.deadline_trigger_at(timestamp)
+            };
             let cycle = case
                 .runner
                 .on_shared_deadline_cycle(
