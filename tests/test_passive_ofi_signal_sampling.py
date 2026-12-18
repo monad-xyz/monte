@@ -15,6 +15,7 @@ from monte.signal_sampling import (
     EOPSignalSampler,
     SignalSampling,
     SignalSamplingSpec,
+    TradeSampler,
 )
 from monte.signals import (
     BookField,
@@ -28,6 +29,7 @@ from tests.signal_sampling_fixture import assert_matches_fixture
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests/fixtures"
 STEM = "binance_perp_monusdt_passive_ofi_2026-10-28_125900_130145"
+TRADES_STEM = "binance_perp_monusdt_passive_ofi_trades_2026-10-28_125900_130000"
 INSTRUMENT = "BINANCE.MONUSDTP"
 
 
@@ -43,6 +45,12 @@ def sampling_spec(output_path: Path) -> SignalSamplingSpec:
     ofi_band_cancel = PassiveOFIImpulse(
         INSTRUMENT, band_bps=15, unit="notional", component="cancel"
     )
+    ofi_band_queue_cancel = PassiveOFIImpulse(
+        INSTRUMENT, band_bps=15, unit="notional", component="queue_cancel"
+    )
+    ofi_band_reprice_cancel = PassiveOFIImpulse(
+        INSTRUMENT, band_bps=15, unit="notional", component="reprice_cancel"
+    )
     significant_ofi = Expression("abs(s0) >= 250", [ofi_band_notional])
 
     fields = [
@@ -57,6 +65,8 @@ def sampling_spec(output_path: Path) -> SignalSamplingSpec:
         ofi_bbo_notional,
         ofi_band_add,
         ofi_band_cancel,
+        ofi_band_queue_cancel,
+        ofi_band_reprice_cancel,
     ]
     return SignalSamplingSpec(
         signals=[*fields, significant_ofi],
@@ -66,6 +76,36 @@ def sampling_spec(output_path: Path) -> SignalSamplingSpec:
         ],
         start_ts="2026-10-28T12:59:00 GMT",
         end_ts="2026-10-28T13:01:45 GMT",
+        output_path=str(output_path),
+        output_format="csv",
+    )
+
+
+def trade_cancel_components_spec(output_path: Path) -> SignalSamplingSpec:
+    ofi_cancel = PassiveOFIImpulse(
+        INSTRUMENT, band_bps=15, unit="notional", component="cancel"
+    )
+    ofi_queue_cancel = PassiveOFIImpulse(
+        INSTRUMENT, band_bps=15, unit="notional", component="queue_cancel"
+    )
+    ofi_reprice_cancel = PassiveOFIImpulse(
+        INSTRUMENT, band_bps=15, unit="notional", component="reprice_cancel"
+    )
+    fields = [
+        BookField(INSTRUMENT, "bid", "price", 0),
+        BookField(INSTRUMENT, "ask", "price", 0),
+        TradeAttrImpulse(INSTRUMENT, "signed_quantity"),
+        TradeAttrImpulse(INSTRUMENT, "price"),
+        ofi_cancel,
+        ofi_queue_cancel,
+        ofi_reprice_cancel,
+    ]
+    return SignalSamplingSpec(
+        signals=fields,
+        output_signals=fields,
+        samplers=[TradeSampler(INSTRUMENT)],
+        start_ts="2026-10-28T12:59:00 GMT",
+        end_ts="2026-10-28T13:00:00 GMT",
         output_path=str(output_path),
         output_format="csv",
     )
@@ -83,6 +123,19 @@ class PassiveOFISignalSamplingTests(unittest.TestCase):
                 },
             )
             expected = FIXTURES / f"{STEM}.csv"
+            assert_matches_fixture(self, output.read_text(), expected)
+
+    def test_passive_ofi_cancel_components_on_trades(self) -> None:
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "samples.csv"
+            SignalSampling.run(
+                trade_cancel_components_spec(output),
+                binary_path=os.environ.get("MONTE_SIGNAL_SAMPLING_BINARY"),
+                env={
+                    "MARKET_DATA_ROOT": FIXTURES / "market_data",
+                },
+            )
+            expected = FIXTURES / f"{TRADES_STEM}.csv"
             assert_matches_fixture(self, output.read_text(), expected)
 
     def test_fixture_invariants(self) -> None:
