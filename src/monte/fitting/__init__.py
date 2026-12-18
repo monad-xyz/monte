@@ -18,6 +18,13 @@ from .regression import (
     fit_target_horizons,
     fitted_delta_signal,
 )
+from .validation import (
+    chronological_split,
+    independent_window_count,
+    out_of_sample_fit_quality,
+    sign_stability_frame,
+    walk_forward_folds,
+)
 from .valuation import (
     load_signal,
     save_signal,
@@ -33,17 +40,22 @@ __all__ = [
     "add_price_change_targets",
     "build_regression_features",
     "build_target_columns",
+    "chronological_split",
     "fit_feature_summary_frame",
     "fit_results_summary_frame",
     "fit_target_horizon",
     "fit_target_horizons",
     "fitted_delta_signal",
+    "independent_window_count",
     "load_signal",
+    "out_of_sample_fit_quality",
     "read_labeled_sample_table",
     "save_signal",
     "short_family_label",
+    "sign_stability_frame",
     "signal_sampling_timestamp",
     "signal_from_dict",
     "signal_to_dict",
+    "walk_forward_folds",
     "xgboost_to_signal",
 ]

@@ -214,6 +214,37 @@ fair value.
   fit is useless if it trades only in invalid market states or destabilizes
   inventory.
 
+`monte.fitting` has helpers for the statistical half of that check, following
+[Signal Research Best Practices](signal-research-best-practices.md):
+
+```python
+from monte.fitting import (
+    chronological_split,
+    fit_target_horizon,
+    out_of_sample_fit_quality,
+    sign_stability_frame,
+)
+
+# Split by time, never by shuffling; the embargo covers the longest lookahead.
+train_df, test_df = chronological_split(
+    regression_base_df, embargo_seconds=max(FIT_LOOKAHEAD_SECONDS), test_fraction=0.3
+)
+fit_result = fit_target_horizon(train_df, ..., seconds=SELECTED_SECONDS)
+
+# Rows `n`, independent lookahead windows `N`, and R-squared on unseen rows.
+# `r2_vs_no_change` > 0 means the fit beats the current-midpoint baseline.
+out_of_sample_fit_quality(fit_result, test_df)
+
+# A feature whose target correlation flips sign from train to test is noise.
+sign_stability_frame(
+    train_df, test_df, feature_columns=feature_columns, target_col=fit_result["target_col"]
+)
+```
+
+`walk_forward_folds` returns expanding-window `(train, test)` folds for the
+same checks across several consecutive test windows, and
+`independent_window_count` gives `N` for any sample table.
+
 ## Convert Back To Signals
 
 - For linear fits, the valuation is usually a `LinearCombination` over the
