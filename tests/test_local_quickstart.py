@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 
 from monte.fitting import load_signal
 
@@ -22,6 +23,37 @@ def _load_quickstart_module():
 
 
 class LocalQuickstartTests(unittest.TestCase):
+    def test_missing_cargo_message(self) -> None:
+        quickstart = _load_quickstart_module()
+        both = {
+            "MONTE_SIGNAL_SAMPLING_BINARY": "/opt/signal_sampling",
+            "MONTE_STRATEGY_SIMULATION_BINARY": "/opt/strategy_simulation",
+        }
+        one = {"MONTE_SIGNAL_SAMPLING_BINARY": "/opt/signal_sampling"}
+        blank = {key: "  " for key in both}
+
+        with mock.patch.object(quickstart.shutil, "which", return_value=None):
+            for env in ({}, one, blank):
+                with self.subTest(env=env):
+                    message = quickstart.missing_cargo_message(env)
+                    self.assertIsNotNone(message)
+                    self.assertIn("rustup", message)
+            self.assertIsNone(quickstart.missing_cargo_message(both))
+
+        with mock.patch.object(quickstart.shutil, "which", return_value="/usr/bin/cargo"):
+            self.assertIsNone(quickstart.missing_cargo_message({}))
+
+    def test_main_exits_without_cargo(self) -> None:
+        quickstart = _load_quickstart_module()
+        with (
+            mock.patch.object(quickstart, "missing_cargo_message", return_value="no cargo"),
+            mock.patch.object(quickstart, "run_quickstart") as run_quickstart,
+            mock.patch.object(quickstart.sys, "stderr") as stderr,
+        ):
+            self.assertEqual(quickstart.main([]), 1)
+        run_quickstart.assert_not_called()
+        stderr.write.assert_any_call("no cargo")
+
     def test_local_quickstart_runs_end_to_end(self) -> None:
         if shutil.which("cargo") is None:
             self.skipTest("cargo is required to run the Rust sampling and simulation binaries")

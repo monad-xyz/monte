@@ -25,15 +25,30 @@ from collections import OrderedDict
 import csv
 import math
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import time
+
+# Checked at import time, before the `monte` imports below, so an old
+# interpreter gets this message instead of an error from newer syntax.
+if sys.version_info < (3, 10):
+    sys.exit(
+        "monte requires Python 3.10 or newer; this is Python "
+        f"{sys.version.split()[0]}. Re-run with a newer interpreter, such as "
+        "`python3.12 examples/local_quickstart.py`."
+    )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from monte._cargo import (
+    SIGNAL_SAMPLING_BINARY_ENV,
+    STRATEGY_SIMULATION_BINARY_ENV,
+    prebuilt_binary_override,
+)
 from monte.fitting import save_signal
 from monte.signal_sampling import (
     SignalSampling,
@@ -389,6 +404,27 @@ def run_quickstart(out_dir: Path) -> dict[str, object]:
     }
 
 
+def missing_cargo_message(env: dict[str, str] | None = None) -> str | None:
+    """Why the quickstart cannot run without `cargo`, or None if it can.
+
+    The Python wrappers build `signal_sampling` and `strategy_simulation` with
+    `cargo` unless both prebuilt binary overrides are set.
+    """
+    prebuilt = all(
+        prebuilt_binary_override(name, env) is not None
+        for name in (SIGNAL_SAMPLING_BINARY_ENV, STRATEGY_SIMULATION_BINARY_ENV)
+    )
+    if prebuilt or shutil.which("cargo") is not None:
+        return None
+    return (
+        "`cargo` was not found on PATH. The quickstart builds the Rust "
+        "`signal_sampling` and `strategy_simulation` binaries, so install Rust "
+        "with rustup (https://rustup.rs), open a new shell, and re-run. "
+        f"Alternatively, set {SIGNAL_SAMPLING_BINARY_ENV} and "
+        f"{STRATEGY_SIMULATION_BINARY_ENV} to prebuilt binaries."
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="5-minute zero-infra local quickstart.")
     parser.add_argument(
@@ -398,6 +434,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Directory for generated samples, valuation.json, and simulation outputs.",
     )
     args = parser.parse_args(argv)
+    message = missing_cargo_message()
+    if message is not None:
+        print(message, file=sys.stderr)
+        return 1
     run_quickstart(args.out)
     return 0
 
