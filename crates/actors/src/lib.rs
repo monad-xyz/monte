@@ -1561,13 +1561,13 @@ mod tests {
                 vec![BookLevel::new(100.03, 700.0)],
                 vec![BookLevel::new(100.04, 600.0)],
             ));
-            let intents = side_intents(
-                &quoter.on_signal_update(&context),
-                Side::Sell,
-                &context.resting_orders,
-            );
-            assert!(
-                !intents.is_empty(),
+            assert_eq!(
+                quoter.on_signal_update(&context),
+                vec![OrderIntent::Cancel {
+                    actor_id: ActorId::from("Quoter:q1"),
+                    instrument: InstrumentId::from("KURU1.MONUSDC"),
+                    side: Side::Sell,
+                }],
                 "{mode:?} must still cancel a post-only order crossing the book"
             );
         }
