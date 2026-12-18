@@ -137,6 +137,23 @@ class PassiveOFISignalSamplingTests(unittest.TestCase):
             )
             expected = FIXTURES / f"{TRADES_STEM}.csv"
             assert_matches_fixture(self, output.read_text(), expected)
+            with expected.open() as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertGreaterEqual(len(rows), 20)
+            ofi_can = PassiveOFIImpulse(
+                INSTRUMENT, band_bps=15, unit="notional", component="cancel"
+            )
+            ofi_qcan = PassiveOFIImpulse(
+                INSTRUMENT, band_bps=15, unit="notional", component="queue_cancel"
+            )
+            ofi_rcan = PassiveOFIImpulse(
+                INSTRUMENT, band_bps=15, unit="notional", component="reprice_cancel"
+            )
+            for row in rows:
+                can = float(row[ofi_can.id])
+                qcan = float(row[ofi_qcan.id])
+                rcan = float(row[ofi_rcan.id])
+                self.assertAlmostEqual(can, qcan + rcan, places=4)
 
     def test_fixture_invariants(self) -> None:
         with (FIXTURES / f"{STEM}.csv").open() as handle:
@@ -153,6 +170,12 @@ class PassiveOFISignalSamplingTests(unittest.TestCase):
         ofi_band_cancel = PassiveOFIImpulse(
             INSTRUMENT, band_bps=15, unit="notional", component="cancel"
         )
+        ofi_band_queue_cancel = PassiveOFIImpulse(
+            INSTRUMENT, band_bps=15, unit="notional", component="queue_cancel"
+        )
+        ofi_band_reprice_cancel = PassiveOFIImpulse(
+            INSTRUMENT, band_bps=15, unit="notional", component="reprice_cancel"
+        )
 
         def col(sig_id: str) -> str:
             return next(name for name in rows[0] if sig_id in name)
@@ -161,6 +184,8 @@ class PassiveOFISignalSamplingTests(unittest.TestCase):
         c_norm = col(ofi_band_norm.id)
         c_add = col(ofi_band_add.id)
         c_can = col(ofi_band_cancel.id)
+        c_qcan = col(ofi_band_queue_cancel.id)
+        c_rcan = col(ofi_band_reprice_cancel.id)
 
         pos_count = 0
         neg_count = 0
@@ -169,12 +194,15 @@ class PassiveOFISignalSamplingTests(unittest.TestCase):
             norm = float(row[c_norm])
             add = float(row[c_add])
             can = float(row[c_can])
+            qcan = float(row[c_qcan])
+            rcan = float(row[c_rcan])
             self.assertGreaterEqual(abs(net), 250.0)
             self.assertTrue(math.isfinite(norm))
             # Bounded normalized OFI stays well-behaved (at most 1 per update).
             self.assertLessEqual(abs(norm), 2.0)
-            # Net equals add + cancel identically.
+            # Net equals add + cancel, and cancel equals queue_cancel + reprice_cancel.
             self.assertAlmostEqual(net, add + can, places=4)
+            self.assertAlmostEqual(can, qcan + rcan, places=4)
             if net > 0:
                 pos_count += 1
             elif net < 0:

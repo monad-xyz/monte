@@ -149,6 +149,10 @@ struct OfiDelta {
     queue_cancel: f64,
     reprice_add: f64,
     reprice_cancel: f64,
+    bid_queue_cancel: f64,
+    ask_queue_cancel: f64,
+    bid_reprice_cancel: f64,
+    ask_reprice_cancel: f64,
     prev_depth_notional: f64,
     new_depth_notional: f64,
 }
@@ -200,6 +204,10 @@ struct PassiveOfiImpulseSignal {
     cached_ask_dw: Vec<(f64, f64)>,
     dw_scratch: Vec<(f64, f64)>,
     packet_ofi: f64,
+    packet_bid_queue_cancel: f64,
+    packet_ask_queue_cancel: f64,
+    packet_bid_reprice_cancel: f64,
+    packet_ask_reprice_cancel: f64,
     value: SignalValue,
     is_valid: bool,
     dependencies: Vec<SignalId>,
@@ -267,6 +275,16 @@ impl Signal for PassiveOfiImpulseSignal {
         } else {
             0.0
         };
+        let trade_wipes = in_scope
+            && matches!(
+                self.component,
+                OfiComponent::QueueCancel | OfiComponent::RepriceCancel
+            )
+            && self.trade_wipes_resting_level(
+                event.update.side,
+                event.update.price,
+                event.update.size,
+            );
         self.seed_from_feed(event.feed, mid, bbo);
 
         if !in_scope || self.component.is_add_only() {
@@ -277,18 +295,43 @@ impl Signal for PassiveOfiImpulseSignal {
             * event.update.size
             * self.unit.price_weight(event.update.price)
             * dist_weight;
-        let synth_cancel = match self.component {
-            OfiComponent::QueueCancel => synthetic_delta.queue_cancel,
-            OfiComponent::RepriceCancel => synthetic_delta.reprice_cancel,
-            _ => synthetic_delta.cancel(),
-        };
+        if !trade_ofi_raw.is_finite() || event.update.size < 0.0 || event.update.price < 0.0 {
+            return SignalUpdate::none();
+        }
         // Trade impact removes resting liquidity, so its book-side counterpart
-        // lives in the cancel component. Subtracting only the unmatched
-        // remainder satisfies:
-        //   (raw_book_ofi - synthetic_cancel) - (trade_ofi - synthetic_cancel)
-        //   == raw_book_ofi - trade_ofi
-        // across both leading-trade and non-leading-trade venues.
-        let unmatched_raw = trade_ofi_raw - synth_cancel;
+        // lives in the cancel component. Partition any unmatched remainder
+        // across queue_cancel and reprice_cancel using non-negative per-side
+        // book-cancel buckets so multi-trade and mixed-side packets never
+        // cross-contaminate while queue_cancel + reprice_cancel == cancel.
+        let unmatched_total = trade_ofi_raw - synthetic_delta.cancel();
+        let unmatched_raw = match self.component {
+            OfiComponent::QueueCancel | OfiComponent::RepriceCancel => {
+                let (q_avail, r_avail) = match event.update.side {
+                    Side::Buy => (
+                        &mut self.packet_ask_queue_cancel,
+                        &mut self.packet_ask_reprice_cancel,
+                    ),
+                    Side::Sell => (
+                        &mut self.packet_bid_queue_cancel,
+                        &mut self.packet_bid_reprice_cancel,
+                    ),
+                };
+                let (q_deduct, r_deduct) = partition_trade_cancel_deduction(
+                    event.update.side,
+                    trade_ofi_raw,
+                    synthetic_delta,
+                    q_avail,
+                    r_avail,
+                    trade_wipes,
+                );
+                match self.component {
+                    OfiComponent::QueueCancel => q_deduct,
+                    OfiComponent::RepriceCancel => r_deduct,
+                    _ => unreachable!(),
+                }
+            }
+            _ => unmatched_total,
+        };
         let deduction = match self.unit {
             OfiUnit::Notional | OfiUnit::Base => unmatched_raw,
             OfiUnit::Normalized => {
@@ -311,6 +354,10 @@ impl Signal for PassiveOfiImpulseSignal {
 
     fn on_after_packet(&mut self, _ctx: &SignalContext) -> SignalUpdate {
         self.packet_ofi = 0.0;
+        self.packet_bid_queue_cancel = 0.0;
+        self.packet_ask_queue_cancel = 0.0;
+        self.packet_bid_reprice_cancel = 0.0;
+        self.packet_ask_reprice_cancel = 0.0;
         if self.seeded {
             self.set_number_and_validity(Some(0.0))
         } else {
@@ -338,6 +385,10 @@ impl PassiveOfiImpulseSignal {
         self.cached_bid_dw.clear();
         self.cached_ask_dw.clear();
         self.packet_ofi = 0.0;
+        self.packet_bid_queue_cancel = 0.0;
+        self.packet_ask_queue_cancel = 0.0;
+        self.packet_bid_reprice_cancel = 0.0;
+        self.packet_ask_reprice_cancel = 0.0;
         self.set_number_and_validity(None)
     }
 
@@ -360,6 +411,10 @@ impl PassiveOfiImpulseSignal {
 
         let delta = self.compute_delta(feed, bbo);
         self.seed_from_feed(feed, mid, bbo);
+        self.packet_bid_queue_cancel += delta.bid_queue_cancel;
+        self.packet_ask_queue_cancel += delta.ask_queue_cancel;
+        self.packet_bid_reprice_cancel += delta.bid_reprice_cancel;
+        self.packet_ask_reprice_cancel += delta.ask_reprice_cancel;
         let inc = apply_power(self.select_delta(delta), self.power);
         if inc.is_finite() {
             self.packet_ofi += inc;
@@ -444,6 +499,29 @@ impl PassiveOfiImpulseSignal {
         }
     }
 
+    fn trade_wipes_resting_level(&self, side: Side, price: f64, size: f64) -> bool {
+        if self.levels.is_none() && self.band_bps == 0.0 {
+            let Some(prev) = self.prev_bbo else {
+                return false;
+            };
+            let (level_price, level_qty) = match side {
+                Side::Buy => (prev.ask_price, prev.ask_qty),
+                Side::Sell => (prev.bid_price, prev.bid_qty),
+            };
+            return level_qty > 0.0
+                && (price - level_price).abs() <= level_price * BBO_PRICE_EPS_REL
+                && size + level_qty * 1e-9 >= level_qty;
+        }
+        let levels = match side {
+            Side::Buy => &self.prev_asks,
+            Side::Sell => &self.prev_bids,
+        };
+        levels
+            .iter()
+            .find(|(p, _)| (*p - price).abs() <= p.abs() * BBO_PRICE_EPS_REL)
+            .is_some_and(|(_, qty)| *qty > 0.0 && size + *qty * 1e-9 >= *qty)
+    }
+
     fn compute_delta(&mut self, feed: &Feed, new_bbo: BboState) -> OfiDelta {
         if let Some(n) = self.levels {
             self.compute_top_n_delta(feed, n)
@@ -472,7 +550,9 @@ impl PassiveOfiImpulseSignal {
         if new_bbo.bid_price > prev.bid_price {
             d.reprice_add += new_bbo.bid_qty * self.unit.price_weight(new_bbo.bid_price);
         } else if new_bbo.bid_price < prev.bid_price {
-            d.reprice_cancel -= prev.bid_qty * self.unit.price_weight(prev.bid_price);
+            let mag = prev.bid_qty * self.unit.price_weight(prev.bid_price);
+            d.reprice_cancel -= mag;
+            d.bid_reprice_cancel += mag;
         } else {
             let dq = new_bbo.bid_qty - prev.bid_qty;
             let w = self.unit.price_weight(new_bbo.bid_price);
@@ -480,6 +560,7 @@ impl PassiveOfiImpulseSignal {
                 d.queue_add += dq * w;
             } else if dq < 0.0 {
                 d.queue_cancel += dq * w;
+                d.bid_queue_cancel += -dq * w;
             }
         }
 
@@ -490,7 +571,9 @@ impl PassiveOfiImpulseSignal {
         if new_bbo.ask_price < prev.ask_price {
             d.reprice_add -= new_bbo.ask_qty * self.unit.price_weight(new_bbo.ask_price);
         } else if new_bbo.ask_price > prev.ask_price {
-            d.reprice_cancel += prev.ask_qty * self.unit.price_weight(prev.ask_price);
+            let mag = prev.ask_qty * self.unit.price_weight(prev.ask_price);
+            d.reprice_cancel += mag;
+            d.ask_reprice_cancel += mag;
         } else {
             let dq = new_bbo.ask_qty - prev.ask_qty;
             let w = self.unit.price_weight(new_bbo.ask_price);
@@ -498,6 +581,7 @@ impl PassiveOfiImpulseSignal {
                 d.queue_add -= dq * w;
             } else if dq < 0.0 {
                 d.queue_cancel -= dq * w;
+                d.ask_queue_cancel += -dq * w;
             }
         }
 
@@ -564,10 +648,12 @@ impl PassiveOfiImpulseSignal {
                 d.reprice_add += weighted;
             } else if pq > 0.0 && nq == 0.0 {
                 d.reprice_cancel += weighted;
+                d.bid_reprice_cancel += -weighted;
             } else if weighted > 0.0 {
                 d.queue_add += weighted;
             } else if weighted < 0.0 {
                 d.queue_cancel += weighted;
+                d.bid_queue_cancel += -weighted;
             }
         }
 
@@ -613,10 +699,12 @@ impl PassiveOfiImpulseSignal {
                 d.reprice_add -= weighted;
             } else if pq > 0.0 && nq == 0.0 {
                 d.reprice_cancel -= weighted;
+                d.ask_reprice_cancel += -weighted;
             } else if weighted > 0.0 {
                 d.queue_add -= weighted;
             } else if weighted < 0.0 {
                 d.queue_cancel -= weighted;
+                d.ask_queue_cancel += -weighted;
             }
         }
 
@@ -707,10 +795,12 @@ impl PassiveOfiImpulseSignal {
                 d.reprice_add += weighted;
             } else if pq > 0.0 && nq == 0.0 {
                 d.reprice_cancel += weighted;
+                d.bid_reprice_cancel += -weighted;
             } else if weighted > 0.0 {
                 d.queue_add += weighted;
             } else if weighted < 0.0 {
                 d.queue_cancel += weighted;
+                d.bid_queue_cancel += -weighted;
             }
         }
         if use_cache {
@@ -785,10 +875,12 @@ impl PassiveOfiImpulseSignal {
                 d.reprice_add -= weighted;
             } else if pq > 0.0 && nq == 0.0 {
                 d.reprice_cancel -= weighted;
+                d.ask_reprice_cancel += -weighted;
             } else if weighted > 0.0 {
                 d.queue_add -= weighted;
             } else if weighted < 0.0 {
                 d.queue_cancel -= weighted;
+                d.ask_queue_cancel += -weighted;
             }
         }
         if use_cache {
@@ -831,6 +923,59 @@ impl MutableSignalState for PassiveOfiImpulseSignal {
     fn valid_mut(&mut self) -> &mut bool {
         &mut self.is_valid
     }
+}
+
+fn partition_trade_cancel_deduction(
+    side: Side,
+    trade_ofi_raw: f64,
+    synthetic_delta: OfiDelta,
+    q_avail: &mut f64,
+    r_avail: &mut f64,
+    trade_wipes_resting_level: bool,
+) -> (f64, f64) {
+    // Match trade flow against same-side synthetic trade impact first (queue
+    // reduction before level wipe), so stale levels swept by a crossing trade
+    // stay attributed to reprice_cancel rather than queue_cancel.
+    let sign = side_sign(side);
+    let (sq, sr) = match side {
+        Side::Buy => (
+            synthetic_delta.ask_queue_cancel,
+            synthetic_delta.ask_reprice_cancel,
+        ),
+        Side::Sell => (
+            synthetic_delta.bid_queue_cancel,
+            synthetic_delta.bid_reprice_cancel,
+        ),
+    };
+    let mag = trade_ofi_raw.abs();
+    let uq = mag.min(sq);
+    let ur = (mag - uq).min(sr);
+    let unmatched_mag = mag - uq - ur;
+    let passive_synth_q = synthetic_delta.queue_cancel - sign * uq;
+    let passive_synth_r = synthetic_delta.reprice_cancel - sign * ur;
+
+    // Consume only available same-side book cancels already observed in this
+    // packet without letting buckets go negative or absorbing passive_synth_*.
+    let avail = *q_avail + *r_avail;
+    let (q_consumed, r_consumed) = if unmatched_mag == 0.0 || avail <= 0.0 {
+        (0.0, 0.0)
+    } else if unmatched_mag <= avail {
+        let qc = unmatched_mag * (*q_avail / avail);
+        (qc, unmatched_mag - qc)
+    } else {
+        (*q_avail, *r_avail)
+    };
+    *q_avail = (*q_avail - q_consumed).max(0.0);
+    *r_avail = (*r_avail - r_consumed).max(0.0);
+
+    let rem = unmatched_mag - q_consumed - r_consumed;
+    let (rem_q, rem_r) = if trade_wipes_resting_level {
+        (sign * q_consumed, sign * (r_consumed + rem))
+    } else {
+        (sign * (q_consumed + rem), sign * r_consumed)
+    };
+
+    (rem_q - passive_synth_q, rem_r - passive_synth_r)
 }
 
 #[inline]
@@ -974,6 +1119,10 @@ pub(crate) fn build_passive_ofi_impulse_signal(
         cached_ask_dw: Vec::new(),
         dw_scratch: Vec::new(),
         packet_ofi: 0.0,
+        packet_bid_queue_cancel: 0.0,
+        packet_ask_queue_cancel: 0.0,
+        packet_bid_reprice_cancel: 0.0,
+        packet_ask_reprice_cancel: 0.0,
         value: SignalValue::default(),
         is_valid: false,
         dependencies: Vec::new(),
@@ -1554,5 +1703,247 @@ mod tests {
                 "expected error for invalid {field}"
             );
         }
+    }
+
+    #[test]
+    fn trade_deduction_partitions_queue_and_reprice_cancel_without_phantom_impulses() {
+        let mut graph = SignalGraph::from_configs(
+            &[
+                signal_config(
+                    "PassiveOFIImpulse:cancel",
+                    "PassiveOFIImpulse",
+                    vec![
+                        ("instrument", json!("EX.A")),
+                        ("band_bps", json!(0.0)),
+                        ("unit", json!("base")),
+                        ("component", json!("cancel")),
+                        ("passive_only", json!(true)),
+                    ],
+                ),
+                signal_config(
+                    "PassiveOFIImpulse:queue_cancel",
+                    "PassiveOFIImpulse",
+                    vec![
+                        ("instrument", json!("EX.A")),
+                        ("band_bps", json!(0.0)),
+                        ("unit", json!("base")),
+                        ("component", json!("queue_cancel")),
+                        ("passive_only", json!(true)),
+                    ],
+                ),
+                signal_config(
+                    "PassiveOFIImpulse:reprice_cancel",
+                    "PassiveOFIImpulse",
+                    vec![
+                        ("instrument", json!("EX.A")),
+                        ("band_bps", json!(0.0)),
+                        ("unit", json!("base")),
+                        ("component", json!("reprice_cancel")),
+                        ("passive_only", json!(true)),
+                    ],
+                ),
+            ],
+            &SignalRegistry::with_builtins(),
+        )
+        .expect("graph should build");
+
+        let mut feed = seeded_feed(
+            &graph,
+            &[(100.0, 1.0), (99.0, 2.0)],
+            &[(101.0, 1.0), (102.0, 2.0)],
+        );
+        send_snapshot(&mut graph, &feed, 1);
+
+        // 1. Leading-trade partial fill: Buy 0.4 @ 101.0 leaves 0.6 at 101.0.
+        let partial = TradeUpdate::new(2, Side::Buy, 101.0, 0.4);
+        assert!(feed.apply_trade_impact(&partial));
+        graph.on_trade_update(&FeedTradeUpdate::new(&feed, partial));
+        graph.on_book_update(&FeedBookUpdate::synthetic(&feed, 2));
+        assert_signal_number_close(&graph, "PassiveOFIImpulse:cancel", 0.0);
+        assert_signal_number_close(&graph, "PassiveOFIImpulse:queue_cancel", 0.0);
+        assert_signal_number_close(&graph, "PassiveOFIImpulse:reprice_cancel", 0.0);
+        graph.on_after_packet();
+
+        // 2. Leading-trade full wipe: Buy 0.6 @ 101.0 wipes best ask to 102.0.
+        let wipe = TradeUpdate::new(3, Side::Buy, 101.0, 0.6);
+        assert!(feed.apply_trade_impact(&wipe));
+        graph.on_trade_update(&FeedTradeUpdate::new(&feed, wipe));
+        graph.on_book_update(&FeedBookUpdate::synthetic(&feed, 3));
+        assert_signal_number_close(&graph, "PassiveOFIImpulse:cancel", 0.0);
+        assert_signal_number_close(&graph, "PassiveOFIImpulse:queue_cancel", 0.0);
+        assert_signal_number_close(&graph, "PassiveOFIImpulse:reprice_cancel", 0.0);
+        graph.on_after_packet();
+
+        // 3. Non-leading-trade venue: book wipe followed by matching trade in same packet.
+        feed.apply_book_update(&book_upd(Side::Buy, 100.0, 0.0, 4));
+        send_book_delta(&mut graph, &feed, Side::Buy, 100.0, 0.0, 4);
+        graph.on_trade_update(&FeedTradeUpdate::new(
+            &feed,
+            TradeUpdate::new(4, Side::Sell, 100.0, 1.0),
+        ));
+        assert_signal_number_close(&graph, "PassiveOFIImpulse:cancel", 0.0);
+        assert_signal_number_close(&graph, "PassiveOFIImpulse:queue_cancel", 0.0);
+        assert_signal_number_close(&graph, "PassiveOFIImpulse:reprice_cancel", 0.0);
+        graph.on_after_packet();
+
+        // 4. Non-leading-trade venue: trade arrives before matching book update.
+        // Resting ask at 102.0 is 2.0; Buy 2.0 @ 102.0 matches a full wipe.
+        graph.on_trade_update(&FeedTradeUpdate::new(
+            &feed,
+            TradeUpdate::new(5, Side::Buy, 102.0, 2.0),
+        ));
+        let cancel = graph
+            .signal_snapshot(&SignalId::from("PassiveOFIImpulse:cancel"))
+            .unwrap()
+            .value
+            .as_f64()
+            .unwrap();
+        let qc = graph
+            .signal_snapshot(&SignalId::from("PassiveOFIImpulse:queue_cancel"))
+            .unwrap()
+            .value
+            .as_f64()
+            .unwrap();
+        let rc = graph
+            .signal_snapshot(&SignalId::from("PassiveOFIImpulse:reprice_cancel"))
+            .unwrap()
+            .value
+            .as_f64()
+            .unwrap();
+        assert!(
+            ((qc + rc) - cancel).abs() <= 1e-9,
+            "queue_cancel ({qc}) + reprice_cancel ({rc}) must equal cancel ({cancel})"
+        );
+        assert_signal_number_close(&graph, "PassiveOFIImpulse:queue_cancel", 0.0);
+        assert_signal_number_close(&graph, "PassiveOFIImpulse:reprice_cancel", -2.0);
+        graph.on_after_packet();
+
+        // 5. Leading-trade crossing stale level in band mode: Sell 2 @ 99.0 clears
+        // stale bid 100.0 (qty 5) and consumes 2 of 99.0 (qty 10 -> 8).
+        // The stale-level wipe stays in reprice_cancel (-5) while queue_cancel is 0.
+        let mut band_graph = SignalGraph::from_configs(
+            &[
+                signal_config(
+                    "PassiveOFIImpulse:cancel",
+                    "PassiveOFIImpulse",
+                    vec![
+                        ("instrument", json!("EX.A")),
+                        ("band_bps", json!(200.0)),
+                        ("unit", json!("base")),
+                        ("component", json!("cancel")),
+                        ("passive_only", json!(true)),
+                    ],
+                ),
+                signal_config(
+                    "PassiveOFIImpulse:queue_cancel",
+                    "PassiveOFIImpulse",
+                    vec![
+                        ("instrument", json!("EX.A")),
+                        ("band_bps", json!(200.0)),
+                        ("unit", json!("base")),
+                        ("component", json!("queue_cancel")),
+                        ("passive_only", json!(true)),
+                    ],
+                ),
+                signal_config(
+                    "PassiveOFIImpulse:reprice_cancel",
+                    "PassiveOFIImpulse",
+                    vec![
+                        ("instrument", json!("EX.A")),
+                        ("band_bps", json!(200.0)),
+                        ("unit", json!("base")),
+                        ("component", json!("reprice_cancel")),
+                        ("passive_only", json!(true)),
+                    ],
+                ),
+            ],
+            &SignalRegistry::with_builtins(),
+        )
+        .expect("band graph should build");
+        let mut band_feed = seeded_feed(
+            &band_graph,
+            &[(100.0, 5.0), (99.0, 10.0)],
+            &[(101.0, 10.0)],
+        );
+        send_snapshot(&mut band_graph, &band_feed, 1);
+        let crossing = TradeUpdate::new(2, Side::Sell, 99.0, 2.0);
+        assert!(band_feed.apply_trade_impact(&crossing));
+        band_graph.on_trade_update(&FeedTradeUpdate::new(&band_feed, crossing));
+        band_graph.on_book_update(&FeedBookUpdate::synthetic(&band_feed, 2));
+        assert_signal_number_close(&band_graph, "PassiveOFIImpulse:cancel", -5.0);
+        assert_signal_number_close(&band_graph, "PassiveOFIImpulse:queue_cancel", 0.0);
+        assert_signal_number_close(&band_graph, "PassiveOFIImpulse:reprice_cancel", -5.0);
+
+        // 6. Second trade in the SAME packet after a crossing trade must not
+        // consume passive_synth_r as an available reprice cancel.
+        // Resting bid at 99.0 is now 8.0; unmatched Sell 3 @ 99.0 is a partial fill.
+        band_graph.on_trade_update(&FeedTradeUpdate::new(
+            &band_feed,
+            TradeUpdate::new(2, Side::Sell, 99.0, 3.0),
+        ));
+        // Book update arrives reducing 99.0 from 8.0 -> 5.0 (queue_cancel = -3.0).
+        band_feed.apply_book_update(&book_upd(Side::Buy, 99.0, 5.0, 2));
+        send_book_delta(&mut band_graph, &band_feed, Side::Buy, 99.0, 5.0, 2);
+        assert_signal_number_close(&band_graph, "PassiveOFIImpulse:cancel", -5.0);
+        assert_signal_number_close(&band_graph, "PassiveOFIImpulse:queue_cancel", 0.0);
+        assert_signal_number_close(&band_graph, "PassiveOFIImpulse:reprice_cancel", -5.0);
+        band_graph.on_after_packet();
+
+        // 7. Two opposite-side trades before book updates in one packet must not
+        // cross-contaminate via signed debt.
+        let mut mixed_feed = seeded_feed(
+            &band_graph,
+            &[(100.0, 5.0), (99.0, 10.0)],
+            &[(101.0, 2.0), (102.0, 10.0)],
+        );
+        send_snapshot(&mut band_graph, &mixed_feed, 3);
+        band_graph.on_trade_update(&FeedTradeUpdate::new(
+            &mixed_feed,
+            TradeUpdate::new(4, Side::Sell, 100.0, 2.0),
+        ));
+        band_graph.on_trade_update(&FeedTradeUpdate::new(
+            &mixed_feed,
+            TradeUpdate::new(4, Side::Buy, 101.0, 2.0),
+        ));
+        // Matching book updates arrive: bid 100.0 partial (5 -> 3), ask 101.0 wiped (2 -> 0).
+        mixed_feed.apply_book_update(&book_upd(Side::Buy, 100.0, 3.0, 4));
+        send_book_delta(&mut band_graph, &mixed_feed, Side::Buy, 100.0, 3.0, 4);
+        mixed_feed.apply_book_update(&book_upd(Side::Sell, 101.0, 0.0, 4));
+        send_book_delta(&mut band_graph, &mixed_feed, Side::Sell, 101.0, 0.0, 4);
+        assert_signal_number_close(&band_graph, "PassiveOFIImpulse:cancel", 0.0);
+        assert_signal_number_close(&band_graph, "PassiveOFIImpulse:queue_cancel", 0.0);
+        assert_signal_number_close(&band_graph, "PassiveOFIImpulse:reprice_cancel", 0.0);
+        band_graph.on_after_packet();
+
+        // 8. Simultaneous opposite-side cancels in one packet (passive ask wipe +5,
+        // trade-induced bid wipe -3) followed by Sell 3 trade: per-side buckets keep
+        // the bid wipe visible even when net reprice_cancel is +2.
+        let mut sim_feed = seeded_feed(
+            &band_graph,
+            &[(100.0, 3.0), (99.0, 10.0)],
+            &[(101.0, 5.0), (102.0, 10.0)],
+        );
+        send_snapshot(&mut band_graph, &sim_feed, 5);
+        sim_feed.apply_book_update(&book_upd(Side::Sell, 101.0, 0.0, 6));
+        send_book_delta(&mut band_graph, &sim_feed, Side::Sell, 101.0, 0.0, 6);
+        sim_feed.apply_book_update(&book_upd(Side::Buy, 100.0, 0.0, 6));
+        send_book_delta(&mut band_graph, &sim_feed, Side::Buy, 100.0, 0.0, 6);
+        band_graph.on_trade_update(&FeedTradeUpdate::new(
+            &sim_feed,
+            TradeUpdate::new(6, Side::Sell, 100.0, 3.0),
+        ));
+        assert_signal_number_close(&band_graph, "PassiveOFIImpulse:cancel", 5.0);
+        assert_signal_number_close(&band_graph, "PassiveOFIImpulse:queue_cancel", 0.0);
+        assert_signal_number_close(&band_graph, "PassiveOFIImpulse:reprice_cancel", 5.0);
+        band_graph.on_after_packet();
+
+        // 9. Non-finite trade size must be ignored consistently across all cancel components.
+        band_graph.on_trade_update(&FeedTradeUpdate::new(
+            &sim_feed,
+            TradeUpdate::new(7, Side::Buy, 102.0, f64::NAN),
+        ));
+        assert_signal_number_close(&band_graph, "PassiveOFIImpulse:cancel", 0.0);
+        assert_signal_number_close(&band_graph, "PassiveOFIImpulse:queue_cancel", 0.0);
+        assert_signal_number_close(&band_graph, "PassiveOFIImpulse:reprice_cancel", 0.0);
     }
 }
