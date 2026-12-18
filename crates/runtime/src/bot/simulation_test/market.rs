@@ -41,11 +41,13 @@ pub(super) fn generate(plan: &Plan) -> Vec<MarketEvent> {
             market.traded_instrument.as_str(),
             &market.traded,
             Rng::new(plan.seed, "market:traded"),
+            None,
         ),
         (
             market.reference_instrument.as_str(),
             &market.reference,
             Rng::new(plan.seed, "market:reference"),
+            None,
         ),
     ];
 
@@ -66,12 +68,13 @@ pub(super) fn generate(plan: &Plan) -> Vec<MarketEvent> {
         while let Some((_, bps)) = jumps.next_if(|(jump_ns, _)| *jump_ns <= at_ns) {
             price *= 1.0 + bps / 10_000.0;
         }
-        for (instrument, book_plan, rng) in &mut books {
+        for (instrument, book_plan, rng, last_book) in &mut books {
             // Every instrument starts with a book, so its feed seeds.
             if !first && !rng.bool(0.7) {
                 continue;
             }
-            let book = book_around(price, book_plan, rng);
+            let book = book_around(price, book_plan, rng, last_book.as_ref());
+            *last_book = Some(book.clone());
             let trade = rng.bool(book_plan.trade_rate).then(|| {
                 let side = rng.pick(&[Side::Buy, Side::Sell]);
                 let (price, _) = match side {
@@ -90,6 +93,17 @@ pub(super) fn generate(plan: &Plan) -> Vec<MarketEvent> {
                 instrument: (*instrument).to_owned(),
                 kind: MarketEventKind::Book(book),
             });
+            if let (
+                Some(MarketEventKind::Trade {
+                    side,
+                    price,
+                    quantity,
+                }),
+                Some(last),
+            ) = (&trade, last_book.as_mut())
+            {
+                take_traded_quantity(last, *side, *price, *quantity);
+            }
             if let Some(kind) = trade {
                 events.push(MarketEvent {
                     at_ns,
@@ -109,29 +123,53 @@ pub(super) fn generate(plan: &Plan) -> Vec<MarketEvent> {
     events
 }
 
-fn book_around(true_price: f64, plan: &BookPlan, rng: &mut Rng) -> Book {
+/// The book around `true_price`. A level the last book also had keeps its
+/// quantity unless it is one of the `level_change_rate` share that changes,
+/// so a recorder sends only the levels that moved, as a venue does. Every
+/// level draws the same either way, so the rate changes nothing else.
+fn book_around(true_price: f64, plan: &BookPlan, rng: &mut Rng, last: Option<&Book>) -> Book {
     let mid = true_price * (1.0 + plan.basis_bps / 10_000.0);
     let half_spread = mid * plan.spread_bps / 20_000.0;
     let best_bid = ((mid - half_spread) / TICK_SIZE).floor() as i64;
     let best_ask = (((mid + half_spread) / TICK_SIZE).ceil() as i64).max(best_bid + 1);
     let spacing = ((mid * plan.level_spacing_bps / 10_000.0 / TICK_SIZE).round() as i64).max(1);
     let (low, high) = plan.level_quantity;
-    let mut level = |ticks: i64| {
-        (
-            ticks as f64 * TICK_SIZE,
-            round_quantity(rng.float(low, high)),
-        )
+    let mut level = |ticks: i64, last_side: Option<&[(f64, f64)]>| {
+        let price = ticks as f64 * TICK_SIZE;
+        let changes = rng.bool(plan.level_change_rate);
+        let drawn = round_quantity(rng.float(low, high));
+        let kept = last_side
+            .and_then(|levels| levels.iter().find(|(last_price, _)| *last_price == price))
+            .map(|&(_, quantity)| quantity);
+        (price, kept.filter(|_| !changes).unwrap_or(drawn))
     };
     let bids = (0..plan.levels as i64)
         .map(|k| best_bid - k * spacing)
         .take_while(|ticks| *ticks > 0)
-        .map(&mut level)
+        .map(|ticks| level(ticks, last.map(|book| book.bids.as_slice())))
         .collect();
     let asks = (0..plan.levels as i64)
         .map(|k| best_ask + k * spacing)
-        .map(&mut level)
+        .map(|ticks| level(ticks, last.map(|book| book.asks.as_slice())))
         .collect();
     Book { bids, asks }
+}
+
+/// What a trade took stays taken: the next book starts from the level it
+/// left, or draws the level afresh if the trade emptied it.
+fn take_traded_quantity(book: &mut Book, aggressor: Side, price: f64, quantity: f64) {
+    let levels = match aggressor {
+        Side::Buy => &mut book.asks,
+        Side::Sell => &mut book.bids,
+    };
+    if let Some(index) = levels.iter().position(|(level, _)| *level == price) {
+        let left = round_quantity(levels[index].1 - quantity);
+        if left > 0.0 {
+            levels[index].1 = left;
+        } else {
+            levels.remove(index);
+        }
+    }
 }
 
 fn round_quantity(quantity: f64) -> f64 {

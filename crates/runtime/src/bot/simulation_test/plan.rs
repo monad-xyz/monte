@@ -53,6 +53,10 @@ fn default_reference_instrument() -> String {
     DEFAULT_REFERENCE.to_owned()
 }
 
+fn default_level_change_rate() -> f64 {
+    0.2
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Plan {
@@ -116,6 +120,9 @@ pub(super) struct BookPlan {
     pub(super) levels: usize,
     pub(super) level_spacing_bps: f64,
     pub(super) level_quantity: (f64, f64),
+    /// Chance a level the last book also had changes its quantity.
+    #[serde(default = "default_level_change_rate")]
+    pub(super) level_change_rate: f64,
     /// How often an update to this instrument also prints a trade.
     pub(super) trade_rate: f64,
     pub(super) trade_quantity: (f64, f64),
@@ -252,6 +259,7 @@ impl Plan {
                 level_spacing_bps: field("level_spacing_bps").pick(&[1.0, 2.0, 5.0]),
                 level_quantity: field("level_quantity")
                     .pick(&[(100.0, 1_000.0), (1_000.0, 50_000.0)]),
+                level_change_rate: field("level_change_rate").pick(&[0.05, 0.2, 1.0]),
                 trade_rate: field("trade_rate").pick(&[0.0, 0.1, 0.3, 0.7]),
                 trade_quantity: field("trade_quantity").pick(&[(10.0, 500.0), (500.0, 20_000.0)]),
             }
