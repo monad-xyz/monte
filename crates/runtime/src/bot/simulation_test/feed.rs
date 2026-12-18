@@ -153,7 +153,9 @@ impl LiveFeed for SimFeed {
             self.operator.hand_over(at_ns);
             self.cursor += 1;
             let message = self.messages[self.cursor - 1].1.clone();
-            self.safety.borrow_mut().on_message_delivered(&message);
+            self.safety
+                .borrow_mut()
+                .on_message_delivered(at_ns, &message);
             return Ok(LiveRead::Message(message));
         }
         if let Some(at_ns) = self.disconnect_ns.filter(|at_ns| *at_ns <= deadline) {

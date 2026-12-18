@@ -51,6 +51,7 @@ use super::*;
 
 mod book_truth;
 mod feed;
+mod feed_validity;
 mod market;
 mod plan;
 mod rng;
