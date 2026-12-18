@@ -53,6 +53,7 @@ pub(super) struct RecorderStream {
 enum StreamState {
     AllSnapshots,
     Levels {
+        trades_lead: bool,
         periodic: bool,
         initial_recorder_snapshot: bool,
         periodic_recorder_snapshot: bool,
@@ -86,6 +87,7 @@ impl RecorderStream {
             StreamState::AllSnapshots
         } else {
             StreamState::Levels {
+                trades_lead: exchange.trades_lead_the_book(),
                 periodic: exchange.feed_waits_for_a_snapshot()
                     || matches!(exchange, SourceExchange::Bybit),
                 initial_recorder_snapshot: exchange.is_onchain(),
@@ -122,6 +124,31 @@ impl RecorderStream {
         }
     }
 
+    /// A leading trade can clear better prices and reduce the level it hit.
+    /// Force an absolute replacement for each affected level on the next
+    /// book, even if replenished to its old quantity. Keep the keys so we
+    /// still emit deletions when a level really disappears.
+    pub(super) fn note_trade(&mut self, side: Side, price: f64) {
+        if let StreamState::Levels {
+            trades_lead: true,
+            bids,
+            asks,
+            ..
+        } = &mut self.state
+        {
+            for (p, qty) in bids.values_mut() {
+                if *p > price || (*p == price && side == Side::Sell) {
+                    *qty = 0.0;
+                }
+            }
+            for (p, qty) in asks.values_mut() {
+                if *p < price || (*p == price && side == Side::Buy) {
+                    *qty = 0.0;
+                }
+            }
+        }
+    }
+
     /// Turn a full public book into this recorder's wire updates, plus an
     /// optional separate minute-boundary snapshot envelope.
     pub(super) fn encode_book(&mut self, instrument: &str, book: &Book, at_ns: u64) -> EncodedBook {
@@ -138,6 +165,7 @@ impl RecorderStream {
                 periodic_recorder_snapshot,
                 bids,
                 asks,
+                ..
             } => {
                 if self.last_snapshot_minute.is_none() {
                     *bids = level_map(&book.bids);

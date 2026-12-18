@@ -367,16 +367,19 @@ fn schedule(
                 side,
                 price,
                 quantity,
-            } => (
-                vec![LiveMarketDataUpdate::Trade {
-                    side: LiveSide::from(*side),
-                    price: *price,
-                    quantity: *quantity,
-                    trade_id: None,
-                }],
-                None,
-                None,
-            ),
+            } => {
+                feed.stream.note_trade(*side, *price);
+                (
+                    vec![LiveMarketDataUpdate::Trade {
+                        side: LiveSide::from(*side),
+                        price: *price,
+                        quantity: *quantity,
+                        trade_id: None,
+                    }],
+                    None,
+                    None,
+                )
+            }
         };
 
         if !primary_updates.is_empty() {
