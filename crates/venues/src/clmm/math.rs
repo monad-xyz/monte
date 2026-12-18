@@ -69,7 +69,12 @@ pub fn sqrt_price(sqrt_price_x96: &BigUint) -> f64 {
 /// Decimal scale factor from human price (`quote / base`) to raw pool price
 /// (`raw_token1 / raw_token0`): `10^(quote_decimals - base_decimals)`.
 pub fn raw_price_scale(base_decimals: u32, quote_decimals: u32) -> f64 {
-    10_f64.powi(quote_decimals as i32 - base_decimals as i32)
+    let diff = i64::from(quote_decimals) - i64::from(base_decimals);
+    match i32::try_from(diff) {
+        Ok(exp) => 10_f64.powi(exp),
+        Err(_) if diff > 0 => f64::INFINITY,
+        Err(_) => 0.0,
+    }
 }
 
 /// Convert a human price (`quote / base`) to the pool's raw price
@@ -229,7 +234,7 @@ pub fn liquidity_for_base_quantity(
     if !base_quantity.is_finite() || base_quantity <= 0.0 {
         return Err(format!("invalid base quantity {base_quantity}"));
     }
-    if tick_lower >= tick_upper {
+    if tick_lower < MIN_TICK || tick_upper > MAX_TICK || tick_lower >= tick_upper {
         return Err(format!("invalid tick range [{tick_lower}, {tick_upper}]"));
     }
     let sqrt_l = sqrt_price(&sqrt_price_x96_at_tick(tick_lower));
@@ -404,5 +409,13 @@ mod tests {
         assert_eq!((bl, bu), (k_tick + 10, k_tick + 20));
         let (sl, su) = snap_limit_range(Side::Sell, human_frac, 10, 1, 6, 8, true).unwrap();
         assert_eq!((sl, su), (k_tick - 10, k_tick));
+    }
+
+    #[test]
+    fn out_of_range_ticks_return_err_and_extreme_decimals_do_not_overflow() {
+        assert!(liquidity_for_base_quantity(1.0, MIN_TICK - 1, 0, 18, false).is_err());
+        assert!(liquidity_for_base_quantity(1.0, 0, MAX_TICK + 1, 18, false).is_err());
+        assert_eq!(raw_price_scale(u32::MAX, 0), 0.0);
+        assert!(raw_price_scale(0, u32::MAX).is_infinite());
     }
 }

@@ -170,8 +170,9 @@ impl LogTopics {
 /// A transaction this transport sent that polling has not returned yet.
 struct Pending {
     submitted: Instant,
-    /// The newest block seen when it was signed. It lands in a later block,
-    /// so polling may load up to this one without missing it.
+    /// Upper bound on blocks polling may load while this send is unsettled:
+    /// `anchor.max(head.saturating_sub(1)).min(head)` so an unanchored head
+    /// block is held while pipelined sends still let earlier blocks drain.
     after_block: u64,
     nonce: u64,
     max_fee_per_gas: u128,
@@ -596,7 +597,7 @@ impl RpcTransport {
         // receipt's logs or bloom matched empty `eth_getLogs` and
         // `eth_getBlockReceipts` was unavailable/incomplete).
         let mut incomplete_block = None;
-        for block in self.next_block..=stop {
+        'blocks: for block in self.next_block..=stop {
             let header = self.read(
                 "eth_getBlockByNumber",
                 json!([format!("0x{block:x}"), false]),
@@ -689,6 +690,32 @@ impl RpcTransport {
                 }
                 let position = parse_hex_u64(string(log, "transactionIndex")?)?;
                 let tx = string(log, "transactionHash")?.to_owned();
+                let matched_pending = self
+                    .pending
+                    .iter()
+                    .find(|(pending_hash, _)| pending_hash.eq_ignore_ascii_case(&tx))
+                    .map(|(pending_hash, pending)| {
+                        (
+                            pending_hash.clone(),
+                            matches!(
+                                &pending.state,
+                                SendState::Executed(r) if r["blockHash"].as_str() == Some(hash)
+                            ),
+                        )
+                    });
+                if let Some((pending_hash, matched_canonical_block)) = matched_pending
+                    && !matched_canonical_block
+                {
+                    // Wait for our own send's canonical receipt rather than emitting
+                    // filtered `eth_getLogs` output or consuming a stale forked receipt.
+                    if let Some(pending) = self.pending.get_mut(&pending_hash)
+                        && matches!(pending.state, SendState::Executed(_))
+                    {
+                        pending.state = SendState::Unconfirmed;
+                    }
+                    retry = true;
+                    break 'blocks;
+                }
                 let entry = transactions
                     .entry(position)
                     .or_insert_with(|| ChainReceipt {
@@ -755,11 +782,20 @@ impl RpcTransport {
         // Do not advance any cursor or drop pending hashes until the full poll
         // succeeds. This permits retries without losing earlier blocks.
         for receipt in &output {
-            if let Some(Pending {
-                gas_limit,
-                state: SendState::Executed(receipt),
-                ..
-            }) = self.pending.remove(&receipt.transaction_hash)
+            let pending_key = self
+                .pending
+                .iter()
+                .find(|(hash, pending)| {
+                    hash.eq_ignore_ascii_case(&receipt.transaction_hash)
+                        && matches!(pending.state, SendState::Executed(_))
+                })
+                .map(|(hash, _)| hash.clone());
+            if let Some(key) = pending_key
+                && let Some(Pending {
+                    gas_limit,
+                    state: SendState::Executed(receipt),
+                    ..
+                }) = self.pending.remove(&key)
             {
                 self.gas_spent.charge_for_chain(
                     self.chain_id,
@@ -843,11 +879,20 @@ impl ChainTransport for RpcTransport {
             self.fault = Some(fault.clone());
             return Err(fault);
         }
+        // Hold the unanchored head block (anchor when head == anchor + 1, or
+        // head - 1 once head moves further ahead) so an unanchored head reorg
+        // cannot overtake an in-flight send without starving earlier blocks
+        // under overlapping sends.
+        let anchored = self
+            .anchor
+            .as_ref()
+            .map_or(self.next_block.saturating_sub(1), |(block, _)| *block);
+        let after_block = anchored.max(self.head.saturating_sub(1)).min(self.head);
         self.pending.insert(
             hash.clone(),
             Pending {
                 submitted: Instant::now(),
-                after_block: self.head,
+                after_block,
                 nonce,
                 max_fee_per_gas,
                 max_priority_fee_per_gas,

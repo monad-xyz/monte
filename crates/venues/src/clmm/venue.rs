@@ -120,7 +120,10 @@ pub(super) enum PendingAction {
         parent: InternalOrderId,
         child: InternalOrderId,
     },
-    CancelAll(Vec<InternalOrderId>),
+    CancelAll {
+        ids: Vec<InternalOrderId>,
+        before_cloid: u64,
+    },
 }
 
 pub type FatalSweep<T> =
@@ -215,12 +218,15 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
     }
 
     pub(super) fn has_pending_action(&self, id: &InternalOrderId) -> bool {
+        let order_cloid = self.orders.get(id).map(|order| order.cloid);
         self.pending.values().any(|action| match action {
             PendingAction::Swap(x)
             | PendingAction::PlaceLimit(x)
             | PendingAction::CancelLimit { id: x, .. } => x == id,
             PendingAction::ReplaceLimit { parent, child } => parent == id || child == id,
-            PendingAction::CancelAll(_) => true,
+            PendingAction::CancelAll { before_cloid, .. } => {
+                order_cloid.is_none_or(|cloid| cloid < *before_cloid)
+            }
         })
     }
 
@@ -383,7 +389,7 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
                             timing,
                         });
                     }
-                    PendingAction::CancelAll(ids) => {
+                    PendingAction::CancelAll { ids, .. } => {
                         for id in ids {
                             self.timings.push(TimedActionLifecycle {
                                 internal_order_id: id.clone(),
@@ -478,12 +484,27 @@ impl<T: ChainTransport> ExecutionVenue for ClmmExecutionVenue<T> {
             matches!(a, PendingAction::PlaceLimit(x) if x == &request.internal_order_id)
                 || matches!(a, PendingAction::ReplaceLimit { child, .. } if child == &request.internal_order_id)
         });
+        let has_other_pending = self.pending.values().any(|a| match a {
+            PendingAction::PlaceLimit(x) if !order.live && x == &request.internal_order_id => false,
+            PendingAction::ReplaceLimit { child, .. }
+                if !order.live && child == &request.internal_order_id =>
+            {
+                false
+            }
+            PendingAction::Swap(x)
+            | PendingAction::PlaceLimit(x)
+            | PendingAction::CancelLimit { id: x, .. } => x == &request.internal_order_id,
+            PendingAction::ReplaceLimit { parent, child } => {
+                parent == &request.internal_order_id || child == &request.internal_order_id
+            }
+            PendingAction::CancelAll { before_cloid, .. } => order.cloid < *before_cloid,
+        });
         if (!order.live && !pending_submit) || order.auto_burning {
             return Err(ExecutionError::rejecting(RejectReason::OrderNotLive(
                 "order is not resting".to_owned(),
             )));
         }
-        if !pending_submit && self.has_pending_action(&request.internal_order_id) {
+        if has_other_pending {
             return Err(ExecutionError::rejecting(RejectReason::InvalidOrder(
                 "order already has a pending action".to_owned(),
             )));
@@ -634,7 +655,9 @@ impl<T: ChainTransport> ExecutionVenue for ClmmExecutionVenue<T> {
         let calldata = encode_cancel_all(&self.params.target);
         match self.transport.send(calldata, gas) {
             Ok(tx_hash) => {
-                self.pending.insert(tx_hash, PendingAction::CancelAll(ids));
+                let before_cloid = self.next_cloid;
+                self.pending
+                    .insert(tx_hash, PendingAction::CancelAll { ids, before_cloid });
                 Ok(())
             }
             Err(err) => Err(BatchSendError {

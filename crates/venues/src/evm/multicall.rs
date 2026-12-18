@@ -61,6 +61,9 @@ pub fn decode_aggregate(data: &[u8]) -> Result<(u64, Vec<Vec<u8>>), EvmError> {
     let heads_start = array_offset
         .checked_add(32)
         .ok_or_else(|| EvmError::new("multicall returnData offset overflow"))?;
+    if count > data.len().saturating_sub(heads_start) / 32 {
+        return Err(EvmError::new("multicall returnData length exceeds payload"));
+    }
 
     let mut results = Vec::with_capacity(count);
     for idx in 0..count {
@@ -194,5 +197,14 @@ mod tests {
 
         assert!(decode_aggregate(&raw[..16]).is_err());
         assert!(decode_aggregate(&raw[..raw.len() - 4]).is_err());
+    }
+
+    #[test]
+    fn decode_aggregate_rejects_oversized_count_without_panicking() {
+        let mut raw = [0u8; 96];
+        raw[31] = 1; // blockNumber = 1
+        raw[63] = 64; // returnData offset = 64
+        raw[88..96].copy_from_slice(&(1u64 << 60).to_be_bytes());
+        assert!(decode_aggregate(&raw).is_err());
     }
 }
