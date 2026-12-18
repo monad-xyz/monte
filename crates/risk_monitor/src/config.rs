@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const DEFAULT_STALE_WARN_SECONDS: f64 = 3.0;
 const DEFAULT_STALE_OFFLINE_SECONDS: f64 = 10.0;
@@ -33,6 +33,21 @@ pub struct RiskMonitorConfig {
 #[serde(deny_unknown_fields)]
 pub struct StrategyRiskConfig {
     pub drawdown_shutdown: f64,
+    /// How to cancel this strategy's resting venue orders when its status
+    /// stream goes offline. Absent: offline is alert-only.
+    #[serde(default)]
+    pub venue_cancel: Option<VenueCancelConfig>,
+}
+
+/// The strategy's own `monte_bot` inputs, for the live startup pre-check
+/// the monitor runs to cancel its resting orders. The files are read when a
+/// cancel runs, not at config load.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VenueCancelConfig {
+    pub runtime_config: PathBuf,
+    pub strategy_config: PathBuf,
+    pub secrets_env: PathBuf,
 }
 
 fn default_true() -> bool {
@@ -76,6 +91,21 @@ impl RiskMonitorConfig {
                 &format!("strategies.{strategy_id}.drawdown_shutdown"),
                 strategy.drawdown_shutdown,
             )?;
+            if let Some(venue_cancel) = &strategy.venue_cancel {
+                for (field, path) in [
+                    ("runtime_config", &venue_cancel.runtime_config),
+                    ("strategy_config", &venue_cancel.strategy_config),
+                    ("secrets_env", &venue_cancel.secrets_env),
+                ] {
+                    let name = format!("strategies.{strategy_id}.venue_cancel.{field}");
+                    if path.as_os_str().is_empty() {
+                        bail!("{name} must not be empty");
+                    }
+                    if !path.is_absolute() {
+                        bail!("{name} must be an absolute path, got {}", path.display());
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -89,12 +119,27 @@ impl RiskMonitorConfig {
         }
     }
 
+    /// How to cancel `strategy_id`'s resting venue orders when it goes
+    /// offline, if configured.
+    pub fn venue_cancel_for(&self, strategy_id: &str) -> Option<&VenueCancelConfig> {
+        self.strategies
+            .get(strategy_id)
+            .and_then(|strategy| strategy.venue_cancel.as_ref())
+    }
+
     /// One line for the startup audit record.
     pub fn summary(&self) -> String {
         let overrides = self
             .strategies
             .iter()
-            .map(|(id, strategy)| format!("{id}={}", strategy.drawdown_shutdown))
+            .map(|(id, strategy)| {
+                let venue_cancel = if strategy.venue_cancel.is_some() {
+                    "+venue_cancel"
+                } else {
+                    ""
+                };
+                format!("{id}={}{venue_cancel}", strategy.drawdown_shutdown)
+            })
             .collect::<Vec<_>>()
             .join(",");
         format!(
@@ -210,5 +255,84 @@ mod tests {
             format!("{error:#}").contains("drawdown_shutdown"),
             "{error:#}"
         );
+    }
+
+    const VENUE_CANCEL: &str = r#"{
+        "runtime_config": "/etc/monte/strategies/example/runtime.json",
+        "strategy_config": "/etc/monte/strategies/example/strategy.json",
+        "secrets_env": "/etc/monte/strategies/example/secrets.env"
+    }"#;
+
+    fn with_venue_cancel(venue_cancel: &str) -> Result<RiskMonitorConfig> {
+        RiskMonitorConfig::from_json(&format!(
+            r#"{{"drawdown_shutdown": 500.0,
+                "strategies": {{"Strategy:example": {{"drawdown_shutdown": 250.0,
+                    "venue_cancel": {venue_cancel}}}}}}}"#
+        ))
+    }
+
+    #[test]
+    fn venue_cancel_parses() {
+        let config = with_venue_cancel(VENUE_CANCEL).unwrap();
+        let venue_cancel = config.venue_cancel_for("Strategy:example").unwrap();
+        assert_eq!(
+            venue_cancel.runtime_config,
+            PathBuf::from("/etc/monte/strategies/example/runtime.json")
+        );
+        assert_eq!(
+            venue_cancel.strategy_config,
+            PathBuf::from("/etc/monte/strategies/example/strategy.json")
+        );
+        assert_eq!(
+            venue_cancel.secrets_env,
+            PathBuf::from("/etc/monte/strategies/example/secrets.env")
+        );
+        assert!(config.venue_cancel_for("Strategy:other").is_none());
+        assert!(config.summary().contains("+venue_cancel"));
+    }
+
+    #[test]
+    fn an_override_without_venue_cancel_has_none() {
+        let config = RiskMonitorConfig::from_json(
+            r#"{"drawdown_shutdown": 500.0,
+                "strategies": {"Strategy:example": {"drawdown_shutdown": 250.0}}}"#,
+        )
+        .unwrap();
+        assert_eq!(config.threshold_for("Strategy:example"), Some(250.0));
+        assert!(config.venue_cancel_for("Strategy:example").is_none());
+    }
+
+    #[test]
+    fn venue_cancel_paths_must_be_absolute_and_non_empty() {
+        let relative =
+            VENUE_CANCEL.replace("/etc/monte/strategies/example/secrets.env", "secrets.env");
+        let error = with_venue_cancel(&relative).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("venue_cancel.secrets_env"),
+            "{error:#}"
+        );
+        assert!(format!("{error:#}").contains("absolute"), "{error:#}");
+
+        let empty = VENUE_CANCEL.replace("/etc/monte/strategies/example/runtime.json", "");
+        let error = with_venue_cancel(&empty).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("venue_cancel.runtime_config"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn venue_cancel_requires_every_field_and_no_others() {
+        let missing = r#"{"runtime_config": "/a.json", "strategy_config": "/b.json"}"#;
+        assert!(with_venue_cancel(missing).is_err());
+        let extra = r#"{"runtime_config": "/a.json", "strategy_config": "/b.json",
+            "secrets_env": "/c.env", "nats_url": "nats://h:1"}"#;
+        assert!(with_venue_cancel(extra).is_err());
+    }
+
+    #[test]
+    fn venue_cancel_is_not_a_default() {
+        let json = format!(r#"{{"drawdown_shutdown": 500.0, "venue_cancel": {VENUE_CANCEL}}}"#);
+        assert!(RiskMonitorConfig::from_json(&json).is_err());
     }
 }

@@ -9,6 +9,7 @@ const DEFAULT_NATS_URL: &str = "nats://127.0.0.1:4222";
 const DEFAULT_STRATEGY_SUBJECT: &str = "strategy.*.status";
 const DEFAULT_OUTPUT_DIR: &str = "/data/risk_monitor";
 const DEFAULT_CONTROL_SUBJECT: &str = "risk_monitor.control";
+const MONTE_BOT: &str = "monte_bot";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CliAction {
@@ -35,6 +36,9 @@ pub struct CliOptions {
     pub state_path: PathBuf,
     pub observe_only: bool,
     pub control_subject: String,
+    /// The `monte_bot` binary run to cancel an offline strategy's resting
+    /// venue orders.
+    pub monte_bot_bin: PathBuf,
 }
 
 impl std::fmt::Debug for CliOptions {
@@ -54,6 +58,7 @@ impl std::fmt::Debug for CliOptions {
             .field("state_path", &self.state_path)
             .field("observe_only", &self.observe_only)
             .field("control_subject", &self.control_subject)
+            .field("monte_bot_bin", &self.monte_bot_bin)
             .finish()
     }
 }
@@ -76,6 +81,7 @@ impl CliOptions {
         let mut observe_only = false;
         let mut control_subject = None;
         let mut clear_latch = None;
+        let mut monte_bot_bin = None;
         let mut validate_only = false;
         let mut help = false;
 
@@ -90,6 +96,9 @@ impl CliOptions {
                 "--state-path" => state_path = Some(PathBuf::from(next_arg(&mut args, &arg)?)),
                 "--observe-only" => observe_only = true,
                 "--control-subject" => control_subject = Some(next_arg(&mut args, &arg)?),
+                "--monte-bot-bin" => {
+                    monte_bot_bin = Some(PathBuf::from(next_arg(&mut args, &arg)?));
+                }
                 "--clear-latch" => clear_latch = Some(next_arg(&mut args, &arg)?),
                 "--validate-only" => validate_only = true,
                 "--help" | "-h" => help = true,
@@ -129,6 +138,7 @@ impl CliOptions {
             state_path,
             observe_only,
             control_subject: control_subject.unwrap_or_else(|| DEFAULT_CONTROL_SUBJECT.to_owned()),
+            monte_bot_bin: monte_bot_bin.unwrap_or_else(default_monte_bot_bin),
         };
         if options.action == CliAction::Help {
             return Ok(options);
@@ -169,6 +179,14 @@ impl CliOptions {
     }
 }
 
+/// `monte_bot` beside the running `risk_monitor`, or `monte_bot` on `PATH`.
+pub fn default_monte_bot_bin() -> PathBuf {
+    env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(MONTE_BOT)))
+        .unwrap_or_else(|| PathBuf::from(MONTE_BOT))
+}
+
 fn next_arg(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
     args.next()
         .ok_or_else(|| anyhow!("{flag} requires a value"))
@@ -177,13 +195,17 @@ fn next_arg(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Strin
 pub fn usage() -> &'static str {
     "usage: risk_monitor --config PATH [--nats-url nats://USER:PASS@HOST:PORT] \
      [--allow-unauthenticated-nats] [--strategy-subject SUBJECT]... [--output-dir DIR] \
-     [--state-path PATH] [--observe-only] [--control-subject SUBJECT]\n\
+     [--state-path PATH] [--observe-only] [--control-subject SUBJECT] \
+     [--monte-bot-bin PATH]\n\
      \x20      risk_monitor --config PATH --validate-only\n\
      \x20      risk_monitor --clear-latch STRATEGY_ID [--nats-url URL] [--control-subject SUBJECT]\n\
      \n\
      Watches strategy.<id>.status, keeps its own high-water mark and drawdown per\n\
      strategy, and sets a strategy whose drawdown reaches drawdown_shutdown to\n\
      Stopped mode until an operator clears the latch with --clear-latch.\n\
+     A strategy with venue_cancel configured whose status goes offline has its\n\
+     resting venue orders canceled by running monte_bot's live startup pre-check\n\
+     (--monte-bot-bin; default: monte_bot beside risk_monitor).\n\
      NATS_URL (or NATS_ADDR) is read when --nats-url is not given."
 }
 
@@ -225,6 +247,8 @@ mod tests {
         );
         assert_eq!(options.control_subject, "risk_monitor.control");
         assert!(!options.observe_only);
+        assert_eq!(options.monte_bot_bin, default_monte_bot_bin());
+        assert!(options.monte_bot_bin.ends_with("monte_bot"));
         assert!(!format!("{options:?}").contains("secret"));
     }
 
@@ -270,6 +294,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(options.state_path, PathBuf::from("/s.json"));
+    }
+
+    #[test]
+    fn monte_bot_bin_overrides_the_default() {
+        let options = parse(
+            &[],
+            &[
+                "--config",
+                "c",
+                "--observe-only",
+                "--monte-bot-bin",
+                "/opt/monte/bin/monte_bot",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            options.monte_bot_bin,
+            PathBuf::from("/opt/monte/bin/monte_bot")
+        );
+        assert!(parse(&[], &["--config", "c", "--monte-bot-bin"]).is_err());
     }
 
     #[test]

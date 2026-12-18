@@ -2,9 +2,18 @@
 //! it reads strategy status messages, keeps each strategy's ledger, queues
 //! `set_mode: Stopped` requests for a latched strategy until its status
 //! shows `Stopped` mode, and answers `clear_latch` requests. The run loop
-//! feeds it messages, control results, and ticks.
+//! feeds it messages, control results, venue cancel results, connection
+//! changes, and ticks.
+//!
+//! The status stream is each strategy's heartbeat: a strategy is offline
+//! when the monitor is connected and has had no status from it for
+//! `stale_offline_seconds`. An offline strategy with `venue_cancel`
+//! configured has its resting venue orders canceled by its own live startup
+//! pre-check, retried with backoff until one succeeds in that offline
+//! episode. The monitor's own disconnection is not a strategy going offline.
 
 use crate::audit::{AuditLog, AuditRecord, now_unix_ns};
+use crate::cancel::{VenueCancelJob, VenueCancelOutcome, VenueCancelResult};
 use crate::config::RiskMonitorConfig;
 use crate::control::{ControlJob, ControlKind, ControlOutcome, ControlResult, stop_payload};
 use crate::evaluator::{Evaluation, EvaluatorEvent, Ledger};
@@ -28,6 +37,9 @@ const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 const ORDERS_RESTING_GRACE: Duration = Duration::from_secs(5);
 /// The longest an unchanged-but-dirty ledger waits to be saved.
 const SAVE_INTERVAL: Duration = Duration::from_secs(5);
+/// The wait before retrying a failed venue cancel; doubles up to the max.
+pub const CANCEL_RETRY_INITIAL: Duration = Duration::from_secs(5);
+pub const CANCEL_RETRY_MAX: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Default)]
 struct StopState {
@@ -56,6 +68,32 @@ struct Tracker {
     stale: bool,
     offline: bool,
     stop: StopState,
+    cancel: CancelState,
+}
+
+/// Venue cancel progress for the current offline episode.
+#[derive(Debug, Default)]
+struct CancelState {
+    in_flight: bool,
+    next_attempt_at: Option<Instant>,
+    backoff: Option<Duration>,
+    /// A cancel succeeded during the current offline episode.
+    done: bool,
+}
+
+impl CancelState {
+    /// Forget the episode; a cancel still running stays in flight.
+    fn reset_episode(&mut self) {
+        self.next_attempt_at = None;
+        self.backoff = None;
+        self.done = false;
+    }
+
+    fn schedule_retry(&mut self, now: Instant) {
+        let backoff = self.backoff.unwrap_or(CANCEL_RETRY_INITIAL);
+        self.next_attempt_at = Some(now + backoff);
+        self.backoff = Some((backoff * 2).min(CANCEL_RETRY_MAX));
+    }
 }
 
 pub struct Monitor {
@@ -68,6 +106,14 @@ pub struct Monitor {
     unmonitored: BTreeSet<String>,
     audit: AuditLog,
     jobs: SyncSender<ControlJob>,
+    /// `None`: no venue cancels are run (observe-only).
+    cancel_jobs: Option<SyncSender<VenueCancelJob>>,
+    /// The monitor's `--output-dir`, under which each cancel gets a fresh
+    /// directory.
+    output_root: PathBuf,
+    /// Whether the monitor's own NATS connection is up. Staleness and venue
+    /// cancels are suspended while it is down.
+    connected: bool,
     state_dirty: bool,
     last_save: Instant,
 }
@@ -87,8 +133,10 @@ impl Monitor {
         state: StateFile,
         audit: AuditLog,
         jobs: SyncSender<ControlJob>,
+        cancel_jobs: Option<SyncSender<VenueCancelJob>>,
         now: Instant,
     ) -> Self {
+        let output_root = audit.path().parent().map(PathBuf::from).unwrap_or_default();
         let ledgers = state
             .strategies
             .into_iter()
@@ -102,7 +150,10 @@ impl Monitor {
             trackers: BTreeMap::new(),
             unmonitored: BTreeSet::new(),
             audit,
+            output_root,
             jobs,
+            cancel_jobs,
+            connected: true,
             state_dirty: false,
             last_save: now,
         }
@@ -134,7 +185,10 @@ impl Monitor {
             Some(tracker) => {
                 tracker.last_receipt = now;
                 tracker.stale = false;
-                tracker.offline = false;
+                if tracker.offline {
+                    tracker.offline = false;
+                    tracker.cancel.reset_episode();
+                }
             }
             None => {
                 self.trackers.insert(
@@ -144,6 +198,7 @@ impl Monitor {
                         stale: false,
                         offline: false,
                         stop: StopState::default(),
+                        cancel: CancelState::default(),
                     },
                 );
                 self.audit.write(AuditRecord {
@@ -316,16 +371,25 @@ impl Monitor {
     pub fn tick(&mut self, now: Instant) {
         let warn = Duration::from_secs_f64(self.config.stale_warn_seconds);
         let offline = Duration::from_secs_f64(self.config.stale_offline_seconds);
+        let connected = self.connected;
         let mut records = Vec::new();
         for (id, tracker) in &mut self.trackers {
             let age = now.saturating_duration_since(tracker.last_receipt);
-            if age > offline && !tracker.offline {
+            if !connected {
+                // The monitor's own silence says nothing about the strategy.
+            } else if age > offline && !tracker.offline {
                 tracker.offline = true;
                 tracker.stale = true;
                 records.push(
                     AuditRecord::strategy("status_offline", id)
                         .detail(format!("no status for {:.1}s", age.as_secs_f64())),
                 );
+                if self.observe_only && self.config.venue_cancel_for(id).is_some() {
+                    records.push(
+                        AuditRecord::strategy("observe_only_would_cancel", id)
+                            .detail("observe-only: would cancel resting venue orders"),
+                    );
+                }
             } else if age > warn && !tracker.stale {
                 tracker.stale = true;
                 records.push(
@@ -354,10 +418,107 @@ impl Monitor {
         let ids: Vec<String> = self.trackers.keys().cloned().collect();
         for id in ids {
             self.send_stop_if_due(&id, now);
+            self.start_venue_cancel_if_due(&id, now);
         }
         if self.state_dirty && now.duration_since(self.last_save) >= SAVE_INTERVAL {
             self.save_state(now);
         }
+    }
+
+    /// The monitor's NATS connection dropped: until it is back, no strategy
+    /// goes stale or offline and no venue cancel starts.
+    pub fn on_disconnected(&mut self, _now: Instant) {
+        self.connected = false;
+    }
+
+    /// The monitor's NATS connection is up: every strategy's silence is
+    /// timed afresh from `now`, so a full `stale_offline_seconds` of connected
+    /// silence is needed before it counts as offline.
+    pub fn on_connected(&mut self, now: Instant) {
+        self.connected = true;
+        for tracker in self.trackers.values_mut() {
+            tracker.last_receipt = now;
+            tracker.stale = false;
+            tracker.offline = false;
+            tracker.cancel.reset_episode();
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    fn start_venue_cancel_if_due(&mut self, id: &str, now: Instant) {
+        if self.observe_only || !self.connected {
+            return;
+        }
+        let Some(jobs) = &self.cancel_jobs else {
+            return;
+        };
+        let Some(venue_cancel) = self.config.venue_cancel_for(id) else {
+            return;
+        };
+        let Some(tracker) = self.trackers.get_mut(id) else {
+            return;
+        };
+        let cancel = &mut tracker.cancel;
+        if !tracker.offline
+            || cancel.done
+            || cancel.in_flight
+            || cancel.next_attempt_at.is_some_and(|at| now < at)
+        {
+            return;
+        }
+        let job = VenueCancelJob {
+            strategy_id: id.to_owned(),
+            runtime_config: venue_cancel.runtime_config.clone(),
+            strategy_config: venue_cancel.strategy_config.clone(),
+            secrets_env: venue_cancel.secrets_env.clone(),
+            output_root: self.output_root.clone(),
+        };
+        let record = match jobs.try_send(job) {
+            Ok(()) => {
+                cancel.in_flight = true;
+                cancel.next_attempt_at = None;
+                AuditRecord::strategy("venue_cancel_started", id).detail(format!(
+                    "runtime_config={} strategy_config={}",
+                    venue_cancel.runtime_config.display(),
+                    venue_cancel.strategy_config.display()
+                ))
+            }
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                cancel.schedule_retry(now);
+                AuditRecord::strategy("venue_cancel_failed", id)
+                    .detail("venue cancel queue unavailable")
+            }
+        };
+        self.audit.write(record);
+    }
+
+    /// Take in a venue cancel's result.
+    pub fn handle_venue_cancel_result(&mut self, result: VenueCancelResult, now: Instant) {
+        let id = result.strategy_id.as_str();
+        let (event, detail, succeeded) = match result.outcome {
+            VenueCancelOutcome::Succeeded { detail } => ("venue_cancel_succeeded", detail, true),
+            VenueCancelOutcome::Failed { detail } => ("venue_cancel_failed", detail, false),
+        };
+        if let Some(tracker) = self.trackers.get_mut(id) {
+            let cancel = &mut tracker.cancel;
+            cancel.in_flight = false;
+            // Back online (or the monitor reconnected) while it ran: record
+            // the result and follow it no further.
+            if tracker.offline {
+                if succeeded {
+                    cancel.done = true;
+                    cancel.next_attempt_at = None;
+                    cancel.backoff = None;
+                } else {
+                    cancel.schedule_retry(now);
+                }
+            }
+        }
+        self.audit
+            .write(AuditRecord::strategy(event, id).detail(detail));
     }
 
     /// Answer a request on the monitor's own control subject.

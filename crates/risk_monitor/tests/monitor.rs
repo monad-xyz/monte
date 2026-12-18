@@ -3,6 +3,7 @@
 
 use monte_core::strategy_telemetry::{StrategyOrderSnapshot, StrategyStatusMessage};
 use monte_risk_monitor::audit::{AuditLog, read_records};
+use monte_risk_monitor::cancel::{VenueCancelJob, VenueCancelOutcome, VenueCancelResult};
 use monte_risk_monitor::config::RiskMonitorConfig;
 use monte_risk_monitor::control::{ControlJob, ControlKind, ControlOutcome, ControlResult};
 use monte_risk_monitor::monitor::Monitor;
@@ -16,7 +17,9 @@ const ID: &str = "Strategy:test";
 struct Harness {
     monitor: Monitor,
     jobs: Receiver<ControlJob>,
+    cancel_jobs: Receiver<VenueCancelJob>,
     state_path: PathBuf,
+    output_root: PathBuf,
 }
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -35,8 +38,10 @@ fn harness_in(dir: &Path, run: &str, config: &str, observe_only: bool, now: Inst
     } else {
         state_file::load(&state_path).unwrap()
     };
-    let audit = AuditLog::open(&dir.join(run), "risk_monitor-test-1").unwrap();
+    let output_root = dir.join(run);
+    let audit = AuditLog::open(&output_root, "risk_monitor-test-1").unwrap();
     let (job_tx, jobs) = mpsc::sync_channel(64);
+    let (cancel_tx, cancel_jobs) = mpsc::sync_channel(16);
     let monitor = Monitor::new(
         RiskMonitorConfig::from_json(config).unwrap(),
         observe_only,
@@ -44,12 +49,15 @@ fn harness_in(dir: &Path, run: &str, config: &str, observe_only: bool, now: Inst
         state,
         audit,
         job_tx,
+        Some(cancel_tx),
         now,
     );
     Harness {
         monitor,
         jobs,
+        cancel_jobs,
         state_path,
+        output_root,
     }
 }
 
@@ -116,6 +124,10 @@ impl Harness {
 
     fn take_jobs(&self) -> Vec<ControlJob> {
         self.jobs.try_iter().collect()
+    }
+
+    fn take_cancel_jobs(&self) -> Vec<VenueCancelJob> {
+        self.cancel_jobs.try_iter().collect()
     }
 }
 
@@ -422,4 +434,263 @@ fn hwm_rises_are_saved_and_other_changes_every_few_seconds() {
     let saved = state_file::load(&h.state_path).unwrap();
     assert_eq!(saved.strategies[ID].last_sequence, Some(2));
     assert_eq!(saved.strategies[ID].last_pnl, Some(5.0));
+}
+
+/// Stale after 3s, offline after 10s; `Strategy:test` cancels its venue
+/// orders when offline.
+const VENUE_CANCEL_CONFIG: &str = r#"{
+    "drawdown_shutdown": 50.0,
+    "strategies": {"Strategy:test": {"drawdown_shutdown": 50.0, "venue_cancel": {
+        "runtime_config": "/etc/monte/test/runtime.json",
+        "strategy_config": "/etc/monte/test/strategy.json",
+        "secrets_env": "/etc/monte/test/secrets.env"
+    }}}
+}"#;
+
+const OFFLINE: Duration = Duration::from_millis(10_100);
+
+fn cancel_harness(name: &str, observe_only: bool, now: Instant) -> Harness {
+    harness_in(
+        &temp_dir(name),
+        "run1",
+        VENUE_CANCEL_CONFIG,
+        observe_only,
+        now,
+    )
+}
+
+fn cancel_result(outcome: VenueCancelOutcome) -> VenueCancelResult {
+    VenueCancelResult {
+        strategy_id: ID.to_owned(),
+        outcome,
+    }
+}
+
+fn cancel_succeeded() -> VenueCancelOutcome {
+    VenueCancelOutcome::Succeeded {
+        detail: "live runtime assembled".to_owned(),
+    }
+}
+
+fn cancel_failed() -> VenueCancelOutcome {
+    VenueCancelOutcome::Failed {
+        detail: "exit code 1 | wallet lock held".to_owned(),
+    }
+}
+
+#[test]
+fn an_offline_strategy_with_venue_cancel_is_canceled_once() {
+    let t0 = Instant::now();
+    let mut h = cancel_harness("cancel-once", false, t0);
+    h.monitor.handle_status(&status("s1", 1, "Normal", 0.0), t0);
+    h.monitor.tick(t0 + Duration::from_secs(10));
+    assert!(h.take_cancel_jobs().is_empty(), "not offline yet");
+
+    h.monitor.tick(t0 + OFFLINE);
+    let jobs = h.take_cancel_jobs();
+    assert_eq!(
+        jobs,
+        vec![VenueCancelJob {
+            strategy_id: ID.to_owned(),
+            runtime_config: PathBuf::from("/etc/monte/test/runtime.json"),
+            strategy_config: PathBuf::from("/etc/monte/test/strategy.json"),
+            secrets_env: PathBuf::from("/etc/monte/test/secrets.env"),
+            output_root: h.output_root.clone(),
+        }]
+    );
+    assert_eq!(h.count("status_offline"), 1);
+    assert_eq!(h.count("venue_cancel_started"), 1);
+    let started = read_records(&h.monitor.audit_path())
+        .into_iter()
+        .find(|record| record["event"] == "venue_cancel_started")
+        .unwrap();
+    let detail = started["detail"].as_str().unwrap();
+    assert!(detail.contains("runtime_config=/etc/monte/test/runtime.json"));
+    assert!(detail.contains("strategy_config=/etc/monte/test/strategy.json"));
+
+    // In flight: nothing more is sent.
+    h.monitor.tick(t0 + Duration::from_secs(20));
+    assert!(h.take_cancel_jobs().is_empty());
+
+    h.monitor.handle_venue_cancel_result(
+        cancel_result(cancel_succeeded()),
+        t0 + Duration::from_secs(21),
+    );
+    assert_eq!(h.count("venue_cancel_succeeded"), 1);
+    for later in [30, 120, 600] {
+        h.monitor.tick(t0 + Duration::from_secs(later));
+    }
+    assert!(
+        h.take_cancel_jobs().is_empty(),
+        "done for this offline episode"
+    );
+    assert!(h.take_jobs().is_empty(), "offline never sends set_mode");
+}
+
+#[test]
+fn a_failed_venue_cancel_is_retried_with_backoff() {
+    let t0 = Instant::now();
+    let mut h = cancel_harness("cancel-retry", false, t0);
+    h.monitor.handle_status(&status("s1", 1, "Normal", 0.0), t0);
+    let t1 = t0 + OFFLINE;
+    h.monitor.tick(t1);
+    assert_eq!(h.take_cancel_jobs().len(), 1);
+
+    h.monitor
+        .handle_venue_cancel_result(cancel_result(cancel_failed()), t1);
+    assert_eq!(h.count("venue_cancel_failed"), 1);
+    h.monitor.tick(t1 + Duration::from_millis(4900));
+    assert!(h.take_cancel_jobs().is_empty(), "waits out the 5s backoff");
+    h.monitor.tick(t1 + Duration::from_secs(5));
+    assert_eq!(h.take_cancel_jobs().len(), 1);
+
+    let t2 = t1 + Duration::from_secs(5);
+    h.monitor
+        .handle_venue_cancel_result(cancel_result(cancel_failed()), t2);
+    h.monitor.tick(t2 + Duration::from_millis(9900));
+    assert!(
+        h.take_cancel_jobs().is_empty(),
+        "the backoff doubled to 10s"
+    );
+    h.monitor.tick(t2 + Duration::from_secs(10));
+    assert_eq!(h.take_cancel_jobs().len(), 1);
+
+    let t3 = t2 + Duration::from_secs(10);
+    h.monitor
+        .handle_venue_cancel_result(cancel_result(cancel_succeeded()), t3);
+    h.monitor.tick(t3 + Duration::from_secs(120));
+    assert!(h.take_cancel_jobs().is_empty());
+    assert_eq!(h.count("venue_cancel_failed"), 2);
+    assert_eq!(h.count("venue_cancel_started"), 3);
+    assert_eq!(h.count("venue_cancel_succeeded"), 1);
+}
+
+#[test]
+fn the_retry_backoff_is_capped() {
+    let t0 = Instant::now();
+    let mut h = cancel_harness("cancel-cap", false, t0);
+    h.monitor.handle_status(&status("s1", 1, "Normal", 0.0), t0);
+    let mut now = t0 + OFFLINE;
+    h.monitor.tick(now);
+    // 5, 10, 20, 40, then 60 and 60.
+    for expected in [5, 10, 20, 40, 60, 60] {
+        assert_eq!(h.take_cancel_jobs().len(), 1);
+        h.monitor
+            .handle_venue_cancel_result(cancel_result(cancel_failed()), now);
+        h.monitor
+            .tick(now + Duration::from_secs(expected) - Duration::from_millis(1));
+        assert!(h.take_cancel_jobs().is_empty(), "{expected}s");
+        now += Duration::from_secs(expected);
+        h.monitor.tick(now);
+    }
+}
+
+#[test]
+fn a_new_offline_episode_cancels_again() {
+    let t0 = Instant::now();
+    let mut h = cancel_harness("cancel-again", false, t0);
+    h.monitor.handle_status(&status("s1", 1, "Normal", 0.0), t0);
+    h.monitor.tick(t0 + OFFLINE);
+    assert_eq!(h.take_cancel_jobs().len(), 1);
+    h.monitor
+        .handle_venue_cancel_result(cancel_result(cancel_succeeded()), t0 + OFFLINE);
+
+    // Back online, then silent again.
+    let t1 = t0 + Duration::from_secs(30);
+    h.monitor.handle_status(&status("s2", 1, "Normal", 0.0), t1);
+    h.monitor.tick(t1 + Duration::from_secs(5));
+    assert!(h.take_cancel_jobs().is_empty());
+    h.monitor.tick(t1 + OFFLINE);
+    assert_eq!(h.take_cancel_jobs().len(), 1);
+    assert_eq!(h.count("status_offline"), 2);
+    assert_eq!(h.count("venue_cancel_started"), 2);
+}
+
+#[test]
+fn a_result_after_the_strategy_came_back_is_not_retried() {
+    let t0 = Instant::now();
+    let mut h = cancel_harness("cancel-back", false, t0);
+    h.monitor.handle_status(&status("s1", 1, "Normal", 0.0), t0);
+    h.monitor.tick(t0 + OFFLINE);
+    assert_eq!(h.take_cancel_jobs().len(), 1);
+    let t1 = t0 + Duration::from_secs(11);
+    h.monitor.handle_status(&status("s2", 1, "Normal", 0.0), t1);
+    h.monitor
+        .handle_venue_cancel_result(cancel_result(cancel_failed()), t1);
+    assert_eq!(h.count("venue_cancel_failed"), 1);
+    h.monitor
+        .handle_status(&status("s2", 2, "Normal", 0.0), t1 + Duration::from_secs(5));
+    h.monitor.tick(t1 + Duration::from_secs(6));
+    assert!(h.take_cancel_jobs().is_empty());
+}
+
+#[test]
+fn the_monitors_own_disconnection_is_not_a_strategy_offline() {
+    let t0 = Instant::now();
+    let mut h = cancel_harness("cancel-disconnected", false, t0);
+    h.monitor.handle_status(&status("s1", 1, "Normal", 0.0), t0);
+    h.monitor.on_disconnected(t0 + Duration::from_secs(1));
+    for secs in [5, 15, 60] {
+        h.monitor.tick(t0 + Duration::from_secs(secs));
+    }
+    assert_eq!(h.count("status_stale"), 0);
+    assert_eq!(h.count("status_offline"), 0);
+    assert!(h.take_cancel_jobs().is_empty());
+
+    // Reconnected: a fresh, full stale_offline_seconds of silence is needed.
+    let t1 = t0 + Duration::from_secs(60);
+    h.monitor.on_connected(t1);
+    h.monitor.tick(t1);
+    h.monitor.tick(t1 + Duration::from_secs(10));
+    assert_eq!(h.count("status_offline"), 0);
+    assert!(h.take_cancel_jobs().is_empty());
+    h.monitor.tick(t1 + OFFLINE);
+    assert_eq!(h.count("status_offline"), 1);
+    assert_eq!(h.take_cancel_jobs().len(), 1);
+}
+
+#[test]
+fn a_disconnect_while_offline_restarts_the_episode() {
+    let t0 = Instant::now();
+    let mut h = cancel_harness("cancel-reconnect", false, t0);
+    h.monitor.handle_status(&status("s1", 1, "Normal", 0.0), t0);
+    let t1 = t0 + OFFLINE;
+    h.monitor.tick(t1);
+    assert_eq!(h.take_cancel_jobs().len(), 1);
+    h.monitor.on_disconnected(t1);
+    h.monitor.on_connected(t1 + Duration::from_secs(1));
+    // The result of the cancel that was out is recorded but not retried.
+    h.monitor
+        .handle_venue_cancel_result(cancel_result(cancel_failed()), t1 + Duration::from_secs(2));
+    h.monitor.tick(t1 + Duration::from_secs(10));
+    assert!(h.take_cancel_jobs().is_empty());
+    h.monitor.tick(t1 + Duration::from_secs(1) + OFFLINE);
+    assert_eq!(h.take_cancel_jobs().len(), 1, "offline again: cancel again");
+}
+
+#[test]
+fn observe_only_reports_a_would_be_cancel_once() {
+    let t0 = Instant::now();
+    let mut h = cancel_harness("cancel-observe", true, t0);
+    h.monitor.handle_status(&status("s1", 1, "Normal", 0.0), t0);
+    for secs in [11, 20, 60] {
+        h.monitor.tick(t0 + Duration::from_secs(secs));
+    }
+    assert!(h.take_cancel_jobs().is_empty());
+    assert_eq!(h.count("observe_only_would_cancel"), 1);
+    assert_eq!(h.count("venue_cancel_started"), 0);
+}
+
+#[test]
+fn a_strategy_without_venue_cancel_is_never_canceled() {
+    let t0 = Instant::now();
+    let mut h = harness("cancel-none", false, t0);
+    h.monitor.handle_status(&status("s1", 1, "Normal", 0.0), t0);
+    for secs in [11, 20, 60] {
+        h.monitor.tick(t0 + Duration::from_secs(secs));
+    }
+    assert_eq!(h.count("status_offline"), 1);
+    assert!(h.take_cancel_jobs().is_empty());
+    assert_eq!(h.count("venue_cancel_started"), 0);
+    assert_eq!(h.count("observe_only_would_cancel"), 0);
 }

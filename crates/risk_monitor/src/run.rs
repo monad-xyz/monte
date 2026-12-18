@@ -3,8 +3,9 @@
 //! connection drops, keeping every ledger in memory.
 
 use crate::audit::{AuditLog, AuditRecord, new_monitor_session_id};
+use crate::cancel::{VENUE_CANCEL_TIMEOUT, VenueCancelResult, spawn_venue_cancel_worker};
 use crate::config::RiskMonitorConfig;
-use crate::control::{CONTROL_TIMEOUT, spawn_control_worker};
+use crate::control::{CONTROL_TIMEOUT, ControlResult, spawn_control_worker};
 use crate::monitor::Monitor;
 use crate::state_file::{self, StateFile};
 use anyhow::{Context, Result, bail};
@@ -30,6 +31,10 @@ pub struct RunSettings {
     pub observe_only: bool,
     pub reconnect_delay: Duration,
     pub control_reply_timeout: Duration,
+    /// The `monte_bot` binary run to cancel an offline strategy's resting
+    /// venue orders.
+    pub monte_bot_bin: PathBuf,
+    pub venue_cancel_timeout: Duration,
 }
 
 impl RunSettings {
@@ -44,6 +49,8 @@ impl RunSettings {
             observe_only: options.observe_only,
             reconnect_delay: Duration::from_secs(2),
             control_reply_timeout: CONTROL_TIMEOUT,
+            monte_bot_bin: options.monte_bot_bin.clone(),
+            venue_cancel_timeout: VENUE_CANCEL_TIMEOUT,
         }
     }
 }
@@ -63,7 +70,7 @@ pub fn run(
     let mut audit = AuditLog::open(&settings.output_dir, &session_id)?;
     audit.write(AuditRecord::new("monitor_started").detail(format!(
         "session_id={session_id} observe_only={} nats={} subjects={:?} control_subject={} \
-         state_path={} restored_strategies={} config: {}",
+         state_path={} monte_bot_bin={} restored_strategies={} config: {}",
         settings.observe_only,
         settings.nats_label,
         settings.strategy_subjects,
@@ -73,11 +80,26 @@ pub fn run(
         } else {
             settings.state_path.display().to_string()
         },
+        settings.monte_bot_bin.display(),
         state.strategies.len(),
         config.summary(),
     )));
-    let (jobs, results) =
+    let (jobs, control_results) =
         spawn_control_worker(settings.nats_addr.clone(), settings.control_reply_timeout);
+    // An observe-only monitor never cancels, so it starts no cancel worker.
+    let (cancel_jobs, cancel_results) = if settings.observe_only {
+        (None, None)
+    } else {
+        let (cancel_jobs, cancel_results) = spawn_venue_cancel_worker(
+            settings.monte_bot_bin.clone(),
+            settings.venue_cancel_timeout,
+        );
+        (Some(cancel_jobs), Some(cancel_results))
+    };
+    let results = Results {
+        control: control_results,
+        venue_cancel: cancel_results,
+    };
     let mut monitor = Monitor::new(
         config,
         settings.observe_only,
@@ -85,6 +107,7 @@ pub fn run(
         state,
         audit,
         jobs,
+        cancel_jobs,
         Instant::now(),
     );
     let mut subjects = settings.strategy_subjects.clone();
@@ -101,7 +124,10 @@ pub fn run(
         match client {
             Ok(client) => {
                 eprintln!("risk_monitor: connected to {}", settings.nats_label);
-                serve(settings, &mut monitor, &results, client, &stop)?;
+                monitor.on_connected(Instant::now());
+                let served = serve(settings, &mut monitor, &results, client, &stop);
+                monitor.on_disconnected(Instant::now());
+                served?;
             }
             Err(error) => {
                 if PermissionsViolation::find(&error).is_some() {
@@ -111,7 +137,11 @@ pub fn run(
                     "risk_monitor: failed to connect to {}: {error:#}; retrying in {:?}",
                     settings.nats_label, settings.reconnect_delay
                 );
-                // Retries, staleness, and saves go on while disconnected.
+                if monitor.is_connected() {
+                    monitor.on_disconnected(Instant::now());
+                }
+                // Stop retries and saves go on while disconnected; staleness
+                // and venue cancels wait for the connection.
                 let until = Instant::now() + settings.reconnect_delay;
                 while Instant::now() < until && !stop() {
                     drain_results(&mut monitor, &results);
@@ -129,7 +159,7 @@ pub fn run(
 fn serve(
     settings: &RunSettings,
     monitor: &mut Monitor,
-    results: &Receiver<crate::control::ControlResult>,
+    results: &Results,
     mut client: NatsClient,
     stop: &impl Fn() -> bool,
 ) -> Result<()> {
@@ -174,9 +204,20 @@ fn serve(
     Ok(())
 }
 
-fn drain_results(monitor: &mut Monitor, results: &Receiver<crate::control::ControlResult>) {
-    while let Ok(result) = results.try_recv() {
+/// The worker threads' result channels.
+struct Results {
+    control: Receiver<ControlResult>,
+    venue_cancel: Option<Receiver<VenueCancelResult>>,
+}
+
+fn drain_results(monitor: &mut Monitor, results: &Results) {
+    while let Ok(result) = results.control.try_recv() {
         monitor.handle_control_result(result, Instant::now());
+    }
+    if let Some(venue_cancel) = &results.venue_cancel {
+        while let Ok(result) = venue_cancel.try_recv() {
+            monitor.handle_venue_cancel_result(result, Instant::now());
+        }
     }
 }
 

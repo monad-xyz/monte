@@ -182,12 +182,21 @@ fn settings(addr: &str, output_dir: &Path, observe_only: bool) -> RunSettings {
         observe_only,
         reconnect_delay: Duration::from_millis(50),
         control_reply_timeout: Duration::from_millis(300),
+        monte_bot_bin: PathBuf::from("/nonexistent/monte_bot"),
+        venue_cancel_timeout: Duration::from_secs(5),
     }
 }
 
 fn start(settings: RunSettings) -> (Arc<AtomicBool>, thread::JoinHandle<anyhow::Result<()>>) {
+    start_with(settings, r#"{"drawdown_shutdown": 50.0}"#)
+}
+
+fn start_with(
+    settings: RunSettings,
+    config: &str,
+) -> (Arc<AtomicBool>, thread::JoinHandle<anyhow::Result<()>>) {
     let stop = Arc::new(AtomicBool::new(false));
-    let config = RiskMonitorConfig::from_json(r#"{"drawdown_shutdown": 50.0}"#).unwrap();
+    let config = RiskMonitorConfig::from_json(config).unwrap();
     let handle = {
         let stop = Arc::clone(&stop);
         thread::spawn(move || run(&settings, config, move || stop.load(Ordering::Relaxed)))
@@ -359,5 +368,71 @@ fn a_dropped_connection_reconnects_and_keeps_the_ledgers() {
 
     stop.store(true, Ordering::Relaxed);
     monitor.join().unwrap().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_offline_strategy_has_its_venue_orders_canceled_by_its_pre_check() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let nats = fake_nats(vec![]);
+    let dir = output_dir("venue-cancel");
+    std::fs::create_dir_all(&dir).unwrap();
+    let argv = dir.join("argv");
+    let bin = dir.join("fake_monte_bot");
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do echo \"$arg\"; done > {}\n\
+             echo 'live runtime assembled: canceled resting orders'\n",
+            argv.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut settings = settings(&nats.addr, &dir, false);
+    settings.monte_bot_bin = bin;
+    let config = r#"{
+        "drawdown_shutdown": 50.0,
+        "stale_warn_seconds": 0.2,
+        "stale_offline_seconds": 0.5,
+        "strategies": {"Strategy:test": {"drawdown_shutdown": 50.0, "venue_cancel": {
+            "runtime_config": "/etc/monte/test/runtime.json",
+            "strategy_config": "/etc/monte/test/strategy.json",
+            "secrets_env": "/etc/monte/test/secrets.env"
+        }}}
+    }"#;
+    let (stop, monitor) = start_with(settings, config);
+    let mut subscriber = nats.subscribers.recv_timeout(WAIT).unwrap();
+    send(
+        &mut subscriber,
+        "strategy.test.status",
+        None,
+        &status(1, "Normal", 100.0),
+    );
+    wait_for_event(&dir, "status_offline");
+    wait_for_event(&dir, "venue_cancel_started");
+    let succeeded = wait_for_event(&dir, "venue_cancel_succeeded");
+    assert_eq!(
+        succeeded["detail"],
+        "live runtime assembled: canceled resting orders"
+    );
+    let args = std::fs::read_to_string(&argv).unwrap();
+    assert!(args.contains("/etc/monte/test/runtime.json\n"), "{args}");
+    assert!(args.contains("--live\n--max-messages\n0\n"), "{args}");
+    let venue_cancel_dir = dir.join("venue_cancel");
+    assert_eq!(std::fs::read_dir(&venue_cancel_dir).unwrap().count(), 0);
+    assert!(
+        nats.requests.try_recv().is_err(),
+        "offline never sends set_mode"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    monitor.join().unwrap().unwrap();
+    let started = audit_events(&dir)
+        .iter()
+        .filter(|record| record["event"] == "venue_cancel_started")
+        .count();
+    assert_eq!(started, 1, "one cancel per offline episode");
     std::fs::remove_dir_all(&dir).unwrap();
 }
