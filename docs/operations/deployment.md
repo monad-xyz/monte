@@ -121,6 +121,14 @@ SSH.
    tok,"Tokyo, Japan (AWS ap-northeast-1)"
    ```
 
+   For consistency with the examples, use `fal` for Falkenstein, `tok` for Tokyo,
+   `nova` for Northern Virginia and `lon` for London. Reserve `trds` for the
+   Tardis archive. [Tardis fallback](../venues/market-data/tardis.md#choose-the-archive)
+   uses the primary colo to estimate when data would arrive there. A name like
+   `tokyo` works for recording and primary-only replay, but fallback won't
+   recognize it. Give other locations their own names so replay never applies
+   another location's latency estimate.
+
    Both `services.py validate` and `hosts.py` refuse unlisted colos. See
    [Colos](../architecture/segment-index.md#colos).
 

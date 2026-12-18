@@ -47,8 +47,9 @@ recorder.
 | [IEX](iex.md) (via Databento) | Off-chain | Weehawken, NJ (NJ2) | Top of book | No local cleaning | Yes (Databento) | Signals only | No |
 | [Databento blended markets](databento.md) (`EQUS.MINI`) | Off-chain | N/A (blended) | Top of book | No local cleaning | Yes (Databento) | Signals only | No |
 | [Pyth Pro](pyth.md) *(price feed)* | Off-chain | N/A | Top of book (aggregate, no sizes) | No trades | Yes (Pyth Pro) | Signals only | No |
-| [Tardis.dev](tardis.md) *(historical backfill, colo `trds`)* | Off-chain | N/A | Levels (diffs + BBO) | Inherits venue | Yes (Tardis CSV) | Inherits venue | No |
 | [Kuru](kuru.md) *(retired; archived data only)* | Monad | N/A | Order by order | Atomic | Archived only | Yes (OrderByOrder) | No |
+
+[Tardis.dev](tardis.md) provides historical backfills for 13 crypto venues. Replay can use its archive to fill gaps in primary recordings for 11 of them.
 
 *Matching engine locations reflect public venue documentation, AWS IP ranges, or latency probes and can change when venues migrate infrastructure. `N/A` marks on-chain venues, multi-venue composites, and price-feed aggregators.*
 

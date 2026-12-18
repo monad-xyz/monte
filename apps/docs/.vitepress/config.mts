@@ -448,10 +448,10 @@ const config = withMermaid({
               { text: "Cboe EDGX", link: "/venues/market-data/edgx" },
               { text: "IEX", link: "/venues/market-data/iex" },
               { text: "Databento Blended Markets", link: "/venues/market-data/databento" },
-              { text: "Tardis.dev Backfill", link: "/venues/market-data/tardis" },
               { text: "Pyth Pro", link: "/venues/market-data/pyth" },
             ],
           },
+          { text: "Tardis.dev Replay Fallback", link: "/venues/market-data/tardis" },
           {
             text: "Order Entry by Venue",
             link: "/venues/order-entry/",
