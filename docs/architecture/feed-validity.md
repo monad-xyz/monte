@@ -299,18 +299,24 @@ When a feed skips a sequence, the strategy:
 
 Recovery:
 
-- Valid again once **both** 10 seconds have passed **and** an accepted,
-  in-order book update has arrived after the gap — either a non-empty full book
-  snapshot (including on the gap-detecting envelope itself) or any book update
-  on a subsequent envelope — logging `live feed <instrument> valid again after
-  its 10s hold for lost messages` (info). The strategy requotes in a cycle of
-  its own (action trigger `feed_hold_released`) once no packet is waiting,
-  rather than at the next packet.
-- Once a book update has satisfied that requirement, the hold runs on the live
-  loop's own clock: the loop wakes when the 10-second hold expires (Limit:
-  `FEED_GAP_HOLD_NS` in `monte_bot`). A feed that goes quiet right after its
-  gap — or receives only trades or empty envelopes — stays held invalid until a
-  book update arrives (or until [stale](#stale) silence marks it stale).
+- Every gap starts a 10-second hold (`FEED_GAP_HOLD_NS` in `monte_bot`).
+  [Scalar-only feeds](../signals/external-scalar.md#behavior-and-validity)
+  release the hold on that timer alone. This preserves the last value of
+  each scalar key until the publisher updates or invalidates it.
+- All other feeds also need an accepted book update. The envelope that
+  detected the gap qualifies only if it carries a non-empty full book
+  snapshot. After that, any book update on the next consecutive sequence
+  or on sequence zero of a new session qualifies. Trades, scalar updates
+  and empty envelopes leave the book requirement in place.
+- Repeated, regressing or missing publisher sequences cannot satisfy the
+  book requirement. Neither can strictly older off-chain packets. Equal
+  timestamps are fine when the publisher sequence advances.
+- The live loop wakes at expiry if the book requirement is satisfied or
+  the feed is scalar-only. Otherwise it waits for a qualifying update.
+  [Staleness](#stale) independently keeps a feed invalid.
+- On release the runtime logs `live feed <instrument> valid again after
+  its 10s hold for lost messages` (info). The strategy requotes in a cycle
+  of its own (action trigger `feed_hold_released`) once no packet is waiting.
 - A gap that lands while a feed is already held is logged in its own right and
   pushes the hold out from when it arrived.
 - The hold is a wait, not a repair. Most gaps are one message in a busy book,

@@ -195,15 +195,17 @@ struct FeedSequence {
     session: Option<String>,
     last_sequence: u64,
     hold_until_ns: Option<u64>,
-    /// Whether an accepted, in-order book update has arrived to satisfy the
-    /// active gap hold once `hold_until_ns` passes: either a non-empty full
-    /// `BookSnapshot` (including on the gap-detecting envelope itself) or any
-    /// book update on a subsequent envelope after the gap.
-    gap_repaired: bool,
-    /// Publisher sequence of the envelope that opened or extended the current
-    /// gap hold in the current session, so an incremental update on that same
-    /// envelope does not count as superseding the lost messages.
-    gap_sequence: Option<u64>,
+    /// Scalar-only feeds can release on the timer alone.
+    awaiting_book: bool,
+    /// What the most recently observed envelope may contribute to recovery.
+    recovery: BookRecovery,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BookRecovery {
+    Ineligible,
+    SnapshotOnly,
+    AnyBookUpdate,
 }
 
 impl FeedSequences {
@@ -216,7 +218,12 @@ impl FeedSequences {
         now_ns: u64,
         gap_hold_ns: u64,
     ) -> Option<SequenceEvent> {
-        let sequence = envelope.publisher_sequence?;
+        let Some(sequence) = envelope.publisher_sequence else {
+            if let Some(tracked) = self.feeds.get_mut(&envelope.instrument) {
+                tracked.recovery = BookRecovery::Ineligible;
+            }
+            return None;
+        };
         let session = envelope.publisher_session_id.as_deref();
         let instrument = &envelope.instrument;
         let Some(tracked) = self.feeds.get_mut(instrument) else {
@@ -226,8 +233,8 @@ impl FeedSequences {
                     session: session.map(str::to_owned),
                     last_sequence: sequence,
                     hold_until_ns: None,
-                    gap_repaired: false,
-                    gap_sequence: None,
+                    awaiting_book: false,
+                    recovery: BookRecovery::Ineligible,
                 },
             );
             return None;
@@ -237,23 +244,18 @@ impl FeedSequences {
         let previous_session = restarted.then(|| tracked.session.clone()).flatten();
         if restarted {
             tracked.session = session.map(str::to_owned);
-            tracked.gap_sequence = None;
             self.reseeding.insert(instrument.clone());
         }
-        tracked.last_sequence = if restarted {
-            sequence
-        } else {
-            last_sequence.max(sequence)
-        };
+        tracked.recovery = BookRecovery::Ineligible;
         let (missing, from_sequence) = match restarted {
             true => (sequence, None),
             false if sequence <= last_sequence => return None,
             false => (sequence - last_sequence - 1, Some(last_sequence)),
         };
-        if !market_data.feeds.contains_key(instrument) {
-            return None;
-        }
+        tracked.last_sequence = sequence;
+        let feed = market_data.feeds.get(instrument)?;
         if missing == 0 {
+            tracked.recovery = BookRecovery::AnyBookUpdate;
             if restarted {
                 return Some(SequenceEvent::SessionChanged {
                     instrument: instrument.clone(),
@@ -264,8 +266,8 @@ impl FeedSequences {
             return None;
         }
         tracked.hold_until_ns = Some(now_ns.saturating_add(gap_hold_ns));
-        tracked.gap_repaired = false;
-        tracked.gap_sequence = Some(sequence);
+        tracked.awaiting_book = !feed.seed_on_scalar();
+        tracked.recovery = BookRecovery::SnapshotOnly;
         let validity_changed = market_data.set_feed_gapped(instrument, true);
         Some(SequenceEvent::Gap {
             instrument: instrument.clone(),
@@ -278,26 +280,31 @@ impl FeedSequences {
         })
     }
 
-    /// Record that an accepted, in-order packet carrying a book update was
-    /// prepared for `instrument`, permitting an active gap hold to release once
-    /// its hold duration has elapsed.
-    pub(crate) fn note_book_update(
-        &mut self,
-        instrument: &InstrumentId,
-        envelope: Option<&EnvelopeMeta>,
-        is_snapshot: bool,
-    ) {
+    /// Only updates that survive packet filtering can satisfy a gap hold.
+    fn note_packet(&mut self, packet: &MarketDataPacket, envelope: &EnvelopeMeta) {
+        let instrument = packet.instrument();
         let Some(tracked) = self.feeds.get_mut(instrument) else {
             return;
         };
-        if tracked.hold_until_ns.is_none() || tracked.gap_repaired {
+        if !tracked.awaiting_book
+            || &envelope.instrument != instrument
+            || envelope.publisher_sequence != Some(tracked.last_sequence)
+            || envelope.publisher_session_id != tracked.session
+        {
             return;
         }
-        let is_gap_envelope = envelope
-            .and_then(|meta| meta.publisher_sequence)
-            .is_some_and(|seq| tracked.gap_sequence == Some(seq));
-        if is_snapshot || !is_gap_envelope {
-            tracked.gap_repaired = true;
+        let qualifies = match tracked.recovery {
+            BookRecovery::Ineligible => false,
+            BookRecovery::SnapshotOnly => packet.updates().iter().any(|update| {
+                update.instrument() == instrument
+                    && update
+                        .as_book_snapshot()
+                        .is_some_and(|s| !s.bids.is_empty() || !s.asks.is_empty())
+            }),
+            BookRecovery::AnyBookUpdate => packet.updates_book_for(instrument),
+        };
+        if qualifies {
+            tracked.awaiting_book = false;
         }
     }
 
@@ -307,13 +314,12 @@ impl FeedSequences {
     pub(crate) fn next_hold_expiry_ns(&self) -> Option<u64> {
         self.feeds
             .values()
-            .filter(|tracked| tracked.gap_repaired)
+            .filter(|tracked| !tracked.awaiting_book)
             .filter_map(|tracked| tracked.hold_until_ns)
             .min()
     }
 
-    /// Release every feed whose gap hold has expired by `now_ns` and has
-    /// received an accepted book update after the gap.
+    /// Release expired holds that no longer need a book update.
     pub(crate) fn release_expired(
         &mut self,
         market_data: &mut MarketDataEngine,
@@ -322,12 +328,10 @@ impl FeedSequences {
     ) -> Vec<GapHoldReleased> {
         let mut released = Vec::new();
         for (instrument, tracked) in &mut self.feeds {
-            if !tracked.gap_repaired || tracked.hold_until_ns.is_none_or(|until| now_ns < until) {
+            if tracked.awaiting_book || tracked.hold_until_ns.is_none_or(|until| now_ns < until) {
                 continue;
             }
             tracked.hold_until_ns = None;
-            tracked.gap_repaired = false;
-            tracked.gap_sequence = None;
             if market_data.set_feed_gapped(instrument, false) {
                 released.push(GapHoldReleased {
                     instrument: instrument.clone(),
@@ -343,8 +347,7 @@ impl FeedSequences {
     pub(crate) fn clear_hold(&mut self, instrument: &InstrumentId) {
         if let Some(tracked) = self.feeds.get_mut(instrument) {
             tracked.hold_until_ns = None;
-            tracked.gap_repaired = false;
-            tracked.gap_sequence = None;
+            tracked.awaiting_book = false;
         }
     }
 
@@ -755,6 +758,7 @@ pub(crate) enum PreparePacketOutcome {
 /// 2. Check arriving-data age/recovery unless skipped (repeated off-chain
 ///    timestamp or unexpected venue snapshot on a seeded order-by-order feed).
 /// 3. Filter seeded recorder snapshots and unexpected venue snapshots.
+/// 4. Check whether the remaining updates satisfy a gap hold.
 pub(crate) fn prepare_packet(
     market_data: &mut MarketDataEngine,
     packet: MarketDataPacket,
@@ -779,22 +783,11 @@ pub(crate) fn prepare_packet(
         .flatten();
     let (packet, unexpected_snapshots) =
         without_seeded_recorder_snapshots(packet, market_data, sequences);
-    if let Some(ref kept) = packet {
-        let mut has_book_update = false;
-        let mut has_snapshot = false;
-        for update in kept.updates() {
-            if update.updates_book() {
-                has_book_update = true;
-            }
-            if let Some(snapshot) = update.as_book_snapshot()
-                && (!snapshot.bids.is_empty() || !snapshot.asks.is_empty())
-            {
-                has_snapshot = true;
-            }
-        }
-        if has_book_update {
-            sequences.note_book_update(kept.instrument(), envelope, has_snapshot);
-        }
+    // Older deltas still apply, but cannot establish post-gap book freshness.
+    if let (Some(kept), Some(meta)) = (&packet, envelope)
+        && !silence.last_envelope_was_strictly_older(kept.instrument())
+    {
+        sequences.note_packet(kept, meta);
     }
     PreparePacketOutcome::Processed {
         packet,

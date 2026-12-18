@@ -2225,7 +2225,21 @@ mod tests {
         );
         assert!(market_data.feed_is_gapped(&okx));
 
-        sequences.note_book_update(&okx, true);
+        let at = now + 5_000_000_000 + FEED_GAP_HOLD_NS;
+        let meta = envelope_meta("OKX.TEST", Some(48), "okx-7-1790000000000000000");
+        sequences.observe(&mut market_data, &meta, at);
+        sequences.prepare_packet(
+            &mut market_data,
+            MarketDataPacket::book_snapshot(monte_engine::BookSnapshot::new(
+                at,
+                "OKX.TEST",
+                vec![monte_feed::FeedBookLevel::aggregate(99.0, 1.0)],
+                vec![monte_feed::FeedBookLevel::aggregate(101.0, 1.0)],
+            )),
+            Some(&meta),
+            at,
+            &mut FeedSilence::default(),
+        );
         let released =
             sequences.release_expired(&mut market_data, now + 5_000_000_000 + FEED_GAP_HOLD_NS);
         assert_eq!(

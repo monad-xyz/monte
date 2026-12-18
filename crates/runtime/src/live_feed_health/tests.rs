@@ -329,6 +329,181 @@ fn simultaneous_gap_hold_and_silence_expiry_keeps_feed_invalid() {
     assert!(market_data.feed_is_valid(&btc));
 }
 
+fn deliver_envelope(
+    health: &mut LiveFeedHealth,
+    md: &mut MarketDataEngine,
+    meta: EnvelopeMeta,
+    packet: Option<MarketDataPacket>,
+    now: u64,
+) {
+    let env = ParsedEnvelope { meta, packet };
+    health.observe_envelope(md, &env, now);
+    if let Some(p) = env.packet
+        && let PreparePacketOutcome::Processed {
+            packet: Some(kept), ..
+        } = health.prepare_packet(md, p, Some(&env.meta), now)
+    {
+        md.on_packet(kept);
+    }
+}
+
+#[test]
+fn scalar_only_gap_hold_expires_on_timer_while_mixed_feed_waits_for_book() {
+    let inst = InstrumentId::from("EXT_MODEL.MONUSDC");
+    let base = 1000 * SECOND;
+    for mixed in [false, true] {
+        let mut configs: Vec<monte_config::SignalConfig> = vec![
+            serde_json::from_value(json!({
+                "id": "ExternalScalar:fair", "type": "ExternalScalar",
+                "instrument": inst.as_str(), "key": "fair"
+            }))
+            .unwrap(),
+        ];
+        if mixed {
+            configs.push(
+                serde_json::from_value(json!({
+                    "id": "Midpoint:mid", "type": "Midpoint", "instrument": inst.as_str()
+                }))
+                .unwrap(),
+            );
+        }
+        let mut md = MarketDataEngine::from_signal_configs(
+            &configs,
+            [inst.clone()],
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+        let mut health =
+            LiveFeedHealth::new(FeedAgePolicy::default(), &BTreeMap::new(), 2 * SECOND);
+        let scalar = |ts| {
+            MarketDataPacket::scalar_update(monte_feed::ScalarUpdate::new(
+                ts,
+                inst.clone(),
+                "fair",
+                Some(10.5),
+            ))
+        };
+        let seed = if mixed {
+            snapshot_packet(inst.as_str(), base, 10.0, 11.0)
+        } else {
+            scalar(base)
+        };
+        deliver_envelope(
+            &mut health,
+            &mut md,
+            make_meta(inst.as_str(), base, 0, "s"),
+            Some(seed),
+            base,
+        );
+        assert!(md.feed_is_valid(&inst));
+
+        // A second gap extends the timer. No further data arrives on the scalar-only feed.
+        for (seq, ts) in [(2, base + SECOND), (4, base + 2 * SECOND)] {
+            deliver_envelope(
+                &mut health,
+                &mut md,
+                make_meta(inst.as_str(), ts, seq, "s"),
+                None,
+                ts,
+            );
+        }
+        let deadline = base + 4 * SECOND;
+        if mixed {
+            let ts = deadline - SECOND;
+            deliver_envelope(
+                &mut health,
+                &mut md,
+                make_meta(inst.as_str(), ts, 5, "s"),
+                Some(scalar(ts)),
+                ts,
+            );
+        }
+        assert!(
+            health
+                .release_expired_holds(&mut md, deadline - 1)
+                .is_empty()
+        );
+        assert!(md.feed_is_gapped(&inst));
+        assert_eq!(health.next_hold_expiry_ns(), (!mixed).then_some(deadline));
+        health.release_expired_holds(&mut md, deadline);
+        assert_eq!(md.feed_is_valid(&inst), !mixed);
+        assert_eq!(md.feed_is_gapped(&inst), mixed);
+    }
+}
+
+#[test]
+fn gap_recovery_requires_sequence_progress_and_rejects_strictly_older_deltas() {
+    let inst = InstrumentId::from("OKX.ETHUSDT");
+    let mut md = MarketDataEngine::from_signal_configs(
+        &[],
+        [inst.clone()],
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+    let mut health = LiveFeedHealth::new(FeedAgePolicy::default(), &BTreeMap::new(), 2 * SECOND);
+    let base = 1000 * SECOND;
+    let meta = |seq| make_meta(inst.as_str(), base, seq, "s");
+    let delta = |ts| {
+        Some(MarketDataPacket::book_update(
+            inst.clone(),
+            monte_feed::BookUpdate::new(ts, monte_core::Side::Buy, 10.0, 5.0, 7.0),
+        ))
+    };
+    deliver_envelope(
+        &mut health,
+        &mut md,
+        meta(0),
+        Some(snapshot_packet(inst.as_str(), base, 10.0, 11.0)),
+        base,
+    );
+    deliver_envelope(&mut health, &mut md, meta(1), delta(base), base);
+    deliver_envelope(&mut health, &mut md, meta(3), None, base);
+    let mut unsequenced = meta(4);
+    unsequenced.publisher_sequence = None;
+    for (envelope, packet) in [
+        (meta(1), delta(base)), // Replay of the pre-gap delta at an equal timestamp.
+        (meta(4), delta(base - 1)), // Forward sequence, older packet.
+        (meta(4), delta(base)), // Duplicate of the current sequence.
+        (meta(5), None),
+        (unsequenced, delta(base)),
+    ] {
+        deliver_envelope(&mut health, &mut md, envelope, packet, base);
+        assert_eq!(health.next_hold_expiry_ns(), None);
+    }
+    // Equal timestamps are allowed when the sequence advances.
+    deliver_envelope(&mut health, &mut md, meta(6), delta(base), base);
+    assert_eq!(health.next_hold_expiry_ns(), Some(base + 2 * SECOND));
+
+    // A non-empty snapshot on the gap itself qualifies at the extended deadline.
+    let ts = base + SECOND;
+    deliver_envelope(
+        &mut health,
+        &mut md,
+        make_meta(inst.as_str(), ts, 8, "s"),
+        Some(snapshot_packet(inst.as_str(), ts, 10.0, 11.0)),
+        ts,
+    );
+    assert_eq!(health.next_hold_expiry_ns(), Some(ts + 2 * SECOND));
+
+    // A new gap cancels that eligibility. A clean restart can satisfy the new hold.
+    deliver_envelope(
+        &mut health,
+        &mut md,
+        make_meta(inst.as_str(), ts, 10, "s"),
+        None,
+        ts,
+    );
+    assert_eq!(health.next_hold_expiry_ns(), None);
+    deliver_envelope(
+        &mut health,
+        &mut md,
+        make_meta(inst.as_str(), ts, 0, "new"),
+        delta(ts),
+        ts,
+    );
+    assert_eq!(health.next_hold_expiry_ns(), Some(ts + 2 * SECOND));
+}
+
 #[test]
 fn gap_hold_requires_book_update_not_trades_empty_or_gap_envelope_delta() {
     use monte_core::Side;
@@ -350,19 +525,7 @@ fn gap_hold_requires_book_update_not_trades_empty_or_gap_envelope_delta() {
                    seq: u64,
                    ts: u64,
                    pkt: Option<MarketDataPacket>| {
-        let env = ParsedEnvelope {
-            meta: make_meta("OKX.ETHUSDT", ts, seq, "s1"),
-            packet: pkt,
-        };
-        let ev = health.observe_envelope(md, &env, ts);
-        if let Some(p) = env.packet
-            && let PreparePacketOutcome::Processed {
-                packet: Some(kept), ..
-            } = health.prepare_packet(md, p, Some(&env.meta), ts)
-        {
-            md.on_packet(kept);
-        }
-        ev
+        deliver_envelope(health, md, make_meta("OKX.ETHUSDT", ts, seq, "s1"), pkt, ts);
     };
 
     // Seed at seq 0.

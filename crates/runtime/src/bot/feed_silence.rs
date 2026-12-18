@@ -231,11 +231,6 @@ impl FeedSequences {
         })
     }
 
-    #[cfg(test)]
-    pub(super) fn note_book_update(&mut self, instrument: &InstrumentId, is_snapshot: bool) {
-        self.inner.note_book_update(instrument, None, is_snapshot);
-    }
-
     pub(super) fn next_hold_expiry_ns(&self) -> Option<u64> {
         self.inner.next_hold_expiry_ns()
     }
