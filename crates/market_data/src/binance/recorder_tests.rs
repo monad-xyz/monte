@@ -868,4 +868,73 @@ fn spot_sbe_binary_streams_authenticate_record_and_replay() {
     );
 }
 
+#[test]
+fn live_and_replay_match_for_usdm_depth_and_trade_in_one_packet() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (nats_url, payloads) = crate::test_env::capturing_nats();
+    with_binance_vars(
+        &runtime,
+        "binance_usdm_packet_parity",
+        &[("perp", "BTCUSDT")],
+        ("ws://unused", "ws://unused"),
+        Some("perp"),
+        None,
+        &[("MARKET_DATA_NATS_URL", Some(&nats_url))],
+        |root| {
+            let config = runtime.block_on(Config::from_env()).unwrap();
+            let schema = Box::leak(Box::new(
+                Schema::parse_str(include_str!("../../schemas/binance_market_event.avsc")).unwrap(),
+            ));
+            let mut app = CategoryApp::from_config(config, schema)
+                .unwrap()
+                .pop()
+                .unwrap();
+            // A single socket read carries a flat partial-depth snapshot and
+            // a Binance trade with its own maker flag and venue timestamp.
+            let received = now_timestamp_ns().unwrap();
+            let ms = received / 1_000_000 - 5;
+            let depth = json!({
+                "stream": "btcusdt@depth20@100ms",
+                "data": {"e":"depthUpdate","E":ms,"T":ms,"s":"BTCUSDT",
+                         "U":10,"u":11,"pu":9,
+                         "b":[["100","5"]],"a":[["101","6"]]}
+            });
+            let trade = json!({
+                "stream": "btcusdt@trade",
+                "data": {"e":"trade","E":ms+1,"T":ms+1,"s":"BTCUSDT",
+                         "t":42,"p":"101","q":"2","m":false,"X":"MARKET"}
+            });
+            app.handle_text(&depth.to_string(), received).unwrap();
+            app.handle_text(&trade.to_string(), received).unwrap();
+            app.flush_live().unwrap();
+            app.close_writers().unwrap();
 
+            let instrument = monte_core::InstrumentId::from("BINANCE.BTCUSDTP");
+            let live = crate::test_env::captured_envelopes(&payloads, instrument.as_str(), 1);
+            let reader =
+                crate::replay::HistoricalMarketDataReader::new(Some(root.join("market_data")))
+                    .unwrap();
+            let packets = reader
+                .load_packets(&instrument, received as u64, received as u64 + 1)
+                .unwrap();
+            assert_eq!(packets.len(), 1);
+            let updates = packets[0].updates();
+            assert_eq!(updates.len(), 2);
+            assert!(updates[0].as_book_snapshot().is_some());
+            let monte_engine::MarketDataUpdatePayload::PublicTrade(
+                monte_feed::PublicTradeUpdate::Binance(trade),
+            ) = &updates[1].payload
+            else {
+                panic!("expected a Binance trade after the snapshot");
+            };
+            assert_eq!(trade.buyer_is_maker, Some(false));
+            assert_eq!(trade.trade_update.size, 2.0);
+            assert_eq!(
+                updates[1].header.venue_timestamp_ns,
+                Some((ms + 1) as u64 * 1_000_000)
+            );
+            let signals = crate::test_env::parity_signals(instrument.as_str());
+            crate::test_env::assert_live_replay_equivalence(instrument, live, packets, &signals);
+        },
+    );
+}

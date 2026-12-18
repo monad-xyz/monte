@@ -1123,25 +1123,7 @@ fn live_updates_match_replayed_recording_for_snapshots_level_updates_and_trades(
             app.flush_live().expect("flush trade");
             app.close_writers().expect("close");
 
-            let collect = || {
-                payloads
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|raw| {
-                        crate::live_consume::parse_market_data_envelope(raw)
-                            .ok()
-                            .flatten()
-                    })
-                    .filter(|env| env.meta.instrument.as_str() == instrument)
-                    .collect::<Vec<_>>()
-            };
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            let mut live_envelopes = collect();
-            while live_envelopes.len() < 3 && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-                live_envelopes = collect();
-            }
+            let live_envelopes = crate::test_env::captured_envelopes(&payloads, &instrument, 3);
             assert_eq!(live_envelopes.len(), 3, "expected snapshot, sweep, trade");
             let market_types: Vec<_> = payloads
                 .lock()
@@ -1160,11 +1142,6 @@ fn live_updates_match_replayed_recording_for_snapshots_level_updates_and_trades(
                 .collect();
             assert_eq!(market_types, vec!["prediction", "prediction", "prediction"]);
 
-            let live_items: Vec<_> = live_envelopes
-                .into_iter()
-                .map(|env| (env.meta.event_ts_ns, env.packet.expect("packet")))
-                .collect();
-
             let reader = HistoricalMarketDataReader::new(Some(root.to_path_buf())).expect("reader");
             let replayed_packets = reader
                 .load_packets(
@@ -1174,48 +1151,12 @@ fn live_updates_match_replayed_recording_for_snapshots_level_updates_and_trades(
                 )
                 .expect("replay");
 
-            assert_eq!(live_items.len(), replayed_packets.len());
-            for ((live_event_ts_ns, live_pkt), replay_pkt) in
-                live_items.iter().zip(replayed_packets.iter())
-            {
-                assert_eq!(live_pkt.timestamp(), replay_pkt.timestamp());
-                assert_eq!(live_pkt.updates().len(), replay_pkt.updates().len());
-                for (live_upd, replay_upd) in
-                    live_pkt.updates().iter().zip(replay_pkt.updates().iter())
-                {
-                    assert_eq!(live_upd.header.timestamp_ns, replay_upd.header.timestamp_ns);
-                    assert_eq!(*live_event_ts_ns, replay_upd.header.venue_timestamp_ns);
-                    if let (Some(l), Some(r)) =
-                        (live_upd.as_book_snapshot(), replay_upd.as_book_snapshot())
-                    {
-                        assert_eq!(l.bids.len(), r.bids.len());
-                        assert_eq!(l.asks.len(), r.asks.len());
-                        for (lb, rb) in l.bids.iter().zip(r.bids.iter()) {
-                            assert_eq!((lb.price, lb.quantity()), (rb.price, rb.quantity()));
-                        }
-                        for (la, ra) in l.asks.iter().zip(r.asks.iter()) {
-                            assert_eq!((la.price, la.quantity()), (ra.price, ra.quantity()));
-                        }
-                    } else if let (Some(l), Some(r)) = (
-                        live_upd.as_multi_level_book_update(),
-                        replay_upd.as_multi_level_book_update(),
-                    ) {
-                        assert_eq!(l.updates.len(), r.updates.len());
-                        for (lu, ru) in l.updates.iter().zip(r.updates.iter()) {
-                            assert_eq!(
-                                (lu.side, lu.price, lu.qty_after),
-                                (ru.side, ru.price, ru.qty_after)
-                            );
-                        }
-                    } else if let (Some(l), Some(r)) =
-                        (live_upd.as_trade_update(), replay_upd.as_trade_update())
-                    {
-                        assert_eq!((l.side, l.price, l.size), (r.side, r.price, r.size));
-                    } else {
-                        panic!("live/replay payload mismatch: {live_upd:?} vs {replay_upd:?}");
-                    }
-                }
-            }
+            crate::test_env::assert_live_replay_equivalence(
+                InstrumentId::new(instrument.clone()),
+                live_envelopes,
+                replayed_packets,
+                &crate::test_env::parity_signals(&instrument),
+            );
         },
     );
 }
@@ -1420,51 +1361,29 @@ fn live_and_replay_parity_for_same_timestamp_l2_updates_and_unseed_marker() {
             app.flush_live().expect("flush");
             app.close_writers().expect("close");
 
-            let collect = || {
-                payloads
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|raw| {
-                        crate::live_consume::parse_market_data_envelope(raw)
-                            .ok()
-                            .flatten()
-                    })
-                    .filter(|env| env.meta.instrument.as_str() == instrument)
-                    .map(|env| env.packet.expect("packet"))
-                    .collect::<Vec<_>>()
-            };
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            let mut live_pkts = collect();
-            while live_pkts.len() < 3 && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-                live_pkts = collect();
-            }
+            let live_envelopes = crate::test_env::captured_envelopes(&payloads, &instrument, 3);
 
             let reader = HistoricalMarketDataReader::new(Some(root.to_path_buf())).expect("reader");
             let replay_pkts = reader
                 .load_packets(
-                    &InstrumentId::new(instrument),
+                    &InstrumentId::new(instrument.clone()),
                     (base_ns - 1_000_000_000) as u64,
                     (timeout_ns + 1_000_000_000) as u64,
                 )
                 .expect("replay");
 
-            assert_eq!(live_pkts.len(), replay_pkts.len());
             assert_eq!(replay_pkts.len(), 3);
             assert_eq!(replay_pkts[1].updates().len(), 2);
-            for (lp, rp) in live_pkts.iter().zip(replay_pkts.iter()) {
-                assert_eq!(lp.timestamp(), rp.timestamp());
-                assert_eq!(lp.updates().len(), rp.updates().len());
-            }
-            let live_unseed = live_pkts[2].updates()[0]
-                .as_book_snapshot()
-                .expect("live unseed snapshot");
             let replay_unseed = replay_pkts[2].updates()[0]
                 .as_book_snapshot()
                 .expect("replay unseed snapshot");
-            assert!(live_unseed.bids.is_empty() && live_unseed.asks.is_empty());
             assert!(replay_unseed.bids.is_empty() && replay_unseed.asks.is_empty());
+            crate::test_env::assert_live_replay_equivalence(
+                InstrumentId::new(instrument.clone()),
+                live_envelopes,
+                replay_pkts,
+                &crate::test_env::parity_signals(&instrument),
+            );
         },
     );
 }

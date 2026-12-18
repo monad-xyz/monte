@@ -405,3 +405,139 @@ where
             .unwrap_or_else(|_| Err(anyhow::anyhow!("recorder still running after 20s")))
     })
 }
+
+pub(crate) fn captured_envelopes(
+    payloads: &Mutex<Vec<Vec<u8>>>,
+    instrument: &str,
+    expected: usize,
+) -> Vec<crate::live_consume::ParsedEnvelope> {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let envelopes: Vec<_> = payloads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|raw| {
+                crate::live_consume::parse_market_data_envelope(raw).expect("decode live envelope")
+            })
+            .filter(|env| env.meta.instrument.as_str() == instrument)
+            .collect();
+        if envelopes.len() >= expected || Instant::now() >= deadline {
+            assert_eq!(envelopes.len(), expected, "{instrument} live envelopes");
+            return envelopes;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub(crate) fn parity_signals(instrument: &str) -> Vec<monte_config::SignalConfig> {
+    serde_json::from_value(serde_json::json!([
+        {
+            "id": "Microprice:book",
+            "type": "Microprice",
+            "instrument": instrument,
+            "exclude_own_orders": true
+        },
+        {
+            "id": "MarketDataCounter:updates",
+            "type": "MarketDataCounter",
+            "instrument": instrument,
+            "mode": "updates"
+        },
+        {
+            "id": "TradePacketAccumulatorImpulse:flow",
+            "type": "TradePacketAccumulatorImpulse",
+            "instrument": instrument,
+            "attr": "signed_quantity"
+        }
+    ]))
+    .unwrap()
+}
+
+/// Compare a single market's live envelopes with its archived rows.
+/// Flat updates carry venue time once per envelope, on the last row.
+/// Keep the original packets intact for the Engine comparison.
+pub(crate) fn assert_live_replay_equivalence(
+    instrument: monte_core::InstrumentId,
+    live: Vec<crate::live_consume::ParsedEnvelope>,
+    replay: Vec<monte_engine::MarketDataPacket>,
+    signals: &[monte_config::SignalConfig],
+) {
+    use monte_engine::MarketDataEngine;
+    use monte_signals::SignalRegistry;
+
+    assert!(!replay.is_empty());
+    assert_eq!(live.len(), replay.len(), "packet count");
+    let build = || {
+        MarketDataEngine::from_signal_configs(
+            signals,
+            [instrument.clone()],
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap()
+    };
+    let mut live_engine = build();
+    let mut replay_engine = build();
+    for (i, (envelope, archived)) in live.into_iter().zip(replay).enumerate() {
+        let packet = envelope
+            .packet
+            .unwrap_or_else(|| panic!("missing live packet {i}"));
+        assert_eq!(packet.timestamp(), archived.timestamp(), "packet {i}");
+        // Replay omits venue time when the recorder used receive time
+        // for both timestamps (for example, a synthetic unseed marker).
+        let last = &archived.updates().last().unwrap().header;
+        assert_eq!(
+            envelope.meta.event_ts_ns,
+            Some(last.venue_timestamp_ns.unwrap_or(last.timestamp_ns)),
+            "packet {i} venue time"
+        );
+        assert_eq!(
+            packet.updates().len(),
+            archived.updates().len(),
+            "packet {i} update count"
+        );
+        for (j, (actual, expected)) in packet.updates().iter().zip(archived.updates()).enumerate() {
+            let mut header = expected.header.clone();
+            // Binance publishes full trade updates with per-trade venue time.
+            // Flat book updates and generic trades only carry the envelope time.
+            if !matches!(
+                expected.payload,
+                monte_engine::MarketDataUpdatePayload::PublicTrade(
+                    monte_feed::PublicTradeUpdate::Binance(_)
+                )
+            ) {
+                header.venue_timestamp_ns = None;
+            }
+            assert_eq!(actual.header, header, "packet {i} update {j}");
+            assert_eq!(actual.payload, expected.payload, "packet {i} update {j}");
+        }
+
+        live_engine.on_packet_signal_notifications(packet);
+        replay_engine.on_packet_signal_notifications(archived);
+        live_engine.on_before_end_of_packet();
+        replay_engine.on_before_end_of_packet();
+        let a = live_engine.feeds.get(&instrument).unwrap();
+        let b = replay_engine.feeds.get(&instrument).unwrap();
+        assert_eq!(
+            a.buy_book().levels(),
+            b.buy_book().levels(),
+            "packet {i} bids"
+        );
+        assert_eq!(
+            a.sell_book().levels(),
+            b.sell_book().levels(),
+            "packet {i} asks"
+        );
+        for signal in signals {
+            let id = signal.id.as_ref().unwrap();
+            assert_eq!(
+                live_engine.signal_snapshot(id).unwrap(),
+                replay_engine.signal_snapshot(id).unwrap(),
+                "packet {i} {id}"
+            );
+        }
+        live_engine.on_after_packet();
+        replay_engine.on_after_packet();
+    }
+}
