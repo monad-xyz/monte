@@ -36,6 +36,9 @@ Key rules:
   `on_after_packet`.
 - **Compute from elapsed time, never per callback,** or signal sampling and
   the strategy diverge.
+- **Prefer a [factory for multiple outputs](#sharing-computation-across-outputs)**
+  when separate Signals would repeat substantial work or maintain the same
+  history.
 - **Done means:** registered in `SignalRegistry` and `ValidationRegistry`, a
   Python wrapper with deterministic IDs, a dedicated page in
   `docs/signals/<name>.md` linked from [Signal Library](../signals/README.md),
@@ -51,6 +54,7 @@ Read [Signals](../concepts/signals.md) first. Callback rules:
 - [Setup](#setup)
 - [When To Write One](#when-to-write-one)
 - [Rust Shape](#rust-shape)
+- [Sharing Computation Across Outputs](#sharing-computation-across-outputs)
 - [Dependencies](#dependencies)
 - [Python Wrapper](#python-wrapper)
 - [Practical Patterns](#practical-patterns)
@@ -119,6 +123,38 @@ field. To use the `set_number_and_validity` helper shown below, implement
 
 For a compact stateful example, see
 [`crates/signals/src/signals/ema.rs`](../../crates/signals/src/signals/ema.rs).
+
+## Sharing Computation Across Outputs
+
+For a built-in Signal with several outputs, ask what happens when a caller
+requests all of them together. If each output would maintain the same running
+totals or sample the same history, use a factory. For a simple field lookup
+like `CandleField`, a regular constructor is usually enough.
+
+For example, [`BollingerBand`](../../crates/signals/src/signals/bollinger_band.rs)
+updates one mean and variance for `middle`, `upper`, `lower`, and `percent_b`.
+The factory key contains the Signal IDs for `input`, `clock`, `length`, and
+`num_std`. The `output` selector belongs in each Signal's deterministic ID
+but stays out of the factory key.
+
+1. Implement `SignalFactory` and `Default`. Use `register_factory` in
+   `SignalRegistry::with_builtins()`, as in
+   `registry.register_factory::<BollingerBandFactory>("BollingerBand")`.
+   Each `SignalGraph` gets its own factory for that type.
+2. In `build`, look up or create one shared object per combination of parameters
+   that affect the calculation or its timing. Return a lightweight Signal that
+   references it, keeps its own ID, value, and validity, and reports its own
+   dirty flags.
+3. Advance shared state once per relevant event. Use `PropagationGate` for
+   dependency propagation or `ctx.feed_event_id` for feed callbacks. Two
+   identical trades can share a timestamp and still count as separate events.
+   See [`TradePacketAccumulatorImpulse`](../../crates/signals/src/signals/trade_packet_accumulator_impulse.rs)
+   for accumulation and packet cleanup.
+
+Test each output alone and alongside its siblings on the same replay. Check
+that values and validity agree and that different keys and graphs have
+independent state. [Measure both cases](../checklists/performance-optimization.md)
+because sharing can add overhead when only one output is requested.
 
 ## Dependencies
 
@@ -329,6 +365,8 @@ fn on_before_end_of_packet(&mut self, ctx: &SignalContext) -> SignalUpdate {
 1. Add the implementation under `crates/signals/src/signals/<name>.rs`, and
    declare it in `crates/signals/src/signals/mod.rs`:
    `mod <name>;` and `pub(crate) use <name>::build_<name>_signal;`.
+   For [shared computation](#sharing-computation-across-outputs), re-export
+   the factory type in place of the constructor.
 2. Register the type name in both `SignalRegistry::with_builtins()`
    (`crates/signals/src/lib.rs`), which builds the Signal, and
    `ValidationRegistry::default()` (`crates/config/src/validation.rs`),
