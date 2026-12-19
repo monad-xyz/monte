@@ -1,10 +1,12 @@
 //! End-to-end Bitget recorder tests against a fake REST API and scripted WebSocket.
 
 use super::*;
+use crate::recorder_websocket::RECONNECT_LIMIT_ENV;
 use crate::replay::HistoricalMarketDataReader;
 use crate::test_env::{
-    run_until_done, scripted_socket, segment_definition, segment_files, serve_json,
-    with_recorder_env,
+    Hangup, Pace, assert_gave_up, assert_idle_unhealthy, frames, one_segment_books,
+    reconnecting_socket, run_until_done, scripted_socket, segment_definition, segment_files,
+    serve_json, with_recorder_env,
 };
 use monte_core::{InstrumentId, Side};
 use monte_engine::{MarketDataUpdatePayload, PublicTradeUpdate, SnapshotUpdate};
@@ -118,6 +120,71 @@ fn a_close_frame_ends_the_recorder() {
             );
         },
     );
+}
+
+/// A closed, then a reset connection are recovered into the one open segment, each loss
+/// unseeding the book until a new snapshot; then the recorder gives up on a venue that is down.
+/// Acknowledgements, pongs, pings and empty trade batches do not make a connection healthy.
+#[test]
+fn lost_connections_reconnect_in_process() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let rest_url = runtime.block_on(serve_json(|target, _| rest_response(target)));
+    let markets = [json!({"category": "spot", "symbol": "BTCUSDT"})];
+    // Record spot `BTCUSDT` `books50` from `ws_url`, check the root, and tell how it ended.
+    let record = |ws_url: &str, limit: &str, check: &mut dyn FnMut(&std::path::Path)| {
+        let vars = [
+            ("BITGET_REST_URL", Some(rest_url.as_str())),
+            ("BITGET_WS_URL", Some(ws_url)),
+            ("BITGET_SPOT_WS_URL", None),
+            ("BITGET_PERP_WS_URL", None),
+            ("BITGET_BOOK_CHANNEL", None),
+            ("BITGET_BOOK_CHANNELS", Some("books50")),
+            ("BITGET_CATEGORY", Some("spot")),
+            (RECONNECT_LIMIT_ENV, Some(limit)),
+        ];
+        let mut ended = None;
+        with_recorder_env("bitget_reconnect", &markets, &vars, |root| {
+            ended = Some(run_until_done(&runtime, run_from_env));
+            check(root);
+        });
+        ended.unwrap()
+    };
+    let now_ms = now_timestamp_ns().unwrap() / 1_000_000;
+    // A snapshot (`pseq` 0) or update, its bid at 49000 + `seq`.
+    let book = |seq: i64, pseq: i64| {
+        let action = if pseq == 0 { "snapshot" } else { "update" };
+        json!({
+            "action": action,
+            "arg": {"instType": "spot", "topic": "books50", "symbol": "BTCUSDT"},
+            "data": [{
+                "a": [["60000", "1"]], "b": [[(49_000 + seq).to_string(), "1"]],
+                "seq": seq, "pseq": pseq, "ts": (now_ms + seq).to_string()
+            }],
+            "ts": now_ms + seq
+        })
+    };
+    let first = frames([book(1000, 0), book(1005, 1000)]);
+    let second = frames([book(1006, 1005), book(2000, 0), book(2001, 2000)]);
+    let scripts = vec![(first, Hangup::Away), (second, Hangup::Drop)];
+    let socket = runtime.block_on(reconnecting_socket(1, Pace::Now, scripts));
+    let result = record(&socket.url, "3", &mut |root| {
+        let rows = one_segment_books(&root.join("market_data/bitget/spot/events/BTCUSDT"));
+        let first = ["Snapshot [50000.0]", "L2Update []", "Snapshot []"];
+        let second = ["Snapshot [51000.0]", "L2Update []", "Snapshot []"];
+        assert_eq!(rows, [first, second].concat());
+    });
+    assert_gave_up(result, &socket, 3, "failed to connect");
+
+    let arg = json!({"instType": "SPOT", "topic": "books50", "symbol": "BTCUSDT"});
+    let mut control = frames([json!({"event": "subscribe", "arg": arg})]);
+    control.push(Message::Text("pong".into()));
+    control.push(Message::Ping(Vec::new().into()));
+    let trades = json!({"instType": "SPOT", "topic": "publicTrade", "symbol": "BTCUSDT"});
+    let no_trades = frames([json!({"action": "update", "arg": trades, "data": [], "ts": 1})]);
+    let idle = (1, Hangup::Away, "closed by the venue");
+    assert_idle_unhealthy(&runtime, idle, vec![vec![], control, no_trades], |url| {
+        record(url, "1", &mut |_| {})
+    });
 }
 
 #[test]

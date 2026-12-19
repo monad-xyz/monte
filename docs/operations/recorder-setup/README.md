@@ -58,6 +58,7 @@ Related docs:
 | `RUN_SECONDS` | No | *(forever)* | Bounds a smoke test; omit for persistent recording. |
 | `INITIAL_LOOKBACK_SECONDS` | No | `5` | Initial lookback window on startup where supported. |
 | `MARKET_DATA_CONFIG_REFRESH_SECONDS` | No | `60` | Poll interval for hot-reloading `MARKET_DATA_RECORDED_INSTRUMENTS` (`0` disables). |
+| `WS_RECONNECT_LIMIT` | No | `10` | Reconnects in a row, none to a healthy connection, before a recorder that [reconnects in process](#reconnects) exits (`0` exits on the first lost connection). |
 
 ### Config refresh
 
@@ -74,6 +75,26 @@ disables):
 - **Restart is still required** to remove markets, point
   `MARKET_DATA_RECORDED_INSTRUMENTS` at a different path, or change websocket /
   depth settings.
+
+### Reconnects
+
+Binance, Bitget, Gate, Hyperliquid, and KuCoin recover a lost connection
+(closed, reset, or silent past the recorder's limit) in process:
+
+- **No stale book:** each market gets an empty book record at the loss; only
+  the new connection's own snapshots (on Binance diff depth, a new REST
+  snapshot) seed it again. It subscribes every market, hot-added ones included.
+- **Whole segments:** the open 15-minute segments keep being written.
+- **Backoff:** 250 ms, 500 ms, 1 s, 2 s, 5 s, then 10 s between reconnects in a
+  row, starting over after a connection that carried market data (books, book
+  changes, tops of book or trades) for 30 s; pings, acknowledgements and empty
+  batches do not count.
+- **Giving up:** after `WS_RECONNECT_LIMIT` reconnects in a row, on any other
+  error, on a handshake refused with a 4xx other than `408` or `429`, or when
+  the first connection fails, the recorder exits as before. A shutdown signal
+  or `RUN_SECONDS` stops it at once, mid-connect or mid-backoff included.
+  Even the final loss clears the books when reconnects are enabled.
+  `WS_RECONNECT_LIMIT=0` preserves the original exit without a book marker.
 
 ### Compression level
 

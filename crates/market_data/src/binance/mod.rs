@@ -1,5 +1,5 @@
 use crate::background_avro_writer::BackgroundAvroWriter;
-use crate::config_refresh::{recv_refresh, spawn_config_watcher};
+use crate::config_refresh::{ConfigRefresh, recv_refresh, spawn_config_watcher};
 use crate::level_events::{
     Level, LevelChange, LevelPayload, TradeExtra, is_book_trade_type, levels_from_string_pairs,
 };
@@ -9,10 +9,12 @@ use crate::live_publish::{
 };
 use crate::recorded_instruments::RECORDED_INSTRUMENTS_ENV;
 use crate::recorder_common::{
-    ShutdownSignal, WsStr, normalize_symbol, now_timestamp_ns, optional_long_value, optional_value,
+    WsStr, normalize_symbol, now_timestamp_ns, optional_long_value, optional_value,
     parse_decimal_f64, periodic_images_enabled, timestamp_ms_to_ns,
 };
-use crate::recorder_websocket::{ReadyFrames, connect_websocket};
+use crate::recorder_websocket::{
+    Connection, Handled, ReadyFrames, Session, bail_lost, connect_websocket, record_connections,
+};
 use crate::replay::binance_book::{BinanceBookState, is_valid_bbo};
 use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
 use monte_core::Side;
@@ -63,10 +65,10 @@ const BOOK_TICKER_FIELDS: &[&str] = &["e", "u", "E", "T", "s", "b", "B", "a", "A
 /// so a silent connection fails within [`SILENCE_LIMIT`] instead of hanging
 /// indefinitely on a black-holed TCP socket.
 const HEARTBEAT_PERIOD: Duration = Duration::from_secs(20);
-/// Exit if no WebSocket frame arrives within 3x [`HEARTBEAT_PERIOD`] so the
-/// supervisor restarts a half-open connection.
+/// Fail if no WebSocket frame arrives within 3x [`HEARTBEAT_PERIOD`] so the
+/// recorder reconnects a half-open connection.
 const SILENCE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
-/// Exit if no data message (text or binary) arrives for this long. A
+/// Fail if no data message (text or binary) arrives for this long. A
 /// connection can keep answering our pings after its streams stop, and
 /// [`SILENCE_LIMIT`] counts those pongs, so it never fires on one.
 const DATA_SILENCE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 120 });
@@ -135,6 +137,9 @@ struct CategoryApp {
     book_ticker_frames: u64,
     fast_depth_frames: u64,
 }
+
+/// What a recorder keeps across connections: depth snapshots and config changes.
+type Kept = (UnboundedReceiver<SnapshotResult>, ConfigRefresh<Config>);
 
 impl CategoryApp {
     fn from_config(config: Config, schema: &'static Schema) -> Result<Vec<Self>> {
@@ -238,7 +243,18 @@ impl CategoryApp {
     }
 
     async fn run_loop(&mut self) -> Result<()> {
-        let mut shutdown = ShutdownSignal::new()?;
+        let snapshot_results = self
+            .snapshot_results
+            .take()
+            .context("Binance snapshot results already taken")?;
+        // Editing the recorded instruments file adds its new markets.
+        let refresh = spawn_config_watcher(&[RECORDED_INSTRUMENTS_ENV], Config::from_env)?;
+        let steps = (Self::connect, Self::record, Self::forget_books);
+        record_connections(self.run_seconds, self, (snapshot_results, refresh), steps).await
+    }
+
+    /// Connect to every recorded market's streams, hot-added ones included.
+    async fn connect(&mut self) -> Result<Connection> {
         let mut request = self
             .ws_url
             .as_str()
@@ -251,11 +267,18 @@ impl CategoryApp {
                     .context("invalid characters in Binance SBE API key header")?,
             );
         }
-        let (mut ws, receive_clock) = connect_websocket(request)
+        connect_websocket(request)
             .await
-            .with_context(|| format!("failed to connect {}", self.ws_url))?;
+            .with_context(|| format!("failed to connect {}", self.ws_url))
+    }
 
-        let stop_at = self.run_seconds.map(|duration| Instant::now() + duration);
+    /// Record from a connection until it is lost or the recorder stops.
+    async fn record(
+        &mut self,
+        (mut ws, receive_clock): Connection,
+        (snapshot_results, config_refresh): &mut Kept,
+        (shutdown, stop_at, health): Session<'_>,
+    ) -> Result<()> {
         let mut last_message = Instant::now();
         let mut last_data = last_message;
         let mut heartbeat =
@@ -265,25 +288,18 @@ impl CategoryApp {
         rotate_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut book_tick = tokio::time::interval(diff_book::TICK);
         book_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut snapshot_results = self
-            .snapshot_results
-            .take()
-            .context("Binance snapshot results already taken")?;
-        // Editing the recorded instruments file adds its new markets.
-        let mut config_refresh =
-            spawn_config_watcher(&[RECORDED_INSTRUMENTS_ENV], Config::from_env)?;
         loop {
             tokio::select! {
                 _ = rotate_tick.tick() => {
                     if last_message.elapsed() > SILENCE_LIMIT {
-                        bail!(
+                        bail_lost!(
                             "Binance {} websocket silent for {:?}",
                             self.category.as_str(),
                             last_message.elapsed()
                         );
                     }
                     if last_data.elapsed() > DATA_SILENCE_LIMIT {
-                        bail!(
+                        bail_lost!(
                             "Binance {} websocket sent no data for {:?}",
                             self.category.as_str(),
                             last_data.elapsed()
@@ -300,11 +316,11 @@ impl CategoryApp {
                 Some(result) = snapshot_results.recv() => {
                     self.handle_depth_snapshot(result)?;
                 }
-                refresh = recv_refresh(&mut config_refresh) => {
+                refresh = recv_refresh(config_refresh) => {
                     if let Some(new_config) = refresh {
                         self.refresh_config(&mut ws, new_config).await?;
                     } else {
-                        config_refresh = None;
+                        *config_refresh = None;
                     }
                 }
                 _ = shutdown.recv() => break,
@@ -328,7 +344,7 @@ impl CategoryApp {
                     loop {
                         let (message, received_timestamp_ns) = frame;
                         let Some(message) = message else {
-                            bail!("Binance websocket closed for {}", self.category.as_str());
+                            bail_lost!("Binance websocket closed for {}", self.category.as_str());
                         };
                         last_message = Instant::now();
                         match message.context("Binance websocket error")? {
@@ -337,23 +353,23 @@ impl CategoryApp {
                                 if self.spot_sbe {
                                     self.handle_sbe_text(&text)?;
                                 } else {
-                                    self.handle_text(&text, received_timestamp_ns)?;
+                                    health.note(self.handle_text(&text, received_timestamp_ns)?);
                                 }
                             }
                             Message::Binary(bytes) => {
                                 last_data = last_message;
                                 if self.spot_sbe {
-                                    self.handle_sbe(&bytes, received_timestamp_ns)?;
+                                    health.note(self.handle_sbe(&bytes, received_timestamp_ns)?);
                                 } else {
                                     let text = std::str::from_utf8(&bytes)
                                         .context("Binance websocket binary message is not UTF-8")?;
-                                    self.handle_text(text, received_timestamp_ns)?;
+                                    health.note(self.handle_text(text, received_timestamp_ns)?);
                                 }
                             }
                             Message::Ping(payload) => {
                                 ws.send(Message::Pong(payload)).await.context("failed to send Binance pong")?;
                             }
-                            Message::Close(frame) => bail!(
+                            Message::Close(frame) => bail_lost!(
                                 "Binance {} websocket closed by the venue: {frame:?}",
                                 self.category.as_str()
                             ),
@@ -402,9 +418,13 @@ impl CategoryApp {
             })
             .cloned()
             .collect::<Vec<_>>();
+        for market in &new_markets {
+            self.add_market(&new_config, market.clone())?;
+        }
+        // A reconnect subscribes them too, even if subscribing here fails.
+        self.ws_url = new_config.ws_url_for(self.category, self.markets.keys())?;
         for market in new_markets {
             self.subscribe_market(ws, &market).await?;
-            self.add_market(&new_config, market.clone())?;
             eprintln!(
                 "hot-added Binance {} market {}",
                 self.category.as_str(),
@@ -502,7 +522,7 @@ impl CategoryApp {
         Ok(())
     }
 
-    fn handle_text(&mut self, text: &str, received_timestamp_ns: i64) -> Result<()> {
+    fn handle_text(&mut self, text: &str, received_timestamp_ns: i64) -> Result<Handled> {
         const HIGH_RATE_AUDIT_EVERY: u64 = 10_000;
         let envelope: WsCombinedEnvelope = serde_json::from_str(text)
             .with_context(|| format!("bad Binance websocket message {text}"))?;
@@ -515,7 +535,7 @@ impl CategoryApp {
             {
                 self.warn_unknown_fields("bookTicker", envelope.data, BOOK_TICKER_FIELDS);
             }
-            result
+            result.map(|()| Handled::MarketData)
         } else if stream.contains("@depth") {
             let is_fast = self.usdm_fast_depth && stream.ends_with("@depth@0ms");
             let result = self.handle_depth(stream, envelope.data.get(), received_timestamp_ns);
@@ -529,13 +549,13 @@ impl CategoryApp {
             } else {
                 self.warn_unknown_fields("depth", envelope.data, DEPTH_FIELDS);
             }
-            result
+            result.map(|()| Handled::MarketData)
         } else if stream.contains("@trade") {
             let result = self.handle_trade(envelope.data.get(), received_timestamp_ns);
             self.warn_unknown_fields("trade", envelope.data, TRADE_FIELDS);
-            result
+            result.map(|()| Handled::MarketData)
         } else {
-            Ok(())
+            Ok(Handled::Control)
         }
     }
 
@@ -546,8 +566,20 @@ impl CategoryApp {
     }
 
     /// Decode and dispatch one Binance Spot SBE binary WebSocket frame.
-    fn handle_sbe(&mut self, bytes: &[u8], received_timestamp_ns: i64) -> Result<()> {
-        match sbe::decode_frame(bytes)? {
+    fn handle_sbe(&mut self, bytes: &[u8], received_timestamp_ns: i64) -> Result<Handled> {
+        let event = sbe::decode_frame(bytes)?;
+        let handled = match &event {
+            SbeStreamEvent::Trades { trades, .. } => Handled::batch_of(trades),
+            SbeStreamEvent::BestBidAsk { .. }
+            | SbeStreamEvent::DepthSnapshot { .. }
+            | SbeStreamEvent::DepthDiff { .. } => Handled::MarketData,
+        };
+        self.dispatch_sbe(event, received_timestamp_ns)?;
+        Ok(handled)
+    }
+
+    fn dispatch_sbe(&mut self, event: SbeStreamEvent, received_timestamp_ns: i64) -> Result<()> {
+        match event {
             SbeStreamEvent::BestBidAsk {
                 symbol,
                 event_time_ns,
@@ -980,7 +1012,7 @@ impl MarketRuntime {
 }
 
 /// Inspect a JSON text control frame on a Spot SBE session: bail on either
-/// top-level or nested `serverShutdown` so systemd reconnects immediately, and
+/// top-level or nested `serverShutdown` so the recorder reconnects at once, and
 /// warn on `SUBSCRIBE` error frames.
 fn check_sbe_control_text(text: &str) -> Result<()> {
     #[derive(Deserialize)]
@@ -1007,7 +1039,7 @@ fn check_sbe_control_text(text: &str) -> Result<()> {
                 .as_deref()
                 == Some("serverShutdown");
         if is_shutdown {
-            bail!("Binance spot SBE serverShutdown received; reconnecting");
+            bail_lost!("Binance spot SBE serverShutdown received; reconnecting");
         }
         if frame.error.is_some() || frame.code.is_some() {
             eprintln!("Binance spot SBE control error frame: {text}");

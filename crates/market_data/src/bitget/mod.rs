@@ -22,7 +22,7 @@ mod sbe;
 mod tests;
 
 use crate::background_avro_writer::BackgroundAvroWriter;
-use crate::config_refresh::{recv_refresh, spawn_config_watcher};
+use crate::config_refresh::{ConfigRefresh, recv_refresh, spawn_config_watcher};
 use crate::level_events::ArchivedTradeSide;
 use crate::live_publish::{
     BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
@@ -31,10 +31,11 @@ use crate::local_book::PrevSequenceCheck;
 use crate::merged_book::{DepthSpec, MergedBook, MergedUpdate};
 use crate::recorded_instruments::RECORDED_INSTRUMENTS_ENV;
 use crate::recorder_common::{
-    IMAGE_TICK, ShutdownSignal, next_image_ns, now_timestamp_ns, optional_long_value,
-    periodic_images_enabled,
+    IMAGE_TICK, next_image_ns, now_timestamp_ns, optional_long_value, periodic_images_enabled,
 };
-use crate::recorder_websocket::{ReadyFrames, connect_websocket};
+use crate::recorder_websocket::{
+    Connection, Handled, ReadyFrames, Session, bail_lost, connect_websocket, record_connections,
+};
 use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
 use anyhow::{Context, Result, bail};
 use apache_avro::{Codec, Schema, types::Value};
@@ -49,8 +50,8 @@ use std::path::PathBuf;
 use tokio::time::{Duration, Instant, interval, sleep_until};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
-/// Exit if no WebSocket frame arrives within 3x the 20 s ping cadence so the
-/// service manager restarts a silently half-open connection.
+/// Lose the connection if no WebSocket frame arrives within 3x the 20 s ping
+/// cadence: it is silently half-open.
 const SILENCE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 /// Consecutive book sequence gaps on one market before exiting with an error
 /// rather than resubscribing forever.
@@ -157,15 +158,29 @@ impl CategoryApp {
     }
 
     async fn run_loop(&mut self) -> Result<()> {
-        let mut shutdown = ShutdownSignal::new()?;
+        let refresh = spawn_config_watcher(&[RECORDED_INSTRUMENTS_ENV], Config::from_env)?;
+        let steps = (Self::connect, Self::record, Self::forget_books);
+        record_connections(self.run_seconds, self, refresh, steps).await
+    }
+
+    /// Connect, and subscribe every market recorded, hot-added ones included.
+    async fn connect(&mut self) -> Result<Connection> {
         let (mut ws, receive_clock) = connect_websocket(&self.ws_url)
             .await
             .with_context(|| format!("failed to connect {}", self.ws_url))?;
 
         let symbols: Vec<String> = self.markets.keys().cloned().collect();
         self.subscribe(&mut ws, &symbols).await?;
+        Ok((ws, receive_clock))
+    }
 
-        let stop_at = self.run_seconds.map(|duration| Instant::now() + duration);
+    /// Record from a connection until it is lost or the recorder stops.
+    async fn record(
+        &mut self,
+        (mut ws, receive_clock): Connection,
+        config_refresh: &mut ConfigRefresh<Config>,
+        (shutdown, stop_at, health): Session<'_>,
+    ) -> Result<()> {
         let mut last_message = Instant::now();
         let heartbeat_period = Duration::from_secs(20);
         let mut heartbeat =
@@ -175,14 +190,12 @@ impl CategoryApp {
         image_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut rotate_tick = interval(Duration::from_secs(1));
         rotate_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut config_refresh =
-            spawn_config_watcher(&[RECORDED_INSTRUMENTS_ENV], Config::from_env)?;
 
         loop {
             tokio::select! {
                 _ = rotate_tick.tick() => {
                     if last_message.elapsed() > SILENCE_LIMIT {
-                        bail!(
+                        bail_lost!(
                             "Bitget {} websocket silent for {:?}",
                             self.category.as_str(),
                             last_message.elapsed()
@@ -193,11 +206,11 @@ impl CategoryApp {
                 _ = image_tick.tick(), if periodic_images_enabled() => {
                     self.write_due_images(now_timestamp_ns()?)?;
                 }
-                refresh = recv_refresh(&mut config_refresh) => {
+                refresh = recv_refresh(config_refresh) => {
                     if let Some(new_config) = refresh {
                         self.refresh_config(&mut ws, new_config).await?;
                     } else {
-                        config_refresh = None;
+                        *config_refresh = None;
                     }
                 }
                 _ = shutdown.recv() => break,
@@ -219,20 +232,20 @@ impl CategoryApp {
                     loop {
                         let (message, received_timestamp_ns) = frame;
                         let Some(message) = message else {
-                            bail!("Bitget websocket closed for {}", self.category.as_str());
+                            bail_lost!("Bitget websocket closed for {}", self.category.as_str());
                         };
                         last_message = Instant::now();
                         match message.context("Bitget websocket error")? {
-                            Message::Text(text) => self.handle_text(&text, received_timestamp_ns)?,
+                            Message::Text(text) => health.note(self.handle_text(&text, received_timestamp_ns)?),
                             Message::Binary(bytes) => {
-                                self.handle_binary(&bytes, received_timestamp_ns)?
+                                health.note(self.handle_binary(&bytes, received_timestamp_ns)?)
                             }
                             Message::Ping(payload) => {
                                 ws.send(Message::Pong(payload))
                                     .await
                                     .context("failed to send Bitget pong")?;
                             }
-                            Message::Close(frame) => bail!(
+                            Message::Close(frame) => bail_lost!(
                                 "Bitget {} websocket closed by the venue: {frame:?}",
                                 self.category.as_str()
                             ),
@@ -250,6 +263,19 @@ impl CategoryApp {
         }
 
         Ok(())
+    }
+
+    /// Forget the lost connection's books: an empty `Snapshot`, published at
+    /// once, for each market that had one, until the new connection seeds it.
+    fn forget_books(&mut self) -> Result<()> {
+        self.resubscribe.clear();
+        let now_ns = now_timestamp_ns()?;
+        for market in self.markets.values_mut() {
+            market.consecutive_gaps.clear();
+            let cleared = market.book.invalidate_all();
+            market.emit_merged_update(cleared, false, now_ns, None, now_ns, None)?;
+        }
+        self.flush_live()
     }
 
     async fn subscribe<S>(&self, ws: &mut S, symbols: &[String]) -> Result<()>
@@ -369,12 +395,12 @@ impl CategoryApp {
         Ok(())
     }
 
-    fn handle_text(&mut self, text: &str, received_timestamp_ns: i64) -> Result<()> {
+    fn handle_text(&mut self, text: &str, received_timestamp_ns: i64) -> Result<Handled> {
         let parsed = parse_message(text)?;
         self.handle_parsed(parsed, received_timestamp_ns)
     }
 
-    fn handle_binary(&mut self, bytes: &[u8], received_timestamp_ns: i64) -> Result<()> {
+    fn handle_binary(&mut self, bytes: &[u8], received_timestamp_ns: i64) -> Result<Handled> {
         if self.ws_url.contains("/sbe") {
             let parsed = sbe::parse_sbe_message(bytes)?;
             self.handle_parsed(parsed, received_timestamp_ns)
@@ -385,19 +411,23 @@ impl CategoryApp {
         }
     }
 
-    fn handle_parsed(&mut self, parsed: ParsedMessage, received_timestamp_ns: i64) -> Result<()> {
+    fn handle_parsed(&mut self, parsed: ParsedMessage, received_ns: i64) -> Result<Handled> {
         match parsed {
-            ParsedMessage::Control => Ok(()),
+            ParsedMessage::Control => Ok(Handled::Control),
             ParsedMessage::Error(err) => {
                 bail!("Bitget {} websocket error: {err}", self.category.as_str())
             }
             ParsedMessage::Books(books) => {
+                let handled = Handled::batch_of(&books);
                 for book in books {
-                    self.handle_book(book, received_timestamp_ns)?;
+                    self.handle_book(book, received_ns)?;
                 }
-                Ok(())
+                Ok(handled)
             }
-            ParsedMessage::Trades(trades) => self.handle_trades(trades, received_timestamp_ns),
+            ParsedMessage::Trades(trades) => {
+                let handled = Handled::batch_of(&trades);
+                self.handle_trades(trades, received_ns).map(|()| handled)
+            }
         }
     }
 
