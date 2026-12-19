@@ -694,7 +694,7 @@ mod tests {
         }
         // With unit step size, residual = q^n and variance = q^n * (1 - q^n).
         // Compute q^n independently, avoiding rounding 1 - alpha before powering.
-        let residual = (720_000.0 * (-alpha).ln_1p()).exp();
+        let residual = libm::exp(720_000.0 * libm::log1p(-alpha));
         let variance = residual * (1.0 - residual);
         assert!((state.residual / residual - 1.0).abs() < 1e-10);
         assert!((state.variance / variance - 1.0).abs() < 1e-10);
