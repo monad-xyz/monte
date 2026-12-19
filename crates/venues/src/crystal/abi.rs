@@ -163,6 +163,36 @@ const REPLACE_GAS: u64 = 350_000;
 const CANCEL_GAS: u64 = 250_000;
 const IOC_GAS: u64 = 600_000;
 
+/// One `batchOrders` transaction: the call itself, and each limit and cancel
+/// in it. At least 1.6 times `eth_estimateGas` for every batch measured on a
+/// testnet market (December 2026), the margin a single limit has there (221k
+/// estimated). The costliest limit opens a price level nothing has rested at,
+/// hundreds of ticks from the next: 307k for two, 910k for twelve, 4.44M for
+/// 52, 8.72M for a hundred. Cancels: 229k for two, 450k for twelve, 2.53M for
+/// a hundred. A re-quote of 26 cancels and 26 such limits: 2.89M.
+const BATCH_GAS: u64 = 300_000;
+const BATCH_LIMIT_GAS: u64 = 140_000;
+const BATCH_CANCEL_GAS: u64 = 40_000;
+/// The most actions sent in one `batchOrders` transaction: a gas limit of
+/// 14.3M when every one is a limit.
+pub(crate) const MAX_BATCH_ACTIONS: usize = 100;
+
+/// One action of a `batchOrders` call. Each is sent with
+/// `isRequireSuccess = false`: an order that does not rest, or a cancel that
+/// finds nothing, is skipped without reverting the others.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BatchAction {
+    Limit {
+        side: Side,
+        price: u128,
+        size: u128,
+        cloid: u16,
+    },
+    Cancel {
+        cloid: u16,
+    },
+}
+
 /// Explicit raw-unit contract calls. user=0 acts as the signing account.
 /// Only deposited balances or wallet balances are used; never router slot 0.
 pub enum CrystalCall {
@@ -185,6 +215,8 @@ pub enum CrystalCall {
         price: u128,
         size: u128,
     },
+    /// Limits and cancels in one transaction.
+    Batch(Vec<BatchAction>),
 }
 
 impl CrystalCall {
@@ -195,6 +227,12 @@ impl CrystalCall {
             Self::Ioc { .. } => IOC_GAS,
             Self::Cancel { .. } => CANCEL_GAS,
             Self::Replace { .. } => REPLACE_GAS,
+            Self::Batch(actions) => actions.iter().fold(BATCH_GAS, |gas, action| {
+                gas + match action {
+                    BatchAction::Limit { .. } => BATCH_LIMIT_GAS,
+                    BatchAction::Cancel { .. } => BATCH_CANCEL_GAS,
+                }
+            }),
         }
     }
 
@@ -209,6 +247,46 @@ impl CrystalCall {
                 Err(error("cloid must be 1..1023"))
             }
         };
+        if let Self::Batch(actions) = self {
+            if actions.is_empty() || actions.len() > MAX_BATCH_ACTIONS {
+                return Err(error("Crystal batch is empty or holds too many actions"));
+            }
+            // batchOrders(market, actions, options, deadline, referrer, user):
+            // the array is the only dynamic argument, so it follows the six
+            // head words. Each action is (isRequireSuccess, action, param1,
+            // param2, param3): 1 cancels by cloid, 2 rests a bid, 3 an ask.
+            let mut words = vec![
+                market,
+                uint(6 * 32),
+                uint(internal << 52),
+                uint(u128::from(u64::MAX)),
+                zero,
+                zero,
+                uint(actions.len() as u128),
+            ];
+            for action in actions {
+                let (code, price, size, cloid) = match *action {
+                    BatchAction::Limit {
+                        side,
+                        price,
+                        size,
+                        cloid,
+                    } => (if side == Side::Buy { 2 } else { 3 }, price, size, cloid),
+                    BatchAction::Cancel { cloid } => (1, 0, 0, cloid),
+                };
+                words.extend([
+                    zero,
+                    uint(code),
+                    uint(price),
+                    uint(size),
+                    uint(check_cloid(cloid)?),
+                ]);
+            }
+            return Ok(call(
+                "batchOrders(address,(bool,uint256,uint256,uint256,uint256)[],uint256,uint256,address,address)",
+                &words,
+            ));
+        }
         Ok(match *self {
             Self::Limit {
                 side,
@@ -256,6 +334,7 @@ impl CrystalCall {
                     zero,
                 ],
             ),
+            Self::Batch(_) => unreachable!("encoded above"),
             Self::Replace { cloid, price, size } => call(
                 "replaceOrder(address,uint256,uint256,uint256,uint256,uint256,address,address)",
                 &[
