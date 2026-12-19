@@ -105,6 +105,8 @@ class BollingerBandSignalSamplingTests(unittest.TestCase):
             # Within the table's six-decimal rounding.
             self.assertTrue(math.isclose(upper - middle, middle - lower, abs_tol=2e-6))
             percent_b = number(row, BANDS["percent_b"])
+            if upper == lower:
+                self.assertIsNone(percent_b)
             if percent_b is not None:
                 breakouts += number(row, BREAKOUT) == 1.0
                 self.assertEqual(number(row, BREAKOUT), float(percent_b > 1 or percent_b < 0))
