@@ -94,19 +94,55 @@ impl SimulatorLookaheadCursor {
                 // Everything the venue had done by the strategy's time,
                 // whether or not the strategy has received it.
                 SimulatorTimeline::Venue => {
-                    while let Some(packet) = self.venue_time_packets.get(group.next_packet_index) {
-                        if packet.timestamp() > public_timestamp {
-                            break;
-                        }
-                        handler.on_simulator_market_data_packet(group.timeline, packet);
-                        group.next_packet_index += 1;
-                    }
-                    handler.advance_simulator_to(group.timeline, public_timestamp);
+                    advance_venue_time_group(
+                        &self.venue_time_packets,
+                        &mut group.next_packet_index,
+                        public_timestamp,
+                        handler,
+                    );
                 }
             }
         }
         Ok(())
     }
+
+    pub(crate) fn advance_venue_time_to<H>(
+        &mut self,
+        public_timestamp: Timestamp,
+        handler: &mut H,
+    ) where
+        H: LookaheadReplayHandler,
+    {
+        for group in &mut self.groups {
+            debug_assert_eq!(group.timeline, SimulatorTimeline::Venue);
+            if group.timeline == SimulatorTimeline::Venue {
+                advance_venue_time_group(
+                    &self.venue_time_packets,
+                    &mut group.next_packet_index,
+                    public_timestamp,
+                    handler,
+                );
+            }
+        }
+    }
+}
+
+fn advance_venue_time_group<H>(
+    venue_time_packets: &[MarketDataPacket],
+    next_packet_index: &mut usize,
+    public_timestamp: Timestamp,
+    handler: &mut H,
+) where
+    H: LookaheadReplayHandler,
+{
+    while let Some(packet) = venue_time_packets.get(*next_packet_index) {
+        if packet.timestamp() > public_timestamp {
+            break;
+        }
+        handler.on_simulator_market_data_packet(SimulatorTimeline::Venue, packet);
+        *next_packet_index += 1;
+    }
+    handler.advance_simulator_to(SimulatorTimeline::Venue, public_timestamp);
 }
 
 pub(crate) fn run_replay_with_simulator_lookahead<H>(
@@ -125,6 +161,70 @@ where
         public_packet_index: 0,
     };
     event_loop.run_replay(packets.iter().cloned(), &mut adapter)
+}
+
+pub(crate) fn run_streaming_replay_with_venue_time<I, H>(
+    event_loop: &mut VenueEventLoop,
+    packets: I,
+    cursor: &mut SimulatorLookaheadCursor,
+    handler: &mut H,
+) -> Result<EventLoopRunSummary>
+where
+    I: IntoIterator<Item = MarketDataPacket>,
+    H: LookaheadReplayHandler,
+{
+    let mut adapter = VenueTimeStreamingAdapter { cursor, handler };
+    event_loop.run_replay(packets, &mut adapter)
+}
+
+struct VenueTimeStreamingAdapter<'a, H> {
+    cursor: &'a mut SimulatorLookaheadCursor,
+    handler: &'a mut H,
+}
+
+impl<H> EventLoopHandler for VenueTimeStreamingAdapter<'_, H>
+where
+    H: LookaheadReplayHandler,
+{
+    type Error = anyhow::Error;
+
+    fn on_clock_tick(&mut self, tick: ClockTick) -> Result<()> {
+        if !tick.has_time_clock() {
+            return self.handler.on_public_clock_tick(tick);
+        }
+        let timestamp = tick.timestamp_ns;
+        self.cursor.advance_venue_time_to(timestamp, self.handler);
+        self.handler
+            .poll_simulator_until("before time clock", timestamp)?;
+        self.handler.on_public_clock_tick(tick)?;
+        self.cursor.advance_venue_time_to(timestamp, self.handler);
+        self.handler
+            .poll_simulator_until("after time clock", timestamp)
+    }
+
+    fn next_deadline_ns(&self) -> Option<Timestamp> {
+        self.handler.next_deadline_ns()
+    }
+
+    fn on_deadline(&mut self, timestamp: Timestamp) -> Result<()> {
+        self.cursor.advance_venue_time_to(timestamp, self.handler);
+        self.handler
+            .poll_simulator_until("before deadline", timestamp)?;
+        self.handler.on_public_deadline(timestamp)?;
+        self.cursor.advance_venue_time_to(timestamp, self.handler);
+        self.handler
+            .poll_simulator_until("after deadline", timestamp)
+    }
+
+    fn on_market_data_packet(&mut self, packet: MarketDataPacket) -> Result<()> {
+        let timestamp = packet.timestamp();
+        self.cursor.advance_venue_time_to(timestamp, self.handler);
+        self.handler
+            .poll_simulator_until("before packet", timestamp)?;
+        self.handler.on_public_market_data_packet(packet)?;
+        self.cursor.advance_venue_time_to(timestamp, self.handler);
+        self.handler.poll_simulator_until("after packet", timestamp)
+    }
 }
 
 struct SimulatorLookaheadAdapter<'a, H> {
@@ -386,6 +486,42 @@ mod tests {
                 "poll:after packet:180",
             ]
         );
+    }
+
+    #[test]
+    fn streaming_venue_time_replay_matches_buffered_lookahead_replay() {
+        let packets = vec![trade_packet(100), trade_packet(140), trade_packet(180)];
+        let venue_time_packets = vec![trade_packet(90), trade_packet(95), trade_packet(150)];
+
+        let mut buffered_loop =
+            VenueEventLoop::new(0, 200, EventLoopClockConfig::default()).unwrap();
+        let mut buffered_cursor = SimulatorLookaheadCursor::new(
+            vec![SimulatorTimeline::Venue],
+            venue_time_packets.clone(),
+        );
+        let mut buffered_handler = RecordingHandler::default();
+        run_replay_with_simulator_lookahead(
+            &mut buffered_loop,
+            &packets,
+            &mut buffered_cursor,
+            &mut buffered_handler,
+        )
+        .unwrap();
+
+        let mut streaming_loop =
+            VenueEventLoop::new(0, 200, EventLoopClockConfig::default()).unwrap();
+        let mut streaming_cursor =
+            SimulatorLookaheadCursor::new(vec![SimulatorTimeline::Venue], venue_time_packets);
+        let mut streaming_handler = RecordingHandler::default();
+        run_streaming_replay_with_venue_time(
+            &mut streaming_loop,
+            packets,
+            &mut streaming_cursor,
+            &mut streaming_handler,
+        )
+        .unwrap();
+
+        assert_eq!(streaming_handler.events, buffered_handler.events);
     }
 
     fn trade_packet(timestamp: Timestamp) -> MarketDataPacket {
