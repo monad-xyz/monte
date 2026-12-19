@@ -753,6 +753,112 @@ class SignalViewerTests(unittest.TestCase):
         self.assertIn("Show fewer", result["expanded"])
         self.assertEqual(result["expanded"].count('class="multi-level-row"'), 12)
 
+    def test_leaving_compact_view_centers_the_dense_ladder_instead_of_restoring_its_offset(self) -> None:
+        result = _run_viewer_js(
+            """
+            const scroll = { scrollTop: 0 };
+            const panel = { dataset: { instrument: "COINBASE.MONUSD" }, querySelector: () => scroll };
+            const orderBooks = { innerHTML: "", querySelectorAll: () => [] };
+            document = {
+              getElementById: id => (id === "order-books" ? orderBooks : null),
+              querySelectorAll: selector => (selector === ".order-book-panel" ? [panel] : []),
+              querySelector: selector => (selector === ".order-book-panel .book-scroll" ? scroll : null),
+            };
+            trace = { viewer_instruments: ["COINBASE.MONUSD"], frames: [] };
+            const frame = {
+              index: 0,
+              kind: "end_of_packet",
+              book: {
+                instrument: "COINBASE.MONUSD",
+                bids: [{ price: 0.008192, quantity: 1932 }],
+                asks: [{ price: 0.008198, quantity: 1003 }],
+                best_bid: { price: 0.008192 },
+                best_ask: { price: 0.008198 },
+              },
+            };
+            // Compact ladders are on screen, then Compact view is unchecked.
+            hideEmptyLevels = true;
+            renderOrderBooks(frame);
+            hideEmptyLevels = false;
+            const fromCompact = [...currentBookScrollTops()];
+            // Stepping between dense frames still keeps the user's scroll position.
+            renderOrderBooks(frame);
+            scroll.scrollTop = 102;
+            const fromDense = [...currentBookScrollTops()];
+            this.__result = { fromCompact, fromDense };
+            """
+        )
+
+        self.assertEqual(result["fromCompact"], [])
+        self.assertEqual(result["fromDense"], [["COINBASE.MONUSD", 102]])
+
+    def test_aligned_reference_ladders_keep_their_own_scroll_position(self) -> None:
+        result = _run_viewer_js(
+            """
+            requestAnimationFrame = callback => callback();
+            const scrollStub = () => ({
+              scrollTop: 0, scrollHeight: 2000, clientHeight: 224, classList: { toggle() {} }, querySelectorAll: () => [],
+            });
+            const panelStub = (index, instrument, scroll) => ({
+              dataset: { bookIndex: String(index), instrument },
+              classList: { contains: () => false },
+              querySelector: selector => (selector === ".book" ? { innerHTML: "" } : selector === ".book-scroll" ? scroll : null),
+              querySelectorAll: () => [],
+            });
+            const groupStub = (kind, panels) => {
+              const scrolls = panels.map(panel => panel.querySelector(".book-scroll"));
+              const body = {
+                querySelectorAll: selector => (selector === ".order-book-panel" ? panels : selector === ".book-scroll" ? scrolls : []),
+                querySelector: selector => (selector === ".order-book-panel .book-scroll" ? scrolls[0] : null),
+              };
+              return { dataset: { bookGroup: kind }, querySelector: selector => (selector === ".book-group-body" ? body : null) };
+            };
+            const tradedScroll = scrollStub();
+            const referenceScrolls = [scrollStub(), scrollStub()];
+            const tradedPanels = [panelStub(0, "KURU2.MONUSDC", tradedScroll)];
+            const referencePanels = [
+              panelStub(1, "BINANCE.MONUSDTP", referenceScrolls[0]),
+              panelStub(2, "BYBIT.MONUSDTP", referenceScrolls[1]),
+            ];
+            const groups = [groupStub("traded", tradedPanels), groupStub("reference", referencePanels)];
+            const orderBooks = { innerHTML: "", querySelectorAll: () => groups };
+            document = {
+              getElementById: id => (id === "order-books" ? orderBooks : null),
+              querySelectorAll: selector => (selector === ".order-book-panel" ? [...tradedPanels, ...referencePanels] : []),
+              querySelector: selector => (selector === ".order-book-panel .book-scroll" ? tradedScroll : null),
+            };
+            trace = { traded_instruments: ["KURU2.MONUSDC"], frames: [] };
+            const level = (price, quantity) => ({ price, quantity });
+            const book = instrument => ({
+              instrument,
+              bids: [level(0.00818, 1000), level(0.00817, 2000)],
+              asks: [level(0.00819, 1500), level(0.0082, 2500)],
+              best_bid: level(0.00818, 1000),
+              best_ask: level(0.00819, 1500),
+            });
+            const frame = {
+              index: 1,
+              kind: "end_of_packet",
+              books: [book("KURU2.MONUSDC"), book("BINANCE.MONUSDTP"), book("BYBIT.MONUSDTP")],
+            };
+            hideEmptyLevels = false;
+            renderOrderBooks(frame);
+            // The user scrolls the traded ladder down and the references to the top, then steps.
+            tradedScroll.scrollTop = 302;
+            referenceScrolls.forEach(scroll => { scroll.scrollTop = 0; });
+            renderOrderBooks(frame);
+            this.__result = {
+              aligned: Boolean(alignedBookLayout(frame.books.slice(1), new Map())),
+              traded: tradedScroll.scrollTop,
+              references: referenceScrolls.map(scroll => scroll.scrollTop),
+            };
+            """
+        )
+
+        self.assertTrue(result["aligned"])
+        self.assertEqual(result["traded"], 302)
+        self.assertEqual(result["references"], [0, 0])
+
     def test_simulation_event_metadata_shows_order_details_without_actor_id(self) -> None:
         result = _run_viewer_js(
             """
