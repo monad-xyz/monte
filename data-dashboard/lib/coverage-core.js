@@ -131,7 +131,9 @@ async function handleCoverageRequest(req, res) {
 }
 
 function instrumentFamily(rawId) {
-  const base = String(rawId).toUpperCase().replace(/(?:AUSD|USDT|USDC|USD)P?$/, "").replace(/[-/]$/, "");
+  // The market is the part after the last dot (XYZ.GOLDUSDCP); a pool's ends in its fee (MONUSDC_500).
+  const market = String(rawId).toUpperCase().split(".").pop().replace(/_\d+$/, "");
+  const base = market.replace(/(?:AUSD|USDT|USDC|USD)P?$/, "").replace(/[-/]$/, "");
   return ({ WETH: "ETH", CBBTC: "BTC", WBTC: "BTC", XAUT0: "XAUT" })[base] || base;
 }
 

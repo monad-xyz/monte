@@ -4,7 +4,8 @@ function statsInstrumentParts(instrument) {
   // builder-dex perp's does (XYZ.ANTUSDCP): its family comes from the market,
   // the part after the last dot.
   const market = parts.join('.').split('.').pop();
-  const base = market.toUpperCase().replace(/(?:AUSD|USDT|USDC|USD)P?$/, '').replace(/[-/]$/, '');
+  // A pool's symbol ends in its fee or tick spacing (MONUSDC_500).
+  const base = market.toUpperCase().replace(/_\d+$/, '').replace(/(?:AUSD|USDT|USDC|USD)P?$/, '').replace(/[-/]$/, '');
   return { instrument, exchange, family: ({ WETH: 'ETH', CBBTC: 'BTC', WBTC: 'BTC', XAUT0: 'XAUT' })[base] || base };
 }
 

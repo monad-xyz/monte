@@ -80,3 +80,11 @@ test('daily squares include empty dates and union overlapping streams with clipp
   assert.deepEqual(midnight.daily_dates,['2026-06-22']);
   assert.deepEqual(midnight.exchanges[0].instruments[0].daily_coverage,[50]);
 });
+
+test('the family filter groups namespaced and pool instruments by their base asset', () => {
+  const {scanCatalogRows, summarizeCoverage} = require('../lib/coverage-core');
+  const rows=['HYPERLIQUID.XYZ.GOLDUSDCP','UNIV4.143.MONUSDC_500','KURU1.MONUSDC'].map(instrument_id=>({exchange:instrument_id.split('.')[0],instrument_id,segment_start_ns:0,segment_end_ns:10,stream:'events',object_key:instrument_id,byte_size:100}));
+  const coverage=scanCatalogRows({rows,sourceLabel:'test',startNs:0,endNs:10,generatedAtNs:0});
+  assert.equal(summarizeCoverage(coverage,['GOLD']).file_count,1);
+  assert.equal(summarizeCoverage(coverage,['MON']).file_count,2);
+});

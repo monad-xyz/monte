@@ -14,6 +14,12 @@ test('families normalize quote currencies and wrapped assets', () => {
   }
 });
 
+test('pool families drop the fee or tick spacing suffix', () => {
+  for (const [instrument, family] of [['UNIV4.143.MONUSDC_500', 'MON'], ['UNIV3.143.WETHUSDC_500', 'ETH'], ['SLIPSTREAM.8453.ETHUSDC_100', 'ETH']]) {
+    assert.equal(parts(instrument).family, family);
+  }
+});
+
 test('counts reflect other filters; exchanges sort alphabetically with empty or active filters', () => {
   const items = ['KURU1.CBBTCUSDC', 'KURU1.WETHUSDC', 'COINBASE.BTC-USD'];
   const filters = { exchange: new Set(), family: new Set() };
