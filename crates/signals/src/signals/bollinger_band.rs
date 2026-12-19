@@ -20,8 +20,7 @@
 //!   mean to the input and the variance to zero.
 //! - `upper` and `lower` are `middle ± num_std * sqrt(variance)`.
 //!   `percent_b` is `(input - lower) / (upper - lower)` for the last sampled
-//!   input, invalid while the band has zero width or standard deviation is
-//!   within floating-point rounding noise (`<= |middle| * 1e-12`).
+//!   input, invalid while the band has zero or non-finite width.
 //! - A clocked update while `input` or `length` is invalid or non-finite
 //!   invalidates the output and drops the state, so the next valid sample
 //!   starts over, as `EMA` does.
@@ -34,7 +33,7 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 use monte_config::SignalConfig;
 use monte_core::SignalId;
 
-use super::{PropagationGate, clock_active, ema_alpha};
+use super::{PropagationGate, clock_active, ema::EmaState, ema_alpha};
 use crate::{
     BuildError, Dependency, MutableSignalState, Signal, SignalContext, SignalUpdate, SignalValue,
     required_id, required_signal_id_param, required_string_param,
@@ -50,9 +49,38 @@ enum BollingerBandOutput {
 
 #[derive(Clone, Copy, Debug)]
 struct BandState {
-    mean: f64,
+    ema: EmaState,
     variance: f64,
-    last_input: f64,
+    // Keep the actual input minus mean even when the EMA resets its anchor.
+    residual: f64,
+}
+
+impl BandState {
+    fn new(input: f64) -> Self {
+        Self {
+            ema: EmaState::new(input),
+            variance: 0.0,
+            residual: 0.0,
+        }
+    }
+
+    fn step(self, input: f64, alpha: f64) -> Self {
+        let (ema, diff) = self.ema.step(input, alpha);
+        Self {
+            ema,
+            variance: (1.0 - alpha) * (self.variance + alpha * diff * diff),
+            residual: (1.0 - alpha) * diff,
+        }
+    }
+
+    fn percent_b(self, half_width: f64) -> Option<f64> {
+        let mean = self.ema.mean();
+        let width = 2.0 * half_width;
+        if !width.is_finite() || half_width <= 0.0 || mean + half_width <= mean - half_width {
+            return None;
+        }
+        Some(0.5 + self.residual / width)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -149,29 +177,10 @@ impl Band {
         };
 
         let next_state = match self.state {
-            Some(previous) => {
-                let alpha = ema_alpha(length);
-                let diff = input - previous.mean;
-                // Keep variance at exact zero while every sample so far is identical
-                // so 1-ULP mean rounding does not invent a nonzero band width.
-                let variance = if previous.variance == 0.0 && input == previous.last_input {
-                    0.0
-                } else {
-                    (1.0 - alpha) * (previous.variance + alpha * diff * diff)
-                };
-                BandState {
-                    mean: alpha * input + (1.0 - alpha) * previous.mean,
-                    variance,
-                    last_input: input,
-                }
-            }
-            None => BandState {
-                mean: input,
-                variance: 0.0,
-                last_input: input,
-            },
+            Some(previous) => previous.step(input, ema_alpha(length)),
+            None => BandState::new(input),
         };
-        if !next_state.mean.is_finite() || !next_state.variance.is_finite() {
+        if !next_state.ema.mean().is_finite() || !next_state.variance.is_finite() {
             self.state = None;
             return;
         }
@@ -197,23 +206,10 @@ impl Band {
     fn output_value(&self, output: BollingerBandOutput) -> Option<f64> {
         let state = self.state?;
         let value = match output {
-            BollingerBandOutput::Middle => state.mean,
-            BollingerBandOutput::Upper => state.mean + self.half_width?,
-            BollingerBandOutput::Lower => state.mean - self.half_width?,
-            BollingerBandOutput::PercentB => {
-                if self.std_dev <= state.mean.abs() * 1e-12 {
-                    return None;
-                }
-                let half_width = self.half_width?;
-                let width = 2.0 * half_width;
-                if !width.is_finite()
-                    || half_width <= 0.0
-                    || state.mean + half_width <= state.mean - half_width
-                {
-                    return None;
-                }
-                (state.last_input - (state.mean - half_width)) / width
-            }
+            BollingerBandOutput::Middle => state.ema.mean(),
+            BollingerBandOutput::Upper => state.ema.mean() + self.half_width?,
+            BollingerBandOutput::Lower => state.ema.mean() - self.half_width?,
+            BollingerBandOutput::PercentB => state.percent_b(self.half_width?)?,
         };
         Some(value).filter(|value| value.is_finite())
     }
@@ -287,6 +283,7 @@ impl crate::SignalFactory for BollingerBandFactory {
 
 #[cfg(test)]
 mod tests {
+    use super::{BandState, ema_alpha};
     use crate::{
         BuildError, SignalGraph, SignalRegistry,
         test_support::{apply_book, assert_signal_number_close, signal_config},
@@ -689,6 +686,72 @@ mod tests {
     }
 
     #[test]
+    fn long_flat_run_matches_closed_form_and_recovers_on_move() {
+        let alpha = ema_alpha(20_000.0);
+        let mut state = BandState::new(194.75);
+        for _ in 0..720_000 {
+            state = state.step(195.75, alpha);
+        }
+        // With unit step size, residual = q^n and variance = q^n * (1 - q^n).
+        // Compute q^n independently, avoiding rounding 1 - alpha before powering.
+        let residual = (720_000.0 * (-alpha).ln_1p()).exp();
+        let variance = residual * (1.0 - residual);
+        assert!((state.residual / residual - 1.0).abs() < 1e-10);
+        assert!((state.variance / variance - 1.0).abs() < 1e-10);
+        assert_eq!(state.ema.mean(), 195.75);
+        assert_eq!(state.percent_b(state.variance.sqrt()), None);
+        let moved = state.step(196.75, alpha);
+        assert!(moved.percent_b(moved.variance.sqrt()).unwrap() > 1.0);
+    }
+
+    #[test]
+    fn changing_inputs_and_lengths_match_high_precision_reference() {
+        // Python Decimal, precision 80, starting from the exact f64 inputs.
+        // At each step use d = x - m, m += a*d, v = (1-a)*(v + a*d*d).
+        for (initial, inputs, lengths, mean, variance, percent_b) in [
+            (
+                1e-9,
+                [1e-8, 2e-9, -1e-8],
+                [3.0, 20.0, 5.0],
+                1.1111111111111113e-10,
+                6.403527336860671e-17,
+                -0.13177036944887005,
+            ),
+            (
+                1e12,
+                [1e12 + 0.125, 1e12 - 0.25, 1e12 + 0.5],
+                [5.0, 20.0, 20_000.0],
+                1000000000000.0139,
+                0.010494361036310157,
+                2.872379279668993,
+            ),
+            (
+                0.0,
+                [1e12, 0.0, -2e9],
+                [20_000.0, 5.0, 3.0],
+                -966668333.2500042,
+                3.4397219083487494e19,
+                0.4119056456880806,
+            ),
+        ] {
+            let mut state = BandState::new(initial);
+            for (input, length) in inputs.into_iter().zip(lengths) {
+                state = state.step(input, ema_alpha(length));
+            }
+            assert!((state.ema.mean() / mean - 1.0).abs() < 1e-13);
+            assert!((state.variance / variance - 1.0).abs() < 1e-13);
+            assert!((state.percent_b(state.variance.sqrt()).unwrap() - percent_b).abs() < 1e-13);
+        }
+    }
+
+    #[test]
+    fn percent_b_requires_distinct_bounds_even_with_positive_variance() {
+        let state = BandState::new(10.0).step(12.0, 0.5);
+        assert_eq!(state.variance, 1.0);
+        assert_eq!(state.percent_b(1e-16), None);
+    }
+
+    #[test]
     fn constant_price_keeps_percent_b_invalid_despite_ema_rounding() {
         for num_std in [1.0, 2.0] {
             let mut configs = vec![
@@ -743,7 +806,10 @@ mod tests {
             let percent_b = runtime
                 .signal_snapshot(&SignalId::from(band_id("percent_b")))
                 .unwrap();
-            assert_eq!(upper, lower, "num_std={num_std}: flat series has zero width");
+            assert_eq!(
+                upper, lower,
+                "num_std={num_std}: flat series has zero width"
+            );
             assert!(
                 !percent_b.is_valid,
                 "num_std={num_std}: percent_b must stay invalid on constant price, got {:?}",
@@ -751,8 +817,7 @@ mod tests {
             );
         }
 
-        // After an initial price move, a long constant run whose variance decays
-        // into floating-point noise must also invalidate percent_b.
+        // After a move, percent_b becomes invalid when both bounds round to the mean.
         let mut configs = vec![
             signal_config(
                 "Midpoint:a",
@@ -802,7 +867,7 @@ mod tests {
         }
         assert!(
             !runtime.is_valid(&SignalId::from(band_id("percent_b"))),
-            "percent_b must be invalid once variance decays to floating-point noise"
+            "percent_b must be invalid once the bounds coincide"
         );
 
         // Overflowing 2.0 * half_width to +inf must invalidate percent_b rather than emitting 0.0.

@@ -24,6 +24,45 @@ use crate::{
     required_id, required_signal_id_param,
 };
 
+/// The EMA is anchor - residual. Anchoring at the last input lets a tiny
+/// residual keep decaying even when the published mean rounds to the input.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EmaState {
+    anchor: f64,
+    residual: f64,
+}
+
+impl EmaState {
+    pub(super) fn new(input: f64) -> Self {
+        Self {
+            anchor: input,
+            residual: 0.0,
+        }
+    }
+
+    pub(super) fn mean(self) -> f64 {
+        self.anchor - self.residual
+    }
+
+    /// Also return the deviation from the previous mean for the variance update.
+    pub(super) fn step(self, input: f64, alpha: f64) -> (Self, f64) {
+        let diff = (input - self.anchor) + self.residual;
+        let residual = (1.0 - alpha) * diff;
+        // After a large jump, subtracting two nearly equal large values
+        // could erase a small mean. Re-anchor at the weighted mean instead.
+        // This also handles opposite-sign inputs whose difference overflows.
+        let next = if residual.abs() > input.abs() * 0.5 {
+            Self::new(alpha * input + (1.0 - alpha) * self.mean())
+        } else {
+            Self {
+                anchor: input,
+                residual,
+            }
+        };
+        (next, diff)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct EmaSignal {
     id: SignalId,
@@ -32,6 +71,7 @@ struct EmaSignal {
     length: Dependency,
     dependencies: Vec<SignalId>,
     propagation: PropagationGate,
+    state: Option<EmaState>,
     value: SignalValue,
     is_valid: bool,
 }
@@ -81,26 +121,18 @@ impl EmaSignal {
             return SignalUpdate::none();
         }
 
-        let Some(input) = ctx.valid_finite_number(&self.input) else {
-            return self.set_number_and_validity(None);
-        };
-        let Some(length) = ctx.valid_finite_number(&self.length) else {
-            return self.set_number_and_validity(None);
-        };
-
-        let next = if self.is_valid {
-            let Some(previous) = self.value.as_f64() else {
-                return self.set_number_and_validity(None);
-            };
-            let alpha = ema_alpha(length);
-            alpha * input + (1.0 - alpha) * previous
-        } else {
-            input
-        };
-        if !next.is_finite() {
-            return self.set_number_and_validity(None);
+        self.state = match (
+            ctx.valid_finite_number(&self.input),
+            ctx.valid_finite_number(&self.length),
+        ) {
+            (Some(input), Some(length)) => Some(match self.state {
+                Some(previous) => previous.step(input, ema_alpha(length)).0,
+                None => EmaState::new(input),
+            }),
+            _ => None,
         }
-        self.set_number_and_validity(Some(next))
+        .filter(|state| state.mean().is_finite());
+        self.set_number_and_validity(self.state.map(EmaState::mean))
     }
 }
 
@@ -127,6 +159,7 @@ pub(crate) fn build_ema_signal(config: &SignalConfig) -> Result<Box<dyn Signal>,
         length: Dependency::new(length),
         dependencies,
         propagation: PropagationGate::default(),
+        state: None,
         value: SignalValue::default(),
         is_valid: false,
     }))
@@ -140,6 +173,16 @@ mod tests {
         test_support::{apply_book, signal_config},
     };
     use serde_json::Value;
+
+    #[test]
+    fn large_jumps_preserve_small_means_and_handle_overflowing_differences() {
+        let (small, _) = EmaState::new(0.0).step(1e20, 1e-20);
+        assert_eq!(small.mean(), 1.0);
+        let (next, _) = small.step(1.0, 0.5);
+        assert_eq!(next.mean(), 1.0);
+        let (opposite, _) = EmaState::new(-f64::MAX).step(f64::MAX, 0.5);
+        assert_eq!(opposite.mean(), 0.0);
+    }
 
     #[test]
     fn ema_updates_when_clock_is_nonzero() {
