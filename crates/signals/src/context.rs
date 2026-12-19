@@ -107,6 +107,9 @@ pub struct SignalContext {
     /// pass so signals that implement both `on_signal_update` and
     /// `on_signal_valid_update` can run at most once per propagation pass.
     propagation_id: u64,
+    // Identical prints can arrive within a packet, even without an intervening
+    // dependency propagation. Give each feed callback dispatch its own identity.
+    pub(crate) feed_event_id: u64,
     /// This strategy's orders the venue's book shows, by instrument; see
     /// `SignalGraph::set_own_resting_orders`. Empty outside a live strategy.
     own_resting_orders: BTreeMap<InstrumentId, OwnRestingOrders>,
@@ -120,6 +123,7 @@ impl Clone for SignalContext {
             snapshots: self.snapshots.clone(),
             now_ns: self.now_ns,
             propagation_id: self.propagation_id,
+            feed_event_id: self.feed_event_id,
             own_resting_orders: self.own_resting_orders.clone(),
             book_pricing_cache: RefCell::new(BookPricingCache::default()),
         }
@@ -133,9 +137,14 @@ impl SignalContext {
             snapshots,
             now_ns: 0,
             propagation_id: 0,
+            feed_event_id: 0,
             own_resting_orders: BTreeMap::new(),
             book_pricing_cache: RefCell::new(BookPricingCache::default()),
         }
+    }
+
+    pub(crate) fn advance_feed_event_id(&mut self) {
+        self.feed_event_id = self.feed_event_id.wrapping_add(1);
     }
 
     pub fn now_ns(&self) -> u64 {

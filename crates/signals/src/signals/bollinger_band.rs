@@ -28,6 +28,8 @@
 //!   An invalid, non-finite, or negative `num_std` invalidates the other
 //!   outputs without touching the state.
 
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+
 use monte_config::SignalConfig;
 use monte_core::SignalId;
 
@@ -53,16 +55,23 @@ struct BandState {
 }
 
 #[derive(Clone, Debug)]
-struct BollingerBandSignal {
-    id: SignalId,
+struct Band {
     input: Dependency,
     clock: Dependency,
     length: Dependency,
     num_std: Dependency,
-    output: BollingerBandOutput,
-    dependencies: Vec<SignalId>,
+    needs_width: bool,
     propagation: PropagationGate,
     state: Option<BandState>,
+    std_dev: f64,
+    half_width: Option<f64>,
+}
+
+struct BollingerBandSignal {
+    id: SignalId,
+    output: BollingerBandOutput,
+    dependencies: [SignalId; 4],
+    band: Rc<RefCell<Band>>,
     value: SignalValue,
     is_valid: bool,
 }
@@ -77,10 +86,11 @@ impl Signal for BollingerBandSignal {
     }
 
     fn resolve_dependencies(&mut self, ctx: &SignalContext) {
-        self.input.resolve(ctx);
-        self.clock.resolve(ctx);
-        self.length.resolve(ctx);
-        self.num_std.resolve(ctx);
+        let mut band = self.band.borrow_mut();
+        band.input.resolve(ctx);
+        band.clock.resolve(ctx);
+        band.length.resolve(ctx);
+        band.num_std.resolve(ctx);
     }
 
     fn on_signal_update(&mut self, ctx: &SignalContext) -> SignalUpdate {
@@ -94,7 +104,8 @@ impl Signal for BollingerBandSignal {
     fn on_after_packet_signal_changed(&mut self, ctx: &SignalContext) -> SignalUpdate {
         // Never take a new sample during after-packet impulse cleanup; only
         // refresh the published output in case `num_std` changed.
-        self.publish(ctx)
+        self.band.borrow_mut().refresh_width(ctx);
+        self.publish()
     }
 
     fn value(&self) -> SignalValue {
@@ -108,23 +119,32 @@ impl Signal for BollingerBandSignal {
 
 impl BollingerBandSignal {
     fn update_once_per_propagation(&mut self, ctx: &SignalContext) -> SignalUpdate {
-        if !self.propagation.enter(ctx) {
-            return SignalUpdate::none();
+        {
+            let mut band = self.band.borrow_mut();
+            if band.propagation.enter(ctx) {
+                if clock_active(ctx, &band.clock) {
+                    band.sample(ctx);
+                }
+                band.refresh_width(ctx);
+            }
         }
-        if clock_active(ctx, &self.clock) {
-            return self.sample(ctx);
-        }
-        // Only `num_std` can change the output between samples.
-        self.publish(ctx)
+        self.publish()
     }
 
-    fn sample(&mut self, ctx: &SignalContext) -> SignalUpdate {
+    fn publish(&mut self) -> SignalUpdate {
+        let next = self.band.borrow().output_value(self.output);
+        self.set_number_and_validity(next)
+    }
+}
+
+impl Band {
+    fn sample(&mut self, ctx: &SignalContext) {
         let (Some(input), Some(length)) = (
             ctx.valid_finite_number(&self.input),
             ctx.valid_finite_number(&self.length),
         ) else {
             self.state = None;
-            return self.set_number_and_validity(None);
+            return;
         };
 
         let next_state = match self.state {
@@ -145,30 +165,35 @@ impl BollingerBandSignal {
         };
         if !next_state.mean.is_finite() || !next_state.variance.is_finite() {
             self.state = None;
-            return self.set_number_and_validity(None);
+            return;
+        }
+        // Width can be refreshed between samples, including impulse cleanup.
+        if self.needs_width {
+            self.std_dev = next_state.variance.max(0.0).sqrt();
         }
         self.state = Some(next_state);
-        self.publish(ctx)
     }
 
-    fn publish(&mut self, ctx: &SignalContext) -> SignalUpdate {
-        let next = self.state.and_then(|state| self.output_value(ctx, state));
-        self.set_number_and_validity(next)
-    }
-
-    fn output_value(&self, ctx: &SignalContext, state: BandState) -> Option<f64> {
-        let half_width = || {
+    fn refresh_width(&mut self, ctx: &SignalContext) {
+        if !self.needs_width {
+            return;
+        }
+        self.half_width = self.state.and_then(|_| {
             let num_std = ctx
                 .valid_finite_number(&self.num_std)
                 .filter(|value| *value >= 0.0)?;
-            Some(num_std * state.variance.max(0.0).sqrt())
-        };
-        let value = match self.output {
+            Some(num_std * self.std_dev)
+        });
+    }
+
+    fn output_value(&self, output: BollingerBandOutput) -> Option<f64> {
+        let state = self.state?;
+        let value = match output {
             BollingerBandOutput::Middle => state.mean,
-            BollingerBandOutput::Upper => state.mean + half_width()?,
-            BollingerBandOutput::Lower => state.mean - half_width()?,
+            BollingerBandOutput::Upper => state.mean + self.half_width?,
+            BollingerBandOutput::Lower => state.mean - self.half_width?,
             BollingerBandOutput::PercentB => {
-                let half_width = half_width()?;
+                let half_width = self.half_width?;
                 if half_width <= 0.0 {
                     return None;
                 }
@@ -189,46 +214,60 @@ impl MutableSignalState for BollingerBandSignal {
     }
 }
 
-pub(crate) fn build_bollinger_band_signal(
-    config: &SignalConfig,
-) -> Result<Box<dyn Signal>, BuildError> {
-    let output = match required_string_param(config, "output")?.as_str() {
-        "middle" => BollingerBandOutput::Middle,
-        "upper" => BollingerBandOutput::Upper,
-        "lower" => BollingerBandOutput::Lower,
-        "percent_b" => BollingerBandOutput::PercentB,
-        other => {
-            return Err(BuildError::InvalidField {
-                signal: config.id.clone(),
-                field: "output".to_owned(),
-                message: format!("must be middle, upper, lower, or percent_b, got {other}"),
-            });
-        }
-    };
-    let input = required_signal_id_param(config, "input")?;
-    let clock = required_signal_id_param(config, "clock")?;
-    let length = required_signal_id_param(config, "length")?;
-    let num_std = required_signal_id_param(config, "num_std")?;
-    let dependencies = vec![
-        input.clone(),
-        clock.clone(),
-        length.clone(),
-        num_std.clone(),
-    ];
+#[derive(Default)]
+pub(crate) struct BollingerBandFactory {
+    // num_std can itself trigger a sample while the clock is active.
+    bands: BTreeMap<[SignalId; 4], Rc<RefCell<Band>>>,
+}
 
-    Ok(Box::new(BollingerBandSignal {
-        id: required_id(config)?,
-        input: Dependency::new(input),
-        clock: Dependency::new(clock),
-        length: Dependency::new(length),
-        num_std: Dependency::new(num_std),
-        output,
-        dependencies,
-        propagation: PropagationGate::default(),
-        state: None,
-        value: SignalValue::default(),
-        is_valid: false,
-    }))
+impl crate::SignalFactory for BollingerBandFactory {
+    fn build(&mut self, config: &SignalConfig) -> Result<Box<dyn Signal>, BuildError> {
+        let output = match required_string_param(config, "output")?.as_str() {
+            "middle" => BollingerBandOutput::Middle,
+            "upper" => BollingerBandOutput::Upper,
+            "lower" => BollingerBandOutput::Lower,
+            "percent_b" => BollingerBandOutput::PercentB,
+            other => {
+                return Err(BuildError::InvalidField {
+                    signal: config.id.clone(),
+                    field: "output".to_owned(),
+                    message: format!("must be middle, upper, lower, or percent_b, got {other}"),
+                });
+            }
+        };
+        let input = required_signal_id_param(config, "input")?;
+        let clock = required_signal_id_param(config, "clock")?;
+        let length = required_signal_id_param(config, "length")?;
+        let num_std = required_signal_id_param(config, "num_std")?;
+        let dependencies = [
+            input.clone(),
+            clock.clone(),
+            length.clone(),
+            num_std.clone(),
+        ];
+        let band = self.bands.entry(dependencies.clone()).or_insert_with(|| {
+            Rc::new(RefCell::new(Band {
+                input: Dependency::new(input),
+                clock: Dependency::new(clock),
+                length: Dependency::new(length),
+                num_std: Dependency::new(num_std),
+                needs_width: false,
+                propagation: PropagationGate::default(),
+                state: None,
+                std_dev: 0.0,
+                half_width: None,
+            }))
+        });
+        band.borrow_mut().needs_width |= output != BollingerBandOutput::Middle;
+        Ok(Box::new(BollingerBandSignal {
+            id: required_id(config)?,
+            output,
+            dependencies,
+            band: Rc::clone(band),
+            value: SignalValue::default(),
+            is_valid: false,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -260,6 +299,31 @@ mod tests {
                 ("output", Value::String(output.to_owned())),
             ],
         )
+    }
+
+    #[test]
+    fn factory_shares_only_matching_dependencies() {
+        use crate::SignalFactory;
+        use std::rc::Rc;
+
+        let mut factory = super::BollingerBandFactory::default();
+        let outputs = OUTPUTS.map(|output| {
+            factory
+                .build(&band_config(output, "input", "clock"))
+                .unwrap()
+        });
+        assert_eq!(factory.bands.len(), 1);
+        let band = factory.bands.values().next().unwrap();
+        assert_eq!(Rc::strong_count(band), outputs.len() + 1);
+
+        for field in ["input", "clock", "length", "num_std"] {
+            let mut config = band_config("middle", "input", "clock");
+            config
+                .params
+                .insert(field.into(), Value::String("other".into()));
+            factory.build(&config).unwrap();
+        }
+        assert_eq!(factory.bands.len(), 5);
     }
 
     /// Bands over the midpoint of `EX.A`, clocked by `Constant:clock`, next to

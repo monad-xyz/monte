@@ -49,8 +49,8 @@ pub use profile::{
 };
 pub use signals::time_clock_interval_ns;
 use signals::{
-    build_accumulator_signal, build_aggregate_signal, build_aggressor_trade_impulse_signal,
-    build_blockchain_attr_signal, build_bollinger_band_signal, build_book_field_signal,
+    AggressorTradeFactory, BollingerBandFactory, TradePacketFactory, build_accumulator_signal,
+    build_aggregate_signal, build_blockchain_attr_signal, build_book_field_signal,
     build_candle_field_signal, build_cond_signal, build_constant_signal, build_ema_signal,
     build_expression_signal, build_external_scalar_signal, build_hold_signal,
     build_implied_apy_signal, build_invalid_signal, build_linear_combination_signal,
@@ -58,8 +58,8 @@ use signals::{
     build_now_signal, build_passive_ofi_impulse_signal, build_previous_packet_signal,
     build_price_for_notional_signal, build_price_for_resting_quantity_signal,
     build_price_for_size_signal, build_time_clock_signal, build_time_to_expiry_signal,
-    build_trade_attr_impulse_signal, build_trade_packet_accumulator_impulse_signal,
-    build_tree_ensemble_signal, build_volume_clocked_ema_signal, build_weighted_ema_signal,
+    build_trade_attr_impulse_signal, build_tree_ensemble_signal, build_volume_clocked_ema_signal,
+    build_weighted_ema_signal,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,9 +275,21 @@ pub trait Signal {
 
 pub type SignalConstructor = fn(&SignalConfig) -> Result<Box<dyn Signal>, BuildError>;
 
+/// One factory per registered type per graph. Implementations group outputs by
+/// their computation parameters and retain shared state through the outputs.
+trait SignalFactory {
+    fn build(&mut self, config: &SignalConfig) -> Result<Box<dyn Signal>, BuildError>;
+}
+
+#[derive(Clone)]
+enum Constructor {
+    Single(SignalConstructor),
+    Factory(fn() -> Box<dyn SignalFactory>),
+}
+
 #[derive(Clone, Default)]
 pub struct SignalRegistry {
-    constructors: BTreeMap<String, SignalConstructor>,
+    constructors: BTreeMap<String, Constructor>,
 }
 
 impl SignalRegistry {
@@ -302,7 +314,7 @@ impl SignalRegistry {
         registry.register("TimeClock", build_time_clock_signal);
         registry.register("EMA", build_ema_signal);
         registry.register("WeightedEMA", build_weighted_ema_signal);
-        registry.register("BollingerBand", build_bollinger_band_signal);
+        registry.register_factory::<BollingerBandFactory>("BollingerBand");
         registry.register("VolumeClockedEMA", build_volume_clocked_ema_signal);
         registry.register("Expression", build_expression_signal);
         registry.register("Accumulator", build_accumulator_signal);
@@ -315,14 +327,8 @@ impl SignalRegistry {
         registry.register("BlockchainAttr", build_blockchain_attr_signal);
         registry.register("ExternalScalar", build_external_scalar_signal);
         registry.register("TradeAttrImpulse", build_trade_attr_impulse_signal);
-        registry.register(
-            "TradePacketAccumulatorImpulse",
-            build_trade_packet_accumulator_impulse_signal,
-        );
-        registry.register(
-            "AggressorTradeImpulse",
-            build_aggressor_trade_impulse_signal,
-        );
+        registry.register_factory::<TradePacketFactory>("TradePacketAccumulatorImpulse");
+        registry.register_factory::<AggressorTradeFactory>("AggressorTradeImpulse");
         registry.register("MarketDataCounter", build_market_data_counter_signal);
         registry.register("Now", build_now_signal);
         registry.register("TimeToExpiry", build_time_to_expiry_signal);
@@ -332,7 +338,15 @@ impl SignalRegistry {
     }
 
     pub fn register(&mut self, signal_type: impl Into<String>, constructor: SignalConstructor) {
-        self.constructors.insert(signal_type.into(), constructor);
+        self.constructors
+            .insert(signal_type.into(), Constructor::Single(constructor));
+    }
+
+    fn register_factory<F: SignalFactory + Default + 'static>(&mut self, signal_type: &str) {
+        self.constructors.insert(
+            signal_type.into(),
+            Constructor::Factory(|| Box::<F>::default()),
+        );
     }
 
     pub fn signal_types(&self) -> impl Iterator<Item = &str> {
@@ -345,12 +359,22 @@ impl SignalRegistry {
         ValidationRegistry::with_default_samplers(self.signal_types())
     }
 
-    fn build(&self, config: &SignalConfig) -> Result<Box<dyn Signal>, BuildError> {
+    fn build<'a>(
+        &self,
+        config: &'a SignalConfig,
+        factories: &mut BTreeMap<&'a str, Box<dyn SignalFactory>>,
+    ) -> Result<Box<dyn Signal>, BuildError> {
         let signal_type = required_signal_type(config)?;
         let Some(constructor) = self.constructors.get(signal_type) else {
             return Err(BuildError::UnknownSignalType(signal_type.to_owned()));
         };
-        constructor(config)
+        match constructor {
+            Constructor::Single(build) => build(config),
+            Constructor::Factory(create) => factories
+                .entry(signal_type)
+                .or_insert_with(create)
+                .build(config),
+        }
     }
 }
 
@@ -428,8 +452,9 @@ impl SignalGraph {
         let graph_id = NEXT_GRAPH_ID.fetch_add(1, Ordering::Relaxed);
         let mut signals = BTreeMap::new();
 
+        let mut factories = BTreeMap::new();
         for config in configs {
-            let signal = registry.build(config)?;
+            let signal = registry.build(config, &mut factories)?;
             let id = signal.id().clone();
             if signals.insert(id.clone(), signal).is_some() {
                 return Err(BuildError::DuplicateSignal(id));
@@ -1187,6 +1212,7 @@ impl SignalGraph {
         if subscribers.is_empty() {
             return;
         }
+        self.context.advance_feed_event_id();
         let (mut value_pending, mut validity_pending) = self.take_pending();
 
         for &index in subscribers {
@@ -1262,6 +1288,7 @@ impl SignalGraph {
         if subscribers.is_empty() {
             return;
         }
+        self.context.advance_feed_event_id();
         let (mut value_pending, mut validity_pending) = self.take_pending();
 
         // Feed callback phase.
