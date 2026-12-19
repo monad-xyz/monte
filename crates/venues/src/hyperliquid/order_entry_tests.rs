@@ -1623,6 +1623,34 @@ fn a_resting_order_fills_and_ends_with_its_last_fill() {
 }
 
 #[test]
+fn a_late_open_after_a_full_fill_only_ignores_the_filled_oid() {
+    let mut orders = orders();
+    resting(&mut orders, "o1", 0.003, 77);
+    let filled = events(
+        &mut orders,
+        fills(vec![fill_json(77, 1, "B", "0.003", false)]),
+    );
+    assert!(matches!(filled.as_slice(), [OrderEvent::Filled { .. }]));
+
+    // userFills overtook both orderUpdates for this order.
+    assert!(events(&mut orders, update(cloid(1), 77, "open", "0.003", "0.003")).is_empty());
+    assert!(!orders.has_open_orders());
+    assert!(events(&mut orders, update(cloid(1), 77, "filled", "0.003", "0.0")).is_empty());
+    assert_eq!(orders.position(), 300);
+
+    // Even the same client order ID must not hide a different venue order.
+    events(&mut orders, update(cloid(1), 78, "open", "0.003", "0.003"));
+    assert!(orders.unexpected_oids().contains(&78));
+    let error = orders
+        .on_message(&update(cloid(1), 78, "filled", "0.003", "0.0"), NOW)
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Hyperliquid unexpected order 78 ended as filled"
+    );
+}
+
+#[test]
 fn an_update_can_accept_the_order_before_its_reply() {
     let mut orders = orders();
     orders

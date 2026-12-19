@@ -59,12 +59,14 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Posts awaiting a reply, below the venue's limit of 100 per connection.
 pub(crate) const MAX_POSTS_IN_FLIGHT: usize = 64;
 /// Number of rows returned by historicalOrders.
 const HISTORY_LIMIT: usize = 2000;
+/// Fully filled orders remembered for delayed open updates.
+const RECENTLY_FILLED_OID_LIMIT: usize = 200;
 
 /// Maximum entries in a single signed `order`, `cancelByCloid`, `cancel`, or
 /// `batchModify` action, keeping every signed action safely below Hyperliquid's
@@ -236,6 +238,9 @@ pub(crate) struct HyperliquidOrders {
     changed_groups: BTreeSet<Cloid>,
     cloids: HashMap<InternalOrderId, Cloid>,
     oids: HashMap<u64, Cloid>,
+    /// Full fills can arrive before the corresponding open update. Keep
+    /// the venue ID even after the last member of a modify group is gone.
+    recently_filled_oids: VecDeque<u64>,
     /// Live orders on this coin with no local request, e.g. from a previous run.
     /// Reconcile by venue ID without creating a strategy order or emitting an ack.
     unexpected_oids: BTreeSet<u64>,
@@ -281,6 +286,7 @@ impl HyperliquidOrders {
             changed_groups: Default::default(),
             cloids: HashMap::new(),
             oids: HashMap::new(),
+            recently_filled_oids: VecDeque::new(),
             unexpected_oids: Default::default(),
             queued_places: Vec::new(),
             queued_cancels: Vec::new(),
@@ -1032,6 +1038,9 @@ impl HyperliquidOrders {
                     update.raw
                 ))
             })?;
+            if self.recently_filled_oids.contains(&oid) {
+                return Ok(());
+            }
             if self.unexpected_oids.insert(oid) {
                 eprintln!(
                     "Hyperliquid unexpected open order {oid} on {}",
@@ -1369,7 +1378,12 @@ impl HyperliquidOrders {
                     self.orders.get_mut(key).unwrap().replacing = false;
                 }
             }
-            self.remove(cloid);
+            let order = self.remove(cloid);
+            if self.recently_filled_oids.len() == RECENTLY_FILLED_OID_LIMIT {
+                self.recently_filled_oids.pop_front();
+            }
+            self.recently_filled_oids
+                .push_back(order.oid.expect("a fill matched this order by oid"));
             return Ok(());
         }
         self.try_finish(cloid, events)
