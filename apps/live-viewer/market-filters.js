@@ -6,7 +6,7 @@ window.MarketFilters = class MarketFilters {
     { key: "MON", aliases: ["MON"] },
     { key: "SOL", aliases: ["SOL"] },
     { key: "HYPE", aliases: ["HYPE"] },
-    { key: "GOLD", aliases: ["GOLD", "XAU"] },
+    { key: "GOLD", aliases: ["GOLD", "XAU", "XAUT", "XAUT0"] },
   ];
 
   constructor(root) {
@@ -59,7 +59,9 @@ window.MarketFilters = class MarketFilters {
   classify(instrument) {
     const [exchange, ...parts] = instrument.toUpperCase().split(".");
     const symbol = parts.pop() ?? "";
-    const family = window.MarketFilters.families.find(group => group.aliases.some(alias => symbol.startsWith(alias)))?.key || "Other";
+    // An alias must be the whole base asset, so ETHFIUSDTP is not ETH.
+    const isBase = alias => symbol.startsWith(alias) && /^(?:[-/_]?(?:AUSD|USD|EUR)|$)/.test(symbol.slice(alias.length));
+    const family = window.MarketFilters.families.find(group => group.aliases.some(isBase))?.key || "Other";
     return { instrument, exchange, family };
   }
 
