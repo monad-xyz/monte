@@ -22,13 +22,27 @@ level shifts, while `decay_bps` emphasizes levels near the touch and
 | Parameter | Type | Default | Constraints |
 | --- | --- | --- | --- |
 | `instrument` | `str` | required | Canonical instrument ID |
-| `band_bps` | `float` | `15` | `> 0`; price band in basis points from the best bid/ask (ignored when `levels` is set) |
+| `band_bps` | `float` | `15` | `0` selects the best bid and ask. Positive values set the band around the previous midpoint in basis points. Ignored when `levels` is set. |
 | `unit` | `str` | `"notional"` | `"notional"`, `"base"`, or `"normalized"` |
 | `component` | `str` | `"net"` | `"net"`, `"add"`, `"cancel"`, `"queue_add"`, `"queue_cancel"`, `"reprice_add"`, or `"reprice_cancel"` |
 | `passive_only` | `bool` | `true` | When `true`, subtracts same-packet trade quantities from near-touch book decreases |
 | `decay_bps` | `float \| None` | `None` | Optional `> 0`; exponential distance decay `exp(-dist_bps / decay_bps)` from the inside level (band mode) |
 | `levels` | `int \| None` | `None` | Optional `>= 1`; restricts tracking to the top `levels` price levels on each side instead of `band_bps` |
 | `power` | `float` | `1.0` | `>= 0`; exponent applied to the magnitude of each transition (`0` counts events, `0.5` is square-root dampening, `1.0` is linear) |
+
+## Requesting Multiple Outputs
+
+Within one `SignalGraph`, Signals that differ only in `component` or `power`
+share the previous book and compute the change once per feed event. For
+example, requesting `net`, `add`, and `cancel` together with the same settings
+requires one book comparison. Each output keeps its own trade matching state,
+packet total, and validity.
+
+Sharing requires the same `instrument`, `unit`, `passive_only`, and depth
+settings. With `levels` set, only the level count matters for depth. Otherwise
+the band width must match, and positive bands must also use the same
+`decay_bps`. If all requested components are `add`, `queue_add`, or
+`reprice_add`, the shared book skips tracking removals for trade matching.
 
 ## Behavior And Validity
 

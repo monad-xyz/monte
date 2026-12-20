@@ -49,17 +49,16 @@ pub use profile::{
 };
 pub use signals::time_clock_interval_ns;
 use signals::{
-    AggressorTradeFactory, BollingerBandFactory, TradePacketFactory, build_accumulator_signal,
-    build_aggregate_signal, build_blockchain_attr_signal, build_book_field_signal,
-    build_candle_field_signal, build_cond_signal, build_constant_signal, build_ema_signal,
-    build_expression_signal, build_external_scalar_signal, build_hold_signal,
+    AggressorTradeFactory, BollingerBandFactory, PassiveOfiFactory, TradePacketFactory,
+    build_accumulator_signal, build_aggregate_signal, build_blockchain_attr_signal,
+    build_book_field_signal, build_candle_field_signal, build_cond_signal, build_constant_signal,
+    build_ema_signal, build_expression_signal, build_external_scalar_signal, build_hold_signal,
     build_implied_apy_signal, build_invalid_signal, build_linear_combination_signal,
     build_market_data_counter_signal, build_microprice_signal, build_midpoint_signal,
-    build_now_signal, build_passive_ofi_impulse_signal, build_previous_packet_signal,
-    build_price_for_notional_signal, build_price_for_resting_quantity_signal,
-    build_price_for_size_signal, build_time_clock_signal, build_time_to_expiry_signal,
-    build_trade_attr_impulse_signal, build_tree_ensemble_signal, build_volume_clocked_ema_signal,
-    build_weighted_ema_signal,
+    build_now_signal, build_previous_packet_signal, build_price_for_notional_signal,
+    build_price_for_resting_quantity_signal, build_price_for_size_signal, build_time_clock_signal,
+    build_time_to_expiry_signal, build_trade_attr_impulse_signal, build_tree_ensemble_signal,
+    build_volume_clocked_ema_signal, build_weighted_ema_signal,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,7 +322,7 @@ impl SignalRegistry {
         registry.register("PreviousPacket", build_previous_packet_signal);
         registry.register("BookField", build_book_field_signal);
         registry.register("CandleField", build_candle_field_signal);
-        registry.register("PassiveOFIImpulse", build_passive_ofi_impulse_signal);
+        registry.register_factory::<PassiveOfiFactory>("PassiveOFIImpulse");
         registry.register("BlockchainAttr", build_blockchain_attr_signal);
         registry.register("ExternalScalar", build_external_scalar_signal);
         registry.register("TradeAttrImpulse", build_trade_attr_impulse_signal);

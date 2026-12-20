@@ -52,7 +52,7 @@ pub(crate) use market_data_counter::build_market_data_counter_signal;
 pub(crate) use microprice::build_microprice_signal;
 pub(crate) use midpoint::build_midpoint_signal;
 pub(crate) use now::build_now_signal;
-pub(crate) use passive_ofi_impulse::build_passive_ofi_impulse_signal;
+pub(crate) use passive_ofi_impulse::PassiveOfiFactory;
 pub(crate) use previous_packet::build_previous_packet_signal;
 pub(crate) use price_for_notional::build_price_for_notional_signal;
 pub(crate) use price_for_resting_quantity::build_price_for_resting_quantity_signal;
