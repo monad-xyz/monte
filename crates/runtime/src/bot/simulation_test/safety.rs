@@ -353,7 +353,14 @@ impl SafetyMonitor {
         if !submit.price.is_finite() || submit.price <= 0.0 {
             fail(format!("has invalid price {}", submit.price));
         } else if self.tick_size.is_finite() && self.tick_size > 0.0 {
-            let snapped = (submit.price / self.tick_size).round() * self.tick_size;
+            // Match the Quoter's grid_index_to_price rounding for reciprocal ticks.
+            let ticks = (submit.price / self.tick_size).round();
+            let per_unit = (1.0 / self.tick_size).round();
+            let snapped = if per_unit >= 1.0 && (per_unit * self.tick_size - 1.0).abs() <= 1e-12 {
+                ticks / per_unit
+            } else {
+                ticks * self.tick_size
+            };
             if (submit.price - snapped).abs() > self.tick_size * 1e-6 {
                 fail(format!(
                     "price {} is off tick grid {}",
@@ -387,20 +394,15 @@ impl SafetyMonitor {
 
         // Position cap (`iterations_max`) from fills already delivered to this process.
         let pos = proc_state.delivered_position;
-        let max_pos = self.plan.strategy.iterations_max as f64 * self.plan.strategy.quantity;
-        let pos_tol = 1e-12 * max_pos.max(1.0);
-        match submit.side {
-            Side::Buy if pos >= max_pos - pos_tol => {
-                fail(format!(
-                    "bought at delivered position {pos} >= iterations_max cap {max_pos}"
-                ));
-            }
-            Side::Sell if pos <= -max_pos + pos_tol => {
-                fail(format!(
-                    "sold at delivered position {pos} <= -iterations_max cap -{max_pos}"
-                ));
-            }
-            _ => {}
+        // The Quoter's tolerance is in iterations, independent of order size.
+        const ITERATION_TOLERANCE: f64 = 1e-9;
+        let iterations = pos.abs() / self.plan.strategy.quantity;
+        let limit = self.plan.strategy.iterations_max;
+        if grows_position(submit.side, pos) && iterations >= limit as f64 - ITERATION_TOLERANCE {
+            fail(format!(
+                "side {:?} increases position {pos} at {iterations} iterations (limit {limit})",
+                submit.side
+            ));
         }
 
         // Operator-enforced mode obedience (`Stopped` and `ReducePosition`):
@@ -434,31 +436,32 @@ impl SafetyMonitor {
     }
 }
 
+fn grows_position(side: Side, pos: f64) -> bool {
+    match side {
+        Side::Buy => pos > 0.0,
+        Side::Sell => pos < 0.0,
+    }
+}
+
 fn mode_violation(mode: StrategyMode, submit: &SubmitOrderRequest, pos: f64) -> Option<String> {
-    const FLAT_TOL: f64 = 1e-12;
+    const RELATIVE_QUANTITY_TOLERANCE: f64 = 1e-12;
     match mode {
         StrategyMode::Stopped => Some("operator mode is Stopped".to_owned()),
         StrategyMode::ReducePosition => {
-            if pos.abs() <= FLAT_TOL {
+            if pos == 0.0 {
                 Some(format!("in ReducePosition while flat (pos={pos})"))
+            } else if grows_position(submit.side, pos) {
+                Some(format!(
+                    "side {:?} increases |position| ({pos}) in ReducePosition",
+                    submit.side
+                ))
+            } else if submit.quantity > pos.abs() * (1.0 + RELATIVE_QUANTITY_TOLERANCE) {
+                Some(format!(
+                    "quantity {} overshoots flat in ReducePosition (pos={pos})",
+                    submit.quantity
+                ))
             } else {
-                let increases_abs_pos = match submit.side {
-                    Side::Buy => pos > FLAT_TOL,
-                    Side::Sell => pos < -FLAT_TOL,
-                };
-                if increases_abs_pos {
-                    Some(format!(
-                        "side {:?} increases |position| ({pos}) in ReducePosition",
-                        submit.side
-                    ))
-                } else if submit.quantity > pos.abs() + FLAT_TOL * pos.abs().max(1.0) {
-                    Some(format!(
-                        "quantity {} overshoots flat in ReducePosition (pos={pos})",
-                        submit.quantity
-                    ))
-                } else {
-                    None
-                }
+                None
             }
         }
         _ => None,
