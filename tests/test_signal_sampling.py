@@ -2637,6 +2637,8 @@ output_path.write_text("timestamp,value\\n1,2\\n")
             signal_if_false=Constant(10.0),
         )
         reset_at_fifteen = Expression("s0 == 15", [tick_count])
+        maybe_snap = Cond(Expression("s0 == 13", [tick_count]), Invalid(), clock)
+        maybe_reset = Cond(Expression("s0 == 13", [tick_count]), Invalid(), reset_at_fifteen)
         acc_default = Accumulator(input_signal=maybe_invalid, snap_signal=clock)
         acc_no_reset = Accumulator(
             input_signal=maybe_invalid, snap_signal=clock, invalid_as_zero=False
@@ -2656,6 +2658,10 @@ output_path.write_text("timestamp,value\\n1,2\\n")
             acc_default,
             acc_no_reset,
             acc_with_reset,
+            Accumulator(maybe_snap, maybe_snap),
+            Accumulator(maybe_snap, maybe_snap, invalid_as_zero=False),
+            Accumulator(Constant(10.0), clock, maybe_reset),
+            Accumulator(Constant(10.0), clock, maybe_reset, invalid_as_zero=False),
             bid_price,
         ]
         fixture_stem = "binance_perp_monusdt_accumulator_invalidation_2026-06-23_090000_090007"
