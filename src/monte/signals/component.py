@@ -69,13 +69,19 @@ class Accumulator(Signal):
         input_signal: Signal | Mapping[str, Any],
         snap_signal: Signal | Mapping[str, Any],
         reset_signal: Signal | Mapping[str, Any] | None = None,
+        *,
+        invalid_as_zero: bool = True,
     ) -> None:
+        if not isinstance(invalid_as_zero, bool):
+            raise TypeError("invalid_as_zero must be a boolean")
         super().__init__(
             name="Accumulator",
             params={
                 "input_signal": input_signal,
                 "snap_signal": snap_signal,
                 "reset_signal": reset_signal,
+                # Omit the default to preserve existing Signal IDs.
+                **({} if invalid_as_zero else {"invalid_as_zero": False}),
             },
         )
 
@@ -91,6 +97,10 @@ class Accumulator(Signal):
     def reset_signal(self) -> Signal | Mapping[str, Any] | None:
         return self.params["reset_signal"]
 
+    @property
+    def invalid_as_zero(self) -> bool:
+        return self.params.get("invalid_as_zero", True)
+
     def _readable_str(self) -> str:
         label = (
             "Accumulator("
@@ -99,6 +109,8 @@ class Accumulator(Signal):
         )
         if self.reset_signal is not None:
             label += f", reset={_readable_ref(self.reset_signal)}"
+        if not self.invalid_as_zero:
+            label += ", invalid_as_zero=False"
         return f"{label})"
 
     @property

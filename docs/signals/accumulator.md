@@ -14,6 +14,7 @@ end-of-packet boundary whenever `snap_signal` is nonzero, with an optional
 | `input_signal` | `Signal` | required | Numeric Signal to add on each snap |
 | `snap_signal` | `Signal` | required | Numeric Signal; nonzero triggers adding `input_signal` |
 | `reset_signal` | `Signal \| None` | `None` | Optional numeric Signal; nonzero resets the sum to `0.0` |
+| `invalid_as_zero` | `bool` | `True` | Count an invalid, missing, non-numeric or non-finite `input_signal` as zero on a snap |
 
 ## Behavior And Validity
 
@@ -25,11 +26,17 @@ end-of-packet boundary whenever `snap_signal` is nonzero, with an optional
      (and does not add `input_signal` on that packet).
   2. Otherwise, if `snap_signal` is nonzero, `input_signal` is added to the
      running total.
-- **Invalid when:** a required dependency is invalid or non-numeric, or the
-  running total overflows to a non-finite value. Before any valid snap has
-  accumulated, the accumulator recovers cleanly once startup dependencies seed.
-  Once invalidated after accumulating (or on overflow), it remains invalid
-  until `reset_signal` resets it to `0.0`.
+- By default, an invalid input on a snap adds zero and the total stays valid.
+  For example, snapping `10`, an invalid input, then `5` produces `10`, `10`, `15`.
+  With `invalid_as_zero=False`, the same sequence produces `10`, invalid, invalid.
+  Between snaps, input validity has no effect.
+- An invalid reset signal or an invalid snap signal when no reset fires makes
+  the total invalid in either mode. Before the first addition, the total can
+  recover when the required signals become valid. A snap that adds zero counts
+  as an addition.
+- After the first addition, an invalidated total stays invalid until a reset.
+  Overflow always requires a reset. Without a reset signal, the total then
+  stays invalid for the rest of the run.
 
 ## Python Usage
 

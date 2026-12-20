@@ -536,6 +536,18 @@ class SignalSamplingSpecTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     construct()
 
+    def test_accumulator_invalid_as_zero_defaults_to_existing_id(self) -> None:
+        clock = TimeClock(1)
+        default = Accumulator(clock, clock)
+        self.assertTrue(default.invalid_as_zero)
+        self.assertNotIn("invalid_as_zero", default.params)
+        self.assertEqual(default.id, Accumulator(clock, clock, invalid_as_zero=True).id)
+        strict = Accumulator(clock, clock, invalid_as_zero=False)
+        self.assertFalse(strict.invalid_as_zero)
+        self.assertNotEqual(default.id, strict.id)
+        with self.assertRaisesRegex(TypeError, "invalid_as_zero"):
+            Accumulator(clock, clock, invalid_as_zero="false")
+
     def test_bollinger_band_id_depends_on_output(self) -> None:
         inputs = (Midpoint("COINBASE.MONUSD"), TimeClock(1), Constant(20.0), Constant(2.0))
 
@@ -2625,11 +2637,15 @@ output_path.write_text("timestamp,value\\n1,2\\n")
             signal_if_false=Constant(10.0),
         )
         reset_at_fifteen = Expression("s0 == 15", [tick_count])
-        acc_no_reset = Accumulator(input_signal=maybe_invalid, snap_signal=clock)
+        acc_default = Accumulator(input_signal=maybe_invalid, snap_signal=clock)
+        acc_no_reset = Accumulator(
+            input_signal=maybe_invalid, snap_signal=clock, invalid_as_zero=False
+        )
         acc_with_reset = Accumulator(
             input_signal=maybe_invalid,
             snap_signal=clock,
             reset_signal=reset_at_fifteen,
+            invalid_as_zero=False,
         )
         bid_price = BookField(instrument, "bid", "price", 0)
         fields = [
@@ -2637,6 +2653,7 @@ output_path.write_text("timestamp,value\\n1,2\\n")
             tick_count,
             maybe_invalid,
             reset_at_fifteen,
+            acc_default,
             acc_no_reset,
             acc_with_reset,
             bid_price,

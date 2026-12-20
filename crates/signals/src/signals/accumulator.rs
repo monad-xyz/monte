@@ -12,7 +12,9 @@
 //!   nonzero, resets the rolling value to `0.0`.
 //! - Otherwise, if `snap_signal` is nonzero, adds `input_signal` to the rolling
 //!   value.
-//! - Treats missing, invalid, or non-numeric required signal values as invalid.
+//! - With `invalid_as_zero` (default), an unavailable input contributes zero.
+//!   Otherwise, an unavailable input on a snap invalidates the sum, as does
+//!   an unavailable snap or reset signal in either mode.
 //!   Before any valid snap has accumulated, it recovers once dependencies seed.
 //!   Once invalidated after accumulating (or on overflow), it stays invalid
 //!   until `reset_signal` resets the rolling value to `0.0`.
@@ -23,7 +25,7 @@ use serde_json::Value;
 
 use crate::{
     BuildError, Dependency, MutableSignalState, Signal, SignalContext, SignalUpdate, SignalValue,
-    required_id, required_signal_id_param,
+    optional_bool_param, required_id, required_signal_id_param,
 };
 
 #[derive(Clone, Debug)]
@@ -35,6 +37,7 @@ struct AccumulatorSignal {
     dependencies: Vec<SignalId>,
     value: SignalValue,
     is_valid: bool,
+    invalid_as_zero: bool,
     has_accumulated: bool,
     corrupted: bool,
 }
@@ -82,8 +85,10 @@ impl Signal for AccumulatorSignal {
         };
         let mut next = self.value.as_f64().unwrap_or(0.0);
         if snap {
-            let Some(input) = ctx.valid_finite_number(&self.input_signal) else {
-                return self.invalidate();
+            let input = match ctx.valid_finite_number(&self.input_signal) {
+                Some(value) => value,
+                None if self.invalid_as_zero => 0.0,
+                None => return self.invalidate(),
             };
             next += input;
             if !next.is_finite() {
@@ -142,6 +147,7 @@ pub(crate) fn build_accumulator_signal(
         dependencies,
         value: SignalValue::default(),
         is_valid: true,
+        invalid_as_zero: optional_bool_param(config, "invalid_as_zero", true)?,
         has_accumulated: false,
         corrupted: false,
     }))
@@ -418,6 +424,28 @@ mod tests {
     }
 
     #[test]
+    fn invalid_input_counts_as_zero_even_on_the_first_snap() {
+        for mut params in [vec![], vec![("invalid_as_zero", Value::Bool(true))]] {
+            params.extend([
+                ("input_signal", Value::from("Invalid:x")),
+                ("snap_signal", Value::from("Constant:snap")),
+            ]);
+            let mut runtime = SignalGraph::from_configs(
+                &[
+                    signal_config("Invalid:x", "Invalid", vec![]),
+                    constant("Constant:snap", 1.0),
+                    signal_config("Accumulator:x", "Accumulator", params),
+                ],
+                &SignalRegistry::with_builtins(),
+            )
+            .unwrap();
+            runtime.on_before_end_of_packet();
+            assert!(runtime.is_valid(&SignalId::from("Accumulator:x")));
+            assert_signal_number_close(&runtime, "Accumulator:x", 0.0);
+        }
+    }
+
+    #[test]
     fn invalidated_accumulator_stays_invalid_across_quiet_and_snap_packets_until_reset() {
         let mut runtime = SignalGraph::from_configs(
             &[
@@ -446,16 +474,24 @@ mod tests {
                     "Accumulator:no_reset",
                     "Accumulator",
                     vec![
+                        ("invalid_as_zero", Value::Bool(false)),
                         ("input_signal", Value::String("Midpoint:m".to_owned())),
-                        ("snap_signal", Value::String("TradeAttrImpulse:snap".to_owned())),
+                        (
+                            "snap_signal",
+                            Value::String("TradeAttrImpulse:snap".to_owned()),
+                        ),
                     ],
                 ),
                 signal_config(
                     "Accumulator:with_reset",
                     "Accumulator",
                     vec![
+                        ("invalid_as_zero", Value::Bool(false)),
                         ("input_signal", Value::String("Midpoint:m".to_owned())),
-                        ("snap_signal", Value::String("TradeAttrImpulse:snap".to_owned())),
+                        (
+                            "snap_signal",
+                            Value::String("TradeAttrImpulse:snap".to_owned()),
+                        ),
                         (
                             "reset_signal",
                             Value::String("TradeAttrImpulse:reset".to_owned()),
@@ -586,9 +622,8 @@ mod tests {
             vec![monte_feed::FeedBookLevel::aggregate(101.0, 10.0)],
         );
         runtime.apply_feed_subscriptions(&mut feed);
-        runtime.on_multi_level_book_update(&monte_feed::FeedMultiLevelBookUpdate::snapshot(
-            &feed, 1,
-        ));
+        runtime
+            .on_multi_level_book_update(&monte_feed::FeedMultiLevelBookUpdate::snapshot(&feed, 1));
         runtime.on_before_end_of_packet();
         runtime.on_after_packet();
         assert!(runtime.is_valid(&acc));
@@ -612,9 +647,8 @@ mod tests {
         assert!(!runtime.is_valid(&acc));
 
         // Packet 4: re-seeding without reset_signal must stay invalid (no stale 5.0 resurrection).
-        runtime.on_multi_level_book_update(&monte_feed::FeedMultiLevelBookUpdate::snapshot(
-            &feed, 4,
-        ));
+        runtime
+            .on_multi_level_book_update(&monte_feed::FeedMultiLevelBookUpdate::snapshot(&feed, 4));
         runtime.on_before_end_of_packet();
         runtime.on_after_packet();
         assert!(!runtime.is_valid(&acc));
