@@ -1,14 +1,14 @@
 //! Per-packet book-truth oracle for the live-bot simulation.
 //!
 //! After every packet applied by `LiveRuntime`, every valid feed in the
-//! strategy's `MarketDataEngine` must match the market's true public book at
+//! strategy's `MarketDataEngine` must match the retained public book at
 //! that packet's source timestamp (including trade impact on leading-trade
 //! venues), with strictly ordered, positive, finite, uncrossed levels.
 
 use super::market::{Book, MarketEvent, MarketEventKind};
 use monte_core::{InstrumentId, Side};
 use monte_engine::{MarketDataEngine, MarketDataPacket};
-use monte_feed::{FeedBookLevel, SourceExchange};
+use monte_feed::{DEFAULT_MAX_BOOK_DEPTH_BPS, FeedBookLevel, SourceExchange};
 use std::collections::{BTreeMap, VecDeque};
 
 const PRICE_TOLERANCE: f64 = 1e-12;
@@ -33,9 +33,16 @@ impl BookTruthOracle {
         let mut truth: BTreeMap<InstrumentId, BTreeMap<(u64, bool), Book>> = BTreeMap::new();
         for event in market {
             let instrument = InstrumentId::from(AsRef::<str>::as_ref(&event.instrument));
+            let exchange = SourceExchange::from_instrument(&instrument);
             let timeline = truth.entry(instrument.clone()).or_default();
             let (is_trade, book) = match &event.kind {
-                MarketEventKind::Book(book) => (false, book.clone()),
+                MarketEventKind::Book(book) => {
+                    let mut expected = book.clone();
+                    if exchange.caps_book_depth() {
+                        trim_snapshot(&mut expected);
+                    }
+                    (false, expected)
+                }
                 MarketEventKind::Trade {
                     side,
                     price,
@@ -45,7 +52,7 @@ impl BookTruthOracle {
                         bids: Vec::new(),
                         asks: Vec::new(),
                     });
-                    if SourceExchange::from_instrument(&instrument).trades_lead_the_book() {
+                    if exchange.trades_lead_the_book() {
                         apply_trade_impact(&mut book, *side, *price, *quantity);
                     }
                     (true, book)
@@ -131,6 +138,28 @@ impl BookTruthOracle {
                     ));
                 }
             }
+        }
+    }
+}
+
+/// Simulation feeds use the default depth policy. Derive the retained levels
+/// from the market snapshot before trades, so a trade cannot bring back a
+/// level that the feed already discarded.
+fn trim_snapshot(book: &mut Book) {
+    // A capped feed keeps at least the nearest 20 levels on each side.
+    const MIN_RETAINED_LEVELS: usize = 20;
+    let (Some(&(bid, _)), Some(&(ask, _))) = (book.bids.first(), book.asks.first()) else {
+        return;
+    };
+    let midpoint = (bid + ask) / 2.0;
+    if bid > ask || !midpoint.is_finite() || midpoint <= 0.0 {
+        return;
+    }
+    for side in [&mut book.bids, &mut book.asks] {
+        if let Some(first_outside) = side.iter().position(|&(price, _)| {
+            (price - midpoint).abs() / midpoint * 10_000.0 > DEFAULT_MAX_BOOK_DEPTH_BPS
+        }) {
+            side.truncate(first_outside.max(MIN_RETAINED_LEVELS));
         }
     }
 }

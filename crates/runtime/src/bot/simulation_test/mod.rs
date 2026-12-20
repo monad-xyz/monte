@@ -15,7 +15,7 @@
 //! - the strategy's position is the account's, less fills still on their
 //!   way to it;
 //! - after the last process shuts down, nothing rests at the venue;
-//! - after every packet, every valid feed matches the market's true public book.
+//! - after every packet, every valid feed matches the market book at the feed's retained depth.
 //!
 //! It runs only when asked, so `cargo test` and CI skip it. Set exactly one
 //! of `SEED`, `SEEDS` or `PLAN`.
