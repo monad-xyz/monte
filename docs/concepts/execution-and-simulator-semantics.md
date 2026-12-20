@@ -254,9 +254,16 @@ The other venues are refused:
 - **CDC, KuCoin, Upbit, PENDLE, SLIPSTREAM, and Databento:** market-data-only (no simulator queue
   model).
 
-Replay holds the whole run's packets for a simulator on venue time, as it
-does for a negative `fill_delta_vs_md_ms`. It loads them only through the
-run's end, by receive time, so the simulator misses whatever the venue did
+When every simulator uses venue time, replay keeps the whole run's updates
+only for simulated instruments in the requested feed list. It reads those
+feeds twice, first for matching and then alongside the reference feeds for
+the strategy. Both passes use the same 60-second receive-time windows from
+`init_ns`, preserving file order within each window. A mix of venue and
+receive clocks or a receive-time simulator with negative
+`fill_delta_vs_md_ms` still buffers all feeds.
+
+Venue-time replay reads through the run's end by receive time, so the
+simulator misses whatever the venue did
 in the run's last moments that reached the recorder after the end: the
 feed's delay in the table above, 0.1–0.3 s at the median and more in a
 burst. A fill or reject in that window is not simulated.

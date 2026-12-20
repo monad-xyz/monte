@@ -152,13 +152,7 @@ fn run_single_simulation(
     } else if timelines.only_venue_time() {
         #[cfg(feature = "profiling")]
         let replay_load_start = profile_start(profile.enabled());
-        let venue_instruments: Vec<InstrumentId> =
-            timelines.venue_time_instruments.iter().cloned().collect();
-        let venue_replay =
-            replay_for_instruments(spec, &venue_instruments, init_ns, replay_end_ns(spec, &timelines))?;
-        let venue_packets = venue_replay.load_packets()?;
-        let mut cursor = timelines.venue_time_cursor(&venue_packets);
-        drop(venue_packets);
+        let mut cursor = timelines.streaming_venue_cursor(spec, init_ns)?;
         let mut packet_stream =
             replay.load_continuous_packet_stream(CONTINUOUS_REPLAY_WINDOW_NS)?;
         #[cfg(feature = "profiling")]
@@ -368,13 +362,7 @@ fn run_multi_simulation(
     } else if timelines.only_venue_time() {
         #[cfg(feature = "profiling")]
         let replay_load_start = profile_start(profile.enabled());
-        let venue_instruments: Vec<InstrumentId> =
-            timelines.venue_time_instruments.iter().cloned().collect();
-        let venue_replay =
-            replay_for_instruments(spec, &venue_instruments, init_ns, replay_end_ns(spec, &timelines))?;
-        let venue_packets = venue_replay.load_packets()?;
-        let mut cursor = timelines.venue_time_cursor(&venue_packets);
-        drop(venue_packets);
+        let mut cursor = timelines.streaming_venue_cursor(spec, init_ns)?;
         let mut packet_stream =
             replay.load_continuous_packet_stream(CONTINUOUS_REPLAY_WINDOW_NS)?;
         #[cfg(feature = "profiling")]
@@ -821,11 +809,33 @@ impl SimulatorTimelines {
         SimulatorLookaheadCursor::new(self.timelines.clone(), venue_time)
     }
 
-    fn venue_time_cursor(&self, venue_packets: &[MarketDataPacket]) -> SimulatorLookaheadCursor {
-        let venue_time = venue_time_packets(venue_packets, |instrument| {
-            self.venue_time_instruments.contains(instrument)
-        });
-        SimulatorLookaheadCursor::new(self.timelines.clone(), venue_time)
+    fn venue_feeds(&self, instruments: &[InstrumentId]) -> Vec<InstrumentId> {
+        // Replay breaks timestamp ties in configured feed order.
+        instruments
+            .iter()
+            .filter(|instrument| self.venue_time_instruments.contains(*instrument))
+            .cloned()
+            .collect()
+    }
+
+    fn streaming_venue_cursor(
+        &self,
+        spec: &SimulationSpec,
+        init_ns: Timestamp,
+    ) -> Result<SimulatorLookaheadCursor> {
+        let instruments = self.venue_feeds(&spec.instruments);
+        if instruments.is_empty() {
+            return Ok(self.cursor(&[]));
+        }
+        // A feed keeps file order within each window, so receive timestamps
+        // that step backwards across a boundary must see the same windows as
+        // public replay. Stamp the entire stream together for first-venue-time
+        // backfill and the per-instrument timestamp floor across windows.
+        let replay = replay_for_instruments(spec, &instruments, init_ns, spec.end_ns)?;
+        let mut stream = replay.load_continuous_packet_stream(CONTINUOUS_REPLAY_WINDOW_NS)?;
+        let packets: Vec<_> = stream.by_ref().collect();
+        stream.take_error()?;
+        Ok(self.cursor(&packets))
     }
 }
 
@@ -1079,6 +1089,26 @@ mod tests {
             output: OutputSpec::default(),
             starting_positions: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn venue_preload_keeps_only_requested_feeds_in_replay_order() {
+        let bybit = InstrumentId::from("BYBIT.BTCUSDTP");
+        let binance = InstrumentId::from("BINANCE.BTCUSDTP");
+        let reference = InstrumentId::from("COINBASE.BTCUSD");
+        let timelines = SimulatorTimelines {
+            timelines: vec![SimulatorTimeline::Venue],
+            venue_time_instruments: BTreeSet::from([
+                binance.clone(),
+                bybit.clone(),
+                InstrumentId::from("OKX.BTCUSDTP"),
+            ]),
+        };
+        assert!(timelines.venue_feeds(std::slice::from_ref(&reference)).is_empty());
+        assert_eq!(
+            timelines.venue_feeds(&[bybit.clone(), reference, binance.clone()]),
+            [bybit, binance]
+        );
     }
 
     #[test]

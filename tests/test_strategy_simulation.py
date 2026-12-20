@@ -2166,6 +2166,47 @@ class StrategySimulationTests(unittest.TestCase):
         self.assertAlmostEqual(stats["pass_volume"], 0.016)
         self.assertEqual(stats["num_submit_rejects"], 9)
 
+    def test_venue_time_preload_matches_public_windows(self) -> None:
+        from tests.fixtures.market_data.external.generate_synthetic import (
+            _book_snapshot, _canonical_row, _write_avro_ocf,
+        )
+
+        if not shutil.which("cargo"):
+            self.skipTest("cargo is required to run the Rust simulation backend")
+        fixture = self.FIXTURES / "simulations/bybit_btcusdtp_venue_time_2026-10-26_023020_023120"
+        config = json.loads((fixture / "simulation.json").read_text())
+        strategy = json.loads((fixture / "strategy.json").read_text())
+        instrument = "BYBIT.BTCUSDTP"
+        strategy["feed_settings"] = {instrument: {"archive_source": "external"}}
+        init = config["init_ns"]
+        boundary = init + 60_000_000_000
+        end = boundary + 500_000_000
+        # File order straddles the window boundary backwards. The public
+        # replay warms up on 79000 and begins quoting at 80000. A simulator
+        # left on 79000 would reject the first post-only bid.
+        rows = [
+            _canonical_row(
+                timestamp, "BYBIT", instrument, "default", seq,
+                [_book_snapshot([(mid - 1, 1)], [(mid + 1, 1)])],
+            )
+            for seq, (timestamp, mid) in enumerate([
+                (boundary + 1_000_000, 80000), (boundary - 1_000_000, 79000),
+            ])
+        ]
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            day = root / "external/bybit/btcusdtp/default/2026/10/26"
+            _write_avro_ocf(day / f"{init}_{end}.avro", {}, rows)
+            (root / "strategy.json").write_text(json.dumps(strategy))
+            config.update(market_data_root=tmp, start_ns=boundary, end_ns=end, output={})
+            path = root / "simulation.json"
+            path.write_text(json.dumps(config))
+            result = run_strategy_simulation_binary(path, self.REPO_ROOT)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            stats = json.loads(result.stdout)["instr_stats"][instrument]
+            self.assertGreaterEqual(stats["num_submit_successes"], 2)
+            self.assertEqual(stats["num_submit_rejects"], 0)
+
     def test_bybit_btcusdtp_venue_time_simulation_matches_fixtures(self) -> None:
         """The BYBIT.BTCUSDTP Quoter on venue time: the simulator matches on
         Bybit's matching engine time, requests reach it 45 ms after they are
