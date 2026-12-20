@@ -246,6 +246,9 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
         // trade on the `executions` channel reports its fee in quote currency
         // (every order sets `fee_preference` to `quote`). No cancel-all:
         // Kraken's `cancel_all` spans the entire account rather than one pair.
+        // Unified WS v2 derivatives add_order and cancel_order use cl_ord_id
+        // (UUIDv4). GTC limits can cross. Executions include signed USD fees.
+        // The adapter issues neither edits nor account-wide cancels.
         "KRAKEN" => VenueCapabilities {
             modify: ModifySupport::Unsupported,
             ..NO_ADAPTER

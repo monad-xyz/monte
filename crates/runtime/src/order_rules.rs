@@ -419,6 +419,7 @@ mod tests {
     #[test]
     fn kraken_rules_use_qty_precision_ordermin_and_costmin() {
         let definition = monte_venues::kraken::MarketDefinition {
+            maker_protection_millis: None,
             schema_version: 2,
             instrument: "KRAKEN.BTCUSD".to_owned(),
             pair: "BTC/USD".to_owned(),

@@ -60,6 +60,14 @@ struct LiveSimInstrumentSpec {
     fill_delta_vs_md_ms: Option<i64>,
     #[serde(default)]
     level_cancel_ahead_exponent: Option<f64>,
+    kraken_futures: Option<LiveFuturesRules>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiveFuturesRules {
+    tick_size: f64,
+    maker_protection_millis: u64,
 }
 
 /// A [`LiveVenue`] backed by [`MultiInstrumentOrderBookExchangeSimulator`].
@@ -296,11 +304,35 @@ pub(super) fn live_sim_runtime(
             .and_then(|s| s.level_cancel_ahead_exponent)
             .unwrap_or(DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT);
 
-        let sim_cfg = OrderBookExchangeSimulatorConfig::new(submit_ms, cancel_ms)
+        let mut sim_cfg = OrderBookExchangeSimulatorConfig::new(submit_ms, cancel_ms)
             .with_modify_latency_to_md_ms(modify_ms)
             .with_fill_delta_vs_md_ms(fill_delta_ms)
             .with_fees(fees[instrument])
             .with_level_cancel_ahead_exponent(cancel_ahead_exponent);
+        let rules = spec.and_then(|s| s.kraken_futures.as_ref());
+        if monte_engine::SourceExchange::from_instrument(instrument)
+            == monte_engine::SourceExchange::KrakenFutures
+        {
+            let rules = rules.ok_or_else(|| CliError::Usage(format!("{instrument}: set kraken_futures.tick_size and maker_protection_millis in --sim-config")))?;
+            if !rules.tick_size.is_finite() || rules.tick_size <= 0. {
+                return Err(CliError::Usage(format!(
+                    "{instrument}: invalid Kraken Futures tick"
+                )));
+            }
+            sim_cfg.kraken_futures = Some(monte_simulator::KrakenFuturesRules {
+                tick_size: rules.tick_size,
+                price_precision: rules
+                    .tick_size
+                    .to_string()
+                    .split_once('.')
+                    .map_or(0, |(_, d)| d.len() as u32),
+                maker_protection_millis: rules.maker_protection_millis,
+            });
+        } else if rules.is_some() {
+            return Err(CliError::Usage(format!(
+                "{instrument}: unexpected kraken_futures rules"
+            )));
+        }
         max_order_latency_ms = max_order_latency_ms
             .max(submit_ms)
             .max(cancel_ms)

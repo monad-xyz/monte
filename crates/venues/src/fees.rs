@@ -72,6 +72,8 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // Coinbase Advanced's US entry tier from 2026-09-16, as reported;
         // Coinbase's own page could not be read.
         coinbase::VENUE => bps(50.0, 90.0),
+        // Kraken Futures base tier, support.kraken.com/articles/360048917612-fee-schedule, 2026-12-20.
+        kraken::VENUE if perp => bps(2.0, 5.0),
         // Kraken Pro tier 1, from 2026-07-09
         // (blog.kraken.com/product/pro/new-kraken-pro-fee-tiers).
         kraken::VENUE => bps(40.0, 80.0),
@@ -204,6 +206,7 @@ mod tests {
             ("OKX.BTCUSDT", (8.0, 10.0)),
             ("OKX.BTCUSDTP", (2.0, 5.0)),
             ("COINBASE.BTCUSD", (50.0, 90.0)),
+            ("KRAKEN.BTCUSDP", (2.0, 5.0)),
             ("KRAKEN.BTCUSD", (40.0, 80.0)),
             ("HYPERLIQUID.BTCUSDCP", (1.5, 4.5)),
             ("HYPERLIQUID.HYPEUSDC", (4.0, 7.0)),

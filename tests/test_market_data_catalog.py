@@ -360,6 +360,7 @@ class MarketDataCatalogTests(unittest.TestCase):
             (("kucoin", "spot", "events", "BTC-USDT"), "KUCOIN.BTCUSDT", "events"),
             (("kucoin", "perp", "events", "XBTUSDTM"), "KUCOIN.BTCUSDTP", "events"),
             (("kraken", "events", "DOGE-USD"), "KRAKEN.DOGEUSD", "events"),
+            (("kraken", "events", "PF_XBTUSD"), "KRAKEN.BTCUSDP", "events"),
             (
                 ("polymarket", "events", "6356300951"),
                 "POLYMARKET.FED-JAN-2027_YES_01234567",
@@ -621,6 +622,7 @@ class MarketDataCatalogTests(unittest.TestCase):
             "kuru2/snapshot/0xc9de998e272d59a19cea3783c8dd44f87a86405d": "KURU2.MONUSDC",
             "hyperliquid/events/MON": "HYPERLIQUID.MONUSDCP",
             "kraken/events/BTC-USD": "KRAKEN.BTCUSD",
+            "kraken/events/PF_XBTUSD": "KRAKEN.BTCUSDP",
             "okx/swap/events/MON-USDT-SWAP": "OKX.MONUSDTP",
             "lighter/perp/events/BTC": "LIGHTER.BTCUSDCP",
             "binance/usdm/events/XAUTUSDT": "BINANCE.XAUTUSDTP",

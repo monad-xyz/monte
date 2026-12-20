@@ -770,3 +770,105 @@ fn out_of_order_guard_preserves_unseed_markers_and_deltas_and_checks_seeded_stat
         }
     ));
 }
+
+#[test]
+fn kraken_futures_restart_requires_a_book_even_at_sequence_zero() {
+    let name = "KRAKEN.BTCUSDP";
+    let id = InstrumentId::from(name);
+    for (seq, snap) in [(0, false), (1, false), (0, true)] {
+        let mut data = MarketDataEngine::from_signal_configs(
+            &[],
+            [id.clone()],
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+        let mut health = LiveFeedHealth::new(
+            FeedAgePolicy::default(),
+            &BTreeMap::new(),
+            DEFAULT_FEED_GAP_HOLD_NS,
+        );
+        let base = 1_790_000_000 * SECOND;
+        for restart in [false, true] {
+            let t = if restart { base + 32 * SECOND } else { base };
+            if restart {
+                health.hold_silent_feeds(&mut data, t);
+                assert!(data.feed_is_stale(&id));
+                assert!(!data.feed_is_valid(&id));
+            }
+            let packet = if !restart {
+                snapshot_packet(name, t, 46000., 46001.)
+            } else if snap {
+                snapshot_packet(name, t, 46500., 46501.)
+            } else {
+                MarketDataPacket::trade_update(
+                    id.clone(),
+                    monte_feed::TradeUpdate::new(t, monte_core::Side::Buy, 46500., 0.2),
+                )
+            };
+            let env = ParsedEnvelope {
+                meta: make_meta(
+                    name,
+                    t,
+                    if restart { seq } else { 0 },
+                    if restart { "new" } else { "old" },
+                ),
+                packet: Some(packet),
+            };
+            health.observe_envelope(&mut data, &env, t);
+            let PreparePacketOutcome::Processed {
+                packet: Some(pkt), ..
+            } = health.prepare_packet(&mut data, env.packet.unwrap(), Some(&env.meta), t)
+            else {
+                panic!()
+            };
+            data.on_packet(pkt);
+            if restart {
+                assert_eq!(data.feed_is_valid(&id), snap);
+            }
+        }
+    }
+}
+
+#[test]
+fn kraken_futures_restart_gap_outlives_the_timer_until_a_snapshot() {
+    let name = "KRAKEN.BTCUSDP";
+    let id = InstrumentId::from(name);
+    let mut md =
+        MarketDataEngine::from_signal_configs(&[], [id.clone()], &SignalRegistry::with_builtins())
+            .unwrap();
+    let mut health = LiveFeedHealth::new(FeedAgePolicy::default(), &BTreeMap::new(), SECOND);
+    let base = 1_790_000_000 * SECOND;
+    deliver_envelope(
+        &mut health,
+        &mut md,
+        make_meta(name, base, 0, "old"),
+        Some(snapshot_packet(name, base, 10., 11.)),
+        base,
+    );
+    for seq in 1..=2 {
+        let ts = base + seq;
+        let delta = MarketDataPacket::single(MarketDataUpdate::book_update(
+            id.clone(),
+            monte_feed::BookUpdate::new(ts, monte_core::Side::Buy, 10., 5., 7.),
+        ));
+        deliver_envelope(
+            &mut health,
+            &mut md,
+            make_meta(name, ts, seq, "new"),
+            Some(delta),
+            ts,
+        );
+    }
+    let ts = base + 2 * SECOND;
+    assert!(health.release_expired_holds(&mut md, ts).is_empty());
+    assert!(md.feed_is_gapped(&id));
+    deliver_envelope(
+        &mut health,
+        &mut md,
+        make_meta(name, ts, 3, "new"),
+        Some(snapshot_packet(name, ts, 12., 13.)),
+        ts,
+    );
+    health.release_expired_holds(&mut md, ts);
+    assert!(md.feed_is_valid(&id));
+}

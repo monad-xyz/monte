@@ -397,3 +397,11 @@ and `trade.venue_timestamp_ns > book.venue_timestamp_ns` (which cleans stale
 double-subtracting book-first or `bbo`-first fills).
 
 
+
+### Kraken Futures
+
+On 2026-12-20, a 150 s Unified WebSocket capture of PF_XBTUSD matched 503 trades
+to opposite-side reductions of the same quantity at the same price within 5 ms
+of venue time. The trade preceded the reduction in 313 cases and followed in
+190. Of all pairs, 461 shared a receive millisecond. Leave speculative cleaning
+disabled because book-first deliveries would count the reduction twice.

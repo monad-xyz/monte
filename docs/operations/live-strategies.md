@@ -416,9 +416,9 @@ balances, and you must pre-fund base tokens to be able to sell — so
 flat (zero-position) baseline, and any balance above or below it is your long
 or short position:
 
-- **Perps** (Aftermath Perps, HelloTrade, Hyperliquid perps, Lighter, ATLAS, Based perps, Extended perps, OKX perps,
+- **Perps** (Aftermath Perps, HelloTrade, Hyperliquid perps, Kraken perps, Lighter, ATLAS, Based perps, Extended perps, OKX perps,
   Binance perps, Bitget, Bybit linear, Travix): account position in the instrument.
-- **Spot & outcomes** (KURU2, Crystal, Kraken, Extended spot, OKX spot, Binance spot, Based spot, Bybit
+- **Spot & outcomes** (KURU2, Crystal, Kraken spot, Extended spot, OKX spot, Binance spot, Based spot, Bybit
   spot, Coinbase, Polymarket, Hyperliquid HIP-4 outcomes): account base balance minus `target_base_quantity` in `runtime.json`
   (the base balance held when flat):
   - Fills move base balance by exact fill size, so restarts preserve inventory;
@@ -433,7 +433,7 @@ or short position:
   position.
 
 The read uses the same venue queries as wallet balances (HelloTrade
-`account_summary`, Hyperliquid `clearinghouseState` / `spotClearinghouseState`, Kraken `Balance`, Lighter
+`account_summary`, Hyperliquid `clearinghouseState` / `spotClearinghouseState`, Kraken `Balance`, Kraken Futures `positions`, Lighter
 `account`, ATLAS `getBalances` and `getPositions`, Extended `balance` / `positions` / `spot/balances`, OKX `balance` /
 `positions`, Binance and Based `/api/v3/account` or `/fapi/v2/account`, Bitget
 `account/assets` and `position/current-position`, Bybit

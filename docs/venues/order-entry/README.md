@@ -21,6 +21,7 @@ How each venue's order entry behaves: how orders reach the venue, what it accept
 | [Hyperliquid](hyperliquid.md) | Hyperliquid | Perpetual, prediction market (HIP-4) | Signed L1 actions over WS | `batchModify` (pipelined) | No | `scheduleCancel` (30 s) | [Yes](../market-data/hyperliquid.md) |
 | [Kalshi](kalshi.md) | Off-chain | Binary event, perpetual | REST V2/Margin + User WS (Ed25519/RSA-PSS) | Yes (`amend`) | No | None (`cancel_order_on_pause`) | [Yes](../market-data/kalshi.md) |
 | [Kraken](kraken.md) | CEX | Spot | Auth WS v2 + REST v0 | No | No (account-wide only) | None | [Yes](../market-data/kraken.md) |
+| [Kraken Futures](kraken-futures.md) | CEX | Perps | Unified WS v2 | No | No | None | [Yes](../market-data/kraken-futures.md) |
 | [Lighter](lighter.md) | Lighter | Perpetual | Signed Schnorr tx over REST + WS | No | Yes (`CancelAllOrders`) | None | [Yes](../market-data/lighter.md) |
 | [OKX](okx.md) | CEX | Spot, perpetual | Private WS v5 | In-place `batch-amend-orders` | No | `cancel-all-after` (30 s) | [Yes](../market-data/okx.md) |
 | [Polymarket](polymarket.md) | Polygon | Prediction market | EIP-712 REST + User WS | No | Yes (`cancel-market-orders`) | Optional (`/v1/heartbeats`, 5 s) | [Yes](../market-data/polymarket.md) |
@@ -59,6 +60,7 @@ New to trading terms? See the [Trading & Market-Making Primer](../../trading-pri
 | [Hyperliquid](hyperliquid.md) | `hyperliquid-oe`, signed L1 WS | API wallet key for `account_address` (no gas); perp balance (perps) / spot USDC + outcome shares (HIP-4) | No | `batchModify` by cloid (same cloid, pipelined); crossing cancels old | None |
 | [Kalshi](kalshi.md) | `kalshi-oe`, REST V2/Margin + User WS | Ed25519 or RSA-PSS key (`KALSHI_API_KEY_ID`/`KALSHI_PRIVATE_KEY_PEM`, no gas); USD cash | No | `amend` (non-pipelined, replaces `order_id`) | None (`cancel_order_on_pause`) |
 | [Kraken](kraken.md) | `kraken-oe`, Auth WS v2 + REST v0 | `KRAKEN_API_KEY` + base64 secret (no gas); spot balances | No | None (rejected at startup) | None |
+| [Kraken Futures](kraken-futures.md) | `kraken-futures-oe`, Unified WS v2 | `KRAKEN_API_KEY` + base64 secret | No | None | None |
 | [Lighter](lighter.md) | `lighter-oe`, REST (1 batch in flight) + WS | API key private key (no gas); USDC collateral | No | None (rejected at startup) | None |
 | [OKX](okx.md) | `okx-oe`, Private WS v5 | `OKX_API_KEY`, `OKX_API_SECRET`, `OKX_API_PASSPHRASE` (no gas); trading account | No | In-place `batch-amend-orders` (`cxlOnFail: false`); refused keeps parent | None |
 | [Polymarket](polymarket.md) | `polymarket-oe`, EIP-712 REST + User WS | EVM key (`STRATEGY_PRIVATE_KEY`) + `POLYMARKET_API_KEY`/`SECRET`/`PASSPHRASE` (no gas); outcome shares + USDC/pUSD | No | None (rejected at startup) | None |
@@ -84,6 +86,7 @@ New to trading terms? See the [Trading & Market-Making Primer](../../trading-pri
 | [Hyperliquid](hyperliquid.md) | `userFills` | Account (perp) / `+<enc>` share balance − `target_base_quantity` (HIP-4) | Cancelled | Cancel per order (1 batch) · 10 s | Socket cancels + REST open-orders sweep (`scheduleCancel` fallback) |
 | [Kalshi](kalshi.md) | User WS `fill` + `GET .../fills` | Account (events minus `target_base_quantity`) | Cancelled (other ticker stops startup) | Per-order REST `DELETE` · 10 s | Per-order REST `DELETE` |
 | [Kraken](kraken.md) | `executions` channel (`trade`) | Config (`target_base_quantity`) | Cancelled | Cancel per order by `cl_ord_id` · 10 s | Socket `cancel_order` + REST `OpenOrders` sweep |
+| [Kraken Futures](kraken-futures.md) | `executions` trade | `positions` snapshot | Cancelled | Client UUID · 10 s | Fresh WS sweep |
 | [Lighter](lighter.md) | `account_all_trades` | Account | Cancelled | One `CancelAllOrders` · 10 s | Worker sends `CancelAllOrders` |
 | [OKX](okx.md) | `orders` channel | Account (perp) / balance − `target_base_quantity` (spot) | Cancelled (other inst stops startup) | Batched by `clOrdId` (chunks of 20) · 10 s | Socket `batch-cancel-orders` + REST sweep (`cancel-all-after` fallback) |
 | [Polymarket](polymarket.md) | User WS `trade` (`MATCHED`, deduped) + `/data/trades` | `CONDITIONAL` share balance − `target_base_quantity` | Cancelled (other asset stops startup) | One `DELETE /cancel-market-orders` · 10 s | REST `DELETE /cancel-market-orders` for `(condition_id, token_id)` |

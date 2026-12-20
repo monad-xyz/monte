@@ -27,7 +27,8 @@ struct MetadataFile {
 /// alike. Binance spot and USD-M, and Bybit spot and linear, state quantities
 /// in the base asset; their resolvers refuse every other kind of market
 /// (Binance COIN-M and delivery contracts, Bybit inverse and dated futures),
-/// whose sizes are contracts. Coinbase and Kraken record only spot products
+/// whose sizes are contracts. Kraken Futures accepts unit-size linear contracts.
+/// Coinbase and Kraken Spot record only spot products
 /// (Kraken's resolver refuses a pair whose `lot` is not `unit`), Lighter's
 /// resolver refuses a market whose size `multiplier` is not 1, and so does
 /// ATLAS's, HelloTrade's

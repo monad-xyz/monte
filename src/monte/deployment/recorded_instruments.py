@@ -48,6 +48,7 @@ NATIVE_ID_RECORDERS: dict[str, dict[str, type]] = {
     "okx_recorder": {"inst_id": str},
     "cdc_recorder": {"instrument_name": str},
     "coinbase_recorder": {"product_id": str},
+    "kraken_futures_recorder": {"pair": str},
     "kraken_recorder": {"pair": str},
     "polymarket_recorder": {"token_id": str},
     "kalshi_recorder": {"category": str, "ticker": str},

@@ -1635,7 +1635,7 @@ fn filled_quantities(events: &[OrderEvent]) -> Vec<(String, f64)> {
 fn ahead(simulator: &OrderBookExchangeSimulator, local_order_id: &str) -> Option<f64> {
     simulator
         .live_order(&InternalOrderId::from(local_order_id))
-        .and_then(|order| order.level_queue)
+        .and_then(|order| order.level_queue.as_ref())
         .and_then(crate::simulator::LevelQueuePosition::ahead)
 }
 
@@ -2096,6 +2096,385 @@ fn a_shown_trade_from_before_an_order_joined_does_not_move_it() {
     let ahead_after_cancel = ahead(&simulator, "bid").unwrap();
     level_trade(&mut simulator, 200 * MS, Side::Sell, 100.0, 1.0);
     assert!((ahead(&simulator, "bid").unwrap() - (ahead_after_cancel - 1.0)).abs() < 1e-9);
+}
+
+fn kraken_bid_level(
+    s: &mut OrderBookExchangeSimulator,
+    received: Timestamp,
+    at: Timestamp,
+    qty: f64,
+) {
+    let mut m = MarketDataUpdate::multi_level_book_update(
+        s.instrument().clone(),
+        MultiLevelBookUpdate::new(
+            received * MS,
+            vec![BookUpdate::new(received * MS, Side::Buy, 100., 0., qty)],
+        ),
+    );
+    m.header.venue_timestamp_ns = Some(at * MS);
+    s.on_market_data_update(&m);
+}
+
+fn kraken_sell(s: &mut OrderBookExchangeSimulator, received: Timestamp, at: Timestamp, qty: f64) {
+    let mut t = MarketDataUpdate::trade_update(
+        s.instrument().clone(),
+        TradeUpdate::new(received * MS, Side::Sell, 100., qty),
+    );
+    t.header.venue_timestamp_ns = Some(at * MS);
+    s.on_market_data_update(&t);
+}
+
+fn kraken_bid_with_five_ahead() -> OrderBookExchangeSimulator {
+    let mut s = level_simulator("KRAKEN.BTCUSDP");
+    level_changes(
+        &mut s,
+        MS,
+        &[
+            (Side::Buy, 99., 1.),
+            (Side::Buy, 100., 5.),
+            (Side::Sell, 105., 3.),
+        ],
+    );
+    s.submit_order(2 * MS, GenericOrder::new("bid", Side::Buy, 100., 3.))
+        .unwrap();
+    kraken_bid_level(&mut s, 3, 3, 8.);
+    assert_eq!(ahead(&s, "bid"), Some(5.));
+    s.poll_events();
+    s
+}
+
+#[test]
+fn kraken_futures_later_cancel_cannot_expose_a_bid_to_an_earlier_sell() {
+    let mut s = kraken_bid_with_five_ahead();
+    kraken_bid_level(&mut s, 4, 4, 5.);
+    kraken_bid_level(&mut s, 5, 5, 0.);
+    kraken_sell(&mut s, 26, 4, 3.);
+    assert_eq!(filled_quantities(&s.poll_events()), vec![]);
+    kraken_sell(&mut s, 27, 5, 5.);
+    assert_eq!(
+        filled_quantities(&s.poll_events()),
+        vec![("bid".into(), 3.)]
+    );
+}
+
+#[test]
+fn kraken_futures_delayed_prints_consume_queue_depth_in_order() {
+    let mut s = kraken_bid_with_five_ahead();
+    kraken_bid_level(&mut s, 4, 4, 5.);
+    kraken_bid_level(&mut s, 4, 4, 0.);
+    kraken_sell(&mut s, 26, 4, 3.);
+    assert_eq!(filled_quantities(&s.poll_events()), vec![]);
+    kraken_sell(&mut s, 26, 4, 5.);
+    assert_eq!(
+        filled_quantities(&s.poll_events()),
+        vec![("bid".into(), 3.)]
+    );
+}
+
+#[test]
+fn kraken_futures_equal_timestamp_join_after_reduction_cannot_fill() {
+    let mut s = level_simulator("KRAKEN.BTCUSDP");
+    level_changes(
+        &mut s,
+        MS,
+        &[
+            (Side::Buy, 99., 1.),
+            (Side::Buy, 100., 5.),
+            (Side::Sell, 105., 3.),
+        ],
+    );
+    kraken_bid_level(&mut s, 4, 4, 2.);
+    s.submit_order(4 * MS, GenericOrder::new("late", Side::Buy, 101., 3.))
+        .unwrap();
+    kraken_sell(&mut s, 26, 4, 3.);
+    assert_eq!(filled_quantities(&s.poll_events()), vec![]);
+}
+
+#[test]
+fn kraken_futures_delayed_prints_respect_better_orders() {
+    let mut s = kraken_bid_with_five_ahead();
+    s.submit_order(3 * MS, GenericOrder::new("better", Side::Buy, 101., 3.))
+        .unwrap();
+    kraken_bid_level(&mut s, 4, 4, 5.);
+    kraken_bid_level(&mut s, 4, 4, 0.);
+    kraken_sell(&mut s, 26, 4, 3.);
+    kraken_sell(&mut s, 26, 4, 5.);
+    assert_eq!(
+        filled_quantities(&s.poll_events()),
+        vec![("better".into(), 3.), ("bid".into(), 3.)]
+    );
+}
+
+/// Two Kraken Futures buys arrived together 52.314412 ms after the
+/// matching ask reductions in the BTC recording on 2026-12-20. An ask
+/// joining in between should see those quantities leave only once.
+#[test]
+fn kraken_futures_late_print_does_not_trade_through_a_new_order() {
+    let mut sim = level_simulator("KRAKEN.BTCUSDP");
+    level_changes(
+        &mut sim,
+        MS,
+        &[(Side::Buy, 46662., 1.), (Side::Sell, 46666., 0.0883)],
+    );
+    level_changes(&mut sim, 2 * MS, &[(Side::Sell, 46666., 0.0878)]);
+    level_changes(&mut sim, 2 * MS, &[(Side::Sell, 46666., 0.051)]);
+    sim.submit_order(3 * MS, GenericOrder::new("late", Side::Sell, 46665., 0.001))
+        .unwrap();
+    sim.advance_to(3 * MS);
+    assert_eq!(ahead(&sim, "late"), Some(0.));
+    sim.poll_events();
+    for size in [0.0005, 0.0368] {
+        level_trade(&mut sim, 2 * MS + 52_314_412, Side::Buy, 46666., size);
+    }
+    assert_eq!(filled_quantities(&sim.poll_events()), vec![]);
+}
+
+#[test]
+fn kraken_futures_unrelated_reduction_does_not_leave_phantom_liquidity() {
+    let mut sim = level_simulator("KRAKEN.BTCUSDP");
+    level_changes(
+        &mut sim,
+        MS,
+        &[(Side::Buy, 46631., 0.7174), (Side::Sell, 46635., 1.)],
+    );
+    let mut reduction = MarketDataUpdate::multi_level_book_update(
+        sim.instrument().clone(),
+        MultiLevelBookUpdate::new(
+            2 * MS,
+            vec![BookUpdate::new(2 * MS, Side::Buy, 46631., 0.7174, 0.696)],
+        ),
+    );
+    reduction.header.venue_timestamp_ns = Some(1_797_734_857_206_493_301);
+    sim.on_market_data_update(&reduction);
+    for size in [0.0001, 0.6959] {
+        let mut trade = MarketDataUpdate::trade_update(
+            sim.instrument().clone(),
+            TradeUpdate::new(2 * MS + 20_635_896, Side::Sell, 46631., size),
+        );
+        trade.header.venue_timestamp_ns = Some(1_797_734_857_208_666_294);
+        sim.on_market_data_update(&trade);
+    }
+    sim.submit_order(24 * MS, GenericOrder::new("bid", Side::Buy, 46631., 0.001))
+        .unwrap();
+    sim.advance_to(24 * MS);
+    assert_eq!(ahead(&sim, "bid"), Some(0.));
+}
+
+#[test]
+fn kraken_futures_retains_overlapping_reductions_by_venue_time() {
+    let mut sim = level_simulator("KRAKEN.BTCUSDP");
+    level_changes(
+        &mut sim,
+        MS,
+        &[(Side::Buy, 100., 6.), (Side::Sell, 103., 1.)],
+    );
+    sim.submit_order(2 * MS, GenericOrder::new("early", Side::Buy, 101., 1.))
+        .unwrap();
+    for (at, before, after) in [(3, 6., 5.), (5, 5., 2.)] {
+        let mut reduction = MarketDataUpdate::multi_level_book_update(
+            sim.instrument().clone(),
+            MultiLevelBookUpdate::new(
+                at * MS,
+                vec![BookUpdate::new(at * MS, Side::Buy, 100., before, after)],
+            ),
+        );
+        reduction.header.venue_timestamp_ns = Some(at * MS);
+        sim.on_market_data_update(&reduction);
+        if at == 3 {
+            sim.submit_order(4 * MS, GenericOrder::new("late", Side::Buy, 102., 1.))
+                .unwrap();
+        }
+    }
+    for (at, qty, id) in [(3, 1., "early"), (5, 3., "late")] {
+        let mut trade = MarketDataUpdate::trade_update(
+            sim.instrument().clone(),
+            TradeUpdate::new((at + 20) * MS, Side::Sell, 100., qty),
+        );
+        trade.header.venue_timestamp_ns = Some(at * MS);
+        sim.on_market_data_update(&trade);
+        assert_eq!(
+            filled_quantities(&sim.poll_events()),
+            vec![(id.to_string(), 1.)]
+        );
+    }
+    sim.submit_order(26 * MS, GenericOrder::new("bid", Side::Buy, 100., 1.))
+        .unwrap();
+    sim.advance_to(26 * MS);
+    assert_eq!(ahead(&sim, "bid"), Some(2.));
+}
+
+#[test]
+fn kraken_futures_delayed_trades_preserve_the_queue_of_a_later_join() {
+    let mut simulator = level_simulator("KRAKEN.BTCUSDP");
+    let price = 46_666.0;
+    level_changes(
+        &mut simulator,
+        MS,
+        &[(Side::Buy, 46_665.0, 1.0), (Side::Sell, price, 0.0883)],
+    );
+    level_changes(&mut simulator, 2 * MS, &[(Side::Sell, price, 0.0878)]);
+    level_changes(&mut simulator, 2 * MS, &[(Side::Sell, price, 0.051)]);
+    simulator
+        .submit_order(3 * MS, GenericOrder::new("ask", Side::Sell, price, 0.001))
+        .unwrap();
+    simulator.advance_to(3 * MS);
+    for size in [0.0005, 0.0368] {
+        level_trade(&mut simulator, 2 * MS + 52_314_412, Side::Buy, price, size);
+    }
+    assert_eq!(ahead(&simulator, "ask"), Some(0.051));
+    // A later, unrelated trade still takes the front of the queue.
+    level_trade(&mut simulator, 100 * MS, Side::Buy, price, 0.01);
+    assert!((ahead(&simulator, "ask").unwrap() - 0.041).abs() < 1e-9);
+}
+
+#[test]
+fn kraken_futures_repeated_level() {
+    let mut s = kraken_bid_with_five_ahead();
+    let mut m = MarketDataUpdate::multi_level_book_update(
+        s.instrument().clone(),
+        MultiLevelBookUpdate::new(
+            4 * MS,
+            vec![
+                BookUpdate::new(4 * MS, Side::Buy, 100., 8., 0.),
+                BookUpdate::new(4 * MS, Side::Buy, 100., 0., 8.),
+            ],
+        ),
+    );
+    m.header.venue_timestamp_ns = Some(4 * MS);
+    s.on_market_data_update(&m);
+    kraken_sell(&mut s, 5, 4, 8.);
+    assert_eq!(
+        filled_quantities(&s.poll_events()),
+        vec![("bid".into(), 3.)]
+    );
+}
+
+#[test]
+fn kraken_futures_trade_first_stale_level() {
+    let mut s = kraken_bid_with_five_ahead();
+    kraken_sell(&mut s, 4, 4, 3.);
+    kraken_sell(&mut s, 4, 4, 5.);
+    kraken_bid_level(&mut s, 4, 4, 5.);
+    s.submit_order(5 * MS, GenericOrder::new("late", Side::Buy, 100., 1.))
+        .unwrap();
+    s.advance_to(5 * MS);
+    assert_eq!(ahead(&s, "late"), Some(0.));
+}
+
+#[test]
+fn kraken_futures_reseed() {
+    let mut s = kraken_bid_with_five_ahead();
+    s.on_book_snapshot(&BookSnapshot::new(
+        4 * MS,
+        s.instrument().clone(),
+        Vec::<FeedBookLevel>::new(),
+        Vec::<FeedBookLevel>::new(),
+    ));
+    s.on_book_snapshot(&BookSnapshot::new(
+        5 * MS,
+        s.instrument().clone(),
+        vec![FeedBookLevel::aggregate(100., 8.)],
+        vec![FeedBookLevel::aggregate(105., 3.)],
+    ));
+    kraken_sell(&mut s, 6, 6, 1.);
+    assert_eq!(filled_quantities(&s.poll_events()), vec![]);
+}
+
+#[test]
+fn kraken_futures_trade_first_ioc() {
+    let mut s = level_simulator("KRAKEN.BTCUSDP");
+    level_changes(
+        &mut s,
+        MS,
+        &[
+            (Side::Buy, 99., 1.),
+            (Side::Buy, 100., 8.),
+            (Side::Sell, 105., 3.),
+        ],
+    );
+    kraken_sell(&mut s, 4, 3, 3.);
+    kraken_sell(&mut s, 4, 3, 5.);
+    kraken_bid_level(&mut s, 4, 3, 5.);
+    s.submit(SubmitOrderRequest {
+        timestamp: 5 * MS,
+        internal_order_id: InternalOrderId::from("ioc"),
+        actor_id: ActorId::from("Aggressor:a"),
+        instrument: s.instrument().clone(),
+        side: Side::Sell,
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        price: 100.,
+        quantity: 5.,
+        post_only: false,
+        reference_price: None,
+    })
+    .unwrap();
+    kraken_bid_level(&mut s, 6, 3, 0.);
+    assert_eq!(filled_quantities(&s.poll_events()), vec![]);
+}
+#[test]
+fn kraken_futures_holds_aggression_and_matches_at_release() {
+    for cancel in [false, true] {
+        let mut config = OrderBookExchangeSimulatorConfig::new(0, 0);
+        config.kraken_futures = Some(KrakenFuturesRules {
+            tick_size: 1.,
+            price_precision: 0,
+            maker_protection_millis: 20,
+        });
+        let mut s = OrderBookExchangeSimulator::new("KRAKEN.MONUSDP", config);
+        level_changes(&mut s, MS, &[(Side::Buy, 99., 1.), (Side::Sell, 100., 2.)]);
+        s.submit_order(2 * MS, GenericOrder::new("cross", Side::Buy, 100., 2.))
+            .unwrap();
+        s.advance_to(2 * MS);
+        level_changes(
+            &mut s,
+            7 * MS,
+            &[(Side::Sell, 100., if cancel { 1. } else { 0. })],
+        );
+        if cancel {
+            s.cancel_order(8 * MS, GenericCancel::new("cross", None))
+                .unwrap();
+        }
+        s.advance_to(21 * MS);
+        assert!(s.poll_events().is_empty());
+        s.advance_to(22 * MS);
+        let events = s.poll_events();
+        if cancel {
+            assert_eq!(filled_quantities(&events), vec![("cross".into(), 1.)]);
+            assert!(matches!(
+                events.last(),
+                Some(OrderEvent::CancelAccepted { .. })
+            ));
+        } else {
+            assert!(filled_quantities(&events).is_empty());
+            assert!(s.live_order(&"cross".into()).is_some());
+        }
+    }
+}
+
+#[test]
+fn kraken_futures_quotes_compare_at_exchange_precision() {
+    let mut config = OrderBookExchangeSimulatorConfig::new(0, 0);
+    config.kraken_futures = Some(KrakenFuturesRules {
+        tick_size: 0.00001,
+        price_precision: 5,
+        maker_protection_millis: 20,
+    });
+    let mut s = OrderBookExchangeSimulator::new("KRAKEN.MONUSDP", config);
+    level_changes(
+        &mut s,
+        MS,
+        &[(Side::Buy, 0.00849, 81732.), (Side::Sell, 0.00850, 100.)],
+    );
+    s.submit_order(
+        2 * MS,
+        GenericOrder::new("bid", Side::Buy, 283. * 0.00003, 100.),
+    )
+    .unwrap();
+    s.advance_to(2 * MS);
+    assert_eq!(ahead(&s, "bid"), Some(81732.));
+    level_trade(&mut s, 3 * MS, Side::Sell, 0.00849, 100.);
+    assert!(filled_quantities(&s.poll_events()).is_empty());
 }
 
 /// Hyperliquid's images lead its trades the same way.
@@ -3243,4 +3622,84 @@ fn non_lighter_venue_does_not_fifo_clamp_faster_cancel_behind_slower_submit() {
         [OrderEvent::CancelAccepted { internal_order_id, timestamp, .. }]
             if *internal_order_id == slow_submit && *timestamp == 60 * MS
     ));
+}
+
+#[test]
+fn kraken_futures_print_survives_an_older_add_and_minute_image() {
+    for image in [false, true] {
+        let mut s = level_simulator("KRAKEN.BTCUSDP");
+        level_changes(&mut s, MS, &[(Side::Buy, 99., 1.), (Side::Sell, 105., 3.)]);
+        kraken_sell(&mut s, 4, 3, 8.);
+        kraken_bid_level(&mut s, 5, 1, 0.);
+        kraken_bid_level(&mut s, 6, 2, 8.);
+        if image {
+            s.on_book_snapshot(&BookSnapshot::new(
+                7 * MS,
+                s.instrument().clone(),
+                vec![FeedBookLevel::aggregate(100., 8.)],
+                vec![FeedBookLevel::aggregate(105., 3.)],
+            ));
+        }
+        s.submit_order(8 * MS, GenericOrder::new("sell", Side::Sell, 100., 1.))
+            .unwrap();
+        s.advance_to(9 * MS);
+        assert!(filled_quantities(&s.poll_events()).is_empty());
+    }
+}
+
+#[test]
+fn kraken_futures_delayed_through_trade_preserves_later_at_price_trade() {
+    let mut s = level_simulator("KRAKEN.BTCUSDP");
+    level_changes(&mut s, MS, &[(Side::Buy, 99., 2.), (Side::Sell, 105., 3.)]);
+    s.submit_order(2 * MS, GenericOrder::new("bid", Side::Buy, 100., 3.))
+        .unwrap();
+    let mut drop = MarketDataUpdate::multi_level_book_update(
+        s.instrument().clone(),
+        MultiLevelBookUpdate::new(
+            3 * MS,
+            vec![BookUpdate::new(3 * MS, Side::Buy, 99., 2., 1.)],
+        ),
+    );
+    drop.header.venue_timestamp_ns = Some(3 * MS);
+    s.on_market_data_update(&drop);
+    kraken_bid_level(&mut s, 4, 4, 2.);
+    kraken_bid_level(&mut s, 5, 5, 0.);
+    let mut through = MarketDataUpdate::trade_update(
+        s.instrument().clone(),
+        TradeUpdate::new(6 * MS, Side::Sell, 99., 1.),
+    );
+    through.header.venue_timestamp_ns = Some(3 * MS);
+    s.on_market_data_update(&through);
+    kraken_sell(&mut s, 7, 5, 2.);
+    assert_eq!(
+        filled_quantities(&s.poll_events()),
+        vec![("bid".into(), 1.), ("bid".into(), 2.)]
+    );
+}
+
+#[test]
+fn kraken_futures_release_cancels_own_maker_and_spent_depth_does_not_hold() {
+    let mut config = OrderBookExchangeSimulatorConfig::new(0, 0);
+    config.kraken_futures = Some(KrakenFuturesRules {
+        tick_size: 1.,
+        price_precision: 0,
+        maker_protection_millis: 20,
+    });
+    let mut s = OrderBookExchangeSimulator::new("KRAKEN.MONUSDP", config);
+    level_changes(&mut s, MS, &[(Side::Buy, 98., 1.), (Side::Sell, 100., 2.)]);
+    s.submit_order(2 * MS, GenericOrder::new("buy", Side::Buy, 100., 2.))
+        .unwrap();
+    s.advance_to(2 * MS);
+    s.submit_order(3 * MS, GenericOrder::new("maker", Side::Sell, 99., 1.))
+        .unwrap();
+    s.advance_to(22 * MS);
+    assert!(s.live_order(&"maker".into()).is_none());
+    assert_eq!(
+        filled_quantities(&s.poll_events()),
+        vec![("buy".into(), 2.)]
+    );
+    s.submit_order(23 * MS, GenericOrder::new("next", Side::Buy, 100., 1.))
+        .unwrap();
+    s.advance_to(23 * MS);
+    assert!(s.live_order(&"next".into()).is_some());
 }

@@ -275,6 +275,10 @@ pub(crate) fn balance_reader(
             info_url: crate::hyperliquid::hyperliquid_network(v).info_url(),
             coin: v.native_id.clone().ok_or("Missing Hyperliquid coin")?,
         },
+        VenueConfig::Kraken(v) if v.is_perp() => BalanceSource::KrakenFutures {
+            symbol: v.native_id.clone().ok_or("Missing perpetual symbol")?,
+            creds: crate::kraken::kraken_credentials(config)?,
+        },
         VenueConfig::Kraken(v) => {
             let pair = v.native_id.as_deref().ok_or("Missing Kraken pair")?;
             let (base, quote) = pair
@@ -532,6 +536,7 @@ fn balance_rpc_url(source: &BalanceSource) -> Result<Option<String>, String> {
         | BalanceSource::HelloTrade { .. }
         | BalanceSource::Hyperliquid { .. }
         | BalanceSource::Extended(_)
+        | BalanceSource::KrakenFutures { .. }
         | BalanceSource::Kraken { .. }
         | BalanceSource::Lighter { .. }
         | BalanceSource::Okx { .. }

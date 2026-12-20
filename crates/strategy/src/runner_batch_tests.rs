@@ -953,3 +953,63 @@ fn pruned_fills_preserve_other_fills_in_the_same_poll_without_sending_orders() {
     assert!(error.to_string().contains("late-a"));
     assert!(error.to_string().contains("late-b"));
 }
+
+#[test]
+fn shutdown_accounts_for_a_fill_after_failure_without_running_actors() {
+    let mut engine = engine();
+    let requests = engine
+        .order_manager
+        .apply_intents(
+            [monte_actors::OrderIntent::SubmitLimit {
+                actor_id: "Quoter:runner".into(),
+                instrument: "KURU1.MONUSDC".into(),
+                side: Side::Buy,
+                price: 1.,
+                quantity: 1000.,
+                post_only: true,
+            }],
+            1,
+        )
+        .unwrap();
+    let id = requests[0].internal_order_id().clone();
+    let venue = PartialVenue {
+        unhealthy: true,
+        queued: vec![
+            OrderEvent::Accepted {
+                timestamp: 2,
+                internal_order_id: id.clone(),
+                venue_order_id: "v1".into(),
+                transaction_hash: None,
+            },
+            OrderEvent::Filled {
+                timestamp: 3,
+                internal_order_id: id.clone(),
+                fill_id: "trade".into(),
+                liquidity: monte_execution::FillLiquidity::Passive,
+                side: Side::Buy,
+                price: 1.,
+                quantity: 500.,
+                fee_quote: 0.,
+                transaction_hash: None,
+                left_book: false,
+            },
+        ].into_iter().map(TimedOrderEvent::untimed).collect(),
+        ..Default::default()
+    };
+    let mut runner = StrategyRunner::new(engine, venue, InMemoryPostTradeSink::new());
+    assert!(runner.poll_venue().is_err());
+    let cycles = runner.drain_for_shutdown().unwrap();
+    assert_eq!(cycles.len(), 2);
+    assert!(cycles.iter().all(|cycle| cycle.order_requests.is_empty()));
+    assert_eq!(
+        runner
+            .engine
+            .order_manager
+            .live_order(&id)
+            .unwrap()
+            .remaining_quantity,
+        500.
+    );
+    assert!(runner.drain_for_shutdown().unwrap().is_empty());
+    assert!(runner.venue.check_health().is_err());
+}

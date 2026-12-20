@@ -47,7 +47,7 @@ pub(crate) struct RestTrade {
 
 #[derive(Clone)]
 pub(crate) struct Rest {
-    client: reqwest::Client,
+    pub(super) client: reqwest::Client,
     rest_url: String,
     creds: KrakenCredentials,
 }
@@ -418,6 +418,28 @@ impl Rest {
         }
         unreachable!("loop returns on attempt 1")
     }
+}
+
+/// The signed GetApiKeyInfo response includes the raw key. Neither its
+/// contents nor the internal account number should reach logs or lock names.
+pub fn account_fingerprint(rest_url: &str, creds: &KrakenCredentials) -> Result<String, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    runtime.block_on(async {
+        let rest = Rest::new(rest_url, creds.clone())?;
+        let info = rest
+            .post_private("/0/private/GetApiKeyInfo", Map::new())
+            .await
+            .map_err(|_| "Kraken GetApiKeyInfo failed".to_string())?;
+        let account = info["iban"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Kraken GetApiKeyInfo returned no account identifier")?;
+        Ok(super::api_key_fingerprint(account))
+    })
 }
 
 /// Read spot base and quote balances synchronously, for wallet telemetry and

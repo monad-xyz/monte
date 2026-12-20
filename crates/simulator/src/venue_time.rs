@@ -117,6 +117,7 @@ mod tests {
             "GATE.BTCUSDT",
             "GATE.BTCUSDTP",
             "KRAKEN.BTCUSD",
+            "KRAKEN.BTCUSDP",
             "QFEX.AAPLUSDP",
             "POLYMARKET.FED-JAN-2027_YES_01234567",
         ] {

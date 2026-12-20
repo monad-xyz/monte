@@ -14,7 +14,7 @@
   fills it,** at its own price, from only what those levels hold. A crossed
   book message fills nothing, and on Lighter neither does one crossing an
   order whose cancel or modify is already in flight.
-- **On Coinbase, Extended, Gate, Hyperliquid, and Polymarket the book can lead
+- **On Coinbase, Extended, Gate, Hyperliquid, Kraken Futures, and Polymarket the book can lead
   its trades.** A drop still counts as a cancel, but a trade within the venue's
   book lead that the drop explains is the same trade: the cancel share goes
   back and the trade takes the queue ahead instead, so the drop is not counted
@@ -49,7 +49,7 @@ Venues send their levels one of two ways:
 | Kind | Venues | Each book message |
 | --- | --- | --- |
 | Images | Binance (20-level partial stream), HelloTrade, Hyperliquid, QFEX | Every level the venue shows |
-| Changes | Binance (diff-depth stream), Bitget, Bybit, Coinbase, Extended, Gate, Kraken, Lighter, OKX, Polymarket | The new quantity of each level that moved, after the whole book once on subscribe. Binance, Bitget, Bybit, Extended, Gate, Kraken, and Polymarket also send an image every minute. |
+| Changes | Binance (diff-depth stream), Bitget, Bybit, Coinbase, Extended, Gate, Kraken, Kraken Futures, Lighter, OKX, Polymarket | The new quantity of each level that moved, after the whole book once on subscribe. Binance, Bitget, Bybit, Extended, Gate, Kraken, Kraken Futures, and Polymarket also send an image every minute. |
 
 Binance's recorder has used the diff-depth stream since 2026-10-28; older
 recordings are images. The simulator reads a Binance feed as images until its
@@ -191,11 +191,11 @@ a venue that sends changes, the next change to that level.
 - **On a venue that sends changes,** if no book update reflects a trade within
   1 s, the simulator assumes the book had already shown it and restores the
   level to its last shown quantity. Changes follow their trades within 150 ms
-  on Bybit, OKX, and Lighter, 4 ms on Kraken, and 600 ms on Coinbase.
+  on Bybit, OKX, and Lighter, 4 ms on Kraken spot, and 600 ms on Coinbase.
 
 ## Books That Lead Their Trades
 
-On Coinbase, Extended, Gate, Hyperliquid, and Polymarket, the book message
+On Coinbase, Extended, Gate, Hyperliquid, Kraken Futures, and Polymarket, the book message
 that shows a trade often arrives before the trade. Read as above, the drop
 would count as a cancel, taking a share of the quantity ahead of ours, and the
 trade that follows would take the quantity ahead again. So on those venues a
@@ -217,3 +217,22 @@ lead**:
   Only the part of a trade past the drop does.
 - **Once the window passes,** a drop stays a cancel, and a later trade at the
   price is one the book has not shown.
+
+On [Kraken Futures](./level-venue-measurements.md#kraken-futures), the
+simulator pairs prints and reductions by venue timestamp within the 53 ms
+window. A delayed print cannot fill a better-priced order that joined
+after the corresponding reduction. The simulator applies repeated changes to the same
+price in wire order before checking for crosses. Prints that arrive first
+reduce displayed depth until the matching deltas account for them. An empty
+recovery image suspends matching and clears prior queue estimates. Surviving
+orders join behind the displayed quantity when the book recovers.
+
+Kraken Futures simulations use the recorded native price tick when an
+instrument has no explicit tick. An explicit tick must be a positive whole
+multiple of the native tick. The simulator normalizes orders to the exchange’s
+decimal precision before comparing prices. It uses the recorded
+[Maker Protection](https://docs.kraken.com/exchange/guides/futures/maker-protection)
+interval for IOC and GTC limits that cross on arrival. They match against the
+book at release. A cancel during the hold removes only the remainder.
+Resting and post-only orders skip the hold. Recordings without the field
+assume zero delay.

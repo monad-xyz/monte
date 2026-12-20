@@ -48,6 +48,10 @@ pub enum BalanceSource {
         info_url: String,
         coin: String,
     },
+    KrakenFutures {
+        symbol: String,
+        creds: crate::kraken::KrakenCredentials,
+    },
     /// Spot balances read from Kraken's private `Balance` endpoint (`assetVersion=1`).
     Kraken {
         rest_url: String,
@@ -142,7 +146,7 @@ impl BalanceReader {
                     .parse::<i64>()
                     .map_err(|_| EvmError::new("Lighter account index invalid"))?;
             }
-            BalanceSource::Kraken { .. } => {
+            BalanceSource::KrakenFutures { .. } | BalanceSource::Kraken { .. } => {
                 if owner.trim().is_empty() {
                     return Err(EvmError::new("Kraken account identifier is empty"));
                 }
@@ -199,6 +203,9 @@ impl BalanceReader {
             }
             BalanceSource::Hyperliquid { info_url, coin } => {
                 hyperliquid::read_hyperliquid_balances(info_url, &self.owner, coin)
+            }
+            BalanceSource::KrakenFutures { symbol, creds } => {
+                crate::kraken_futures::balances(symbol, creds.clone()).map_err(EvmError::new)
             }
             BalanceSource::Kraken {
                 rest_url,

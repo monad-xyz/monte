@@ -35,6 +35,7 @@ use std::{
 
 #[derive(Clone, Debug)]
 struct PendingSubmission {
+    held: bool,
     visible_timestamp: Timestamp,
     sequence: u64,
     order: GenericOrder,
@@ -365,6 +366,7 @@ impl OrderBookExchangeSimulator {
         }
         let sequence = self.next_sequence();
         self.pending_submissions.push(PendingSubmission {
+            held: false,
             visible_timestamp,
             sequence,
             order,
@@ -586,6 +588,12 @@ impl OrderBookExchangeSimulator {
         if update.instrument() != &self.instrument {
             return;
         }
+        // Kraken Futures book reductions and their prints share an engine timestamp.
+        let batch = if self.level_book.feed().is_kraken_futures {
+            update.header.venue_timestamp_ns
+        } else {
+            None
+        };
         if let Some(snapshot) = update.as_book_snapshot() {
             self.on_book_snapshot(snapshot);
             return;
@@ -593,11 +601,11 @@ impl OrderBookExchangeSimulator {
         if matches!(self.queue_model, QueueModel::Levels(_) | QueueModel::Clmm) {
             match &update.payload {
                 MarketDataUpdatePayload::Level(LevelUpdate::BookUpdate(change)) => {
-                    self.apply_level_changes(change.timestamp, std::slice::from_ref(change));
+                    self.apply_level_changes(change.timestamp, std::slice::from_ref(change), batch);
                     return;
                 }
                 MarketDataUpdatePayload::Level(LevelUpdate::MultiLevelBookUpdate(changes)) => {
-                    self.apply_level_changes(changes.timestamp, &changes.updates);
+                    self.apply_level_changes(changes.timestamp, &changes.updates, batch);
                     return;
                 }
                 _ => {}
@@ -605,7 +613,7 @@ impl OrderBookExchangeSimulator {
         }
         if !self.on_trade_order_update(update) {
             if let Some(trade) = update.as_trade_update() {
-                self.on_trade_update(update.instrument(), trade);
+                self.on_trade_update_at(update.instrument(), trade, batch);
             }
             if let Some(order_update) = update.as_order_book_update() {
                 self.on_order_book_update(update.instrument(), order_update);
@@ -649,6 +657,15 @@ impl OrderBookExchangeSimulator {
     }
 
     pub fn on_trade_update(&mut self, instrument: &InstrumentId, update: &TradeUpdate) {
+        self.on_trade_update_at(instrument, update, None);
+    }
+
+    fn on_trade_update_at(
+        &mut self,
+        instrument: &InstrumentId,
+        update: &TradeUpdate,
+        batch: Option<Timestamp>,
+    ) {
         if instrument != &self.instrument {
             return;
         }
@@ -660,7 +677,7 @@ impl OrderBookExchangeSimulator {
             } else {
                 update.price
             };
-            self.fill_level_trade(update.timestamp, resting_side, price, update.size);
+            self.fill_level_trade(update.timestamp, resting_side, price, update.size, batch);
             return;
         }
         let remaining = self.fill_trade_through_orders(
@@ -1263,44 +1280,66 @@ impl OrderBookExchangeSimulator {
             .collect()
     }
 
-    fn activate_submission(&mut self, pending: PendingSubmission) {
-        if self.live_orders.contains_key(&pending.order.local_order_id) {
-            let reject_reason = RejectReason::DuplicateSimulatedOrder;
+    fn activate_submission(&mut self, mut pending: PendingSubmission) {
+        let order = &mut pending.order;
+        let mut rejection = self
+            .live_orders
+            .contains_key(&order.local_order_id)
+            .then_some(RejectReason::DuplicateSimulatedOrder);
+        if let Some(rules) = self.config.kraken_futures {
+            let ticks = order.price / rules.tick_size;
+            if ticks.round() < 1. || (ticks - ticks.round()).abs() > ticks * 1e-9 {
+                rejection = Some(RejectReason::InvalidTick);
+            } else {
+                // Match the decimal price sent on the wire, including when the
+                // Actor uses a coarser tick than the exchange.
+                let scale = 10_f64.powi(rules.price_precision as i32);
+                order.price = (ticks.round() * rules.tick_size * scale).round() / scale;
+            }
+        }
+        if self.level_book.feed().is_kraken_futures && order.price * order.size > 20_000_000.0 {
+            rejection = Some(RejectReason::MaximumOrderNotional);
+        }
+        if rejection.is_none() && pending.post_only {
+            rejection = self
+                .crossed_liquidity(order.side, order.price)
+                .map(post_only_reject_reason);
+        }
+        if let Some(reject_reason) = rejection {
             if self.retain_logs {
                 self.order_log.push(SimulatedOrderLogRecord::rejected(
                     pending.visible_timestamp,
-                    &pending.order,
+                    order,
                     reject_reason,
                 ));
             }
             self.events.push_back(OrderEvent::Rejected {
                 timestamp: pending.visible_timestamp,
-                internal_order_id: pending.order.local_order_id,
+                internal_order_id: order.local_order_id.clone(),
                 reason: reject_reason.execution_reason(),
                 transaction_hash: None,
             });
+            if reject_reason != RejectReason::DuplicateSimulatedOrder {
+                self.remove_pending_cancels_for(&order.local_order_id);
+            }
             return;
         }
-        if pending.post_only
-            && let Some(crossed_liquidity) =
-                self.crossed_liquidity(pending.order.side, pending.order.price)
+        // Maker Protection looks at the arrival book exactly once. Only
+        // eligible aggression waits. Actual fills use the release-time book.
+        if !pending.post_only
+            && !pending.held
+            && let Some(rules) = self.config.kraken_futures
+            && rules.maker_protection_millis > 0
+            && self
+                .level_book
+                .next_crossed_level(order.side, order.price)
+                .is_some()
         {
-            let reject_reason = post_only_reject_reason(crossed_liquidity);
-            let local_order_id = pending.order.local_order_id.clone();
-            if self.retain_logs {
-                self.order_log.push(SimulatedOrderLogRecord::rejected(
-                    pending.visible_timestamp,
-                    &pending.order,
-                    reject_reason,
-                ));
-            }
-            self.events.push_back(OrderEvent::Rejected {
-                timestamp: pending.visible_timestamp,
-                internal_order_id: local_order_id.clone(),
-                reason: reject_reason.execution_reason(),
-                transaction_hash: None,
-            });
-            self.remove_pending_cancels_for(&local_order_id);
+            pending.held = true;
+            pending.visible_timestamp = pending
+                .visible_timestamp
+                .saturating_add(rules.maker_protection_millis.saturating_mul(1_000_000));
+            self.pending_submissions.push(pending);
             return;
         }
         let exchange_order_id = self.next_exchange_order_id();
@@ -1333,13 +1372,18 @@ impl OrderBookExchangeSimulator {
             venue_order_id: exchange_order_id,
             transaction_hash: None,
         });
-        self.match_crossing_order(pending.visible_timestamp, &local_order_id);
+        self.match_crossing_order(pending.visible_timestamp, &local_order_id, pending.held);
         if pending.immediate_or_cancel {
             self.expire_ioc_remainder(pending.visible_timestamp, &local_order_id);
         }
     }
 
-    fn match_crossing_order(&mut self, timestamp: Timestamp, local_order_id: &InternalOrderId) {
+    fn match_crossing_order(
+        &mut self,
+        timestamp: Timestamp,
+        local_order_id: &InternalOrderId,
+        held: bool,
+    ) {
         while let Some((side, limit_price, remaining_size)) = self
             .live_orders
             .get(local_order_id)
@@ -1347,6 +1391,36 @@ impl OrderBookExchangeSimulator {
         {
             if remaining_size <= QTY_EPSILON {
                 break;
+            }
+            // A held taker cancels its own makers only as it reaches
+            // their price. Better external liquidity may exhaust it first.
+            if held {
+                let next = self
+                    .level_book
+                    .next_crossed_level(side, limit_price)
+                    .map_or(limit_price, |(key, _)| key.price());
+                let makers: Vec<_> = self
+                    .live_orders
+                    .values()
+                    .filter(|o| o.side != side && limit_price_crosses_resting(side, next, o.price))
+                    .map(|o| o.local_order_id.clone())
+                    .collect();
+                for id in makers {
+                    let maker = self.live_orders.remove(&id).unwrap();
+                    if self.retain_logs {
+                        self.order_log
+                            .push(SimulatedOrderLogRecord::cancel_accepted(
+                                timestamp,
+                                id.clone(),
+                                Some(&maker),
+                            ));
+                    }
+                    self.events.push_back(OrderEvent::CancelAccepted {
+                        timestamp,
+                        internal_order_id: id,
+                        transaction_hash: None,
+                    });
+                }
             }
             let fill = match self.queue_model {
                 QueueModel::OrderByOrder => self.next_crossed_real_order(side, limit_price).map(
@@ -1550,7 +1624,16 @@ impl OrderBookExchangeSimulator {
         has_simulated_only_liquidity.then_some(CrossedRealLiquidity::SimulatedOnly)
     }
 
-    fn activate_cancel(&mut self, pending: PendingCancel) {
+    fn activate_cancel(&mut self, mut pending: PendingCancel) {
+        if let Some(held) = self.pending_submissions.iter().find(|submission| {
+            submission.held && submission.order.local_order_id == pending.cancel.local_order_id
+        }) {
+            // A cancel during a hold removes only the remainder after matching.
+            pending.visible_timestamp = held.visible_timestamp;
+            pending.sequence = self.next_sequence();
+            self.pending_cancels.push(pending);
+            return;
+        }
         if let Some(pending_replace) =
             self.remove_pending_replace_for(&pending.cancel.local_order_id)
         {
@@ -1683,7 +1766,7 @@ impl OrderBookExchangeSimulator {
         self.live_orders.insert(replacement.child.clone(), order);
         self.events
             .extend(replacement.accepted(timestamp, exchange_order_id, None));
-        self.match_crossing_order(timestamp, &replacement.child);
+        self.match_crossing_order(timestamp, &replacement.child, false);
     }
 
     fn reject_replace_with_gone_parent(&mut self, timestamp: Timestamp, replace: &GenericReplace) {

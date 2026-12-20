@@ -346,20 +346,24 @@ def validate_deployment(
             errors.append("viewer_service.book_depth must be positive")
 
     seen_units: set[str] = set()
-    pendle_lob_unit: str | None = None
+    single_writers: dict[str, str] = {}
     seen_categories: dict[tuple[str, str], str] = {}
     for service in config.recorders:
         if service.unit_name in seen_units:
             errors.append(f"duplicate recorder unit {service.unit_name}")
         seen_units.add(service.unit_name)
 
-        if service.binary == "pendle_lob_recorder":
-            if pendle_lob_unit is not None:
+        venue = {
+            "pendle_lob_recorder": "PENDLELOB",
+            "kraken_futures_recorder": "KRAKEN",
+        }.get(service.binary)
+        if venue is not None:
+            if venue in single_writers:
                 errors.append(
-                    f"{pendle_lob_unit} and {service.name} both record PENDLELOB. "
+                    f"{single_writers[venue]} and {service.name} both record {venue}. "
                     "Combine their instruments in one unit."
                 )
-            pendle_lob_unit = service.name
+            single_writers[venue] = service.name
 
         category_recorder = CATEGORY_RECORDERS.get(service.binary)
         if category_recorder is not None:

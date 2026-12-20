@@ -27,6 +27,7 @@ Each venue's book messages and book lead are set in
 | Gate (spot, perpetual) | Changes every 20 ms | Mixed; book leads in bursts | 200 ms |
 | Hyperliquid | Image of 20 levels a side | Book first | 5 ms |
 | Kraken (spot) | Changes | Trades first | none |
+| Kraken Futures | Changes | Mixed, book leads by up to 52.314 ms | 53 ms |
 | Lighter | Changes | Trades first | none |
 | OKX (spot, swap) | Changes every 100 ms | Trades first | none |
 | Polymarket (prediction market) | Changes (`price_change`) + post-match `book` | Book first (90–95% of trades, p50 21.6 ms, p90 39.5 ms) | 50 ms |
@@ -218,3 +219,29 @@ Measured 2026-12-12 on live `wss://mds.qfex.com` across `US100-USD`, `US500-USD`
   above.
 - **Databento** (`mbp-1`/`cmbp-1` send only the best level, and `mbp-10` /
   `mbo` have no queue model wired in yet).
+
+### Kraken Futures
+
+On the [Unified capture](../../analysis/leading-trades.md#kraken-futures),
+190 of 503 exact matches were book-first. The largest book lead in that
+sample was 6 ms. Three recorder captures of PF_XBTUSD on 2026-12-20 gave
+1,106 exact matches by venue timestamp, price, opposite side and size
+(130, 645 and 331). In one batch, two buys of 0.0005 and 0.0368 BTC at
+46,666 arrived 52.314 ms after their ask reductions. All other matched
+trades followed by less than 1 ms, shared a receive timestamp, or led.
+
+Allow up to 53 ms for the delayed prints. Match reductions by price,
+resting side and venue timestamp. Two sells totaling 0.696 BTC at 46,631 arrived
+20.636 ms after an unrelated 0.0214 BTC bid reduction. Their venue times
+differed by 2.173 ms. Pairing them by receive time alone left 0.0214 BTC
+of phantom liquidity until the matching bid updates arrived.
+
+Only orders already resting when the reduction arrived can fill from
+the matched quantity, including orders at better prices. The simulator
+records the order sequence at the reduction to disambiguate equal receive
+times. Prints consume the queue that was ahead at the first reduction in
+the batch, in order. A later cancellation cannot expose a resting order
+to an earlier print. For updates
+without venue timestamps, combine successive reductions up to 6 ms apart.
+The feed uses incremental levels (`images = false`). Minute images are
+local replay seeds.

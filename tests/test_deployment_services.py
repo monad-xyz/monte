@@ -634,6 +634,7 @@ class DeploymentServicesTests(unittest.TestCase):
             ("cdc_recorder", {"instrument_name": "BTC_USD"}, {"instrument_name": ""}),
             ("coinbase_recorder", {"product_id": "MON-USD"}, {"product_id": 1}),
             ("kraken_recorder", {"pair": "BTC/USD"}, {"pair": ""}),
+            ("kraken_futures_recorder", {"pair": "PF_XBTUSD"}, {"pair": ""}),
             ("polymarket_recorder", {"token_id": "6356300951"}, {"token_id": ""}),
             ("upbit_recorder", {"market": "KRW-BTC"}, {"market": ""}),
             ("extended_recorder", {"market": "BTC-USD"}, {"market": ""}),
@@ -1085,6 +1086,24 @@ class DeploymentServicesTests(unittest.TestCase):
                         ],
                     }
                 )
+
+    def test_kraken_futures_archive_requires_one_writer(self) -> None:
+        config = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "recorders": [
+                    {
+                        "name": name,
+                        "binary": "kraken_futures_recorder",
+                        "instruments": [{"pair": pair}],
+                    }
+                    for name, pair in [("btc", "PF_XBTUSD"), ("eth", "PF_ETHUSD")]
+                ],
+            }
+        )
+        errors = validate_deployment(config, repo_root=Path(__file__).resolve().parents[1])
+        self.assertTrue(any("both record KRAKEN" in error for error in errors), errors)
 
     def test_pendle_lob_split_sides_share_precision(self) -> None:
         from monte.deployment.recorded_instruments import parse_instruments

@@ -75,7 +75,15 @@ impl LighterAccountType {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KrakenFuturesRules {
+    pub tick_size: f64,
+    pub price_precision: u32,
+    pub maker_protection_millis: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OrderBookExchangeSimulatorConfig {
+    pub kraken_futures: Option<KrakenFuturesRules>,
     pub submit_latency_to_md_ms: u64,
     pub cancel_latency_to_md_ms: u64,
     pub modify_latency_to_md_ms: u64,
@@ -167,6 +175,7 @@ impl OrderBookExchangeSimulatorConfig {
             clock: SimulatorClock::Receive,
             response_latency_ms: 0,
             lighter_account_type: None,
+            kraken_futures: None,
         }
     }
 

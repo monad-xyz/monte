@@ -57,6 +57,48 @@ pub fn recorded_size_rules(
         .map(Some)
 }
 
+/// Native trading rules carried in a Kraken Futures segment header.
+/// Older recordings predate Maker Protection metadata.
+pub fn recorded_kraken_futures_definition(
+    market_data_root: &Path,
+    instrument: &str,
+    start: u64,
+    end: u64,
+) -> Result<Option<(monte_venues::kraken::MarketDefinition, RecordedSizeRules)>> {
+    use super::recorded_markets::{MARKET_DEFINITION_KEY, market_dir_name};
+    use crate::avro_files::{discover_avro_files, parse_avro_file_name};
+    let root = market_data_root.join("kraken/events");
+    let Some(dir) = market_dir_name(&root, instrument)? else {
+        return Ok(None);
+    };
+    let (start, end) = (i64::try_from(start)?, i64::try_from(end)?);
+    let mut selected = None;
+    for path in discover_avro_files(&root.join(dir), start, end)? {
+        let window = parse_avro_file_name(&path).context("invalid Kraken segment name")?;
+        if window.start_ns > end || window.stop_ns.is_some_and(|stop| stop <= start) {
+            continue;
+        }
+        let raw = crate::avro_decode::read_header_metadata(&path, MARKET_DEFINITION_KEY)?
+            .context("missing Kraken Futures market definition")?;
+        let value: Value = serde_json::from_slice(&raw)?;
+        let sizes = kraken_rules(&value)?;
+        let definition: monte_venues::kraken::MarketDefinition = serde_json::from_value(value)?;
+        anyhow::ensure!(
+            definition.instrument == instrument,
+            "wrong instrument in {}",
+            path.display()
+        );
+        let rules = (definition, sizes);
+        anyhow::ensure!(
+            selected.as_ref().is_none_or(|prior| prior == &rules),
+            "{instrument} market definition changed during replay at {}",
+            path.display()
+        );
+        selected = Some(rules);
+    }
+    Ok(selected)
+}
+
 /// The base asset `instrument`'s recorded definition names, such as `MON`.
 /// `None` for a market with no recording, or recorded before its venue wrote
 /// definitions: a `legacy-market.json` sidecar does not name it.
@@ -517,6 +559,26 @@ mod tests {
         let root = std::env::temp_dir().join(format!("{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         root
+    }
+
+    #[test]
+    fn kraken_futures_rules_follow_the_replay_interval() {
+        let root = scratch("kraken_futures_intervals");
+        let dir = root.join("kraken/events/PF_XBTUSD/1970/01/01");
+        let name = "KRAKEN.BTCUSDP";
+        let mut definition = json!({
+            "schema_version":1, "instrument":name, "pair":"PF_XBTUSD", "kind":"perp",
+            "base":"BTC", "quote":"USD", "price_precision":1, "qty_precision":4,
+            "tick_size":"0.1"
+        });
+        write_segment(&dir.join("1_100.avro"), &definition);
+        definition["maker_protection_millis"] = json!(20);
+        write_segment(&dir.join("100_200.avro"), &definition);
+        let lookup = |start, end| recorded_kraken_futures_definition(&root, name, start, end);
+        assert_eq!(lookup(2, 99).unwrap().unwrap().0.maker_protection_millis, None);
+        assert_eq!(lookup(100, 180).unwrap().unwrap().0.maker_protection_millis, Some(20));
+        assert!(lookup(2, 180).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

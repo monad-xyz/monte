@@ -71,6 +71,7 @@ and process layout.
 | Hyperliquid | [✓](venues/market-data/hyperliquid.md) | [✓](venues/order-entry/hyperliquid.md) | Hyperliquid | Perpetual, spot, prediction market | Levels |
 | Kalshi | [✓](venues/market-data/kalshi.md) | [✓](venues/order-entry/kalshi.md) | Off-chain | Binary event, perpetual | Levels |
 | Kraken | [✓](venues/market-data/kraken.md) | [✓](venues/order-entry/kraken.md) | CEX | Spot | Levels |
+| Kraken Futures | [✓](venues/market-data/kraken-futures.md) | [✓](venues/order-entry/kraken-futures.md) | CEX | Perps | Levels |
 | KuCoin | [✓](venues/market-data/kucoin.md) |  | CEX | Spot, perpetual | Levels |
 | Lighter | [✓](venues/market-data/lighter.md) | [✓](venues/order-entry/lighter.md) | Lighter | Perpetual | Levels |
 | OKX | [✓](venues/market-data/okx.md) | [✓](venues/order-entry/okx.md) | CEX | Spot, perpetual | Levels |

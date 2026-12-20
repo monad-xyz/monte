@@ -2970,6 +2970,30 @@ fn kraken_venue_config_validates_fields_and_rejects_fees_and_modify() {
         }
     });
     let parsed = RuntimeConfig::from_json(&valid.to_string()).unwrap();
+    let mut futures: Value = serde_json::from_str(
+        &valid
+            .to_string()
+            .replace("KRAKEN.BTCUSD", "KRAKEN.BTCUSDP"),
+    )
+    .unwrap();
+    futures["venue"]["native_id"] = Value::from("PF_XBTUSD");
+    futures["venue"]["tick_size"] = Value::from(1.0);
+    assert!(RuntimeConfig::from_json(&futures.to_string()).is_err());
+    futures["venue"]
+        .as_object_mut()
+        .unwrap()
+        .remove("target_base_quantity");
+    let perp = RuntimeConfig::from_json(&futures.to_string()).unwrap();
+    assert!(perp.venues[0].as_kraken().unwrap().is_perp());
+    assert!(!parsed.venues[0].as_kraken().unwrap().is_perp());
+    assert_eq!(perp.venues[0].key_use(), KeyUse::Unshared);
+    for invalid in ["PI_XBTUSD", "BTC/USD"] {
+        futures["venue"]["native_id"] = Value::from(invalid);
+        assert!(RuntimeConfig::from_json(&futures.to_string()).is_err());
+    }
+    let mut spot = valid.clone();
+    spot["venue"]["native_id"] = Value::from("PF_XBTUSD");
+    assert!(RuntimeConfig::from_json(&spot.to_string()).is_err());
     let kraken = parsed.venues[0].as_kraken().unwrap();
     assert_eq!(kraken.native_id.as_deref(), Some("BTC/USD"));
     assert_eq!(kraken.api_key_env(), DEFAULT_KRAKEN_API_KEY_ENV);

@@ -84,7 +84,11 @@ impl LiveVenueSlot {
                     })?;
                 Ok(swept.map(|cancels| format!("kuru2_shutdown_sweep_cancels={cancels}")))
             }
-            Self::Worker(venue) if sweep_worker => {
+            Self::Worker(venue) => {
+                venue.inner_mut().verify_shutdown().map_err(|error| CliError::Live(error.to_string()))?;
+                if !sweep_worker {
+                    return Ok(None);
+                }
                 let label = venue.inner().name().to_ascii_lowercase();
                 let swept = venue
                     .inner_mut()
@@ -94,7 +98,6 @@ impl LiveVenueSlot {
                     })?;
                 Ok(swept.map(|cancels| format!("{label}_shutdown_sweep_cancels={cancels}")))
             }
-            Self::Worker(_) => Ok(None),
             #[cfg(test)]
             Self::Test { .. } => Ok(None),
         }
@@ -685,10 +688,32 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
         return Ok(());
     }
     let mut by_address: BTreeMap<String, Vec<&VenueConfig>> = BTreeMap::new();
+    let multiple_futures = config
+        .venues
+        .iter()
+        .filter(|venue| matches!(venue, VenueConfig::Kraken(v) if v.is_perp()))
+        .count()
+        > 1;
     for venue in &config.venues {
         let address = match venue {
-            VenueConfig::Kraken(_) => crate::kraken::kraken_account(venue)
-                .map_err(|error| CliError::Live(format!("{}: {error}", venue.venue_type())))?,
+            VenueConfig::Kraken(kraken) => {
+                if multiple_futures && kraken.is_perp() {
+                    // Check all accounts before any startup sweep, including
+                    // different keys that control the same account.
+                    let creds = crate::kraken::kraken_credentials(venue).map_err(CliError::Live)?;
+                    let fp = monte_venues::kraken::account_fingerprint(
+                        monte_venues::kraken::DEFAULT_REST_URL,
+                        &creds,
+                    )
+                    .map_err(|error| CliError::Live(error.to_string()))?;
+                    by_address
+                        .entry(format!("kraken:account:{fp}"))
+                        .or_default()
+                        .push(venue);
+                }
+                crate::kraken::kraken_account(venue)
+                    .map_err(|error| CliError::Live(format!("{}: {error}", venue.venue_type())))?
+            }
             VenueConfig::Okx(okx) => {
                 let key = strategy_key::from_env_named(okx.api_key_env())
                     .map_err(|error| CliError::Live(format!("Okx: {error}")))?;
@@ -823,7 +848,9 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                 .iter()
                 .map(|venue| {
                     let key_env = match venue {
-                        VenueConfig::Kraken(kraken) => kraken.api_key_env(),
+                        VenueConfig::Kraken(kraken) => {
+                            kraken.api_key_env()
+                        }
                         VenueConfig::Okx(okx) => okx.api_key_env(),
                         VenueConfig::Based(based) => based.api_key_env(),
                         VenueConfig::Binance(binance) => binance.api_key_env(),

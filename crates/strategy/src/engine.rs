@@ -944,6 +944,17 @@ impl StrategyEngine {
         Ok(cycles)
     }
 
+    pub(crate) fn account_shutdown_event(
+        &mut self,
+        event: OrderEvent,
+    ) -> Result<StrategyEngineOrderEventCycle, OrderManagerError> {
+        let fair_values = self.signal_snapshots();
+        let books = self.aggregate_books();
+        let books = self.with_empty_books(&books);
+        self.apply_order_event(event, &fair_values, &books)
+            .map(|(cycle, _)| cycle)
+    }
+
     /// Applies `event` to the order manager, position, and stop rules, and
     /// returns its cycle, with no Actor output yet, and the event the order's
     /// Actor is to see.

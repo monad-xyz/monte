@@ -232,10 +232,11 @@ Polymarket, QFEX, Kalshi, or Travix venue shares its key with nothing.
   [HelloTrade](../venues/order-entry/hellotrade.md), and
   [Hyperliquid](../venues/order-entry/hyperliquid.md) for their venue-specific
   fields.
-- `Kraken`: `instrument`, `tick_size`, `native_id` (WebSocket v2 pair such as
-  `BTC/USD`), `target_base_quantity`, and optional `api_key_env` (default
-  `KRAKEN_API_KEY`) and `shutdown_grace_secs`; see
-  [Kraken Order Entry](../venues/order-entry/kraken.md).
+- `Kraken` uses `instrument`, `tick_size`, `native_id`, and optional `api_key_env`
+  (default `KRAKEN_API_KEY`) and `shutdown_grace_secs`. For [spot](../venues/order-entry/kraken.md),
+  pair `KRAKEN.BTCUSD` with `BTC/USD` and set `target_base_quantity`. For
+  [perpetuals](../venues/order-entry/kraken-futures.md), pair `KRAKEN.BTCUSDP`
+  with `PF_XBTUSD` and omit `target_base_quantity`.
 - `Lighter`: `instrument`, `tick_size`, `market_index`, `account_index`,
   `api_key_index`, and optionally `network` and `shutdown_grace_secs`; see
   [Lighter Live](../venues/order-entry/lighter.md).
@@ -317,7 +318,7 @@ Polymarket, QFEX, Kalshi, or Travix venue shares its key with nothing.
   `pending_timeout_secs`, `shutdown_grace_secs`, `max_order_quantity`,
   `max_order_quote_notional`, and `private_key_env`; see
   [UNIV4 Order Entry](../venues/order-entry/univ4.md).
-- `Kuru2`, `Crystal`, `Kraken`, `Extended` spot, `Okx` spot, `Binance` spot, `Based` spot,
+- `Kuru2`, `Crystal`, `Kraken` spot, `Extended` spot, `Okx` spot, `Binance` spot, `Based` spot,
   `Bybit` spot, `Coinbase`, `Univ3`, `Univ4`, and `Polymarket` also take
   `target_base_quantity`, the base balance the account holds when flat. Required
   to trade live: the run starts at the account's base balance minus it. See

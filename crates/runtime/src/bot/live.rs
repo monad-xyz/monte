@@ -529,6 +529,19 @@ pub(super) fn graceful_shutdown<V: LiveVenue>(
             None,
         ),
     };
+    // Include terminal events delivered by the sweep in the final counters.
+    let sweep = finish_shutdown(runtime, stats, unresolved.as_ref());
+    let result = result.and_then(|failure| {
+        let summary = format!(
+            "live graceful shutdown reason={reason} open_orders={} {}",
+            runtime.open_order_count(),
+            stats.status_line(runtime.post_trade_metrics())
+        );
+        match failure {
+            None => Ok(summary),
+            Some(error) => Err(CliError::Live(format!("{error}; {summary}"))),
+        }
+    });
     // A venue that failed during the cancels fails the shutdown, though the
     // others' cancels went out.
     let result = match (result, runtime.runner.venue.shutdown_summary()) {
@@ -536,9 +549,6 @@ pub(super) fn graceful_shutdown<V: LiveVenue>(
         (Err(error), Some(undone)) => Err(CliError::Live(format!("{error} {undone}"))),
         (result, None) => result,
     };
-    // Runs even when the cancels failed: it is the backstop for what they
-    // left resting.
-    let sweep = runtime.runner.venue.sweep_after_shutdown(unresolved.as_ref());
     if let Err(error) = &sweep {
         runtime
             .strategy_log
@@ -581,7 +591,7 @@ fn cancel_open_orders_for_shutdown<V: LiveVenue>(
     runtime: &mut LiveRuntime<V>,
     stats: &mut ShadowLiveStats,
     reason: &str,
-) -> Result<String, CliError> {
+) -> Result<Option<String>, CliError> {
     let grace = runtime.shutdown_grace();
     eprintln!(
         "live graceful shutdown requested ({reason}); canceling open orders for up to {}s",
@@ -617,14 +627,7 @@ fn cancel_open_orders_for_shutdown<V: LiveVenue>(
 
         let open_orders = runtime.open_order_count();
         if open_orders == 0 || venue_down || instant_now() >= deadline {
-            let summary = format!(
-                "live graceful shutdown reason={reason} open_orders={open_orders} {}",
-                stats.status_line(runtime.post_trade_metrics())
-            );
-            return match first_error {
-                None => Ok(summary),
-                Some(error) => Err(CliError::Live(format!("{error}; {summary}"))),
-            };
+            return Ok(first_error);
         }
 
         monte_core::clock::sleep(SHUTDOWN_POLL_INTERVAL);
@@ -640,10 +643,44 @@ fn shutdown_cancel_round<V: LiveVenue>(
     if let Ok(cycle) = &cancel_result {
         stats.record_market_cycles(std::slice::from_ref(cycle));
     }
-    let drain_result = drain_venue(runtime, stats);
+    let drain_result = account_shutdown_events(runtime, stats);
+    runtime
+        .runner
+        .venue
+        .check_health()
+        .map_err(|error| CliError::Live(error.to_string()))?;
     cancel_result?;
     drain_result?;
     Ok(())
+}
+
+fn account_shutdown_events<V: LiveVenue>(
+    runtime: &mut LiveRuntime<V>,
+    stats: &mut ShadowLiveStats,
+) -> Result<(), CliError> {
+    let cycles = runtime
+        .runner
+        .drain_for_shutdown()
+        .map_err(|error| CliError::Live(format!("{error:?}")))?;
+    runtime.record_order_event_cycles(&cycles);
+    stats.record_order_event_cycles(&cycles);
+    runtime.runner.venue.sync_positions(&runtime.runner.engine);
+    Ok(())
+}
+
+fn finish_shutdown<V: LiveVenue>(
+    runtime: &mut LiveRuntime<V>,
+    stats: &mut ShadowLiveStats,
+    unresolved: Option<&BTreeSet<InstrumentId>>,
+) -> Result<Option<String>, CliError> {
+    let sweep = runtime.runner.venue.sweep_after_shutdown(unresolved);
+    // Workers may have enqueued fills between the last poll and termination.
+    let accounting = account_shutdown_events(runtime, stats);
+    match (sweep, accounting) {
+        (Err(sweep), Err(accounting)) => Err(CliError::Live(format!("{sweep}, {accounting}"))),
+        (sweep, Ok(())) => sweep,
+        (_, Err(error)) => Err(error),
+    }
 }
 
 fn maybe_handle_cancel_reject_policy<V: LiveVenue>(
@@ -654,7 +691,7 @@ fn maybe_handle_cancel_reject_policy<V: LiveVenue>(
         runtime
             .strategy_log
             .error(now_timestamp_ns(), format!("stopping: {reason}"));
-        let sweep = runtime.runner.venue.sweep_after_shutdown(None);
+        let sweep = finish_shutdown(runtime, stats, None);
         if let Err(error) = &sweep {
             runtime
                 .strategy_log

@@ -33,6 +33,12 @@ struct FakeState {
     base_balance: String,
     quote_balance: String,
     cancelled_txids: Vec<String>,
+    late_placement: Option<Value>,
+    fail_next_token: bool,
+    hold_last_cancel_reply: bool,
+    hold_client_cancel_reply: bool,
+    margin_unavailable: bool,
+    omit_collateral: bool,
     ws_tokens_issued: usize,
     ws_received: Vec<Value>,
     /// Scripted WS actions triggered when a message arrives or proactively.
@@ -235,13 +241,18 @@ fn handle_http(req: &str, state: &Arc<Mutex<FakeState>>) -> (&'static str, Strin
         let nonce = parsed["nonce"].as_u64().unwrap_or(0);
         let creds = KrakenCredentials::new(TEST_API_KEY, TEST_API_SECRET).unwrap();
         let expected_sig = creds.sign(path, nonce, body);
-        assert_eq!(api_key, Some(TEST_API_KEY), "wrong API-Key header");
+        if path == "/0/private/GetApiKeyInfo" {
+            assert!(matches!(api_key, Some(TEST_API_KEY | "second-key")));
+        } else {
+            assert_eq!(api_key, Some(TEST_API_KEY), "wrong API-Key header");
+        }
         assert_eq!(api_sign, Some(expected_sig.as_str()), "wrong API-Sign header");
         state.lock().unwrap().verified_rest_signatures += 1;
     }
 
     let mut st = state.lock().unwrap();
     match path {
+        "/instruments" => ("200 OK",json!({"instruments":[{"symbol":"PF_XBTUSD","type":"flexible_futures","tickSize":1,"contractSize":1,"tradeable":true,"suspended":false,"isExpired":false,"base":"BTC","quote":"USD","contractValueTradePrecision":4}]}).to_string()),
         "/0/public/AssetPairs" => (
             "200 OK",
             json!({
@@ -263,7 +274,14 @@ fn handle_http(req: &str, state: &Arc<Mutex<FakeState>>) -> (&'static str, Strin
             })
             .to_string(),
         ),
+        "/0/private/GetApiKeyInfo" => (
+            "200 OK",
+            json!({"error":[], "result":{"iban":"same-account"}}).to_string(),
+        ),
         "/0/private/GetWebSocketsToken" => {
+            if std::mem::take(&mut st.fail_next_token) {
+                return ("503 Service Unavailable", "{}".into());
+            }
             st.ws_tokens_issued += 1;
             let n = st.ws_tokens_issued;
             (
@@ -355,6 +373,74 @@ fn handle_ws_inbound(val: &Value, state: &Arc<Mutex<FakeState>>) -> Vec<WsDirect
     let mut st = state.lock().unwrap();
     st.ws_received.push(val.clone());
     match val["method"].as_str() {
+        Some("subscribe") if val["params"]["asset_class"] == "derivatives" => {
+            let channel = &val["params"]["channel"];
+            if channel == "margin" && st.margin_unavailable {
+                return vec![WsDirective::Send(json!({
+                    "channel":"margin", "error":"margin_unavailable"
+                }))];
+            }
+            if channel == "margin" {
+                return vec![WsDirective::Send(json!({
+                    "channel":channel, "type":"multi_collateral",
+                    "data": if st.omit_collateral { json!({}) } else { json!({"collateral_value":"20388.4271"}) }
+                }))];
+            }
+            let data = if channel == "executions" {
+                assert!(val["params"].get("order_status").is_none());
+                assert_eq!(val["params"]["snap_trades"], false);
+                json!(st.open_orders.values().collect::<Vec<_>>())
+            } else {
+                assert_eq!(channel, "positions");
+                json!({"futures":[{"tradeable":"PF_XBTUSD","size":"-0.2"}]})
+            };
+            vec![WsDirective::Send(
+                json!({"channel":channel,"type":"snapshot","sequence":1,"data":data}),
+            )]
+        }
+        Some("cancel_order")
+            if val["params"]["asset_class"] == "derivatives"
+                && val["params"]["cl_ord_id"].is_array() =>
+        {
+            if st.hold_client_cancel_reply {
+                return vec![];
+            }
+            // The client-ID cancel raced a placement invisible to the first
+            // cleanup snapshot. It starts resting just after this refusal.
+            if let Some(order) = st.late_placement.take() {
+                st.open_orders
+                    .insert(order["order_id"].as_str().unwrap().into(), order);
+            }
+            val["params"]["cl_ord_id"].as_array().unwrap().iter().map(|_| {
+                WsDirective::Send(json!({
+                    "method":"cancel_order","req_id":val["req_id"],"success":false,"error":"Other:ORDER_FOR_CANCELLATION_NOT_FOUND"
+                }))
+            }).collect()
+        }
+        Some("cancel_order") if val["params"]["order_id"].is_array() => {
+            for oid in val["params"]["order_id"].as_array().unwrap() {
+                st.open_orders.remove(oid.as_str().unwrap());
+                st.cancelled_txids.push(oid.as_str().unwrap().into());
+            }
+            let mut replies: Vec<_> = val["params"]["order_id"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| {
+                    WsDirective::Send(json!({
+                        "method":"cancel_order", "req_id":val["req_id"], "success":true,
+                        "result":{"order_id":id}
+                    }))
+                })
+                .collect();
+            if std::mem::take(&mut st.hold_last_cancel_reply) {
+                replies.pop();
+                replies.push(WsDirective::Send(json!({
+                    "method":"cancel_order", "req_id":0,"success":true
+                })));
+            }
+            replies
+        }
         Some("subscribe") => {
             vec![WsDirective::Send(json!({
                 "method": "subscribe",
@@ -2065,5 +2151,653 @@ mod live_tests {
     }
 }
 
+fn connect_futures(
+    fake: &FakeKraken,
+) -> Result<crate::WorkerVenue, monte_execution::ExecutionError> {
+    let (venue, def) = super::live::futures::connect_with(
+        InstrumentId::from("KRAKEN.BTCUSDP"),
+        "PF_XBTUSD".into(),
+        1.,
+        KrakenCredentials::new(TEST_API_KEY, TEST_API_SECRET).unwrap(),
+        fake.rest_url.clone(),
+        fake.rest_url.clone(),
+        fake.ws_url.clone(),
+    )?;
+    assert_eq!(def.qty_precision, 4);
+    assert_eq!(def.min_base_amount.as_deref(), Some("0.0001"));
+    Ok(venue)
+}
 
+fn futures_submit(id: &str, qty: f64) -> SubmitOrderRequest {
+    SubmitOrderRequest {
+        instrument: InstrumentId::from("KRAKEN.BTCUSDP"),
+        ..submit_req(id, Side::Buy, 45000., qty, true)
+    }
+}
 
+#[test]
+fn kraken_futures_times_requests_and_accounts_for_a_final_trade() {
+    let fake = FakeKraken::start();
+    let mut venue = connect_futures(&fake).unwrap();
+    venue.submit(futures_submit("small", 0.00001)).unwrap();
+    venue.submit(futures_submit("ok", 0.01)).unwrap();
+    let sent = wait_for_ws_method(&fake.state, "add_order");
+    let params = &sent["params"];
+    assert_eq!(params["symbol"], "PF_XBTUSD");
+    assert_eq!(params["asset_class"], "derivatives");
+    assert!(params.get("fee_preference").is_none());
+    let id = params["cl_ord_id"].as_str().unwrap();
+    assert_eq!(id.len(), 36);
+    assert_eq!(&id[14..15], "4");
+    // A partial trade can precede the ack and have no client ID. A repeated
+    // execution ID must not count twice, even across sequence numbers.
+    let trade = |exec_id: &str, remaining: f64| {
+        json!({
+            "symbol": "PF_XBTUSD", "exec_type": "trade", "order_id": "v1",
+            "exec_id": exec_id, "timestamp": "2026-12-20T12:00:00.123456789Z",
+            "side": "buy", "last_price": 45000, "last_qty": 0.005,
+            "remaining_qty": remaining, "liquidity_ind": "m",
+            "fees": [{"asset": "USD", "qty": 0.045}]
+        })
+    };
+    fake.push_ws(json!({
+        "channel":"executions", "type":"update", "sequence":2,
+        "data":[trade("t1", 0.005)]
+    }));
+    fake.push_ws(json!({
+        "method":"add_order", "req_id":sent["req_id"], "success":true,
+        "result":{"order_id":"v1"}
+    }));
+    fake.push_ws(json!({
+        "channel":"executions", "type":"update", "sequence":3,
+        "data":[trade("t1", 0.005), trade("t2", 0.)]
+    }));
+    fake.push_ws(json!({
+        "channel":"positions", "type":"update",
+        "data":{"futures":[{"tradeable":"PF_XBTUSD","size":-0.19}]}
+    }));
+    let events = poll_events_until(&mut venue, 4);
+    assert!(matches!(
+        events[0].event,
+        OrderEvent::Rejected {
+            reason: RejectReason::InvalidSize(_),
+            ..
+        }
+    ));
+    assert!(matches!(events[1].event, OrderEvent::Accepted { .. }));
+    assert!(matches!(
+        events[2].event,
+        OrderEvent::Filled {
+            fee_quote: 0.045,
+            left_book: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        events[3].event,
+        OrderEvent::Filled {
+            fee_quote: 0.045,
+            left_book: true,
+            liquidity: FillLiquidity::Passive,
+            ..
+        }
+    ));
+    assert!(
+        events[2].timing.answer_observed_ts.unwrap() < events[1].timing.answer_observed_ts.unwrap()
+    );
+    let timings = venue.poll_action_lifecycle_timestamps();
+    assert_eq!(timings.len(), 2);
+    for t in timings {
+        assert_eq!(
+            t.timing.send_done_ts.is_some(),
+            t.internal_order_id.as_str() == "ok"
+        )
+    }
+    assert!(venue.check_health().is_ok());
+}
+
+#[test]
+fn kraken_futures_sweeps_only_this_product_at_startup() {
+    let fake = FakeKraken::start();
+    for (id, symbol) in [("own", "PF_XBTUSD"), ("other", "PF_ETHUSD")] {
+        fake.state.lock().unwrap().open_orders.insert(
+            id.into(),
+            json!({"order_id":id,"symbol":symbol,"exec_type":"new"}),
+        );
+    }
+    assert!(connect_futures(&fake).is_err());
+    assert_eq!(fake.state.lock().unwrap().cancelled_txids, ["own"]);
+}
+
+#[test]
+fn kraken_futures_stops_and_sweeps_after_disconnect_or_gap() {
+    for gap in [true, false] {
+        let fake = FakeKraken::start();
+        let mut venue = connect_futures(&fake).unwrap();
+        venue.submit(futures_submit("rest", 0.01)).unwrap();
+        let sent = wait_for_ws_method(&fake.state, "add_order");
+        let order = json!({"order_id":"v1","symbol":"PF_XBTUSD","exec_type":"new"});
+        if gap {
+            fake.state
+                .lock()
+                .unwrap()
+                .open_orders
+                .insert("v1".into(), order);
+            fake.push_ws(json!({"method":"add_order","req_id":sent["req_id"],
+                "success":true,"result":{"order_id":"v1"}}));
+            fake.push_ws(json!({"channel":"executions","type":"update","sequence":3,"data":[]}))
+        } else {
+            fake.state.lock().unwrap().fail_next_token = true;
+            fake.state.lock().unwrap().late_placement = Some(order);
+            fake.close_ws()
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while venue.check_health().is_ok() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10))
+        }
+        assert!(venue.check_health().is_err());
+        drop(venue);
+        let state = fake.state.lock().unwrap();
+        assert_eq!(state.cancelled_txids, ["v1"]);
+        assert!(state.open_orders.is_empty());
+        if !gap {
+            assert!(
+                state
+                    .ws_received
+                    .iter()
+                    .any(|m| m["method"] == "cancel_order"
+                        && m["params"]["cl_ord_id"][0] == sent["params"]["cl_ord_id"])
+            );
+        }
+    }
+}
+
+#[test]
+fn kraken_futures_refuses_post_only_cross_and_cancels_on_shutdown() {
+    let fake = FakeKraken::start();
+    let mut venue = connect_futures(&fake).unwrap();
+    venue.submit(futures_submit("cross", 0.01)).unwrap();
+    let first = wait_for_ws_method(&fake.state, "add_order");
+    fake.push_ws(json!({
+        "method":"add_order", "req_id":first["req_id"], "success":false,
+        "error":"Other:POST_WOULD_EXECUTE", "time_in":"2026-12-20T12:01:00.000000Z"
+    }));
+    let rejected = poll_events_until(&mut venue, 1);
+    assert!(matches!(
+        rejected[0].event,
+        OrderEvent::Rejected {
+            reason: RejectReason::PostOnlyWouldCross(_),
+            ..
+        }
+    ));
+    assert!(rejected[0].timing.venue_ts.is_some());
+    fake.state.lock().unwrap().ws_received.clear();
+    venue.submit(futures_submit("rest", 0.01)).unwrap();
+    let second = wait_for_ws_method(&fake.state, "add_order");
+    fake.push_ws(json!({"method":"add_order","req_id":second["req_id"],"success":true,"result":{"order_id":"v2"}}));
+    let accepted = poll_events_until(&mut venue, 1);
+    assert!(matches!(accepted[0].event, OrderEvent::Accepted { .. }));
+    drop(venue);
+    let cancel = wait_for_ws_method(&fake.state, "cancel_order");
+    assert_eq!(cancel["params"]["asset_class"], "derivatives");
+    assert_eq!(
+        cancel["params"]["cl_ord_id"][0],
+        second["params"]["cl_ord_id"]
+    );
+}
+
+#[test]
+fn kraken_futures_wallet_reports_collateral_then_signed_position() {
+    let fake = FakeKraken::start();
+    let balances = super::live::futures::balances_with(
+        "PF_XBTUSD",
+        KrakenCredentials::new(TEST_API_KEY, TEST_API_SECRET).unwrap(),
+        &fake.rest_url,
+        &fake.ws_url,
+    )
+    .unwrap();
+    assert_eq!(balances[0].kind, "deposited collateral");
+    assert_eq!(balances[0].asset, "USD");
+    assert_eq!(balances[0].amount, "20388.4271");
+    assert_eq!(balances[1].kind, "position");
+    assert_eq!(balances[1].amount, "-0.2");
+}
+
+#[test]
+fn kraken_futures_two_keys_resolve_to_one_account() {
+    let fake = FakeKraken::start();
+    for key in [TEST_API_KEY, "second-key"] {
+        let creds = KrakenCredentials::new(key, TEST_API_SECRET).unwrap();
+        assert_eq!(
+            super::account_fingerprint(&fake.rest_url, &creds).unwrap(),
+            super::api_key_fingerprint("same-account")
+        );
+    }
+    assert_eq!(fake.state.lock().unwrap().verified_rest_signatures, 2);
+}
+
+#[test]
+fn kraken_futures_hold_advisory_then_rejection_is_not_fatal() {
+    let fake = FakeKraken::start();
+    let mut venue = connect_futures(&fake).unwrap();
+    let mut order = futures_submit("held", 0.01);
+    order.post_only = false;
+    venue.submit(order).unwrap();
+    let sent = wait_for_ws_method(&fake.state, "add_order");
+    fake.push_ws(json!({
+        "channel":"executions","type":"update","sequence":2,
+        "data":[{"exec_type":"status","held_for_ms":10,"symbol":"PF_XBTUSD",
+                 "order_id":"held-1","timestamp":"2026-12-20T12:00:00Z"}]
+    }));
+    fake.push_ws(json!({
+        "method":"add_order","req_id":sent["req_id"],"success":false,
+        "error":"EOrder:Insufficient funds"
+    }));
+    let events = poll_events_until(&mut venue, 1);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(events[0].event, OrderEvent::Rejected { .. }));
+    venue.check_health().unwrap();
+}
+
+#[test]
+fn kraken_futures_missing_fee_and_bad_later_execution_preserve_valid_fills() {
+    for bad in [
+        json!({"symbol":"PF_XBTUSD", "order_id":"unknown","exec_type":"new"}),
+        json!({"invalid":true}),
+    ] {
+        let fake = FakeKraken::start();
+        let mut venue = connect_futures(&fake).unwrap();
+        venue.submit(futures_submit("fills", 0.01)).unwrap();
+        let sent = wait_for_ws_method(&fake.state, "add_order");
+        fake.push_ws(
+            json!({"method":"add_order","req_id":sent["req_id"],"success":true,
+            "result":{"order_id":"v1"}}),
+        );
+        let fill = |id: &str, liquidity: &str| {
+            json!({
+                "exec_type":"trade","symbol":"PF_XBTUSD","order_id":"v1",
+                "exec_id":id,"side":"buy","last_price":45000,"last_qty":0.002,
+                "liquidity_ind":liquidity
+            })
+        };
+        let mut zero = fill("t3", "m");
+        zero["fees"] = json!([{"asset":"USD","qty":0}]);
+        let mut rebate = fill("t4", "m");
+        rebate["fees"] = json!([{"asset":"USD","qty":-0.01}]);
+        fake.push_ws(json!({
+            "channel":"executions","type":"update","sequence":2,
+            "data":[fill("t1","m"),fill("t2","t"),zero,rebate,bad]
+        }));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while venue.check_health().is_ok() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(venue.check_health().is_err());
+        let fees: Vec<_> = venue
+            .poll_with_timing()
+            .into_iter()
+            .filter_map(|e| match e.event {
+                OrderEvent::Filled { fee_quote, .. } => Some(fee_quote),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fees.len(), 4);
+        for (actual, expected) in fees.into_iter().zip([0.018, 0.045, 0., -0.01]) {
+            assert!((actual - expected).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn kraken_futures_stalled_old_connection_cannot_block_fresh_sweep() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            super::live::futures::cleanup(std::future::pending(), async { Ok(()) }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    });
+}
+
+#[test]
+fn kraken_futures_waits_for_all_matching_cancel_replies_before_next_chunk() {
+    let fake = FakeKraken::start();
+    {
+        let mut st = fake.state.lock().unwrap();
+        st.hold_last_cancel_reply = true;
+        for n in 0..51 {
+            let id = format!("v{n:02}");
+            st.open_orders
+                .insert(id.clone(), json!({"order_id":id,"symbol":"PF_XBTUSD"}));
+        }
+    }
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| drop(connect_futures(&fake).unwrap()));
+        let first = wait_for_ws_method(&fake.state, "cancel_order");
+        assert_eq!(first["params"]["order_id"].as_array().unwrap().len(), 50);
+        std::thread::sleep(Duration::from_millis(100));
+        let before_reply = fake.state.lock().unwrap().cancelled_txids.len();
+        fake.push_ws(json!({"method":"cancel_order","req_id":first["req_id"],
+            "success":true,"result":{"order_id":"v49"}}));
+        worker.join().unwrap();
+        assert_eq!(before_reply, 50);
+    });
+    let st = fake.state.lock().unwrap();
+    assert_eq!(st.cancelled_txids.len(), 51);
+    let ids: Vec<_> = st
+        .ws_received
+        .iter()
+        .filter(|m| m["method"] == "cancel_order")
+        .map(|m| m["req_id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, [1, 2]);
+}
+
+#[test]
+fn kraken_futures_ambiguous_reply_preserves_placement_for_cleanup() {
+    for mut reply in [
+        json!({"method":"add_order","result":{"order_id":"v1"}}),
+        json!({"method":"cancel_order","success":true}),
+    ] {
+        let fake = FakeKraken::start();
+        let mut venue = connect_futures(&fake).unwrap();
+        venue.submit(futures_submit("ambiguous", 0.01)).unwrap();
+        let sent = wait_for_ws_method(&fake.state, "add_order");
+        reply["req_id"] = sent["req_id"].clone();
+        fake.push_ws(reply);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while venue.check_health().is_ok() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(venue.check_health().is_err());
+        assert!(
+            !venue
+                .poll_with_timing()
+                .iter()
+                .any(|e| matches!(e.event, OrderEvent::Rejected { .. }))
+        );
+        drop(venue);
+        assert!(fake.state.lock().unwrap().ws_received.iter().any(|m| {
+            m["method"] == "cancel_order"
+                && m["params"]["cl_ord_id"][0] == sent["params"]["cl_ord_id"]
+        }));
+    }
+}
+
+#[test]
+fn kraken_futures_position_mismatch_expires_without_another_frame() {
+    let fake = FakeKraken::start();
+    let mut venue = connect_futures(&fake).unwrap();
+    fake.push_ws(json!({
+        "channel":"positions", "type":"update",
+        "data":{"futures":[{"tradeable":"PF_XBTUSD","size":1.0}]}
+    }));
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while venue.check_health().is_ok() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        venue
+            .check_health()
+            .unwrap_err()
+            .to_string()
+            .contains("unexplained")
+    );
+}
+
+fn pending_futures_order() -> (super::orders::KrakenOrders, Value) {
+    let units = super::units::OrderUnits {
+        pair: "PF_XBTUSD".into(),
+        base: "BTC".into(),
+        quote: "USD".into(),
+        symbol: "BTCUSDP".into(),
+        wsname: None,
+        altname: None,
+        price_precision: 0,
+        qty_precision: 4,
+        tick_size: 1.,
+        min_quantity: 0.0001,
+        min_notional: 0.,
+    };
+    let mut orders = super::orders::KrakenOrders::new("KRAKEN.BTCUSDP".into(), units, 0);
+    orders.queue_submit(futures_submit("a", 0.01), 0).unwrap();
+    let request = orders.next_requests("token").pop().unwrap();
+    assert!(orders.reply_deadline().is_some());
+    (orders, serde_json::from_str(&request.text).unwrap())
+}
+
+fn futures_trade(id: &str, remaining: f64) -> Value {
+    json!({
+        "symbol":"PF_XBTUSD", "exec_type":"trade", "order_id":"v1",
+        "exec_id":id, "side":"buy","last_price":45000, "last_qty":0.005,
+        "remaining_qty":remaining, "liquidity_ind":"m",
+        "fees":[{"asset":"USD","qty":0.045}]
+    })
+}
+
+#[test]
+fn kraken_futures_early_cancel_retries_once_on_first_acceptance() {
+    for ack_first in [false, true] {
+        let (mut orders, place) = pending_futures_order();
+        orders.queue_cancel(cancel_req("a", None));
+        let cancel: Value = serde_json::from_str(&orders.next_requests("token")[0].text).unwrap();
+        let miss = json!({"req_id":cancel["req_id"], "success":false, "error":"Other:ORDER_FOR_CANCELLATION_NOT_FOUND"});
+        let ack = json!({"req_id":place["req_id"],"success":true,"result":{"order_id":"v1"}});
+        let mut events = vec![];
+        if ack_first {
+            orders
+                .on_futures_reply("add_order", (&ack).into(), 1, &mut events)
+                .unwrap();
+        }
+        orders
+            .on_futures_reply("cancel_order", (&miss).into(), 2, &mut events)
+            .unwrap();
+        if !ack_first {
+            assert!(orders.next_requests("token").is_empty());
+            let mut trade = futures_trade("t1", 0.005);
+            trade["cl_ord_id"] = place["params"]["cl_ord_id"].clone();
+            orders
+                .on_futures_execution(serde_json::from_value(trade).unwrap(), 3, &mut events)
+                .unwrap();
+        }
+        assert!(matches!(events[0].0.event, OrderEvent::Accepted { .. }));
+        assert_eq!(orders.next_requests("token").len(), 1);
+        if !ack_first {
+            orders
+                .on_futures_reply("add_order", (&ack).into(), 4, &mut events)
+                .unwrap();
+        }
+        assert!(orders.next_requests("token").is_empty());
+    }
+}
+
+#[test]
+fn kraken_futures_session_refusals_never_become_cancel_misses() {
+    for error in [
+        "Token(s) not found",
+        "Invalid session",
+        "EAPI:Invalid token",
+        "ESession:Invalid session token",
+        "ESession:Invalid session",
+    ] {
+        let (mut orders, _) = pending_futures_order();
+        orders.queue_cancel(cancel_req("a", None));
+        let cancel: Value = serde_json::from_str(&orders.next_requests("token")[0].text).unwrap();
+        let refusal = json!({"req_id":cancel["req_id"],"success":false,"error":error});
+        let mut events = vec![];
+        assert!(
+            orders
+                .on_futures_reply("cancel_order", (&refusal).into(), 1, &mut events)
+                .is_err()
+        );
+        assert!(events.is_empty());
+        assert_eq!(orders.pending_placement_ids().len(), 1);
+    }
+}
+
+#[test]
+fn kraken_futures_identified_final_fill_releases_earlier_partial_first() {
+    let (mut orders, place) = pending_futures_order();
+    let mut events = vec![];
+    orders
+        .on_futures_execution(
+            serde_json::from_value(futures_trade("first", 0.005)).unwrap(),
+            1,
+            &mut events,
+        )
+        .unwrap();
+    let mut last = futures_trade("last", 0.);
+    last["cl_ord_id"] = place["params"]["cl_ord_id"].clone();
+    orders
+        .on_futures_execution(serde_json::from_value(last).unwrap(), 2, &mut events)
+        .unwrap();
+    assert_eq!(events.len(), 3);
+    assert!(
+        matches!(&events[1].0.event,OrderEvent::Filled{fill_id,left_book:false,..} if fill_id.as_str()=="first")
+    );
+    assert!(
+        matches!(&events[2].0.event,OrderEvent::Filled{fill_id,left_book:true,..} if fill_id.as_str()=="last")
+    );
+    assert_eq!((events[1].1, events[2].1), (1, 2));
+    let ack = json!({"req_id":place["req_id"],"success":true,"result":{"order_id":"v1"}});
+    orders
+        .on_futures_reply("add_order", (&ack).into(), 3, &mut events)
+        .unwrap();
+    assert_eq!(events.len(), 3);
+    assert!(orders.reply_deadline().is_none());
+}
+
+#[test]
+fn kraken_futures_later_submissions_cannot_adopt_unknown_executions() {
+    let (mut orders, place) = pending_futures_order();
+    let mut events = vec![];
+    orders
+        .on_futures_execution(
+            serde_json::from_value(futures_trade("orphan", 0.005)).unwrap(),
+            1,
+            &mut events,
+        )
+        .unwrap();
+    orders.queue_submit(futures_submit("b", 0.01), 1).unwrap();
+    orders.next_requests("token");
+    let ack = json!({"req_id":place["req_id"],"success":true,"result":{"order_id":"unrelated"}});
+    assert!(
+        orders
+            .on_futures_reply("add_order", (&ack).into(), 2, &mut events)
+            .is_err()
+    );
+}
+
+#[test]
+fn kraken_futures_resting_order_cancel_does_not_wait_for_pending_cancel() {
+    let fake = FakeKraken::start();
+    let mut venue = connect_futures(&fake).unwrap();
+    venue.submit(futures_submit("pending", 0.01)).unwrap();
+    wait_for_ws_method(&fake.state, "add_order");
+    {
+        let mut state = fake.state.lock().unwrap();
+        state.hold_client_cancel_reply = true;
+        state.open_orders.insert(
+            "visible".into(),
+            json!({"order_id":"visible","symbol":"PF_XBTUSD","exec_type":"new"}),
+        );
+    }
+    fake.push_ws(json!({"channel":"executions","type":"update","sequence":4,"data":[]}));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while fake.state.lock().unwrap().cancelled_txids.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    {
+        let mut state = fake.state.lock().unwrap();
+        state.hold_client_cancel_reply = false;
+        assert_eq!(state.cancelled_txids, ["visible"]);
+    }
+    assert!(venue.verify_shutdown().is_err());
+}
+
+#[test]
+fn kraken_futures_unavailable_margin_preserves_position_without_inventing_collateral() {
+    let fake = FakeKraken::start();
+    for unavailable in [true, false] {
+        let mut state = fake.state.lock().unwrap();
+        state.margin_unavailable = unavailable;
+        state.omit_collateral = !unavailable;
+        drop(state);
+        let balances = super::live::futures::balances_with(
+            "PF_XBTUSD",
+            KrakenCredentials::new(TEST_API_KEY, TEST_API_SECRET).unwrap(),
+            &fake.rest_url,
+            &fake.ws_url,
+        )
+        .unwrap();
+        assert_eq!(balances.len(), 1);
+        assert_eq!(balances[0].kind, "position");
+        assert_eq!(balances[0].amount, "-0.2");
+    }
+}
+
+#[test]
+fn kraken_futures_unbound_trade_blocks_later_orders_until_ack() {
+    let (mut orders, first) = pending_futures_order();
+    orders.queue_submit(futures_submit("b", 0.01), 0).unwrap();
+    let second: Value = serde_json::from_str(&orders.next_requests("token")[0].text).unwrap();
+    let mut events = vec![];
+    let ack = json!({"req_id":second["req_id"],"success":true,"result":{"order_id":"v2"}});
+    orders
+        .on_futures_reply("add_order", (&ack).into(), 1, &mut events)
+        .unwrap();
+    events.clear();
+    for (time, id) in [(2, "v1"), (3, "v2")] {
+        let mut trade = futures_trade(id, 0.005);
+        trade["order_id"] = json!(id);
+        orders
+            .on_futures_execution(serde_json::from_value(trade).unwrap(), time, &mut events)
+            .unwrap();
+        assert!(events.is_empty());
+    }
+    let ack = json!({"req_id":first["req_id"],"success":true,"result":{"order_id":"v1"}});
+    orders
+        .on_futures_reply("add_order", (&ack).into(), 4, &mut events)
+        .unwrap();
+    let times: Vec<_> = events
+        .iter()
+        .filter_map(|(event, t)| matches!(event.event, OrderEvent::Filled { .. }).then_some(*t))
+        .collect();
+    assert_eq!(times, [2, 3]);
+}
+
+#[test]
+fn kraken_futures_empty_snapshot_alone_cannot_prove_cancellation() {
+    let fake = FakeKraken::start();
+    let mut venue = connect_futures(&fake).unwrap();
+    venue.submit(futures_submit("a", 0.005)).unwrap();
+    let place = wait_for_ws_method(&fake.state, "add_order");
+    fake.push_ws(json!({"method":"add_order","req_id":place["req_id"],"success":true,"result":{"order_id":"v1"}}));
+    assert_eq!(poll_events_until(&mut venue, 1).len(), 1);
+    let error = venue.verify_shutdown().unwrap_err();
+    assert!(error.message().contains("accounting incomplete"), "{error}");
+}
+
+#[test]
+fn kraken_futures_shutdown_accounts_for_a_trade_racing_the_cancel() {
+    let fake = FakeKraken::start();
+    let mut venue = connect_futures(&fake).unwrap();
+    venue.submit(futures_submit("a", 0.005)).unwrap();
+    let place = wait_for_ws_method(&fake.state, "add_order");
+    fake.push_ws(json!({"method":"add_order","req_id":place["req_id"],"success":true,"result":{"order_id":"v1"}}));
+    poll_events_until(&mut venue, 1);
+    std::thread::scope(|scope| {
+        let done = scope.spawn(|| venue.verify_shutdown());
+        wait_for_ws_method(&fake.state, "cancel_order");
+        fake.push_ws(json!({"channel":"executions","type":"update","sequence":2,"data":[futures_trade("final",0.)]}));
+        done.join().unwrap().unwrap();
+    });
+    let events = poll_events_until(&mut venue, 1);
+    assert!(matches!(&events[0].event,OrderEvent::Filled{fill_id,..} if fill_id.as_str()=="final"));
+}

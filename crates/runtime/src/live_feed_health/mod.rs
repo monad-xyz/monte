@@ -293,6 +293,11 @@ impl FeedSequences {
         {
             return;
         }
+        if self.reseeding.contains(instrument)
+            && SourceExchange::from_instrument(instrument) == SourceExchange::KrakenFutures
+        {
+            return;
+        }
         let qualifies = match tracked.recovery {
             BookRecovery::Ineligible => false,
             BookRecovery::SnapshotOnly => packet.updates().iter().any(|update| {
@@ -781,8 +786,23 @@ pub(crate) fn prepare_packet(
     let age_change = (!skip_age)
         .then(|| update_feed_age(market_data, &packet, envelope, now_ns, &silence.age_policy))
         .flatten();
+    // A trade can be the first packet of a restarted Futures publisher.
+    // Keep the prior book unavailable even for publishers without a marker.
+    let instrument = packet.instrument();
+    let restarting = (!sequences.reseeding.is_empty()
+        && sequences.reseeding.contains(instrument)
+        && SourceExchange::from_instrument(instrument) == SourceExchange::KrakenFutures)
+        .then(|| instrument.clone());
     let (packet, unexpected_snapshots) =
         without_seeded_recorder_snapshots(packet, market_data, sequences);
+    if let Some(instrument) = restarting
+        && sequences
+            .feeds
+            .get(&instrument)
+            .is_none_or(|feed| feed.hold_until_ns.is_none())
+    {
+        market_data.set_feed_gapped(&instrument, sequences.reseeding.contains(&instrument));
+    }
     // Older deltas still apply, but cannot establish post-gap book freshness.
     if let (Some(kept), Some(meta)) = (&packet, envelope)
         && !silence.last_envelope_was_strictly_older(kept.instrument())

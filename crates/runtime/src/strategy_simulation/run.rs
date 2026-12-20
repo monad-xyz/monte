@@ -714,6 +714,7 @@ fn simulator_configs(
             clock: simulator.clock.into(),
             response_latency_ms: simulator.response_latency_ms,
             lighter_account_type: simulator.account_type.map(Into::into),
+            kraken_futures: spec.kraken_futures.get(&simulator.instrument).copied(),
             ..config
         };
         (simulator.instrument.clone(), config)

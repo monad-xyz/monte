@@ -4,9 +4,12 @@ use monte_core::fees::{MAX_FEE_BPS, valid_fee_bps};
 use monte_core::{InstrumentId, Timestamp};
 use monte_engine::SourceExchange;
 use monte_execution::FeeBps;
-use monte_market_data::replay::{recorded_base_asset, recorded_size_rules};
+use monte_market_data::replay::{
+    recorded_base_asset, recorded_kraken_futures_definition, recorded_size_rules,
+};
 use monte_simulator::{
-    LighterAccountType, OrderBookExchangeSimulator, SimulatorClock, supports_venue_time,
+    KrakenFuturesRules, LighterAccountType, OrderBookExchangeSimulator, SimulatorClock,
+    supports_venue_time,
 };
 use monte_strategy::OrderSizeRules;
 use monte_venues::fees::{
@@ -88,6 +91,7 @@ pub(crate) struct SimulationSpec {
     pub(crate) end_ns: Timestamp,
     pub(crate) init_ns: Option<Timestamp>,
     pub(crate) default_tick_size: f64,
+    pub(crate) kraken_futures: BTreeMap<InstrumentId, KrakenFuturesRules>,
     pub(crate) tick_sizes: BTreeMap<InstrumentId, f64>,
     pub(crate) size_steps: BTreeMap<InstrumentId, f64>,
     pub(crate) min_order_notionals: BTreeMap<InstrumentId, f64>,
@@ -139,8 +143,9 @@ impl SimulationSpec {
             .with_context(|| format!("failed to parse {}", path.display()))?;
         let strategy_cases = raw.load_strategy_cases(path)?;
         let simulators = raw.load_simulators()?;
-        let spec = Self {
+        let mut spec = Self {
             strategy_cases,
+            kraken_futures: BTreeMap::new(),
             market_data_root: raw.market_data_root,
             // Two names for one market (`KURU1.MONUSDC`, `KURU1.MONUSDC`) read
             // as one instrument; replay it once.
@@ -157,8 +162,50 @@ impl SimulationSpec {
             fees: BTreeMap::new(),
             gas: BTreeMap::new(),
         };
+        let mut futures_sizes = BTreeMap::new();
+        for simulator in &spec.simulators {
+            let instrument = &simulator.instrument;
+            if SourceExchange::from_instrument(instrument) != SourceExchange::KrakenFutures {
+                continue;
+            }
+            let Some((definition, sizes)) = recorded_kraken_futures_definition(
+                &spec.market_data_root,
+                instrument.as_str(),
+                spec.start_ns,
+                spec.end_ns,
+            )?
+            else {
+                continue;
+            };
+            futures_sizes.insert(instrument.clone(), sizes);
+            let tick_size: f64 = definition
+                .tick_size
+                .context("missing Kraken Futures tick")?
+                .parse()?;
+            let configured = *spec
+                .tick_sizes
+                .entry(instrument.clone())
+                .or_insert(tick_size);
+            let ticks = configured / tick_size;
+            if !ticks.is_finite()
+                || ticks.round() < 1.
+                || (ticks - ticks.round()).abs() > ticks * 1e-9
+            {
+                bail!(
+                    "{instrument} tick_size {configured} must be a positive multiple of {tick_size}"
+                );
+            }
+            spec.kraken_futures.insert(
+                instrument.clone(),
+                KrakenFuturesRules {
+                    tick_size,
+                    price_precision: definition.price_precision,
+                    maker_protection_millis: definition.maker_protection_millis.unwrap_or(0),
+                },
+            );
+        }
         spec.validate_with_registry(validation_registry)?;
-        let order_rules = spec.resolve_order_rules()?;
+        let order_rules = spec.resolve_order_rules(&futures_sizes)?;
         let fees = resolve_fees(&spec.simulators, &raw.fees_bps)?;
         let simulated: BTreeSet<&InstrumentId> = spec
             .simulators
@@ -182,7 +229,10 @@ impl SimulationSpec {
     /// recording. Hyperliquid main-dex perp (10 USDC) and HIP-4 outcome (1 USDC)
     /// minimums, which recordings do not carry, are the ones live order entry
     /// applies. An instrument with none of these has none.
-    fn resolve_order_rules(&self) -> Result<BTreeMap<InstrumentId, OrderSizeRules>> {
+    fn resolve_order_rules(
+        &self,
+        futures_sizes: &BTreeMap<InstrumentId, monte_market_data::replay::RecordedSizeRules>,
+    ) -> Result<BTreeMap<InstrumentId, OrderSizeRules>> {
         let instruments: BTreeSet<&InstrumentId> = self
             .simulators
             .iter()
@@ -192,9 +242,15 @@ impl SimulationSpec {
             .collect();
         let mut rules = BTreeMap::new();
         for instrument in instruments {
-            let recorded = recorded_size_rules(&self.market_data_root, instrument.as_str())
-                .with_context(|| format!("failed to read {instrument}'s recorded size rules"))?
-                .unwrap_or_default();
+            let recorded = if SourceExchange::from_instrument(instrument)
+                == SourceExchange::KrakenFutures
+            {
+                futures_sizes.get(instrument).copied().unwrap_or_default()
+            } else {
+                recorded_size_rules(&self.market_data_root, instrument.as_str())
+                    .with_context(|| format!("failed to read {instrument}'s recorded size rules"))?
+                    .unwrap_or_default()
+            };
             let mut instrument_rules = build_order_rules(
                 instrument,
                 self.size_steps.get(instrument).copied(),
@@ -1064,6 +1120,7 @@ mod tests {
             "HYPERLIQUID.BTCUSDCP",
             "HYPERLIQUID.OUTCOME.53892_YES",
             "KRAKEN.BTCUSD",
+            "KRAKEN.BTCUSDP",
             "LIGHTER.BTCUSDCP",
             "OKX.BTCUSDT",
             "OKX.BTCUSDTP",

@@ -45,6 +45,7 @@ pub fn venue_starting_positions(
         {
             AccountRead::Position
         }
+        VenueConfig::Kraken(venue) if venue.is_perp() => AccountRead::Position,
         VenueConfig::Okx(venue) if venue.is_perp() => AccountRead::Position,
         VenueConfig::Based(venue) if venue.is_perp() => AccountRead::Position,
         VenueConfig::Binance(venue) if venue.is_perp() => AccountRead::Position,

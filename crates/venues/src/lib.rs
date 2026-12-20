@@ -18,6 +18,7 @@ pub mod hellotrade;
 pub mod hyperliquid;
 pub mod kalshi;
 pub mod kraken;
+pub mod kraken_futures;
 pub mod kucoin;
 pub mod kuru;
 pub mod kuru2;

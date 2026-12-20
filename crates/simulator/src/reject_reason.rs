@@ -4,6 +4,8 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RejectReason {
     DuplicateSimulatedOrder,
+    MaximumOrderNotional,
+    InvalidTick,
     PostOnlyWouldCrossSimulatedLiquidity,
     PostOnlyWouldCrossRestingLiquidity,
     UnknownSimulatedOrder,
@@ -18,6 +20,8 @@ impl RejectReason {
     pub fn id(self) -> &'static str {
         match self {
             Self::DuplicateSimulatedOrder => "duplicate_simulated_order",
+            Self::MaximumOrderNotional => "maximum_order_notional",
+            Self::InvalidTick => "invalid_tick",
             Self::PostOnlyWouldCrossSimulatedLiquidity => {
                 "post_only_would_cross_simulated_liquidity"
             }
@@ -37,6 +41,8 @@ impl RejectReason {
         let id = self.id().to_owned();
         match self {
             Self::DuplicateSimulatedOrder => Execution::InvalidOrder(id),
+            Self::MaximumOrderNotional => Execution::InvalidSize(id),
+            Self::InvalidTick => Execution::InvalidPrice(id),
             Self::PostOnlyWouldCrossSimulatedLiquidity
             | Self::PostOnlyWouldCrossRestingLiquidity => Execution::PostOnlyWouldCross(id),
             Self::UnknownSimulatedOrder => Execution::OrderNotLive(id),

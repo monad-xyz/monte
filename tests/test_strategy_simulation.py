@@ -2327,6 +2327,43 @@ class StrategySimulationTests(unittest.TestCase):
         self.assertEqual(len(swept), 4)
         self.assertAlmostEqual(sum(float(row["quantity"]) for row in swept), 0.00084)
 
+    def test_kraken_futures_btcusdp_simulation(self) -> None:
+        """A post-only Quoter trades against the recorded Unified level book."""
+        fixture = self.FIXTURES / "simulations" / "kraken_futures_btcusdp_2026-12-20"
+        spec = json.loads((fixture / "simulation.json").read_text())
+        with TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            spec["strategy_path"] = str(fixture / "strategy.json")
+            spec["market_data_root"] = str(self.FIXTURES / "market_data")
+            spec["output"] = {
+                key: str(tmp / Path(path).name) for key, path in spec["output"].items()
+            }
+            config = tmp / "simulation.json"
+            instrument = "KRAKEN.BTCUSDP"
+            spec["tick_sizes"][instrument] = 0.1
+            config.write_text(json.dumps(spec))
+            invalid = run_strategy_simulation_binary(config, self.REPO_ROOT)
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertIn("positive multiple", invalid.stderr)
+
+            # The recorded one-dollar tick takes precedence over the generic
+            # fallback when the spec has no override for this instrument.
+            spec["default_tick_size"] = 0.000001
+            del spec["tick_sizes"][instrument]
+            config.write_text(json.dumps(spec))
+            result = run_strategy_simulation_binary(config, self.REPO_ROOT)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            summary = self.load_result_fixture(fixture, result.stdout)
+            stats = summary["instr_stats"]["KRAKEN.BTCUSDP"]
+            self.assertEqual(stats["aggr_volume"], 0)
+            # Six fills from trades and twelve from crossing book updates.
+            # One resting order fills in two parts.
+            self.assertEqual(stats["num_fills"], 18)
+            self.assertAlmostEqual(stats["pass_volume"], 0.017)
+            self.assertAlmostEqual(stats["ending_position"], 0.001)
+            for name in ("actions.csv", "responses.csv", "fills.csv", "states.csv"):
+                self.assert_matches_fixture(tmp, fixture, name)
+
     def test_extended_btcusdcp_simulation_matches_fixtures(self) -> None:
         """EXTENDED.BTCUSDCP, a level venue merging 100 ms full-depth deltas
         with 10 ms BBO snapshots and a 5 ms book lead. A post-only modify

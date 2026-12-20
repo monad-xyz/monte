@@ -264,6 +264,14 @@ impl WorkerOutput {
         live_wake::wake();
     }
 
+    /// Report a batch whose events may have been observed on different reads.
+    pub(crate) fn emit_observed(&self, events: impl IntoIterator<Item = (VenueEvent, Timestamp)>) {
+        for (event, observed) in events {
+            self.send_event(event, observed);
+        }
+        live_wake::wake();
+    }
+
     fn send_event(&self, event: VenueEvent, observed: Timestamp) {
         let timing = ResponseLifecycleTimestamps {
             answer_observed_ts: Some(observed),
@@ -323,6 +331,15 @@ impl WorkerOutput {
             self.stopped = true;
             let _ = self.fatal.send(fatal);
             live_wake::wake();
+        }
+    }
+
+    // Cleanup can fail independently after the session has already stopped.
+    pub(crate) fn cleanup_failed(&mut self, error: ExecutionError) {
+        if self.stopped {
+            let _ = self.fatal.send(error);
+        } else {
+            self.stop(error);
         }
     }
 
@@ -432,6 +449,7 @@ pub struct WorkerVenue {
     venue_times: Receiver<VenueTime>,
     fatal: Receiver<ExecutionError>,
     health: Option<ExecutionError>,
+    verify_shutdown: bool,
     /// What the worker's sends have spent on gas; zero on a venue without gas.
     gas_spent: GasSpent,
     worker: Option<JoinHandle<()>>,
@@ -470,9 +488,37 @@ impl WorkerVenue {
             venue_times,
             fatal,
             health: None,
+            verify_shutdown: false,
             gas_spent: GasSpent::default(),
             worker: Some(worker),
         })
+    }
+
+    pub(crate) fn with_verified_shutdown(mut self) -> Self {
+        self.verify_shutdown = true;
+        self
+    }
+
+    /// Stop accepting commands and wait for the session's final account sweep.
+    pub fn verify_shutdown(&mut self) -> Result<(), ExecutionError> {
+        if !self.verify_shutdown {
+            return Ok(());
+        }
+        self.commands = None;
+        if let Some(worker) = self.worker.take() {
+            worker
+                .join()
+                .map_err(|_| ExecutionError::new("venue worker panicked during shutdown"))?;
+        }
+        // The session fault may already have been observed by check_health.
+        // Joining guarantees any subsequent sweep failure is available too.
+        for error in self.fatal.try_iter() {
+            self.health = Some(match self.health.take() {
+                Some(initial) => ExecutionError::new(format!("{initial}; {error}")),
+                None => error,
+            });
+        }
+        self.check_health()
     }
 
     /// Report `gas_spent`, which the worker's sends add to.
@@ -661,6 +707,20 @@ mod tests {
             post_only: true,
             reference_price: None,
         }
+    }
+
+    #[test]
+    fn verified_shutdown_preserves_both_session_and_cleanup_errors() {
+        let (commands, _rx) = mpsc::sync_channel(1);
+        let mut venue = WorkerVenue::spawn("Test", "test-cleanup", commands, |mut output| {
+            output.stop(ExecutionError::new("session lost"));
+            output.cleanup_failed(ExecutionError::new("sweep failed"));
+        })
+        .unwrap()
+        .with_verified_shutdown();
+        let error = venue.verify_shutdown().unwrap_err();
+        assert!(error.message().contains("session lost"), "{error}");
+        assert!(error.message().contains("sweep failed"), "{error}");
     }
 
     #[test]

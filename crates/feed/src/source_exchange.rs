@@ -18,6 +18,7 @@ pub enum SourceExchange {
     Hyperliquid,
     Kalshi,
     Kraken,
+    KrakenFutures,
     Kucoin,
     Kuru,
     /// Kuru's second-generation spot protocol (AccountCore custody, packed
@@ -82,6 +83,7 @@ impl SourceExchange {
             Some(("GATE", _)) => Self::Gate,
             Some(("HYPERLIQUID", _)) => Self::Hyperliquid,
             Some(("KALSHI", _)) => Self::Kalshi,
+            Some(("KRAKEN", symbol)) if monte_core::is_perp_symbol(symbol) => Self::KrakenFutures,
             Some(("KRAKEN", _)) => Self::Kraken,
             Some(("KUCOIN", _)) => Self::Kucoin,
             Some(("KURU1", _)) => Self::Kuru,
@@ -133,6 +135,7 @@ impl SourceExchange {
             | Self::Hyperliquid
             | Self::Kalshi
             | Self::Kraken
+            | Self::KrakenFutures
             | Self::Kucoin
             | Self::Lighter
             | Self::Okx
@@ -170,6 +173,7 @@ impl SourceExchange {
             | Self::Hyperliquid
             | Self::Kalshi
             | Self::Kraken
+            | Self::KrakenFutures
             | Self::Kucoin
             | Self::Lighter
             | Self::Okx
@@ -209,6 +213,7 @@ impl SourceExchange {
             | Self::Extended
             | Self::Gate
             | Self::Kraken
+            | Self::KrakenFutures
             | Self::Kucoin
             | Self::Lighter
             | Self::Okx
@@ -279,6 +284,7 @@ impl SourceExchange {
             | Self::HelloTrade
             | Self::Kalshi
             | Self::Kraken
+            | Self::KrakenFutures
             | Self::Kucoin
             | Self::Kuru
             | Self::Kuru2
@@ -340,6 +346,7 @@ impl SourceExchange {
             | Self::Slipstream
             | Self::Upbit
             | Self::DatabentoMbo(_)
+            | Self::KrakenFutures
             | Self::Other(_) => false,
         }
     }

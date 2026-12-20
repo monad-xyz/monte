@@ -137,6 +137,7 @@ nanoseconds:
 | **Gate** — trades (`trades`) | `receivedTimestampNs` | `result.create_time_us` (μs, falls back to `create_time_ms` / `create_time` / envelope `time_us`) | Envelope `time_us` (μs, falls back to `time_ms` / `time`) |
 | **Hyperliquid** — book (`l2` -> `L2Book`, `bbo`; legacy `l2Book`) & trades | `receivedTimestampNs` | Server `time` | — (not archived separately) |
 | **Kraken** — book & trades | `receivedTimestampNs` | Message `timestamp` (minute images use write time) | — (not archived separately) |
+| **Kraken Futures** — book & trades | `receivedTimestampNs` | RFC 3339 `timestamp` (minute images use write time) | — |
 | **KuCoin** — book (`obu`, `increment@10ms`) | `receivedTimestampNs` | `d.M` (ns matching-engine time; minute images use write time) | `P` (ns publish time; `null` on minute images) |
 | **KuCoin** — trades (`trade`) | `receivedTimestampNs` | `d.M` (ns matching-engine time) | `P` (ns publish time) |
 | **Lighter** — book (`order_book`) | `receivedTimestampNs` | `last_updated_at` (μs) | — (not archived separately) |

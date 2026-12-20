@@ -323,9 +323,11 @@ impl LevelEvent {
         let mut updates = self.updates(timestamp, instrument)?;
         super::mark_venue_time(&mut updates, venue_timestamp_ns);
         if let Some(source_sequence) = source_sequence
-            && updates
-                .first()
-                .is_some_and(|u| u.header.source_exchange.trades_lead_the_book_by_sequence())
+            && updates.first().is_some_and(|u| {
+                let source = &u.header.source_exchange;
+                source.trades_lead_the_book_by_sequence()
+                    || *source == SourceExchange::KrakenFutures
+            })
         {
             for update in &mut updates {
                 update.header.source_sequence = Some(source_sequence);
