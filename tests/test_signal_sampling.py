@@ -2658,6 +2658,7 @@ output_path.write_text("timestamp,value\\n1,2\\n")
             acc_default,
             acc_no_reset,
             acc_with_reset,
+            Accumulator(Constant(10.0), maybe_snap),
             Accumulator(maybe_snap, maybe_snap),
             Accumulator(maybe_snap, maybe_snap, invalid_as_zero=False),
             Accumulator(Constant(10.0), clock, maybe_reset),
