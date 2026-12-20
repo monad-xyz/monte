@@ -3,8 +3,8 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 
-const chartSource = readFileSync(new URL("../../../crates/live_viewer/src/ui/strategy_chart.js", import.meta.url), "utf8");
-const viewerSource = readFileSync(new URL("../../../crates/live_viewer/src/ui/viewer.js", import.meta.url), "utf8");
+const chartSource = readFileSync(new URL("../src/ui/strategy_chart.js", import.meta.url), "utf8");
+const viewerSource = readFileSync(new URL("../src/ui/viewer.js", import.meta.url), "utf8");
 
 function charts() {
   const context = vm.createContext({ window: {} });

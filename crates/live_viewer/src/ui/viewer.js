@@ -112,14 +112,12 @@ const els = {
   chartTitle: document.getElementById("chart-title"),
   chartBody: document.getElementById("chart-body"),
   chartClose: document.getElementById("chart-close"),
-  available: document.getElementById("available"),
   ladders: document.getElementById("ladders"),
   statusText: document.getElementById("status-text"),
   statusDot: document.getElementById("status-dot"),
   themeToggle: document.getElementById("theme-toggle"),
 };
 
-const marketFilters = els.available ? new window.MarketFilters(els.available) : null;
 const strategyFilters = new window.StrategyFilters(document.getElementById("strategy-filters"),
   () => renderStrategyPanel({ force: true }));
 
@@ -266,7 +264,6 @@ function updateInstrumentShortcutVisibility() {
 }
 
 function openInstrumentMenu() {
-  if (marketFilters) marketFilters.close();
   if (marketChartHover.size > 0) {
     marketChartHover.clear();
     drawVisibleMarketCharts();
@@ -358,16 +355,6 @@ els.instrumentPicker.addEventListener("focusout", event => {
   if (!els.instrumentPicker.contains(event.relatedTarget)) closeInstrumentMenu();
 });
 window.addEventListener("resize", positionInstrumentMenu);
-
-if (els.available) {
-  els.available.addEventListener("click", event => {
-    const button = event.target.closest("button[data-feed]");
-    if (!button) return;
-    ladders.add(button.dataset.feed);
-    syncUrlParams();
-    renderLadders();
-  });
-}
 
 els.strategyPanel.addEventListener("input", event => {
   const control = event.target.closest("[data-strategy-control]");
@@ -779,7 +766,7 @@ function render() {
   if (els.strategiesPanel.open) {
     renderStrategyPanel();
   }
-  renderAvailable();
+  renderInstrumentOptions();
   renderLadders();
 }
 
@@ -1663,13 +1650,6 @@ function renderStatus() {
   const label = latestStatus.connection || "unknown";
   els.statusText.textContent = `${label}: ${latestStatus.message || ""}`;
   els.statusDot.classList.toggle("connected", label === "connected");
-}
-
-function renderAvailable() {
-  const instruments = Array.from(feeds.keys()).sort();
-  renderInstrumentOptions();
-
-  if (marketFilters) marketFilters.update(instruments);
 }
 
 const ladderMotion = new window.LadderMotion();

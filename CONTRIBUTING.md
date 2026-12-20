@@ -18,7 +18,7 @@ By submitting a pull request, you agree that your contributions are licensed und
 
 - **Rust:** `1.95+` (declared in [Cargo.toml](Cargo.toml))
 - **Python:** `3.10+` (`3.12` is used in CI)
-- **Node.js & npm:** only needed when working on `data-dashboard/` or `apps/live-viewer/`
+- **Node.js & npm:** used for the Data Dashboard, docs site, and LiveViewer UI tests
 
 ### Local Installation
 

@@ -40,7 +40,8 @@ jobs:
           node-version: "22"
       - name: JavaScript tests
         run: |
-          npm --prefix apps/live-viewer test
+          for file in crates/live_viewer/src/ui/*.js; do node --check "$file"; done
+          node --test crates/live_viewer/tests/*.test.mjs
           npm --prefix data-dashboard test
       - name: Repository invariants & docs link check
         run: |

@@ -295,4 +295,4 @@ Each Rust crate's responsibility and the dependency rules between them are in
 | Add a **Market Data Venue / Recorder** | `crates/market_data/` + `crates/market_data_recorder/` + `crates/venues/`, `src/monte/market_data/catalog.py` ([New Market Data Sources](../checklists/new-market-data-source.md)) |
 | Add a **Live Order-Entry Venue** | `crates/venues/` + `crates/core/src/venue_capabilities.rs` + `crates/runtime/` ([New Trading Venues](../checklists/new-trading-venue.md)) |
 | Change **Deployment** scripts or systemd generation | `scripts/deployment/`, `src/monte/deployment/` |
-| Change **LiveViewer** or **Docs site** | `apps/live-viewer/`, `apps/docs/` |
+| Change **LiveViewer** or **Docs site** | `crates/live_viewer/`, `apps/docs/` |

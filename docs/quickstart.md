@@ -223,7 +223,7 @@ fit together:
 | `crates/` | Rust | Performance-critical engine: `market_data` (recorders & normalizers), `signals` (reactive Signal DAG), `simulator` (queue-accurate exchange sim), `runtime` (`monte_bot`), `venues` (live order entry). |
 | `examples/` | Python / Jupyter | Runnable end-to-end scripts (`local_quickstart.py`, `build_strategy.ipynb`). |
 | `scripts/` | Python / Shell | CLI entry points for deployment (`scripts/deployment/`), market stats, backfills, and research. |
-| `apps/` | TypeScript / Rust | `apps/live-viewer` (real-time order-book & strategy UI) and `apps/docs` (this docs site). |
+| `apps/docs/` | TypeScript | VitePress documentation site. |
 | `docker/` | Docker | Local LiveViewer + multi-venue recorder stack (`docker-compose.yml`). |
 | `control-repo-example/` | JSON / CSV | Template for your private production config repo. |
 

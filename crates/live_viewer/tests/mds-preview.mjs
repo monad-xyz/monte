@@ -1,11 +1,10 @@
 // Local design reference. No NATS connection or strategy control endpoint.
-// Run: node apps/live-viewer/tests/mds-preview.mjs
+// Run: node crates/live_viewer/tests/mds-preview.mjs
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
-const ui = new URL('../../../crates/live_viewer/src/ui/', import.meta.url);
-const shared = new URL('../', import.meta.url);
+const ui = new URL('../src/ui/', import.meta.url);
 const read = (base, path) => readFileSync(new URL(path, base), 'utf8');
-const styles = () => ['fonts.css', 'viewer.css'].map(name => read(ui, name)).join('\n') + read(shared, 'market-filters.css');
+const styles = () => ['fonts.css', 'viewer.css'].map(name => read(ui, name)).join('\n');
 const instruments = ['CRYSTAL.MONUSDC', 'HELLOTRADE.BTCUSDCP', 'KURU2.WETHUSDC', 'HYPERLIQUID.BTCUSDCP'];
 const modes = ['Normal', 'ReducePosition', 'Stopped', 'Normal'];
 const ages = [0, 5000, 12000, null];
@@ -83,5 +82,5 @@ createServer((req, res) => {
     res.end(shell(theme, `<body><main><h1>MDS viewer component reference</h1><p>Local adapters. Blue Online telemetry is a product exception.</p><section style="display:flex;flex-wrap:wrap;gap:16px">${badges.map(([cls,text])=>`<span class="${cls}">${text}</span>`).join('')}</section><p><button>Log</button> <button disabled>Disabled</button> <button class="active">Risk</button></p><p><label>Search <input placeholder="Search instruments"></label></p><p><label>Mode <select><option>ReducePosition</option></select></label></p><p><label><input type="checkbox" checked style="height:auto;min-width:0"> Follow</label></p><p id="font-check">Loading fonts</p></main></body>`, `document.fonts.ready.then(()=>{ document.getElementById('font-check').textContent = Array.from(document.fonts).map(f=>f.family+' '+f.weight+': '+f.status).join('; '); });`));
     return;
   }
-  res.end(shell(theme, read(ui,'body.html').replace('class="read-only-tag" hidden','class="read-only-tag"'), read(shared,'market-filters.js')+'\n'+['strategy_chart.js', 'strategy_filters.js', 'ladder_motion.js', 'viewer.js'].map(name => read(ui, name)).join('\n')));
+  res.end(shell(theme, read(ui,'body.html').replace('class="read-only-tag" hidden','class="read-only-tag"'), ['strategy_chart.js', 'strategy_filters.js', 'ladder_motion.js', 'viewer.js'].map(name => read(ui, name)).join('\n')));
 }).listen(8799, '127.0.0.1', () => console.log('MDS reference: http://127.0.0.1:8799/reference (theme=light|dark), /viewer, /frame?width=390&height=400'));

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import test from 'node:test';
-const source = readFileSync(new URL('../../../crates/live_viewer/src/ui/strategy_filters.js', import.meta.url), 'utf8');
+const source = readFileSync(new URL('../src/ui/strategy_filters.js', import.meta.url), 'utf8');
 function filters(search = '') {
   const window = {location: {search, href: `http://localhost/viewer${search}`}, history: {replaceState(_, __, url) {window.location.href = String(url); window.location.search = url.search;}}};
   vm.runInNewContext(source, {window, URL, URLSearchParams});

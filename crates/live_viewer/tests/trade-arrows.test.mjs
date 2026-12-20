@@ -3,7 +3,7 @@ import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 import test from 'node:test';
 
-const source = readFileSync(new URL('../../../crates/live_viewer/src/ui/ladder_motion.js', import.meta.url), 'utf8');
+const source = readFileSync(new URL('../src/ui/ladder_motion.js', import.meta.url), 'utf8');
 const trade = (price, side = 'buy', extra = {}) => ({price, side, quantity: 10, count: 1,
   last_trade_unix_ms: 10000, ...extra});
 function fixture(reduced = false) {

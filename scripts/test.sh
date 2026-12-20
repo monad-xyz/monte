@@ -4,7 +4,7 @@
 #   2. Profiling feature compilation check
 #   3. Deterministic live-bot simulation_test scenarios + fixed seed sweep
 #   4. Pre-build Rust binaries once and run Python tests without target/ lock contention
-#   5. JS tests (apps/live-viewer, data-dashboard) and docs link check
+#   5. JS tests (crates/live_viewer, data-dashboard) and docs link check
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -71,7 +71,8 @@ else
 fi
 
 echo "==> JavaScript tests"
-npm --prefix apps/live-viewer test
+for file in crates/live_viewer/src/ui/*.js; do node --check "$file"; done
+node --test crates/live_viewer/tests/*.test.mjs
 npm --prefix data-dashboard test
 
 echo "==> Repository invariants & docs link check"

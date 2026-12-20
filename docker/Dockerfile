@@ -4,10 +4,9 @@ FROM rust:1.95-bookworm AS builder
 
 WORKDIR /workspace
 
-# Copy workspace manifests, crates, and shared LiveViewer UI assets.
+# Copy workspace manifests and crates.
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
-COPY apps/live-viewer/market-filters.css apps/live-viewer/market-filters.js ./apps/live-viewer/
 
 RUN cargo build --release --locked \
     -p monte-market-data-recorder \

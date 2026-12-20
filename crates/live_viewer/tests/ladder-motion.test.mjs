@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 import test from 'node:test';
-const source = readFileSync(new URL('../../../crates/live_viewer/src/ui/ladder_motion.js', import.meta.url), 'utf8');
+const source = readFileSync(new URL('../src/ui/ladder_motion.js', import.meta.url), 'utf8');
 function tracker(globals = {}) {
   const window = globals.window || {matchMedia: () => ({matches: false})};
   vm.runInNewContext(source, {window, ...globals});

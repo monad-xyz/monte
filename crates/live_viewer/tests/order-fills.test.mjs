@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import test from 'node:test';
 
-const source = readFileSync(new URL('../../../crates/live_viewer/src/ui/viewer.js', import.meta.url), 'utf8');
+const source = readFileSync(new URL('../src/ui/viewer.js', import.meta.url), 'utf8');
 function page() {
   const strategy = {active_orders: []};
   const context = vm.createContext({strategies: new Map([['example', strategy]]), escapeHtml: String,

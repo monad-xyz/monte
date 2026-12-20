@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 
-const source = readFileSync(new URL("../../../crates/live_viewer/src/ui/viewer.js", import.meta.url), "utf8");
+const source = readFileSync(new URL("../src/ui/viewer.js", import.meta.url), "utf8");
 function page() {
   const actor = { actor_id: "bid", instrument: "TEST.USD", valuation: "signal", fair_value_number: 101, fair_value_is_valid: true };
   const strategy = { strategy_id: "one", session_id: "session", actors: [actor], online: true };
