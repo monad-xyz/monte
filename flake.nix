@@ -204,6 +204,8 @@
               // {
                 src = testSrc;
                 cargoArtifacts = devArtifacts;
+                # Tests start local HTTP and WebSocket servers.
+                __darwinAllowLocalNetworking = true;
                 # Some market data tests drive Python helper scripts.
                 nativeCheckInputs = [ python ];
               }
