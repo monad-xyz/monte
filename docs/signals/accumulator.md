@@ -14,7 +14,7 @@ end-of-packet boundary whenever `snap_signal` is nonzero, with an optional
 | `input_signal` | `Signal` | required | Numeric Signal to add on each snap |
 | `snap_signal` | `Signal` | required | Numeric Signal; nonzero triggers adding `input_signal` |
 | `reset_signal` | `Signal \| None` | `None` | Optional numeric Signal; nonzero resets the sum to `0.0` |
-| `invalid_as_zero` | `bool` | `True` | Count an invalid, missing, non-numeric or non-finite `input_signal` as zero on a snap |
+| `invalid_as_zero` | `bool` | `True` | Treat invalid, missing, non-numeric or non-finite values as zero for all three Signals |
 
 ## Behavior And Validity
 
@@ -26,17 +26,18 @@ end-of-packet boundary whenever `snap_signal` is nonzero, with an optional
      (and does not add `input_signal` on that packet).
   2. Otherwise, if `snap_signal` is nonzero, `input_signal` is added to the
      running total.
-- By default, an invalid input on a snap adds zero and the total stays valid.
-  For example, snapping `10`, an invalid input, then `5` produces `10`, `10`, `15`.
-  With `invalid_as_zero=False`, the same sequence produces `10`, invalid, invalid.
-  Between snaps, input validity has no effect.
-- An invalid reset signal or an invalid snap signal when no reset fires makes
-  the total invalid in either mode. Before the first addition, the total can
-  recover when the required signals become valid. A snap that adds zero counts
-  as an addition.
-- After the first addition, an invalidated total stays invalid until a reset.
-  Overflow always requires a reset. Without a reset signal, the total then
-  stays invalid for the rest of the run.
+- By default, an invalid `reset_signal` skips the reset and still allows a snap.
+  An invalid `snap_signal` skips the addition. An invalid `input_signal` on a
+  snap adds zero. The total stays valid in all three cases.
+- With `invalid_as_zero=False`, an invalid required Signal makes the total
+  invalid. Before the first addition, the total can recover when the required
+  Signals become valid. After the first addition, it requires a reset.
+- Overflow requires a reset in either mode. Without a reset signal, a total
+  that requires a reset stays invalid for the rest of the run.
+
+For example, if the same Signal supplies both input and snap, the sequence
+`10`, invalid, `5` produces `10`, `10`, `15` by default. With
+`invalid_as_zero=False`, it produces `10`, invalid, invalid.
 
 ## Python Usage
 

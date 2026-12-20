@@ -12,12 +12,11 @@
 //!   nonzero, resets the rolling value to `0.0`.
 //! - Otherwise, if `snap_signal` is nonzero, adds `input_signal` to the rolling
 //!   value.
-//! - With `invalid_as_zero` (default), an unavailable input contributes zero.
-//!   Otherwise, an unavailable input on a snap invalidates the sum, as does
-//!   an unavailable snap or reset signal in either mode.
-//!   Before any valid snap has accumulated, it recovers once dependencies seed.
-//!   Once invalidated after accumulating (or on overflow), it stays invalid
-//!   until `reset_signal` resets the rolling value to `0.0`.
+//! - By default, invalid dependencies count as zero. An invalid reset does
+//!   not reset, an invalid snap skips addition, and an invalid input adds zero.
+//! - With `invalid_as_zero=false`, an invalid required dependency invalidates
+//!   the sum. Before the first addition it recovers when dependencies seed.
+//!   After that it requires a reset. Overflow requires a reset in either mode.
 
 use monte_config::SignalConfig;
 use monte_core::SignalId;
@@ -65,8 +64,8 @@ impl Signal for AccumulatorSignal {
 
     fn on_before_end_of_packet(&mut self, ctx: &SignalContext) -> SignalUpdate {
         let reset = match &self.reset_signal {
-            Some(signal) => match nonzero(ctx, signal) {
-                Some(value) => value,
+            Some(signal) => match self.number(ctx, signal) {
+                Some(value) => value != 0.0,
                 None => return self.invalidate(),
             },
             None => false,
@@ -80,15 +79,13 @@ impl Signal for AccumulatorSignal {
             return SignalUpdate::none();
         }
 
-        let Some(snap) = nonzero(ctx, &self.snap_signal) else {
+        let Some(snap) = self.number(ctx, &self.snap_signal) else {
             return self.invalidate();
         };
         let mut next = self.value.as_f64().unwrap_or(0.0);
-        if snap {
-            let input = match ctx.valid_finite_number(&self.input_signal) {
-                Some(value) => value,
-                None if self.invalid_as_zero => 0.0,
-                None => return self.invalidate(),
+        if snap != 0.0 {
+            let Some(input) = self.number(ctx, &self.input_signal) else {
+                return self.invalidate();
             };
             next += input;
             if !next.is_finite() {
@@ -110,6 +107,11 @@ impl Signal for AccumulatorSignal {
 }
 
 impl AccumulatorSignal {
+    fn number(&self, ctx: &SignalContext, dependency: &Dependency) -> Option<f64> {
+        ctx.valid_finite_number(dependency)
+            .or(self.invalid_as_zero.then_some(0.0))
+    }
+
     fn invalidate(&mut self) -> SignalUpdate {
         if self.has_accumulated {
             self.corrupted = true;
@@ -166,11 +168,6 @@ fn optional_signal_id_param(
             message: "must be a signal id string or null".to_owned(),
         }),
     }
-}
-
-fn nonzero(ctx: &SignalContext, dependency: &Dependency) -> Option<bool> {
-    ctx.valid_finite_number(dependency)
-        .map(|value| value != 0.0)
 }
 
 #[cfg(test)]
@@ -344,20 +341,68 @@ mod tests {
     }
 
     #[test]
-    fn overflow_invalidates_accumulator_instead_of_emitting_infinity() {
-        let mut runtime = sample_runtime(1e308, 1.0, None);
+    fn overflow_stays_invalid_until_reset_even_with_invalid_as_zero() {
+        let impulse = |id, instrument: &str| {
+            signal_config(
+                id,
+                "TradeAttrImpulse",
+                vec![
+                    ("instrument", Value::from(instrument)),
+                    ("attr", Value::from("quantity")),
+                ],
+            )
+        };
+        let mut runtime = SignalGraph::from_configs(
+            &[
+                constant("Constant:input", 1e308),
+                impulse("TradeAttrImpulse:snap", "EX.A"),
+                impulse("TradeAttrImpulse:reset", "EX.R"),
+                signal_config(
+                    "Accumulator:x",
+                    "Accumulator",
+                    vec![
+                        ("input_signal", Value::from("Constant:input")),
+                        ("snap_signal", Value::from("TradeAttrImpulse:snap")),
+                        ("reset_signal", Value::from("TradeAttrImpulse:reset")),
+                    ],
+                ),
+            ],
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+        let id = SignalId::from("Accumulator:x");
+        let mut snap = Feed::new("EX.A");
+        let mut reset = Feed::new("EX.R");
+        runtime.apply_feed_subscriptions(&mut snap);
+        runtime.apply_feed_subscriptions(&mut reset);
+        let packet = |runtime: &mut SignalGraph, feed: &Feed, ts| {
+            runtime.on_trade_update(&FeedTradeUpdate::new(
+                feed,
+                TradeUpdate::new(ts, monte_core::Side::Buy, 1.0, 1.0),
+            ));
+            runtime.on_before_end_of_packet();
+            runtime.on_after_packet();
+        };
 
-        runtime.on_before_end_of_packet();
-        assert!(runtime.is_valid(&SignalId::from("Accumulator:x")));
+        packet(&mut runtime, &snap, 1);
         assert_signal_number_close(&runtime, "Accumulator:x", 1e308);
+        packet(&mut runtime, &snap, 2);
+        assert!(!runtime.is_valid(&id));
 
-        // Adding 1e308 again overflows f64 to +inf -> must invalidate cleanly.
+        // A quiet packet must not restore the last finite value.
         runtime.on_before_end_of_packet();
-        assert!(!runtime.is_valid(&SignalId::from("Accumulator:x")));
+        runtime.on_after_packet();
+        assert!(!runtime.is_valid(&id));
+
+        packet(&mut runtime, &reset, 4);
+        assert!(runtime.is_valid(&id));
+        assert_signal_number_close(&runtime, "Accumulator:x", 0.0);
+        packet(&mut runtime, &snap, 5);
+        assert_signal_number_close(&runtime, "Accumulator:x", 1e308);
     }
 
     #[test]
-    fn nan_snap_or_reset_invalidates_accumulator() {
+    fn nan_snap_or_reset_invalidates_strict_accumulator() {
         #[derive(Clone, Debug)]
         struct FixedSignal {
             id: SignalId,
@@ -398,6 +443,7 @@ mod tests {
                     "Accumulator:nan_snap",
                     "Accumulator",
                     vec![
+                        ("invalid_as_zero", Value::Bool(false)),
                         ("input_signal", Value::String("Constant:input".to_owned())),
                         ("snap_signal", Value::String("TestNaN:snap".to_owned())),
                     ],
@@ -408,6 +454,7 @@ mod tests {
                     "Accumulator:nan_reset",
                     "Accumulator",
                     vec![
+                        ("invalid_as_zero", Value::Bool(false)),
                         ("input_signal", Value::String("Constant:input".to_owned())),
                         ("snap_signal", Value::String("Constant:snap".to_owned())),
                         ("reset_signal", Value::String("TestNaN:reset".to_owned())),
@@ -593,6 +640,7 @@ mod tests {
                     "Accumulator:ofi_sum",
                     "Accumulator",
                     vec![
+                        ("invalid_as_zero", Value::Bool(false)),
                         (
                             "input_signal",
                             Value::String("PassiveOFIImpulse:ofi".to_owned()),
