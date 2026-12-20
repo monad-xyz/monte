@@ -1091,6 +1091,7 @@ fn nex_restart_rejects_do_not_trigger_ambiguous_disconnect_recovery() {
     let (mut venue, _) =
         connect_polymarket_live_venue_with_limits(server.config(), RecoveryLimits::default())
             .unwrap();
+    wait_for_connections(&server, &mut venue, 1);
     assert_eq!(server.state.lock().unwrap().ws_connections, 1);
 
     // 1. HTTP 503 with post_only_mode is a definitive PostOnlyWouldCross reject,
