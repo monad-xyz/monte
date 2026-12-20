@@ -24,9 +24,20 @@ use std::collections::BTreeMap;
 /// How long a sequence skip holds a feed invalid, as the live loop does.
 const GAP_HOLD_NS: u64 = crate::live_feed_health::DEFAULT_FEED_GAP_HOLD_NS;
 
+/// A packet that reveals a gap must carry a nonempty snapshot to count
+/// toward recovery. A later contiguous packet can also supply a delta.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recovery {
+    Ineligible,
+    SnapshotOnly,
+    AnyBook,
+}
+
 pub(super) struct FeedValidity {
     exchange: SourceExchange,
     seeded: bool,
+    /// A snapshot may seed the book while a gap timer still blocks trading.
+    pub(super) seeded_by_snapshot: bool,
     /// Level updates since the last snapshot applied, which seed a venue
     /// that snapshots only on subscribe.
     level_updates: u32,
@@ -34,6 +45,7 @@ pub(super) struct FeedValidity {
     /// Publisher session and highest sequence seen by this process.
     sequence: Option<(Option<String>, u64)>,
     gap_hold_until_ns: Option<u64>,
+    awaiting_book: bool,
     /// The publisher session changed and no snapshot has re-seeded the feed.
     reseeding: bool,
     /// A level venue's book; `None` on an order-by-order venue.
@@ -47,10 +59,12 @@ impl FeedValidity {
         Self {
             exchange,
             seeded: false,
+            seeded_by_snapshot: false,
             level_updates: 0,
             crossed: false,
             sequence: None,
             gap_hold_until_ns: None,
+            awaiting_book: false,
             reseeding: false,
             levels,
         }
@@ -60,7 +74,7 @@ impl FeedValidity {
     pub(super) fn invalid_reason(&self, now_ns: u64) -> Option<&'static str> {
         if !self.seeded {
             Some("unseeded")
-        } else if self.gap_hold_until_ns.is_some_and(|until| now_ns < until) {
+        } else if self.awaiting_book || self.gap_hold_until_ns.is_some_and(|until| now_ns < until) {
             Some("gapped")
         } else if self.crossed {
             Some("crossed")
@@ -76,7 +90,7 @@ impl FeedValidity {
         meta: &EnvelopeMeta,
         packet: Option<&MarketDataPacket>,
     ) {
-        self.observe_sequence(now_ns, meta);
+        let recovery = self.observe_sequence(now_ns, meta);
         let Some(packet) = packet else {
             return;
         };
@@ -84,8 +98,18 @@ impl FeedValidity {
             if let Some(snapshot) = update.as_book_snapshot() {
                 if self.applies_snapshot(now_ns, update.is_recorder_book_snapshot()) {
                     self.apply_snapshot(snapshot);
+                    if recovery != Recovery::Ineligible
+                        && (!snapshot.bids.is_empty() || !snapshot.asks.is_empty())
+                    {
+                        self.awaiting_book = false;
+                    }
                 }
-            } else if update.as_order_book_update().is_some() {
+                continue;
+            }
+            if recovery == Recovery::AnyBook && update.updates_book() {
+                self.awaiting_book = false;
+            }
+            if update.as_order_book_update().is_some() {
                 // Before `as_book_update`, which also answers for an order update.
                 self.crossed = false;
             } else if let Some(batch) = update.as_multi_level_book_update() {
@@ -100,14 +124,14 @@ impl FeedValidity {
 
     /// A skip in the publisher sequence holds the feed invalid; a new
     /// session that does not start at 0 skips what came before it.
-    fn observe_sequence(&mut self, now_ns: u64, meta: &EnvelopeMeta) {
+    fn observe_sequence(&mut self, now_ns: u64, meta: &EnvelopeMeta) -> Recovery {
         let Some(sequence) = meta.publisher_sequence else {
-            return;
+            return Recovery::Ineligible;
         };
         let session = meta.publisher_session_id.clone();
         let Some((last_session, last_sequence)) = &mut self.sequence else {
             self.sequence = Some((session, sequence));
-            return;
+            return Recovery::Ineligible;
         };
         let missing = if *last_session != session {
             *last_session = session;
@@ -115,14 +139,18 @@ impl FeedValidity {
             self.reseeding = true;
             sequence
         } else if sequence <= *last_sequence {
-            return;
+            return Recovery::Ineligible;
         } else {
             let missing = sequence - *last_sequence - 1;
             *last_sequence = sequence;
             missing
         };
         if missing > 0 {
-            self.gap_hold_until_ns = Some(now_ns + GAP_HOLD_NS);
+            self.gap_hold_until_ns = Some(now_ns.saturating_add(GAP_HOLD_NS));
+            self.awaiting_book = true;
+            Recovery::SnapshotOnly
+        } else {
+            Recovery::AnyBook
         }
     }
 
@@ -151,6 +179,7 @@ impl FeedValidity {
         let (bids, asks) = (resting(&snapshot.bids), resting(&snapshot.asks));
         // A snapshot with no levels means the recorder lost the book.
         self.seeded = !bids.is_empty() || !asks.is_empty();
+        self.seeded_by_snapshot = self.seeded;
         if self.seeded && self.levels.is_some() {
             self.reseeding = false;
         }

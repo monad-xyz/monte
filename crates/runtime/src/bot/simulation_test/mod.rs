@@ -17,8 +17,8 @@
 //! - after the last process shuts down, nothing rests at the venue;
 //! - after every packet, every valid feed matches the market book at the feed's retained depth.
 //!
-//! It runs only when asked, so `cargo test` and CI skip it. Set exactly one
-//! of `SEED`, `SEEDS` or `PLAN`.
+//! Plain `cargo test` skips it. CI runs each scenario and seeds 1 through 20.
+//! Set exactly one of `SEED`, `SEEDS` or `PLAN`.
 //!
 //! ```sh
 //! # One seed's plan; a failure prints the plan:
@@ -54,6 +54,7 @@ mod feed;
 mod feed_validity;
 mod market;
 mod plan;
+mod regression_tests;
 mod rng;
 mod safety;
 mod stream;

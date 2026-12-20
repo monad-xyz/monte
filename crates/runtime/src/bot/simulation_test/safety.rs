@@ -28,6 +28,7 @@ pub(super) struct SafetyMonitor {
 struct ProcessSafety {
     process: usize,
     delivered_position: f64,
+    submitted_after_snapshot: bool,
     submitted_ids: BTreeSet<InternalOrderId>,
     operator_modes: OperatorModes,
     feeds: BTreeMap<InstrumentId, FeedValidity>,
@@ -83,8 +84,33 @@ impl SafetyMonitor {
         }
     }
 
-    pub(super) fn violations(&self) -> &[String] {
-        &self.violations
+    pub(super) fn finish(&mut self, now_ns: u64) -> Vec<String> {
+        self.check_restart(now_ns);
+        if self.plan.restart.require_submit_after_snapshot
+            && self.process.as_ref().is_none_or(|state| state.process == 0)
+        {
+            self.record(
+                now_ns,
+                "expected a restart but no process restarted".to_owned(),
+            );
+        }
+        std::mem::take(&mut self.violations)
+    }
+
+    fn check_restart(&mut self, now_ns: u64) {
+        if self.plan.restart.require_submit_after_snapshot
+            && let Some(state) = &self.process
+            && state.process > 0
+            && !state.submitted_after_snapshot
+        {
+            self.record(
+                now_ns,
+                format!(
+                    "process {}: no submission after a post-restart traded book snapshot",
+                    state.process
+                ),
+            );
+        }
     }
 
     fn record(&mut self, now_ns: u64, message: String) {
@@ -103,6 +129,7 @@ impl SafetyMonitor {
         venue_pending: usize,
         venue_position: f64,
     ) {
+        self.check_restart(now_ns);
         if venue_resting > 0 {
             self.record(
                 now_ns,
@@ -134,6 +161,7 @@ impl SafetyMonitor {
         self.process = Some(ProcessSafety {
             process,
             delivered_position: starting_position,
+            submitted_after_snapshot: false,
             submitted_ids: BTreeSet::new(),
             operator_modes: OperatorModes::known(initial_mode),
             feeds,
@@ -227,6 +255,13 @@ impl SafetyMonitor {
 
     pub(super) fn on_submit(&mut self, now_ns: u64, process: usize, req: &SubmitOrderRequest) {
         self.check_order_placement(now_ns, process, "submit", req, None);
+        if process > 0
+            && let Some(state) = &mut self.process
+            && state.process == process
+            && state.feeds[&self.traded].seeded_by_snapshot
+        {
+            state.submitted_after_snapshot = true;
+        }
     }
 
     pub(super) fn on_replace(&mut self, now_ns: u64, process: usize, req: &ReplaceOrderRequest) {

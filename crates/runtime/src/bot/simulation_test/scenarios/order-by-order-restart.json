@@ -72,6 +72,7 @@
     20000
   ],
   "restart": {
+    "require_submit_after_snapshot": true,
     "delay_ms": 6000,
     "resume_after_ms": 2000
   }

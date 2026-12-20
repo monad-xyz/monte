@@ -142,6 +142,11 @@ pub(super) fn run_live<V: LiveVenue>(
 }
 
 pub(super) trait LiveFeed {
+    #[cfg(test)]
+    fn simulation_complete(&self) -> bool {
+        false
+    }
+
     fn has_pending_data(&mut self) -> anyhow::Result<bool>;
 
     fn next_message(&mut self, timeout: Duration, busy_poll: bool) -> anyhow::Result<LiveRead>;
@@ -258,6 +263,10 @@ fn live_loop<V: LiveVenue>(
             continue;
         }
 
+        #[cfg(test)]
+        if feed.simulation_complete() {
+            return graceful_shutdown(runtime, stats, "simulation end");
+        }
         let timeout = live_poll_timeout(runtime.next_wakeup_ns(), now);
         stats.busy.finish(&mut stats.busy_timings);
         let message = match feed.next_message(timeout, settings.busy_poll) {

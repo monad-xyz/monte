@@ -3,7 +3,7 @@
 //!
 //! A process is the real live loop (`drive_live`) with its runtime and
 //! strategy; its post-trade records and telemetry go nowhere. It trades
-//! until the market data runs out or the connection fails, then shuts down
+//! until the plan ends or the connection fails, then shuts down
 //! gracefully; or it is killed. A killed process does nothing more, and
 //! the requests it sent still land. After `restart.delay_ms` the next
 //! process starts up as production does: it refuses to start while
@@ -150,13 +150,6 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
             "{ready_ns} process {process} starts at position {position}"
         ));
         let remaining = feed.begin_process(process);
-        if remaining == 0 && plan.feed.disconnect_at_ms.is_none() {
-            record.push(format!(
-                "{ready_ns} process {process} ended: no market data left"
-            ));
-            break position;
-        }
-
         let mut comms = strategy_control::StrategyComms::offline("Strategy:simulation");
         comms.context.session_id = format!("simulation-{process}");
         // An operator resumes a restarted process.
@@ -221,15 +214,7 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
         .expect("the live runtime builds");
         book_truth.borrow_mut().begin_process(process);
         runtime.apply_initial_mode(Some(initial_mode));
-        let settings = ShadowLiveSettings {
-            // Without a disconnect, a process ends after the last message.
-            max_messages: plan
-                .feed
-                .disconnect_at_ms
-                .is_none()
-                .then_some(remaining as u64),
-            ..ShadowLiveSettings::default()
-        };
+        let settings = ShadowLiveSettings::default();
         record.push(format!(
             "{ready_ns} process {process} runs: mode {initial_mode:?}, crash {}, operator resume {}, {} left",
             feed.crash_ns
@@ -297,7 +282,7 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
         count(venue.fills, "fill")
     ));
     let book_truth_violations = book_truth.borrow().violations().to_vec();
-    let safety_violations = safety.borrow().violations().to_vec();
+    let safety_violations = safety.borrow_mut().finish(end_ns);
     Run {
         strategy_position,
         venue_position: venue.position - venue.unreported_quantity(process),

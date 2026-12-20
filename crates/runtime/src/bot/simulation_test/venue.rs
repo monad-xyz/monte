@@ -253,12 +253,19 @@ impl Venue {
                 side,
                 price,
                 quantity,
+                best_after,
             } => {
                 // An aggressive sell reaches resting buys at or above its
                 // price, an aggressive buy resting sells at or below.
                 let resting_side = match side {
-                    Side::Buy => Side::Sell,
-                    Side::Sell => Side::Buy,
+                    Side::Buy => {
+                        self.best_ask = *best_after;
+                        Side::Sell
+                    }
+                    Side::Sell => {
+                        self.best_bid = *best_after;
+                        Side::Buy
+                    }
                 };
                 self.fill_reached(event.at_ns, resting_side, *price, *quantity);
             }

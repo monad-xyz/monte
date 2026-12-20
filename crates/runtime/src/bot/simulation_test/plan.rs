@@ -229,6 +229,8 @@ pub(super) struct ControlCommand {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct RestartPlan {
+    /// Require each restarted process to submit after a traded book snapshot.
+    pub(super) require_submit_after_snapshot: bool,
     /// From the process dying to the next one starting up.
     pub(super) delay_ms: u64,
     /// An operator sets `Normal` this long after a restart.
@@ -239,6 +241,7 @@ pub(super) struct RestartPlan {
 impl Default for RestartPlan {
     fn default() -> Self {
         Self {
+            require_submit_after_snapshot: false,
             delay_ms: 6_000,
             resume_after_ms: None,
         }
@@ -410,6 +413,7 @@ impl Plan {
             control,
             crashes_at_ms: times("crashes", 2),
             restart: RestartPlan {
+                require_submit_after_snapshot: false,
                 delay_ms: at("restart.delay_ms").pick(&[5_500, 6_000, 8_000, 20_000]),
                 resume_after_ms: at("restart.resume_after_ms").pick(&[
                     None,

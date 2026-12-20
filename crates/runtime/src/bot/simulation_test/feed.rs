@@ -33,9 +33,9 @@ pub(in super::super) struct Crashed;
 pub(super) struct BookFaults {
     /// `(instrument, event_at_ns)` where a delivered book had bids/asks swapped.
     pub(super) crossed: BTreeSet<(InstrumentId, u64)>,
-    /// Per stateful (non-all-snapshot) instrument, `event_at_ns` of dropped or
-    /// garbled book events, sorted ascending.
-    pub(super) lost_stateful: BTreeMap<InstrumentId, Vec<u64>>,
+    /// Dropped or garbled state changes keyed by (timestamp, is_trade).
+    /// A maker fill can follow a book at the same timestamp.
+    pub(super) lost_stateful: BTreeMap<InstrumentId, Vec<(u64, bool)>>,
     /// Instruments whose encoder is stateful (level-delta or order-by-order).
     pub(super) stateful: BTreeSet<InstrumentId>,
 }
@@ -45,6 +45,7 @@ pub(super) struct SimFeed {
     messages: Vec<(u64, NatsMessage)>,
     cursor: usize,
     disconnect_ns: Option<u64>,
+    end_ns: u64,
     clock: Rc<SimulatedClock>,
     safety: Rc<RefCell<SafetyMonitor>>,
     /// When the current process dies, if it does.
@@ -80,6 +81,7 @@ impl SimFeed {
             messages,
             cursor: 0,
             disconnect_ns,
+            end_ns: plan.run.start_ns + plan.run.duration_ms * 1_000_000,
             clock,
             safety: Rc::clone(&safety),
             crash_ns: None,
@@ -126,6 +128,14 @@ impl SimFeed {
 }
 
 impl LiveFeed for SimFeed {
+    // Even a perfectly quiet book must leave time for crashes, controls and
+    // timers. Drain messages delayed past the market horizon as before.
+    fn simulation_complete(&self) -> bool {
+        self.disconnect_ns.is_none()
+            && self.next_at().is_none()
+            && self.clock.now_ns() >= self.end_ns
+    }
+
     fn has_pending_data(&mut self) -> anyhow::Result<bool> {
         let now = self.clock.now_ns();
         self.crash_by(now);
@@ -145,7 +155,10 @@ impl LiveFeed for SimFeed {
         if self.disconnected(now) {
             anyhow::bail!("simulated NATS disconnect");
         }
-        let deadline = now + timeout.as_nanos() as u64;
+        let mut deadline = now + timeout.as_nanos() as u64;
+        if self.next_at().is_none() && self.disconnect_ns.is_none() {
+            deadline = deadline.min(self.end_ns);
+        }
         let next = self.next_at().filter(|at_ns| *at_ns <= deadline);
         self.crash_by(next.unwrap_or(deadline));
         if let Some(at_ns) = next {
@@ -342,7 +355,7 @@ fn schedule(
                             .lost_stateful
                             .entry(inst.clone())
                             .or_default()
-                            .push(event.at_ns);
+                            .push((event.at_ns, false));
                     }
                     out.book_faults.stateful.insert(inst);
                 }
@@ -367,18 +380,30 @@ fn schedule(
                 side,
                 price,
                 quantity,
+                ..
             } => {
-                feed.stream.note_trade(*side, *price);
-                (
-                    vec![LiveMarketDataUpdate::Trade {
+                let update = if let Some(fill) =
+                    feed.stream
+                        .maker_fill(instrument, event.at_ns, *side, *price, *quantity)
+                {
+                    if draw.lost || draw.garbled {
+                        out.book_faults
+                            .lost_stateful
+                            .entry(InstrumentId::from(instrument))
+                            .or_default()
+                            .push((event.at_ns, true));
+                    }
+                    LiveMarketDataUpdate::Update(Box::new(fill))
+                } else {
+                    feed.stream.note_trade(*side, *price);
+                    LiveMarketDataUpdate::Trade {
                         side: LiveSide::from(*side),
                         price: *price,
                         quantity: *quantity,
                         trade_id: None,
-                    }],
-                    None,
-                    None,
-                )
+                    }
+                };
+                (vec![update], None, None)
             }
         };
 

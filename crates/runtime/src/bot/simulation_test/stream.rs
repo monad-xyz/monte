@@ -8,7 +8,7 @@
 //!   `Crystal`, `AftermathPerps`, Databento MBO) send a recorder `BookSnapshot`
 //!   carrying each resting order on start, on recorder restart, and every round
 //!   UTC minute, with per-order updates between.
-//! - All-snapshot venues (`Hyperliquid`, `HelloTrade`, `QFEX`, `Upbit`, and
+//! - All-snapshot venues (`Hyperliquid`, `HelloTrade`, `PENDLELOB`, `QFEX`, `Upbit`, and
 //!   unknown venues) send a venue `BookSnapshot` on every book event.
 //! - Level-delta venues send an initial snapshot on start and on recorder
 //!   restart, followed by `BookDelta` level replacements. Venues with periodic
@@ -19,8 +19,10 @@
 
 use super::market::Book;
 use monte_core::{InstrumentId, OrderId, Side};
-use monte_engine::{BookSnapshot, MarketDataUpdate, SourceExchange};
-use monte_feed::{BookOrder, BookUpdate, FeedBookLevel, OrderBookUpdate};
+use monte_engine::{
+    BookSnapshot, CrystalTradeOrderUpdate, Kuru2TradeOrderUpdate, MarketDataUpdate, SourceExchange,
+};
+use monte_feed::{BookOrder, BookUpdate, FeedBookLevel, OrderBookUpdate, TradeUpdate};
 use monte_market_data::live_publish::{
     LiveBookLevel, LiveMarketDataUpdate, LiveSide, live_updates_from_market_data_updates,
 };
@@ -80,6 +82,7 @@ impl RecorderStream {
             exchange,
             SourceExchange::Hyperliquid
                 | SourceExchange::HelloTrade
+                | SourceExchange::PendleLob
                 | SourceExchange::Qfex
                 | SourceExchange::Upbit
                 | SourceExchange::Other(_)
@@ -122,6 +125,99 @@ impl RecorderStream {
                 asks.clear();
             }
         }
+    }
+
+    /// A tracked maker fill and its public trade form one atomic update.
+    /// A crossed fault can leave no maker at the true execution price.
+    pub(super) fn maker_fill(
+        &mut self,
+        instrument: &str,
+        at_ns: u64,
+        taker_side: Side,
+        price: f64,
+        filled_size: f64,
+    ) -> Option<MarketDataUpdate> {
+        let StreamState::Orders { bids, asks, .. } = &mut self.state else {
+            return None;
+        };
+        let exchange = SourceExchange::from_instrument(&InstrumentId::from(instrument));
+        if !super::market::reports_maker_fill(&exchange) {
+            return None;
+        }
+        let (maker_side, orders) = match taker_side {
+            Side::Buy => (Side::Sell, asks),
+            Side::Sell => (Side::Buy, bids),
+        };
+        let key = price.to_bits();
+        let (_, id, size) = orders.get_mut(&key)?;
+        let old_size = *size;
+        // The market draws quantities to hundredths. Use the same grid for
+        // the remaining order so the next diff sees only real changes.
+        let remaining_size = ((old_size - filled_size) * 100.0).round().max(0.0) / 100.0;
+        let order_id = id.as_str().parse().expect("numeric simulated order id");
+        let order_book_update = order_book_update(
+            at_ns,
+            maker_side,
+            price,
+            old_size,
+            remaining_size,
+            id.clone(),
+        );
+        if remaining_size == 0.0 {
+            orders.remove(&key);
+        } else {
+            *size = remaining_size;
+        }
+        let trade_update = TradeUpdate::new(at_ns, taker_side, price, filled_size);
+        let price_raw = (price / super::plan::TICK_SIZE).round() as u64;
+        let filled_size_raw = (filled_size * 100.0).round() as u128;
+        let remaining_size_raw = (remaining_size * 100.0).round() as u128;
+        let notional = price * filled_size;
+        Some(match exchange {
+            SourceExchange::Kuru2 => MarketDataUpdate::kuru2_trade_order(
+                instrument,
+                Kuru2TradeOrderUpdate {
+                    order_book_update,
+                    trade_update,
+                    trade_id: at_ns,
+                    order_id,
+                    maker_account_id: 1,
+                    taker_account_id: 2,
+                    maker_side,
+                    taker_side,
+                    price_raw,
+                    price,
+                    filled_size_raw,
+                    filled_size,
+                    remaining_size_raw,
+                    remaining_size,
+                    notional,
+                    maker_fee_pps: 0,
+                    maker_fee_quote: 0.0,
+                },
+            ),
+            SourceExchange::Crystal => MarketDataUpdate::crystal_maker_order_filled(
+                instrument,
+                CrystalTradeOrderUpdate {
+                    order_book_update,
+                    trade_update,
+                    order_id,
+                    maker: "simulated-maker".into(),
+                    maker_side,
+                    taker_side,
+                    price_raw: price_raw.into(),
+                    price,
+                    filled_size_raw,
+                    filled_size,
+                    remaining_size_raw,
+                    remaining_size,
+                    notional,
+                    received_size_raw: None,
+                    fee_quote: None,
+                },
+            ),
+            _ => unreachable!("only venues with maker fills"),
+        })
     }
 
     /// A leading trade can clear better prices and reduce the level it hit.
@@ -333,7 +429,7 @@ fn diff_level_side(
 fn alloc_order_id(next_order_id: &mut u64) -> OrderId {
     let id = *next_order_id;
     *next_order_id += 1;
-    OrderId::from(format!("sim-{id}"))
+    OrderId::from(id.to_string())
 }
 
 fn seed_order_side(

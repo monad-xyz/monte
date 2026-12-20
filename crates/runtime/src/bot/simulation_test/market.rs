@@ -4,7 +4,13 @@
 
 use super::plan::{BookPlan, Plan, TICK_SIZE};
 use super::rng::Rng;
-use monte_core::Side;
+use monte_core::{InstrumentId, Side};
+use monte_feed::SourceExchange;
+
+/// These recorders publish the maker's remaining order with each fill.
+pub(super) fn reports_maker_fill(exchange: &SourceExchange) -> bool {
+    matches!(exchange, SourceExchange::Kuru2 | SourceExchange::Crystal)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Book {
@@ -22,6 +28,8 @@ pub(super) enum MarketEventKind {
         side: Side,
         price: f64,
         quantity: f64,
+        /// Best price left on the maker's side for incoming orders.
+        best_after: Option<f64>,
     },
 }
 
@@ -74,18 +82,27 @@ pub(super) fn generate(plan: &Plan) -> Vec<MarketEvent> {
                 continue;
             }
             let book = book_around(price, book_plan, rng, last_book.as_ref());
-            *last_book = Some(book.clone());
+            let mut remaining = book.clone();
             let trade = rng.bool(book_plan.trade_rate).then(|| {
                 let side = rng.pick(&[Side::Buy, Side::Sell]);
-                let (price, _) = match side {
+                let (price, available) = match side {
                     Side::Buy => book.asks[0],
                     Side::Sell => book.bids[0],
                 };
                 let (low, high) = book_plan.trade_quantity;
+                // The simulated book has one maker per price. A maker fill
+                // cannot exceed the quantity resting at that price.
+                let mut quantity = round_quantity(rng.float(low, high));
+                if reports_maker_fill(&SourceExchange::from_instrument(&InstrumentId::from(
+                    *instrument,
+                ))) {
+                    quantity = quantity.min(available);
+                }
                 MarketEventKind::Trade {
                     side,
                     price,
-                    quantity: round_quantity(rng.float(low, high)),
+                    quantity,
+                    best_after: take_traded_quantity(&mut remaining, side, quantity),
                 }
             });
             events.push(MarketEvent {
@@ -93,17 +110,7 @@ pub(super) fn generate(plan: &Plan) -> Vec<MarketEvent> {
                 instrument: (*instrument).to_owned(),
                 kind: MarketEventKind::Book(book),
             });
-            if let (
-                Some(MarketEventKind::Trade {
-                    side,
-                    price,
-                    quantity,
-                }),
-                Some(last),
-            ) = (&trade, last_book.as_mut())
-            {
-                take_traded_quantity(last, *side, *price, *quantity);
-            }
+            *last_book = Some(remaining);
             if let Some(kind) = trade {
                 events.push(MarketEvent {
                     at_ns,
@@ -157,19 +164,19 @@ fn book_around(true_price: f64, plan: &BookPlan, rng: &mut Rng, last: Option<&Bo
 
 /// What a trade took stays taken: the next book starts from the level it
 /// left, or draws the level afresh if the trade emptied it.
-fn take_traded_quantity(book: &mut Book, aggressor: Side, price: f64, quantity: f64) {
+fn take_traded_quantity(book: &mut Book, aggressor: Side, quantity: f64) -> Option<f64> {
     let levels = match aggressor {
         Side::Buy => &mut book.asks,
         Side::Sell => &mut book.bids,
     };
-    if let Some(index) = levels.iter().position(|(level, _)| *level == price) {
-        let left = round_quantity(levels[index].1 - quantity);
-        if left > 0.0 {
-            levels[index].1 = left;
-        } else {
-            levels.remove(index);
-        }
+    // Generated trades always hit the first level.
+    let left = round_quantity(levels[0].1 - quantity);
+    if left > 0.0 {
+        levels[0].1 = left;
+    } else {
+        levels.remove(0);
     }
+    levels.first().map(|(price, _)| *price)
 }
 
 fn round_quantity(quantity: f64) -> f64 {
