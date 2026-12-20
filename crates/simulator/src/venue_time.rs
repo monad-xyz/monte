@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 /// a steady delay is a latency receive time already models. Hyperliquid,
 /// Binance perps, Bitget, Bybit, and OKX stamp their book and trades on one clock, and
 /// their recent recordings show a steady delay that grows in bursts.
+/// Lighter's first trade batch can include trades from before the initial
+/// book snapshot. The simulator clamps them to the latest book update's time.
 ///
 /// Not the others:
 /// - **ATLAS:** stamps frames with its own time, not yet checked against
@@ -39,8 +41,6 @@ use std::collections::BTreeMap;
 ///   carrying a newer matching-engine timestamp (`d.M`), so monotonic clamping
 ///   pushes late trades forward to the book message before them, matching as
 ///   on receive time (and KuCoin is not yet a simulation venue).
-/// - **Lighter:** some trades' venue time is seconds before they arrive, not
-///   when they matched.
 /// - **Pendle LOB (`PENDLELOB`):** Socket.IO `"order-book"` snapshots carry no
 ///   venue timestamp, so receive time is the only clock.
 /// - **Polymarket:** book updates (`price_change` and post-trade `book`) lead
@@ -67,7 +67,10 @@ use std::collections::BTreeMap;
 pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
     match SourceExchange::from_instrument(instrument) {
         SourceExchange::Hyperliquid => !instrument.as_str().starts_with("HYPERLIQUID.OUTCOME."),
-        SourceExchange::Bitget | SourceExchange::Bybit | SourceExchange::Okx => true,
+        SourceExchange::Bitget
+        | SourceExchange::Bybit
+        | SourceExchange::Lighter
+        | SourceExchange::Okx => true,
         SourceExchange::Binance => instrument
             .as_str()
             .split_once('.')
@@ -84,7 +87,6 @@ pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
         | SourceExchange::Kalshi
         | SourceExchange::Kraken
         | SourceExchange::Kucoin
-        | SourceExchange::Lighter
         | SourceExchange::Kuru
         | SourceExchange::Kuru2
         | SourceExchange::Polymarket
@@ -188,6 +190,7 @@ mod tests {
             "BITGET.BTCUSDT",
             "BYBIT.BTCUSDTP",
             "BYBIT.BTCUSDT",
+            "LIGHTER.BTCUSDCP",
             "OKX.BTCUSDTP",
             "OKX.BTCUSDT",
         ] {
@@ -206,7 +209,6 @@ mod tests {
             "GATE.BTCUSDT",
             "GATE.BTCUSDTP",
             "KRAKEN.BTCUSD",
-            "LIGHTER.BTCUSDCP",
             "TRAVIX.BTCUSDCP",
             "HELLOTRADE.BTCUSDCP",
             "AFPERPS.BTCUSDCP",

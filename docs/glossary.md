@@ -284,7 +284,7 @@ Name each activity by what it does, and qualify it with **replay** or
   and the venue's own time for the event, when its matching engine handled
   it or, for some venues' books, published it. Replay and live trading run
   on receive time; an exchange simulator on Hyperliquid, Binance perps,
-  Bitget, Bybit, or OKX can match on venue time (`clock: "venue"`). See
+  Bitget, Bybit, Lighter, or OKX can match on venue time (`clock: "venue"`). See
   [Venue Time](concepts/execution-and-simulator-semantics.md#venue-time).
   - In code: `MarketUpdateHeader::venue_timestamp_ns`, read from an
     archived row's `timestampNs`.

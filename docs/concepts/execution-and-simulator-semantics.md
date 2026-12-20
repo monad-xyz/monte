@@ -174,6 +174,7 @@ archived row's `timestampNs` (see the
 | Bitget | Book: matching engine time (`data[].ts`, ms). Trades: trade fill time (`data[].T`, ms). |
 | Bybit | Book: matching engine time (`cts`). Trades: trade time (`T`). |
 | Hyperliquid | Each message's `time`, in ms. |
+| Lighter | Book updates use `last_updated_at`. Trades use `transaction_time`. Both can fall back to message or receive time. |
 | OKX | Trades: trade time (`ts`). Book: the book message's `ts`, when it was generated. |
 
 Where a venue time is a publish time rather than a matching engine time, it
@@ -202,12 +203,12 @@ Rows without a venue time keep the clock moving rather than jumping it:
   of how trades are ordered against the book messages that show them were
   made in that order.
 
-Venue time is supported only where it is useful: Hyperliquid, Binance perps,
-Bitget, Bybit, and OKX (`monte_simulator::supports_venue_time`). The simulation spec
+Venue time is supported on Hyperliquid, Binance perps,
+Bitget, Bybit, Lighter, and OKX (`monte_simulator::supports_venue_time`). The simulation spec
 refuses `clock: "venue"` everywhere else. Venue time adds to receive time only
 where the delay from the venue to the recorder varies. A steady delay is a
 latency that receive time already models: a negative `fill_delta_vs_md_ms`
-delivers a fill ahead of the trade that caused it. The supported venues stamp
+delivers a fill ahead of the trade that caused it. The venues in the table below stamp
 their book and trades on one clock, and their recent recordings show a steady
 delay that grows in bursts. Delay from venue time to receipt on the
 October–December 2026 test recordings, in ms:
@@ -222,6 +223,13 @@ October–December 2026 test recordings, in ms:
 | `BYBIT.BTCUSDTP` | 113 | 121 | 214 |
 | `OKX.BTCUSDTP` | 93 | 94 | 201 |
 | `OKX.MONUSDT` | 120 | 285 | 458 |
+
+On **Lighter**, the first trade batch can include recent trades from before
+the subscription. In the 2026-10-26 `LIGHTER.BTCUSDCP` recording, all 50
+trades delayed by more than a second arrived in the first batch and predated
+the initial book snapshot. Including them raised the p99 delay from 142 ms
+(710 subsequent trades) to 3.4 s (760 trades). The simulator keeps replay
+order and clamps these trades to the latest book update's venue time.
 
 The other venues are refused:
 
@@ -239,8 +247,6 @@ The other venues are refused:
 - **Kraken:** its recordings' delay runs negative (a median of −10 ms on
   `KRAKEN.BTCUSD`) and drifts by tens of milliseconds within an hour, so its
   venue time disagrees with our clock.
-- **Lighter:** some trades' venue time is seconds before they arrive (p99
-  3.4 s on `LIGHTER.BTCUSDCP`), not when they matched.
 - **On chain (Kuru, KURU2, Crystal, PENDLE, SLIPSTREAM, UNIV3, UNIV4) and HelloTrade:** an
   on-chain event's time is its block's whole second and its place in the block
   decides its order, and HelloTrade's replay does not read its venue time.

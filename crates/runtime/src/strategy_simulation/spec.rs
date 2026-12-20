@@ -279,7 +279,7 @@ impl SimulationSpec {
         }) {
             bail!(
                 "cannot simulate {} on venue time, which only Hyperliquid, Binance perps, \
-                 Bitget, Bybit, and OKX support",
+                 Bitget, Bybit, Lighter, and OKX support",
                 simulator.instrument
             );
         }
@@ -1122,6 +1122,7 @@ mod tests {
             "BITGET.BTCUSDT",
             "BITGET.BTCUSDTP",
             "BYBIT.BTCUSDTP",
+            "LIGHTER.BTCUSDCP",
             "OKX.BTCUSDTP",
         ] {
             assert!(on_venue_time(instrument).is_ok(), "{instrument}");
@@ -1133,7 +1134,6 @@ mod tests {
             "EXTENDED.BTCUSDC",
             "GATE.BTCUSDT",
             "GATE.BTCUSDTP",
-            "LIGHTER.BTCUSDCP",
             "CRYSTAL.MONUSDC",
             "HELLOTRADE.BTCUSDCP",
         ] {

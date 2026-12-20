@@ -208,7 +208,7 @@ print(states)
   Set both to `0` explicitly for a zero-latency baseline. In `--live-sim`,
   provide each value globally or per instrument in `--sim-config`.
   Modify latency defaults to cancel latency.
-  On Hyperliquid, Binance perps, Bitget, Bybit, and OKX, `clock="venue"` matches on
+  On Hyperliquid, Binance perps, Bitget, Bybit, Lighter, and OKX, `clock="venue"` matches on
   the venue's own time instead, with
   `response_latency_ms` from the venue to the Strategy; see
   [Venue Time](../concepts/execution-and-simulator-semantics.md#venue-time).
