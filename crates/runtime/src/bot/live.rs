@@ -41,6 +41,10 @@ pub(super) trait LiveVenue: ExecutionVenue + Sized {
         packet: &MarketDataPacket,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, CliError>;
 
+    /// Inspect the applied book before another envelope or timer changes feed validity.
+    #[cfg(test)]
+    fn after_market_data_packet(&self, _engine: &StrategyEngine) {}
+
     /// Publish strategy positions and open orders to venues with background reconciliation.
     fn sync_positions(&mut self, _engine: &StrategyEngine) {}
 
@@ -1326,6 +1330,10 @@ impl<V: LiveVenue> EventLoopHandler for LiveRuntimeLoopHandler<'_, V> {
                 )
                 .map_err(|error| CliError::Live(format!("{error:?}")))?,
         );
+        #[cfg(test)]
+        self.runner
+            .venue
+            .after_market_data_packet(&self.runner.engine);
         Ok(())
     }
 }

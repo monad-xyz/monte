@@ -618,11 +618,13 @@ impl LiveVenue for SimVenue {
         runner: &mut LiveRunner<Self>,
         packet: &MarketDataPacket,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, CliError> {
-        runner
-            .venue
-            .book_truth
-            .borrow_mut()
-            .before_packet(&runner.engine.market_data, packet);
+        runner.venue.book_truth.borrow_mut().before_packet(packet);
         Ok(Vec::new())
+    }
+
+    fn after_market_data_packet(&self, engine: &StrategyEngine) {
+        self.book_truth
+            .borrow_mut()
+            .after_packet(&engine.market_data);
     }
 }

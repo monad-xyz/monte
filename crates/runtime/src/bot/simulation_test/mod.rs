@@ -163,7 +163,15 @@ fn sweep_threads() -> usize {
 fn load_plan(path: &Path) -> Plan {
     let text =
         fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-    serde_json::from_str(&text).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+    let plan: Plan =
+        serde_json::from_str(&text).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    // The oracle keys each instrument's book and trade by source timestamp.
+    assert!(
+        plan.market.update_interval_ms.0 > 0,
+        "{}: update_interval_ms must start at 1 ms or more",
+        path.display()
+    );
+    plan
 }
 
 fn parse_seed(text: &str) -> u64 {
@@ -219,16 +227,19 @@ fn check(plan: &Plan, determinism: bool) -> Result<(), String> {
     if run.resting > 0 {
         problems.push(format!("{} orders rest after shutdown", run.resting));
     }
-    if !run.book_truth_violations.is_empty() {
-        let preview =
-            run.book_truth_violations[..run.book_truth_violations.len().min(5)].join(", ");
-        problems.push(format!(
-            "{} book-truth violation(s): {preview}",
-            run.book_truth_violations.len()
-        ));
-    }
+    let mut check_books = |label: &str, violations: &[String]| {
+        if !violations.is_empty() {
+            let preview = violations[..violations.len().min(5)].join(", ");
+            problems.push(format!(
+                "{label}: {} book-truth violation(s): {preview}",
+                violations.len()
+            ));
+        }
+    };
+    check_books("first run", &run.book_truth_violations);
     if determinism {
         let again = world::run(plan, &config);
+        check_books("replay", &again.book_truth_violations);
         if let Some(line) = (0..run.record.len().max(again.record.len()))
             .find(|line| run.record.get(*line) != again.record.get(*line))
         {

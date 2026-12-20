@@ -69,13 +69,9 @@ impl BookTruthOracle {
         &self.violations
     }
 
-    /// Verify the previously queued packet, then queue `packet` for the next check.
-    pub(super) fn before_packet(
-        &mut self,
-        market_data: &MarketDataEngine,
-        packet: &MarketDataPacket,
-    ) {
-        self.flush_pending(market_data);
+    /// Save just the event key before the runner consumes the packet.
+    pub(super) fn before_packet(&mut self, packet: &MarketDataPacket) {
+        assert!(self.pending.is_none(), "previous packet was never checked");
         let is_trade = packet
             .updates()
             .iter()
@@ -83,11 +79,11 @@ impl BookTruthOracle {
         self.pending = Some((packet.instrument().clone(), packet.timestamp(), is_trade));
     }
 
-    /// Verify the last queued packet once it has been applied to `market_data`.
-    pub(super) fn flush_pending(&mut self, market_data: &MarketDataEngine) {
-        let Some((instrument, packet_ts, is_trade)) = self.pending.take() else {
-            return;
-        };
+    pub(super) fn after_packet(&mut self, market_data: &MarketDataEngine) {
+        let (instrument, packet_ts, is_trade) = self
+            .pending
+            .take()
+            .expect("packet queued before application");
         let Some(matched) = self
             .truth
             .get(&instrument)

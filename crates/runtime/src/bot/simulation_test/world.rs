@@ -204,9 +204,6 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drive_live(&mut runtime, &mut feed, &comms, &settings, "simulation")
         }));
-        book_truth
-            .borrow_mut()
-            .flush_pending(&runtime.runner.engine.market_data);
         let outcome = match result {
             Err(payload) if payload.is::<Crashed>() => {
                 let venue = venue.borrow();
