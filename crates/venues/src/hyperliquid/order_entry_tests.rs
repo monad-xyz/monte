@@ -1108,6 +1108,172 @@ fn recovery_does_not_assign_an_already_rejected_modify_to_an_identical_order() {
     assert!(!orders.has_open_orders());
 }
 
+fn unanswered_requotes() -> HyperliquidOrders {
+    let mut orders = orders();
+    resting(&mut orders, "a", 0.003, 77);
+    for (old, new, price) in [
+        ("a", "b", 60_001.),
+        ("b", "c", 60_002.),
+        ("c", "d", 60_001.),
+        ("d", "e", 60_002.),
+    ] {
+        orders.replace(&replace(old, new, price), NOW).unwrap();
+        posts(&mut orders);
+    }
+    events(
+        &mut orders,
+        update(cloid(1), 77, "canceled", "0.003", "0.003"),
+    );
+    orders.lose_connection(NOW);
+    orders
+}
+
+fn requote_row(oid: u64, status: &str) -> Value {
+    let mut row = update(cloid(1), oid, status, "0.003", "0.003")["data"][0].clone();
+    row["order"]["limitPx"] = json!(if oid.is_multiple_of(2) {
+        "60001"
+    } else {
+        "60002"
+    });
+    row
+}
+
+#[test]
+fn recovery_retires_identical_unfilled_cancels_without_assigning_venue_ids() {
+    let mut orders = unanswered_requotes();
+    let mut rows = vec![
+        requote_row(78, "canceled"),
+        requote_row(78, "open"),
+        requote_row(80, "open"),
+    ];
+    assert!(orders.settle_history(&json!(rows), NOW).unwrap().is_empty());
+    assert_eq!(orders.open_orders().len(), 4);
+    rows.push(requote_row(80, "canceled"));
+    let first = orders.settle_history(&json!(rows), NOW).unwrap();
+    assert_eq!(first.len(), 2);
+    for (event, id) in first.iter().zip(["b", "d"]) {
+        assert!(
+            matches!(&event.event, OrderEvent::CancelAccepted {internal_order_id,..} if internal_order_id.as_str() == id)
+        );
+    }
+    assert_eq!(orders.open_orders().len(), 2);
+    rows.extend([requote_row(81, "canceled"), requote_row(79, "canceled")]);
+    rows.reverse();
+    let last = orders.settle_history(&json!(rows), NOW).unwrap();
+    assert_eq!(last.len(), 2);
+    assert!(
+        matches!(&last[0].event, OrderEvent::CancelAccepted {internal_order_id,..} if internal_order_id.as_str() == "c")
+    );
+    assert!(
+        matches!(&last[1].event, OrderEvent::Expired {internal_order_id,..} if internal_order_id.as_str() == "e")
+    );
+    assert!(!orders.has_open_orders());
+    assert_eq!(orders.position(), 0);
+    assert!(
+        orders
+            .apply_fills(&[fill_json(78, 1, "B", "0.001", false)], NOW)
+            .is_err()
+    );
+}
+
+#[test]
+fn recovery_rejects_conflicting_evidence_for_identical_cancels() {
+    for case in ["fill", "extra", "wrong side", "missing size", "liquidation", "conflict", "buffered"] {
+        let mut orders = unanswered_requotes();
+        let mut rows = vec![requote_row(78, "canceled"), requote_row(80, "canceled")];
+        match case {
+            "fill" => {
+                orders
+                    .apply_fills(&[fill_json(78, 1, "B", "0.001", false)], NOW)
+                    .unwrap();
+            }
+            "conflict" => rows.insert(0, requote_row(78, "filled")),
+            "buffered" => {
+                events(&mut orders, update(cloid(1), 78, "canceled", "0.003", "0.002"));
+            }
+            "extra" => rows.push(requote_row(82, "open")),
+            "wrong side" => rows[0]["order"]["side"] = json!("A"),
+            "missing size" => rows[0]["order"]["sz"] = Value::Null,
+            "liquidation" => rows[0]["status"] = json!("liquidatedCanceled"),
+            _ => unreachable!(),
+        }
+        assert!(orders.settle_history(&json!(rows), NOW).is_err(), "{case}");
+        assert_eq!(orders.open_orders().len(), 4);
+    }
+}
+
+#[test]
+fn recovery_checks_unmatched_socket_opens_before_retiring_groups() {
+    let mut orders = unanswered_requotes();
+    events(&mut orders, update(cloid(1), 82, "open", "0.003", "0.003"));
+    let history = Value::Array((78..=81).map(|oid| requote_row(oid, "canceled")).collect());
+    let plan = orders.stage_history(&history, NOW, &mut vec![]).unwrap();
+    assert_eq!(plan.projected_position(&orders), None);
+    assert!(orders.unexpected_oids().contains(&82));
+    orders
+        .settle(
+            &json!({"status":"order","order":requote_row(82,"canceled")}),
+            NOW,
+        )
+        .unwrap();
+    let plan = orders.stage_history(&history, NOW, &mut vec![]).unwrap();
+    assert_eq!(plan.projected_position(&orders), Some(0));
+}
+
+#[test]
+fn recovery_waits_for_rest_confirmation_of_a_buffered_trade() {
+    let mut orders = unanswered_requotes();
+    let trade = fill_json(80, 91, "B", "0.001", false);
+    events(&mut orders, fills(vec![trade.clone()]));
+    let mut history = Value::Array((78..=81).map(|oid| requote_row(oid, "canceled")).collect());
+    history[2]["order"]["sz"] = json!("0.002");
+    let plan = orders.stage_history(&history, NOW, &mut vec![]).unwrap();
+    assert_eq!(plan.projected_position(&orders), Some(100));
+    assert!(!plan.confirmed_by("BTC", &[]));
+    assert!(plan.confirmed_by("BTC", &[trade]));
+    assert_eq!(orders.position(), 0);
+    assert_eq!(orders.open_orders().len(), 4);
+}
+
+#[test]
+fn invalid_distinct_order_cannot_consume_an_ambiguous_trade() {
+    let mut orders = orders();
+    resting(&mut orders, "a", 0.003, 77);
+    for (old, new, price) in [
+        ("a", "b", 60_001.),
+        ("b", "c", 60_002.),
+        ("c", "d", 60_001.),
+    ] {
+        orders.replace(&replace(old, new, price), NOW).unwrap();
+        posts(&mut orders);
+    }
+    orders.lose_connection(NOW);
+    let trade = fill_json(78, 91, "B", "0.001", false);
+    orders.apply_fills(&[trade], NOW).unwrap();
+    let mut history = json!([
+        requote_row(78, "canceled"),
+        requote_row(80, "canceled"),
+        requote_row(79, "liquidatedCanceled")
+    ]);
+    history[0]["order"]["sz"] = json!("0.002");
+    let mut emitted = Vec::new();
+    assert!(orders.stage_history(&history, NOW, &mut emitted).is_err());
+    assert_eq!(orders.position(), 0);
+    assert!(
+        !emitted
+            .iter()
+            .any(|event| matches!(event.event, OrderEvent::GroupFill { .. }))
+    );
+    assert_eq!(
+        orders
+            .settle_history(&json!([history[0], history[1]]), NOW)
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(orders.position(), 100);
+}
+
 #[test]
 fn recovery_does_not_guess_between_identical_unanswered_modifies() {
     let mut orders = orders();
@@ -1131,15 +1297,89 @@ fn recovery_does_not_guess_between_identical_unanswered_modifies() {
         row["order"]["limitPx"] = json!(price);
         history.push(row);
     }
-    let result = orders.settle_history(&json!(history), NOW);
-    assert!(
-        result
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("ambiguous Hyperliquid modify history")
-    );
+    // The distinct price settles. The two identical requests need a trade.
+    orders.settle_history(&json!(history), NOW).unwrap();
     assert_eq!(orders.status_queries(), (vec![json!(77)], true));
+    assert_eq!(orders.open_orders().len(), 3);
+    let mut fill = fill_json(80, 91, "B", "0.001", false);
+    fill["fee"] = json!("-0.02");
+    events(&mut orders, fills(vec![fill.clone()]));
+    orders.apply_fills(&[fill.clone()], NOW).unwrap();
+    let recovered = orders.settle_history(&json!(history), NOW).unwrap();
+    assert_eq!(recovered.len(), 3);
+    let OrderEvent::GroupFill {
+        fill: trade,
+        timestamp,
+        ..
+    } = &recovered[0].event
+    else {
+        panic!("missing grouped fill");
+    };
+    assert_eq!(trade.venue_order_id.as_str(), "80");
+    assert_eq!(trade.fill_id, "91");
+    assert_eq!(
+        trade
+            .candidates
+            .iter()
+            .map(|id| id.as_str())
+            .collect::<Vec<_>>(),
+        ["b", "d"]
+    );
+    assert_eq!(
+        (trade.price, trade.quantity, trade.fee_quote),
+        (60000., 0.001, -0.02)
+    );
+    assert_eq!(*timestamp, 1_790_000_000_400_000_000);
+    assert!(orders.apply_fills(&[fill], NOW).unwrap().is_empty());
+    assert!(
+        orders
+            .settle_history(&json!(history), NOW)
+            .unwrap()
+            .is_empty()
+    );
+    orders.check_settled_fills().unwrap();
+    assert_eq!(orders.position(), 100);
+}
+
+#[test]
+fn repeated_prices_require_distinct_trades_and_per_order_totals() {
+    for case in [
+        "ok",
+        "wrong oid",
+        "duplicate tid",
+        "overfill",
+        "wrong side",
+        "bad fee",
+    ] {
+        let mut orders = unanswered_requotes();
+        let mut rows = vec![requote_row(78, "canceled"), requote_row(80, "canceled")];
+        rows[0]["order"]["sz"] = json!("0.001");
+        rows[1]["order"]["sz"] = json!("0.002");
+        let mut trades = vec![
+            fill_json(78, 1, "B", "0.001", false),
+            fill_json(78, 2, "B", "0.001", false),
+            fill_json(80, 3, "B", "0.001", false),
+        ];
+        match case {
+            "ok" => {}
+            "wrong oid" => trades[1]["oid"] = json!(80),
+            "duplicate tid" => trades[2]["tid"] = json!(1),
+            "overfill" => trades[0]["sz"] = json!("0.002"),
+            "wrong side" => trades[2]["side"] = json!("A"),
+            "bad fee" => trades[2]["fee"] = json!("NaN"),
+            _ => unreachable!(),
+        }
+        orders.apply_fills(&trades, NOW).unwrap();
+        let result = orders.settle_history(&json!(rows), NOW);
+        if case == "ok" {
+            assert_eq!(result.unwrap().len(), 5);
+            assert_eq!(orders.position(), 300);
+        } else {
+            assert!(result.is_err(), "{case}");
+            assert_eq!(orders.position(), 0);
+            assert_eq!(orders.open_orders().len(), 4);
+        }
+    }
 }
 
 #[test]
@@ -5238,6 +5478,123 @@ fn late_resting_order_is_cancelled_between_history_reads() {
     drop(hold);
     // REST requests do not keep the recovery WebSocket alive.
     socket.expect("ping");
+}
+
+#[test]
+fn recovery_resumes_after_repeated_prices_and_lost_modify_replies() {
+    for case in ["unfilled", "partial", "full", "conflict", "wrong position"] {
+        recover_repeated_prices(case);
+    }
+}
+
+fn recover_repeated_prices(case: &str) {
+    let traded = case != "unfilled";
+    let full = case == "full";
+    let failure = matches!(case, "conflict" | "wrong position");
+    let socket = MockSocket::missing_order();
+    let api = MockApi::start();
+    let mut venue = spawn(
+        live_config(&socket, &api),
+        if failure {
+            Duration::from_millis(300)
+        } else {
+            Duration::from_secs(2)
+        },
+    )
+    .unwrap();
+    api.expect_action("scheduleCancel");
+    venue.submit(submit("a", Side::Buy, 60_000., 0.003)).unwrap();
+    let first = socket.expect("order");
+    let wire = &action(&first)["orders"][0]["c"];
+    socket.send(reply(&first, json!([{"resting":{"oid":77}}])));
+    wait_for(&mut venue, |ev| !ev.is_empty());
+    for (old, new, price) in [
+        ("a", "b", 60_001.),
+        ("b", "c", 60_002.),
+        ("c", "d", 60_001.),
+        ("d", "e", 60_002.),
+    ] {
+        venue.replace(replace(old, new, price)).unwrap();
+        socket.expect("batchModify");
+    }
+    let mut terminal = update(cloid(1), 77, "canceled", "0.003", "0.003")["data"][0].clone();
+    terminal["order"]["cloid"] = wire.clone();
+    api.reply("orderStatus", json!({"status":"order","order":terminal}));
+    let mut history = Vec::new();
+    for oid in (78..=81).rev() {
+        for status in ["canceled", "open"] {
+            let mut row = requote_row(oid, status);
+            row["order"]["cloid"] = wire.clone();
+            if traded && oid == 80 && status == "canceled" {
+                row["order"]["sz"] = json!(if full { "0" } else { "0.002" });
+                if full {
+                    row["status"] = json!("filled");
+                }
+            }
+            history.push(row);
+        }
+    }
+    api.reply("historicalOrders", json!(history));
+    if traded {
+        let size = if full { "0.003" } else { "0.001" };
+        let mut trade = fill_json(80, 91, "B", size, false);
+        api.reply("userFillsByTime", json!([trade, trade]));
+        if case == "conflict" {
+            trade["fee"] = json!("0.1");
+            socket.send(fills(vec![trade]));
+        }
+        if case != "wrong position" {
+            api.reply(
+                "clearinghouseState",
+                json!({"assetPositions":[{"position":{"coin":"BTC","szi":size}}]}),
+            );
+        }
+    }
+    let checks = ["userFillsByTime", "openOrders", "clearinghouseState"];
+    let before = checks.map(|route| api.route_count(route));
+    socket.close();
+    socket.expect("cancelByCloid");
+    if failure {
+        let error = wait_unhealthy(&mut venue);
+        assert!(
+            error.contains(if case == "conflict" {
+                "inconsistent"
+            } else {
+                "position"
+            }),
+            "{error}"
+        );
+        assert!(
+            !venue
+                .poll()
+                .iter()
+                .any(|event| matches!(event, OrderEvent::GroupFill { .. }))
+        );
+        return;
+    }
+    api.expect_action("scheduleCancel");
+    assert_eq!(api.route_count("historicalOrders"), 1);
+    for (route, count) in checks.into_iter().zip(before) {
+        assert!(api.route_count(route) > count, "missing {route}");
+    }
+    let recovered = venue.poll();
+    assert_eq!(recovered.len(), 5 + usize::from(traded));
+    assert_eq!(
+        recovered
+            .iter()
+            .filter(|event| matches!(event, OrderEvent::GroupFill { .. }))
+            .count(),
+        usize::from(traded)
+    );
+    // Submits during the final recovery drain can still be refused.
+    for i in 0..4 {
+        venue.submit(submit(&format!("fresh{i}"), Side::Buy, 59_998., 0.003)).unwrap();
+        if socket.try_expect("order", Duration::from_millis(100)).is_some() {
+            venue.check_health().unwrap();
+            return;
+        }
+    }
+    panic!("no fresh quote after recovery");
 }
 
 #[test]

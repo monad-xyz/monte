@@ -93,7 +93,7 @@ Shutdown:
 | --- | --- | --- |
 | **Rate limits** (budget / L1 congestion) | Backoff | Text-matched (`is_rate_limited`) → `rate_limited` backoff; other refusals map to `venue_error` |
 | **Missing post reply** | Recoverable | After 15 seconds, reconnect and settle outstanding orders even if other WebSocket traffic continues. |
-| **Ambiguous modify history** | Fatal | If multiple unanswered requests match the same venue order after reconnect, cancel and stop to avoid misattributing fills. |
+| **Ambiguous modify history** | Conditional | Recover identical unanswered modifies together when all versions were canceled or filled and trades explain each venue order’s filled size. Stop on conflicting evidence or timeout. |
 | **Lost or silent WS** | Recoverable | Routine (Hyperliquid drops sockets without notice): rejects submits meanwhile, reconnects, cancels open orders by cloid, checks `openOrders`, settles via WebSocket updates, `orderStatus`, `historicalOrders` and fill history, verifies position, and re-arms `scheduleCancel` if enabled |
 | **Failed `scheduleCancel` refresh** | Recoverable | Treated as health failure: triggers reconnect recovery; fatal if `scheduleCancel` cannot be re-armed |
 | **Unexpected open order on this coin** | Recoverable | Block new orders, cancel by venue order ID, and reconcile. An unresolved order or unexpected fill stops the worker. |
@@ -112,6 +112,25 @@ flat position cannot establish the outcome of a sent placement or modify.
 During recovery the worker retries cancels by venue order ID for resting
 orders on the coin. Trading resumes only after terminal outcomes and fills
 agree, the position matches and a fresh read shows no orders resting on the coin.
+
+If several unanswered requests under one `cloid` share a price and size,
+recovery waits for one distinct canceled or filled venue order per request. Each
+`oid` must have exactly its filled quantity (`origSz - sz`) accounted for
+by distinct trades. A repeated trade ID counts once. Missing trades keep
+the group pending. Contradictory quantities, sides, fees or trade IDs stop
+recovery, even if the net position agrees. Recovery compares buffered socket
+trades with REST fill history in the same poll. It books the group only
+after the account position matches the projected inventory and the venue
+reports no resting orders. An unmatched socket open needs its own terminal
+confirmation.
+
+The order manager books these trades on a closed accounting record per
+venue order. It releases the original requests without guessing which
+one traded. Each fill still affects inventory, fees and PnL. In response
+CSV, filter `response_detail=ambiguous_modify` out of analyses that join
+fills to individual submissions. The `venue_order_id` and `fill_id` remain
+the exchange IDs. JSONL records include `group_members` (candidate request
+IDs) and `group_venue_order_id`. The accounting ID ends in `|group-<oid>`.
 
 Order settlement and position confirmation each have a 30-second retry
 budget. Each phase reads immediately and then waits 1, 2, 4 and up to 8

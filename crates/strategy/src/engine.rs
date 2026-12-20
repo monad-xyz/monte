@@ -1957,6 +1957,7 @@ fn actor_order_event_kind(event: &OrderEvent) -> ActorOrderEventKind {
             quantity: *quantity,
             fee_quote: *fee_quote,
         },
+        OrderEvent::GroupFill { .. } => unreachable!("manager normalizes group fills"),
         OrderEvent::Expired { .. } => ActorOrderEventKind::Expired,
     }
 }

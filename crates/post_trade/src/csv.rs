@@ -228,10 +228,12 @@ impl PostTradeResponseRecord {
                 bbo,
                 timing,
             }),
-            OrderEvent::Filled { .. } => fill_record.cloned().map(|mut record| {
-                record.response_lifecycle_timestamps = timing;
-                Self::Fill(record)
-            }),
+            OrderEvent::GroupFill { .. } | OrderEvent::Filled { .. } => {
+                fill_record.cloned().map(|mut record| {
+                    record.response_lifecycle_timestamps = timing;
+                    Self::Fill(record)
+                })
+            }
         }
     }
 }
@@ -760,13 +762,13 @@ pub(crate) fn write_response_csv_row(
             row.field_u64(record.timestamp)?;
             write_response_lifecycle_timestamps(row, record.response_lifecycle_timestamps)?;
             row.field_str("fill")?;
-            row.empty_field()?;
+            row.field_option_str(record.group_members.as_ref().map(|_| "ambiguous_modify"))?;
             row.field_display_escaped(&record.strategy_id)?;
             row.field_u64(record.prod_strategy_id)?;
             row.field_display_escaped(&record.actor_id)?;
             row.field_str(&record.actor_type)?;
             context.write_internal_order_id(row, record.internal_order_id.as_str())?;
-            row.empty_field()?;
+            row.field_option_str(record.group_venue_order_id.as_ref().map(|oid| oid.as_str()))?;
             row.field_str(&record.fill_id)?;
             row.field_option_str(record.transaction_hash.as_deref())?;
             row.field_display_escaped(&record.instrument)?;

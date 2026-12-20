@@ -177,6 +177,8 @@ mod tests {
             actor_id: ActorId::from("Quoter:q"),
             actor_type: "Quoter".to_owned(),
             internal_order_id: InternalOrderId::from(ORDER_ID),
+            group_members: None,
+            group_venue_order_id: None,
             fill_id: "fill-1".to_owned(),
             transaction_hash: None,
             liquidity: FillLiquidity::Passive,
@@ -194,6 +196,34 @@ mod tests {
             bbo: no_bbo(),
             top_level_signals: Vec::new(),
         })
+    }
+
+    #[test]
+    fn group_fill_retains_venue_identity_without_an_action_join() {
+        let PostTradeResponseRecord::Fill(mut record) = fill() else {
+            unreachable!()
+        };
+        assert!(
+            serde_json::to_value(&record)
+                .unwrap()
+                .get("group_members")
+                .is_none()
+        );
+        record.internal_order_id = format!("{ORDER_ID}|group-88").into();
+        record.group_members = Some(vec![ORDER_ID.into(), "other".into()].into_boxed_slice());
+        record.group_venue_order_id = Some("88".into());
+        let json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["group_members"][0], ORDER_ID);
+        assert_eq!(json["group_venue_order_id"], "88");
+        let mut writer = SimulationCsvWriter::in_memory(false, false, true);
+        writer
+            .write_response(&PostTradeResponseRecord::Fill(record))
+            .unwrap();
+        let [_, _, Some(csv)] = writer.into_strings() else {
+            unreachable!()
+        };
+        assert!(csv.contains(",fill,ambiguous_modify,"));
+        assert!(csv.contains(",group-88,88,fill-1,"));
     }
 
     fn run(actions: bool, responses: bool, fills: bool) -> [Option<String>; 3] {

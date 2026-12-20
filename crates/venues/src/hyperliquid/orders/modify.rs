@@ -39,6 +39,16 @@ pub(super) struct ModifyGroup {
     pub(super) retired: std::collections::VecDeque<u64>,
 }
 
+impl ModifyGroup {
+    pub(super) fn retire_oid(&mut self, oid: u64) {
+        // The venue returns at most 2,000 historical orders.
+        if self.retired.len() == super::HISTORY_LIMIT {
+            self.retired.pop_front();
+        }
+        self.retired.push_back(oid);
+    }
+}
+
 impl HyperliquidOrders {
     /// Queue a modify that cancels `request.cancel`'s order and rests
     /// `request.submit` under the same cloid, or say why it cannot be sent.

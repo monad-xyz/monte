@@ -7759,3 +7759,81 @@ fn actor_instrument_with_only_scalar_signal_waits_for_book_while_scalar_only_ref
     assert!(engine.feeds_valid());
     assert_eq!(seeded.order_intents.len(), 2);
 }
+
+#[test]
+fn group_fill_applies_inventory_and_fee_once_and_records_ambiguous_attribution() {
+    let instrument = "HYPERLIQUID.MONUSDCP";
+    let mut runner = runner_with_quotes_on(
+        instrument,
+        RuntimeBuildOptions::new(0.01),
+        r#""price_change_mode": "modify", "post_only": true,"#,
+    );
+    let bid = runner
+        .venue
+        .requests()
+        .iter()
+        .find_map(|request| match request {
+            OrderRequest::Submit(s) if s.side == Side::Buy => Some(s.internal_order_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let engine = &mut runner.engine;
+    let manager = &mut engine.order_manager;
+    manager
+        .apply_order_event(OrderEvent::Accepted {
+            timestamp: 6,
+            internal_order_id: bid,
+            venue_order_id: "v1".into(),
+            transaction_hash: None,
+        })
+        .unwrap();
+    let [a, _, b] = [99.4, 99.3, 99.4].map(|price| {
+        manager
+            .apply_intents(
+                [OrderIntent::ModifyLimit {
+                    actor_id: ActorId::from("Quoter:runner"),
+                    instrument: InstrumentId::from(instrument),
+                    side: Side::Buy,
+                    price,
+                    quantity: 1000.,
+                }],
+                7,
+            )
+            .unwrap()[0]
+            .internal_order_id()
+            .clone()
+    });
+    let group = vec![a, b];
+    let trade = monte_execution::GroupFill {
+        candidates: group.clone(),
+        venue_order_id: "88".into(),
+        fill_id: "t1".into(),
+        liquidity: FillLiquidity::Passive,
+        side: Side::Buy,
+        price: 99.4,
+        quantity: 10.,
+        fee_quote: 0.01,
+        transaction_hash: None,
+    }
+    .into_event(8);
+    let mut events = vec![trade.clone(), trade];
+    events.extend(group.iter().map(|id| OrderEvent::Expired {
+        timestamp: 9,
+        internal_order_id: id.clone(),
+        transaction_hash: None,
+    }));
+    let cycles = engine.on_order_events(events).unwrap();
+    let record = cycles[0].fill_record.as_ref().unwrap();
+    assert_eq!(record.group_members.as_deref(), Some(group.as_slice()));
+    assert_eq!(record.group_venue_order_id.as_ref().unwrap().as_str(), "88");
+    assert!(!group.contains(&record.internal_order_id));
+    assert_eq!(record.position_instr_after_fill, 10.);
+    assert!(cycles[1].fill_record.is_none());
+    assert_close(engine.strategy.state.quote_pnl, -994.01);
+    assert_eq!(
+        engine
+            .strategy
+            .position_for_instrument(&InstrumentId::from(instrument)),
+        10.
+    );
+}

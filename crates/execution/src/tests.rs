@@ -3447,3 +3447,67 @@ fn cancel_rejected_as_already_filled_moves_pending_submit_and_cancel_to_pending_
     assert!(manager.resting_orders_for(&actor, &instrument).is_empty());
 }
 
+#[test]
+fn grouped_fill_is_accounted_once_without_assigning_a_modify() {
+    let instrument = "HYPERLIQUID.BTCUSDCP";
+    let mut manager = live_bid_on(instrument);
+    let [parent, a, c] =
+        [1, 2, 4].map(|i| InternalOrderId::from(format!("Strategy:test|Quoter:q1|buy|{i}")));
+    // Both outer quantities encode as 41 lots in the Hyperliquid adapter.
+    // Their original floats differ by more than eight relative epsilons.
+    for (price, size) in [
+        (99.4, 0.0004099999999999996),
+        (99.3, 0.00041),
+        (99.4_f64.next_up(), 0.00041000000000000037),
+    ] {
+        let mut intent = modify_bid_on(instrument, price);
+        let OrderIntent::ModifyLimit { quantity, .. } = &mut intent else {
+            unreachable!()
+        };
+        *quantity = size;
+        manager.apply_intents([intent], 120).unwrap();
+    }
+    let mut trade = GroupFill {
+        candidates: vec![a.clone(), c.clone()],
+        venue_order_id: "88".into(),
+        fill_id: "tid".into(),
+        liquidity: FillLiquidity::Passive,
+        price: 99.4,
+        side: Side::Buy,
+        quantity: 0.0002,
+        fee_quote: -0.01,
+        transaction_hash: None,
+    };
+    let mut invalid = trade.clone();
+    // Acknowledged orders still cannot be candidates.
+    invalid.candidates[1] = parent;
+    assert!(manager.apply_order_event(invalid.into_event(125)).is_err());
+    let applied = manager
+        .apply_order_event(trade.clone().into_event(126))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(applied, OrderEvent::Filled { .. }));
+    assert_eq!(
+        manager
+            .apply_order_event(trade.clone().into_event(126))
+            .unwrap(),
+        None
+    );
+    trade.fill_id = "tid2".into();
+    manager.apply_order_event(trade.into_event(127)).unwrap();
+    let record = manager.live_order(applied.internal_order_id()).unwrap();
+    assert!(!record.is_open());
+    assert_eq!(record.filled_quantity, 0.0004);
+    assert_eq!(record.fee_quote, -0.02);
+    assert_eq!(record.venue_order_id.as_ref().unwrap().as_str(), "88");
+    for id in [a, c] {
+        assert_eq!(manager.live_order(&id).unwrap().filled_quantity, 0.);
+        manager
+            .apply_order_event(OrderEvent::Expired {
+                internal_order_id: id,
+                timestamp: 128,
+                transaction_hash: None,
+            })
+            .unwrap();
+    }
+}

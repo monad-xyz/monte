@@ -131,7 +131,7 @@ impl ActionTriggerType {
             OrderEvent::Rejected { .. } => Self::Rejected,
             OrderEvent::CancelAccepted { .. } => Self::CancelAccepted,
             OrderEvent::CancelRejected { .. } => Self::CancelRejected,
-            OrderEvent::Filled { .. } => Self::Fill,
+            OrderEvent::GroupFill { .. } | OrderEvent::Filled { .. } => Self::Fill,
             OrderEvent::Expired { .. } => Self::Expired,
         }
     }
@@ -388,6 +388,11 @@ pub struct FillRecord {
     pub actor_id: ActorId,
     pub actor_type: String,
     pub internal_order_id: InternalOrderId,
+    /// The venue order is known but the individual modify is ambiguous.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_venue_order_id: Option<VenueOrderId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_members: Option<Box<[InternalOrderId]>>,
     /// The venue's own id for this fill, unique within the venue.
     pub fill_id: String,
     /// The transaction the fill happened in, on an on-chain venue. One
@@ -439,6 +444,11 @@ impl FillRecord {
             actor_id: order.actor_id.clone(),
             actor_type: context.actor_type,
             internal_order_id: internal_order_id.clone(),
+            group_venue_order_id: order
+                .group_members
+                .as_ref()
+                .and(order.venue_order_id.clone()),
+            group_members: order.group_members.clone(),
             fill_id: fill_id.clone(),
             transaction_hash: transaction_hash.clone(),
             liquidity: *liquidity,

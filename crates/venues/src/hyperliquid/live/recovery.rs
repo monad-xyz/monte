@@ -27,7 +27,7 @@
 use super::{
     DEAD_MAN_SWITCH_TIMEOUT, HANDSHAKE_TIMEOUT, Session, VENUE, expect_post_reply, open_session,
 };
-use crate::hyperliquid::orders::CancelAction;
+use crate::hyperliquid::orders::{CancelAction, GroupPlan};
 use crate::live_session::{
     Interrupt, SessionEnd, Socket, fatal, position_confirmed, read_frame, retry_until, send_text,
 };
@@ -186,6 +186,16 @@ impl Session {
         }
     }
 
+    fn stage_history(&mut self, history: &Value) -> Result<GroupPlan, Interrupt> {
+        let mut events = Vec::new();
+        let result = self
+            .orders
+            .stage_history(history, now_timestamp_ns(), &mut events);
+        self.emit_venue_times();
+        self.output.emit_all(events);
+        result.map_err(Interrupt::Failed)
+    }
+
     /// Settle orders by `deadline`, then give position confirmation its own budget.
     async fn settle(
         &mut self,
@@ -200,6 +210,7 @@ impl Session {
         );
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut delay = self.limits.poll;
+        let mut staged = None;
         while self.orders.has_open_orders() || window.retry {
             self.settling_orders = true;
             // Capture the bound before REST status reads can retire orders.
@@ -211,20 +222,18 @@ impl Session {
             };
             let since = oldest.saturating_sub(FILL_LOOKBACK_MS);
             let (queries, history) = self.orders.status_queries();
-            if history {
+            let history = if history {
                 let request = json!({"type":"historicalOrders","user":self.rest.account});
-                match self.rest.info(request).await {
-                    Ok(reply) => {
-                        let events = self
-                            .orders
-                            .settle_history(&reply, now_timestamp_ns())
-                            .map_err(Interrupt::Failed)?;
-                        self.emit_venue_times();
-                        self.output.emit_all(events);
-                    }
-                    Err(error) => eprintln!("Hyperliquid order history read failed: {error}"),
-                }
-            }
+                self.rest
+                    .info(request)
+                    .await
+                    .map_err(|error| {
+                        eprintln!("Hyperliquid order history read failed: {error}");
+                    })
+                    .ok()
+            } else {
+                None
+            };
             for oid in queries {
                 let request = json!({
                     "type": "orderStatus", "user": self.rest.account, "oid": oid,
@@ -249,6 +258,18 @@ impl Session {
                     self.emit_venue_times();
                     self.output.emit_all(events);
                     window.retry = false;
+                    // Compare socket and REST trades in the same poll, even
+                    // when the last missing fill arrives at the deadline.
+                    if let Some(history) = history {
+                        let plan = self.stage_history(&history)?;
+                        if self.orders.has_open_orders()
+                            && let Some(position) = plan.projected_position(&self.orders)
+                            && plan.confirmed_by(&self.orders.units().coin, &fills)
+                        {
+                            staged = Some((plan, history, position));
+                            break;
+                        }
+                    }
                 }
                 Err(error) => {
                     window.retry = true;
@@ -283,7 +304,9 @@ impl Session {
         // when the final order was confirmed on the last settlement poll.
         let deadline = Instant::now() + self.limits.settle;
         let mut delay = self.limits.poll;
-        let expected = self.orders.position();
+        let expected = staged
+            .as_ref()
+            .map_or_else(|| self.orders.position(), |(_, _, position)| *position);
         loop {
             let read = self.rest.position(&self.orders).await;
             let past_deadline = Instant::now() >= deadline;
@@ -297,7 +320,13 @@ impl Session {
             // An empty book alone cannot resume trading.
             if self.settling_orders {
                 match self.rest.cancel_resting(&mut self.orders).await {
-                    Ok(0) if confirmed => return Ok(()),
+                    Ok(0) if confirmed => {
+                        if let Some((plan, _, _)) = staged {
+                            let events = self.orders.commit_groups(plan, now_timestamp_ns());
+                            self.output.emit_all(events);
+                        }
+                        return Ok(());
+                    }
                     Ok(0) => {}
                     Ok(count) => eprintln!("Hyperliquid still showed {count} resting orders"),
                     Err(error) => eprintln!("Hyperliquid recovery sweep failed: {error}"),
@@ -310,7 +339,17 @@ impl Session {
             }
             self.wait_for_retry(&mut delay, deadline, &mut heartbeat)
                 .await?;
-            if self.orders.has_open_orders() {
+            // Socket updates can arrive during the retry wait.
+            if let Some((plan, history, _)) = &staged {
+                let refreshed = self.stage_history(history)?;
+                if &refreshed != plan
+                    || refreshed.projected_position(&self.orders) != Some(expected)
+                {
+                    return Err(Interrupt::Lost(
+                        "orders changed during position check".to_owned(),
+                    ));
+                }
+            } else if self.orders.has_open_orders() {
                 return Err(Interrupt::Lost(
                     "unexpected order during position check".to_owned(),
                 ));

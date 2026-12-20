@@ -428,6 +428,14 @@ impl OrderManager {
         &mut self,
         event: OrderEvent,
     ) -> Result<Option<OrderEvent>, OrderManagerError> {
+        if let OrderEvent::GroupFill {
+            timestamp,
+            internal_order_id,
+            fill,
+        } = event
+        {
+            return self.apply_group_fill(timestamp, internal_order_id, *fill);
+        }
         let internal_order_id = event.internal_order_id().clone();
         if !self.orders.contains_key(&internal_order_id) && self.was_pruned(&internal_order_id) {
             if let OrderEvent::Filled {
@@ -459,6 +467,7 @@ impl OrderManager {
             let was_open_ioc = order.is_open_ioc();
 
             let changed = match &event {
+                OrderEvent::GroupFill { .. } => unreachable!(),
                 OrderEvent::Accepted {
                     timestamp,
                     venue_order_id,
@@ -517,6 +526,99 @@ impl OrderManager {
             self.adjust_kalshi_amend_quantity(&internal_order_id, *quantity);
         }
         Ok(changed.then_some(event))
+    }
+
+    /// Keep the actual trade on a closed record per venue order. Never
+    /// expose that record as a quote or assign the trade to a candidate.
+    fn apply_group_fill(
+        &mut self,
+        timestamp: Timestamp,
+        id: InternalOrderId,
+        fill: crate::GroupFill,
+    ) -> Result<Option<OrderEvent>, OrderManagerError> {
+        let invalid = || OrderManagerError::InvalidOrder {
+            field: "group_fill",
+            message: "expected unanswered orders in one modify chain".into(),
+        };
+        if fill.candidates.len() < 2
+            || id != fill.accounting_id()
+            || fill.candidates.windows(2).any(|pair| pair[0] >= pair[1])
+            || fill.fill_id.is_empty()
+            || fill.venue_order_id.as_str().is_empty()
+        {
+            return Err(invalid());
+        }
+        let mut record = if let Some(record) = self.orders.get(&id) {
+            if record.group_members.as_deref() != Some(fill.candidates.as_slice())
+                || record.venue_order_id.as_ref() != Some(&fill.venue_order_id)
+            {
+                return Err(invalid());
+            }
+            record.clone()
+        } else {
+            let first = self.orders.get(&fill.candidates[0]).ok_or_else(invalid)?;
+            let root = first
+                .modify_root
+                .as_ref()
+                .unwrap_or(&first.internal_order_id);
+            // The adapter matched price and size in venue units. The original
+            // floats can differ even when both orders encode identically.
+            for key in &fill.candidates {
+                let member = self.orders.get(key).ok_or_else(invalid)?;
+                if member.modify_root.as_ref().unwrap_or(key) != root
+                    || member.actor_id != first.actor_id
+                    || member.instrument != first.instrument
+                    || member.side != first.side
+                    || member.venue_order_id.is_some()
+                    || member.filled_quantity != 0.0
+                    || !matches!(
+                        member.status,
+                        OrderStatus::PendingSubmit | OrderStatus::PendingSubmitAndCancel
+                    )
+                {
+                    return Err(invalid());
+                }
+            }
+            LiveOrder {
+                internal_order_id: id.clone(),
+                venue_order_id: Some(fill.venue_order_id),
+                group_members: Some(fill.candidates.into_boxed_slice()),
+                status: OrderStatus::Canceled,
+                remaining_quantity: 0.0,
+                replaced_by: None,
+                parent_internal_order_id: None,
+                modify_root: Some(root.clone()),
+                created_timestamp: timestamp,
+                ..first.clone()
+            }
+        };
+        if !apply_fill(
+            &mut record,
+            timestamp,
+            &fill.fill_id,
+            fill.liquidity,
+            fill.side,
+            fill.price,
+            fill.quantity,
+            fill.fee_quote,
+        )? {
+            return Ok(None);
+        }
+        if self.orders.insert(id.clone(), record).is_none() {
+            self.ended_unfilled.push_back((timestamp, id.clone()));
+        }
+        Ok(Some(OrderEvent::Filled {
+            timestamp,
+            internal_order_id: id,
+            fill_id: fill.fill_id,
+            liquidity: fill.liquidity,
+            side: fill.side,
+            price: fill.price,
+            quantity: fill.quantity,
+            fee_quote: fill.fee_quote,
+            transaction_hash: fill.transaction_hash,
+            left_book: false,
+        }))
     }
 
     /// Kalshi amends specify a cumulative maximum. A late fill on a replaced
@@ -641,6 +743,7 @@ impl OrderManager {
             updated_timestamp: timestamp,
             parent_internal_order_id,
             replaced_by: None,
+            group_members: None,
             fill_ids: BTreeSet::new(),
         };
         self.index_resting_order(&order);

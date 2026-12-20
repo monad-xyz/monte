@@ -45,6 +45,7 @@
 mod modify;
 mod replies;
 mod settle;
+pub(crate) use settle::GroupPlan;
 
 use super::signing::HyperliquidSigner;
 use super::units::OrderUnits;
@@ -1084,6 +1085,12 @@ impl HyperliquidOrders {
             }
             return self.untracked_update(update);
         };
+        if update
+            .oid
+            .is_some_and(|oid| self.unexpected_oids.contains(&oid))
+        {
+            return self.untracked_update(update);
+        }
         let cloid = if let Some(group) = self.groups.get_mut(&wire) {
             if let Some(&key) = update.oid.and_then(|oid| self.oids.get(&oid)) {
                 if self.orders[&key].wire_cloid != wire {
@@ -1379,14 +1386,17 @@ impl HyperliquidOrders {
                 }
             }
             let order = self.remove(cloid);
-            if self.recently_filled_oids.len() == RECENTLY_FILLED_OID_LIMIT {
-                self.recently_filled_oids.pop_front();
-            }
-            self.recently_filled_oids
-                .push_back(order.oid.expect("a fill matched this order by oid"));
+            self.remember_full_fill(order.oid.expect("a fill matched this order by oid"));
             return Ok(());
         }
         self.try_finish(cloid, events)
+    }
+
+    fn remember_full_fill(&mut self, oid: u64) {
+        if self.recently_filled_oids.len() == RECENTLY_FILLED_OID_LIMIT {
+            self.recently_filled_oids.pop_front();
+        }
+        self.recently_filled_oids.push_back(oid);
     }
 
     /// A fill can wait for its `oid` only while some placement has none yet.
@@ -1403,11 +1413,7 @@ impl HyperliquidOrders {
         let order = self.orders.remove(&cloid).expect("removed orders are open");
         if let Some(group) = self.groups.get_mut(&order.wire_cloid) {
             if let Some(oid) = order.oid {
-                // The venue returns at most 2,000 historical orders.
-                if group.retired.len() == HISTORY_LIMIT {
-                    group.retired.pop_front();
-                }
-                group.retired.push_back(oid);
+                group.retire_oid(oid);
             }
             group.members.retain(|key| *key != cloid);
             if group.members.is_empty() {
