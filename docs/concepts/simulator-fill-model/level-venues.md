@@ -61,6 +61,13 @@ it. A level a change leaves resting removes the levels on the other side that
 it crosses, as the strategy's feed does
 (`Feed::apply_multi_level_book_update_uncrossed`).
 
+An empty snapshot on both sides signals a [lost book](../../architecture/feed-validity.md).
+The simulator clears liquidity, pending trade adjustments and queue estimates.
+Orders that remain open rejoin behind the visible quantity when the next
+nonempty snapshot arrives. On feeds that can seed from level changes, each
+side can also recover once a change restores resting liquidity on that side.
+Until then, trades against the missing side cannot fill orders.
+
 ## Queue estimate
 
 An order of ours keeps two numbers, neither of which ever includes our own
@@ -212,6 +219,10 @@ lead**:
     past it.
   - An order that joined after the drop joined behind the level without it,
     so the trade moves it nowhere.
+- **A delayed trade cannot fill or clear the queue of a better-priced order
+  that joined after the drop.** If one print explains several drops, the
+  simulator matches them oldest first. Each part can reach only orders that
+  were resting when that drop arrived. Any excess can reach current orders.
 - **A trade the book fully showed** does not take its quantity from the level,
   or the levels priced better than it, again: the book already shows them.
   Only the part of a trade past the drop does.
@@ -220,12 +231,10 @@ lead**:
 
 On [Kraken Futures](./level-venue-measurements.md#kraken-futures), the
 simulator pairs prints and reductions by venue timestamp within the 53 ms
-window. A delayed print cannot fill a better-priced order that joined
-after the corresponding reduction. The simulator applies repeated changes to the same
-price in wire order before checking for crosses. Prints that arrive first
-reduce displayed depth until the matching deltas account for them. An empty
-recovery image suspends matching and clears prior queue estimates. Surviving
-orders join behind the displayed quantity when the book recovers.
+window. Reductions with the same venue timestamp share the first reduction's
+order cutoff. The simulator applies repeated changes to the same price in
+wire order before checking for crosses. Prints that arrive first reduce
+displayed depth until the matching deltas account for them.
 
 Kraken Futures simulations use the recorded native price tick when an
 instrument has no explicit tick. An explicit tick must be a positive whole

@@ -8,7 +8,7 @@
 mod reconciliation;
 
 use super::{CrossedRealLiquidity, LevelKey};
-use crate::util::QTY_EPSILON;
+use crate::util::{QTY_EPSILON, side_rank};
 use monte_core::{Side, Timestamp};
 use monte_engine::{BookSnapshot, SourceExchange};
 use monte_feed::{BookUpdate, CrossingEvidence, FeedBookLevel, evidence_crosses_itself};
@@ -379,7 +379,8 @@ impl LevelQueuePosition {
 /// from them since, and what our own aggressive orders took.
 #[derive(Clone, Debug)]
 pub(super) struct LevelBook {
-    pub(super) awaiting_image: bool,
+    /// After a gap, one side can recover from deltas before the other.
+    awaiting_seed: [bool; 2],
     feed: LevelFeed,
     quantities: BTreeMap<LevelKey, f64>,
     /// On a venue that sends images, each side's deepest price in the last
@@ -414,7 +415,7 @@ impl LevelBook {
     pub(super) fn new(feed: LevelFeed) -> Self {
         Self {
             feed,
-            awaiting_image: false,
+            awaiting_seed: [false; 2],
             quantities: BTreeMap::new(),
             deepest_bid: None,
             deepest_ask: None,
@@ -432,11 +433,24 @@ impl LevelBook {
         self.feed
     }
 
+    pub(super) fn invalidate(&mut self) {
+        *self = Self::new(self.feed);
+        self.awaiting_seed = [true; 2];
+    }
+
+    pub(super) fn awaiting_seed(&self, side: Side) -> bool {
+        self.awaiting_seed[side_rank(side) as usize]
+    }
+
+    pub(super) fn recovering(&self) -> bool {
+        self.awaiting_seed != [false; 2]
+    }
+
     pub(super) fn apply_image(&mut self, snapshot: &BookSnapshot) {
         // A recorder image repeats the latest book, which can still lag
         // prints. An invalidation already resets the book before reseeding.
-        let preserve_prints = self.feed.is_kraken_futures && !self.awaiting_image;
-        self.awaiting_image = false;
+        let preserve_prints = self.feed.is_kraken_futures && !self.recovering();
+        self.awaiting_seed = [false; 2];
         let mut shown = BTreeMap::new();
         let deepest_bid = insert_side(&mut shown, Side::Buy, &snapshot.bids);
         let deepest_ask = insert_side(&mut shown, Side::Sell, &snapshot.asks);
@@ -613,6 +627,14 @@ impl LevelBook {
                 }
             }
         }
+        if self.recovering() {
+            // A deletion alone cannot seed an unknown side.
+            for side in [Side::Buy, Side::Sell] {
+                if self.awaiting_seed(side) && self.deepest(side).is_some() {
+                    self.awaiting_seed[side_rank(side) as usize] = false;
+                }
+            }
+        }
         if !self.refresh_raw_touch_crosses() {
             self.debug_check_bounds();
             return;
@@ -659,9 +681,9 @@ impl LevelBook {
         self.debug_check_bounds();
     }
 
-    /// How much of a trade of `quantity` at `key` the book already showed,
-    /// as a drop no trade has explained yet. Always zero on a venue whose
-    /// trades lead its book. Also return the first ineligible order sequence.
+    /// Take up to `quantity` from the oldest outstanding drop at `key`,
+    /// stopping at the first change of order cutoff. No cutoff means
+    /// there are no more drops to explain this trade.
     pub(super) fn take_shown_drop(
         &mut self,
         timestamp: Timestamp,
@@ -736,7 +758,7 @@ impl LevelBook {
     /// The level's real quantity, zero for an empty level in view, or `None`
     /// for a price beyond the deepest level shown.
     pub(super) fn visible_quantity(&self, key: LevelKey) -> Option<f64> {
-        if self.awaiting_image {
+        if self.awaiting_seed(key.side()) {
             return None;
         }
         if let Some(quantity) = self.level(key) {

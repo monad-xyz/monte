@@ -2406,8 +2406,9 @@ class StrategySimulationTests(unittest.TestCase):
         """POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172, a level venue with
         incremental `price_change` deltas, post-match `book` snapshots, and a
         50 ms book lead. A post-only cancel-then-submit Quoter over 30 s of
-        2026-12-11 live data produces 9 passive fills (34.924814 shares at
-        0 bps maker fee).
+        2026-12-11 live data produces 8 passive fills (33.496244 shares at
+        0 bps maker fee). The delayed 1.42857-share buy at 0.70 cannot fill
+        the 0.69 ask that joined after the book reduction.
         """
         fixture = self.FIXTURES / "simulations" / "polymarket_btcupdown5m_up_2026-12-11"
         spec = json.loads((fixture / "simulation.json").read_text(encoding="utf-8"))
@@ -2432,8 +2433,8 @@ class StrategySimulationTests(unittest.TestCase):
             stats = summary["instr_stats"][
                 "POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172"
             ]
-            self.assertEqual(stats["num_fills"], 9)
-            self.assertAlmostEqual(stats["pass_volume"], 34.924814, places=6)
+            self.assertEqual(stats["num_fills"], 8)
+            self.assertAlmostEqual(stats["pass_volume"], 33.496244, places=6)
             self.assertEqual(stats["aggr_volume"], 0.0)
             self.assertEqual(stats["num_submit_rejects"], 0)
             for name in ("actions.csv", "responses.csv", "fills.csv", "states.csv"):

@@ -6,7 +6,10 @@
 //! know how much of that trade reached its own place in the queue.
 
 use super::{LevelFeed, LevelKey, QTY_EPSILON, Timestamp};
-use std::{collections::BTreeMap, ops::Bound};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ops::Bound,
+};
 
 /// Trades received before their book changes, at one price.
 #[derive(Clone, Debug, Default)]
@@ -40,18 +43,38 @@ impl Traded {
 }
 
 /// Book reductions received before their trades. The first order sequence
-/// after a Kraken reduction bounds which orders the delayed trade can fill.
+/// after a reduction bounds which orders the delayed trade can fill.
 #[derive(Clone, Debug, Default)]
 pub(super) struct ShownDrops {
     levels: BTreeMap<(LevelKey, Option<Timestamp>), ShownDrop>,
     earliest: Option<Timestamp>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct ShownDrop {
+    // Keep the common single cutoff inline. Only allocate when an order
+    // joined between two drops that the same print might explain.
+    latest: DropQuantity,
+    earlier: VecDeque<DropQuantity>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DropQuantity {
     at: Timestamp,
     quantity: f64,
     next_order_sequence: u64,
+}
+
+impl ShownDrop {
+    fn expire_earlier(&mut self, timestamp: Timestamp, lead: Timestamp) {
+        while self
+            .earlier
+            .front()
+            .is_some_and(|part| timestamp.saturating_sub(part.at) > lead)
+        {
+            self.earlier.pop_front();
+        }
+    }
 }
 
 impl ShownDrops {
@@ -67,22 +90,35 @@ impl ShownDrops {
         if decrease <= QTY_EPSILON {
             return;
         }
-        let new = ShownDrop {
+        let latest = DropQuantity {
             at: timestamp,
             quantity: 0.0,
             next_order_sequence,
         };
-        let drop = self.levels.entry((key, batch)).or_insert(new);
+        let drop = self
+            .levels
+            .entry((key, batch))
+            .or_insert_with(|| ShownDrop {
+                latest,
+                earlier: VecDeque::new(),
+            });
         let merge = if batch.is_some() {
             feed.book_lead_ns
         } else {
             feed.drop_merge_ns
         };
-        if timestamp.saturating_sub(drop.at) > merge {
-            *drop = new;
+        if timestamp.saturating_sub(drop.latest.at) > merge {
+            drop.earlier.clear();
+            drop.latest = latest;
+        } else if batch.is_none() && drop.latest.next_order_sequence != next_order_sequence {
+            // A shared venue timestamp is one execution batch. For untimed
+            // reductions preserve the order cutoff of each part separately.
+            drop.expire_earlier(timestamp, feed.book_lead_ns);
+            drop.earlier.push_back(drop.latest);
+            drop.latest = latest;
         }
-        drop.at = timestamp;
-        drop.quantity += decrease;
+        drop.latest.at = timestamp;
+        drop.latest.quantity += decrease;
         self.earliest = Some(self.earliest.map_or(timestamp, |at| at.min(timestamp)));
     }
 
@@ -98,18 +134,19 @@ impl ShownDrops {
         let Some(drop) = self.levels.get_mut(&key) else {
             return (0.0, None);
         };
-        if timestamp.saturating_sub(drop.at) > feed.book_lead_ns {
+        if timestamp.saturating_sub(drop.latest.at) > feed.book_lead_ns {
             self.levels.remove(&key);
             return (0.0, None);
         }
-        let shown = quantity.min(drop.quantity);
-        let cutoff =
-            (feed.is_kraken_futures && shown > QTY_EPSILON).then_some(drop.next_order_sequence);
-        drop.quantity -= shown;
-        if drop.quantity <= QTY_EPSILON {
+        drop.expire_earlier(timestamp, feed.book_lead_ns);
+        let part = drop.earlier.front_mut().unwrap_or(&mut drop.latest);
+        let shown = quantity.min(part.quantity);
+        let cutoff = part.next_order_sequence;
+        part.quantity -= shown;
+        if part.quantity <= QTY_EPSILON && drop.earlier.pop_front().is_none() {
             self.levels.remove(&key);
         }
-        (shown, cutoff)
+        (shown, Some(cutoff))
     }
 
     pub fn expire(&mut self, timestamp: Timestamp, lead: Timestamp) {
@@ -118,8 +155,8 @@ impl ShownDrops {
             .is_some_and(|at| timestamp.saturating_sub(at) > lead)
         {
             self.levels
-                .retain(|_, drop| timestamp.saturating_sub(drop.at) <= lead);
-            self.earliest = self.levels.values().map(|drop| drop.at).min();
+                .retain(|_, drop| timestamp.saturating_sub(drop.latest.at) <= lead);
+            self.earliest = self.levels.values().map(|drop| drop.latest.at).min();
         }
     }
 
@@ -127,7 +164,7 @@ impl ShownDrops {
         debug_assert!(
             self.levels
                 .values()
-                .all(|drop| self.earliest.is_some_and(|at| at <= drop.at))
+                .all(|drop| self.earliest.is_some_and(|at| at <= drop.latest.at))
         );
     }
 }

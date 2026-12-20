@@ -33,12 +33,11 @@ impl OrderBookExchangeSimulator {
     /// A level venue's book image: each order of ours updates its place in
     /// its own level's queue. Levels without one are not looked at.
     pub(super) fn apply_level_image(&mut self, snapshot: &BookSnapshot) {
-        if self.level_book.feed().is_kraken_futures
+        if matches!(self.queue_model, QueueModel::Levels(_))
             && snapshot.bids.is_empty()
             && snapshot.asks.is_empty()
         {
-            self.level_book = super::LevelBook::new(self.level_book.feed());
-            self.level_book.awaiting_image = true;
+            self.level_book.invalidate();
             for order in self.live_orders.values_mut() {
                 order.level_queue = Some(LevelQueuePosition::OutOfView);
             }
@@ -70,7 +69,9 @@ impl OrderBookExchangeSimulator {
         changes: &[BookUpdate],
         batch: Option<Timestamp>,
     ) {
-        if self.level_book.awaiting_image {
+        if self.level_book.recovering()
+            && super::SourceExchange::from_instrument(&self.instrument).feed_waits_for_a_snapshot()
+        {
             return;
         }
         self.level_book.next_order_sequence = self.next_order_sequence;
@@ -244,35 +245,50 @@ impl OrderBookExchangeSimulator {
         // Binance has printed trades with a zero price and size, which say
         // nothing about the book: taking them at face value would clear
         // every level priced better, which is all of one side.
-        if self.level_book.awaiting_image || !(price > 0.0 && quantity > 0.0) {
+        if self.level_book.awaiting_seed(resting_side) || !(price > 0.0 && quantity > 0.0) {
             return;
         }
         let key = LevelKey::new(resting_side, price);
-        // On a venue whose book can lead its trades, the part of the trade
-        // the book already showed is in the levels and queues as a cancel.
-        let (shown, cutoff) = self
-            .level_book
-            .take_shown_drop(timestamp, key, quantity, batch);
-        // Only the part already shown has a cutoff. The rest can trade
-        // through any order currently resting at a better price.
-        let first = if cutoff.is_some() { shown } else { quantity };
-        let mut filled =
-            self.fill_through_levels(timestamp, resting_side, price, first, cutoff, batch);
-        if quantity - first > QTY_EPSILON {
-            filled += self.fill_through_levels(
-                timestamp,
-                resting_side,
-                price,
-                quantity - first,
-                None,
-                batch,
-            );
+        // Consume shown volume in book order. An order joining between
+        // reductions can only participate in the later part of a print.
+        let mut remaining = quantity;
+        while remaining > QTY_EPSILON {
+            let (shown, cutoff) = self
+                .level_book
+                .take_shown_drop(timestamp, key, remaining, batch);
+            let Some(cutoff) = cutoff else { break };
+            self.fill_level_trade_part(timestamp, key, shown, Some(cutoff), batch);
+            remaining -= shown;
         }
+        if remaining > QTY_EPSILON {
+            self.fill_level_trade_part(timestamp, key, remaining, None, batch);
+        }
+        self.level_book
+            .apply_trade(timestamp, resting_side, price, remaining, batch);
+    }
+
+    /// Match one part of a print against orders resting at its reduction.
+    /// Unexplained volume has no cutoff and can reach any current order.
+    fn fill_level_trade_part(
+        &mut self,
+        timestamp: Timestamp,
+        key: LevelKey,
+        quantity: f64,
+        cutoff: Option<u64>,
+        batch: Option<Timestamp>,
+    ) {
+        let price = key.price();
+        let shown = if cutoff.is_some() { quantity } else { 0.0 };
+        let mut filled =
+            self.fill_through_levels(timestamp, key.side(), price, quantity, cutoff, batch);
         let book_lead_ns = self.level_book.feed().book_lead_ns;
         let mut at_price = self
             .live_orders
             .iter()
-            .filter(|(_, order)| LevelKey::new(order.side, order.price) == key)
+            .filter(|(_, order)| {
+                cutoff.is_none_or(|limit| order.sequence < limit)
+                    && LevelKey::new(order.side, order.price) == key
+            })
             .map(|(local_order_id, order)| (order.sequence, local_order_id.clone()))
             .collect::<Vec<_>>();
         at_price.sort_by_key(|(sequence, _)| *sequence);
@@ -296,8 +312,6 @@ impl OrderBookExchangeSimulator {
                 FillLiquidity::Passive,
             );
         }
-        self.level_book
-            .apply_trade(timestamp, resting_side, price, quantity - shown, batch);
     }
 
     /// Walk the pre-fee CLMM tick levels for an IOC swap. The Aggressor's
