@@ -10,7 +10,7 @@ Live-only level-book and trade feed for Binance spot and USD-M perpetuals.
 | **Per-event updates** | **No** for full book (`@depth@100ms` JSON / 10–20 ms Spot SBE `@depth` are time-conflated; USD-M `@depth@0ms` fast diffs still batch `[U, u]` ranges; `@bookTicker` / SBE `@bestBidAsk` only fire on BBO changes, with server auto-culling on SBE); **Yes** for trades (`@trade` / SBE `Trades` emit one row per fill). |
 | **Same-event correlation** | **Partial (book vs. book only)** — book diffs, `@depth@0ms`, and `Bbo` share Binance's book `updateId` (`sourceSequence = u`, plus `firstUpdateId = U` and USD-M `previousFinalUpdateId = pu` on diffs), linking a `Bbo` or fast diff to its containing canonical diff; **No** for trade vs. trade or trade vs. book (`tradeId` and book `updateId` are disjoint, with no order/match ID). |
 | **Venue time ⇒ distinct event** | **No** — Spot book rows use publish `E`/`eventTime` (or `receivedTimestampNs` on JSON `@bookTicker` / legacy `@depth20`) while trades use `T`/`transactTime`; USD-M batched diffs carry one `T` for multiple events (and synthetic minute images use `receivedTimestampNs`). |
-| **Clock** | Replay on `receivedTimestampNs`; venue `T` and `E` preserved (`supports_venue_time`: **yes** for USD-M perps, **no** for spot) |
+| **Clock** | Replay on `receivedTimestampNs`; venue `T` and `E` preserved (`supports_venue_time`: **yes** for USD-M perps and spot) |
 | **Seeding & backfill** | Seeds from 1-minute book images (live ≤ 60 s, replay ≤ 15 min lookback); **live-only** (no backfill) |
 | **Simulation & trading** | `Levels` queue model (0 book lead) · [Binance Order Entry](../order-entry/binance.md) |
 | **Units** | Base units (no `instrument-metadata.json` entry needed) |
@@ -74,7 +74,7 @@ Live-only level-book and trade feed for Binance spot and USD-M perpetuals.
 - **Venue timestamps:** `T` (trade/transaction time) is archived as `timestampNs` and `E` (event publish time) as `eventTimestampNs`. Observed `E - T`:
   - Trades: p50 1 ms / p99 28 ms on spot; p50 0 ms / p99 6 ms on USD-M.
   - USD-M partial depth: p50 2 ms / p99 22 ms.
-- **Spot partial book exception:** spot `@depth20@100ms` carries no venue timestamp, so `timestampNs` falls back to `receivedTimestampNs` and `supports_venue_time` is `false` for spot (and `true` for USD-M perps); see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+- **Spot partial book exception:** spot `@depth20@100ms` carries no venue timestamp, so `timestampNs` falls back to `receivedTimestampNs` and the simulator uses the preceding venue time when available; see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
 
 ## Gaps and Validity
 

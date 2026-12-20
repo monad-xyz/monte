@@ -17,11 +17,9 @@ pub enum SimulatorClock {
     /// latencies run to the market data that shows the request's effect.
     #[default]
     Receive,
-    /// The venue's own time on each update, when its matching engine handled
-    /// the event. Request latencies run from the send to the venue stamping
-    /// the request, and every response reaches the strategy
-    /// `response_latency_ms` after the venue stamped it. Only where that is
-    /// useful (`supports_venue_time`).
+    /// The venue's own time where supplied by replay. Request latencies run
+    /// from the send to the venue stamping the request. Each response reaches the strategy
+    /// `response_latency_ms` after the venue stamped it. See [`crate::supports_venue_time`].
     Venue,
 }
 

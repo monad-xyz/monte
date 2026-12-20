@@ -33,7 +33,7 @@ class SimulatorConfig:
     # "venue" matches on the venue's own time on each update: request
     # latencies then run to the venue stamping the request, and each response
     # reaches the strategy response_latency_ms after the venue stamped it.
-    # Hyperliquid, Binance perps, Bitget, Bybit, Lighter, and OKX only; see "Venue Time" in
+    # Requires venue timestamps in replay. See "Venue Time" in
     # docs/concepts/execution-and-simulator-semantics.md.
     clock: str = "receive"
     response_latency_ms: int = 0

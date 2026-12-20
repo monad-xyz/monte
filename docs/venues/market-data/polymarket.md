@@ -10,7 +10,7 @@ Live-only level-book and trade feed for Polymarket CLOB prediction-market outcom
 | **Per-event updates** | **Event-driven (not fixed-interval conflated)** — `price_change` fires per book change (multi-frame same-timestamp sweeps are coalesced by the recorder into one `L2Update`), `book` fires after trade matches, and `last_trade_price` fires per trade. |
 | **Same-event correlation** | **Partial (trades only)** — `last_trade_price` archives `transaction_hash` as `tradeId` (grouping prints settled in one tx); no venue sequence or shared ID links `price_change`/`book` updates to `last_trade_price`. |
 | **Venue time ⇒ distinct event** | **No** — `last_trade_price` carries its post-match publish `timestamp` (~24 ms median after the matching book update's `timestamp`), and synthetic minute images use `receivedTimestampNs`. |
-| **Clock** | Replay on `receivedTimestampNs`; millisecond venue `timestamp` in `timestampNs` (`venue_timestamp_ns` on replay; `supports_venue_time`: **no**) |
+| **Clock** | Replay on `receivedTimestampNs`; millisecond venue `timestamp` in `timestampNs` (`venue_timestamp_ns` on replay; `supports_venue_time`: **yes**) |
 | **Seeding & backfill** | Seeds from subscribe/post-match snapshots and 1-minute book images (live waits for a snapshot, ≤ 60 s); **live-only** (no backfill) |
 | **Simulation & trading** | Simulatable (`QueueModel::Levels`, 50 ms book lead) · [Polymarket Order Entry](../order-entry/polymarket.md) |
 | **Units** | Base units (outcome shares in `BASE_UNIT_VENUES`; no `instrument-metadata.json` entry needed) |
@@ -60,7 +60,7 @@ Live-only level-book and trade feed for Polymarket CLOB prediction-market outcom
 
 - **Replay clock:** `receivedTimestampNs` (recorder socket-read time). Live runs on the strategy's receive time.
 - **Venue timestamps:** `timestampNs` stores Polymarket's millisecond `timestamp` converted to nanoseconds (exposed as `venue_timestamp_ns` on replay; `None` on synthetic minute images and timeout unseed markers).
-- **`supports_venue_time`:** `false` (`last_trade_price.timestamp` reflects post-match publish time ~24 ms after the book update rather than matching-engine time); see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+- **`supports_venue_time`:** `true` (`last_trade_price.timestamp` reflects post-match publish time ~24 ms after the book update rather than matching-engine time); see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
 
 Observed `receivedTimestampNs - timestampNs` latencies on the checked-in test recording:
 

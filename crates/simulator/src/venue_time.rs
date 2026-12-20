@@ -2,107 +2,21 @@
 //! time. See "Venue Time" in
 //! `docs/concepts/execution-and-simulator-semantics.md`.
 
-use monte_core::{InstrumentId, Timestamp, is_perp_symbol};
+use monte_core::{InstrumentId, Timestamp};
 use monte_engine::{MarketDataPacket, MarketDataUpdate, SourceExchange};
 use std::collections::BTreeMap;
 
-/// Whether a simulator on `instrument` can match on venue time
-/// (`SimulatorClock::Venue`): only where it is useful. Venue time adds to
-/// receive time only where the delay from the venue to the recorder varies;
-/// a steady delay is a latency receive time already models. Hyperliquid,
-/// Binance perps, Bitget, Bybit, and OKX stamp their book and trades on one clock, and
-/// their recent recordings show a steady delay that grows in bursts.
-/// Lighter's first trade batch can include trades from before the initial
-/// book snapshot. The simulator clamps them to the latest book update's time.
-///
-/// Not the others:
-/// - **ATLAS:** stamps frames with its own time, not yet checked against
-///   multi-hour recordings.
-/// - **Based:** deferred until multi-hour live recordings with sufficient trade
-///   volume characterize trade-vs-book clock ordering and delivery stability.
-/// - **Binance spot:** its 20-level partial book carries no venue time.
-/// - **CDC:** deferred until multi-hour recordings characterize clock stability.
-/// - **Coinbase:** its book's venue time is a steady delay before receipt,
-///   and its trades' match times come before the book messages that show
-///   them, which an instrument's venue time never steps back to. It would
-///   match as on receive time.
-/// - **Extended:** deferred until multi-hour recordings characterize clock
-///   stability across its 100 ms full-book, 10 ms BBO, and trade streams.
-/// - **Gate:** its OBU book's venue time stays at a steady ~47 ms delay while
-///   trades lag in bursts with earlier match times, so monotonic clamping
-///   pushes late trades forward to the book message before them, matching as
-///   on receive time.
-/// - **Kalshi:** carries `ts_ms` on orderbook deltas and trades (and
-///   `sending_ts_ms` on snapshots), deferred until multi-hour live recordings
-///   characterize clock stability across `orderbook_delta` and `trade`.
-/// - **Kraken:** its recordings' delay runs negative and drifts by tens of
-///   milliseconds within an hour, so its venue time disagrees with our clock.
-/// - **KuCoin:** ~9.9% of futures trades arrive after an OBU book message
-///   carrying a newer matching-engine timestamp (`d.M`), so monotonic clamping
-///   pushes late trades forward to the book message before them, matching as
-///   on receive time (and KuCoin is not yet a simulation venue).
-/// - **Pendle LOB (`PENDLELOB`):** Socket.IO `"order-book"` snapshots carry no
-///   venue timestamp, so receive time is the only clock.
-/// - **Polymarket:** book updates (`price_change` and post-trade `book`) lead
-///   `last_trade_price` whose `timestamp` reflects its later publish time (~24 ms
-///   after match), so receive time is the common clock.
-/// - **On chain and HelloTrade:** replay carries no venue time.
-/// - **Pyth Pro:** a price feed, not a venue to trade on; its venue time is
-///   when publishers last moved the price, which lags its tick time by the
-///   whole carry-forward while a market is closed.
-/// - **QFEX:** `level2` snapshots are pulsed every 500 ms with ~45 ms higher
-///   publish latency than real-time `trade` prints, so trades can arrive before
-///   an L2 snapshot carrying an earlier venue timestamp; deferred until
-///   multi-hour recordings characterize clock stability.
-/// - **Travix:** `v1_orderbook` snapshots and deltas carry no venue timestamp
-///   (only `v1_trades` carries a `timestamp`), so receive time is the only
-///   common clock across book and trades.
-///
-/// - **Hyperliquid HIP-4 outcomes:** `bbo` is disabled (it omits complemented
-///   dual-side liquidity), so book updates arrive only on ~540 ms `l2` images
-///   while `trades` arrive per block; deferred until multi-hour trade
-///   recordings characterize clock ordering.
-///
-/// See "Venue Time" in `docs/concepts/execution-and-simulator-semantics.md`.
+/// Whether the simulator has a fill model and replay can supply venue
+/// timestamps for this instrument. Even partial coverage (e.g. Binance spot
+/// trades but no timestamps on partial book images) qualifies. Users decide
+/// whether the recording's clock quality suits their simulation.
 pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
-    match SourceExchange::from_instrument(instrument) {
-        SourceExchange::Hyperliquid => !instrument.as_str().starts_with("HYPERLIQUID.OUTCOME."),
-        SourceExchange::Bitget
-        | SourceExchange::Bybit
-        | SourceExchange::Lighter
-        | SourceExchange::Okx => true,
-        SourceExchange::Binance => instrument
-            .as_str()
-            .split_once('.')
-            .is_some_and(|(_, symbol)| is_perp_symbol(symbol)),
-        // ATLAS / Based / Kalshi stamp frames with their own time, not yet
-        // checked against live multi-hour recordings.
-        SourceExchange::AftermathPerps
-        | SourceExchange::Atlas
-        | SourceExchange::Based
-        | SourceExchange::Cdc
-        | SourceExchange::Coinbase
-        | SourceExchange::Extended
-        | SourceExchange::Gate
-        | SourceExchange::Kalshi
-        | SourceExchange::Kraken
-        | SourceExchange::Kucoin
-        | SourceExchange::Kuru
-        | SourceExchange::Kuru2
-        | SourceExchange::Polymarket
-        | SourceExchange::Qfex
-        | SourceExchange::Crystal
-        | SourceExchange::Univ3
-        | SourceExchange::Univ4
-        | SourceExchange::Slipstream
-        | SourceExchange::Pendle
-        | SourceExchange::PendleLob
-        | SourceExchange::HelloTrade
-        | SourceExchange::Travix
-        | SourceExchange::Upbit
-        | SourceExchange::DatabentoMbo(_)
-        | SourceExchange::Other(_) => false,
-    }
+    // Chain replay uses block or checkpoint time only as a replay clock.
+    // HelloTrade records receive time alone.
+    let source = SourceExchange::from_instrument(instrument);
+    !source.is_onchain()
+        && source != SourceExchange::HelloTrade
+        && crate::OrderBookExchangeSimulator::simulates(instrument)
 }
 
 /// The updates of `packets` (replay's packets, on receive time and in replay
@@ -181,7 +95,7 @@ mod tests {
     use monte_feed::{FeedBookLevel, TradeUpdate};
 
     #[test]
-    fn venue_time_is_supported_only_where_it_is_useful() {
+    fn venue_time_requires_a_fill_model_and_timestamped_market_data() {
         let supported = |instrument: &str| supports_venue_time(&InstrumentId::from(instrument));
         for instrument in [
             "HYPERLIQUID.BTCUSDCP",
@@ -193,26 +107,28 @@ mod tests {
             "LIGHTER.BTCUSDCP",
             "OKX.BTCUSDTP",
             "OKX.BTCUSDT",
-        ] {
-            assert!(supported(instrument), "{instrument}");
-        }
-        for instrument in [
             "HYPERLIQUID.OUTCOME.53892_YES",
             "BINANCE.BTCUSDT",
             // Spot, though its symbol ends in `P`.
             "BINANCE.BTCGBP",
-            "CDC.BTCUSD",
-            "CDC.BTCUSDP",
             "COINBASE.BTCUSD",
             "EXTENDED.BTCUSDCP",
             "EXTENDED.BTCUSDC",
             "GATE.BTCUSDT",
             "GATE.BTCUSDTP",
             "KRAKEN.BTCUSD",
+            "QFEX.AAPLUSDP",
+            "POLYMARKET.FED-JAN-2027_YES_01234567",
+        ] {
+            assert!(supported(instrument), "{instrument}");
+        }
+        for instrument in [
+            "CDC.BTCUSD",
+            "CDC.BTCUSDP",
             "TRAVIX.BTCUSDCP",
             "HELLOTRADE.BTCUSDCP",
             "AFPERPS.BTCUSDCP",
-            "POLYMARKET.FED-JAN-2027_YES_01234567",
+            "KURU1.MONUSDC",
             "KURU2.MONUSDC",
             "CRYSTAL.MONUSDC",
             "UNIV4.ETHUSDC",
@@ -333,20 +249,22 @@ mod tests {
 
     #[test]
     fn an_update_without_venue_time_takes_the_one_before_it() {
+        // Binance spot partial book images are untimed, but trades carry venue time.
+        let spot = "BINANCE.BTCUSDT";
         let packets = [
-            MarketDataPacket::single(image(A, 90)),
-            MarketDataPacket::single(trade(A, 100, Some(60))),
-            MarketDataPacket::single(image(A, 105)),
-            MarketDataPacket::single(trade(A, 110, Some(70))),
+            MarketDataPacket::single(image(spot, 90)),
+            MarketDataPacket::single(trade(spot, 100, Some(60))),
+            MarketDataPacket::single(image(spot, 105)),
+            MarketDataPacket::single(trade(spot, 110, Some(70))),
         ];
-        let stamped = stamps(&venue_time_packets(&packets, |_| true));
+        let stamped = stamps(&venue_time_packets(&packets, supports_venue_time));
         assert_eq!(
             stamped,
             vec![
-                (A.to_string(), 60, None),
-                (A.to_string(), 60, Some(100)),
-                (A.to_string(), 60, None),
-                (A.to_string(), 70, Some(110)),
+                (spot.to_string(), 60, None),
+                (spot.to_string(), 60, Some(100)),
+                (spot.to_string(), 60, None),
+                (spot.to_string(), 70, Some(110)),
             ]
         );
     }

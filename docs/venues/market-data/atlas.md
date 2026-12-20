@@ -10,7 +10,7 @@ Live-only level-delta and trade feed for ATLAS perpetual and spot markets, from 
 | **Per-event updates** | **Mixed (`bbo` event-driven; `order_book` 50 ms-conflated; `trades` per-fill)** — although `order_book` subscribes with `interval: "0ms"`, ATLAS currently serves the exact same 50 ms per-market wall-clock conflated frames as `"50ms"` and omitted `interval` (100% of `dt_vts` are exact multiples of 50 ms). `bbo` is genuinely event-driven (median `dt_vts` 3 ms, min 0 ms, up to ~48 ms ahead of `order_book`), and `trades` emits one print per fill. |
 | **Same-event correlation** | **Yes (via `core:<seq>:<idx>` and `updateId`)** — `tradeId` carries `core:<core_seq>:<fill_idx>`: multi-level fills from one taker order share `<core_seq>` with incrementing `<fill_idx>`, and `<core_seq>` lies in the same monotonic sequence space as `order_book`'s `updateId` (`prev_update_id < core_seq <= next_update_id`). The recorder parses `<core_seq>` into `sourceSequence` on trade rows (and replay falls back to parsing `tradeId` for older archives). `bbo` carries no `updateId` (`sourceSequence: null`), only millisecond `T`. |
 | **Venue time ⇒ distinct event** | **Unmeasured (assume No)** — `order_book`, `bbo`, and `trades` share the venue's millisecond wall clock, and multiple real-time `bbo` or sweep fills can share the same millisecond (`supports_venue_time: false`). |
-| **Clock** | Replay on receive time; the venue's message `timestamp` / `T` (ms) preserved (`supports_venue_time`: **no**, not yet checked against fills) |
+| **Clock** | Replay on receive time; the venue's message `timestamp` / `T` (ms) preserved (`supports_venue_time`: **no**) |
 | **Seeding & backfill** | No minute book snapshots; late joiners seed from level updates; **live-only** (no backfill) |
 | **Simulation & trading** | No queue model yet (signals only) · [ATLAS Order Entry](../order-entry/atlas.md) *(perps only)* |
 | **Units** | Base units (markets whose size multiplier is not 1 are refused; no `instrument-metadata.json` entry needed) |
@@ -45,7 +45,7 @@ Live-only level-delta and trade feed for ATLAS perpetual and spot markets, from 
 ### Clock and latency
 
 - **Replay clock:** the recorder's receive time (`receivedTimestampNs`). `timestampNs` is the message's `timestamp` (ms) for `order_book`, `T` (ms) for `bbo`, and the trade's `timestamp` (ms) for `trades`.
-- **Venue time (`supports_venue_time: false`):** not yet checked against recorded fills.
+- **Venue time (`supports_venue_time: false`):** the simulator has no fill model for ATLAS. Clock alignment has yet to be checked against recorded fills.
 - **Transport choice:** the venue offers one market websocket (`/market/ws`); arbitrating `bbo` over `order_book` cuts top-of-book latency by up to ~48 ms.
 
 ## Gaps and Validity

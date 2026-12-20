@@ -42,11 +42,11 @@
   when reported separately from execution time). Preserve any additional
   distinct venue timestamps rather than dropping them, and update the
   clock-field table in `docs/reference/market-data-spec/README.md`.
-- Wire the venue into `supports_venue_time` in
-  `crates/simulator/src/venue_time.rs`. Decide from live recordings whether
-  venue time adds information over receive time (book and trades stamped on one
-  clock whose delivery delay varies in bursts). If the venue returns `false`,
-  document the measured reason in `supports_venue_time`'s doc comment.
+- Check `supports_venue_time` in `crates/simulator/src/venue_time.rs`.
+  Enable venue time whenever the simulator has a fill model and replay can
+  supply `venue_timestamp_ns` on any stream. Document timestamp coverage,
+  clock drift and delivery delays on the venue page so users can judge
+  whether venue time suits their simulation.
 - When a venue offers multiple feed or transport options (such as diff vs.
   snapshot depth streams, combined vs. per-symbol streams, or different
   endpoints/encodings), benchmark them to see which is faster and document the

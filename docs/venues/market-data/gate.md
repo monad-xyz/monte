@@ -12,7 +12,7 @@ Live-only incremental OBU level-book and trade feed for Gate spot and USDT-settl
 | **Per-event updates** | **No** for book (SBE/JSON `obu` depth 50 batches diffs every ~20 ms; depth 400 every 100 ms); **Yes** for trades (SBE/JSON `spot.trades` / `futures.trades` emit one row per fill). |
 | **Same-event correlation** | **No** — book rows archive final update ID `u`/`lastID` in `sourceSequence` (`firstID`/`U` is not archived) while trades set `sourceSequence = null` and carry `tradeId` (`id`); no order or match ID links trades to each other or to a book diff. |
 | **Venue time ⇒ distinct event** | **No** — ~20 ms OBU batches carry one `t`/`t_us` (synthetic minute images use `receivedTimestampNs`, and `eventTimestampNs` is send time), so a trade's `createTimeUs`/`t` routinely differs from the OBU diff reflecting it. |
-| **Clock** | Replay on `receivedTimestampNs`; microsecond venue `t` / `createTimeUs` (or JSON `t_us` / `create_time_us`) in `timestampNs` and server send `time` (`time_us`) in `eventTimestampNs` (`supports_venue_time`: **no**) |
+| **Clock** | Replay on `receivedTimestampNs`; microsecond venue `t` / `createTimeUs` (or JSON `t_us` / `create_time_us`) in `timestampNs` and server send `time` (`time_us`) in `eventTimestampNs` (`supports_venue_time`: **yes**) |
 | **Seeding & backfill** | Seeds from subscribe snapshot and 1-minute book images (live waits for a snapshot, ≤ 60 s); **live-only** (no backfill) |
 | **Simulation & trading** | `Levels` queue model (200 ms book lead) · market-data-only |
 | **Units** | Spot in base units; **perpetuals in contracts** scaled via `instrument-metadata.json` (`quanto_multiplier`) |
@@ -70,7 +70,7 @@ Live-only incremental OBU level-book and trade feed for Gate spot and USDT-settl
   - `spot.trades`: p50 1.19 ms / p99 7.33 ms
   - `futures.obu`: p50 0.52 ms / p99 42.86 ms
   - `futures.trades`: p50 12.67 ms / p99 108.72 ms
-- **`supports_venue_time`:** `false` — because OBU stays at a steady delay while trades lag in bursts with earlier match times, monotonic venue-time clamping would collapse to receive time (same rationale as Coinbase); see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+- **`supports_venue_time`:** `true` — OBU stays at a steady delay while trades lag in bursts with earlier match times. Monotonic venue-time clamping can produce similar matches to receive time (same rationale as Coinbase); see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
 
 ## Gaps and Validity
 

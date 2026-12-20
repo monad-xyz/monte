@@ -64,7 +64,7 @@ Live-only incremental UTA OBU level-book and trade feed for KuCoin spot and USDT
   - Spot `trade`: p50 1.86 ms / p99 3.76 ms
   - Futures `obu`: p50 4.18 ms / p99 24.07 ms
   - Futures `trade`: p50 1.84 ms / p99 20.59 ms
-- **`supports_venue_time`:** `false` (~9.9% of futures trades arrive after an `obu` book message carrying a newer `d.M`, so monotonic clamping pushes late trades forward to the book message before them, matching as on receive time, and KuCoin is not yet a simulation venue); see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+- **`supports_venue_time`:** `false` because the simulator has no fill model for KuCoin. About 9.9% of futures trades arrive after an `obu` book message carrying a newer `d.M`, so monotonic clamping pushes late trades forward to the book message before them, matching as on receive time. See [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
 
 ## Gaps and Validity
 

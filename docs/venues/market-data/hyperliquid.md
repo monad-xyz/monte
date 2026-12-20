@@ -10,7 +10,7 @@ Live-only 20-level book, per-block BBO, and trade feed for Hyperliquid main-dex 
 | **Per-event updates** | **No** — block-based/conflated (`bbo` updates once per block when top changes on perps/spot; `trades` emits per-fill entries per block; `l2` conflates deeper book updates every ~540 ms). |
 | **Same-event correlation** | **Partial** — trades archive `hash` (tx hash; all-zero for TWAP slices) linking fills from one transaction, and `bbo`/`trades` share the block's `time` (`timestampNs`, grouping a block that may contain multiple transactions); no venue sequence or block number links `l2` to `bbo`/`trades`. |
 | **Venue time ⇒ distinct event** | **Yes at block granularity between `bbo` and `trades`** (shared block clock), **No across `l2` vs. `bbo`/`trades`** (`l2` refreshes every ~540 ms, so an event's deeper-book change carries a later `l2` timestamp). |
-| **Clock** | Replay on receive time (segments also cut on it); `supports_venue_time`: **yes** for perps/spot, **no** for HIP-4 outcomes |
+| **Clock** | Replay on receive time (segments also cut on it); `supports_venue_time`: **yes** for perps, spot and HIP-4 outcomes |
 | **Seeding & backfill** | Every `L2Book` row replays as a `BookSnapshot` (complete from first image, no seeding step); **live-only** (no backfill) |
 | **Simulation & trading** | `Levels` queue model (20 levels/side, book first, 5 ms book lead for perps/spot; 0 ms for HIP-4 outcomes) · [Hyperliquid Order Entry](../order-entry/hyperliquid.md) *(main-dex perps and HIP-4 outcomes)* |
 | **Units** | Base units (no `instrument-metadata.json` entry needed) |
@@ -77,7 +77,7 @@ Live-only 20-level book, per-block BBO, and trade feed for Hyperliquid main-dex 
 ### Clock and latency
 
 - **Replay clock:** runs on the recorder's receive time (the clock a live strategy ran on); segments also cut on it. See [Timestamps](../../concepts/timestamps.md).
-- **Venue time (`supports_venue_time`):** `true` for perps and spot (Hyperliquid stamps its book and trades on one clock, and recent recordings show a steady delay that grows in bursts, so the simulator supports matching on `SimulatorClock::Venue`; see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time)); `false` for HIP-4 outcomes until multi-hour trade recordings characterize `l2`-only vs. per-block trade clock ordering.
+- **Venue time (`supports_venue_time`):** `true` for perps, spot and HIP-4 outcomes. Hyperliquid stamps its book and trades on one clock, and recent recordings show a steady delay that grows in bursts, so the simulator supports matching on `SimulatorClock::Venue`; see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time). For HIP-4 outcomes, check clock ordering between `l2` images and per-block trades.
 
 ## Gaps and Validity
 

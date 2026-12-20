@@ -540,7 +540,9 @@ fn only_a_supported_instrument_simulates_on_venue_time() {
     };
     assert!(on_venue_time("HYPERLIQUID.BTCUSDCP").is_ok());
     assert!(on_venue_time("LIGHTER.BTCUSDCP").is_ok());
-    for instrument in ["BINANCE.BTCUSDT", "CRYSTAL.MONUSDC", "KURU2.MONUSDC"] {
+    assert!(on_venue_time("BINANCE.BTCUSDT").is_ok());
+    assert!(on_venue_time("COINBASE.BTCUSD").is_ok());
+    for instrument in ["HELLOTRADE.BTCUSDCP", "CRYSTAL.MONUSDC", "KURU2.MONUSDC"] {
         assert!(
             on_venue_time(instrument)
                 .err()

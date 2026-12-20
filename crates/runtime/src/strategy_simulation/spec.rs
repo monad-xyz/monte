@@ -278,8 +278,7 @@ impl SimulationSpec {
             simulator.clock == ClockSpec::Venue && !supports_venue_time(&simulator.instrument)
         }) {
             bail!(
-                "cannot simulate {} on venue time, which only Hyperliquid, Binance perps, \
-                 Bitget, Bybit, Lighter, and OKX support",
+                "cannot simulate {} on venue time because replay supplies no venue timestamps",
                 simulator.instrument
             );
         }
@@ -1093,7 +1092,7 @@ mod tests {
               "fees_bps": {{"{pm}": {{"maker": 0, "taker": 0}}}},
               "simulators": [
                 {{"instrument": "KURU1.MONUSDC", "submit_latency_to_md_ms": 0, "cancel_latency_to_md_ms": 0}},
-                {{"instrument": "{pm}", "submit_latency_to_md_ms": 0, "cancel_latency_to_md_ms": 0}}
+                {{"instrument": "{pm}", "clock": "venue", "submit_latency_to_md_ms": 0, "cancel_latency_to_md_ms": 0}}
               ],
               "output": {{
                 "actions_csv": "actions.csv",
@@ -1124,19 +1123,19 @@ mod tests {
             "BYBIT.BTCUSDTP",
             "LIGHTER.BTCUSDCP",
             "OKX.BTCUSDTP",
-        ] {
-            assert!(on_venue_time(instrument).is_ok(), "{instrument}");
-        }
-        for instrument in [
             "BINANCE.BTCUSDT",
             "COINBASE.BTCUSD",
             "EXTENDED.BTCUSDCP",
             "EXTENDED.BTCUSDC",
             "GATE.BTCUSDT",
             "GATE.BTCUSDTP",
-            "CRYSTAL.MONUSDC",
-            "HELLOTRADE.BTCUSDCP",
+            "HYPERLIQUID.OUTCOME.53892_YES",
+            "KRAKEN.BTCUSD",
+            "QFEX.AAPLUSDP",
         ] {
+            on_venue_time(instrument).unwrap();
+        }
+        for instrument in ["CRYSTAL.MONUSDC", "HELLOTRADE.BTCUSDCP"] {
             let message = on_venue_time(instrument).unwrap_err().to_string();
             assert!(
                 message.contains(&format!("cannot simulate {instrument} on venue time")),

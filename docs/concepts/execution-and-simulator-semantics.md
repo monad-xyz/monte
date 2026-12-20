@@ -203,10 +203,15 @@ Rows without a venue time keep the clock moving rather than jumping it:
   of how trades are ordered against the book messages that show them were
   made in that order.
 
-Venue time is supported on Hyperliquid, Binance perps,
-Bitget, Bybit, Lighter, and OKX (`monte_simulator::supports_venue_time`). The simulation spec
-refuses `clock: "venue"` everywhere else. Venue time adds to receive time only
-where the delay from the venue to the recorder varies. A steady delay is a
+You can set `clock: "venue"` for any instrument with a simulator fill model
+whose replay can supply `venue_timestamp_ns` on at least one stream
+(`monte_simulator::supports_venue_time`). This check applies to the feed,
+so even a recording with no timed updates can pass it. On-chain replay and
+HelloTrade supply no separate venue timestamps.
+
+Check your recording for timestamp coverage, clock drift, and differences
+between book and trade timestamps before interpreting fills. Venue time can
+help when the delay from the venue to the recorder varies. A steady delay is a
 latency that receive time already models: a negative `fill_delta_vs_md_ms`
 delivers a fill ahead of the trade that caused it. The venues in the table below stamp
 their book and trades on one clock, and their recent recordings show a steady
@@ -231,10 +236,10 @@ the initial book snapshot. Including them raised the p99 delay from 142 ms
 (710 subsequent trades) to 3.4 s (760 trades). The simulator keeps replay
 order and clamps these trades to the latest book update's venue time.
 
-The other venues are refused:
+Some feeds need particular care when interpreting venue time:
 
-- **Binance spot:** its 20-level partial book carries no venue time, only
-  its trades do.
+- **Binance spot:** trades carry venue time, but the 20-level partial book
+  does not. Between trades, untimed book updates inherit the last venue time.
 - **Coinbase:** its book's venue time is its publish time, a fixed offset
   from receipt to within about 1 ms, and its trades' match times come before
   the book messages that show them. An instrument never steps back in venue
@@ -247,23 +252,13 @@ The other venues are refused:
 - **Kraken:** its recordings' delay runs negative (a median of −10 ms on
   `KRAKEN.BTCUSD`) and drifts by tens of milliseconds within an hour, so its
   venue time disagrees with our clock.
-- **On chain (Kuru, KURU2, Crystal, PENDLE, SLIPSTREAM, UNIV3, UNIV4) and HelloTrade:** an
-  on-chain event's time is its block's whole second and its place in the block
-  decides its order, and HelloTrade's replay does not read its venue time.
-- **Extended:** deferred until multi-hour live recordings characterize clock
-  stability across its 100 ms full-book, 10 ms BBO, and public-trades streams.
-- **QFEX:** deferred because `level2` snapshots carry ~45 ms higher publish
-  delay than real-time `trade` prints, so venue-time ordering can invert
-  trade-vs-book arrival without further clock characterization.
-- **Kalshi:** deferred (`supports_venue_time = false`) until live recordings
-  characterize clock monotonicity and book-vs-trade publish skew.
-- **Travix:** `v1_orderbook` frames carry no venue timestamp, and Travix has no
-  simulator queue model until live book-vs-trade ordering is measured.
-- **Polymarket:** book updates (`price_change` and post-trade `book`) lead
-  `last_trade_price`, whose `timestamp` reflects its later publish time (~24 ms
-  after match), so receive time is the common clock.
-- **CDC, KuCoin, Upbit, PENDLE, SLIPSTREAM, and Databento:** market-data-only (no simulator queue
-  model).
+- **Extended:** check clock stability across its 100 ms full-book, 10 ms BBO,
+  and public-trades streams.
+- **QFEX:** `level2` snapshots carry ~45 ms higher publish delay than
+  real-time `trade` prints. A snapshot can arrive after a trade with a later
+  venue timestamp, so the simulator clamps the snapshot to that trade's time.
+- **Polymarket:** `last_trade_price.timestamp` reflects publish time, about
+  24 ms after the book update that shows the match.
 
 When every simulator uses venue time, replay keeps the whole run's updates
 only for simulated instruments in the requested feed list. It reads those

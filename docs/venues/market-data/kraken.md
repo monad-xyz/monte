@@ -10,7 +10,7 @@ Live-only CRC32-checksummed level-book and trade feed for Kraken spot pairs over
 | **Per-event updates** | **Near per-event (not guaranteed 1:1)** for book (`book` sends unthrottled incremental L2 diffs with no sequence numbers); **Aggregated** for trades (average-priced per trade, batched across taker orders in WebSocket frames). |
 | **Same-event correlation** | **No** — book rows have `sourceSequence = null` (Kraken numbers no book messages), trades carry `trade_id`, and no order or match ID links trades to each other or to a book update. |
 | **Venue time ⇒ distinct event** | **No** — `book` and `trade` carry separate channel-level microsecond `timestamp`s (book updates follow trades by ~0.2 ms median, up to 22 ms), and synthetic minute images use `receivedTimestampNs`. |
-| **Clock** | Replay on `receivedTimestampNs`; venue event time preserved in `timestampNs` (`supports_venue_time`: **no**) |
+| **Clock** | Replay on `receivedTimestampNs`; venue event time preserved in `timestampNs` (`supports_venue_time`: **yes**) |
 | **Seeding & backfill** | Seeds from subscribe snapshot and 1-minute book images (live waits for an image, ≤ 60 s; replay ≤ 15 min lookback); **live-only** (no backfill) |
 | **Simulation & trading** | `Levels` queue model (0 book lead) · [Kraken Order Entry](../order-entry/kraken.md) |
 | **Units** | Base units only (`lot == "unit"`; no `instrument-metadata.json` entry needed) |
@@ -59,7 +59,7 @@ Live-only CRC32-checksummed level-book and trade feed for Kraken spot pairs over
 ### Clock and latency
 
 - **Replay clock:** `receivedTimestampNs` (recorder's clock when the message arrived). Minute images are stamped when written. Live runs on the strategy's receive time; see [Which Clock A Packet Runs On](../../concepts/market-data.md#which-clock-a-packet-runs-on).
-- **Venue timestamps:** the venue's event time is preserved as `timestampNs`. `supports_venue_time` is `false` (recordings' venue-to-recorder delay runs negative and drifts by tens of milliseconds within an hour, so Kraken's venue clock disagrees with our clock).
+- **Venue timestamps:** the venue's event time is preserved as `timestampNs`. `supports_venue_time` is `true`. In recordings, venue-to-recorder delay runs negative and drifts by tens of milliseconds within an hour, so Kraken's venue clock disagrees with our clock.
 
 ## Gaps and Validity
 

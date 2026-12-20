@@ -40,8 +40,7 @@ impl MultiInstrumentOrderBookExchangeSimulator {
             })?;
             if config.clock == SimulatorClock::Venue && !supports_venue_time(&instrument) {
                 return Err(ExecutionError::new(format!(
-                    "simulator for instrument {instrument} cannot run on venue time, which \
-                     only Hyperliquid, Binance perps, Bitget, Bybit, Lighter, and OKX support"
+                    "simulator for instrument {instrument} cannot run on venue time without a fill model and venue timestamps"
                 )));
             }
             if config.lighter_account_type.is_some()

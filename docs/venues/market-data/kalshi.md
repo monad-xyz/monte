@@ -9,7 +9,7 @@ Live-only incremental L2 order book and real-time public trade stream for Kalshi
 | **Trades vs. book** | **Unmeasured** (`trades_lead_the_book = false` until measured on a live recording) |
 | **Per-event updates** | **Yes** — `orderbook_delta` emits per-level signed changes and `trade` emits individual match prints. |
 | **Same-event correlation** | **Partial** — `sourceSequence` (`seq`) is per-subscription (`sid`) monotonic, and event book messages carry `exchangeClock` (`clock`), while `trade` archives `tradeId` and `isBlockTrade`, but no match ID joins a trade print to its book delta. |
-| **Venue time ⇒ distinct event** | **Unmeasured** — `supports_venue_time` is `false` until live recordings confirm clock monotonicity and skew. |
+| **Venue time ⇒ distinct event** | **Unmeasured** — clock monotonicity and skew have yet to be measured. |
 | **Clock** | Replay on `receivedTimestampNs`; event/perp `ts_ms` (or `sending_ts_ms`) is archived in `timestampNs` (`venue_timestamp_ns`); `supports_venue_time`: **no** |
 | **Seeding & backfill** | Seeds on the first `orderbook_snapshot` (`feed_waits_for_a_snapshot = true`); **live-only** (no backfill) |
 | **Simulation & trading** | **Not yet simulatable** (`QueueModel::for_instrument` returns `None` until live recordings calibrate book-vs-trade lead) · [Kalshi Order Entry](../order-entry/kalshi.md) |
@@ -54,7 +54,7 @@ Live-only incremental L2 order book and real-time public trade stream for Kalshi
 
 - **Replay clock:** `receivedTimestampNs` (recorder socket-read time via `ReadStamped` in `recorder_websocket.rs`).
 - **Venue clock:** `ts_ms` (falling back to `ts` or `sending_ts_ms`, or `receivedTimestampNs` when absent) is archived in `timestampNs` (`venue_timestamp_ns`); `sending_ts_ms` is preserved in `eventTimestampNs`.
-- **Venue time:** `supports_venue_time` is `false` pending live clock characterization.
+- **Venue time:** `supports_venue_time` is `false` because the simulator has no fill model for Kalshi.
 
 ## Gaps and Validity
 

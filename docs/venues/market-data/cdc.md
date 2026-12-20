@@ -19,7 +19,7 @@ Live-only incremental level-book and trade feed for Crypto.com Exchange spot pai
 
 ::: warning Watch out
 - **Subscribe-reply historical trades & newest-first batches:** `trade.<instrument_name>` returns the last 50 historical trades on subscribe (`id > 0`) and sends multi-trade batches newest-first. The recorder drops `id > 0` replies, guards with `INITIAL_LOOKBACK_SECONDS` (5 s default), and reverses descending batches.
-- **No simulation queue model or venue-time support yet:** both `QueueModel` and `supports_venue_time` remain disabled until multi-hour recordings characterize queue dynamics and clock drift.
+- **No simulation queue model yet.** Queue dynamics and clock drift still need characterization over multi-hour recordings.
 - **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
 :::
 
@@ -52,7 +52,7 @@ Live-only incremental level-book and trade feed for Crypto.com Exchange spot pai
 
 - **Replay clock:** `receivedTimestampNs` (recorder socket-read time). Live runs on the strategy's receive time.
 - **Venue timestamps:** book rows store Crypto.com's millisecond matching-engine last-update time (`tt`, falling back to `t`) in `timestampNs` (exposed as `venue_timestamp_ns` during replay) and the message publish time (`t`) in `eventTimestampNs`. Trade rows store trade execution time (`t`) in `timestampNs` and `null` in `eventTimestampNs` (synthetic minute images also set `eventTimestampNs` to `null`).
-- **`supports_venue_time`:** `false` until multi-hour recordings characterize clock stability and drift.
+- **`supports_venue_time`:** `false` because the simulator has no fill model for CDC.
 
 ## Gaps and Validity
 
