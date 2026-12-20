@@ -45,6 +45,7 @@ pub(crate) const ACTIONS_CSV_HEADER: &[&str] = &[
     "best_bid_quantity",
     "best_ask_price",
     "best_ask_quantity",
+    "post_only",
 ];
 
 pub(crate) const RESPONSES_CSV_HEADER: &[&str] = &[
@@ -603,7 +604,11 @@ pub(crate) fn write_action_csv_row(
     row.field_option_f64(record.bbo.best_bid_price)?;
     row.field_option_f64(record.bbo.best_bid_quantity)?;
     row.field_option_f64(record.bbo.best_ask_price)?;
-    row.field_option_f64(record.bbo.best_ask_quantity)
+    row.field_option_f64(record.bbo.best_ask_quantity)?;
+    match record.post_only {
+        Some(value) => row.field_bool(value),
+        None => row.empty_field(),
+    }
 }
 
 fn write_action_lifecycle_timestamps(
@@ -951,6 +956,7 @@ mod tests {
             quantity: Some(1000.0),
             order_type: Some(OrderType::Limit),
             time_in_force: Some(TimeInForce::Gtc),
+            post_only: Some(false),
             position_instr: 0.0,
             fair_value_signal_id: SignalId::from("Midpoint:fair"),
             fair_value: 100.0,
@@ -981,6 +987,7 @@ mod tests {
             .unwrap();
         let mut rejected_action = action.clone();
         rejected_action.timestamp = 102;
+        rejected_action.post_only = Some(true);
         rejected_action.internal_order_id =
             Some(InternalOrderId::from("Strategy:s|Quoter:q|sell|2"));
         rejected_action.side = Side::Sell;
@@ -1024,6 +1031,7 @@ mod tests {
             )
             .unwrap();
 
+        cancel_action.post_only = None;
         writer
             .write_record(PostTradeRecord::Action(cancel_action.clone()))
             .unwrap();
@@ -1041,6 +1049,11 @@ mod tests {
 
         let (actions, responses) = writer.into_strings();
         assert!(actions.contains("timestamp,source_event_ts,feed_receive_ts,packet_publish_ts"));
+        let flags: Vec<_> = actions
+            .lines()
+            .map(|line| line.rsplit(',').next().unwrap())
+            .collect();
+        assert_eq!(flags, ["post_only", "false", "true", "false", ""]);
         assert!(actions.contains("100,,,,,,,,,,Strategy:s,42,Quoter:q,Quoter,normal,submit"));
         assert!(responses.contains("timestamp,answer_observed_ts,venue_ts,response_apply_ts"));
         assert!(
@@ -1086,6 +1099,7 @@ mod tests {
             quantity: Some(10.0),
             order_type: Some(OrderType::Limit),
             time_in_force: Some(TimeInForce::Gtc),
+            post_only: Some(false),
             position_instr: 0.0,
             fair_value_signal_id: SignalId::from("Midpoint:fair"),
             fair_value: 1.0,
@@ -1157,6 +1171,7 @@ mod tests {
             quantity: Some(1000.0),
             order_type: Some(OrderType::Limit),
             time_in_force: Some(TimeInForce::Gtc),
+            post_only: Some(false),
             position_instr: 0.0,
             fair_value_signal_id: SignalId::from("Midpoint:fair"),
             fair_value: 100.0,
@@ -1229,6 +1244,7 @@ mod tests {
             quantity: Some(1000.0),
             order_type: Some(OrderType::Limit),
             time_in_force: Some(TimeInForce::Gtc),
+            post_only: Some(false),
             position_instr: 0.0,
             fair_value_signal_id: SignalId::from("Midpoint:fair"),
             fair_value: 100.0,

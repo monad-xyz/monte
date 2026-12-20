@@ -146,6 +146,7 @@ mod tests {
             quantity: Some(1000.0),
             order_type: Some(OrderType::Limit),
             time_in_force: Some(TimeInForce::Gtc),
+            post_only: Some(false),
             position_instr: 0.0,
             fair_value_signal_id: SignalId::from("Midpoint:fair"),
             fair_value: 100.0,

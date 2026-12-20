@@ -247,6 +247,9 @@ pub struct ActionRecord {
     pub quantity: Option<f64>,
     pub order_type: Option<OrderType>,
     pub time_in_force: Option<TimeInForce>,
+    /// Requested on submit or replacement, or copied from the live order on cancel.
+    #[serde(default)]
+    pub post_only: Option<bool>,
     pub position_instr: f64,
     pub fair_value_signal_id: SignalId,
     pub fair_value: f64,
@@ -303,6 +306,7 @@ impl ActionRecord {
                 quantity: Some(request.quantity),
                 order_type: Some(request.order_type),
                 time_in_force: Some(request.time_in_force),
+                post_only: Some(request.post_only),
                 position_instr: context.position_instr,
                 fair_value_signal_id: context.fair_value_signal_id,
                 fair_value: context.fair_value,
@@ -334,6 +338,7 @@ impl ActionRecord {
                     quantity: order_quantity,
                     order_type,
                     time_in_force,
+                    post_only: live_order.map(|order| order.post_only),
                     position_instr: context.position_instr,
                     fair_value_signal_id: context.fair_value_signal_id,
                     fair_value: context.fair_value,
@@ -361,6 +366,7 @@ impl ActionRecord {
                 quantity: Some(request.submit.quantity),
                 order_type: Some(request.submit.order_type),
                 time_in_force: Some(request.submit.time_in_force),
+                post_only: Some(request.submit.post_only),
                 position_instr: context.position_instr,
                 fair_value_signal_id: context.fair_value_signal_id,
                 fair_value: context.fair_value,
@@ -613,6 +619,18 @@ mod tests {
         let record = ActionRecord::from_order_request(&request, context);
 
         assert_eq!(record.action_type, ActionType::Submit);
+        assert_eq!(record.post_only, Some(false));
+        let mut legacy = serde_json::to_value(&record).unwrap();
+        assert_eq!(
+            legacy.as_object_mut().unwrap().remove("post_only"),
+            Some(false.into())
+        );
+        assert_eq!(
+            serde_json::from_value::<ActionRecord>(legacy)
+                .unwrap()
+                .post_only,
+            None
+        );
         assert_eq!(record.trigger_type, ActionTriggerType::MarketData);
         assert_eq!(record.prod_strategy_id, 42);
         assert_eq!(record.price, Some(99.98));
@@ -674,6 +692,7 @@ mod tests {
         );
 
         assert_eq!(record.action_type, ActionType::Cancel);
+        assert_eq!(record.post_only, Some(live_order.post_only));
         assert_eq!(record.trigger_type, ActionTriggerType::MarketData);
         assert_eq!(record.price, Some(99.0));
         assert_eq!(record.quantity, Some(900.0));
@@ -716,6 +735,7 @@ mod tests {
         );
 
         assert_eq!(record.action_type, ActionType::Modify);
+        assert_eq!(record.post_only, Some(true));
         assert_eq!(record.trigger_type, ActionTriggerType::MarketData);
         assert_eq!(record.internal_order_id, Some(child));
         assert_eq!(
@@ -753,6 +773,7 @@ mod tests {
         );
         let mut writer = JsonlPostTradeWriter::new(Vec::new());
 
+        assert_eq!(action.post_only, None);
         writer.write_action(action).unwrap();
         let output = String::from_utf8(writer.into_inner()).unwrap();
 

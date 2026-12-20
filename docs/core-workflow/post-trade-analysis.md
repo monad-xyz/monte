@@ -77,6 +77,9 @@ Each action record includes:
   run never reuses, so a CSV row joins a JSONL record on that last field.
 - Side, price, quantity, order type, and time-in-force (how long an order stays
   active, such as GTC or IOC).
+- `post_only` is `true` for a post-only (ALO) request and `false` otherwise.
+  A modify records the new order’s flag. A cancel copies the live order’s flag
+  when available, otherwise the CSV field is empty and JSONL has `null`.
 - Instrument position at action time (`position_instr`).
 - Value and `is_valid` of the Actor's fair-value Signal.
 - Best bid, best bid quantity, best ask, and best ask quantity, when available.

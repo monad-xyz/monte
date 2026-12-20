@@ -659,6 +659,10 @@ class StrategySimulationTests(unittest.TestCase):
                 {row["actor_type"] for row in action_rows},
                 {"Quoter", "Aggressor"},
             )
+            self.assertEqual(
+                {(row["actor_type"], row["post_only"]) for row in action_rows},
+                {("Quoter", "true"), ("Aggressor", "false")},
+            )
             self.assertIn(
                 "modify",
                 {
