@@ -10,15 +10,15 @@ Live-only level-book and trade feed for Travix perpetual markets over public Web
 | **Per-event updates** | **Strictly sequenced book deltas (`sequence == prev + 1`) and per-trade prints** (whether each book `sequence` is 1:1 with a matching-engine event or batched is unmeasured pending live volume). |
 | **Same-event correlation** | **No** — book rows archive `sourceSequence` (`sequence`), `bookEpoch`, and `checksum`, while trade rows set those to `None` and carry `tradeId`; no shared ID links trades to each other or to book deltas. |
 | **Venue time ⇒ distinct event** | **No** — book frames carry no venue timestamp (`timestampNs = receivedTimestampNs`), while trades carry ms `timestamp`. |
-| **Clock** | Replay on `receivedTimestampNs`; book frames have no venue timestamp (`timestampNs = receivedTimestampNs`); trades preserve ms `timestamp`; `supports_venue_time`: **no** |
+| **Clock** | Replay on `receivedTimestampNs`; book frames have no venue timestamp (`timestampNs = receivedTimestampNs`); trades preserve ms `timestamp`; `supports_venue_time`: **yes** (trades only) |
 | **Seeding & backfill** | Seeds from venue snapshots or 1-minute book images (`feed_waits_for_a_snapshot = true`); **live-only** (no backfill) |
-| **Simulation & trading** | **Signals only** (no simulator queue model until live volume allows measurement) · [Travix Order Entry](../order-entry/travix.md) |
+| **Simulation & trading** | [Level queue](../../concepts/simulator-fill-model/level-venue-measurements.md#travix) (provisional, explicit `fees_bps` required) · [Travix Order Entry](../order-entry/travix.md) |
 | **Units** | Base units (`BASE_UNIT_VENUES`; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
 
 ::: warning Watch out
-- **No simulator queue model yet:** `QueueModel::for_instrument` returns `None` and `trades_lead_the_book` is `false` until live production volume allows measuring book-vs-trade lead directly.
 - **Book frames carry no venue timestamp:** `v1_orderbook` messages have no exchange timestamp, so archived book rows set `timestampNs = receivedTimestampNs` (trades carry ms `timestamp`).
+- Use receive time for sparse trades. With `clock: "venue"`, untimed book changes between trades inherit the previous trade time, which can move them substantially earlier.
 - **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
 :::
 
@@ -40,7 +40,6 @@ Live-only level-book and trade feed for Travix perpetual markets over public Web
 ### Trades and book alignment
 
 - **Public trades (`v1_trades/<pair_id>`):** carry `price`, `quantity`, `taker_is_long` (`Buy` when `true`, `Sell` otherwise), millisecond `timestamp`, and `trade_id`.
-- **Book vs. trades & simulation:** `trades_lead_the_book` is `false` and `QueueModel::for_instrument` returns `None` until live production volume allows direct measurement.
 
 ### Clock and latency
 

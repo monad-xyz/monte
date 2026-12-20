@@ -16,30 +16,30 @@ recorder.
 | [Crystal](crystal.md) | Monad | N/A | Order by order | Atomic | Yes (RPC) | Yes (OrderByOrder) | [Yes](../order-entry/crystal.md) |
 | [Aero Slipstream](slipstream.md) | Base, Elysium | N/A | Levels (AMM curve) | Atomic | Yes (RPC) | Signals only | No |
 | [Aftermath Perps](aftermath-perps.md) | Sui | N/A | Order by order | Atomic | Yes (gRPC / GraphQL) | Yes (OrderByOrder) | [Yes](../order-entry/aftermath-perps.md) |
-| [ATLAS](atlas.md) | Off-chain (Zero) | Tokyo | Levels (diffs + BBO) | Sequence-gated | Live-only | Signals only | [Yes](../order-entry/atlas.md) |
-| [Based (Atlas)](based.md) | Off-chain (Zero) | Tokyo | Levels (diffs) | Not measured | Live-only | Signals only | [Yes](../order-entry/based.md) |
+| [ATLAS](atlas.md) | Off-chain (Zero) | Tokyo | Levels (diffs + BBO) | Sequence-gated | Live-only | Yes (Levels) | [Yes](../order-entry/atlas.md) |
+| [Based (Atlas)](based.md) | Off-chain (Zero) | Tokyo | Levels (diffs) | Not measured | Live-only | Yes (Levels) | [Yes](../order-entry/based.md) |
 | [Binance](binance.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/binance.md) |
 | [Bitget](bitget.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md)) | Yes (Levels) | No |
 | [Bybit](bybit.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/bybit.md) |
 | [Coinbase](coinbase.md) | CEX | N. Virginia (AWS `us-east-1`) | Levels (diffs) | No local cleaning | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/coinbase.md) |
-| [Crypto.com (CDC)](cdc.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md)) | Signals only | No |
+| [Crypto.com (CDC)](cdc.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md)) | Yes (Levels) | No |
 | [Extended](extended.md) | Off-chain (Arc) | Tokyo (AWS `ap-northeast-1`) | Levels (diffs + BBO) | No local cleaning | Live-only | Yes (Levels) | [Yes](../order-entry/extended.md) |
 | [Gate](gate.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Book leads | Yes ([Tardis](tardis.md)) | Yes (Levels) | No |
 | [Hyperliquid](hyperliquid.md) | Hyperliquid | Tokyo (AWS `ap-northeast-1`, validators) | Levels (`l2` + `bbo`) | Book leads | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/hyperliquid.md) |
 | [Kalshi](kalshi.md) | Off-chain | US East | Levels (diffs + 1m snapshots) | Unmeasured | Live-only | Signals only | [Yes](../order-entry/kalshi.md) |
 | [Kraken](kraken.md) | CEX | London (Equinix) | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/kraken.md) |
 | [Kraken Futures](kraken-futures.md) | CEX | Unverified | Levels (diffs) | Mixed | No | Yes (Levels) | [Yes](../order-entry/kraken-futures.md) |
-| [KuCoin](kucoin.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | No local cleaning | Yes ([Tardis](tardis.md)) | Signals only | No |
+| [KuCoin](kucoin.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | No local cleaning | Yes ([Tardis](tardis.md)) | Yes (Levels) | No |
 | [Lighter](lighter.md) | Lighter | Tokyo | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/lighter.md) |
 | [OKX](okx.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/okx.md) |
 | [Pendle V2 AMM (PENDLE)](pendle.md) | Monad | N/A | Levels (AMM curve) | Atomic | Yes (RPC) | Signals only | No |
 | [Pendle LOB](pendle-lob.md) | Off-chain (Ethereum, Monad, HyperEVM, Base, Arbitrum One) | N/A | Levels (images) | No trades | Live-only | Signals only | No |
 | [Polymarket](polymarket.md) | Polygon | London (AWS `eu-west-2`) | Levels (diffs) | Book leads | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/polymarket.md) |
 | [QFEX](qfex.md) | Off-chain | Tokyo (AWS `ap-northeast-1`) | Levels (500 ms snapshots) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/qfex.md) |
-| [Travix](travix.md) | Off-chain (Monad) | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | No local cleaning | Live-only | Signals only | [Yes](../order-entry/travix.md) |
+| [Travix](travix.md) | Off-chain (Monad) | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | No local cleaning | Live-only | Yes (Levels) | [Yes](../order-entry/travix.md) |
 | [Uniswap v3 (UNIV3)](univ3.md) | many | N/A | Levels (AMM curve) | Atomic | Yes (RPC) | Yes (CLMM) | [Yes](../order-entry/univ3.md) |
 | [Uniswap v4 (UNIV4)](univ4.md) | many | N/A | Levels (AMM curve) | Atomic | Yes (RPC) | Yes (CLMM) | [Yes](../order-entry/univ4.md) |
-| [Upbit](upbit.md) | CEX | Seoul (AWS `ap-northeast-2`) | Levels (images) | No local cleaning | Yes ([Tardis](tardis.md)) | Signals only | No |
+| [Upbit](upbit.md) | CEX | Seoul (AWS `ap-northeast-2`) | Levels (images) | No local cleaning | Yes ([Tardis](tardis.md)) | Yes (Levels) | No |
 | [NASDAQ](nasdaq.md) (via Databento) | Off-chain | Carteret, NJ (Equinix NY11) | Top of book, levels, order by order | No local cleaning | Yes (Databento) | Signals only | No |
 | [NYSE](nyse.md) (via Databento) | Off-chain | Mahwah, NJ | Levels, order by order | No local cleaning | Yes (Databento) | Signals only | No |
 | [NYSE Arca](arca.md) (via Databento) | Off-chain | Mahwah, NJ | Levels, order by order | No local cleaning | Yes (Databento) | Signals only | No |

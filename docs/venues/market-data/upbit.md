@@ -10,9 +10,9 @@ Live-only top-30 snapshot level-book and trade feed for Upbit spot markets.
 | **Per-event updates** | **No** for book (`orderbook` `{code}.30` sends top-30 snapshots throttled to ~100 ms on change); **Yes** for trades (`trade` emits one message per trade). |
 | **Same-event correlation** | **No** — book rows have `sourceSequence = null`, trades carry `sequential_id`, and no order or match ID links trades to each other or to an `orderbook` snapshot. |
 | **Venue time ⇒ distinct event** | **No** — `orderbook` uses the ~100 ms snapshot `timestamp` while trades use matching-engine `trade_timestamp` (and publish `timestamp` in `eventTimestampNs`), so a trade and the snapshot reflecting it routinely have different timestamps. |
-| **Clock** | Replay on `receivedTimestampNs`; venue `timestamp` / `trade_timestamp` in `timestampNs` and publish `timestamp` in `eventTimestampNs` (`supports_venue_time`: **no**) |
+| **Clock** | Replay on `receivedTimestampNs`; venue `timestamp` / `trade_timestamp` in `timestampNs` and publish `timestamp` in `eventTimestampNs` (`supports_venue_time`: **yes**) |
 | **Seeding & backfill** | Seeds on the first `orderbook` snapshot (every message is a full image); **live-only** (no backfill) |
-| **Simulation & trading** | Market-data-only |
+| **Simulation & trading** | [Level queue](../../concepts/simulator-fill-model/level-venue-measurements.md#upbit) (60 ms book lead, explicit `fees_bps` required) |
 | **Units** | Base units (spot only, `BASE_UNIT_VENUES`; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
 | **Tardis support** | [Yes](tardis.md) |
@@ -54,7 +54,7 @@ Live-only top-30 snapshot level-book and trade feed for Upbit spot markets.
 - **Replay clock (`receivedTimestampNs`):** recorder's local socket-read clock when the frame arrived. Replay and live trading run on this clock.
 - **Venue time (`timestampNs`):** Upbit's millisecond `timestamp` on `orderbook` snapshots and `trade_timestamp` (matching-engine execution time) on `trade` messages. Both replay and the live stream normalize through `LevelEvent::into_updates`, exposing it as `MarketUpdateHeader::venue_timestamp_ns`.
 - **Publish time (`eventTimestampNs`):** Upbit's millisecond `timestamp` on both `orderbook` and `trade` rows (on trades, this is the ~46 ms-later message publish time, matching Binance's `eventTimestampNs`). Preserved in the archive for offline publish-lag and transit-latency analysis and ignored by replay; see [Clock field per venue](../../reference/market-data-spec/README.md#clock-field-per-venue).
-- **`supports_venue_time`:** `false`.
+- **`supports_venue_time`:** `true`.
 
 ## Gaps and Validity
 

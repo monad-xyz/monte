@@ -10,9 +10,9 @@ Live-only incremental UTA OBU level-book and trade feed for KuCoin spot and USDT
 | **Per-event updates** | **No** for full book (UTA `obu` `depth: "1"` is near real-time for non-RPI BBO changes only, while `increment@10ms` conflates deeper non-RPI deltas over 10 ms windows and `MergedBook` suppresses no-op catch-ups); **Yes** for trades (`trade` pushes one fill per message in real time, including futures `rpi: true` fills omitted from the `rpiFilter: 0` book). |
 | **Same-event correlation** | **Partial (book vs. book only)** — `depth: "1"` and `increment@10ms` share `d.C` in `sourceSequence` (`d.O` is not archived, and `increment@10ms` batches `[O..C]`); **No** for trade vs. trade or trade vs. book (trade `sourceSequence = d.E` is a disjoint sequence space, with no order/match ID). |
 | **Venue time ⇒ distinct event** | **No** — 10 ms `increment@10ms` diffs carry a single `d.M` (synthetic minute images use `receivedTimestampNs`, and `eventTimestampNs` is publish `P`), so a trade or `depth: "1"` BBO routinely has a different `d.M` than the `increment@10ms` diff reflecting it. |
-| **Clock** | Replay on `receivedTimestampNs`; nanosecond matching-engine `d.M` in `timestampNs` and publish `P` in `eventTimestampNs` (`supports_venue_time`: **no**) |
+| **Clock** | Replay on `receivedTimestampNs`; nanosecond matching-engine `d.M` in `timestampNs` and publish `P` in `eventTimestampNs` (`supports_venue_time`: **yes**) |
 | **Seeding & backfill** | Seeds from subscribe snapshot and 1-minute book images (live waits for a snapshot, ≤ 60 s); **live-only** (no backfill) |
-| **Simulation & trading** | Market-data-only (`QueueModel` is `None` pending full level-queue measurements) |
+| **Simulation & trading** | [Level queue](../../concepts/simulator-fill-model/level-venue-measurements.md#kucoin) (10 ms book lead on futures only) |
 | **Units** | Spot in base units; **perpetuals in contracts** scaled via `instrument-metadata.json` (`unitSize`) |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
 | **Tardis support** | [Yes](tardis.md) |
@@ -53,7 +53,6 @@ Live-only incremental UTA OBU level-book and trade feed for KuCoin spot and USDT
   - **Spot:** `trade` arrives ~5 ms ahead of the 10 ms-aggregated `obu` update (0.0% of trades arrived with `book_M > trade_M`; `trade` p50 `rx - M` 66.28 ms vs `obu` 71.22 ms).
   - **Futures:** 9.9% (20/203) arrived after an `obu` update carrying a newer matching-engine timestamp (`book_M > trade_M`), and 45.3% (92/203) printed inside the `rpiFilter: 0` BBO touch.
 - **No local trade book-cleaning:** `SourceExchange::trades_lead_the_book` is `false` so late-arriving or inside-touch futures trades do not erroneously consume resting non-RPI liquidity; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades).
-- **Simulation:** KuCoin is currently market-data-only (`QueueModel::for_instrument` returns `None` until full level-queue measurements are established).
 
 ### Clock and latency
 
@@ -64,7 +63,7 @@ Live-only incremental UTA OBU level-book and trade feed for KuCoin spot and USDT
   - Spot `trade`: p50 1.86 ms / p99 3.76 ms
   - Futures `obu`: p50 4.18 ms / p99 24.07 ms
   - Futures `trade`: p50 1.84 ms / p99 20.59 ms
-- **`supports_venue_time`:** `false` because the simulator has no fill model for KuCoin. About 9.9% of futures trades arrive after an `obu` book message carrying a newer `d.M`, so monotonic clamping pushes late trades forward to the book message before them, matching as on receive time. See [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+- **`supports_venue_time`:** `true`. About 9.9% of futures trades arrive after an `obu` book message carrying a newer `d.M`, so monotonic clamping pushes late trades forward to the book message before them, matching as on receive time. See [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
 
 ## Gaps and Validity
 

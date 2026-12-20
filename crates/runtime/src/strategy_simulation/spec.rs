@@ -1084,8 +1084,6 @@ mod tests {
         for instrument in [
             "NEWVENUE.MONUSD",
             "DB.EQUSM.SPY",
-            "CDC.BTCUSD",
-            "CDC.BTCUSDP",
             "PYTH.METAL.XAUUSD",
             "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C",
             "PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C",
@@ -1106,6 +1104,12 @@ mod tests {
             "AFPERPS.BTCUSDCP",
             "CRYSTAL.MONUSDC",
             "HELLOTRADE.BTCUSDCP",
+            "ATLAS.BTCUSDTP",
+            "BASED.BTCUSDTP",
+            "CDC.BTCUSD",
+            "CDC.BTCUSDP",
+            "KUCOIN.BTCUSDT",
+            "KUCOIN.BTCUSDTP",
             "BINANCE.BTCUSDT",
             "BINANCE.BTCUSDTP",
             "BITGET.BTCUSDT",
@@ -1130,38 +1134,46 @@ mod tests {
         ] {
             assert!(simulation_spec(instrument).is_ok(), "{instrument}");
         }
-        // Polymarket has no single flat default fee, so simulation requires explicit fees_bps.
-        let pm = "POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172";
-        let dir = test_dir("polymarket-simulator-venue");
-        let strategy_path = dir.join("strategy.json");
-        let simulation_path = dir.join("simulation.json");
-        std::fs::write(&strategy_path, minimal_strategy_json()).unwrap();
-        std::fs::write(
-            &simulation_path,
-            format!(
-                r#"{{
-              "strategy_path": "strategy.json",
-              "market_data_root": "/data/market_data",
-              "instruments": ["KURU1.MONUSDC", "{pm}"],
-              "start_ns": 1,
-              "end_ns": 2,
-              "default_tick_size": 0.01,
-              "fees_bps": {{"{pm}": {{"maker": 0, "taker": 0}}}},
-              "simulators": [
-                {{"instrument": "KURU1.MONUSDC", "submit_latency_to_md_ms": 0, "cancel_latency_to_md_ms": 0}},
-                {{"instrument": "{pm}", "clock": "venue", "submit_latency_to_md_ms": 0, "cancel_latency_to_md_ms": 0}}
-              ],
-              "output": {{
-                "actions_csv": "actions.csv",
-                "responses_csv": "responses.csv"
-              }}
-            }}"#
-            ),
-        )
-        .unwrap();
-        let spec = SimulationSpec::from_path(&simulation_path);
-        std::fs::remove_dir_all(dir).unwrap();
-        assert!(spec.is_ok(), "Polymarket simulator spec failed: {spec:?}");
+    }
+
+    #[test]
+    fn accepts_venue_time_with_explicit_fees() {
+        for instrument in [
+            "POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172",
+            "TRAVIX.BTCUSDCP",
+            "UPBIT.BTCKRW",
+        ] {
+            let dir = test_dir("explicit-fees-simulator-venue");
+            let strategy_path = dir.join("strategy.json");
+            let simulation_path = dir.join("simulation.json");
+            std::fs::write(&strategy_path, minimal_strategy_json()).unwrap();
+            std::fs::write(
+                &simulation_path,
+                format!(
+                    r#"{{
+                  "strategy_path": "strategy.json",
+                  "market_data_root": "/data/market_data",
+                  "instruments": ["KURU1.MONUSDC", "{instrument}"],
+                  "start_ns": 1,
+                  "end_ns": 2,
+                  "default_tick_size": 0.01,
+                  "fees_bps": {{"{instrument}": {{"maker": 0, "taker": 0}}}},
+                  "simulators": [
+                    {{"instrument": "KURU1.MONUSDC", "submit_latency_to_md_ms": 0, "cancel_latency_to_md_ms": 0}},
+                    {{"instrument": "{instrument}", "clock": "venue", "submit_latency_to_md_ms": 0, "cancel_latency_to_md_ms": 0}}
+                  ],
+                  "output": {{
+                    "actions_csv": "actions.csv",
+                    "responses_csv": "responses.csv"
+                  }}
+                }}"#
+                ),
+            )
+            .unwrap();
+            let spec = SimulationSpec::from_path(&simulation_path);
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(spec.is_ok(), "{instrument} simulator spec failed: {spec:?}");
+        }
     }
 
     #[test]
@@ -1174,6 +1186,12 @@ mod tests {
         assert_eq!(spec.simulators[1].clock, ClockSpec::Venue);
         assert_eq!(spec.simulators[1].response_latency_ms, 3);
         for instrument in [
+            "ATLAS.BTCUSDTP",
+            "BASED.BTCUSDTP",
+            "CDC.BTCUSD",
+            "CDC.BTCUSDP",
+            "KUCOIN.BTCUSDT",
+            "KUCOIN.BTCUSDTP",
             "BINANCE.BTCUSDTP",
             "BITGET.BTCUSDT",
             "BITGET.BTCUSDTP",

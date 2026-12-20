@@ -14,7 +14,7 @@
   fills it,** at its own price, from only what those levels hold. A crossed
   book message fills nothing, and on Lighter neither does one crossing an
   order whose cancel or modify is already in flight.
-- **On Coinbase, Extended, Gate, Hyperliquid, Kraken Futures, and Polymarket the book can lead
+- **On ATLAS, Coinbase, Extended, Gate, Hyperliquid, Kraken Futures, KuCoin futures, Polymarket, and Upbit the book can lead
   its trades.** A drop still counts as a cancel, but a trade within the venue's
   book lead that the drop explains is the same trade: the cancel share goes
   back and the trade takes the queue ahead instead, so the drop is not counted
@@ -48,8 +48,8 @@ Venues send their levels one of two ways:
 
 | Kind | Venues | Each book message |
 | --- | --- | --- |
-| Images | Binance (20-level partial stream), HelloTrade, Hyperliquid, QFEX | Every level the venue shows |
-| Changes | Binance (diff-depth stream), Bitget, Bybit, Coinbase, Extended, Gate, Kraken, Kraken Futures, Lighter, OKX, Polymarket | The new quantity of each level that moved, after the whole book once on subscribe. Binance, Bitget, Bybit, Extended, Gate, Kraken, Kraken Futures, and Polymarket also send an image every minute. |
+| Images | Based (partial depth), Binance (20-level partial stream), HelloTrade, Hyperliquid, QFEX, Upbit | Every level the venue shows |
+| Changes | ATLAS, Based (diff-depth stream), Binance (diff-depth stream), Bitget, Bybit, CDC, Coinbase, Extended, Gate, Kraken, Kraken Futures, KuCoin, Lighter, OKX, Polymarket, Travix | The new quantity of each level that moved, after the whole book once on subscribe. Based, Binance, Bitget, Bybit, CDC, Extended, Gate, Kraken, Kraken Futures, KuCoin, Polymarket, and Travix also send an image every minute. |
 
 Binance's recorder has used the diff-depth stream since 2026-10-28; older
 recordings are images. The simulator reads a Binance feed as images until its
@@ -195,7 +195,7 @@ a venue that sends changes, the next change to that level.
 
 ## Books That Lead Their Trades
 
-On Coinbase, Extended, Gate, Hyperliquid, Kraken Futures, and Polymarket, the book message
+On ATLAS, Coinbase, Extended, Gate, Hyperliquid, Kraken Futures, KuCoin futures, Polymarket, and Upbit, the book message
 that shows a trade often arrives before the trade. Read as above, the drop
 would count as a cancel, taking a share of the quantity ahead of ours, and the
 trade that follows would take the quantity ahead again. So on those venues a

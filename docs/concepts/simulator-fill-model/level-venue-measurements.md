@@ -18,6 +18,12 @@ Each venue's book messages and book lead are set in
 
 | Venue | Book messages | Order | Book lead |
 | --- | --- | --- | --- |
+| ATLAS (spot, perpetual) | Real-time BBO and 50 ms depth changes | Mixed | 15 ms |
+| Based | Changes or partial images | Unmeasured | none (provisional) |
+| CDC | Changes every 10 ms | Trades first | none |
+| KuCoin | BBO and 10 ms changes | Spot trades first, futures mixed | none on spot, 10 ms on futures |
+| Travix | Changes | Unmeasured | none (provisional) |
+| Upbit | Top 30 images every ~100 ms | Mixed | 60 ms |
 | HelloTrade | Image of visible levels, every message | Trades first | none |
 | Binance (spot, perpetual) | Changes every 100 ms (image of 20 levels before 2026-10-28) | Trades first | none |
 | Bitget (spot, perpetual) | Changes every 20 ms | Trades first | none |
@@ -42,7 +48,82 @@ Each venue's book messages and book lead are set in
   2026-10-26 from 02:30:07 UTC, the recording the simulation fixtures are cut
   from.
 
+### ATLAS and Upbit calibration
+
+We sampled one-hour blocks of Tokyo recordings starting at 04:00 UTC on
+December 16 and 14:00 on December 18, 2026 across all available markets.
+For ATLAS we also sampled BTC, ETH, SOL and ZRO perpetuals and ZRO spot
+at 14:00 on December 16 and 01:00 on December 19. We checked the chosen
+windows on December 20 separately.
+
+For each passive side and price, we summed prints by venue time between
+consecutive level observations. Upbit uses the interval after the prior
+snapshot through the current one. ATLAS includes ties with the previous
+update and looks back at most 50 ms. We kept exact quantity drops and
+measured each print's receive time minus the drop's receive time.
+This excludes ambiguous changes such as a fill offset by a simultaneous join.
+
+We tried windows from 0 to 300 ms in 5 ms steps, counting two cases equally:
+
+- A matched print arrived after the window closed.
+- A print arrived before its matching drop but within the window of an
+  earlier drop at the same side and price with no corresponding prints.
+
+The second count estimates the risk of treating a cancel as a fill.
+These counts measure timing, not realized order fills or PnL.
+
 ## Per venue
+
+### ATLAS
+
+Of 2,308 prints across 26 markets, 1,700 matched exact drops and 1,293
+followed the drop (median 3.68 ms, p99 10.05 ms). Only two matches were
+spot trades, so spot shares the perpetual estimate.
+
+At **15 ms** the calibration sample had one late print and 11 potential
+cancel matches, versus six and eight at 10 ms. On December 20 (14:00 UTC
+for the five selected markets and 19:00 for all markets), 15 ms missed
+one of 438 book-first prints versus seven at 10 ms. Neither window flagged
+a potential cancel match in that sample.
+
+### Based
+
+The checked-in BTC perpetual recording contains no trades. The model assumes
+zero book lead pending measurement. Like Binance, Based starts in image mode
+for partial depth and switches to changes on the first diff.
+
+### CDC
+
+Across 683 spot trades and 398 perpetual trades, no trade followed a book
+update with a newer venue timestamp. The simulator assumes zero book lead.
+See [CDC trade ordering](../../analysis/leading-trades.md#cdc).
+
+### KuCoin
+
+In the 2026-12-07 fixtures, matching each print to the nearest equal-sized
+drop at its passive price within 100 ms yielded 417 spot matches with no
+positive book lead. Of 145 futures matches, eight drops led by up to 5.4 ms.
+The 10 ms futures window allows for jitter. Matches are approximate because
+sizes can repeat. Replay includes RPI trades even though the book omits RPI
+liquidity, so simulated fills may overstate executable volume.
+See [KuCoin trade ordering](../../venues/market-data/kucoin.md#trades-and-book-alignment).
+
+### Travix
+
+Neither checked-in recording contains trades. The simulator assumes zero
+book lead pending measurement. Only trades can carry venue time.
+
+### Upbit
+
+Of 96,166 prints across nine markets, 81,935 matched exact drops and
+33,653 followed the drop (median 27.69 ms, p99 124.93 ms).
+
+The calibration sample favored 75 ms over 60 ms (498 versus 614 combined
+cases). We retained **60 ms** after checking four hours on December 20
+starting at 04:00, 10:00, 14:00 and 19:00 UTC. Across 50,630 matched
+prints, widening the window would have reduced late prints from 726 to 351
+but increased potential cancel matches from 245 to 642. Most of the extra
+cancel risk came from the busiest hour, 14:00 UTC.
 
 ### HelloTrade
 

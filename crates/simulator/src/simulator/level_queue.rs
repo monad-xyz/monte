@@ -31,9 +31,8 @@ pub(super) enum QueueModel {
 }
 
 impl QueueModel {
-    /// The model for a venue's instrument, or `None` where neither fits. A
-    /// level venue is enabled here once it is known how its trades are
-    /// ordered against the book messages that show them; see
+    /// The model for a venue's instrument, or `None` where neither fits. For trade
+    /// ordering measurements and provisional assumptions see
     /// `docs/concepts/simulator-fill-model/level-venue-measurements.md`.
     pub(super) fn for_instrument(instrument: &monte_core::InstrumentId) -> Option<Self> {
         let levels = |images, book_lead_ns| {
@@ -50,6 +49,18 @@ impl QueueModel {
             | SourceExchange::Kuru
             | SourceExchange::Kuru2
             | SourceExchange::Crystal => Some(Self::OrderByOrder),
+            // Based and Travix fixtures have no trades to measure a lead.
+            // Based offers both partial images and diffs like Binance.
+            SourceExchange::Based => levels(true, 0),
+            SourceExchange::Travix => levels(false, 0),
+            // Windows fitted to matching level drops in December 2026.
+            // See level-venue-measurements.md for the cancellation tradeoff.
+            SourceExchange::Upbit => levels(true, 60 * NS_PER_MS),
+            SourceExchange::Atlas => levels(false, 15 * NS_PER_MS),
+            // KuCoin futures drops led matching prints by up to 5.4 ms.
+            SourceExchange::Kucoin if monte_core::is_perp_instrument(instrument.as_str()) => {
+                levels(false, 10 * NS_PER_MS)
+            }
             // Binance recordings from its 20-level partial stream are images;
             // its diff-depth recordings send changes, and `apply_changes`
             // reads the feed as one once the first arrives.
@@ -89,6 +100,8 @@ impl QueueModel {
             SourceExchange::Polymarket => levels(false, 50_000_000),
             SourceExchange::Bitget
             | SourceExchange::Bybit
+            | SourceExchange::Cdc
+            | SourceExchange::Kucoin
             | SourceExchange::Kraken
             | SourceExchange::Okx => levels(false, 0),
             SourceExchange::Lighter => Some(Self::Levels(LevelFeed {
@@ -99,20 +112,11 @@ impl QueueModel {
                 crossing_spares_canceling: true,
             })),
             SourceExchange::Univ3 | SourceExchange::Univ4 => Some(Self::Clmm),
-            // ATLAS, Based, CDC, Kalshi, KuCoin, Slipstream (no order-entry adapter yet,
-            // and QueueModel::Clmm assumes a static fee rate whereas Slipstream
-            // fees are dynamic), Travix, and Upbit have no simulator queue model
-            // until their measurements or adapters are established.
-            SourceExchange::Atlas
-            | SourceExchange::Based
-            | SourceExchange::Cdc
-            | SourceExchange::Kalshi
-            | SourceExchange::Kucoin
+            // Slipstream has dynamic fees, while Clmm assumes a static rate.
+            SourceExchange::Kalshi
             | SourceExchange::Pendle
             | SourceExchange::PendleLob
             | SourceExchange::Slipstream
-            | SourceExchange::Travix
-            | SourceExchange::Upbit
             | SourceExchange::DatabentoMbo(_)
             | SourceExchange::Other(_) => None,
         }

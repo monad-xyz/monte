@@ -21,7 +21,6 @@ Live trading on **Based** (**Atlas** on LayerZero's Zero chain) over Based's Bin
 
 ::: warning Watch out
 - **One market per Based account and API key:** the `listenKey` stream is account-wide (`KeyUse::Unshared`). Config validation refuses two Based venues sharing an API key, startup refuses orders resting on another symbol, and any fill on another symbol or unknown order is **fatal**.
-- **No simulator queue model yet:** `QueueModel::for_instrument` returns `None` until multi-hour recordings with trade volume establish `book_lead_ns` (the measured receive-time offset between book diffs and trade prints; see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md) and [Based (Atlas) Market Data](../market-data/based.md)).
 - **Spot is wired, not yet live-tested:** only perpetual markets have been exercised against live `api.based.trade`.
 :::
 

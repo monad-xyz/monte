@@ -24,7 +24,6 @@ Live trading on ATLAS perpetuals with orders an instruction key signs, sent over
 - **One writer per nonce channel:** the venue takes a nonce only above the highest it has applied on the channel, so each writer on one key needs its own `nonce_channel` (0 to 3). The wallet lock claims the key's channel and the account's market.
 - **Aggressive collar:** a taking order's limit must lie within the market's price band around the mark price (the index-anchored reference price used for margin and liquidations; `aggressiveCollarBps` in `getSymbols`: 125 bps on BTC, 250 on ETH, 500 on most others). The venue refuses an order past it whole; the adapter does not track the mark, so it cannot check this locally.
 - **Host clock:** increasing nonces carry the Unix millisecond, which must stay within the venue's window (60 s behind, 10 s ahead).
-- **No simulator queue model:** ATLAS has no [level-queue measurement](../../concepts/simulator-fill-model/level-venue-measurements.md) yet, so a strategy cannot be simulated on its recordings; see [ATLAS Market Data](../market-data/atlas.md).
 :::
 
 Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.md) · Comparison: [Order Entry](README.md#comparison).

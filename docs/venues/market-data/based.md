@@ -9,14 +9,13 @@ Live-only diff-depth and trade feed for **Based** on **Atlas** (LayerZero's Zero
 | **Trades vs. book** | Not measured; `trades_lead_the_book` is off |
 | **Per-event updates** | **Event-driven (not fixed-interval conflated)** — default `<symbol>@depth@0ms` streams Atlas book diffs as they arrive with chained `pu` → `u` IDs (`U = 2p + 1`, `u = 2q`, `pu = 2p`), and `<symbol>@trade` emits one row per print (whether each `0ms` frame is strictly 1:1 with a matching-engine event vs. batched per block is unmeasured). |
 | **Same-event correlation** | **No** — book diffs archive `sourceSequence` (`u`), `firstUpdateId` (`U`), and `prevUpdateId` (`pu`), while trade rows carry `tradeId` (`t`) and leave book sequence fields `null`; no shared sequence or order ID links trades to each other or to book updates. |
-| **Venue time ⇒ distinct event** | **Unmeasured (assume No)** — both `@depth@0ms` and `@trade` carry millisecond matching-engine time `T` (`timestampNs`) and publish time `E` (`eventTimestampNs`), but clock alignment between the two streams has not been measured (`supports_venue_time: false`). |
-| **Clock** | Replay on receive time (`receivedTimestampNs`); `T` preserved in `timestampNs` and `E` in `eventTimestampNs` (`supports_venue_time`: **no**) |
+| **Venue time ⇒ distinct event** | **Unmeasured (assume No)** — both `@depth@0ms` and `@trade` carry millisecond matching-engine time `T` (`timestampNs`) and publish time `E` (`eventTimestampNs`), but clock alignment between the two streams has not been measured. |
+| **Clock** | Replay on receive time (`receivedTimestampNs`); `T` preserved in `timestampNs` and `E` in `eventTimestampNs` (`supports_venue_time`: **yes**) |
 | **Seeding & backfill** | 1-minute full book images archived & published (`feed_waits_for_a_snapshot: true`); empty-snapshot unseed marker on sequence gaps; **live-only** (no backfill) |
-| **Simulation & trading** | No queue model yet (signals only) · [Based (Atlas) Order Entry](../order-entry/based.md) *(perps live; spot wired)* |
+| **Simulation & trading** | [Level queue](../../concepts/simulator-fill-model/level-venue-measurements.md#based) (provisional, no book lead) · [Based (Atlas) Order Entry](../order-entry/based.md) *(perps live; spot wired)* |
 | **Units** | Base units (`BASE_UNIT_VENUES`; no `instrument-metadata.json` entry needed) |
 
 ::: warning Watch out
-- **No simulator queue model:** multi-hour live recordings with sufficient trade volume are needed before setting `book_lead_ns` (how far ahead a venue's book drop can precede its matching trade print; see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md)), so `QueueModel::for_instrument` returns `None` and strategy simulation refuses `BASED.*` instruments. Recordings can be used for signal sampling.
 - **Spot endpoints not yet live:** spot config, naming, and `/api/v3/*` paths are wired ahead of Based enabling spot markets.
 - **Live-only:** a stopped recorder leaves a permanent gap.
 :::
@@ -43,7 +42,7 @@ Live-only diff-depth and trade feed for **Based** on **Atlas** (LayerZero's Zero
 ### Clock and latency
 
 - **Replay clock:** recorder receive time (`receivedTimestampNs`). `timestampNs` stores Atlas's matching-engine time `T` (falling back to `E` or receive time); `eventTimestampNs` stores Based API's publish time `E`.
-- **Venue time (`supports_venue_time: false`):** the simulator has no fill model for Based.
+- Simulation supports `clock: "venue"`. Clock alignment between trades and book updates remains unverified.
 
 ## Gaps and Validity
 

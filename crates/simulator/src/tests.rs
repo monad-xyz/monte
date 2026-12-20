@@ -1973,11 +1973,60 @@ fn bid_behind_five(instrument: &str) -> OrderBookExchangeSimulator {
     simulator
 }
 
+#[test]
+fn level_deltas_count_each_trade_once_in_either_arrival_order() {
+    for instrument in ["ATLAS.BTCUSDTP", "ATLAS.ZROUSDT", "KUCOIN.BTCUSDTP"] {
+        let mut simulator = bid_behind_five(instrument);
+        // BBO shows two gone before the print.
+        level_changes(&mut simulator, 3 * MS, &[(Side::Buy, 100.0, 3.0)]);
+        level_trade(&mut simulator, 9 * MS, Side::Sell, 100.0, 2.0);
+        assert_eq!(ahead(&simulator, "bid"), Some(3.0));
+
+        // The next print precedes the depth change. An intervening ask
+        // update leaves the bid intact.
+        level_trade(&mut simulator, 20 * MS, Side::Sell, 100.0, 2.0);
+        level_changes(&mut simulator, 25 * MS, &[(Side::Sell, 101.0, 2.0)]);
+        level_changes(&mut simulator, 40 * MS, &[(Side::Buy, 100.0, 1.0)]);
+        assert_eq!(ahead(&simulator, "bid"), Some(1.0));
+        assert!(filled_quantities(&simulator.poll_events()).is_empty());
+
+        level_trade(&mut simulator, 41 * MS, Side::Sell, 100.0, 2.0);
+        let fills = filled_quantities(&simulator.poll_events());
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].1, 1.0);
+    }
+}
+
+#[test]
+fn atlas_book_lead_includes_the_last_nanosecond() {
+    for instrument in ["ATLAS.BTCUSDTP", "ATLAS.ZROUSDT"] {
+        for (lead, expected) in [(15 * MS, 3.0), (15 * MS + 1, 1.0)] {
+            let mut simulator = bid_behind_five(instrument);
+            level_changes(&mut simulator, 3 * MS, &[(Side::Buy, 100.0, 3.0)]);
+            level_trade(&mut simulator, 3 * MS + lead, Side::Sell, 100.0, 2.0);
+            assert_eq!(ahead(&simulator, "bid"), Some(expected));
+        }
+    }
+}
+
 /// A venue that sends changes moves an order's queue only by the changes to
 /// its own level, and a change that follows a trade is not a cancel.
 #[test]
 fn level_changes_move_the_queue_of_their_own_level() {
-    let mut simulator = bid_behind_five(BYBIT);
+    for instrument in [
+        BYBIT,
+        "BASED.BTCUSDTP",
+        "CDC.BTCUSD",
+        "CDC.BTCUSDP",
+        "KUCOIN.BTCUSDT",
+        "TRAVIX.BTCUSDCP",
+    ] {
+        check_level_changes(instrument);
+    }
+}
+
+fn check_level_changes(instrument: &str) {
+    let mut simulator = bid_behind_five(instrument);
     level_changes(&mut simulator, 3 * MS, &[(Side::Sell, 101.0, 2.0)]);
     assert_eq!(ahead(&simulator, "bid"), Some(5.0));
 
@@ -2477,14 +2526,20 @@ fn kraken_futures_quotes_compare_at_exchange_precision() {
     assert!(filled_quantities(&s.poll_events()).is_empty());
 }
 
-/// Hyperliquid's images lead its trades the same way.
 #[test]
-fn a_hyperliquid_trade_its_image_already_showed_takes_the_front_of_the_queue() {
-    let mut simulator = level_simulator("HYPERLIQUID.BTCUSDCP");
+fn a_trade_already_shown_in_an_image_takes_the_front_of_the_queue() {
+    check_image_lead("HYPERLIQUID.BTCUSDCP", 100_000, 1.0);
+    check_image_lead("UPBIT.BTCKRW", 60 * MS, 1.0);
+    // After expiry the earlier drop stays a cancel and the print fills both units.
+    check_image_lead("UPBIT.BTCKRW", 60 * MS + 1, 2.0);
+}
+
+fn check_image_lead(instrument: &str, lead: Timestamp, expected_fill: f64) {
+    let mut simulator = level_simulator(instrument);
     let image = |simulator: &mut OrderBookExchangeSimulator, timestamp, bid: f64| {
         simulator.on_market_data_update(&MarketDataUpdate::book_snapshot(BookSnapshot::new(
             timestamp,
-            "HYPERLIQUID.BTCUSDCP",
+            instrument,
             vec![FeedBookLevel::aggregate(100.0, bid)],
             vec![FeedBookLevel::aggregate(101.0, 1.0)],
         )));
@@ -2497,10 +2552,10 @@ fn a_hyperliquid_trade_its_image_already_showed_takes_the_front_of_the_queue() {
     simulator.poll_events();
     image(&mut simulator, 3 * MS, 12.0);
     image(&mut simulator, 4 * MS, 6.0);
-    level_trade(&mut simulator, 4 * MS + 100_000, Side::Sell, 100.0, 6.0);
+    level_trade(&mut simulator, 4 * MS + lead, Side::Sell, 100.0, 6.0);
     let fills = filled_quantities(&simulator.poll_events());
     assert_eq!(fills.len(), 1);
-    assert!((fills[0].1 - 1.0).abs() < 1e-9, "{fills:?}");
+    assert!((fills[0].1 - expected_fill).abs() < 1e-9, "{fills:?}");
 }
 
 /// An image showing the asks at or through a bid of ours fills it at its

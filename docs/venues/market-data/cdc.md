@@ -10,16 +10,15 @@ Live-only incremental level-book and trade feed for Crypto.com Exchange spot pai
 | **Per-event updates** | **No** for book (`book.<instrument>.50` conflates deltas every 10 ms); **Yes** for trades (`trade` emits per-fill entries, batched in WebSocket frames). |
 | **Same-event correlation** | **No** — book rows archive `u` in `sourceSequence` while trades set `sourceSequence = null` and carry `tradeId` (`d`); no order or match ID links trades to each other or to a book diff. |
 | **Venue time ⇒ distinct event** | **No** — 10 ms book diffs carry a single `tt` (falling back to publish `t`; synthetic minute images use `receivedTimestampNs`), so a trade's `t` routinely differs from the book diff reflecting it. |
-| **Clock** | Replay on `receivedTimestampNs`; matching-engine `tt` (or `t`) in `timestampNs` and book publish `t` in `eventTimestampNs` (`supports_venue_time`: **no**) |
+| **Clock** | Replay on `receivedTimestampNs`; matching-engine `tt` (or `t`) in `timestampNs` and book publish `t` in `eventTimestampNs` (`supports_venue_time`: **yes**) |
 | **Seeding & backfill** | Seeds from subscribe snapshot and 1-minute book images (live waits for a snapshot, ≤ 60 s); **live-only** (no backfill) |
-| **Simulation & trading** | Market-data-only (`QueueModel` is `None` pending multi-hour measurements) |
+| **Simulation & trading** | [Level queue](../../concepts/simulator-fill-model/level-venue-measurements.md#cdc) (no book lead) |
 | **Units** | Base units (`BASE_UNIT_VENUES`, `contract_size == "1"`; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
 | **Tardis support** | [Yes](tardis.md) |
 
 ::: warning Watch out
 - **Subscribe-reply historical trades & newest-first batches:** `trade.<instrument_name>` returns the last 50 historical trades on subscribe (`id > 0`) and sends multi-trade batches newest-first. The recorder drops `id > 0` replies, guards with `INITIAL_LOOKBACK_SECONDS` (5 s default), and reverses descending batches.
-- **No simulation queue model yet.** Queue dynamics and clock drift still need characterization over multi-hour recordings.
 - **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
 :::
 
@@ -46,13 +45,12 @@ Live-only incremental level-book and trade feed for Crypto.com Exchange spot pai
 - **Side & batch ordering:** Crypto.com reports `s` as the taker (aggressor) side (`"BUY"` / `"SELL"`). Multi-trade `data` arrays arrive newest-first; the recorder reverses descending batches so trades are archived and published oldest-first.
 - **Trades lead the book:** public trades push immediately while book updates batch on a 10 ms cadence, so live trades arrive ahead of the book update that reflects them (the latest prior book update's `tt` trails `trade.t` by a median of 9 to 10 ms). On fixture recordings of `BTC_USD` (683 trades) and `BTCUSD-PERP` (398 trades) from 2026-12-07, no trade arrived after a book update stamped later than the trade, and the next change at the traded level cut it in 82% of spot trades and 88% of perpetual trades; see [Handling Leading Trades](../../analysis/leading-trades.md#cdc).
 - **Local trade book-cleaning:** `SourceExchange::trades_lead_the_book` is `true` for CDC.
-- **Simulation:** CDC is market-data-only (`QueueModel` is `None`) until multi-hour level-queue measurements are established.
 
 ### Clock and latency
 
 - **Replay clock:** `receivedTimestampNs` (recorder socket-read time). Live runs on the strategy's receive time.
 - **Venue timestamps:** book rows store Crypto.com's millisecond matching-engine last-update time (`tt`, falling back to `t`) in `timestampNs` (exposed as `venue_timestamp_ns` during replay) and the message publish time (`t`) in `eventTimestampNs`. Trade rows store trade execution time (`t`) in `timestampNs` and `null` in `eventTimestampNs` (synthetic minute images also set `eventTimestampNs` to `null`).
-- **`supports_venue_time`:** `false` because the simulator has no fill model for CDC.
+- **`supports_venue_time`:** `true`.
 
 ## Gaps and Validity
 

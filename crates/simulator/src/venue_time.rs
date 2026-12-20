@@ -98,6 +98,14 @@ mod tests {
     fn venue_time_requires_a_fill_model_and_timestamped_market_data() {
         let supported = |instrument: &str| supports_venue_time(&InstrumentId::from(instrument));
         for instrument in [
+            "ATLAS.BTCUSDTP",
+            "BASED.BTCUSDTP",
+            "CDC.BTCUSD",
+            "CDC.BTCUSDP",
+            "KUCOIN.BTCUSDT",
+            "KUCOIN.BTCUSDTP",
+            "TRAVIX.BTCUSDCP",
+            "UPBIT.BTCKRW",
             "HYPERLIQUID.BTCUSDCP",
             "BINANCE.BTCUSDTP",
             "BITGET.BTCUSDTP",
@@ -124,9 +132,6 @@ mod tests {
             assert!(supported(instrument), "{instrument}");
         }
         for instrument in [
-            "CDC.BTCUSD",
-            "CDC.BTCUSDP",
-            "TRAVIX.BTCUSDCP",
             "HELLOTRADE.BTCUSDCP",
             "AFPERPS.BTCUSDCP",
             "KURU1.MONUSDC",

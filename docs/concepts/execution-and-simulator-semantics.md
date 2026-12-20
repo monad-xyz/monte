@@ -170,6 +170,12 @@ archived row's `timestampNs` (see the
 
 | Venue | Venue time |
 |---|---|
+| ATLAS | Book and trade timestamps in milliseconds, including BBO `T`. |
+| Based | Matching engine time (`T`) for book changes and trades. |
+| CDC | Book last update (`tt`, falling back to `t`) and trade time (`t`). |
+| KuCoin | Matching engine time (`d.M`) in nanoseconds. |
+| Travix | Trade `timestamp` only. Untimed book changes between trades inherit the last trade time. |
+| Upbit | Snapshot `timestamp` and execution `trade_timestamp`. |
 | Binance perps | Trades: trade time (`T`). Book: transaction time (`T`), the last change in the message. |
 | Bitget | Book: matching engine time (`data[].ts`, ms). Trades: trade fill time (`data[].T`, ms). |
 | Bybit | Book: matching engine time (`cts`). Trades: trade time (`T`). |
