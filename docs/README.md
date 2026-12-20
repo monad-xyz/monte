@@ -282,6 +282,8 @@ summaries in [Strategies](concepts/strategies/README.md#orders) and
   shutdown.
   - [Kuru Relay Order Entry](architecture/kuru-relay.md): how KURU2 orders
     are signed and sent through Kuru Relay.
+- [Deterministic Simulation Testing](architecture/deterministic-simulation-testing.md)
+  helps Monte contributors test changes to live bot fault handling and recovery.
 
 ## Analysis
 

@@ -516,6 +516,7 @@ const config = withMermaid({
           { text: "Feed Validity", link: "/architecture/feed-validity" },
           { text: "Packet Lifecycle", link: "/architecture/packet-lifecycle" },
           { text: "Prod Strategy Architecture", link: "/architecture/prod-strategy-architecture" },
+          { text: "Deterministic Simulation Testing", link: "/architecture/deterministic-simulation-testing" },
           { text: "Config Schema", link: "/reference/config-schema" },
           { text: "CLI Commands", link: "/reference/cli-commands" },
           { text: "Instruments", link: "/reference/instruments" },

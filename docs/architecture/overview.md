@@ -31,6 +31,7 @@ Key invariants:
   start in `Stopped` mode unless told otherwise.
 
 Deeper: [Packet Lifecycle](packet-lifecycle.md),
+[Deterministic Simulation Testing](deterministic-simulation-testing.md),
 [Object Configuration](object-configuration.md),
 [Market Data](../concepts/market-data.md), [Signals](../concepts/signals.md),
 [Strategies](../concepts/strategies/README.md).
