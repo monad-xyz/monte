@@ -52,10 +52,24 @@ impl Run {
 
 fn main() -> Result<()> {
     let q: Request = serde_json::from_reader(std::io::stdin())?;
+    // Only a completed scanner can report a replay failure. Process
+    // failures (including panics and signals) must abort staging.
+    let result = scan(&q).unwrap_or_else(|err| {
+        json!({
+            "issues":[{"kind":"reader_error","start_ns":q.start_ns,"end_ns":q.end_ns,
+                       "error":format!("{err:#}")}],
+            "moves":[],"changes":0,"spans":[]
+        })
+    });
+    println!("{result}");
+    Ok(())
+}
+
+fn scan(q: &Request) -> Result<Value> {
     let id = InstrumentId::from(q.instrument.as_str());
-    let reader = HistoricalMarketDataReader::new(Some(q.root))?
-        .with_target_colo(Some(q.colo))
-        .with_fallback_market_data_root(q.fallback);
+    let reader = HistoricalMarketDataReader::new(Some(q.root.clone()))?
+        .with_target_colo(Some(q.colo.clone()))
+        .with_fallback_market_data_root(q.fallback.clone());
     let replay = HistoricalReplayRun::new(reader, [id.clone()], q.start_ns, q.end_ns)?
         .with_end_coverage_required();
     let mut stream = replay.load_continuous_packet_stream(CONTINUOUS_REPLAY_WINDOW_NS)?;
@@ -67,6 +81,7 @@ fn main() -> Result<()> {
     let mut count = 0u64;
     let mut changes = 0u64;
     let mut delayed = None;
+    let mut saw_book = false;
     let mut run = Run {
         start: last,
         ..Run::default()
@@ -96,7 +111,7 @@ fn main() -> Result<()> {
             issues.push(json!({"kind":"packet_gap","start_ns":last,"end_ns":t}));
         }
         last = t;
-        if count == 0 && run.top.is_none() {
+        if count == 0 && !saw_book {
             // Silence before the first packet is covered by the gap check.
             run.start = t;
         }
@@ -109,6 +124,7 @@ fn main() -> Result<()> {
             .filter(|u| u.as_trade_update().is_some())
             .count();
         let books = updates.iter().filter(|u| u.updates_book()).count();
+        saw_book |= books > 0;
         let snapshots = updates
             .iter()
             .filter(|u| u.as_book_snapshot().is_some())
@@ -118,17 +134,23 @@ fn main() -> Result<()> {
             .rev()
             .filter(|u| u.updates_book())
             .find_map(|u| u.header.venue_timestamp_ns.or(u.header.source_sequence));
-        // A reconnect can replay a backlog on a fresh receive clock.
-        if !seed
-            && let Some(venue) = updates
-                .iter()
-                .filter(|u| u.updates_book())
-                .filter_map(|u| u.header.venue_timestamp_ns)
-                .max()
+        // Check the final timestamped book update in application order.
+        // Seed history collapses to the state carried into the window.
+        if let Some(venue) = updates
+            .iter()
+            .rev()
+            .filter(|u| u.updates_book())
+            .find_map(|u| u.header.venue_timestamp_ns)
         {
-            if t.saturating_sub(venue) > q.gap_ns {
-                delayed.get_or_insert((t, venue));
-            } else if let Some((start, stamp)) = delayed.take() {
+            if t.abs_diff(venue) > q.gap_ns {
+                if seed {
+                    delayed = Some((t, venue));
+                } else {
+                    delayed.get_or_insert((t, venue));
+                }
+            } else if let Some((start, stamp)) = delayed.take()
+                && start < t
+            {
                 issues.push(json!({"kind":"stale_book_packet","start_ns":start,"end_ns":t,"venue_ns":stamp}));
             }
         }
@@ -143,7 +165,9 @@ fn main() -> Result<()> {
             .filter(|x| {
                 feed.is_valid() && x[0] < x[2] && x.iter().all(|v| v.is_finite() && *v > 0.)
             });
-        if top != run.top {
+        // The engine can infer size depletion from trades. A trade-only
+        // packet can invalidate the book, but cannot prove a quote refresh.
+        if top != run.top && (books > 0 || top.is_none()) {
             if !seed && let (Some(a), Some(b)) = (run.top, top) {
                 changes += 1;
                 if (a[0] != b[0] || a[2] != b[2])
@@ -183,11 +207,9 @@ fn main() -> Result<()> {
     if count == 0 || q.end_ns - last > q.gap_ns {
         issues.push(json!({"kind":"packet_gap","start_ns":last,"end_ns":q.end_ns}));
     }
-    println!(
-        "{}",
-        json!({"issues":issues,"moves":moves,"packets":count,"changes":changes,"spans":replay.provenance().get(&id)})
-    );
-    Ok(())
+    Ok(
+        json!({"issues":issues,"moves":moves,"packets":count,"changes":changes,"spans":replay.provenance().get(&id)}),
+    )
 }
 
 #[cfg(test)]

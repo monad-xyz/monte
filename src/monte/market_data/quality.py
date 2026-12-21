@@ -18,7 +18,7 @@ from .fallback import get_tardis_shift_ns, uncovered_intervals
 from .segment_paths import parse_avro_window
 
 SECOND = 10**9
-VERSION = 3
+VERSION = 4
 SEED_LOOKBACK_NS = 901 * SECOND
 DEFAULTS = dict(gap_ns=60 * SECOND, flat_ns=300 * SECOND, peer_moves=10, trades=3)
 
@@ -169,19 +169,12 @@ def _scan(spec, name, view, binary):
         scalar=feed.get("scalar", False),
     )
     r = subprocess.run([binary], input=json.dumps(request), capture_output=True, text=True)
-    if r.returncode:
-        return dict(
-            issues=[
-                dict(kind="reader_error", start_ns=spec["start_ns"], end_ns=spec["end_ns"], error=r.stderr.strip())
-            ],
-            moves=[],
-            spans=[],
-            changes=0,
-        )
+    r.check_returncode()
     return json.loads(r.stdout)
 
 
 def _classify(spec, results):
+    peer_only = []
     for name, result in results.items():
         policy = _policy(spec, name)
         asset = spec["feeds"][name].get("asset")
@@ -210,9 +203,17 @@ def _classify(spec, results):
             active = result["changes"] >= 20 and result["changes"] * (b - a) >= 20 * outside
             issue["normally_active"] = active
             stalled = issue["clock_changes"] <= 1
-            moving = max(peers.values(), default=0) >= policy["peer_moves"]
-            if not (issue["trades"] >= policy["trades"] or (moving and (active or stalled)) or (active and stalled)):
-                issue.update(severity="warning", decision="review")
+            if issue["trades"] >= policy["trades"] or (active and stalled):
+                continue
+            issue.update(severity="warning", decision="review")
+            if active or stalled:
+                peer_only.append((issue, policy["peer_moves"]))
+    # Discard evidence from independently failing feeds. Reconsider their
+    # replacements on the next pass, regardless of local download progress.
+    unreliable = {issue["instrument"] for issue in _failures(results)}
+    for issue, minimum in peer_only:
+        if any(n >= minimum and peer not in unreliable for peer, n in issue["peer_moves"].items()):
+            issue.update(severity="failure", decision="reject")
     for data in results.values():
         del data["moves"]
     return results
@@ -275,8 +276,7 @@ def _observe(spec, name, source, files, output, binary, hashes):
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         _mount(Path(tmp), candidate, {name: source})
         data = _scan(spec, name, Path(tmp), binary)
-    # A failed subprocess may be transient. Never turn it into a persistent
-    # reason to replace a feed.
+    # Repeat failed reads on the next inspection. Execution errors propagate.
     if not any(issue["kind"] == "reader_error" for issue in data["issues"]):
         _write(cache, dict(files=candidate, sha256=digests, key=_key(policy, digests), data=data))
     return data

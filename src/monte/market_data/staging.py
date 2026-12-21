@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
+import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -15,14 +18,14 @@ from monte.signal_sampling.cloud_prefetch import prefetch_market_data
 from . import quality
 from .backfill import BackfillRequest, build_backfill_plan, execute_backfill_plan, promote_closed_segments
 from .catalog import TARDIS_EXCHANGE_VENUES, build_catalog
+from .segment_paths import parse_avro_window
 from .sync import ObjectStore, build_upload_plan, execute_upload_plan
 
 
 def _fetch(spec, names, source, remote, catalog, rclone_bin):
     colo = spec["colo"] if source == "primary" else "trds"
-    start = spec["start_ns"]
-    if source == "primary":
-        start = max(0, start - quality.SEED_LOOKBACK_NS)
+    # Tardis also seeds from snapshots in the preceding segment.
+    start = max(0, spec["start_ns"] - quality.SEED_LOOKBACK_NS)
     prefetch_market_data(
         instruments=names,
         start=start,
@@ -105,36 +108,26 @@ def _publish(plan, catalog, store, rclone_bin):
     execute_upload_plan(plan, rclone_bin=rclone_bin, runner=publish)
 
 
-def _backfill(spec, request, work, catalog, remote, rclone_bin, binary_dir):
+def _backfill(spec, request, work, catalog, remote, rclone_bin, binary_dir, output):
     name = request["instrument"]
     recorded = work / "recorded.json"
-    recorded.write_text(json.dumps({"instruments": [_mapping(spec, name)]}))
+    mapping = _mapping(spec, name)
+    recorded.write_text(json.dumps({"instruments": [mapping]}))
     generated = work / "generated"
-    for gap in request["missing"]:
-        plan = build_backfill_plan(
-            BackfillRequest(
-                exchange="tardis",
-                write_start_ns=gap["start_ns"],
-                write_end_ns=gap["end_ns"],
-                market_data_root=generated,
-                staging_root=work / "writer",
-                repo_root=Path.cwd(),
-                binary_dir=binary_dir,
-                colo="trds",
-                skip_upload=True,
-                skip_catalog=True,
-            )
-        )
-        execute_backfill_plan(
-            replace(
-                plan,
-                writer_env=plan.writer_env
-                | {
-                    "MARKET_DATA_RECORDED_INSTRUMENTS": str(recorded),
-                    "MARKET_DATA_SEGMENT_SPOOL": "none",
-                },
-            )
-        )
+    # A retry may see fewer missing days if some manifests committed.
+    # Use the exact validated bytes for the remaining keys. Avro sync
+    # markers are random even when the underlying events are identical.
+    identity = [remote, name, mapping, spec["start_ns"], spec["end_ns"]]
+    pending = output / "pending" / hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    if pending.exists():
+        for path in pending.rglob("*.avro"):
+            start, end = parse_avro_window(path)
+            if any(g["start_ns"] <= start and end <= g["end_ns"] for g in request["missing"]):
+                target = generated / path.relative_to(pending)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.hardlink_to(path)
+    else:
+        _generate(request, work, generated, recorded, binary_dir)
 
     # A private catalog prevents an upload plan from sweeping up other jobs
     # or re-uploading the portion we just fetched from object storage.
@@ -161,10 +154,44 @@ def _backfill(spec, request, work, catalog, remote, rclone_bin, binary_dir):
             t = b
     if next(cursor, None) is not None:
         raise ValueError(f"extra Tardis segments for {name}")
+    if not pending.exists():
+        checkpoint = work / "checkpoint"
+        shutil.copytree(generated, checkpoint, copy_function=os.link)
+        pending.parent.mkdir(exist_ok=True)
+        checkpoint.rename(pending)
     _publish(upload, catalog, store, rclone_bin)
+    shutil.rmtree(pending)
     promote_closed_segments(
         staging_market_data_root=generated, target_market_data_root=Path(spec["fallback"]), exchange_subdir="tardis"
     )
+
+
+def _generate(request, work, generated, recorded, binary_dir):
+    for gap in request["missing"]:
+        plan = build_backfill_plan(
+            BackfillRequest(
+                exchange="tardis",
+                write_start_ns=gap["start_ns"],
+                write_end_ns=gap["end_ns"],
+                market_data_root=generated,
+                staging_root=work / "writer",
+                repo_root=Path.cwd(),
+                binary_dir=binary_dir,
+                colo="trds",
+                skip_upload=True,
+                skip_catalog=True,
+            )
+        )
+        execute_backfill_plan(
+            replace(
+                plan,
+                writer_env=plan.writer_env
+                | {
+                    "MARKET_DATA_RECORDED_INSTRUMENTS": str(recorded),
+                    "MARKET_DATA_SEGMENT_SPOOL": "none",
+                },
+            )
+        )
 
 
 def stage_dataset(
@@ -207,7 +234,9 @@ def stage_dataset(
             elif backfill_upload and requests.keys() - filled:
                 for name in sorted(requests.keys() - filled):
                     with tempfile.TemporaryDirectory(dir=work) as directory:
-                        _backfill(spec, requests[name], Path(directory), work / "trds", remote, rclone_bin, binary_dir)
+                        _backfill(
+                            spec, requests[name], Path(directory), work / "trds", remote, rclone_bin, binary_dir, output
+                        )
                     filled.add(name)
             else:
                 break

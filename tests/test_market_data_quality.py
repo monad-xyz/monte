@@ -213,6 +213,85 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(calls, [(target, False), (peer, False), (peer, True), (target, True)])
         self.assertEqual(report["sources"], {peer: "fallback", target: "fallback"})
 
+    def test_tardis_packet_evidence_and_seed(self):
+        name = "BINANCE.BTCUSDT"
+        primary = "binance/spot/events/BTCUSDT"
+        alternate = "tardis/binance/events/BTCUSDT"
+        self.spec.update(
+            feeds={name: dict(primary=primary, fallback=alternate)},
+            fallback=str(self.root),
+        )
+        directory = self.root / alternate
+        directory.mkdir(parents=True)
+        shutil.copy(ROOT / primary / "legacy-market.json", directory)
+        a, b = self.start, self.spec["end_ns"]
+        path = directory / "2026/11/23" / f"{a - S}_{b}.avro"
+        schema = Path("crates/market_data/schemas/tardis_market_event.avsc").read_bytes()
+        n = avro._zigzag
+
+        def row(i, *, lag=0, trade=False, invalid=False):
+            t = a + i * S
+            header = (
+                n(3 if trade else 1)
+                + n(i + 1)
+                + n(t - lag)
+                + n(t)
+                + avro._avro_string("binance")
+                + avro._avro_string("BTCUSDT")
+            )
+            if trade:
+                return header + n(2) + n(0) + n(1) + struct.pack("<dd", 101, 0.01)
+            bids = n(1) + struct.pack("<dd", 99, 2 + i) + n(0)
+            asks = n(0) if invalid else n(1) + struct.pack("<dd", 101, 1) + n(0)
+            return header + n(0) + bids + asks
+
+        def check(rows, kind, end=b):
+            with patch.object(avro, "_encode_canonical_event", lambda data: data):
+                avro._write_avro_ocf(path, {"avro.schema": schema}, rows)
+            report = self.stage()
+            self.assertEqual(report["status"], "rejected", report)
+            feed = report["feeds"][name]
+            (issue,) = [x for x in feed["issues"] if x["severity"] == "failure"]
+            self.assertEqual((issue["kind"], issue["start_ns"], issue["end_ns"]), (kind, a, end))
+            return feed
+
+        ticks = range(0, 600, 10)
+        trades = check([row(i, trade=i > 0) for i in ticks], "unchanged_bbo")
+        self.assertEqual(trades["changes"], 0)
+        self.assertEqual(trades["issues"][0]["trades"], 59)
+        check([row(i, lag=-3600 * S) for i in ticks], "stale_book_packet")
+        check([row(i, lag=lag) for i in ticks for lag in (S, 3600 * S)], "stale_book_packet")
+        recovery = [row(i) for i in ticks if i > 0]
+        check([row(-1, invalid=True), *recovery], "invalid_book", a + 10 * S)
+        check([row(-1, lag=600 * S), *recovery], "stale_book_packet", a + 10 * S)
+
+    def test_discarded_peer_cannot_force_replacement_of_quiet_feed(self):
+        a, b = self.start, self.spec["end_ns"]
+        target, peer = "BINANCE.BTCUSDT", "BYBIT.BTCUSDTP"
+        feeds = {n: dict(primary=n, fallback=f"tardis/{n}", asset="BTC") for n in (target, peer)}
+        self.spec.update(feeds=feeds, fallback=str(self.root))
+
+        def scan(spec, name, view, binary):
+            alt = (view / "primary/tardis").exists()
+            data = dict(spans=[], issues=[], moves=[], changes=0)
+            if name == target:
+                data["issues"].append(dict(kind="unchanged_bbo", start_ns=a, end_ns=b, clock_changes=0, trades=0))
+            elif not alt:
+                data["moves"] = list(range(a, b, S))
+                data["issues"].append(dict(kind="invalid_book", start_ns=a, end_ns=a + S))
+            return data
+
+        for partition in (target, peer, f"tardis/{peer}", f"tardis/{target}"):
+            day = self.root / partition / "2026/11/23"
+            day.mkdir(parents=True)
+            (day / f"{a}_{b}.avro").touch()
+            if partition.startswith("tardis/"):
+                with patch.object(q, "_scan", scan):
+                    report = self.stage()
+                self.assertTrue(report["approved"], report)
+                self.assertEqual(report["sources"], {peer: "fallback", target: "primary"})
+                self.assertEqual(report["feeds"][target]["issues"][0]["severity"], "warning")
+
     def test_tardis_repair(self):
         name = "BINANCE.BTCUSDT"
         primary = "binance/spot/events/BTCUSDT"

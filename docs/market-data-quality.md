@@ -71,7 +71,8 @@ same-colo (zero shift), cover the entire interval without segment gaps and
 pass the same replay checks. A file covering just the outage is insufficient.
 Other healthy feeds stay on their primaries.
 
-Each candidate replays in isolation. After a switch the check reevaluates
+Each candidate replays in isolation. A feed that fails on its own evidence
+cannot corroborate a freeze elsewhere. After a switch the check reevaluates
 cross-venue evidence, so a restored leader can reveal a freeze on another
 feed. Each feed can switch at most once. A freeze seen in both archives may
 indicate a venue halt or a common upstream fault and remains unresolved.
@@ -136,7 +137,9 @@ PYTHONPATH=src python3 -m monte.market_data.staging dataset.json stage \
 
 1. Fetch primary partitions using Monte's archive prefetcher, then audit.
 2. For failed feeds only, fetch the full requested interval from `trds` and
-   check what remains uncovered. Healthy feeds require no Tardis downloads.
+   check what remains uncovered. Both fetches include 901 seconds before
+   initialization for replay seeds. Only gaps inside the requested window
+   trigger backfill. Healthy feeds require no Tardis downloads.
 3. By default the remote is read-only. With `backfill_upload=True` or
    `--backfill-upload`, run the existing [Tardis backfill](venues/market-data/tardis.md#populate-trds)
    for missing ranges only. This requires Tardis access and archive write
@@ -149,8 +152,11 @@ PYTHONPATH=src python3 -m monte.market_data.staging dataset.json stage \
    A manifest change detected before publication aborts the run. The check
    and remote write are not atomic.
 5. Audit complete replacements and repeat for any newly implicated peers.
-   Network, credential and writer errors propagate to the caller. Retry with
-   the same output directory. Only consume a successful, verified approval.
+   Network, credential, writer and scanner process errors stop staging.
+   Retry with the same spec and output directory. Keep `stage/pending`
+   intact after an interrupted upload. It uses hard links to preserve the
+   original Avro bytes for immutable retries until publication succeeds.
+   Only consume a successful, verified approval.
 
 ### Audit states
 
@@ -210,15 +216,20 @@ observation or policy semantics.
 ## Evidence and limits
 
 - Default `gap_ns` is 60 seconds. Longer silences including edges, no packets,
-  book venue times lagging receipt by more than this limit, time reversal,
-  replay errors and invalid packet-final books fail. The book
-  must be seeded, two-sided, positive, finite and uncrossed. Scalar-only mode
-  checks arrival of finite scalar values on the feed, without key-level checks.
+  time reversal, replay errors and invalid packet-final books fail. The
+  last timestamped book update in packet order must be within this limit
+  of receipt in either direction. For a seed carried into the interval,
+  check its validity and clock against initialization until recovery.
+  The book must be seeded, two-sided, positive, finite and uncrossed.
+  Scalar-only mode checks arrival of finite scalar values on the feed,
+  without key-level checks.
 - Default `flat_ns` is 300 seconds. Track both prices and both sizes after
   applying the packet to the standard engine. Repeated snapshots or reconnects
   do not reset a run unless the top changes. This allows quiet periods and
   coarse ticks while catching multi-minute outages. A changing size at a flat
-  midpoint counts as progress. Deeper levels alone do not.
+  midpoint counts as progress. Deeper levels alone do not. Trade-only
+  packets can invalidate the book, but inferred depletion from those trades
+  does not reset the freeze timer or count as peer movement.
 - An unchanged run fails with at least `trades` (3) prints, or two of three
   indications of activity or staleness. These are at least `peer_moves` (10)
   price changes at least a second apart on one peer, at most one distinct

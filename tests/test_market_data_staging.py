@@ -14,6 +14,9 @@ from monte.market_data.sync import ObjectStore
 from tests.fixtures.market_data.external import generate_synthetic as avro
 
 
+REAL_SCAN = quality._scan
+
+
 class DatasetStagingTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -75,7 +78,13 @@ class DatasetStagingTests(unittest.TestCase):
             if not src.exists():
                 raise subprocess.CalledProcessError(4, args)
             return subprocess.CompletedProcess(args, 0, src.read_text())
-        if cmd == "copy":
+        if cmd == "copy" and "--files-from-raw" in args:
+            paths = Path(args[args.index("--files-from-raw") + 1]).read_text().splitlines()
+            for path in paths:
+                dst = Path(args[-1]) / path
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(Path(args[-2]) / path, dst)
+        elif cmd == "copy":
             self.assertIn("--include", args)
         else:
             self.assertEqual(cmd, "copyto")
@@ -179,3 +188,41 @@ class DatasetStagingTests(unittest.TestCase):
         self.spec["feeds"][self.name]["thresholds"] = dict(flat_ns=10 * quality.SECOND)
         quality.stage(self.spec, self.out)
         self.assertEqual(self.scans, [(self.name, False)])
+
+    def test_fallback_fetch_includes_previous_snapshot_segment(self):
+        root = Path(self.remote) / self.trds.data_prefix
+        seed = self.segment(root, self.name, "fallback", self.a - 900 * quality.SECOND, self.a)
+        self.segment(root, self.name, "fallback", self.a, self.b)
+        self.index(self.trds)
+        self.assertTrue(self.stage()["approved"])
+        local = Path(self.spec["fallback"]) / seed.relative_to(root)
+        self.assertEqual(local.read_bytes(), seed.read_bytes())
+        self.assertFalse(self.backfills)
+
+    def test_scanner_crash_aborts_before_archive_writes(self):
+        killed = subprocess.CompletedProcess(["scanner"], -9, "", "")
+        with patch.object(quality, "_scan", REAL_SCAN), patch.object(subprocess, "run", return_value=killed):
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                self.stage()
+        self.assertEqual(caught.exception.returncode, -9)
+        self.assertFalse(self.backfills)
+        self.assertFalse(any("trds/" in str(call) for call in self.calls))
+        self.assertFalse((self.out / "approved.json").exists())
+
+    def test_resume_after_manifest_failure_reuses_immutable_segment(self):
+        def fail_manifest(args):
+            if args[1] == "copyto" and args[3].endswith("manifest.json"):
+                raise subprocess.CalledProcessError(5, args)
+            return self.rclone(args)
+
+        with patch.object(staging, "run_checked", fail_manifest), self.assertRaises(subprocess.CalledProcessError):
+            self.stage()
+        (upload,) = [args for args in self.calls if "--immutable" in args]
+        original = Path(upload[3]).read_bytes()
+        (saved,) = (self.out / "pending").rglob("*.avro")
+        self.assertEqual(saved.read_bytes(), original)
+        self.assertFalse((self.out / "approved.json").exists())
+        self.assertTrue(self.stage()["approved"])
+        self.assertEqual(self.backfills, [(self.a, self.b)])
+        self.assertEqual(Path(upload[3]).read_bytes(), original)
+        self.assertFalse(saved.exists())
