@@ -20,13 +20,14 @@ Each path under a feed names a partition relative to its archive root, down to
 but excluding `YYYY/MM/DD`. For archives split into snapshot and incremental
 partitions, give `primary` a list of both paths. Use default replay channels. Give comparable feeds
 on different venues the same optional `asset` label. This minimal
-`dataset.json` runs on the checked-in synthetic archive.
+`dataset.json` runs on the checked-in synthetic archive. It starts at the
+first book snapshot after the macro recording begins.
 
 ```json
 {
   "primary": "tests/fixtures/market_data",
   "colo": "tok",
-  "start_ns": 1795467540000000000,
+  "start_ns": 1795467552000000000,
   "end_ns": 1795467630000000000,
   "feeds": {
     "EXT_SYNTH.MONUSDC": {"primary": "external/ext_synth/monusdc/default", "asset": "MON"},
@@ -63,13 +64,16 @@ and a feed entry such as
 ### One source per feed
 
 Each instrument uses one archive for the full requested interval. The check
-starts with the primary and keeps it on warnings. For feeds with a configured
-alternate, it also checks for missing segments using the catalog's normal
-rotation tolerance. If the primary fails, the check tries that feed's local
-Tardis archive from initialization through the end. The alternate must be
-same-colo (zero shift), cover the entire interval without segment gaps and
-pass the same replay checks. A file covering just the outage is insufficient.
-Other healthy feeds stay on their primaries.
+starts with the primary and keeps it on warnings. Every primary is checked
+for missing segments, even when packet silence stays below `gap_ns`.
+The catalog tolerates up to five seconds between segments and less than
+one second at either edge of the requested interval. If a primary fails
+without a configured alternate, the dataset is rejected. Otherwise the
+check tries that feed's local Tardis archive from initialization through
+the end. The alternate must be same-colo (zero shift), cover the entire
+interval without segment gaps and pass the same replay checks. A file
+covering just the outage is insufficient. Other healthy feeds stay on
+their primaries.
 
 Each candidate replays in isolation. A feed that fails on its own evidence
 cannot corroborate a freeze elsewhere. After a switch the check reevaluates
@@ -84,7 +88,7 @@ partitions under one root. Tardis partitions use Monte's direct
 The verified environment explicitly clears `MARKET_DATA_FALLBACK_ROOT`.
 Keep that setting for both consumers. Their replay provenance labels the
 single input root as primary even for a Tardis feed, so use the quality
-report for the original archive identity. Version 5 requires restaging older
+report for the original archive identity. Version 6 requires restaging older
 approvals. Rebuild the Rust scanner when updating Python. An absent or
 mismatched detector version stops staging before observations are cached.
 
@@ -225,8 +229,8 @@ observation or policy semantics.
   time reversal, replay errors and invalid packet-final books fail. The
   last timestamped book update in packet order must be within this limit
   of receipt in either direction. A stale snapshot or quote change remains
-  flagged on each side until a new snapshot or a book update changing that
-  side replaces it. A deeper update alone cannot clear it. For a seed
+  flagged on each side until a new snapshot or a book update confirms
+  or replaces that quote. A deeper update alone cannot clear it. For a seed
   carried into the interval, check its validity and clock against
   initialization until recovery.
   The book must be seeded, two-sided, positive, finite and uncrossed.
@@ -239,7 +243,9 @@ observation or policy semantics.
   midpoint counts as progress. Deeper levels alone do not. Trade-only
   packets can invalidate the book. Track changes from snapshots and book
   updates separately for each side so that inferred trade depletion cannot
-  count as progress on the next unrelated update.
+  count as progress on the next unrelated update. An explicit update at
+  the best price counts when it confirms a change from the last reported
+  quote, even if the engine already inferred the new quantity from trades.
 - An unchanged run fails with at least `trades` (3) prints, or two of three
   indications of activity or staleness. These are at least `peer_moves` (10)
   price changes at least a second apart on one peer, at most one distinct

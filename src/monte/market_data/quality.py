@@ -18,7 +18,7 @@ from .fallback import get_tardis_shift_ns, uncovered_intervals
 from .segment_paths import parse_avro_window
 
 SECOND = 10**9
-VERSION = 5
+VERSION = 6
 SEED_LOOKBACK_NS = 901 * SECOND
 DEFAULTS = dict(gap_ns=60 * SECOND, flat_ns=300 * SECOND, peer_moves=10, trades=3)
 
@@ -296,7 +296,7 @@ def _select(spec, files, output, binary, hashes, fetched=None):
         for name in pending:
             source = sources[name]
             data = _observe(spec, name, source, files, output, binary, hashes)
-            if source == "primary" and spec["feeds"][name].get("fallback"):
+            if source == "primary":
                 for a, b in _coverage(spec, files, name, source):
                     data["issues"].append(dict(kind="segment_gap", start_ns=a, end_ns=b))
             if source == "fallback":

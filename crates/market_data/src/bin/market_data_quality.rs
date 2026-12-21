@@ -1,8 +1,9 @@
 //! Streaming observation helper for monte.market_data.quality. One feed per
 //! invocation so a broken archive cannot suppress diagnostics for other feeds.
 use anyhow::Result;
-use monte_core::InstrumentId;
+use monte_core::{InstrumentId, Side};
 use monte_engine::MarketDataEngine;
+use monte_feed::MarketDataUpdate;
 use monte_market_data::replay::{
     CONTINUOUS_REPLAY_WINDOW_NS, HistoricalMarketDataReader, HistoricalReplayRun,
 };
@@ -62,9 +63,33 @@ fn main() -> Result<()> {
         })
     });
     // Keep in sync with monte.market_data.quality.VERSION.
-    result["version"] = json!(5);
+    result["version"] = json!(6);
     println!("{result}");
     Ok(())
+}
+
+// An explicit level update can confirm a trade's inferred size without
+// changing the engine book. A deletion can also confirm loss of the old best.
+fn confirmed_sides(
+    update: &MarketDataUpdate,
+    actual: [Option<[f64; 2]>; 2],
+    quoted: [Option<[f64; 2]>; 2],
+) -> [bool; 2] {
+    if update.as_book_snapshot().is_some() {
+        return [true; 2];
+    }
+    let mut confirmed = [false; 2];
+    let levels = update
+        .as_multi_level_book_update()
+        .into_iter()
+        .flat_map(|batch| &batch.updates);
+    for level in update.as_book_update().into_iter().chain(levels) {
+        let side = usize::from(level.side == Side::Sell);
+        confirmed[side] |= actual[side].is_some_and(|[price, _]| price == level.price)
+            || (level.qty_after == 0.0
+                && quoted[side].is_some_and(|[price, _]| price == level.price));
+    }
+    confirmed
 }
 
 fn scan(q: &Request) -> Result<Value> {
@@ -146,7 +171,7 @@ fn scan(q: &Request) -> Result<Value> {
         let mut last_stamp = None;
         for update in packet.into_updates() {
             let book = update.updates_book();
-            let snapshot = update.as_book_snapshot().is_some();
+            let confirmed = confirmed_sides(&update, actual, quoted);
             let stamp = update.header.venue_timestamp_ns;
             engine.on_update_into(update, &mut cycles);
             cycles.clear();
@@ -156,7 +181,7 @@ fn scan(q: &Request) -> Result<Value> {
             if book {
                 last_stamp = stamp.or(last_stamp);
                 for side in 0..2 {
-                    if snapshot || next[side] != actual[side] {
+                    if confirmed[side] || next[side] != actual[side] {
                         quoted[side] = next[side];
                         stale_quote[side] = stamp.filter(|v| t.abs_diff(*v) > q.gap_ns);
                     }
@@ -240,6 +265,26 @@ fn scan(q: &Request) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_levels_confirm_only_the_affected_quote() {
+        use monte_feed::{BookUpdate, MultiLevelBookUpdate};
+        let actual = [Some([99., 1.]), Some([101., 0.9])];
+        let quoted = [Some([99., 1.]), Some([101., 1.])];
+        let ask = BookUpdate::new(1, Side::Sell, 101., 1., 0.9);
+        let deep = BookUpdate::new(1, Side::Buy, 98., 0., 1.);
+        let single = MarketDataUpdate::book_update("TEST.X", ask.clone());
+        assert_eq!(confirmed_sides(&single, actual, quoted), [false, true]);
+        let batch = MarketDataUpdate::multi_level_book_update(
+            "TEST.X",
+            MultiLevelBookUpdate::new(1, vec![deep, ask]),
+        );
+        assert_eq!(confirmed_sides(&batch, actual, quoted), [false, true]);
+        let removed =
+            MarketDataUpdate::book_update("TEST.X", BookUpdate::new(1, Side::Sell, 101., 1., 0.));
+        let depleted = [actual[0], Some([102., 2.])];
+        assert_eq!(confirmed_sides(&removed, depleted, quoted), [false, true]);
+    }
 
     #[test]
     fn exact_threshold_and_invalid_intervals() {

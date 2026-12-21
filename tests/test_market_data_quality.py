@@ -38,10 +38,10 @@ class QualityTests(unittest.TestCase):
             feeds={NAME: dict(primary="external/ext_synth/monusdc/default", asset="MON")},
         )
 
-    def write(self, *, quantities=False, trades=False, invalid=False, gap=False):
-        for offset in (0, 300):
+    def write(self, *, quantities=False, trades=False, invalid=False, gap=False, second_start=300):
+        for offset, end in ((0, 300), (second_start, 600)):
             rows = []
-            for i in range(offset, offset + 300, 10):
+            for i in range(offset, end, 10):
                 if gap and 100 <= i < 200:
                     continue
                 updates = [
@@ -51,7 +51,9 @@ class QualityTests(unittest.TestCase):
                     updates.append(avro._trade_update("buy", 101, 0.01))
                 rows.append(avro._canonical_row(self.start + i * S, "EXT_SYNTH", NAME, "default", i, updates))
             start = self.start + offset * S
-            path = self.root / self.spec["feeds"][NAME]["primary"] / "2026/11/23" / f"{start}_{start + 300 * S}.avro"
+            path = (
+                self.root / self.spec["feeds"][NAME]["primary"] / "2026/11/23" / f"{start}_{self.start + end * S}.avro"
+            )
             avro._write_avro_ocf(
                 path, {"market_definition": json.dumps(dict(instrument=NAME, channel="default")).encode()}, rows
             )
@@ -71,6 +73,17 @@ class QualityTests(unittest.TestCase):
         result = self.stage()
         self.assertEqual(result["feeds"][NAME]["issues"], [])
         self.assertEqual(result["feeds"][NAME]["changes"], 59)
+
+    def test_segment_gap_without_fallback_below_packet_threshold(self):
+        self.write(quantities=True, second_start=330)
+        report = self.stage()
+        self.assertEqual(report["status"], "rejected")
+        self.assertEqual(report["requests"], [])
+        self.assertEqual(report["feeds"][NAME]["packets"], 57)
+        (issue,) = report["feeds"][NAME]["issues"]
+        self.assertEqual(issue["kind"], "segment_gap")
+        self.assertEqual((issue["start_ns"], issue["end_ns"]), (self.start + 300 * S, self.start + 330 * S))
+        self.assertFalse((self.out / "approved.json").exists())
 
     def test_strict_cli_checks_every_feed_and_no_approval(self):
         self.write(quantities=True)
@@ -130,16 +143,38 @@ class QualityTests(unittest.TestCase):
         self.assertTrue(self.stage()["approved"])
 
     def test_sampling_identical_with_macro_across_rotation(self):
+        from monte.signal_sampling import BookSampler, SignalSampling, SignalSamplingSpec
         from tests import test_external_scalar_signal_sampling as sampling
 
         self.spec.update(primary=str(ROOT), end_ns=avro.END_NS)
         self.spec["feeds"]["EXT_SYNTH.MACRO"] = dict(primary="external/ext_synth/macro/default", scalar=True)
+        # The scalar archive starts 4.55 seconds into the book recording.
+        early = self.stage()
+        self.assertEqual(early["status"], "rejected")
+        self.assertEqual(early["feeds"]["EXT_SYNTH.MACRO"]["issues"][0]["kind"], "segment_gap")
+        # Initialize at the first book snapshot after both feeds are available.
+        self.spec["start_ns"] = self.start + 12 * S
         report = self.stage()
         self.assertTrue(report["approved"], report)
         env = q.verify(self.spec, self.out, rehash=True)
-        raw = sampling._sample(self.root / "raw.csv")
-        with patch.object(sampling, "MARKET_DATA_ROOT", Path(env["MARKET_DATA_ROOT"])):
-            self.assertEqual(raw, sampling._sample(self.root / "validated.csv"))
+        fields, *_ = sampling._build_signals()
+        outputs = []
+        for label, root in (("raw", str(ROOT.resolve())), ("validated", env["MARKET_DATA_ROOT"])):
+            path = self.root / f"{label}.csv"
+            spec = SignalSamplingSpec(
+                signals=fields,
+                output_signals=fields,
+                samplers=[BookSampler(instrument=NAME, intra_packet=False)],
+                init_ts=self.spec["start_ns"],
+                start_ts=self.spec["start_ns"] + 10 * S,
+                end_ts=self.spec["end_ns"],
+                output_path=str(path),
+                output_format="csv",
+            )
+            SignalSampling.run(spec, env=env | {"MARKET_DATA_ROOT": root})
+            outputs.append(path.read_bytes())
+        self.assertGreater(len(outputs[0].splitlines()), 1)
+        self.assertEqual(*outputs)
 
     def test_fresh_packets_frozen_book(self):
         self.write(trades=True)
@@ -243,10 +278,10 @@ class QualityTests(unittest.TestCase):
         schema = Path("crates/market_data/schemas/tardis_market_event.avsc").read_bytes()
         n = avro._zigzag
 
-        def row(i, *, lag=0, trade=False, invalid=False, depth=False):
+        def row(i, *, lag=0, trade=False, invalid=False, depth=False, ask_size=None):
             t = a + i * S
             header = (
-                n(3 if trade else 2 if depth else 1)
+                n(3 if trade else 2 if depth or ask_size is not None else 1)
                 + n(i + 1)
                 + n(t - lag)
                 + n(t)
@@ -255,6 +290,8 @@ class QualityTests(unittest.TestCase):
             )
             if trade:
                 return header + n(2) + n(0) + n(1) + struct.pack("<dd", 101, 0.01)
+            if ask_size is not None:
+                return header + n(1) + n(1) + n(2) + struct.pack("<dd", 101, ask_size) + n(0)
             if depth:
                 return header + n(1) + n(1) + n(1) + struct.pack("<dd", 98, 10 + i) + n(0)
             bids = n(1) + struct.pack("<dd", 99, 2 + i) + n(0)
@@ -279,6 +316,22 @@ class QualityTests(unittest.TestCase):
         deep = check(interleaved, "unchanged_bbo")
         self.assertEqual(deep["changes"], 0)
         self.assertEqual(deep["issues"][0]["trades"], 30)
+        # Confirm exactly the size already inferred by the engine after each buy.
+        confirmed = [row(0)]
+        remaining = 1.0
+        for i in range(10, 600, 10):
+            if i % 20:
+                remaining -= 0.01
+                confirmed.append(row(i, trade=True))
+            else:
+                confirmed.append(row(i, ask_size=remaining))
+        with patch.object(avro, "_encode_canonical_event", lambda data: data):
+            avro._write_avro_ocf(path, {"avro.schema": schema}, confirmed)
+        report = self.stage()
+        self.assertTrue(report["approved"], report)
+        self.assertEqual(report["feeds"][name]["changes"], 29)
+        self.assertEqual(report["feeds"][name]["issues"], [])
+
         stale = [r for i in ticks for r in (row(i, lag=3600 * S), row(i, depth=True))]
         check(stale, "stale_book_packet")
         # An unrelated update in a later packet also cannot refresh the seed.
