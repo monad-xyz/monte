@@ -292,15 +292,15 @@ impl Quoter {
             order.status == ActorOrderStatus::PendingSubmit && !ctx.can_cancel_pending_submit
         };
         if self.price_change_mode == QuoterPriceChangeMode::CancelAndSubmit {
-            // After a refused cancel, keep the replacement even if the old
-            // order sorts first. Otherwise we could submit the same quote twice.
+            // After a refused cancel, either order can match the desired quote
+            // if fair value moved again. Only wait on a stale submit if neither does.
             resting = side_orders(ctx, side)
-                .filter(|order| active_replacement_status(order.status))
                 .find(|order| {
-                    must_wait_for_ack(order)
-                        || (same_grid_value(order.price, desired_price)
-                            && order.remaining_quantity <= desired_quantity)
+                    active_replacement_status(order.status)
+                        && same_grid_value(order.price, desired_price)
+                        && order.remaining_quantity <= desired_quantity
                 })
+                .or_else(|| side_orders(ctx, side).find(|order| must_wait_for_ack(order)))
                 .unwrap_or(resting);
             let others = side_orders(ctx, side)
                 .filter(|order| order.internal_order_id != resting.internal_order_id);

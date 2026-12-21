@@ -1523,6 +1523,34 @@ mod tests {
     }
 
     #[test]
+    fn cancel_and_submit_keeps_the_original_quote_when_fair_value_reverses() {
+        let quoter = sample_quoter();
+        // The original cancel was refused and the desired bid is back at 99.98.
+        let original = resting_order(Side::Buy, 99.98, 1000.0);
+        let mut replacement = resting_order(Side::Buy, 99.97, 1000.0);
+        for status in [ActorOrderStatus::PendingSubmit, ActorOrderStatus::Resting] {
+            replacement.status = status;
+            for orders in [
+                vec![original.clone(), replacement.clone()],
+                vec![replacement.clone(), original.clone()],
+            ] {
+                let mut context = ctx(0.0, StrategyMode::Normal, true, orders);
+                context.can_cancel_pending_submit = false;
+                let intents = quoter.on_signal_update(&context);
+                let expected = if status == ActorOrderStatus::PendingSubmit {
+                    vec![]
+                } else {
+                    vec![cancel_order(&replacement)]
+                };
+                assert_eq!(
+                    intents_on_side(&intents, Side::Buy, &context.resting_orders),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
     fn quoter_all_modes_skip_noop_same_quote_reprice_on_rounding_boundary() {
         let modes = [
             QuoterPriceChangeMode::Modify,
