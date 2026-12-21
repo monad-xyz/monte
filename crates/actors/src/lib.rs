@@ -1482,17 +1482,9 @@ mod tests {
         }
     }
 
-    /// A refused cancel can leave a `cancel_and_submit` Quoter's old bid
-    /// resting beside its replacement. The refusal evaluates the side again,
-    /// which keeps one bid and cancels the other, in either order.
     #[test]
-    fn cancel_and_submit_cancels_a_bid_whose_cancel_was_refused() {
-        let quoter = Quoter::with_price_change_mode(
-            sample_actor_params("Quoter:q1"),
-            0.5,
-            QuoterPriceChangeMode::CancelAndSubmit,
-        );
-        let new = resting_order(Side::Buy, 99.98, 1000.0);
+    fn cancel_and_submit_retries_only_the_refused_cancel() {
+        let quoter = sample_quoter();
         let old = resting_order(Side::Buy, 99.5, 1000.0);
         let refused = ActorOrderEvent {
             timestamp: 2,
@@ -1508,31 +1500,26 @@ mod tests {
             },
         };
 
-        // Kept, the new bid is already at the desired price: only the old
-        // one goes.
-        let orders = vec![new.clone(), old.clone()];
-        let context = ctx(0.0, StrategyMode::Normal, true, orders.clone());
-        assert_eq!(
-            intents_on_side(&quoter.on_order_event(&context, &refused), Side::Buy, &orders),
-            vec![cancel_order(&old)]
-        );
-
-        // Kept, the old bid is repriced as usual: the side is cancelled and
-        // a new bid submitted, so one bid is left either way.
-        let orders = vec![old.clone(), new.clone()];
-        let context = ctx(0.0, StrategyMode::Normal, true, orders.clone());
-        assert_eq!(
-            intents_on_side(&quoter.on_order_event(&context, &refused), Side::Buy, &orders),
-            vec![
-                cancel_order(&new),
-                OrderIntent::Cancel {
-                    actor_id: ActorId::from("Quoter:q1"),
-                    instrument: InstrumentId::from("KURU1.MONUSDC"),
-                    side: Side::Buy,
-                },
-                submit_limit(Side::Buy, 99.98),
-            ]
-        );
+        // The refusal can arrive before or after the replacement's ack.
+        for (status, price, can_cancel_pending_submit) in [
+            (ActorOrderStatus::Resting, 99.98, true),
+            (ActorOrderStatus::PendingSubmit, 99.98, true),
+            (ActorOrderStatus::PendingSubmit, 99.98, false),
+            // Even if fair value moved again, wait for a submit we cannot cancel.
+            (ActorOrderStatus::PendingSubmit, 99.97, false),
+        ] {
+            let mut new = resting_order(Side::Buy, price, 1000.0);
+            new.status = status;
+            for orders in [vec![old.clone(), new.clone()], vec![new, old.clone()]] {
+                let mut context = ctx(0.0, StrategyMode::Normal, true, orders);
+                context.can_cancel_pending_submit = can_cancel_pending_submit;
+                let intents = quoter.on_order_event(&context, &refused);
+                assert_eq!(
+                    intents_on_side(&intents, Side::Buy, &context.resting_orders),
+                    vec![cancel_order(&old)]
+                );
+            }
+        }
     }
 
     #[test]

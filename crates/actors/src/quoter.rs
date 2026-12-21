@@ -284,18 +284,29 @@ impl Quoter {
             }
         }
 
-        let resting = preferred_resting_order(&ctx.resting_orders, side);
-        let Some(resting) = resting else {
+        let Some(mut resting) = preferred_resting_order(&ctx.resting_orders, side) else {
             self.submit_limit_side(ctx, side, desired_price, desired_quantity, intents);
             return;
         };
+        let must_wait_for_ack = |order: &RestingOrder| {
+            order.status == ActorOrderStatus::PendingSubmit && !ctx.can_cancel_pending_submit
+        };
         if self.price_change_mode == QuoterPriceChangeMode::CancelAndSubmit {
-            // One order per side: keep this one and cancel any other.
+            // After a refused cancel, keep the replacement even if the old
+            // order sorts first. Otherwise we could submit the same quote twice.
+            resting = side_orders(ctx, side)
+                .filter(|order| active_replacement_status(order.status))
+                .find(|order| {
+                    must_wait_for_ack(order)
+                        || (same_grid_value(order.price, desired_price)
+                            && order.remaining_quantity <= desired_quantity)
+                })
+                .unwrap_or(resting);
             let others = side_orders(ctx, side)
                 .filter(|order| order.internal_order_id != resting.internal_order_id);
             self.cancel_orders(ctx, others, intents);
         }
-        if resting.status == ActorOrderStatus::PendingSubmit && !ctx.can_cancel_pending_submit {
+        if must_wait_for_ack(resting) {
             return;
         }
 
