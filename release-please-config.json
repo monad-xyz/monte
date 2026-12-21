@@ -56,6 +56,7 @@
       "release-type": "python",
       "package-name": "monte",
       "include-component-in-tag": false,
+      "initial-version": "0.1.0",
       "draft": true,
       "force-tag-creation": true,
       "skip-changelog": true,
