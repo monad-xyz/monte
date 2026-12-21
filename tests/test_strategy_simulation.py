@@ -2407,6 +2407,18 @@ class StrategySimulationTests(unittest.TestCase):
             for name in ("actions.csv", "responses.csv", "fills.csv", "states.csv"):
                 self.assert_matches_fixture(tmp, fixture, name)
 
+    def test_edgex_btcusdcp_simulation_matches_fixtures(self) -> None:
+        """The book moves through two asks, then three bids. All five fills are passive."""
+        stats, responses = self.run_level_venue_quoter(
+            "edgex_btcusdcp", "EDGEX.BTCUSDCP", window="2026-12-21"
+        )
+        self.assertEqual(stats["num_fills"], 5)
+        self.assertEqual(stats["num_submit_rejects"], 6)
+        self.assertAlmostEqual(stats["pass_volume"], 0.005)
+        self.assertEqual(stats["ending_position"], 0.001)
+        for fill in (row for row in responses if row["response_type"] == "fill"):
+            self.assertAlmostEqual(float(fill["fee_quote"]), float(fill["price"]) * 0.001 * 4e-4)
+
     def test_extended_btcusdcp_simulation_matches_fixtures(self) -> None:
         """EXTENDED.BTCUSDCP, a level venue merging 100 ms full-depth deltas
         with 10 ms BBO snapshots and a 5 ms book lead. A post-only modify

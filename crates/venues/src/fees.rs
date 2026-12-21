@@ -60,6 +60,8 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // (RWA perps are 1.5 bps, specify in simulation spec); spot taker is 5.5 bps.
         extended::VENUE if perp => bps(0.0, 3.5),
         extended::VENUE => bps(0.0, 5.5),
+        // EdgeX V2 getMetaData defaultMakerFeeRate/defaultTakerFeeRate, 2026-12-21.
+        crate::edgex::VENUE => bps(4.0, 4.5),
         // Gate's VIP 0 spot and USDT perpetual rates (gate.com/fee), 2026-12.
         gate::VENUE if perp => bps(2.0, 5.0),
         gate::VENUE => bps(10.0, 10.0),

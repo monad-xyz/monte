@@ -17,13 +17,11 @@ pub(crate) mod continuation;
 mod databento;
 mod extended;
 pub mod fallback;
-mod gate;
 pub(crate) mod generic;
 pub(crate) mod hellotrade;
 pub(crate) mod hyperliquid;
 mod kalshi;
 mod kraken;
-mod kucoin;
 mod kuru;
 pub(crate) mod level_archive;
 mod level_avro_fast;
@@ -36,6 +34,7 @@ mod polymarket;
 mod profile;
 mod pyth;
 mod qfex;
+mod sequenced;
 mod receive_time;
 pub(crate) mod recorded_markets;
 pub(crate) mod segments;
@@ -85,13 +84,11 @@ use coinbase::CoinbaseHistoricalSource;
 use continuation::ReplayContinuation;
 use databento::DatabentoHistoricalSource;
 use extended::ExtendedHistoricalSource;
-use gate::GateHistoricalSource;
 use generic::GenericHistoricalSource;
 use hellotrade::HelloTradeHistoricalSource;
 use hyperliquid::HyperliquidHistoricalSource;
 use kalshi::KalshiHistoricalSource;
 use kraken::KrakenHistoricalSource;
-use kucoin::KucoinHistoricalSource;
 use kuru::KuruHistoricalSource;
 use lighter::LighterHistoricalSource;
 use num_bigint::BigInt;
@@ -101,6 +98,7 @@ use pendle_lob::PendleLobHistoricalSource;
 use polymarket::PolymarketHistoricalSource;
 use pyth::PythHistoricalSource;
 use qfex::QfexHistoricalSource;
+use sequenced::SequencedSource;
 use receive_time::ReceiveClock;
 use tardis::TardisHistoricalSource;
 use travix::TravixHistoricalSource;
@@ -814,6 +812,9 @@ impl HistoricalMarketDataReader {
         } else {
             match exchange {
                 "KURU1" => load!(KuruHistoricalSource),
+                "EDGEX" => load!(SequencedSource::perps("edgex", exchange)),
+                "GATE" => load!(SequencedSource::both("gate", exchange)),
+                "KUCOIN" => load!(SequencedSource::both("kucoin", exchange)),
             "EXTENDED" => load!(ExtendedHistoricalSource),
             "ATLAS" => load!(AtlasHistoricalSource),
             "LIGHTER" => load!(LighterHistoricalSource),
@@ -922,27 +923,7 @@ impl HistoricalMarketDataReader {
                 #[cfg(feature = "profiling")]
                 profile.as_deref_mut(),
             ),
-            "GATE" => GateHistoricalSource.load_packets(
-                &self.market_data_root,
-                instrument,
-                start_ns,
-                end_ns,
-                require_end_coverage,
-                continuation.as_deref_mut(),
-                #[cfg(feature = "profiling")]
-                profile.as_deref_mut(),
-            ),
             "KRAKEN" => KrakenHistoricalSource.load_packets(
-                &self.market_data_root,
-                instrument,
-                start_ns,
-                end_ns,
-                require_end_coverage,
-                continuation.as_deref_mut(),
-                #[cfg(feature = "profiling")]
-                profile.as_deref_mut(),
-            ),
-            "KUCOIN" => KucoinHistoricalSource.load_packets(
                 &self.market_data_root,
                 instrument,
                 start_ns,

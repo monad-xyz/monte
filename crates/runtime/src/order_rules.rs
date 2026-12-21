@@ -300,6 +300,18 @@ pub fn extended_order_rules(
     })
 }
 
+pub fn edgex_order_rules(
+    market: &monte_venues::edgex::MarketDefinition,
+) -> Result<OrderSizeRules, String> {
+    let step: f64 = market.size_step.parse().map_err(|_| "invalid EdgeX size step")?;
+    let minimum = market.min_order_size.parse().map_err(|_| "invalid EdgeX minimum")?;
+    Ok(OrderSizeRules {
+        size_units: Some(units_per_step(step).unwrap_or(1.0 / step)),
+        min_quantity: minimum,
+        min_notional: 0.0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

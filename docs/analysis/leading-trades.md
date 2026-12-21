@@ -405,3 +405,18 @@ to opposite-side reductions of the same quantity at the same price within 5 ms
 of venue time. The trade preceded the reduction in 313 cases and followed in
 190. Of all pairs, 461 shared a receive millisecond. Leave speculative cleaning
 disabled because book-first deliveries would count the reduction twice.
+
+## EdgeX
+
+On 2026-12-21 a five-minute BTCUSDC capture contained 482 new prints.
+For 160, exactly one opposite-side reduction at that price matched the
+size within 200 ms either way. The trade arrived first in 140 cases
+(by up to 114 ms) and in the same millisecond in 20. Enable trade
+cleaning. Depth lacks venue timestamps, so this matching uses receive
+times and excludes ambiguous changes.
+
+The Rust recorder confirmed this with nanosecond receive times. Of
+521 trades in 309 seconds, 177 had a unique size match by the same rule.
+In 144 cases the print led by up to 185.351 ms. The other 33 shared
+a socket read with the reduction. All 521 ticket IDs were distinct and
+each trade's price times base size matched its reported value.

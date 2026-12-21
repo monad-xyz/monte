@@ -19,6 +19,7 @@ pub fn cancel_identifier_for_exchange(exchange: &SourceExchange) -> CancelOrderI
         SourceExchange::Bybit => "BYBIT",
         SourceExchange::Cdc => "CDC",
         SourceExchange::Coinbase => "COINBASE",
+        SourceExchange::EdgeX => "EDGEX",
         SourceExchange::Extended => "EXTENDED",
         SourceExchange::Gate => "GATE",
         SourceExchange::Hyperliquid => "HYPERLIQUID",
@@ -70,6 +71,7 @@ mod tests {
             "KURU1.MONUSDC",
             "KURU2.MONUSDC",
             "COINBASE.BTCUSD",
+            "EDGEX.BTCUSDCP",
             "TRAVIX.MONUSDCP",
             "POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172",
         ] {

@@ -518,8 +518,23 @@ pub(crate) type Session<'a> = (
 pub(crate) async fn record_connections<A, S, C, Connect, Record, Forget>(
     run_seconds: Option<Duration>,
     app: &mut A,
+    state: S,
+    steps: (Connect, Record, Forget),
+) -> anyhow::Result<()>
+where
+    Connect: AsyncFnMut(&mut A) -> anyhow::Result<C>,
+    Record: AsyncFnMut(&mut A, C, &mut S, Session<'_>) -> anyhow::Result<()>,
+    Forget: FnMut(&mut A) -> anyhow::Result<Vec<WriterQueue>>,
+{
+    record_connections_with_policy(run_seconds, app, state, steps, true).await
+}
+
+pub(crate) async fn record_connections_with_policy<A, S, C, Connect, Record, Forget>(
+    run_seconds: Option<Duration>,
+    app: &mut A,
     mut state: S,
     (mut connect, mut record, mut forget_books): (Connect, Record, Forget),
+    reconnect: bool,
 ) -> anyhow::Result<()>
 where
     Connect: AsyncFnMut(&mut A) -> anyhow::Result<C>,
@@ -544,7 +559,7 @@ where
         };
         // Even the last allowed connection may have seeded fresh books.
         // A zero limit preserves the legacy exit without a marker.
-        if reconnects.limit == 0 || !is_lost(&error) {
+        if !reconnect || reconnects.limit == 0 || !is_lost(&error) {
             return Err(error);
         }
         let writers = forget_books(app)?;

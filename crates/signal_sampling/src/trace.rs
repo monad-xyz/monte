@@ -640,6 +640,7 @@ fn trace_source_exchange(exchange: &SourceExchange) -> String {
         SourceExchange::Cdc => "CDC".to_owned(),
         SourceExchange::Coinbase => "COINBASE".to_owned(),
         SourceExchange::Extended => "EXTENDED".to_owned(),
+        SourceExchange::EdgeX => "EDGEX".to_owned(),
         SourceExchange::Gate => "GATE".to_owned(),
         SourceExchange::Hyperliquid => "HYPERLIQUID".to_owned(),
         SourceExchange::Kraken | SourceExchange::KrakenFutures => "KRAKEN".to_owned(),

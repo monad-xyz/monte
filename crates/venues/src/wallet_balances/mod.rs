@@ -106,6 +106,7 @@ pub enum BalanceSource {
         api_key: String,
         api_secret: String,
     },
+    EdgeX(std::sync::Arc<crate::edgex::BalanceSession>),
     /// Extended Exchange perpetual or spot sub-account (authenticated via `X-Api-Key`).
     Extended(crate::extended::ExtendedBalanceParams),
     /// Coinbase Advanced Trade spot account (authenticated via CDP JWT).
@@ -160,7 +161,8 @@ impl BalanceReader {
             BalanceSource::Based(_)
             | BalanceSource::Binance { .. }
             | BalanceSource::Bybit { .. } => {}
-            BalanceSource::Extended(_)
+            BalanceSource::EdgeX(_)
+            | BalanceSource::Extended(_)
             | BalanceSource::Bitget { .. }
             | BalanceSource::Coinbase { .. }
             | BalanceSource::Polymarket(_)
@@ -186,6 +188,7 @@ impl BalanceReader {
             BalanceSource::AftermathPerps(source) => {
                 crate::aftermath_perps::balances::read_aftermath_perps_balances(source)
             }
+            BalanceSource::EdgeX(account) => account.balances().map_err(EvmError::new),
             BalanceSource::Extended(params) => {
                 crate::extended::read_extended_wallet_balances(params).map_err(EvmError::new)
             }

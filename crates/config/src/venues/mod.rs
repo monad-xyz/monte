@@ -4,6 +4,8 @@ pub(crate) mod bybit;
 pub(crate) mod clmm;
 pub(crate) mod coinbase;
 pub(crate) mod crystal;
+pub(crate) mod edgex;
+pub use edgex::EdgeXVenueConfig;
 pub(crate) mod extended;
 pub(crate) mod hellotrade;
 pub(crate) mod hyperliquid;

@@ -131,6 +131,7 @@ nanoseconds:
 | **Coinbase** — trades (`matches`; legacy `market_trades`) | `receivedTimestampNs` | Trade `time` | — (not archived separately) |
 | **CDC** — book (`book`, `book.update`) | `receivedTimestampNs` | `tt` (matching-engine time, ms; falls back to `t`; minute images use write time) | `t` (publish time, ms; `null` on minute images) |
 | **CDC** — trades (`trade`) | `receivedTimestampNs` | `t` (trade execution time, ms) | — (not archived separately) |
+| **EdgeX** | `receivedTimestampNs` | Trade `time` (ms), receive time on depth rows | Absent |
 | **Extended** — book (`full`, `bbo`) | `receivedTimestampNs` | Envelope `ts` (ms; minute images use write time) | — (null) |
 | **Extended** — trades (`trades`) | `receivedTimestampNs` | Trade `T` (ms) | Envelope `ts` (ms) |
 | **Gate** — book (`obu`) | `receivedTimestampNs` | `result.t_us` (μs, falls back to `result.t` ms / envelope `time_us`; minute images use write time) | Envelope `time_us` (μs, falls back to `time_ms` / `time`; `null` on minute images) |

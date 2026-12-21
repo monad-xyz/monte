@@ -479,6 +479,7 @@ vs. perpetual-futures categories:
 | Coinbase | `coinbase_recorder` | `{"product_id": "MON-USD"}` | Hot-reloads |
 | Crypto.com (CDC) | `cdc_recorder` | `{"instrument_name": "BTC_USD"}` or `{"instrument_name": "BTCUSD-PERP"}` | Hot-reloads |
 | Extended | `extended_recorder` | `{"market": "BTC-USD"}` or `{"market": "BTCSPOT-USD"}` | Read at startup; restart to add/remove markets |
+| EdgeX | `edgex_recorder` | `{"contract_id": "30000001"}` | USDC perpetuals, hot-reloads |
 | Gate | `gate_recorder` | `{"category": "spot" \| "perp", "symbol": "BTC_USDT"}` | Must match unit's `GATE_CATEGORY`; hot-reloads |
 | Hyperliquid | `hyperliquid_recorder` | `{"coin": "MON"}` or `{"coin": "xyz:ANT"}` | Hot-reloads |
 | Kraken | `kraken_recorder` | `{"pair": "BTC/USD"}` | Hot-reloads |

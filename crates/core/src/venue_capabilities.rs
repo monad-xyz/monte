@@ -206,6 +206,18 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             fills_report_fees: true,
             cancel_all: true,
         },
+        // EdgeX V2 accepts client IDs, but the REST worker serializes writes:
+        // cancels wait for the create ack. The SDK exposes contract cancel-all,
+        // no replace, and fillFee on trades.
+        "EDGEX" => VenueCapabilities {
+            client_order_ids: false,
+            modify: ModifySupport::Unsupported,
+            rejected_modify_keeps_parent: false,
+            modify_pipelining: ModifyPipelining::None,
+            requires_post_only: false,
+            fills_report_fees: true,
+            cancel_all: true,
+        },
         // Orders are named by client order ID (`clientOrderId`, 16 bytes),
         // assigned before sending; `cancelOrder` takes it as its target, so an
         // order can be cancelled before its answer (ATLAS API docs, Trading).
@@ -647,6 +659,16 @@ mod tests {
                 "EXTENDED",
                 true,
                 ModifySupport::Supported,
+                false,
+                ModifyPipelining::None,
+                false,
+                true,
+                true,
+            ),
+            (
+                "EDGEX",
+                false,
+                ModifySupport::Unsupported,
                 false,
                 ModifyPipelining::None,
                 false,

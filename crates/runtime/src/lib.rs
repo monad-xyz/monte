@@ -26,6 +26,7 @@ pub mod bybit;
 pub mod candle_replay;
 pub mod coinbase;
 pub mod crystal;
+pub mod edgex;
 pub mod extended;
 pub mod hellotrade;
 pub mod hyperliquid;
@@ -415,6 +416,7 @@ fn cancel_identifier_for_venue(venue: &VenueConfig) -> CancelOrderIdentifier {
         VenueConfig::Atlas(_) => SourceExchange::Atlas,
         VenueConfig::Kuru2(_) => SourceExchange::Kuru2,
         VenueConfig::Crystal(_) => SourceExchange::Crystal,
+        VenueConfig::EdgeX(_) => SourceExchange::EdgeX,
         VenueConfig::Extended(_) => SourceExchange::Extended,
         VenueConfig::HelloTrade(_) => SourceExchange::HelloTrade,
         VenueConfig::Hyperliquid(_) => SourceExchange::Hyperliquid,

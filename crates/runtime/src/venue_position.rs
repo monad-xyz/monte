@@ -29,6 +29,7 @@ pub fn venue_starting_positions(
 ) -> Result<BTreeMap<InstrumentId, f64>, String> {
     let read = match config {
         VenueConfig::AftermathPerps(_)
+        | VenueConfig::EdgeX(_)
         | VenueConfig::Atlas(_)
         | VenueConfig::Bitget(_)
         | VenueConfig::HelloTrade(_)
@@ -96,6 +97,10 @@ pub fn venue_starting_positions(
 pub(crate) fn account_address(config: &VenueConfig) -> Result<String, String> {
     if let VenueConfig::AftermathPerps(venue) = config {
         return crate::aftermath_perps::aftermath_perps_account(venue);
+    }
+    if let VenueConfig::EdgeX(v) = config {
+        let account = crate::edgex::account(v)?;
+        return Ok(format!("edgex-{}", account.account_id));
     }
     if let VenueConfig::Extended(venue) = config {
         return crate::extended::extended_account_label(venue);
@@ -265,6 +270,14 @@ mod tests {
             }}"#
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn keyless_edgex_has_no_wallet_monitor() {
+        let venue = VenueConfig::EdgeX(serde_json::from_str(
+            r#"{"instrument":"EDGEX.BTCUSDCP","account_id":42,"contract_id":30000001,"tick_size":0.1,"api_key_env":"MONTE_MISSING_EDGEX_TEST_KEY"}"#,
+        ).unwrap());
+        assert!(account_address(&venue).is_err());
     }
 
     #[test]

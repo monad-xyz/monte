@@ -614,6 +614,7 @@ pub(super) fn live_runtime(
             | VenueConfig::Crystal(_)
             | VenueConfig::HelloTrade(_)
             | VenueConfig::Hyperliquid(_)
+            | VenueConfig::EdgeX(_)
             | VenueConfig::Extended(_)
             | VenueConfig::Kraken(_)
             | VenueConfig::Lighter(_)
@@ -763,6 +764,17 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                     .map_err(|error| CliError::Live(format!("{}: {error}", venue.venue_type())))?;
                 format!("coinbase:{}", strategy_key::api_key_fingerprint(&key_name))
             }
+            VenueConfig::EdgeX(v) => {
+                let account = crate::edgex::account(v).map_err(CliError::Live)?;
+                let api_fp = strategy_key::api_key_fingerprint(&account.api_key);
+                by_address.entry(format!("edgex:account:{}", v.account_id))
+                    .or_default().push(venue);
+                by_address.entry(format!("edgex:api:{api_fp}"))
+                    .or_default().push(venue);
+                let key = strategy_key::from_env_named(venue.private_key_env())
+                    .map_err(CliError::Live)?;
+                strategy_key::address(&key).map_err(CliError::Live)?
+            }
             VenueConfig::Extended(ext) => {
                 let api_key = strategy_key::from_env_named(ext.api_key_env())
                     .map_err(|error| CliError::Live(format!("Extended: {error}")))?;
@@ -857,6 +869,8 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                         VenueConfig::Bybit(bybit) => bybit.api_key_env(),
                         VenueConfig::Bitget(bitget) => bitget.api_key_env(),
                         VenueConfig::Coinbase(cb) => cb.api_key_name_env(),
+                        VenueConfig::EdgeX(_) if address.starts_with("edgex:account:") => "account_id",
+                        VenueConfig::EdgeX(v) if address.starts_with("edgex:api:") => v.api_key_env(),
                         VenueConfig::Extended(_) if address.starts_with("extended:stark:") => {
                             venue.private_key_env()
                         }

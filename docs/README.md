@@ -66,6 +66,7 @@ and process layout.
 | Bybit | [✓](venues/market-data/bybit.md) | [✓](venues/order-entry/bybit.md) | CEX | Spot, perpetual | Levels |
 | Coinbase | [✓](venues/market-data/coinbase.md) | [✓](venues/order-entry/coinbase.md) | CEX | Spot | Levels |
 | Crypto.com (CDC) | [✓](venues/market-data/cdc.md) |  | CEX | Spot, perpetual | Levels |
+| EdgeX | [✓](venues/market-data/edgex.md) | [✓](venues/order-entry/edgex.md) | Off-chain | Perpetual | Levels |
 | Extended | [✓](venues/market-data/extended.md) | [✓](venues/order-entry/extended.md) | Off-chain (Arc) | Spot, perpetual | Levels |
 | Gate | [✓](venues/market-data/gate.md) |  | CEX | Spot, perpetual | Levels |
 | Hyperliquid | [✓](venues/market-data/hyperliquid.md) | [✓](venues/order-entry/hyperliquid.md) | Hyperliquid | Perpetual, spot, prediction market | Levels |

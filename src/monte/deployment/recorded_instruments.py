@@ -53,6 +53,7 @@ NATIVE_ID_RECORDERS: dict[str, dict[str, type]] = {
     "polymarket_recorder": {"token_id": str},
     "kalshi_recorder": {"category": str, "ticker": str},
     "upbit_recorder": {"market": str},
+    "edgex_recorder": {"contract_id": str},
     "extended_recorder": {"market": str},
     "lighter_recorder": {"market_index": int},
     "atlas_recorder": {"market_id": int},

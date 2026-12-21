@@ -100,6 +100,7 @@ impl WalletMonitor {
             VenueConfig::AftermathPerps(v) => v.instrument.clone(),
             VenueConfig::Kuru2(v) => v.instrument.clone(),
             VenueConfig::Crystal(v) => v.instrument.clone(),
+            VenueConfig::EdgeX(v) => v.instrument.clone(),
             VenueConfig::Extended(v) => v.instrument.clone(),
             VenueConfig::HelloTrade(v) => v.instrument.clone(),
             VenueConfig::Hyperliquid(v) => v.instrument.clone(),
@@ -292,6 +293,9 @@ pub(crate) fn balance_reader(
                 creds,
             }
         }
+        VenueConfig::EdgeX(v) => BalanceSource::EdgeX(
+            monte_venues::edgex::BalanceSession::new(crate::edgex::account(v)?)?.into(),
+        ),
         VenueConfig::Extended(v) => {
             let market_name = v
                 .market_name
@@ -535,6 +539,7 @@ fn balance_rpc_url(source: &BalanceSource) -> Result<Option<String>, String> {
         BalanceSource::Atlas { .. }
         | BalanceSource::HelloTrade { .. }
         | BalanceSource::Hyperliquid { .. }
+        | BalanceSource::EdgeX(_)
         | BalanceSource::Extended(_)
         | BalanceSource::KrakenFutures { .. }
         | BalanceSource::Kraken { .. }

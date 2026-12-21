@@ -236,6 +236,7 @@ pub enum VenueConfig {
     /// defaults to the signer's own root account.
     Kuru2(KuruVenueConfig),
     Crystal(CrystalVenueConfig),
+    EdgeX(EdgeXVenueConfig),
     Extended(ExtendedVenueConfig),
     HelloTrade(HelloTradeVenueConfig),
     Hyperliquid(HyperliquidVenueConfig),
@@ -278,6 +279,7 @@ impl<'de> Deserialize<'de> for VenueConfig {
             "Based" => serde_json::from_value(body).map(Self::Based),
             "Kuru2" => serde_json::from_value(body).map(Self::Kuru2),
             "Crystal" => serde_json::from_value(body).map(Self::Crystal),
+            "EdgeX" => serde_json::from_value(body).map(Self::EdgeX),
             "Extended" => serde_json::from_value(body).map(Self::Extended),
             "HelloTrade" => serde_json::from_value(body).map(Self::HelloTrade),
             "Hyperliquid" => serde_json::from_value(body).map(Self::Hyperliquid),
@@ -344,6 +346,7 @@ impl VenueConfig {
             Self::Atlas(_) => "Atlas",
             Self::Kuru2(_) => "Kuru2",
             Self::Crystal(_) => "Crystal",
+            Self::EdgeX(_) => "EdgeX",
             Self::Extended(_) => "Extended",
             Self::HelloTrade(_) => "HelloTrade",
             Self::Hyperliquid(_) => "Hyperliquid",
@@ -370,6 +373,7 @@ impl VenueConfig {
             Self::Atlas(config) => config.instrument.as_ref(),
             Self::Kuru2(config) => config.instrument.as_ref(),
             Self::Crystal(config) => config.instrument.as_ref(),
+            Self::EdgeX(config) => config.instrument.as_ref(),
             Self::Extended(config) => config.instrument.as_ref(),
             Self::HelloTrade(config) => config.instrument.as_ref(),
             Self::Hyperliquid(config) => config.instrument.as_ref(),
@@ -397,6 +401,7 @@ impl VenueConfig {
         match self {
             Self::Kuru2(venue) => venue.target_base_quantity,
             Self::Crystal(venue) => venue.target_base_quantity,
+            Self::EdgeX(_) => None,
             Self::Extended(venue) => venue.target_base_quantity,
             Self::Kraken(venue) => venue.target_base_quantity,
             Self::Okx(venue) => venue.target_base_quantity,
@@ -454,6 +459,7 @@ impl VenueConfig {
             Self::Crystal(_) | Self::Univ3(_) | Self::Univ4(_) => KeyUse::AccountNonce,
             Self::AftermathPerps(_)
             | Self::Atlas(_)
+            | Self::EdgeX(_)
             | Self::Extended(_)
             | Self::HelloTrade(_)
             | Self::Hyperliquid(_)
@@ -479,6 +485,7 @@ impl VenueConfig {
             Self::Atlas(config) => config.private_key_env.as_deref(),
             Self::Kuru2(config) => config.private_key_env.as_deref(),
             Self::Crystal(config) => config.private_key_env.as_deref(),
+            Self::EdgeX(config) => config.private_key_env.as_deref(),
             Self::Extended(config) => config.private_key_env.as_deref(),
             Self::HelloTrade(config) => config.private_key_env.as_deref(),
             Self::Hyperliquid(config) => config.private_key_env.as_deref(),
@@ -508,6 +515,7 @@ impl VenueConfig {
             Self::Atlas(config) => config.tick_size,
             Self::Kuru2(config) => config.tick_size,
             Self::Crystal(config) => config.tick_size,
+            Self::EdgeX(config) => config.tick_size,
             Self::Extended(config) => config.tick_size,
             Self::HelloTrade(config) => config.tick_size,
             Self::Hyperliquid(config) => config.tick_size,

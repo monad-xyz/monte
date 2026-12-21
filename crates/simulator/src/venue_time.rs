@@ -120,6 +120,7 @@ mod tests {
             // Spot, though its symbol ends in `P`.
             "BINANCE.BTCGBP",
             "COINBASE.BTCUSD",
+            "EDGEX.BTCUSDCP",
             "EXTENDED.BTCUSDCP",
             "EXTENDED.BTCUSDC",
             "GATE.BTCUSDT",

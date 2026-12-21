@@ -95,6 +95,8 @@ impl QueueModel {
                 is_kraken_futures: true,
                 crossing_spares_canceling: false,
             })),
+            // EdgeX BTCUSDC incremental depth, 2026-12-21. See level-venue-measurements.
+            SourceExchange::EdgeX => levels(false, 0),
             SourceExchange::Gate => levels(false, GATE_BOOK_LEAD_NS),
             // Measured 2026-12-11 (123 & 376 trades): book leads 90–95% of trades (p50 21.6 ms, p90 39.5 ms).
             SourceExchange::Polymarket => levels(false, 50_000_000),

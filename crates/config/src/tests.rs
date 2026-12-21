@@ -3603,3 +3603,23 @@ fn based_perp_and_spot_venue_config_validation() {
         .to_string();
     assert!(err.contains("BASED spot has no native modify"), "{err}");
 }
+
+#[test]
+fn edgex_venue_requires_a_dedicated_key_and_valid_contract() {
+    let json = valid_runtime_json()
+        .replace(DEFAULT_VENUE, r#""venue": {
+            "type": "EdgeX", "instrument": "EDGEX.BTCUSDCP",
+            "account_id": 42, "contract_id": 30000001, "tick_size": 0.1
+        }"#)
+        .replace("KURU2.MONUSDC", "EDGEX.BTCUSDCP");
+    let config = RuntimeConfig::from_json(&json).unwrap();
+    let venue = &config.venues[0];
+    assert_eq!(venue.key_use(), KeyUse::Unshared);
+    assert_eq!(venue.venue_type(), "EdgeX");
+    assert_eq!(venue.tick_size(), Some(0.1));
+    assert_eq!(venue.target_base_quantity(), None);
+    assert_validation_message_contains(
+        RuntimeConfig::from_json(&json.replace("30000001", "0")),
+        "venue.contract_id: must be positive",
+    );
+}

@@ -14,6 +14,7 @@ pub mod databento;
 pub mod evm;
 pub mod extended;
 pub mod fees;
+pub mod edgex;
 pub mod gate;
 pub mod hellotrade;
 pub mod hyperliquid;

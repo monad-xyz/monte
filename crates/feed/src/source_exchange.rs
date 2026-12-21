@@ -14,6 +14,7 @@ pub enum SourceExchange {
     Cdc,
     Coinbase,
     Extended,
+    EdgeX,
     Gate,
     Hyperliquid,
     Kalshi,
@@ -80,6 +81,7 @@ impl SourceExchange {
             Some(("CDC", _)) => Self::Cdc,
             Some(("COINBASE", _)) => Self::Coinbase,
             Some(("EXTENDED", _)) => Self::Extended,
+            Some(("EDGEX", _)) => Self::EdgeX,
             Some(("GATE", _)) => Self::Gate,
             Some(("HYPERLIQUID", _)) => Self::Hyperliquid,
             Some(("KALSHI", _)) => Self::Kalshi,
@@ -131,6 +133,7 @@ impl SourceExchange {
             | Self::Cdc
             | Self::Coinbase
             | Self::Extended
+            | Self::EdgeX
             | Self::Gate
             | Self::Hyperliquid
             | Self::Kalshi
@@ -169,6 +172,7 @@ impl SourceExchange {
             | Self::Cdc
             | Self::Coinbase
             | Self::Extended
+            | Self::EdgeX
             | Self::Gate
             | Self::Hyperliquid
             | Self::Kalshi
@@ -211,6 +215,7 @@ impl SourceExchange {
             | Self::Cdc
             | Self::Coinbase
             | Self::Extended
+            | Self::EdgeX
             | Self::Gate
             | Self::Kraken
             | Self::KrakenFutures
@@ -279,6 +284,7 @@ impl SourceExchange {
             | Self::Bitget
             | Self::Cdc
             | Self::Extended
+            | Self::EdgeX
             | Self::Gate
             | Self::Hyperliquid
             | Self::HelloTrade
@@ -317,6 +323,7 @@ impl SourceExchange {
             Self::Binance
             | Self::Bitget
             | Self::Bybit
+            | Self::EdgeX
             | Self::Cdc
             | Self::HelloTrade
             | Self::Kraken

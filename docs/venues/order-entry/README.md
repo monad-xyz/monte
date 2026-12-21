@@ -17,6 +17,7 @@ How each venue's order entry behaves: how orders reach the venue, what it accept
 | [Bitget](bitget.md) | CEX | Perpetual (USDT-settled, unified account) | Private WS v3 + REST | No | No (`batch-cancel` in chunks of 20) | `countdown-cancel-all` (30 s / 15 s, account-wide) | [Yes](../market-data/bitget.md) |
 | [Bybit](bybit.md) | CEX | Spot, perpetual | V5 Trade WS + Private WS | No | Yes (per symbol) | None | [Yes](../market-data/bybit.md) |
 | [Coinbase](coinbase.md) | CEX | Spot | REST (CDP JWT) + `user` WS | No | No (`batch_cancel`) | None | [Yes](../market-data/coinbase.md) |
+| [EdgeX](edgex.md) | Off-chain | USDC perpetual | Signed REST | No | Yes, per contract | None | [Yes](../market-data/edgex.md) |
 | [Extended](extended.md) | Off-chain (Arc) | Spot, perpetual | SNIP-12 signed REST + account WS | `cancelId` replace | Yes (`massCancel`) | `deadmanswitch` (30 s) | [Yes](../market-data/extended.md) |
 | [Hyperliquid](hyperliquid.md) | Hyperliquid | Perpetual, prediction market (HIP-4) | Signed L1 actions over WS | `batchModify` (pipelined) | No | `scheduleCancel` (30 s) | [Yes](../market-data/hyperliquid.md) |
 | [Kalshi](kalshi.md) | Off-chain | Binary event, perpetual | REST V2/Margin + User WS (Ed25519/RSA-PSS) | Yes (`amend`) | No | None (`cancel_order_on_pause`) | [Yes](../market-data/kalshi.md) |
@@ -56,6 +57,7 @@ New to trading terms? See the [Trading & Market-Making Primer](../../trading-pri
 | [Bitget](bitget.md) | `bitget-oe`, Private WS v3 + REST | `BITGET_API_KEY`, `BITGET_API_SECRET`, `BITGET_API_PASSPHRASE` (no gas); unified trading account | No | None (rejected at startup) | None |
 | [Bybit](bybit.md) | `bybit-oe`, V5 Trade WS + Private WS | `BYBIT_API_KEY` + `BYBIT_API_SECRET` (no gas); UTA balances | No | None (rejected at startup) | None |
 | [Coinbase](coinbase.md) | `coinbase-oe`, REST + `user` WS | CDP API key name + private key (no gas); portfolio spot balances | No | None (rejected at startup) | None |
+| [EdgeX](edgex.md) | `edgex-oe`, REST | API credentials and trading key, USDC collateral | No | Cancel and submit | None |
 | [Extended](extended.md) | `extended-oe`, SNIP-12 REST + account WS | `EXTENDED_API_KEY` + Stark key (`STRATEGY_PRIVATE_KEY`, no gas); USDC collateral / spot balances | No | New signed order with `cancelId`; matching-engine reject cancels parent (local/REST reject keeps parent) | None |
 | [Hyperliquid](hyperliquid.md) | `hyperliquid-oe`, signed L1 WS | API wallet key for `account_address` (no gas); perp balance (perps) / spot USDC + outcome shares (HIP-4) | No | `batchModify` by cloid (same cloid, pipelined); crossing cancels old | None |
 | [Kalshi](kalshi.md) | `kalshi-oe`, REST V2/Margin + User WS | Ed25519 or RSA-PSS key (`KALSHI_API_KEY_ID`/`KALSHI_PRIVATE_KEY_PEM`, no gas); USD cash | No | `amend` (non-pipelined, replaces `order_id`) | None (`cancel_order_on_pause`) |
@@ -82,6 +84,7 @@ New to trading terms? See the [Trading & Market-Making Primer](../../trading-pri
 | [Bitget](bitget.md) | `order` + `fill` channels (`execId`), REST `fills` on recovery | Account | Cancelled (an order on any other market stops startup) | Batched `batch-cancel` by `clientOid` (chunks of 20) + REST sweep · 10 s | REST `cancel-symbol-order` + `unfilled-orders` sweep (dead-man switch stays armed if orders remain) |
 | [Bybit](bybit.md) | `execution.<category>` | Account (linear) / balance − `target_base_quantity` (spot) | Cancelled | One REST `cancel-all` · 10 s | REST `cancel-all` for `(category, symbol)` |
 | [Coinbase](coinbase.md) | `user` channel (cumulative deltas) | Balance − `target_base_quantity` | Cancelled | Batched `batch_cancel` by order ID · 10 s | REST `batch_cancel` of open orders on product |
+| [EdgeX](edgex.md) | REST fill history | Account | Cancel own and refuse foreign | Contract cancel-all · 10 s | Cancel and recheck |
 | [Extended](extended.md) | Account WS `TRADE` | Account (perp) / balance − `target_base_quantity` (spot) | Cancelled (other market stops startup) | One `massCancel` · 10 s | Worker sends `massCancel` (DMS stays armed) |
 | [Hyperliquid](hyperliquid.md) | `userFills` | Account (perp) / `+<enc>` share balance − `target_base_quantity` (HIP-4) | Cancelled | Cancel per order (1 batch) · 10 s | Socket cancels + REST open-orders sweep (`scheduleCancel` fallback) |
 | [Kalshi](kalshi.md) | User WS `fill` + `GET .../fills` | Account (events minus `target_base_quantity`) | Cancelled (other ticker stops startup) | Per-order REST `DELETE` · 10 s | Per-order REST `DELETE` |

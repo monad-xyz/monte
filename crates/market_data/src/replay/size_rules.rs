@@ -156,10 +156,11 @@ fn recorded(market_data_root: &Path, instrument: &str) -> Result<Option<Recorded
         "COINBASE" => ("coinbase/events", coinbase_rules),
         "QFEX" => ("qfex/events", qfex_rules),
         "TRAVIX" => ("travix/events", travix_rules),
+        "EDGEX" => ("edgex/perp/events", step_and_minimum_rules),
         "EXTENDED" if monte_core::is_perp_symbol(symbol) => {
-            ("extended/perp/events", extended_rules)
+            ("extended/perp/events", step_and_minimum_rules)
         }
-        "EXTENDED" => ("extended/spot/events", extended_rules),
+        "EXTENDED" => ("extended/spot/events", step_and_minimum_rules),
         "POLYMARKET" => ("polymarket/events", polymarket_rules),
         "KALSHI" if symbol.starts_with("PERP.") => ("kalshi/perp/events", kalshi_rules),
         "KALSHI" => ("kalshi/event/events", kalshi_rules),
@@ -286,9 +287,8 @@ fn hyperliquid_rules(definition: &Value) -> Result<RecordedSizeRules> {
     })
 }
 
-/// Whole steps of `size_step` (`minOrderSizeChange`) and minimum quantity
-/// `min_order_size` (`minOrderSize`) from Extended's recorded market definition.
-fn extended_rules(definition: &Value) -> Result<RecordedSizeRules> {
+/// The quantity step and minimum recorded by EdgeX and Extended.
+fn step_and_minimum_rules(definition: &Value) -> Result<RecordedSizeRules> {
     let size_units = decimal_field(definition, "size_step")?
         .map(|step| {
             (step.is_finite() && step > 0.0)
@@ -986,9 +986,9 @@ mod tests {
     }
 
     #[test]
-    fn extended_rules_read_size_step_and_min_order_size() {
+    fn step_and_minimum_rules_read_size_step_and_min_order_size() {
         assert_eq!(
-            extended_rules(&json!({
+            step_and_minimum_rules(&json!({
                 "size_step": "0.00001",
                 "min_order_size": "0.0001"
             }))
@@ -1000,7 +1000,7 @@ mod tests {
             }
         );
         assert_eq!(
-            extended_rules(&json!({
+            step_and_minimum_rules(&json!({
                 "size_step": "10",
                 "min_order_size": "10"
             }))

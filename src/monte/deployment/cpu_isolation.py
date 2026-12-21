@@ -58,6 +58,7 @@ BUSY_POLL_RECORDERS = frozenset(
         "gate_recorder",
         "hellotrade_recorder",
         "hyperliquid_recorder",
+        "edgex_recorder",
         "extended_recorder",
         "kraken_recorder",
         "kraken_futures_recorder",

@@ -1266,6 +1266,7 @@ pub(crate) fn validate_venue(venue: &VenueConfig, errors: &mut Vec<ValidationErr
         VenueConfig::Kraken(config) => crate::venues::kraken::validate_kraken_venue(config, errors),
         VenueConfig::Atlas(config) => crate::atlas::validate_atlas_venue(config, errors),
         VenueConfig::Based(config) => crate::based::validate_based_venue(config, errors),
+        VenueConfig::EdgeX(config) => config.validate(errors),
         VenueConfig::Extended(config) => {
             crate::venues::extended::validate_extended_venue(config, errors)
         }

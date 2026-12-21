@@ -36,7 +36,7 @@ Related docs:
 
 | Venues | Missed data |
 | --- | --- |
-| ATLAS, Based, Binance, Bitget, Bybit, CDC, Coinbase, Extended, Gate, HelloTrade, Hyperliquid, Kraken, KuCoin, Lighter, OKX, PENDLELOB, Polymarket, QFEX, Travix, Upbit *(live-only)* | Any downtime leaves a permanent gap unless an independent recording covers it. Treat every restart as a data-gap event. |
+| ATLAS, Based, Binance, Bitget, Bybit, CDC, Coinbase, EdgeX, Extended, Gate, HelloTrade, Hyperliquid, Kraken, KuCoin, Lighter, OKX, PENDLELOB, Polymarket, QFEX, Travix, Upbit *(live-only)* | Any downtime leaves a permanent gap unless an independent recording covers it. Treat every restart as a data-gap event. |
 | Aftermath Perps, Crystal, KURU2, PENDLE, SLIPSTREAM, UNIV3, UNIV4 *(on-chain)* | Backfillable from chain RPC (blocks on EVM; checkpoints on Sui for Aftermath Perps); see [market data spec](../../reference/market-data-spec/README.md). |
 | Databento | Backfillable from Databento's historical API. |
 | Pyth Pro | Backfillable from Pyth Pro's REST history (`price/range`). |
@@ -62,8 +62,8 @@ Related docs:
 
 ### Config refresh
 
-The 16 recorders with hot-reload support (Based, Binance, Bitget, Bybit, CDC,
-Coinbase, Gate, Hyperliquid, Kraken, KuCoin, Lighter, OKX, Polymarket, QFEX,
+The 17 recorders with hot-reload support (Based, Binance, Bitget, Bybit, CDC,
+Coinbase, EdgeX, Gate, Hyperliquid, Kraken, KuCoin, Lighter, OKX, Polymarket, QFEX,
 Travix, and Upbit — also marked *Hot-reloads* in
 [Exact entry shape by venue](../deployment.md#exact-entry-shape-by-venue)) poll
 the mtime of `MARKET_DATA_RECORDED_INSTRUMENTS` every 60 seconds
@@ -137,6 +137,7 @@ segments fall back to `legacy-market.json`; see
 | [Bybit](../../venues/market-data/bybit.md) | `bybit_recorder` | `category`, `symbol` |
 | [Coinbase](../../venues/market-data/coinbase.md) | `coinbase_recorder` | `product_id` |
 | [Crypto.com (CDC)](../../venues/market-data/cdc.md) | `cdc_recorder` | `instrument_name` |
+| [EdgeX](../../venues/market-data/edgex.md) | `edgex_recorder` | `contract_id` |
 | [Extended](../../venues/market-data/extended.md) | `extended_recorder` | `market` |
 | [Gate](../../venues/market-data/gate.md) | `gate_recorder` | `category`, `symbol` |
 | [Hyperliquid](../../venues/market-data/hyperliquid.md) | `hyperliquid_recorder` | `coin` |

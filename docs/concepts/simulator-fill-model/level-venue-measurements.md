@@ -326,3 +326,17 @@ to an earlier print. For updates
 without venue timestamps, combine successive reductions up to 6 ms apart.
 The feed uses incremental levels (`images = false`). Minute images are
 local replay seeds.
+
+### EdgeX
+
+In the [BTCUSDC capture](../../analysis/leading-trades.md#edgex), none
+of 160 unique matches showed the reduction in an earlier millisecond.
+Use incremental levels with zero book lead. The periodic snapshots are
+local replay seeds. The measurement cannot distinguish sub-millisecond
+ordering within a tie.
+
+The separate 309-second recorder sample also had no book-first matches
+at nanosecond resolution. Of 177 matches, 33 shared a read. In the
+35-second Quoter fixture, four bid moves reached resting sells and four
+ask moves reached resting buys. These eight passive fills come from book
+crosses, with no additional fills from the 52 recorded trades.
