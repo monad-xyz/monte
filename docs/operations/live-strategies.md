@@ -184,7 +184,8 @@ Choose one [submit timing form](../concepts/execution-and-simulator-semantics.md
 for global defaults using the `default_` prefix. Each instrument under
 `simulators` inherits that entire form or replaces it with a complete form
 of its own. Supplying only one submit class is an error, even with defaults.
-Cancel and modify delays inherit independently. Use `0` explicitly for zero latency.
+Cancel delay inherits independently. A modify uses the longer of the
+replacement’s submit delay and the cancel delay. Use `0` explicitly for zero latency.
 
 Fill delta defaults to `0 ms`, backlog recovery is disabled by default, and
 maker/taker fees default to each venue's rates in `bps` from `monte_venues::fees`.

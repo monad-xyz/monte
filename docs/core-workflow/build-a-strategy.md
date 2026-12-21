@@ -208,8 +208,8 @@ print(states)
   as totals including venue speed bumps. On receive time these run to market-data arrival.
   Set all three to `0` explicitly for a zero-latency baseline. In `--live-sim`,
   provide each value globally or per instrument in `--sim-config`.
-  Modifies default to cancel latency with shared timing and to the replacement’s
-  submit latency with explicit totals. Set `modify_latency_ms` to override either.
+  Modifies take the longer of the replacement’s submit delay and the cancel
+  delay, including speed bumps.
   When replay supplies venue timestamps, `clock="venue"` matches on
   the venue's own time instead, with
   `response_latency_ms` from the venue to the Strategy; see
@@ -369,7 +369,7 @@ the live host measures, not by fitting simulated volume to live.
 
 - **Simulate on venue time** (`clock="venue"`).
 - **Request latencies** (`alo_submit_latency_ms`, `non_alo_submit_latency_ms`,
-  `modify_latency_ms`, `cancel_latency_ms`): the median trip
+  `cancel_latency_ms`): the median trip
   from the strategy's host to the venue; see
   [Hyperliquid order entry timestamps](../venues/order-entry/hyperliquid.md#timestamps).
   225 ms from the tok colo.

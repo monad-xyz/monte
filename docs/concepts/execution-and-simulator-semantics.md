@@ -86,13 +86,15 @@ Use `submit_latency_ms` alone for shared timing, or set both
 `alo_submit_latency_ms` and `non_alo_submit_latency_ms` for explicit totals.
 Monte rejects mixed or incomplete submit settings.
 
+A modify takes the longer of the replacement’s submit delay and the cancel
+delay, after applying any venue speed bumps. There is no separate modify setting.
+
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `submit_latency_ms` | shared form only | Base delay for both submit classes. Monte adds the applicable Lighter speed bump. |
 | `alo_submit_latency_ms` | explicit form only | Total delay for ALO (Add Liquidity Only, `post_only: true`) submits. |
 | `non_alo_submit_latency_ms` | explicit form only | Total delay for IOC and non-ALO GTC submits, including any speed bump. |
 | `cancel_latency_ms` | required | Delay for a cancel. With shared timing only, Lighter adds its tier’s cancel speed bump. |
-| `modify_latency_ms` | submit class or cancel | Uses the replacement’s submit latency with explicit totals and the cancel latency with shared timing. |
 | `fill_delta_vs_md_ms` | `0` | Shift of the fill response timestamp relative to the market-data event that caused the fill. May be negative. |
 | `level_cancel_ahead_exponent` | `2` | On a level venue, the share of a level's cancel taken from ahead of a simulated order is `(ahead / level) ^ exponent`. See [fills](#submit-cancel-modify-and-fill-behavior). |
 | `clock` | `"receive"` | The clock the simulator matches on: `"receive"`, the recorder's receive time, or `"venue"`, the venue's own time. See [Venue Time](#venue-time). |
@@ -108,12 +110,11 @@ the venue stamping it. Use integer milliseconds, including explicit zeroes.
 derive the submit delays. With both set to 12 ms, most venues use 12 ms for
 all three requests. Lighter Premium uses 12 ms for ALO, 152 ms for non-ALO
 and 12 ms for cancels. Standard and Plus use 12, 312 and 312 ms respectively.
-Modifies default to the cancel delay with the applicable Lighter speed bump.
 
 **Explicit totals.** Set both submit classes and `cancel_latency_ms` to specify
-all three totals, including any speed bumps. Modifies follow the
-replacement's submit class unless you set
-`modify_latency_ms`. A pipelined modify waits for its parent.
+all three totals, including any speed bumps. For example, with 5 ms ALO,
+50 ms non-ALO and 10 ms cancel, an ALO modify takes 10 ms and a non-ALO
+modify takes 50 ms. A pipelined modify also waits for its parent.
 
 For example, with 50 ms of transport latency and a 500 ms speed bump on
 QFEX non-ALO orders, use `alo_submit_latency_ms: 50`,
@@ -121,9 +122,11 @@ QFEX non-ALO orders, use `alo_submit_latency_ms: 50`,
 does not add another delay. A non-ALO GTC pays the same delay as an IOC
 even when it rests.
 
-**Compatibility.** `submit_latency_to_md_ms`, `cancel_latency_to_md_ms` and
-`modify_latency_to_md_ms` are aliases for `submit_latency_ms`,
-`cancel_latency_ms` and `modify_latency_ms`. Use one spelling per field.
+**Compatibility.** `submit_latency_to_md_ms` and `cancel_latency_to_md_ms`
+remain aliases for `submit_latency_ms` and `cancel_latency_ms`. Use one
+spelling per field. Remove `modify_latency_to_md_ms` from older configs.
+Python arguments after the instrument and the two legacy latencies must
+be passed by keyword.
 
 Lighter enforces FIFO ordering per key with either configuration. In
 `split_maker_taker` mode ALO orders and their cancels can pass an earlier
@@ -144,7 +147,7 @@ unless `fees_bps` overrides them.
   `t - fill_delta_vs_md_ms` and releases responses timestamped `<= t`.
   - The Strategy still evaluates Signals and books only at the public replay
     cursor; lookahead packets do not reach it early.
-  - Submit, cancel, and modify latency must each be `>= -fill_delta_vs_md_ms`,
+  - Submit and cancel latency must each be `>= -fill_delta_vs_md_ms`,
     or the simulator rejects the config. This keeps requests sent at public
     time `t` from changing exchange state inside the already-processed
     lookahead window.

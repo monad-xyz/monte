@@ -455,6 +455,9 @@ Use `submit_latency_ms` alone for shared timing, or set both
 `alo_submit_latency_ms` and `non_alo_submit_latency_ms` for explicit totals.
 Monte rejects mixed or incomplete submit settings.
 
+A modify takes the longer of the replacement’s submit delay and the cancel
+delay, after applying any venue speed bumps. There is no separate modify setting.
+
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `instrument` | required | Instrument whose order book the simulator executes against. |
@@ -462,8 +465,7 @@ Monte rejects mixed or incomplete submit settings.
 | `alo_submit_latency_ms` | explicit form only | Total delay for ALO (Add Liquidity Only, `post_only: true`) submits. |
 | `non_alo_submit_latency_ms` | explicit form only | Total delay for IOC and non-ALO GTC submits, including any speed bump. |
 | `cancel_latency_ms` | required | Delay for a cancel. With shared timing only, Lighter adds its tier’s cancel speed bump. |
-| `modify_latency_ms` | submit class or cancel | Uses the replacement’s submit latency with explicit totals and the cancel latency with shared timing. |
-| `fill_delta_vs_md_ms` | `0` | Timestamp delta between the market-data event that caused a fill and when the fill response is visible to Strategy. Negative values model venues where your private fill acknowledgement arrives faster than the public market-data trade print; they use simulator lookahead and require submit, cancel, and modify latencies to be at least `-fill_delta_vs_md_ms`. |
+| `fill_delta_vs_md_ms` | `0` | Timestamp delta between the market-data event that caused a fill and when the fill response is visible to Strategy. Negative values model venues where your private fill acknowledgement arrives faster than the public market-data trade print; they use simulator lookahead and require submit and cancel latencies to be at least `-fill_delta_vs_md_ms`. |
 | `level_cancel_ahead_exponent` | `2` | Level (L2) venues only: because aggregate level feeds do not reveal whether a cancel came from ahead of or behind your order in the price queue, the simulator models the share of a level's canceled quantity taken from ahead of a simulated order as `(ahead / level) ^ exponent`. Must be positive and finite; `1` spreads cancels evenly through the queue. |
 | `clock` | `"receive"` | `"receive"` matches on the recorder's receive time. `"venue"` matches on the venue's own time: request latencies then run to the venue stamping the request, and `fill_delta_vs_md_ms` must be `0`. Requires a fill model and a feed that can supply venue timestamps. Check clock alignment and timestamp coverage for your recording. See [Venue Time](../concepts/execution-and-simulator-semantics.md#venue-time). |
 | `response_latency_ms` | `0` | With `clock: "venue"` only: delay from the venue stamping any response to the Strategy receiving it. |

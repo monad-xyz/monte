@@ -217,7 +217,7 @@ requote stacks another order.
 
 | Venue | Sends a replace as |
 | --- | --- |
-| Simulator | One modify using cancel latency with shared timing or the replacement’s submit latency with explicit totals. [Simulator timing](execution-and-simulator-semantics.md#latency-parameters) explains the `modify_latency_ms` override. The capability table determines the response. |
+| Simulator | One modify using the longer of the replacement’s submit delay and the cancel delay, including [speed bumps](execution-and-simulator-semantics.md#latency-parameters). The capability table determines the response. |
 | KURU2 | Post-only Quoter only: one `replaceBySlotPacked` transaction that cancels the parent and rests the new order in its slot. If the parent already left the book, its cancel is answered as already filled (it waits in `PendingFill` for its fill) and the new order still rests. If the new order would cross, the parent is still cancelled and nothing rests. Not post-only: rejected at startup, since the cancel and submit would go out as separate transactions. |
 | Crystal | One `replaceOrder` transaction. The new order keeps the parent's cloid and takes it over when the replace executes: fills before then are the parent's, fills after are the new order's. |
 | Binance | Spot: `order.cancelReplace` (`STOP_ON_FAILURE`); USD-M perps: `order.modify` (same order ID and cloid). On both, a post-only replacement that would cross cancels the parent and rests nothing. See [Binance Order Entry](../venues/order-entry/binance.md#orders). |

@@ -101,7 +101,6 @@ pub struct OrderBookExchangeSimulatorConfig {
     pub kraken_futures: Option<KrakenFuturesRules>,
     pub submit_latency: SubmitLatency,
     pub cancel_latency_ms: u64,
-    pub modify_latency_ms: Option<u64>,
     pub fill_delta_vs_md_ms: i64,
     /// On a level venue, the share of a level's canceled quantity that was
     /// ahead of an order of ours is `(ahead / level) ^ exponent`. 1 spreads
@@ -183,22 +182,13 @@ impl Error for OrderBookExchangeSimulatorConfigError {}
 
 impl OrderBookExchangeSimulatorConfig {
     pub fn new(submit_latency_ms: u64, cancel_latency_ms: u64) -> Self {
-        Self::with_latencies(
-            SubmitLatency::Shared(submit_latency_ms),
-            cancel_latency_ms,
-            None,
-        )
+        Self::with_latencies(SubmitLatency::Shared(submit_latency_ms), cancel_latency_ms)
     }
 
-    pub fn with_latencies(
-        submit_latency: SubmitLatency,
-        cancel_latency_ms: u64,
-        modify_latency_ms: Option<u64>,
-    ) -> Self {
+    pub fn with_latencies(submit_latency: SubmitLatency, cancel_latency_ms: u64) -> Self {
         Self {
             submit_latency,
             cancel_latency_ms,
-            modify_latency_ms,
             fill_delta_vs_md_ms: 0,
             level_cancel_ahead_exponent: DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT,
             fees: FeeBps::ZERO,
@@ -230,11 +220,6 @@ impl OrderBookExchangeSimulatorConfig {
 
     pub fn with_fill_delta_vs_md_ms(mut self, fill_delta_vs_md_ms: i64) -> Self {
         self.fill_delta_vs_md_ms = fill_delta_vs_md_ms;
-        self
-    }
-
-    pub fn with_modify_latency_to_md_ms(mut self, modify_latency_to_md_ms: u64) -> Self {
-        self.modify_latency_ms = Some(modify_latency_to_md_ms);
         self
     }
 
@@ -296,9 +281,6 @@ impl OrderBookExchangeSimulatorConfig {
             }
         }
         self.validate_latency("cancel_latency_ms", self.cancel_latency_ms, required_ms)?;
-        if let Some(modify) = self.modify_latency_ms {
-            self.validate_latency("modify_latency_ms", modify, required_ms)?;
-        }
         Ok(())
     }
 
@@ -361,25 +343,8 @@ impl OrderBookExchangeSimulatorConfig {
         post_only: bool,
         tier: Option<LighterAccountType>,
     ) -> Timestamp {
-        if matches!(self.submit_latency, SubmitLatency::Explicit { .. }) {
-            return match self.modify_latency_ms {
-                Some(ms) => ms.saturating_mul(NS_PER_MS),
-                None => self.submit_latency_ns(post_only, tier),
-            };
-        }
-        // Shared timing retains the original cancel-based modify model.
-        let bump = tier.map_or(0, |account| {
-            let cancel = account.cancel_speed_bump_ms();
-            if post_only {
-                cancel
-            } else {
-                cancel.max(account.taker_speed_bump_ms())
-            }
-        });
-        self.modify_latency_ms
-            .unwrap_or(self.cancel_latency_ms)
-            .saturating_add(bump)
-            .saturating_mul(NS_PER_MS)
+        self.submit_latency_ns(post_only, tier)
+            .max(self.cancel_latency_ns(tier))
     }
 
     pub(crate) fn fill_visible_timestamp(self, timestamp: Timestamp) -> Timestamp {

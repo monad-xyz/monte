@@ -177,6 +177,13 @@ class StrategySimulationTests(unittest.TestCase):
         self.assertEqual(payload["submit_latency_to_md_ms"], 0)
         self.assertEqual(payload["cancel_latency_to_md_ms"], 0)
 
+    def test_modify_delay_is_derived_only(self) -> None:
+        for name in ("modify_latency_ms", "modify_latency_to_md_ms"):
+            with self.assertRaisesRegex(TypeError, name):
+                SimulatorConfig("KURU1.MONUSDC", 0, 0, **{name: 125})
+        with self.assertRaises(TypeError):
+            SimulatorConfig("KURU1.MONUSDC", 0, 0, 125)
+
     def test_shared_submit_latency(self) -> None:
         config = SimulatorConfig("LIGHTER.BTCUSDCP", submit_latency_ms=12, cancel_latency_ms=12)
         self.assertEqual(config.to_dict(), {
@@ -260,12 +267,6 @@ class StrategySimulationTests(unittest.TestCase):
         self.assertEqual(
             simulation.strategy.to_dict()["pnl_mark_signal"],
             "Midpoint:28a51140ae0ab274",
-        )
-        self.assertEqual(
-            SimulatorConfig("KURU1.MONUSDC", 0, 0, modify_latency_to_md_ms=125).to_dict()[
-                "modify_latency_to_md_ms"
-            ],
-            125,
         )
         self.assertEqual(
             SimulatorConfig(

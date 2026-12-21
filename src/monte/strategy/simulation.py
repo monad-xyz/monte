@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 import json
 import os
 from pathlib import Path
@@ -22,10 +22,11 @@ JsonObject = dict[str, Any]
 @dataclass(frozen=True)
 class SimulatorConfig:
     instrument: str
-    # Preserve positional arguments and serialized names for legacy runs.
+    # Preserve the original submit and cancel positional arguments.
     submit_latency_to_md_ms: int | None = None
     cancel_latency_to_md_ms: int | None = None
-    modify_latency_to_md_ms: int | None = None
+    # Reject old positional modify delays instead of shifting them into fill delta.
+    _: KW_ONLY
     fill_delta_vs_md_ms: int = 0
     # On a level venue, the share of a level's cancel that was ahead of an
     # order is (ahead / level) ** exponent; None keeps the simulator's 2.
@@ -45,15 +46,14 @@ class SimulatorConfig:
     order_entry_mode: Literal["single_key", "split_maker_taker"] | None = None
 
     # Use the shared base or both explicit totals, never a mix.
-    submit_latency_ms: int | None = field(default=None, kw_only=True)
+    submit_latency_ms: int | None = None
     # Explicit class delays already include speed bumps.
-    alo_submit_latency_ms: int | None = field(default=None, kw_only=True)
-    non_alo_submit_latency_ms: int | None = field(default=None, kw_only=True)
-    cancel_latency_ms: int | None = field(default=None, kw_only=True)
-    modify_latency_ms: int | None = field(default=None, kw_only=True)
+    alo_submit_latency_ms: int | None = None
+    non_alo_submit_latency_ms: int | None = None
+    cancel_latency_ms: int | None = None
 
     def __post_init__(self) -> None:
-        for action in ("submit", "cancel", "modify"):
+        for action in ("submit", "cancel"):
             if (
                 getattr(self, f"{action}_latency_ms") is not None
                 and getattr(self, f"{action}_latency_to_md_ms") is not None
@@ -79,10 +79,9 @@ class SimulatorConfig:
             "fill_delta_vs_md_ms": self.fill_delta_vs_md_ms,
         }
         for name in (
-            "submit_latency_to_md_ms", "cancel_latency_to_md_ms", "modify_latency_to_md_ms",
+            "submit_latency_to_md_ms", "cancel_latency_to_md_ms",
             "submit_latency_ms", "alo_submit_latency_ms", "non_alo_submit_latency_ms",
             "cancel_latency_ms",
-            "modify_latency_ms",
         ):
             value = getattr(self, name)
             if value is not None:

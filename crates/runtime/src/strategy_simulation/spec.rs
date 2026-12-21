@@ -537,8 +537,6 @@ struct RawSimulatorSpec {
     non_alo_submit_latency_ms: Option<u64>,
     #[serde(alias = "cancel_latency_to_md_ms")]
     cancel_latency_ms: u64,
-    #[serde(alias = "modify_latency_to_md_ms")]
-    modify_latency_ms: Option<u64>,
     #[serde(default)]
     fill_delta_vs_md_ms: i64,
     /// See `OrderBookExchangeSimulatorConfig::level_cancel_ahead_exponent`.
@@ -569,9 +567,7 @@ impl TryFrom<RawSimulatorSpec> for SimulatorSpec {
             raw.non_alo_submit_latency_ms,
         )
         .map_err(|error| format!("{}: {error}", raw.instrument))?;
-        let timing = OrderBookExchangeSimulatorConfig::with_latencies(
-            submit, raw.cancel_latency_ms, raw.modify_latency_ms,
-        );
+        let timing = OrderBookExchangeSimulatorConfig::with_latencies(submit, raw.cancel_latency_ms);
         Ok(Self {
             instrument: raw.instrument,
             timing: OrderBookExchangeSimulatorConfig {
@@ -732,6 +728,20 @@ mod tests {
         let old = serde_json::from_value::<SimulatorSpec>(input).unwrap();
         assert_eq!(current.timing, old.timing);
         assert_eq!(current.timing, OrderBookExchangeSimulatorConfig::new(12, 12));
+    }
+
+    #[test]
+    fn modify_delay_cannot_be_configured() {
+        for field in ["modify_latency_ms", "modify_latency_to_md_ms"] {
+            let input = serde_json::json!({
+                "instrument": "LIGHTER.BTCUSDCP",
+                "submit_latency_ms": 12,
+                "cancel_latency_ms": 10,
+                (field): 5
+            });
+            let error = serde_json::from_value::<SimulatorSpec>(input).unwrap_err();
+            assert!(error.to_string().contains(field));
+        }
     }
 
     #[test]
