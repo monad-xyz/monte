@@ -58,7 +58,7 @@
       "include-component-in-tag": false,
       "draft": true,
       "force-tag-creation": true,
-      "changelog-path": "CHANGELOG.md",
+      "skip-changelog": true,
       "extra-files": [
         {
           "type": "toml",
