@@ -20,9 +20,6 @@
 # It refuses a checkout with uncommitted changes, since those binaries would
 # match no commit the other host could check out.
 #
-# --check runs `cargo check --locked` on the release packages without building
-# release binaries (cannot be combined with --stage).
-#
 # Everything runs inside main so that a pull which changes this file cannot
 # change the script mid-run: sh has read all of it before main starts.
 set -eu
@@ -32,7 +29,7 @@ PACKAGES="-p monte-market-data -p monte-market-data-recorder
     -p monte-runtime -p monte-live-viewer"
 
 usage() {
-    echo "usage: build-release.sh [--pull] [--extension-manifest PATH] [--stage DIR] [--check]" >&2
+    echo "usage: build-release.sh [--pull] [--extension-manifest PATH] [--stage DIR]" >&2
     exit 2
 }
 
@@ -66,36 +63,22 @@ main() {
         exit 1
     fi
     pull=false
-    check_only=false
     stage=
     extension_manifest=${MONTE_CARGO_MANIFEST_PATH:-}
     while [ $# -gt 0 ]; do
         case "$1" in
             --pull) pull=true ;;
-            --check) check_only=true ;;
             --extension-manifest) [ $# -ge 2 ] || usage; extension_manifest=$2; shift ;;
             --stage) [ $# -ge 2 ] || usage; stage=$2; shift ;;
             *) usage ;;
         esac
         shift
     done
-    if $check_only && [ -n "$stage" ]; then
-        echo "build-release.sh: --check cannot be combined with --stage" >&2
-        exit 2
-    fi
     cd "$(dirname "$0")/../.."
     if $pull; then
         git pull --ff-only
     fi
     CARGO=$(resolve_cargo)
-    if $check_only; then
-        # shellcheck disable=SC2086 # PACKAGES is a list of arguments.
-        "$CARGO" check --locked $PACKAGES --bins
-        if [ -n "$extension_manifest" ]; then
-            "$CARGO" check --manifest-path "$extension_manifest" --bins
-        fi
-        exit 0
-    fi
     # Untracked files count only where the binaries are built from, the same
     # paths crates/build_git_commit.rs stamps -dirty for: cargo builds an
     # untracked src/bin/*.rs too.
