@@ -1482,6 +1482,59 @@ mod tests {
         }
     }
 
+    /// A refused cancel can leave a `cancel_and_submit` Quoter's old bid
+    /// resting beside its replacement. The refusal evaluates the side again,
+    /// which keeps one bid and cancels the other, in either order.
+    #[test]
+    fn cancel_and_submit_cancels_a_bid_whose_cancel_was_refused() {
+        let quoter = Quoter::with_price_change_mode(
+            sample_actor_params("Quoter:q1"),
+            0.5,
+            QuoterPriceChangeMode::CancelAndSubmit,
+        );
+        let new = resting_order(Side::Buy, 99.98, 1000.0);
+        let old = resting_order(Side::Buy, 99.5, 1000.0);
+        let refused = ActorOrderEvent {
+            timestamp: 2,
+            internal_order_id: old.internal_order_id.clone(),
+            actor_id: "Quoter:q1".into(),
+            instrument: "KURU1.MONUSDC".into(),
+            side: Side::Buy,
+            status: ActorOrderStatus::Resting,
+            remaining_quantity: old.remaining_quantity,
+            filled_quantity: 0.0,
+            event: ActorOrderEventKind::CancelRejected {
+                reason: "transient".into(),
+            },
+        };
+
+        // Kept, the new bid is already at the desired price: only the old
+        // one goes.
+        let orders = vec![new.clone(), old.clone()];
+        let context = ctx(0.0, StrategyMode::Normal, true, orders.clone());
+        assert_eq!(
+            intents_on_side(&quoter.on_order_event(&context, &refused), Side::Buy, &orders),
+            vec![cancel_order(&old)]
+        );
+
+        // Kept, the old bid is repriced as usual: the side is cancelled and
+        // a new bid submitted, so one bid is left either way.
+        let orders = vec![old.clone(), new.clone()];
+        let context = ctx(0.0, StrategyMode::Normal, true, orders.clone());
+        assert_eq!(
+            intents_on_side(&quoter.on_order_event(&context, &refused), Side::Buy, &orders),
+            vec![
+                cancel_order(&new),
+                OrderIntent::Cancel {
+                    actor_id: ActorId::from("Quoter:q1"),
+                    instrument: InstrumentId::from("KURU1.MONUSDC"),
+                    side: Side::Buy,
+                },
+                submit_limit(Side::Buy, 99.98),
+            ]
+        );
+    }
+
     #[test]
     fn quoter_all_modes_skip_noop_same_quote_reprice_on_rounding_boundary() {
         let modes = [

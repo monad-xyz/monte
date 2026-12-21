@@ -189,6 +189,13 @@ impl Actor for Quoter {
             {
                 self.on_signal_update(ctx)
             }
+            // A refused cancel can leave the old order resting beside its
+            // replacement. Evaluating the side again cancels it.
+            ActorOrderEventKind::CancelRejected { .. }
+                if self.price_change_mode == QuoterPriceChangeMode::CancelAndSubmit =>
+            {
+                self.on_signal_update(ctx)
+            }
             _ => Vec::new(),
         }
     }
@@ -282,6 +289,12 @@ impl Quoter {
             self.submit_limit_side(ctx, side, desired_price, desired_quantity, intents);
             return;
         };
+        if self.price_change_mode == QuoterPriceChangeMode::CancelAndSubmit {
+            // One order per side: keep this one and cancel any other.
+            let others = side_orders(ctx, side)
+                .filter(|order| order.internal_order_id != resting.internal_order_id);
+            self.cancel_orders(ctx, others, intents);
+        }
         if resting.status == ActorOrderStatus::PendingSubmit && !ctx.can_cancel_pending_submit {
             return;
         }
