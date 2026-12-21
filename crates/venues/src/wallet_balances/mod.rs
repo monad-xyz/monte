@@ -125,6 +125,7 @@ pub enum BalanceSource {
     },
     /// Polymarket CLOB account (authenticated via L2 HMAC-SHA256).
     Polymarket(crate::polymarket::PolymarketBalanceParams),
+    Ondo(crate::ondo::Account),
     /// QFEX perpetual account (authenticated via HMAC-SHA256 headers).
     Qfex(crate::qfex::QfexBalanceParams),
     Kalshi(crate::kalshi::KalshiBalanceParams),
@@ -166,6 +167,7 @@ impl BalanceReader {
             | BalanceSource::Bitget { .. }
             | BalanceSource::Coinbase { .. }
             | BalanceSource::Polymarket(_)
+            | BalanceSource::Ondo(_)
             | BalanceSource::Qfex(_)
             | BalanceSource::Kalshi(_)
             | BalanceSource::Travix { .. } => {
@@ -195,6 +197,7 @@ impl BalanceReader {
             BalanceSource::Polymarket(params) => {
                 crate::polymarket::read_polymarket_wallet_balances(params).map_err(EvmError::new)
             }
+            BalanceSource::Ondo(account) => account.balances().map_err(EvmError::new),
             BalanceSource::Qfex(params) => {
                 crate::qfex::rest::read_wallet_balances_blocking(params)
             }

@@ -128,6 +128,7 @@ mod tests {
             "KRAKEN.BTCUSD",
             "KRAKEN.BTCUSDP",
             "QFEX.AAPLUSDP",
+            "ONDO.BTCUSDP",
             "POLYMARKET.FED-JAN-2027_YES_01234567",
         ] {
             assert!(supported(instrument), "{instrument}");

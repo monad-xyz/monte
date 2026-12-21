@@ -36,6 +36,7 @@ recorder.
 | [Pendle V2 AMM (PENDLE)](pendle.md) | Monad | N/A | Levels (AMM curve) | Atomic | Yes (RPC) | Signals only | No |
 | [Pendle LOB](pendle-lob.md) | Off-chain (Ethereum, Monad, HyperEVM, Base, Arbitrum One) | N/A | Levels (images) | No trades | Live-only | Signals only | No |
 | [Polymarket](polymarket.md) | Polygon | London (AWS `eu-west-2`) | Levels (diffs) | Book leads | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/polymarket.md) |
+| [Ondo Perps](ondo.md) | Off-chain | Unknown | Levels (100 per side) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/ondo.md) |
 | [QFEX](qfex.md) | Off-chain | Tokyo (AWS `ap-northeast-1`) | Levels (500 ms snapshots) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/qfex.md) |
 | [Travix](travix.md) | Off-chain (Monad) | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | No local cleaning | Live-only | Yes (Levels) | [Yes](../order-entry/travix.md) |
 | [Uniswap v3 (UNIV3)](univ3.md) | many | N/A | Levels (AMM curve) | Atomic | Yes (RPC) | Yes (CLMM) | [Yes](../order-entry/univ3.md) |

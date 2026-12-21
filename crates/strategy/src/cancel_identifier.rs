@@ -25,6 +25,7 @@ pub fn cancel_identifier_for_exchange(exchange: &SourceExchange) -> CancelOrderI
         SourceExchange::Hyperliquid => "HYPERLIQUID",
         SourceExchange::Kraken | SourceExchange::KrakenFutures => "KRAKEN",
         SourceExchange::Kucoin => "KUCOIN",
+        SourceExchange::Ondo => "ONDO",
         SourceExchange::Kuru => "KURU1",
         SourceExchange::Kuru2 => "KURU2",
         SourceExchange::Lighter => "LIGHTER",

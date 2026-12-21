@@ -69,7 +69,7 @@ impl QueueModel {
             // 20-level full book image every 500 ms while `trade` prints in
             // real time (167-497 ms before the next L2 image that reflects it),
             // so `images: true` and `book_lead_ns: 0`.
-            SourceExchange::Qfex => levels(true, 0),
+            SourceExchange::Ondo | SourceExchange::Qfex => levels(true, 0),
             SourceExchange::Hyperliquid => {
                 if instrument.as_str().starts_with("HYPERLIQUID.OUTCOME.") {
                     // HIP-4 outcomes record l2 (~540 ms images) + per-block

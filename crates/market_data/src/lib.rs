@@ -52,6 +52,7 @@ mod merged_book;
 pub mod monad_blocks;
 pub mod nats_auth;
 pub mod okx;
+pub mod ondo;
 mod okx_book_merger;
 mod onchain;
 pub mod pendle;

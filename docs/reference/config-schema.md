@@ -113,7 +113,7 @@ must not contain `strategy` or `strategy_path`.
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `strategy_id` | yes | Strategy identifier in `StrategyName:identifier` form. |
-| `venue` | one of `venue`, `venues` | Venue config, tagged by `type`: `Kuru2`, `Crystal`, `AftermathPerps`, `HelloTrade`, `Hyperliquid`, `Kraken`, `Lighter`, `Atlas`, `Based`, `EdgeX`, `Extended`, `Okx`, `Binance`, `Bitget`, `Bybit`, `Coinbase`, `Polymarket`, `Qfex`, `Kalshi`, `Travix`, `Univ3`, or `Univ4`. |
+| `venue` | one of `venue`, `venues` | Venue config, tagged by `type`: `Kuru2`, `Crystal`, `AftermathPerps`, `HelloTrade`, `Hyperliquid`, `Kraken`, `Lighter`, `Atlas`, `Based`, `EdgeX`, `Extended`, `Okx`, `Binance`, `Bitget`, `Bybit`, `Coinbase`, `Polymarket`, `Ondo`, `Qfex`, `Kalshi`, `Travix`, `Univ3`, or `Univ4`. |
 | `venues` | one of `venue`, `venues` | A list of venue configs, for a strategy trading several venues: one per instrument its actors trade. Errors name each as `venues[i]`. See [Several Venues](../operations/live-strategies.md#several-venues). |
 | `onchain_blocks` | no | Which blocks on-chain feeds follow: `finalized` (the default) or `proposed`, on the live stream's proposed channel. See [Proposed Channel](market-data-spec/onchain-engine.md#proposed-channel). |
 | `post_trade` | no | Post-trade writer settings: `async_queue_capacity`. Output paths are not config; `monte_bot` writes to `--output-dir` (see [Output Files](../operations/live-strategies.md#output-files)), and `jsonl_path`, `actions_csv_path`, and `responses_csv_path` are rejected. |
@@ -197,13 +197,13 @@ for subject-resolution rules and validation commands.
 
 Every venue type also takes `private_key_env`, the environment variable its
 signing key is read from (default `STRATEGY_PRIVATE_KEY`), except `Okx`,
-`Based`, `Binance`, `Bitget`, `Bybit`, `Qfex`, and `Kalshi` (which defaults to `KALSHI_PRIVATE_KEY_PEM`),
+`Based`, `Binance`, `Bitget`, `Bybit`, `Ondo`, `Qfex`, and `Kalshi` (which defaults to `KALSHI_PRIVATE_KEY_PEM`),
 which use API credentials instead of a wallet key. Venues may share a
 key only where their nonces cannot collide: at most one venue per key sends
 its own transactions (Crystal, `Kuru2` with `order_entry` `direct`),
 at most one signs Kuru Relay intents (`Kuru2` through Relay), and an
 AftermathPerps, HelloTrade, Hyperliquid, Kraken, Lighter, Atlas, EdgeX, Extended, Coinbase,
-Polymarket, QFEX, Kalshi, or Travix venue shares its key with nothing.
+Polymarket, Ondo Perps, QFEX, Kalshi, or Travix venue shares its key with nothing.
 
 `venue` fields by `type`:
 
@@ -287,6 +287,7 @@ Polymarket, QFEX, Kalshi, or Travix venue shares its key with nothing.
   optional `api_key_name_env` (default `COINBASE_API_KEY_NAME`), and optionally
   `shutdown_grace_secs`; see
   [Coinbase Order Entry](../venues/order-entry/coinbase.md).
+- `Ondo` requires `instrument`, `market`, `account_id` and `tick_size`. See [Ondo Perps Order Entry](../venues/order-entry/ondo.md) for API credentials and order caps.
 - `Qfex`: `instrument`, `symbol` (native symbol such as `AAPL-USD`),
   `tick_size`, and optionally `rest_url`, `websocket_url`, `account_id`,
   `builder_code`, `dark` (default `false`), `cancel_on_disconnect` (default

@@ -1,7 +1,7 @@
 //! Shared sequenced-OBU category recorder for venues whose public venue
-//! streams pair a sequenced order-book channel (snapshot + incremental diffs
+//! streams pair a sequenced order-book channel (full images or incremental diffs
 //! with first/last sequence bounds) with a public trades channel on one
-//! WebSocket per market category (EdgeX, Gate and KuCoin).
+//! WebSocket per market category (EdgeX, Gate, KuCoin and Ondo).
 //!
 //! Each venue implements [`SequencedObuVenue`] to supply its config loader,
 //! wire parser, subscribe/resubscribe frames, and heartbeat ping frame. This
@@ -257,6 +257,10 @@ pub(crate) struct ParsedTrade<E = ()> {
 }
 
 pub(crate) trait SequencedObuVenue: Send + Sync + 'static {
+    /// Full images on every update need neither a merged book nor synthetic images.
+    const IMAGES_ONLY: bool = false;
+    /// One sequence number per message, per market, on the trade channel.
+    const SEQUENCED_TRADE_BATCHES: bool = false;
     const LABEL: &'static str;
     const VENUE_ID: &'static str;
     const EXCHANGE_KEY: &'static str;
@@ -546,7 +550,11 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
         let now_ns = now_timestamp_ns()?;
         for market in self.markets.values_mut() {
             market.consecutive_gaps = 0;
-            let cleared = market.book.invalidate_all();
+            let cleared = if market.images_only {
+                invalidate_images(&mut market.last_trade_batch)
+            } else {
+                market.book.invalidate_all()
+            };
             market.emit_merged_update(cleared, false, now_ns, None, now_ns, None)?;
         }
         self.flush_live()?;
@@ -691,6 +699,18 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
         let Some(market) = self.markets.get_mut(&obu.pair) else {
             return Ok(());
         };
+        if V::IMAGES_ONLY {
+            return market.append_event(
+                obu.timestamp_ns,
+                obu.event_timestamp_ns,
+                received_timestamp_ns,
+                Some(obu.last_seq),
+                ObuPayload::Snapshot {
+                    bids: obu.bids,
+                    asks: obu.asks,
+                },
+            );
+        }
         if !obu.incremental {
             let applied =
                 market
@@ -813,6 +833,30 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
         trades: Vec<ParsedTrade<V::TradeExtra>>,
         received_timestamp_ns: i64,
     ) -> Result<()> {
+        if V::SEQUENCED_TRADE_BATCHES
+            && let Some(first) = trades.first()
+            && let Some(market) = self.markets.get_mut(&first.pair)
+        {
+            let seq = first.source_sequence.context("missing trade sequence")?;
+            if trades
+                .iter()
+                .any(|t| t.pair != first.pair || t.source_sequence != Some(seq))
+            {
+                bail!("{} mixed trade batch", V::LABEL);
+            }
+            if let Some(prev) = market.last_trade_batch.replace(seq) {
+                if prev == seq {
+                    return Ok(());
+                }
+                if prev.checked_add(1) != Some(seq) {
+                    bail!(
+                        "{} {} trade sequence gap: {prev} to {seq}",
+                        V::LABEL,
+                        first.pair
+                    );
+                }
+            }
+        }
         for trade in trades {
             if trade.timestamp_ns < self.min_event_timestamp_ns {
                 continue;
@@ -923,11 +967,13 @@ fn minute_image_waits_for_depth_after_a_leading_print() {
 }
 
 struct MarketRuntime {
+    images_only: bool,
     config: MarketConfig,
     book: MergedBook,
     consecutive_gaps: u32,
     next_image_ns: Option<i64>,
     image_clock: ImageClock,
+    last_trade_batch: Option<i64>,
     live: LiveBatcher,
     writer: BackgroundAvroWriter,
 }
@@ -980,11 +1026,13 @@ impl MarketRuntime {
             },
         )?;
         Ok(Self {
+            images_only: V::IMAGES_ONLY,
             config,
             book: MergedBook::new(depth_specs),
             consecutive_gaps: 0,
             next_image_ns: None,
             image_clock: ImageClock::new(live.instrument_id()),
+            last_trade_batch: None,
             live,
             writer,
         })
@@ -1085,12 +1133,21 @@ impl MarketRuntime {
         source_sequence: Option<i64>,
         payload: LevelPayload<E>,
     ) -> Result<()> {
-        let updates = payload.live_updates_for(
-            ArchivedTradeSide::Aggressor,
-            self.live.instrument_id(),
-            live_received_timestamp_ns,
-            crate::replay::venue_time(live_timestamp_ns, live_received_timestamp_ns),
-        );
+        let updates = if self.images_only {
+            image_updates(
+                self.live.instrument_id(),
+                &payload,
+                live_timestamp_ns,
+                live_received_timestamp_ns,
+            )?
+        } else {
+            payload.live_updates_for(
+                ArchivedTradeSide::Aggressor,
+                self.live.instrument_id(),
+                live_received_timestamp_ns,
+                crate::replay::venue_time(live_timestamp_ns, live_received_timestamp_ns),
+            )
+        };
         let sequence_number = self.live.add(
             live_timestamp_ns,
             live_received_timestamp_ns,
@@ -1126,5 +1183,83 @@ impl MarketRuntime {
             ])
         });
         Ok(())
+    }
+}
+
+// Full images bypass MergedBook, so it cannot invalidate a previous session.
+fn invalidate_images(last_trade_batch: &mut Option<i64>) -> MergedUpdate {
+    *last_trade_batch = None;
+    MergedUpdate::Snapshot {
+        bids: Vec::new(),
+        asks: Vec::new(),
+    }
+}
+
+#[test]
+fn ondo_disconnect_unseeds_and_forgets_trade_sequence() {
+    let mut last = Some(42);
+    assert_eq!(
+        invalidate_images(&mut last),
+        MergedUpdate::Snapshot {
+            bids: vec![],
+            asks: vec![],
+        }
+    );
+    assert_eq!(last, None);
+}
+
+// Preserve the venue clock on each print even when LiveBatcher combines rows.
+// The flat wire variants only carry the envelope clock.
+fn image_updates<E>(
+    instrument: &monte_core::InstrumentId,
+    payload: &LevelPayload<E>,
+    venue_ns: i64,
+    received_ns: i64,
+) -> Result<Vec<crate::live_publish::LiveMarketDataUpdate>> {
+    use crate::replay::level_archive::{LevelEvent, LevelEventKind};
+    let kind = match payload {
+        LevelPayload::Snapshot { bids, asks } => LevelEventKind::Snapshot {
+            bids: bids.clone(),
+            asks: asks.clone(),
+        },
+        LevelPayload::Trade {
+            side, price, size, ..
+        } => LevelEventKind::Trade {
+            side: *side,
+            price: *price,
+            size: *size,
+            book_trade: true,
+            extra: Default::default(),
+        },
+        LevelPayload::L2Update { .. } => bail!("unexpected delta on image stream"),
+    };
+    let event = LevelEvent {
+        timestamp_ns: received_ns,
+        venue_timestamp_ns: crate::replay::venue_time(venue_ns, received_ns),
+        source_sequence: None,
+        kind,
+    };
+    Ok(crate::live_publish::live_updates_from_market_data_updates(
+        event.into_updates(instrument.clone())?,
+    ))
+}
+
+#[test]
+fn ondo_live_prints_preserve_common_venue_time_across_receipts() {
+    use crate::live_publish::LiveMarketDataUpdate;
+    for received in [110, 120] {
+        let trade = ObuPayload::Trade {
+            side: Side::Sell,
+            price: 10.,
+            size: 1.,
+            trade_id: received.to_string(),
+            extra: (),
+        };
+        let updates = image_updates(&"ONDO.BTCUSDP".into(), &trade, 100, received).unwrap();
+        let LiveMarketDataUpdate::Update(update) = &updates[0] else {
+            panic!()
+        };
+        assert_eq!(update.header.venue_timestamp_ns, Some(100));
+        assert_eq!(update.header.timestamp_ns, received as u64);
     }
 }

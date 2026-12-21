@@ -623,6 +623,7 @@ class MarketDataCatalogTests(unittest.TestCase):
             "hyperliquid/events/MON": "HYPERLIQUID.MONUSDCP",
             "kraken/events/BTC-USD": "KRAKEN.BTCUSD",
             "kraken/events/PF_XBTUSD": "KRAKEN.BTCUSDP",
+            "ondo/perp/events/BTC-USD.P": "ONDO.BTCUSDP",
             "okx/swap/events/MON-USDT-SWAP": "OKX.MONUSDTP",
             "lighter/perp/events/BTC": "LIGHTER.BTCUSDCP",
             "binance/usdm/events/XAUTUSDT": "BINANCE.XAUTUSDTP",

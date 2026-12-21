@@ -83,6 +83,7 @@ impl RecorderStream {
             SourceExchange::Hyperliquid
                 | SourceExchange::HelloTrade
                 | SourceExchange::PendleLob
+                | SourceExchange::Ondo
                 | SourceExchange::Qfex
                 | SourceExchange::Upbit
                 | SourceExchange::Other(_)

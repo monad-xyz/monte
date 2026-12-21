@@ -72,6 +72,7 @@ RECORDER_NATS_VENUES: dict[str, str] = {
     "kraken_recorder": "kraken",
     "kucoin_recorder": "kucoin",
     "edgex_recorder": "edgex",
+    "ondo_recorder": "ondo",
     "extended_recorder": "extended",
     "kuru_recorder": "kuru",
     "kuru2_recorder": "kuru2",

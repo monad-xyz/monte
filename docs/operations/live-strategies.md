@@ -93,7 +93,7 @@ Key guarantees:
 - There is no per-venue flag: `--live` reads each venue's `type` from
   `runtime.json` (`Kuru2`, `Crystal`, `AftermathPerps`, `HelloTrade`, `Hyperliquid`,
   `Kraken`, `Lighter`, `Atlas`, `Based`, `EdgeX`, `Extended`, `Okx`, `Binance`, `Bitget`, `Bybit`,
-  `Coinbase`, `Polymarket`, `Qfex`, or `Travix`). Retired KURU1 (`Kuru1` / `Kuru`) configs are refused.
+  `Coinbase`, `Polymarket`, `Ondo`, `Qfex`, or `Travix`). Retired KURU1 (`Kuru1` / `Kuru`) configs are refused.
 
 ## Shadow Mode
 
@@ -282,6 +282,7 @@ are uniform across venues:
 | `BITGET_API_KEY`, `BITGET_API_SECRET`, `BITGET_API_PASSPHRASE` | Bitget | Yes, or `api_*_env` | |
 | `BASED_API_KEY`, `BASED_API_SECRET` | Based | Yes, or `api_*_env` | |
 | `BYBIT_API_KEY`, `BYBIT_API_SECRET` | Bybit | Yes, or `api_*_env` | |
+| `ONDO_API_KEY`, `ONDO_API_SECRET` | [Ondo Perps](../venues/order-entry/ondo.md) | Yes, or `api_*_env` | Keep both prefixes |
 | `QFEX_API_KEY`, `QFEX_API_SECRET` | QFEX | Yes, or `api_*_env` | |
 | `KALSHI_API_KEY_ID`, `KALSHI_PRIVATE_KEY_PEM` | Kalshi | Yes, or `*_env` | Ed25519 or RSA PEM private key |
 | `RPC_URL` (or `<CHAIN>_RPC_URL`) | Kuru2, Crystal, Univ3, Univ4 | Yes (`https://` required; `RPC_URL` on Monad, or `ETHEREUM_RPC_URL` / `HYPEREVM_RPC_URL` / `BASE_RPC_URL` / `ARBITRUM_RPC_URL` / `ELYSIUM_RPC_URL` for non-Monad Univ3/Univ4) | |
@@ -300,7 +301,7 @@ are uniform across venues:
   `COINBASE_API_KEY_NAME` and `STRATEGY_PRIVATE_KEY` (the CDP private key);
   Polymarket needs `STRATEGY_PRIVATE_KEY` (Polygon EVM key) and
   `POLYMARKET_API_KEY`, `POLYMARKET_API_SECRET`, `POLYMARKET_API_PASSPHRASE`;
-  OKX, Based, Binance, Bitget, Bybit, QFEX, and Kalshi use their own API credential variables
+  OKX, Based, Binance, Bitget, Bybit, Ondo Perps, QFEX, and Kalshi use their own API credential variables
   instead of `STRATEGY_PRIVATE_KEY`.
 - **Monad gas fees** (`gas_limit * min(max_fee, base_fee + priority_fee)`):
   - Neither gas variable set: `max_fee` follows `eth_gasPrice` (refreshed every

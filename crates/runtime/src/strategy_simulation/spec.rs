@@ -1245,6 +1245,7 @@ mod tests {
             "OKX.BTCUSDT",
             "OKX.BTCUSDTP",
             "QFEX.AAPLUSDP",
+            "ONDO.BTCUSDP",
             "UNIV3.143.MONUSDC_3000",
             "UNIV4.143.MONUSDC_500",
         ] {
@@ -1324,6 +1325,7 @@ mod tests {
             "HYPERLIQUID.OUTCOME.53892_YES",
             "KRAKEN.BTCUSD",
             "QFEX.AAPLUSDP",
+            "ONDO.BTCUSDP",
         ] {
             on_venue_time(instrument).unwrap();
         }

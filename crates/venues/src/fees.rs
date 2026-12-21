@@ -65,6 +65,8 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // Gate's VIP 0 spot and USDT perpetual rates (gate.com/fee), 2026-12.
         gate::VENUE if perp => bps(2.0, 5.0),
         gate::VENUE => bps(10.0, 10.0),
+        // Ondo /v1/markets makerFee and takerFee, 2026-12-21.
+        crate::ondo::VENUE => bps(2.0, 5.0),
         // KuCoin's VIP 0 Class A spot and futures rates (kucoin.com/vip/privilege), 2026-12.
         kucoin::VENUE if perp => bps(2.0, 6.0),
         kucoin::VENUE => bps(10.0, 10.0),

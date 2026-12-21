@@ -1210,6 +1210,28 @@ fn validate_separate_signing_keys(
         errors,
     );
     crate::venues::bitget::validate_bitget_multi_venue(venues, listed_venues, errors);
+    validate_distinct_api_key_envs(
+        venues,
+        listed_venues,
+        "api_key_env",
+        |venue| match venue {
+            VenueConfig::Ondo(v) => Some(v.api_key_env()),
+            _ => None,
+        },
+        |paths, name| format!("{paths} share Ondo API key {name}. Use a separate key per venue"),
+        errors,
+    );
+    validate_distinct_api_key_envs(
+        venues,
+        listed_venues,
+        "account_id",
+        |venue| match venue {
+            VenueConfig::Ondo(v) => Some(v.account_id.as_str()),
+            _ => None,
+        },
+        |paths, _| format!("{paths} share an Ondo account. Use a separate account per venue"),
+        errors,
+    );
     crate::venues::qfex::validate_qfex_multi_venue(venues, listed_venues, errors);
     crate::venues::kalshi::validate_kalshi_multi_venue(venues, listed_venues, errors);
 }
@@ -1282,6 +1304,7 @@ pub(crate) fn validate_venue(venue: &VenueConfig, errors: &mut Vec<ValidationErr
         }
         VenueConfig::Bitget(config) => crate::venues::bitget::validate_bitget_venue(config, errors),
         VenueConfig::Bybit(config) => crate::venues::bybit::validate_bybit_venue(config, errors),
+        VenueConfig::Ondo(config) => config.validate(errors),
         VenueConfig::Qfex(config) => crate::venues::qfex::validate_qfex_venue(config, errors),
         VenueConfig::Kalshi(config) => crate::venues::kalshi::validate_kalshi_venue(config, errors),
         VenueConfig::Travix(config) => {

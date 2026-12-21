@@ -66,6 +66,7 @@ const BASE_UNIT_VENUES: &[&str] = &[
     // No sizes: each side replays at `pyth::NOMINAL_QUANTITY` base units.
     monte_venues::pyth::VENUE,
     monte_venues::qfex::VENUE,
+    monte_venues::ondo::VENUE,
     monte_venues::travix::VENUE,
 ];
 

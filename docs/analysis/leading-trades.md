@@ -420,3 +420,9 @@ The Rust recorder confirmed this with nanosecond receive times. Of
 In 144 cases the print led by up to 185.351 ms. The other 33 shared
 a socket read with the reduction. All 521 ticket IDs were distinct and
 each trade's price times base size matched its reported value.
+
+## Ondo Perps
+
+Enable trade cleaning on the 100-level feed. In the 2026-12-21 capture
+35 exactly matched trades led the next applicable reduction and one tied.
+See [Ondo Perps measurements](../concepts/simulator-fill-model/level-venue-measurements.md#ondo-perps).

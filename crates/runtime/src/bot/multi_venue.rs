@@ -624,6 +624,7 @@ pub(super) fn live_runtime(
             | VenueConfig::Bitget(_)
             | VenueConfig::Bybit(_)
             | VenueConfig::Coinbase(_)
+            | VenueConfig::Ondo(_)
             | VenueConfig::Qfex(_)
             | VenueConfig::Travix(_)
             | VenueConfig::Polymarket(_)
@@ -809,6 +810,14 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                 by_address.entry(funder_fp).or_default().push(venue);
                 signer_addr
             }
+            VenueConfig::Ondo(v) => {
+                let account = crate::wallet_telemetry::ondo_account(v).map_err(CliError::Live)?;
+                by_address
+                    .entry(format!("ondo:account:{}", v.account_id))
+                    .or_default()
+                    .push(venue);
+                format!("ondo:api:{}", account.fingerprint())
+            }
             VenueConfig::Qfex(qfex) => {
                 let creds = crate::qfex::qfex_credentials(qfex)
                     .map_err(|error| CliError::Live(format!("QFEX: {error}")))?;
@@ -886,6 +895,10 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                         {
                             "account_address"
                         }
+                        VenueConfig::Ondo(_) if address.starts_with("ondo:account:") => {
+                            "account_id"
+                        }
+                        VenueConfig::Ondo(v) => v.api_key_env(),
                         VenueConfig::Qfex(_) if address.starts_with("qfex:account:") => {
                             "account_id"
                         }

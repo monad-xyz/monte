@@ -110,6 +110,27 @@ pub fn build_worker_live_venue(
             let (live, order_rules) = coinbase::build_coinbase_live_venue(config)?;
             Ok((live, coinbase::coinbase_shutdown_grace(venue), order_rules))
         }
+        VenueConfig::Ondo(v) => {
+            let (instrument, tick_size) = crate::instrument_and_tick_size(config)?;
+            let err = RuntimeBuildError::Venue;
+            let account = crate::wallet_telemetry::ondo_account(v).map_err(err)?;
+            crate::wallet_lock::claim_account(&format!("ondo-key-{}", account.fingerprint()))?;
+            crate::wallet_lock::claim_account(&format!("ondo-account-{}", v.account_id))?;
+            let (live, def) = monte_venues::ondo::connect(account, instrument, tick_size)
+                .map_err(|e| err(e.to_string()))?;
+            let rules = crate::order_rules::step_order_rules(
+                "quantity_step",
+                &def.quantity_step,
+                &Some(def.min_quantity),
+                &None,
+            )
+            .map_err(err)?;
+            Ok((
+                guard(live, v.max_order_quantity, v.max_order_quote_notional),
+                Duration::from_secs(15),
+                rules,
+            ))
+        }
         VenueConfig::Qfex(venue) => {
             let (live, order_rules) = crate::qfex::build_qfex_live_venue(config)?;
             Ok((live, crate::qfex::qfex_shutdown_grace(venue), order_rules))

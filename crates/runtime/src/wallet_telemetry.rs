@@ -113,6 +113,7 @@ impl WalletMonitor {
             VenueConfig::Bitget(v) => v.instrument.clone(),
             VenueConfig::Bybit(v) => v.instrument.clone(),
             VenueConfig::Coinbase(v) => v.instrument.clone(),
+            VenueConfig::Ondo(v) => v.instrument.clone(),
             VenueConfig::Qfex(v) => v.instrument.clone(),
             VenueConfig::Kalshi(v) => v.instrument.clone(),
             VenueConfig::Travix(v) => v.instrument.clone(),
@@ -422,6 +423,7 @@ pub(crate) fn balance_reader(
                 signer,
             }
         }
+        VenueConfig::Ondo(v) => BalanceSource::Ondo(ondo_account(v)?),
         VenueConfig::Qfex(v) => {
             let rest_url = crate::qfex::qfex_endpoints(v).rest_url;
             let venue_symbol = v
@@ -550,6 +552,7 @@ fn balance_rpc_url(source: &BalanceSource) -> Result<Option<String>, String> {
         | BalanceSource::Bitget { .. }
         | BalanceSource::Bybit { .. }
         | BalanceSource::Coinbase { .. }
+        | BalanceSource::Ondo(_)
         | BalanceSource::Qfex(_)
         | BalanceSource::Kalshi(_)
         | BalanceSource::Travix { .. }
@@ -673,4 +676,15 @@ mod tests {
         };
         assert_eq!(balance_rpc_url(&source), Ok(None));
     }
+}
+
+pub(crate) fn ondo_account(
+    v: &monte_config::OndoVenueConfig,
+) -> Result<monte_venues::ondo::Account, String> {
+    monte_venues::ondo::Account::new(
+        v.account_id.clone(),
+        v.market.clone(),
+        monte_venues::strategy_key::from_env_named(v.api_key_env())?,
+        monte_venues::strategy_key::from_env_named(v.api_secret_env())?,
+    )
 }

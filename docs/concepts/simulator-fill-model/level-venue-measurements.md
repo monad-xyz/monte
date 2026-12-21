@@ -37,6 +37,7 @@ Each venue's book messages and book lead are set in
 | Lighter | Changes | Trades first | none |
 | OKX (spot, swap) | Changes every 100 ms | Trades first | none |
 | Polymarket (prediction market) | Changes (`price_change`) + post-match `book` | Book first (90–95% of trades, p50 21.6 ms, p90 39.5 ms) | 50 ms |
+| Ondo Perps | Image of 100 levels per side | Trades first | none |
 | QFEX | Image of 20 levels a side, every 500 ms | Trades first | none |
 
 ## How trades were matched
@@ -340,3 +341,13 @@ at nanosecond resolution. Of 177 matches, 33 shared a read. In the
 35-second Quoter fixture, four bid moves reached resting sells and four
 ask moves reached resting buys. These eight passive fills come from book
 crosses, with no additional fills from the 52 recorded trades.
+
+## Ondo Perps
+
+On 2026-12-21 we observed 99 prints across BTC, ETH, SOL, HYPE, NVDA
+and SPCX. For each passive side and price, we summed prints by venue
+time between consecutive images. For 36 prints their sum exactly matched
+the depth reduction. Of these, 35 arrived before the image and one tied at
+millisecond resolution. The largest trade lead was 271 ms. We excluded
+ambiguous reductions and replenishments. Use `images = true` and
+`book_lead_ns = 0`. Recheck on a larger sample if the feed changes.

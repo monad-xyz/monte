@@ -15,6 +15,7 @@ pub(crate) mod kuru;
 pub(crate) mod lighter;
 pub(crate) mod okx;
 pub(crate) mod polymarket;
+mod ondo;
 pub(crate) mod qfex;
 pub(crate) mod travix;
 
@@ -60,5 +61,6 @@ pub use polymarket::{
     DEFAULT_POLYMARKET_API_SECRET_ENV, PolymarketNetworkConfig, PolymarketSignatureTypeConfig,
     PolymarketVenueConfig,
 };
+pub use ondo::OndoVenueConfig;
 pub use qfex::{DEFAULT_QFEX_API_KEY_ENV, DEFAULT_QFEX_API_SECRET_ENV, QfexVenueConfig};
 pub use travix::{TravixNetworkConfig, TravixVenueConfig};

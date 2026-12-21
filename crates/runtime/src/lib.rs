@@ -429,6 +429,7 @@ fn cancel_identifier_for_venue(venue: &VenueConfig) -> CancelOrderIdentifier {
         VenueConfig::Bitget(_) => SourceExchange::Bitget,
         VenueConfig::Bybit(_) => SourceExchange::Bybit,
         VenueConfig::Coinbase(_) => SourceExchange::Coinbase,
+        VenueConfig::Ondo(_) => SourceExchange::Ondo,
         VenueConfig::Qfex(_) => SourceExchange::Qfex,
         VenueConfig::Kalshi(_) => SourceExchange::Kalshi,
         VenueConfig::Travix(_) => SourceExchange::Travix,

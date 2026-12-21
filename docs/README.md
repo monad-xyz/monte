@@ -79,6 +79,7 @@ and process layout.
 | Pendle V2 AMM (PENDLE) | [✓](venues/market-data/pendle.md) |  | Monad | PT, YT (AMM) | Levels, drawn from each pool |
 | Pendle LOB | [✓](venues/market-data/pendle-lob.md) |  | Off-chain (Ethereum, Monad, HyperEVM, Base, Arbitrum One) | PT, YT (limit book) | Levels (images) |
 | Polymarket | [✓](venues/market-data/polymarket.md) | [✓](venues/order-entry/polymarket.md) | Polygon | Prediction market | Levels |
+| Ondo Perps | [✓](venues/market-data/ondo.md) | [✓](venues/order-entry/ondo.md) | Off-chain | Perpetual | Levels |
 | QFEX | [✓](venues/market-data/qfex.md) | [✓](venues/order-entry/qfex.md) | Off-chain | Perpetual | Levels |
 | Travix | [✓](venues/market-data/travix.md) | [✓](venues/order-entry/travix.md) | Off-chain (Monad) | Perpetual | Levels |
 | Uniswap v3 (UNIV3) | [✓](venues/market-data/univ3.md) | [✓](venues/order-entry/univ3.md) | many | Spot (AMM) | Levels, drawn from each pool |

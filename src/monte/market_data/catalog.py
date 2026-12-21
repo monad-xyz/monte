@@ -230,6 +230,7 @@ MARKET_DIR_LAYOUTS: dict[str, tuple[frozenset[str], int, int]] = {
     "bybit": (frozenset({"events"}), 2, 4),
     "gate": (frozenset({"events"}), 2, 4),
     "kucoin": (frozenset({"events"}), 2, 4),
+    "ondo": (frozenset({"events"}), 2, 4),
     "okx": (frozenset({"events"}), 2, 4),
     "edgex": (frozenset({"events"}), 2, 4),
     "extended": (frozenset({"events"}), 2, 4),

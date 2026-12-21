@@ -639,6 +639,7 @@ class DeploymentServicesTests(unittest.TestCase):
             ("upbit_recorder", {"market": "KRW-BTC"}, {"market": ""}),
             ("edgex_recorder", {"contract_id": "30000001"}, {"contract_id": ""}),
             ("extended_recorder", {"market": "BTC-USD"}, {"market": ""}),
+            ("ondo_recorder", {"market": "BTC-USD.P"}, {"market": ""}),
             ("qfex_recorder", {"symbol": "AAPL-USD"}, {"symbol": ""}),
             ("kalshi_recorder", {"category": "event", "ticker": "KXBTC-26DEC31-T100000"}, {"category": "event", "ticker": ""}),
             ("lighter_recorder", {"market_index": 91}, {"market_index": "91"}),

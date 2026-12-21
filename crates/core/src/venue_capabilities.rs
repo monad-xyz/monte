@@ -421,6 +421,18 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             cancel_all: true,
             ..NO_ADAPTER
         },
+        // Ondo Perps REST orders use orderId for cancellation. The adapter
+        // supports post-only and IOC, individual cancels and ApiFill fees.
+        // PATCH amendments are not exposed as atomic replacements.
+        "ONDO" => VenueCapabilities {
+            client_order_ids: false,
+            modify: ModifySupport::Unsupported,
+            rejected_modify_keeps_parent: false,
+            modify_pipelining: ModifyPipelining::None,
+            requires_post_only: false,
+            fills_report_fees: true,
+            cancel_all: false,
+        },
         // Established from QFEX API docs (`docs.qfex.com`, 2026-12):
         // - Orders carry a unique `client_order_id` assigned before sending,
         //   and `cancel_order` with `cancel_order_id_type: "client_order_id"`
@@ -704,6 +716,16 @@ mod tests {
                 false,
                 true,
                 true,
+            ),
+            (
+                "ONDO",
+                false,
+                ModifySupport::Unsupported,
+                false,
+                ModifyPipelining::None,
+                false,
+                true,
+                false,
             ),
             (
                 "QFEX",

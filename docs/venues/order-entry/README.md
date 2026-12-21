@@ -26,6 +26,7 @@ How each venue's order entry behaves: how orders reach the venue, what it accept
 | [Lighter](lighter.md) | Lighter | Perpetual | Signed Schnorr tx over REST + WS | No | Yes (`CancelAllOrders`) | None | [Yes](../market-data/lighter.md) |
 | [OKX](okx.md) | CEX | Spot, perpetual | Private WS v5 | In-place `batch-amend-orders` | No | `cancel-all-after` (30 s) | [Yes](../market-data/okx.md) |
 | [Polymarket](polymarket.md) | Polygon | Prediction market | EIP-712 REST + User WS | No | Yes (`cancel-market-orders`) | Optional (`/v1/heartbeats`, 5 s) | [Yes](../market-data/polymarket.md) |
+| [Ondo Perps](ondo.md) | Off-chain | Perpetual | REST + private WS | No | Market sweep | No | [Yes](../market-data/ondo.md) |
 | [QFEX](qfex.md) | Off-chain | Perpetual | Trade WS (HMAC) + REST | Yes (`modify_order`) | No | `cancel_on_disconnect` | [Yes](../market-data/qfex.md) |
 | [Travix](travix.md) | Off-chain (Monad) | Perpetual | REST + private WS (JWT) | No | No | None | [Yes](../market-data/travix.md) |
 | [Uniswap v3 (UNIV3)](univ3.md) | many | Spot (CLMM) | On-chain (`MonteClmmExecutor`) | Atomic `v3ReplaceLimit` | Yes (`v3CancelAll`) | None | [Yes](../market-data/univ3.md) |
@@ -66,6 +67,7 @@ New to trading terms? See the [Trading & Market-Making Primer](../../trading-pri
 | [Lighter](lighter.md) | `lighter-oe`, REST (1 batch in flight) + WS | API key private key (no gas); USDC collateral | No | None (rejected at startup) | None |
 | [OKX](okx.md) | `okx-oe`, Private WS v5 | `OKX_API_KEY`, `OKX_API_SECRET`, `OKX_API_PASSPHRASE` (no gas); trading account | No | In-place `batch-amend-orders` (`cxlOnFail: false`); refused keeps parent | None |
 | [Polymarket](polymarket.md) | `polymarket-oe`, EIP-712 REST + User WS | EVM key (`STRATEGY_PRIVATE_KEY`) + `POLYMARKET_API_KEY`/`SECRET`/`PASSPHRASE` (no gas); outcome shares + USDC/pUSD | No | None (rejected at startup) | None |
+| [Ondo Perps](ondo.md) | `ondo-oe`, REST + WS | HMAC-SHA256 API credentials | No | Unsupported | None |
 | [QFEX](qfex.md) | `qfex-oe`, Trade WS + REST | HMAC-SHA256 API key (`QFEX_API_KEY`/`QFEX_API_SECRET`, no gas); USDC collateral | No | `modify_order` (non-pipelined, replaces `order_id`; refused keeps parent) | None |
 | [Travix](travix.md) | `travix-oe`, REST + private WS | EVM wallet key (`private_key_env`, no gas); USDC collateral | No | None (rejected at startup) | None |
 | [Univ3](univ3.md) / [Univ4](univ4.md) | `univ3-oe` / `univ4-oe` (`evm/live.rs`) | Key + chain RPC env var (`RPC_URL` on Monad; `ETHEREUM_RPC_URL`, `HYPEREVM_RPC_URL`, `BASE_RPC_URL`, `ARBITRUM_RPC_URL`, `ELYSIUM_RPC_URL`); pre-funded `MonteClmmExecutor` (EOA holds chain native gas token `MON`/`ETH`/`HYPE`) | Yes | Atomic `v3ReplaceLimit` / `v4ReplaceLimit`; refused replace keeps parent | Swap 350k, place 450k, cancel 400k, replace 650k, cancelAll 200k + 300k/order |
@@ -93,6 +95,7 @@ New to trading terms? See the [Trading & Market-Making Primer](../../trading-pri
 | [Lighter](lighter.md) | `account_all_trades` | Account | Cancelled | One `CancelAllOrders` · 10 s | Worker sends `CancelAllOrders` |
 | [OKX](okx.md) | `orders` channel | Account (perp) / balance − `target_base_quantity` (spot) | Cancelled (other inst stops startup) | Batched by `clOrdId` (chunks of 20) · 10 s | Socket `batch-cancel-orders` + REST sweep (`cancel-all-after` fallback) |
 | [Polymarket](polymarket.md) | User WS `trade` (`MATCHED`, deduped) + `/data/trades` | `CONDITIONAL` share balance − `target_base_quantity` | Cancelled (other asset stops startup) | One `DELETE /cancel-market-orders` · 10 s | REST `DELETE /cancel-market-orders` for `(condition_id, token_id)` |
+| [Ondo Perps](ondo.md) | `fillsPerps` | Account | Cancelled, other market stops startup | Individual cancels and sweep, 15 s | REST market sweep |
 | [QFEX](qfex.md) | `fills` WS (`fill_response`) + `get_user_trades` | Account | Cancelled (other market stops startup) | Per-order WS `cancel_order` · 10 s | Per-order WS `cancel_order` (`cancel_on_disconnect` enabled) |
 | [Travix](travix.md) | `v1_orders` + `GET /api/v1/order/trades` | Account | Cancelled (other market stops startup) | Per-order REST `DELETE` + sweep · 10 s | Per-order REST `DELETE` + open-orders sweep |
 | [Univ3](univ3.md) / [Univ4](univ4.md) | Maker: auto-burn/collect receipt; taker: `SwapExecuted` | Executor base balance − `target_base_quantity` | Cancelled (`v3CancelAll` / `v4CancelAll`) | One `v3CancelAll` / `v4CancelAll` · 30 s | Worker `sweep_after_fatal` + `v3CancelAll` / `v4CancelAll` |

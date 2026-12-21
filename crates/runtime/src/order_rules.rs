@@ -232,7 +232,7 @@ pub fn polymarket_order_rules(
     }
 }
 
-fn step_order_rules(
+pub(crate) fn step_order_rules(
     step_field: &str,
     step_text: &str,
     min_quantity: &Option<String>,

@@ -2499,6 +2499,20 @@ class StrategySimulationTests(unittest.TestCase):
                     f"Polymarket simulation fixture mismatch in {name}",
                 )
 
+    def test_ondo_btcusdp_simulation(self) -> None:
+        """Five fills from recorded buys and fourteen from crossing images."""
+        stats, responses = self.run_level_venue_quoter(
+            "ondo_btcusdp", "ONDO.BTCUSDP", window="2026-12-21"
+        )
+        self.assertEqual(stats["num_fills"], 19)
+        self.assertAlmostEqual(stats["pass_volume"], 0.0154)
+        # The first print buys 0.0109 at 45650 through our better offer.
+        first = next(row for row in responses if row["response_type"] == "fill")
+        self.assertEqual(int(first["timestamp"]), 1797821676674525424)
+        self.assertEqual(first["side"], "sell")
+        self.assertEqual(float(first["price"]), 45649)
+        self.assertEqual(float(first["quantity"]), 0.001)
+
     def test_qfex_aaplusdp_simulation_matches_fixtures(self) -> None:
         """QFEX.AAPLUSDP, a level venue sending full 20-level snapshots every
         500 ms with real-time trades leading the book. A post-only modify

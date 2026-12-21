@@ -154,8 +154,9 @@ fn recorded(market_data_root: &Path, instrument: &str) -> Result<Option<Recorded
         "BYBIT" if monte_core::is_perp_symbol(symbol) => ("bybit/linear/events", bybit_rules),
         "BYBIT" => ("bybit/spot/events", bybit_rules),
         "COINBASE" => ("coinbase/events", coinbase_rules),
-        "QFEX" => ("qfex/events", qfex_rules),
-        "TRAVIX" => ("travix/events", travix_rules),
+        "ONDO" => ("ondo/perp/events", quantity_step_rules),
+        "QFEX" => ("qfex/events", quantity_step_rules),
+        "TRAVIX" => ("travix/events", quantity_step_rules),
         "EDGEX" => ("edgex/perp/events", step_and_minimum_rules),
         "EXTENDED" if monte_core::is_perp_symbol(symbol) => {
             ("extended/perp/events", step_and_minimum_rules)
@@ -262,14 +263,9 @@ fn hellotrade_rules(definition: &Value) -> Result<RecordedSizeRules> {
     })
 }
 
-/// Whole steps of `quantity_step` and `min_quantity` from QFEX's `MarketDefinition`.
-fn qfex_rules(definition: &Value) -> Result<RecordedSizeRules> {
-    step_and_min_rules(definition, "quantity_step", "min_quantity", "min_notional")
-}
-
 /// Whole steps of `quantity_step`, `min_notional`, and `min_quantity`, all
-/// decimal text in Travix's `MarketDefinition`.
-fn travix_rules(definition: &Value) -> Result<RecordedSizeRules> {
+/// decimal text in Ondo, QFEX and Travix's `MarketDefinition`.
+fn quantity_step_rules(definition: &Value) -> Result<RecordedSizeRules> {
     step_and_min_rules(definition, "quantity_step", "min_quantity", "min_notional")
 }
 

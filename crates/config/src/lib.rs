@@ -248,6 +248,7 @@ pub enum VenueConfig {
     Binance(BinanceVenueConfig),
     Bitget(BitgetVenueConfig),
     Bybit(BybitVenueConfig),
+    Ondo(OndoVenueConfig),
     Qfex(QfexVenueConfig),
     Kalshi(KalshiVenueConfig),
     Travix(TravixVenueConfig),
@@ -291,6 +292,7 @@ impl<'de> Deserialize<'de> for VenueConfig {
             "Binance" => serde_json::from_value(body).map(Self::Binance),
             "Bitget" => serde_json::from_value(body).map(Self::Bitget),
             "Bybit" => serde_json::from_value(body).map(Self::Bybit),
+            "Ondo" => serde_json::from_value(body).map(Self::Ondo),
             "Qfex" => serde_json::from_value(body).map(Self::Qfex),
             "Travix" => serde_json::from_value(body).map(Self::Travix),
             "Polymarket" => serde_json::from_value(body).map(Self::Polymarket),
@@ -358,6 +360,7 @@ impl VenueConfig {
             Self::Binance(_) => "Binance",
             Self::Bitget(_) => "Bitget",
             Self::Bybit(_) => "Bybit",
+            Self::Ondo(_) => "Ondo",
             Self::Qfex(_) => "Qfex",
             Self::Kalshi(_) => "Kalshi",
             Self::Travix(_) => "Travix",
@@ -385,6 +388,7 @@ impl VenueConfig {
             Self::Binance(config) => config.instrument.as_ref(),
             Self::Bitget(config) => config.instrument.as_ref(),
             Self::Bybit(config) => config.instrument.as_ref(),
+            Self::Ondo(config) => config.instrument.as_ref(),
             Self::Qfex(config) => config.instrument.as_ref(),
             Self::Kalshi(config) => config.instrument.as_ref(),
             Self::Travix(config) => config.instrument.as_ref(),
@@ -425,6 +429,7 @@ impl VenueConfig {
             | Self::HelloTrade(_)
             | Self::Hyperliquid(_)
             | Self::Lighter(_)
+            | Self::Ondo(_)
             | Self::Qfex(_)
             | Self::Travix(_) => None,
         }
@@ -445,7 +450,14 @@ impl VenueConfig {
     pub fn signs_with_key(&self) -> bool {
         !matches!(
             self,
-            Self::Okx(_) | Self::Based(_) | Self::Binance(_) | Self::Bitget(_) | Self::Bybit(_) | Self::Kalshi(_) | Self::Qfex(_)
+            Self::Okx(_)
+                | Self::Based(_)
+                | Self::Binance(_)
+                | Self::Bitget(_)
+                | Self::Bybit(_)
+                | Self::Kalshi(_)
+                | Self::Ondo(_)
+                | Self::Qfex(_)
         )
     }
 
@@ -473,6 +485,7 @@ impl VenueConfig {
             | Self::Bybit(_)
             | Self::Coinbase(_)
             | Self::Polymarket(_)
+            | Self::Ondo(_)
             | Self::Qfex(_)
             | Self::Travix(_) => KeyUse::Unshared,
         }
@@ -499,6 +512,7 @@ impl VenueConfig {
             | Self::Binance(_)
             | Self::Bitget(_)
             | Self::Bybit(_)
+            | Self::Ondo(_)
             | Self::Qfex(_)
             | Self::Kalshi(_) => None,
             Self::Coinbase(config) => config.private_key_env.as_deref(),
@@ -527,6 +541,7 @@ impl VenueConfig {
             Self::Binance(config) => config.tick_size,
             Self::Bitget(config) => config.tick_size,
             Self::Bybit(config) => config.tick_size,
+            Self::Ondo(config) => config.tick_size,
             Self::Qfex(config) => config.tick_size,
             Self::Kalshi(config) => config.tick_size,
             Self::Travix(config) => config.tick_size,

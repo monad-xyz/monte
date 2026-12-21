@@ -21,6 +21,7 @@ pub enum SourceExchange {
     Kraken,
     KrakenFutures,
     Kucoin,
+    Ondo,
     Kuru,
     /// Kuru's second-generation spot protocol (AccountCore custody, packed
     /// book and trade events). Separate from [`Self::Kuru`]: different
@@ -87,6 +88,7 @@ impl SourceExchange {
             Some(("KALSHI", _)) => Self::Kalshi,
             Some(("KRAKEN", symbol)) if monte_core::is_perp_symbol(symbol) => Self::KrakenFutures,
             Some(("KRAKEN", _)) => Self::Kraken,
+            Some(("ONDO", _)) => Self::Ondo,
             Some(("KUCOIN", _)) => Self::Kucoin,
             Some(("KURU1", _)) => Self::Kuru,
             Some(("KURU2", _)) => Self::Kuru2,
@@ -140,6 +142,7 @@ impl SourceExchange {
             | Self::Kraken
             | Self::KrakenFutures
             | Self::Kucoin
+            | Self::Ondo
             | Self::Lighter
             | Self::Okx
             | Self::PendleLob
@@ -179,6 +182,7 @@ impl SourceExchange {
             | Self::Kraken
             | Self::KrakenFutures
             | Self::Kucoin
+            | Self::Ondo
             | Self::Lighter
             | Self::Okx
             | Self::Polymarket
@@ -220,6 +224,7 @@ impl SourceExchange {
             | Self::Kraken
             | Self::KrakenFutures
             | Self::Kucoin
+            | Self::Ondo
             | Self::Lighter
             | Self::Okx
             | Self::Travix
@@ -254,7 +259,7 @@ impl SourceExchange {
     /// comes.
     ///
     /// This asks what the feed can count on arriving, not who sends it or how
-    /// it is tagged: Hyperliquid, HelloTrade, PENDLELOB, QFEX, and Upbit send a whole book as
+    /// it is tagged: Hyperliquid, HelloTrade, Ondo, PENDLELOB, QFEX, and Upbit send a whole book as
     /// every book message, Binance's diff-depth recorder, Bitget's recorder,
     /// CDC's book recorder, Extended's recorder (1-minute merged-book snapshots),
     /// Gate's OBU recorder, Kalshi's recorder, KuCoin's OBU recorder, the Kraken
@@ -292,6 +297,7 @@ impl SourceExchange {
             | Self::Kraken
             | Self::KrakenFutures
             | Self::Kucoin
+            | Self::Ondo
             | Self::Kuru
             | Self::Kuru2
             | Self::Pendle
@@ -329,6 +335,7 @@ impl SourceExchange {
             | Self::Kraken
             | Self::Lighter
             | Self::Okx
+            | Self::Ondo
             | Self::Qfex => true,
             // ATLAS uses sequence-gated cleaning (`trades_lead_the_book_by_sequence`);
             // Based and Kalshi are not measured yet.
