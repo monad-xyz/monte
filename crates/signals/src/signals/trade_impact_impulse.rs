@@ -16,8 +16,7 @@
 //!   `0.0` in `on_after_packet` (valid) so it composes cleanly with
 //!   `Accumulator` + `TimeClock` + `EMA`.
 //! - Tracks `pre_mid` from non-synthetic book updates so leading-trade venues
-//!   (where `apply_trade_impact` fires a synthetic book update before
-//!   `on_trade_update`) still measure sweep impact against the pre-trade book.
+//!   still measure sweep impact against the pre-trade book.
 
 use monte_config::SignalConfig;
 use monte_core::{InstrumentId, Side, SignalId};
@@ -66,6 +65,8 @@ struct TradeImpactImpulseSignal {
     metric: ImpactMetric,
     power: f64,
     pre_mid: Option<f64>,
+    // A linked removal may leave one side empty, so its new midpoint can be absent.
+    pending_post_fill_mid: Option<Option<f64>>,
     packet_sum: f64,
     value: SignalValue,
     is_valid: bool,
@@ -98,7 +99,10 @@ impl Signal for TradeImpactImpulseSignal {
     }
 
     fn on_book_update(&mut self, _ctx: &SignalContext, event: &FeedBookUpdate) -> SignalUpdate {
-        if !event.is_synthetic {
+        if event.is_trade_order {
+            // The engine delivers the linked execution immediately after this update.
+            self.pending_post_fill_mid = Some(feed_midpoint(event.feed));
+        } else if !event.is_synthetic {
             self.pre_mid = feed_midpoint(event.feed);
         }
         SignalUpdate::none()
@@ -114,6 +118,14 @@ impl Signal for TradeImpactImpulseSignal {
     }
 
     fn on_trade_update(&mut self, _ctx: &SignalContext, event: &FeedTradeUpdate) -> SignalUpdate {
+        let pre_mid = self.pre_mid;
+        if let Some(post_fill_mid) = self.pending_post_fill_mid.take() {
+            self.pre_mid = post_fill_mid;
+        }
+        // After overflow, keep tracking linked book changes until packet cleanup.
+        if !self.is_valid {
+            return SignalUpdate::none();
+        }
         let price = event.update.price;
         let size = event.update.size;
         let notional = price * size;
@@ -136,7 +148,7 @@ impl Signal for TradeImpactImpulseSignal {
         let contrib = match self.metric {
             ImpactMetric::SignedPowerNotional => side_sign(event.update.side) * weight,
             ImpactMetric::ImpactBps => {
-                let Some(mid) = self.pre_mid else {
+                let Some(mid) = pre_mid else {
                     return SignalUpdate::none();
                 };
                 ((price - mid) / mid) * 10_000.0 * weight
@@ -146,13 +158,15 @@ impl Signal for TradeImpactImpulseSignal {
             return SignalUpdate::none();
         }
 
-        self.packet_sum += contrib;
-        let was_valid = self.is_valid;
-        self.value = SignalValue::Number(self.packet_sum);
-        self.is_valid = true;
+        let next = self.packet_sum + contrib;
+        if !next.is_finite() {
+            return self.set_number_and_validity(None);
+        }
+        self.packet_sum = next;
+        self.value = SignalValue::Number(next);
         SignalUpdate {
             value_dirty: true,
-            validity_changed: !was_valid,
+            validity_changed: false,
         }
     }
 
@@ -222,6 +236,7 @@ pub(crate) fn build_trade_impact_impulse_signal(
         metric,
         power,
         pre_mid: None,
+        pending_post_fill_mid: None,
         packet_sum: 0.0,
         value: SignalValue::Number(0.0),
         is_valid: true,
@@ -247,10 +262,7 @@ mod tests {
                 "TradeImpactImpulse",
                 vec![
                     ("instrument", Value::String("EX.A".to_owned())),
-                    (
-                        "metric",
-                        Value::String("signed_power_notional".to_owned()),
-                    ),
+                    ("metric", Value::String("signed_power_notional".to_owned())),
                     ("power", Value::from(0.5)),
                 ],
             )],
@@ -287,8 +299,42 @@ mod tests {
     }
 
     #[test]
-    fn impact_bps_uses_pre_trade_non_synthetic_mid() {
+    fn packet_overflow_invalidates_until_cleanup() {
         let mut runtime = SignalGraph::from_configs(
+            &[signal_config(
+                "imp",
+                "TradeImpactImpulse",
+                vec![("instrument", "EX.A".into()), ("power", 154.0.into())],
+            )],
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+        let id = SignalId::from("imp");
+        let mut feed = Feed::new("EX.A");
+        runtime.apply_feed_subscriptions(&mut feed);
+        let buy = FeedTradeUpdate::new(&feed, TradeUpdate::new(1, Side::Buy, 100.0, 1.0));
+        // Each buy contributes 1e308, but the pair exceeds f64::MAX.
+        runtime.on_trade_update(&buy);
+        assert!(runtime.is_valid(&id));
+        runtime.on_trade_update(&buy);
+        assert!(!runtime.is_valid(&id));
+        runtime.on_trade_update(&FeedTradeUpdate::new(
+            &feed,
+            TradeUpdate::new(1, Side::Sell, 100.0, 1.0),
+        ));
+        assert!(!runtime.is_valid(&id));
+        runtime.on_after_packet();
+        assert!(runtime.is_valid(&id));
+        assert_signal_number_close(&runtime, "imp", 0.0);
+        runtime.on_trade_update(&FeedTradeUpdate::new(
+            &feed,
+            TradeUpdate::new(2, Side::Buy, 1.0, 1.0),
+        ));
+        assert_signal_number_close(&runtime, "imp", 1.0);
+    }
+
+    fn impact_runtime() -> SignalGraph {
+        SignalGraph::from_configs(
             &[signal_config(
                 "TradeImpactImpulse:imp",
                 "TradeImpactImpulse",
@@ -300,8 +346,12 @@ mod tests {
             )],
             &SignalRegistry::with_builtins(),
         )
-        .unwrap();
+        .unwrap()
+    }
 
+    #[test]
+    fn impact_bps_uses_pre_trade_non_synthetic_mid() {
+        let mut runtime = impact_runtime();
         // Set pre_mid = 100.0
         apply_book(&mut runtime, "EX.A", 99.9, 100.1);
 
@@ -312,7 +362,8 @@ mod tests {
             vec![FeedBookLevel::aggregate(100.6, 1.0)],
         );
         runtime.apply_feed_subscriptions(&mut moved);
-        let mut syn_ev = FeedBookUpdate::new(&moved, BookUpdate::new(2, Side::Sell, 100.6, 1.0, 0.0));
+        let mut syn_ev =
+            FeedBookUpdate::new(&moved, BookUpdate::new(2, Side::Sell, 100.6, 1.0, 0.0));
         syn_ev.is_synthetic = true;
         runtime.on_book_update(&syn_ev);
 
@@ -330,5 +381,40 @@ mod tests {
 
         runtime.on_after_packet();
         assert_signal_number_close(&runtime, "TradeImpactImpulse:imp", 0.0);
+    }
+
+    #[test]
+    fn linked_fills_use_the_midpoint_before_each_removal() {
+        let mut runtime = impact_runtime();
+        crate::test_support::apply_book_from_levels(
+            &mut runtime,
+            "EX.A",
+            vec![(99.0, 1.0)],
+            vec![(101.0, 1.0), (105.0, 1.0)],
+        );
+        for (price, remaining_asks) in [
+            (101.0, vec![FeedBookLevel::aggregate(105.0, 1.0)]),
+            (105.0, vec![]),
+        ] {
+            let mut feed = Feed::from_levels(
+                "EX.A",
+                vec![FeedBookLevel::aggregate(99.0, 1.0)],
+                remaining_asks,
+            );
+            runtime.apply_feed_subscriptions(&mut feed);
+            let mut removal =
+                FeedBookUpdate::new(&feed, BookUpdate::new(2, Side::Sell, price, 1.0, 0.0));
+            removal.is_trade_order = true;
+            runtime.on_book_update(&removal);
+            runtime.on_trade_update(&FeedTradeUpdate::new(
+                &feed,
+                TradeUpdate::new(2, Side::Buy, price, 1.0),
+            ));
+        }
+        assert_signal_number_close(
+            &runtime,
+            "TradeImpactImpulse:imp",
+            100.0 + 3.0 / 102.0 * 10_000.0,
+        );
     }
 }

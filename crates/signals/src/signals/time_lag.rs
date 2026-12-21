@@ -54,15 +54,29 @@ impl Signal for TimeLagSignal {
     }
 
     fn on_now_changed(&mut self, ctx: &SignalContext) -> SignalUpdate {
+        // Graph initialization propagates initially valid inputs before
+        // the first event. Anchor those values to the first event time.
+        if self.history.is_empty() {
+            self.history
+                .push_back((ctx.now_ns(), ctx.valid_finite_number(&self.input)));
+        }
         self.emit_lagged(ctx.now_ns())
     }
 
     fn on_signal_update(&mut self, ctx: &SignalContext) -> SignalUpdate {
-        self.record_and_emit(ctx)
+        if !self.propagation.enter(ctx) {
+            return SignalUpdate::none();
+        }
+        self.record(ctx)
     }
 
     fn on_signal_valid_update(&mut self, ctx: &SignalContext) -> SignalUpdate {
-        self.record_and_emit(ctx)
+        self.on_signal_update(ctx)
+    }
+
+    fn on_after_packet_signal_changed(&mut self, ctx: &SignalContext) -> SignalUpdate {
+        // Cleanup can publish a new value under the same propagation id.
+        self.record(ctx)
     }
 
     fn value(&self) -> SignalValue {
@@ -75,8 +89,8 @@ impl Signal for TimeLagSignal {
 }
 
 impl TimeLagSignal {
-    fn record_and_emit(&mut self, ctx: &SignalContext) -> SignalUpdate {
-        if !self.propagation.enter(ctx) {
+    fn record(&mut self, ctx: &SignalContext) -> SignalUpdate {
+        if self.history.is_empty() {
             return SignalUpdate::none();
         }
         let now = ctx.now_ns();
@@ -93,7 +107,8 @@ impl TimeLagSignal {
                 self.history.push_back((now, sample));
             }
         }
-        self.emit_lagged(now)
+        // A strictly positive lag means only a clock advance can change the output.
+        SignalUpdate::none()
     }
 
     fn emit_lagged(&mut self, now: u64) -> SignalUpdate {
@@ -132,7 +147,8 @@ pub(crate) fn build_time_lag_signal(config: &SignalConfig) -> Result<Box<dyn Sig
         });
     }
     let lag_ns = (lag_seconds * 1_000_000_000.0).round();
-    if !lag_ns.is_finite() || lag_ns < 1.0 || lag_ns > u64::MAX as f64 {
+    // Converting u64::MAX to f64 rounds up to 2^64, the exclusive upper bound.
+    if !(1.0..u64::MAX as f64).contains(&lag_ns) {
         return Err(BuildError::InvalidField {
             signal: config.id.clone(),
             field: "lag_seconds".to_owned(),
@@ -257,5 +273,42 @@ mod tests {
             &SignalRegistry::with_builtins(),
         );
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn time_lag_rejects_first_unrepresentable_nanosecond_duration() {
+        let seconds = (u64::MAX as f64) / 1e9;
+        let config = |lag_seconds: f64| {
+            signal_config(
+                "lag",
+                "TimeLag",
+                vec![("input", "mid".into()), ("lag_seconds", lag_seconds.into())],
+            )
+        };
+        assert!(build_time_lag_signal(&config(seconds.next_down())).is_ok());
+        assert!(build_time_lag_signal(&config(seconds)).is_err());
+    }
+
+    #[test]
+    fn initial_value_warms_up_from_first_event() {
+        let mut runtime = SignalGraph::from_configs(
+            &[
+                signal_config("one", "Constant", vec![("value", 1.0.into())]),
+                signal_config(
+                    "lag",
+                    "TimeLag",
+                    vec![("input", "one".into()), ("lag_seconds", 1.0.into())],
+                ),
+            ],
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+        runtime.set_now_ns(10_000_000_000);
+        assert!(!runtime.is_valid(&SignalId::from("lag")));
+        runtime.set_now_ns(10_999_999_999);
+        assert!(!runtime.is_valid(&SignalId::from("lag")));
+        runtime.set_now_ns(11_000_000_000);
+        assert!(runtime.is_valid(&SignalId::from("lag")));
+        assert_signal_number_close(&runtime, "lag", 1.0);
     }
 }

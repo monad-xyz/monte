@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 from .signal import Signal
 
@@ -147,8 +148,13 @@ class TradeImpactImpulse(Signal):
     ) -> None:
         if metric not in {"signed_power_notional", "impact_bps"}:
             raise ValueError("metric must be 'signed_power_notional' or 'impact_bps'")
-        if not isinstance(power, int | float) or isinstance(power, bool) or power < 0:
-            raise ValueError("power must be non-negative")
+        if (
+            not isinstance(power, int | float)
+            or isinstance(power, bool)
+            or not math.isfinite(power)
+            or power < 0
+        ):
+            raise ValueError("power must be non-negative and finite")
         super().__init__(
             name="TradeImpactImpulse",
             params={

@@ -53,6 +53,11 @@ def sampling_spec(output_path):
 
 
 class TradeImpactImpulseSignalSamplingTests(unittest.TestCase):
+    def test_rejects_nonfinite_power(self):
+        for power in (math.nan, math.inf, -math.inf):
+            with self.subTest(power=power), self.assertRaisesRegex(ValueError, "power"):
+                TradeImpactImpulse(INSTRUMENT, power=power)
+
     def test_trade_impact_impulse_sampling(self):
         with TemporaryDirectory() as tmp:
             output = Path(tmp) / "samples.csv"

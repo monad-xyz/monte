@@ -969,15 +969,18 @@ class TimeLag(Signal):
 
     def __init__(
         self,
-        input: Signal | Mapping[str, Any],
+        input: Signal,
         lag_seconds: int | float,
     ) -> None:
+        if not isinstance(input, Signal):
+            raise TypeError("TimeLag input must be a Signal")
         if (
             not isinstance(lag_seconds, int | float)
             or isinstance(lag_seconds, bool)
-            or lag_seconds <= 0
+            # Rust rounds positive half-nanoseconds up before converting to u64.
+            or not 0.5 <= lag_seconds * 1_000_000_000 < 2**64
         ):
-            raise ValueError("lag_seconds must be positive")
+            raise ValueError("lag_seconds must round to a positive u64 nanosecond duration")
         super().__init__(
             name="TimeLag",
             params={"input": input, "lag_seconds": float(lag_seconds)},
