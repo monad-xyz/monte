@@ -6,7 +6,7 @@ Live trading on Hyperliquid main-dex perpetuals (cross margin) and HIP-4 outcome
 | --- | --- |
 | **Products & IDs** | Main-dex perpetuals (`HYPERLIQUID.BTCUSDCP`, `BTC`) and HIP-4 outcomes (`HYPERLIQUID.OUTCOME.71338_YES`, `#713380`) · spot pairs (`@107`) and builder-dex perps (`xyz:TSLA`) refused |
 | **Transport** | Signed L1 actions as WS `post`s (`hyperliquid-oe` worker) |
-| **Auth & gas** | API wallet ECDSA key (`STRATEGY_PRIVATE_KEY`) for `account_address` · no gas |
+| **Auth & gas** | API wallet ECDSA key (`STRATEGY_PRIVATE_KEY`) for `account_address` or `vault_address` · no gas |
 | **Order types** | Limit `Gtc`, post-only `Alo`, `Ioc` (`post_only` not required) |
 | **Client order IDs** | Yes (128-bit `cloid`, pre-ack cancels supported) |
 | **Native modify** | `batchModify` by cloid (same cloid, new oid, **pipelined**, crossing cancels parent) |
@@ -20,7 +20,7 @@ Live trading on Hyperliquid main-dex perpetuals (cross margin) and HIP-4 outcome
 | **Market data** | [Hyperliquid Market Data](../market-data/hyperliquid.md) |
 
 ::: warning Watch out
-- **Never re-approve a replaced API wallet address:** Hyperliquid may prune nonce state for a replaced API wallet, allowing old signed actions to be replayed. Always approve a fresh API wallet per strategy (`STRATEGY_PRIVATE_KEY` + `account_address`).
+- **Never re-approve a replaced API wallet address:** Hyperliquid may prune nonce state for a replaced API wallet, allowing old signed actions to be replayed. Always approve a fresh API wallet per strategy.
 - **Mind the address request budget:** Hyperliquid allows 10,000 actions + 1 per USDC traded, then 1 every 10 s; every order and cancel counts, batched or not. A `modify` Quoter spends 1 action per reprice vs. 2 for `cancel_and_submit`. Startup logs budget used.
 - **No local pacing & strict price/notional checks:** perp orders under 10 USDC or off the 5-significant-figure tick grid (and HIP-4 outcome orders under 1 USDC, outside `(0, 1)`, or with fractional shares) fail fast as local checks (3 in a row stop the strategy). Rate-limit rejections trigger strategy backoff via `rate_limited`.
 - **HIP-4 auto-settlement at expiry:** HyperCore automatically settles expired outcome shares into USDC (removing `+<encoding>` from `spotClearinghouseState`). Flatten and shut down strategy processes before expiry so settlement does not surface as an unexplained position change during recovery.
@@ -212,7 +212,7 @@ HIP-4 outcome market (`encoding = 10 * outcome + side` with `side ∈ {0, 1}`; e
 | `tick_size` | Yes | — | Perps: must fit Hyperliquid's 5-sig-fig price grid around mid. HIP-4 outcomes: strictly in `(0, 1)` with ≤ 5 decimals |
 | `leverage` | Perps only | — | Whole number ≤ `maxLeverage` for main-dex perps; refused for fully-collateralized HIP-4 outcomes |
 | `target_base_quantity` | HIP-4 outcomes only | — | Neutral outcome-share balance held when flat (`>= 0`); refused for perps |
-| `account_address` | When using API wallet | Signer address | Account traded; wallet lock claims both key and account |
+| `account_address` | When an API wallet trades the master account directly | Signer address | Account traded; wallet lock claims both key and account |
 | `vault_address` | When trading sub-account/vault | *(none)* | Sub-account or vault address (`vaultAddress` on every signed action); signed by master key/API wallet; mutually exclusive with `account_address` |
 | `network` | No | `"mainnet"` | `"mainnet"` or `"testnet"` |
 | `shutdown_grace_secs` | No | `10` | Seconds to wait for shutdown cancels |
@@ -223,6 +223,7 @@ HIP-4 outcome market (`encoding = 10 * outcome + side` with `side ∈ {0, 1}`; e
 
 - For main-dex perps, fund the account's perp balance with USDC before running. For HIP-4 outcomes, fund the account's spot balance (`spotClearinghouseState`) with USDC (and any initial `+<encoding>` outcome shares reflected in `target_base_quantity`).
 - Approve one dedicated API wallet per strategy on Hyperliquid's API page (can trade, cannot withdraw) and store its key in `STRATEGY_PRIVATE_KEY` in `--secrets-env`.
+- With an API wallet, set `account_address` only when trading the master account directly. To trade a sub-account or vault, replace `account_address` in the examples with `vault_address` and supply the sub-account or vault address.
 
 ## Implementation Notes
 
