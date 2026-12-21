@@ -705,11 +705,24 @@ fn a_connection_error_during_recovery_starts_another() {
     fake.wait("a subscription", |state| state.sent(2, "subscribe") > 0);
     let error = json!({"event": "error", "code": "30001", "msg": "connection fault"});
     fake.send(2, &error);
-    fake.wait_conns(3);
+    // Only the resumed session sends pings. Let it finish reconciliation
+    // before introducing a persistent mismatch on the next recovery.
+    fake.wait("a ping", |state| state.sent(3, "ping") > 0);
     live.healthy();
+    let reads = fake.state().called("position/current-position");
     fake.state().position = off;
     fake.close(3);
-    live.fails("the fills add up to 0");
+    until("fatal position mismatch", || {
+        live.venue.check_health().is_err()
+    });
+    let error = live.venue.check_health().unwrap_err().to_string();
+    // The outer deadline can interrupt the last poll before it reports the
+    // mismatch. In either case recovery must retry the read and fail closed.
+    assert!(fake.state().called("position/current-position") >= reads + 2);
+    assert!(
+        error.contains("the fills add up to 0") || error.contains("recovery deadline exceeded"),
+        "{error}"
+    );
 }
 
 #[test]
