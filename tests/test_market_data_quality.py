@@ -231,7 +231,13 @@ class QualityTests(unittest.TestCase):
         directory = self.root / alternate
         directory.mkdir(parents=True)
         shutil.copy(ROOT / primary / "legacy-market.json", directory)
-        self.assertFalse(self.stage()["approved"])
+        pending = self.stage()
+        self.assertEqual(pending["status"], "needs_fallback")
+        (request,) = pending["requests"]
+        self.assertEqual(
+            (request["instrument"], request["colo"], request["start_ns"], request["end_ns"]), (name, "trds", a, b)
+        )
+        self.assertFalse((self.out / "approved.json").exists())
         schema = Path("crates/market_data/schemas/tardis_market_event.avsc").read_bytes()
 
         lag = 0
@@ -314,7 +320,8 @@ class QualityTests(unittest.TestCase):
             avro._write_avro_ocf(tail, {"avro.schema": schema}, list(range(450, 500)))
         rejected = q.stage(whole, self.root / "both", binary=BIN)
         self.assertFalse(rejected["approved"], rejected)
-        self.assertIn("segment_gap", [x["kind"] for x in rejected["feeds"][name]["issues"]])
+        self.assertEqual(rejected["status"], "needs_fallback")
+        self.assertEqual(rejected["requests"][0]["missing"], [dict(start_ns=a, end_ns=cut)])
         self.assertFalse((self.root / "both/approved.json").exists())
         tail.unlink()
 
@@ -323,6 +330,8 @@ class QualityTests(unittest.TestCase):
             avro._write_avro_ocf(path, {"avro.schema": schema}, list(range(500)))
         report = self.stage()
         self.assertFalse(report["approved"])
+        self.assertEqual(report["status"], "rejected")
+        self.assertFalse(report["requests"])
         self.assertIn("stale_book_packet", [x["kind"] for x in report["feeds"][name]["issues"]])
 
     def _check_tardis_consumers(self, env, start, end, name):

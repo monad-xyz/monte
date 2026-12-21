@@ -1,7 +1,8 @@
 # Offline market data quality
 
-Stage once before fitting, Signal Sampling or Strategy Simulation. Use Monte's
-usual archive tooling to populate local files first. The check never fetches,
+Stage once before fitting, Signal Sampling or Strategy Simulation. Either
+prepare files yourself or use the [archive staging call](#stage-from-object-storage).
+The offline quality check never fetches,
 writes to a recording, or changes ordinary replay. Use a private output directory
 with a single writer. Reports contain local paths and reader errors.
 
@@ -82,8 +83,91 @@ partitions under one root. Tardis partitions use Monte's direct
 The verified environment explicitly clears `MARKET_DATA_FALLBACK_ROOT`.
 Keep that setting for both consumers. Their replay provenance labels the
 single input root as primary even for a Tardis feed, so use the quality
-report for the original archive identity. Version 2 requires restaging older
+report for the original archive identity. Version 3 requires restaging older
 approvals.
+
+## Stage from object storage
+
+For example, use this dataset shape with **private, writable** local download
+directories. The remote is an rclone prefix containing the colo trees. The
+fallback path supplies the Tardis exchange and symbol for backfill. Only
+opted-in feeds can request an alternate.
+
+```json
+{
+  "primary": "./downloads/tok",
+  "fallback": "./downloads/trds",
+  "colo": "tok",
+  "start_ns": 1796965200000000000,
+  "end_ns": 1796966100000000000,
+  "feeds": {
+    "BINANCE.BTCUSDT": {
+      "primary": "binance/spot/events/BTCUSDT",
+      "fallback": "tardis/binance/events/BTCUSDT"
+    }
+  }
+}
+```
+
+```python
+import json, os
+from pathlib import Path
+from monte.market_data.staging import stage_dataset
+from monte.market_data.quality import verify
+
+dataset = json.loads(Path("dataset.json").read_text())
+report = stage_dataset(
+    dataset, "stage", remote=os.environ["MARKET_DATA_RCLONE_REMOTE"],
+    binary="target/release/market_data_quality",
+    backfill_upload=True,
+)
+if not report["approved"]:
+    raise RuntimeError(report["status"], report["requests"])
+env = os.environ | verify(dataset, "stage")
+```
+
+The equivalent CLI exits nonzero unless approved.
+
+```sh
+PYTHONPATH=src python3 -m monte.market_data.staging dataset.json stage \
+  --remote "$MARKET_DATA_RCLONE_REMOTE" --binary target/release/market_data_quality \
+  --backfill-upload
+```
+
+1. Fetch primary partitions using Monte's archive prefetcher, then audit.
+2. For failed feeds only, fetch the full requested interval from `trds` and
+   check what remains uncovered. Healthy feeds require no Tardis downloads.
+3. By default the remote is read-only. With `backfill_upload=True` or
+   `--backfill-upload`, run the existing [Tardis backfill](venues/market-data/tardis.md#populate-trds)
+   for missing ranges only. This requires Tardis access and archive write
+   permissions. Set credentials in the environment. Run from the Monte repo
+   or pass `binary_dir` / `--binary-dir` containing `tardis_backfill`.
+4. Publish only newly generated segments and merge their daily manifests,
+   retaining existing entries. The writer checks instrument and coverage
+   before upload. Publication archives the recording even if its market
+   subsequently fails the quality audit. Use a single publisher per partition.
+   A manifest change detected before publication aborts the run. The check
+   and remote write are not atomic.
+5. Audit complete replacements and repeat for any newly implicated peers.
+   Network, credential and writer errors propagate to the caller. Retry with
+   the same output directory. Only consume a successful, verified approval.
+
+### Audit states
+
+| `report.json` status | Meaning |
+| --- | --- |
+| `approved` | The selected inputs passed. Use `verify` before replay. |
+| `needs_fallback` | Failed primary feeds have incomplete local Tardis coverage. |
+| `rejected` | A failure has no configured replacement or a complete replacement failed. |
+
+The offline CLI also produces these states. Each item in `requests` includes
+`instrument`, `colo`, full `start_ns` and `end_ns`, `reason`, and the currently
+`missing` intervals. All ranges are half-open. An unresolved terminal failure
+takes precedence over pending requests. No approval is issued for either
+failure state. Repeated checks reuse per-feed observations under
+`stage/observations` while recalculating peer evidence and decisions. A valid
+cached approval skips remote I/O. Use a fresh download and staging directory
+to refresh from a changed remote snapshot.
 
 ## Reuse in a sweep
 
@@ -115,7 +199,7 @@ For debugging, pass the original root and unset fallback in a separate process.
 
 Use the same Monte build and immutable local inputs throughout the sweep.
 The key includes detector version, thresholds, range, feed and fallback choices,
-and SHA-256 hashes of candidate segments and sidecars including snapshot
+and SHA-256 hashes of audited segments and sidecars including snapshot
 lookback. Repeating stage or calling verify checks inventory, file identity,
 size, modification and change times and the staged links. Use
 `verify(dataset, "stage", rehash=True)` to reread bytes on untrusted storage.

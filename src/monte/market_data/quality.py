@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from array import array
 from bisect import bisect_left
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -17,7 +18,8 @@ from .fallback import get_tardis_shift_ns, uncovered_intervals
 from .segment_paths import parse_avro_window
 
 SECOND = 10**9
-VERSION = 2
+VERSION = 3
+SEED_LOOKBACK_NS = 901 * SECOND
 DEFAULTS = dict(gap_ns=60 * SECOND, flat_ns=300 * SECOND, peer_moves=10, trades=3)
 
 
@@ -39,7 +41,7 @@ def _paths(partition, start, end):
     # Match replay's date partitioning, one-second discovery slack and
     # fifteen-minute snapshot seed lookback.
     day = 86400 * SECOND
-    for index in range((start - 901 * SECOND) // day, (end + SECOND) // day + 1):
+    for index in range((start - SEED_LOOKBACK_NS) // day, (end + SECOND) // day + 1):
         date = datetime.fromtimestamp(index * 86400, timezone.utc)
         yield from sorted((partition / date.strftime("%Y/%m/%d")).glob("*.avro"))
 
@@ -59,7 +61,7 @@ def _inventory(spec):
                 if window is None:
                     continue
                 a, b = window
-                if a > end + SECOND or (b is not None and b < start - 901 * SECOND):
+                if a > end + SECOND or (b is not None and b < start - SEED_LOOKBACK_NS):
                     continue
             key = str(Path(source) / path.relative_to(root))
             if key in files:
@@ -124,7 +126,7 @@ def verify(spec: dict, output: Path | str, *, rehash=False) -> dict:
     files = _inventory(spec)
     if m["files"] != files or m["key"] != _key(spec, m["sha256"]):
         raise ValueError("dataset or policy changed")
-    if rehash and {k: _hash(v["path"]) for k, v in files.items()} != m["sha256"]:
+    if rehash and any(_hash(files[k]["path"]) != digest for k, digest in m["sha256"].items()):
         raise ValueError("content changed")
     view = Path(m["view"])
     expected = _links(files, m["report"]["sources"])
@@ -256,41 +258,80 @@ def _coverage(spec, files, name, source):
     return uncovered_intervals(intervals, start, end, allow_jitter=source == "primary")
 
 
-def _select(spec, files, output, binary):
+def _observe(spec, name, source, files, output, binary, hashes):
+    """Cache raw evidence, never decisions that depend on other feeds."""
+    candidate = {k: v for k, v in files.items() if v["instrument"] == name and k.startswith(source + "/")}
+    policy = spec | {"feeds": {name: spec["feeds"][name]}, "source": source}
+    cache = output / "observations" / (_key(policy, {}) + ".json")
+    cache.parent.mkdir(exist_ok=True)
+    if cache.exists():
+        record = json.loads(cache.read_text())
+        if record["files"] == candidate and record["key"] == _key(policy, record["sha256"]):
+            hashes.update(record["sha256"])
+            return record["data"]
+
+    digests = {k: _hash(v["path"]) for k, v in candidate.items()}
+    hashes.update(digests)
+    with tempfile.TemporaryDirectory(dir=output) as tmp:
+        _mount(Path(tmp), candidate, {name: source})
+        data = _scan(spec, name, Path(tmp), binary)
+    # A failed subprocess may be transient. Never turn it into a persistent
+    # reason to replace a feed.
+    if not any(issue["kind"] == "reader_error" for issue in data["issues"]):
+        _write(cache, dict(files=candidate, sha256=digests, key=_key(policy, digests), data=data))
+    return data
+
+
+def _select(spec, files, output, binary, hashes):
     """Replay each candidate at most once. Restoring a peer can reveal another freeze."""
     sources = dict.fromkeys(spec["feeds"], "primary")
     observations = {}
     before = {}
+    requests = {}
     pending = list(sources)
     while pending:
         for name in pending:
-            feed = spec["feeds"][name]
             source = sources[name]
-            # Isolate candidates so another feed's files cannot satisfy a
-            # missing or misassigned partition, even on the same exchange.
-            with tempfile.TemporaryDirectory(dir=output) as tmp:
-                _mount(Path(tmp), files, {name: source})
-                data = _scan(spec, name, Path(tmp), binary)
-            if feed.get("fallback"):
+            data = _observe(spec, name, source, files, output, binary, hashes)
+            if source == "primary" and spec["feeds"][name].get("fallback"):
                 for a, b in _coverage(spec, files, name, source):
                     data["issues"].append(dict(kind="segment_gap", start_ns=a, end_ns=b))
             if source == "fallback":
-                # Direct replay labels its input primary. Preserve the physical
-                # source in the report even though the staged root is shared.
                 for span in data["spans"] or []:
                     span.update(source="tardis_fallback", colo="trds")
+            # Keep long multi-day move histories compact across peer passes.
+            data["moves"] = array("Q", data["moves"])
             observations[name] = data
-        final = _classify(spec, deepcopy(observations))
+
+        final = _classify(
+            spec, {name: data | {"issues": deepcopy(data["issues"])} for name, data in observations.items()}
+        )
         pending = []
+        requests.clear()
         for name, result in final.items():
             if sources[name] == "fallback" or not spec["feeds"][name].get("fallback"):
                 continue
-            if any(issue["severity"] == "failure" for issue in result["issues"]):
-                before[name] = result
-                sources[name] = "fallback"
-                pending.append(name)
+            failures = [x for x in result["issues"] if x["severity"] == "failure"]
+            if not failures:
+                continue
+            gaps = _coverage(spec, files, name, "fallback")
+            if gaps:
+                requests[name] = dict(
+                    instrument=name,
+                    colo="trds",
+                    start_ns=spec["start_ns"],
+                    end_ns=spec["end_ns"],
+                    reason=failures[0]["kind"],
+                    missing=[dict(start_ns=a, end_ns=b) for a, b in gaps],
+                )
+                for failure in failures:
+                    failure["decision"] = "needs_fallback"
+                continue
+            before[name] = result
+            sources[name] = "fallback"
+            pending.append(name)
     _check_repairs(before, final)
-    return sources, before, final
+    return sources, before, final, list(requests.values())
 
 
 def _check_repairs(initial, final):
@@ -326,12 +367,18 @@ def stage(spec: dict, output: Path | str, *, binary="market_data_quality") -> di
         except (ValueError, OSError):
             approval.unlink()
     files = _inventory(spec)
-    hashes = {k: _hash(v["path"]) for k, v in files.items()}
-    key_before = _key(spec, hashes)
-    sources, initial, final = _select(spec, files, output, binary)
-    if files != _inventory(spec) or key_before != _key(spec, hashes):
+    hashes = {}
+    key_before = _key(spec, {})
+    sources, initial, final, requests = _select(spec, files, output, binary, hashes)
+    if files != _inventory(spec) or key_before != _key(spec, {}):
         raise ValueError("archive changed during validation")
-    report = dict(approved=not _failures(final), cached=False, feeds=final, sources=sources)
+    failures = _failures(final)
+    status = "approved"
+    if failures:
+        status = "rejected" if any(x["decision"] == "reject" for x in failures) else "needs_fallback"
+    report = dict(
+        status=status, approved=status == "approved", requests=requests, cached=False, feeds=final, sources=sources
+    )
     if initial:
         report["before_repair"] = initial
     _write(output / "report.json", report)
@@ -341,7 +388,7 @@ def stage(spec: dict, output: Path | str, *, binary="market_data_quality") -> di
         _write(
             approval,
             dict(
-                key=key_before,
+                key=_key(spec, hashes),
                 version=VERSION,
                 spec=spec,
                 files=files,
@@ -389,7 +436,9 @@ def main(argv=None):
                     f"  {name} {','.join(issue['source'])} [{issue['start']}, {issue['end']}) "
                     f"{issue['severity']} {issue['kind']} {issue['decision']} {evidence}"
                 )
-    print("approved" if report["approved"] else "rejected", args.output / "report.json")
+    for request in report["requests"]:
+        print(f"fetch trds {request['instrument']} [{_utc(request['start_ns'])}, {_utc(request['end_ns'])})")
+    print(report["status"], args.output / "report.json")
     return int(args.strict and not report["approved"])
 
 
