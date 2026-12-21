@@ -1,27 +1,73 @@
-# Offline market data quality
+# Validate offline market data
 
-Stage once before fitting, Signal Sampling or Strategy Simulation. Either
-prepare files yourself or use the [archive staging call](#stage-from-object-storage).
-The offline quality check never fetches,
-writes to a recording, or changes ordinary replay. Use a private output directory
-with a single writer. Reports contain local paths and reader errors.
+Run this check after downloading recordings and before training a model or
+simulating a strategy. It answers two questions. **Can I use these recordings
+for the time range I need? Which files should my programs read?**
 
-## Stage a dataset
+[Try the local example](#five-minute-local-quickstart) · [Read a report](#read-the-result) · [Stage 45 days from object storage](#stage-from-object-storage) · [Reuse approved data](#reuse-in-a-sweep)
 
-List **every** instrument in the union of the consuming configs, including
-leaders, macro inputs, targets and mark feeds. Use the actual replay
-`[start_ns, end_ns)` in Unix nanoseconds, starting at initialization **including
-warmup**. By default both consumers initialize ten seconds before evaluation.
-Include any extra receive lookahead used by Strategy Simulation at the end.
-Split at scheduled session closures and stage each open session
-separately. The tool does not infer schedules or dependencies from strategies.
+## How a recording can look healthy and still be wrong
 
-Each path under a feed names a partition relative to its archive root, down to
-but excluding `YYYY/MM/DD`. For archives split into snapshot and incremental
-partitions, give `primary` a list of both paths. Use default replay channels. Give comparable feeds
-on different venues the same optional `asset` label. This minimal
-`dataset.json` runs on the checked-in synthetic archive. It starts at the
-first book snapshot after the macro recording begins.
+An **order book** lists offers to buy and sell. The highest price a buyer
+offers is the **best bid**. The lowest price a seller accepts is the **best
+ask**. The **quantity** is how much is available at that price.
+
+Imagine a recorder saves an update every second. Here are three readings
+from the same recording.
+
+| Time (UTC) | Best bid | Bid quantity | Best ask | Ask quantity | Trades since last reading |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 10:00 | 99 | 8 | 101 | 4 | 0 |
+| 10:01 | 99 | 8 | 101 | 3 | 1 |
+| 10:07 | 99 | 8 | 101 | 3 | 12 |
+
+The **midpoint**, halfway between 99 and 101, stayed at 100. At 10:01 the
+ask quantity changed, so the book was updating. Now suppose all four values
+stayed exactly the same from 10:01 to 10:07 while 12 trades were reported.
+Monte flags those six minutes as a possible freeze. A model trained on that
+interval might learn that the price never responds to trades.
+
+A complete file list and regular messages can both miss this problem.
+Monte **replays** the updates in order and checks the book it reconstructs.
+A quiet book without supporting evidence of a problem gets a warning.
+
+## Where the check fits
+
+**Staging** means checking a set of recordings and preparing a directory of
+links to the files that passed. Stage once per dataset. Before each run,
+verify that the approved inputs are still the same.
+
+```mermaid
+flowchart TD
+    A[Download recordings] --> B[Validate each instrument]
+    B -->|Primary fails| C[Check eligible backup]
+    B -->|Pass| D[Prepare approved directory]
+    C -->|Pass| D
+    C -->|Missing or failed| E[Stop and inspect report]
+    D --> F[Verify before each run]
+    F -->|Pass| G[Signal Sampling and model fitting]
+    F -->|Pass| H[Strategy Simulation]
+    F -->|Fail| E
+```
+
+- **Files already on disk?** Start with the [local quickstart](#five-minute-local-quickstart).
+  The offline checker never downloads data or edits the recordings.
+- **Files in object storage?** The [archive workflow](#stage-from-object-storage)
+  can download them and run the same check. Remote writes require explicit opt-in.
+
+## Five-minute local quickstart
+
+Use a checkout of Monte, Rust 1.95 or newer with Cargo, Python 3.10 or newer,
+and a filesystem that supports symbolic links. Run the commands from the
+repository root. The recordings come with Monte. You need no exchange account,
+API key or database. The first Rust build can take longer than five minutes.
+
+### 1. Describe the inputs
+
+Save this as `dataset.json`. The first input is an order book. The second
+is a single number that changes over time, so it uses `"scalar": true`.
+The example covers 78 seconds starting at the first book snapshot after
+both recordings are available.
 
 ```json
 {
@@ -36,159 +82,288 @@ first book snapshot after the macro recording begins.
 }
 ```
 
+### 2. Build and check
+
+Use a private output directory with one writer. The following commands use
+`stage/`. The Rust program reads the recordings. The Python command runs
+it for each input and decides whether the dataset passes.
+
 ```sh
-cargo build --release --bin market_data_quality
+cargo build --bin market_data_quality
 export PYTHONPATH=src
-python3 -m monte.market_data.quality dataset.json stage --strict --binary target/release/market_data_quality
+python3 -m monte.market_data.quality dataset.json stage --strict --binary target/debug/market_data_quality
+```
+
+Expect these lines and exit code zero. Both inputs use the original recording.
+
+```text
+feeds EXT_SYNTH.MONUSDC primary [2026-11-23T20:59:12.000000000Z, 2026-11-23T21:00:30.000000000Z)
+feeds EXT_SYNTH.MACRO primary [2026-11-23T20:59:12.000000000Z, 2026-11-23T21:00:30.000000000Z)
+approved stage/report.json
+```
+
+| Inside `stage/` | What to use it for |
+| --- | --- |
+| `report.json` | Read the decision, issues, time ranges, selected sources and any requests for more data. |
+| `approved.json` | Verify the approved inputs and settings. Only a passing check produces this manifest. |
+| `view-…/primary/` | Read the selected recordings through symbolic links. Get the exact path from verification. |
+| `observations/` | Let Monte reuse the evidence from unchanged recordings on retries. |
+
+Reports can contain local paths and reader errors. Keep them private.
+
+### 3. Verify before replay
+
+```sh
 python3 -m monte.market_data.quality dataset.json stage --verify
 ```
 
-Python 3.10+ and a filesystem supporting symlinks are required. Strict mode
-exits nonzero on unresolved failures. Diagnostic mode also prints failures and
-writes `report.json`, but only passing datasets get `approved.json`. Warnings
-remain visible in the approval. Reader failures cover the whole attempted
-range when replay cannot localize them. All issue times include nanosecond UTC
-strings. Source spans in the report use Unix nanoseconds.
+This prints JSON with three environment variables. `MARKET_DATA_ROOT` points
+to the approved directory, `MARKET_DATA_COLO` identifies the recording location,
+and `MARKET_DATA_FALLBACK_ROOT` is empty because staging already chose the files.
+**Printing JSON does not change your shell.** Pass the values to the programs
+as shown in [Reuse in a sweep](#reuse-in-a-sweep). If verification fails, stop
+and rerun the check.
 
-For local Tardis fallback, add a top-level `"fallback": "/path/to/trds"`
-and a feed entry such as
+### 4. See a failure locally
 
-```json
-"BINANCE.BTCUSDT": {
-  "asset": "BTC",
-  "primary": "binance/spot/events/BTCUSDT",
-  "fallback": "tardis/binance/events/BTCUSDT"
-}
+Make a copy that requests 12 extra seconds at the beginning. Use a separate
+output directory so the first approval stays intact.
+
+```sh
+python3 - <<'PY'
+import json
+from pathlib import Path
+
+spec = json.loads(Path("dataset.json").read_text())
+spec["start_ns"] -= 12 * 1_000_000_000
+Path("early.json").write_text(json.dumps(spec))
+PY
+python3 -m monte.market_data.quality early.json early --strict --binary target/debug/market_data_quality
 ```
+
+This example intentionally exits with code 1. The last two lines identify
+the missing time and the file to inspect.
+
+```text
+  EXT_SYNTH.MACRO primary [2026-11-23T20:59:00.000000000Z, 2026-11-23T20:59:04.550000000Z) failure segment_gap reject
+rejected early/report.json
+```
+
+The macro recording starts 4.55 seconds after the requested start. There
+is no backup configured. If your analysis needs those seconds, obtain the
+missing recording. If the later start is suitable, use the original example
+and set the same start in the programs that read it.
+
+## Read the result
+
+| `report.json` status | What happened | Next step |
+| --- | --- | --- |
+| `approved` | Every selected input passed. Warnings may remain. | Review warnings, verify and use the approved directory. |
+| `needs_fallback` | At least one primary failed and its backup is incomplete. | Read `requests`, fetch the missing intervals and stage again. |
+| `rejected` | A failure has no eligible backup or a complete backup also failed. | Inspect `feeds` and `before_repair`. Resolve the failure before proceeding. |
+
+A rejection takes precedence over pending requests. Use `--strict` in
+automation so both unsuccessful statuses return nonzero. Without it the
+offline CLI can exit successfully after writing a diagnostic report.
+A scanner crash or archive operation error stops staging. Never proceed
+after a command error based on an old report.
+
+In `feeds[instrument].issues`, read `kind`, `start`, `end`, `source`,
+`severity` and `decision` together. A warning asks for review. A failure
+blocks approval unless a replacement passes. Times are UTC with nanosecond
+precision. An unlocalized reader error covers the entire attempted interval.
+
+## Stage a dataset
+
+### Terms you will see
+
+| Term | Meaning |
+| --- | --- |
+| Venue and instrument | A venue is an exchange. An instrument is one market there. `BINANCE.BTCUSDT` identifies the market for trading BTC against USDT on Binance. |
+| Book snapshot and incremental update | A book snapshot gives the full state to start from. An incremental update describes a change, such as a new quantity at one price. Replay needs a starting state, called a seed, to apply changes correctly. |
+| Packet and segment | A packet groups updates sharing a timestamp. A segment is one recording file for an instrument and stream over a time window. A manifest lists the files and their metadata. |
+| Colo | The location where data was collected. For example, `tok` means Tokyo. Location affects when a message arrives. |
+| Tardis, fallback and backfill | Tardis is a historical data provider. Monte stores its recordings under `trds`. Fallback means choosing a backup recording. Backfill means fetching missing history to populate the archive. |
+| Signal Sampling and Strategy Simulation | Sampling computes values from recorded data for analysis or training. Simulation uses the recordings to test how a strategy would have behaved. |
+
+See the [trading primer](trading-primer.md) and [Monte glossary](glossary.md)
+for more background.
+
+### Choose the instruments and time range
+
+List every input used by **either** program under `feeds`. Include the
+market you study (target), other markets used to predict it (leaders),
+broader indicators (macro inputs) and prices used to value positions or
+trades (marks). Monte checks only what you list. It cannot infer dependencies
+or trading hours from a strategy.
+
+Use Unix nanoseconds for `[start_ns, end_ns)`. The start is included and
+the end is excluded. One second is `1_000_000_000` nanoseconds. Include
+**warmup**, the time replay needs to build state before measurements start.
+For example, if evaluation starts at 10:00:00 UTC and warmup is ten seconds,
+use 09:59:50 UTC for `start_ns`. Both programs default to ten seconds.
+Extend `end_ns` for any extra receive lookahead the simulation reads.
+Stage open sessions separately so scheduled closures do not look like outages.
+
+| Field | How to set it |
+| --- | --- |
+| Top-level `primary` and optional `fallback` | Local archive roots. Relative paths resolve from the working directory. |
+| `colo` | Primary recording location. For fallback, use a [supported location](venues/market-data/tardis.md#choose-the-archive). |
+| Per-instrument `primary` | Market directory relative to the primary root, stopping before `YYYY/MM/DD`. For separate book snapshot and event streams, list both paths in an array. |
+| Per-instrument `fallback` | Market directory under the fallback root. Only instruments with this entry can switch. Automatic backfill needs one `tardis/<exchange>/events/<symbol>` path. |
+| `asset` | Give comparable markets on different venues the same label, such as `BTC`, to enable cross-venue checks. |
+| `scalar` | Set to `true` for numeric inputs without an order book. Monte checks arrival of finite values, without checking individual keys. |
+| `thresholds` | Optional positive integers at dataset or instrument level. Instrument settings override dataset defaults. See [Evidence and limits](#evidence-and-limits). |
 
 ### One source per feed
 
-Each instrument uses one archive for the full requested interval. The check
-starts with the primary and keeps it on warnings. Every primary is checked
-for missing segments, even when packet silence stays below `gap_ns`.
-The catalog tolerates up to five seconds between segments and less than
-one second at either edge of the requested interval. If a primary fails
-without a configured alternate, the dataset is rejected. Otherwise the
-check tries that feed's local Tardis archive from initialization through
-the end. The alternate must be same-colo (zero shift), cover the entire
-interval without segment gaps and pass the same replay checks. A file
-covering just the outage is insufficient. Other healthy feeds stay on
-their primaries.
+Monte keeps the primary on a warning. If an instrument fails, its replacement
+must cover **the entire requested interval**, including warmup. This avoids
+joining two different books in the middle of a run. The Tardis collector
+must be in the same colo according to Monte's latency model, so replay needs
+no time shift. Two collectors can still receive messages at different times.
 
-Each candidate replays in isolation. A feed that fails on its own evidence
-cannot corroborate a freeze elsewhere. After a switch the check reevaluates
-cross-venue evidence, so a restored leader can reveal a freeze on another
-feed. Each feed can switch at most once. A freeze seen in both archives may
-indicate a venue halt or a common upstream fault and remains unresolved.
-
-`report.json` records the selected archive in `sources` and the original
-failures in `before_repair`. The approved file view links only the chosen
-partitions under one root. Tardis partitions use Monte's direct
-`tardis/<exchange>/events/...` layout, with original receive timestamps.
-The verified environment explicitly clears `MARKET_DATA_FALLBACK_ROOT`.
-Keep that setting for both consumers. Their replay provenance labels the
-single input root as primary even for a Tardis feed, so use the quality
-report for the original archive identity. Version 6 requires restaging older
-approvals. Rebuild the Rust scanner when updating Python. An absent or
-mismatched detector version stops staging before observations are cached.
+Monte checks each candidate separately and reevaluates cross-venue evidence
+after a switch. An independently failing instrument cannot corroborate a
+freeze elsewhere. Each instrument can switch once. If both archives show
+the same freeze, check for `possible_venue_halt`. A trading pause or a shared
+upstream fault could affect both. The cause remains uncertain and overlapping
+freeze failures stay blocked.
 
 ## Stage from object storage
 
-For example, use this dataset shape with **private, writable** local download
-directories. The remote is an rclone prefix containing the colo trees. The
-fallback path supplies the Tardis exchange and symbol for backfill. Only
-opted-in feeds can request an alternate.
+### One bad instrument in 45 days
+
+Suppose you need November 1 through December 15, 2026 UTC, including warmup.
+Save this example as `archive.json`. It assumes a configured rclone remote
+with Monte archives and private, writable download directories. Unlike the
+local quickstart, this example depends on the data in your store.
 
 ```json
 {
   "primary": "./downloads/tok",
   "fallback": "./downloads/trds",
   "colo": "tok",
-  "start_ns": 1796965200000000000,
-  "end_ns": 1796966100000000000,
+  "start_ns": 1793491200000000000,
+  "end_ns": 1797379200000000000,
   "feeds": {
     "BINANCE.BTCUSDT": {
       "primary": "binance/spot/events/BTCUSDT",
       "fallback": "tardis/binance/events/BTCUSDT"
+    },
+    "BINANCE.ETHUSDT": {
+      "primary": "binance/spot/events/ETHUSDT",
+      "fallback": "tardis/binance/events/ETHUSDT"
     }
   }
 }
 ```
 
-```python
-import json, os
-from pathlib import Path
-from monte.market_data.staging import stage_dataset
-from monte.market_data.quality import verify
-
-dataset = json.loads(Path("dataset.json").read_text())
-report = stage_dataset(
-    dataset, "stage", remote=os.environ["MARKET_DATA_RCLONE_REMOTE"],
-    binary="target/release/market_data_quality",
-    backfill_upload=True,
-)
-if not report["approved"]:
-    raise RuntimeError(report["status"], report["requests"])
-env = os.environ | verify(dataset, "stage")
-```
-
-The equivalent CLI exits nonzero unless approved.
+With files already on disk, use the offline command with `archive.json`.
+To download from object storage, set `MARKET_DATA_RCLONE_REMOTE` to the
+rclone prefix containing both colo trees. Start with read-only remote access.
 
 ```sh
-PYTHONPATH=src python3 -m monte.market_data.staging dataset.json stage \
+cargo build --release --bin market_data_quality
+export PYTHONPATH=src
+python3 -m monte.market_data.staging archive.json archive-stage \
+  --remote "$MARKET_DATA_RCLONE_REMOTE" --binary target/release/market_data_quality
+```
+
+1. Monte downloads the primary recordings. Suppose ETH passes but BTC
+   has six minutes of unchanged quotes during active trading.
+2. Monte requests all 45 days of BTC from `trds`. ETH stays on the primary.
+   Suppose 44 days of BTC are available and December 1 is missing.
+3. The command exits nonzero. The following excerpt from an illustrative
+   `archive-stage/report.json` distinguishes the full replacement range
+   from the one day still needed.
+
+```json
+{
+  "status": "needs_fallback",
+  "approved": false,
+  "requests": [{
+    "instrument": "BINANCE.BTCUSDT",
+    "colo": "trds",
+    "reason": "unchanged_bbo",
+    "start_ns": 1793491200000000000,
+    "end_ns": 1797379200000000000,
+    "missing": [{"start_ns": 1796083200000000000, "end_ns": 1796169600000000000}]
+  }]
+}
+```
+
+Use existing archive tooling to supply the missing day and rerun the
+read-only command. Alternatively, if you have Tardis access and permission
+to publish to the shared store, you can opt into automatic backfill.
+
+**The command below writes to the shared archive.** It publishes the new
+segments and merges daily manifests before the final audit. A recording
+can be published even if it later fails validation. See [Tardis setup](venues/market-data/tardis.md#populate-trds)
+for credentials and writer requirements.
+
+```sh
+python3 -m monte.market_data.staging archive.json archive-stage \
   --remote "$MARKET_DATA_RCLONE_REMOTE" --binary target/release/market_data_quality \
   --backfill-upload
 ```
 
-1. Fetch primary partitions with Monte's archive planner, then audit.
-   Each download batch stays in a temporary directory until sync verifies
-   the checksums supplied by its manifest. A failed batch never becomes
-   visible to replay.
-2. For failed feeds only, fetch the full requested interval from `trds` and
-   check what remains uncovered. On a cold run, check existing local
-   replacements against available manifests before selecting them. Both
-   fetches include 901 seconds before initialization for replay seeds.
-   Only gaps inside the requested window trigger backfill. Healthy feeds
-   require no Tardis downloads.
-3. By default the remote is read-only. With `backfill_upload=True` or
-   `--backfill-upload`, run the existing [Tardis backfill](venues/market-data/tardis.md#populate-trds)
-   for missing ranges only. This requires Tardis access and archive write
-   permissions. Set credentials in the environment. Run from the Monte repo
-   or pass `binary_dir` / `--binary-dir` containing `tardis_backfill`.
-4. Publish only newly generated segments and merge their daily manifests,
-   retaining existing entries. The writer checks instrument and coverage
-   before upload. Publication archives the recording even if its market
-   subsequently fails the quality audit. Use a single publisher per partition.
-   A manifest change detected before publication aborts the run. The check
-   and remote write are not atomic.
-5. Audit complete replacements and repeat for any newly implicated peers.
-   Network, credential, writer and scanner process errors stop staging.
-   Retry with the same spec and output directory. Keep `stage/pending`
-   intact after an interrupted upload. It uses hard links to preserve the
-   original Avro bytes for immutable retries until publication succeeds.
-   Only consume a successful, verified approval.
+Monte backfills only the missing day and audits the full replacement.
+If it passes, `status` becomes `approved`, `sources` maps BTC to `fallback`
+and ETH to `primary`, and `before_repair` preserves the BTC failure.
+Both consumers see the same choice through `archive-stage/approved.json`
+and its linked directory. Neither needs a per-instrument override.
 
-### Audit states
+### Python API and retries
 
-| `report.json` status | Meaning |
-| --- | --- |
-| `approved` | The selected inputs passed. Use `verify` before replay. |
-| `needs_fallback` | Failed primary feeds have incomplete local Tardis coverage. |
-| `rejected` | A failure has no configured replacement or a complete replacement failed. |
+```python
+import json
+import os
+from pathlib import Path
+from monte.market_data.quality import verify
+from monte.market_data.staging import stage_dataset
 
-The offline CLI also produces these states. Each item in `requests` includes
-`instrument`, `colo`, full `start_ns` and `end_ns`, `reason`, and the currently
-`missing` intervals. All ranges are half-open. An unresolved terminal failure
-takes precedence over pending requests. No approval is issued for either
-failure state. Repeated checks reuse per-feed observations under
-`stage/observations` while recalculating peer evidence and decisions. A valid
-cached approval skips remote I/O. Use a fresh download and staging directory
-to refresh from a changed remote snapshot.
+dataset = json.loads(Path("archive.json").read_text())
+report = stage_dataset(
+    dataset, "archive-stage",
+    remote=os.environ["MARKET_DATA_RCLONE_REMOTE"],
+    binary="target/release/market_data_quality",
+    backfill_upload=False,
+)
+if not report["approved"]:
+    raise RuntimeError(report["status"], report["requests"])
+env = os.environ | verify(dataset, "archive-stage")
+```
+
+- Both archive fetches include 901 seconds before initialization to find
+  book snapshots. Only gaps inside the requested interval trigger backfill.
+  Each batch stays in temporary storage until manifest checksum checks pass.
+  Cold staging checks existing replacements against available manifests.
+- `backfill_upload=True` has the same write effects as `--backfill-upload`.
+  Run from the repository root or supply `binary_dir` / `--binary-dir` with
+  `tardis_backfill`. Use one publisher per partition (venue, symbol and UTC
+  date). The manifest comparison and write are separate operations.
+- Retry network or writer failures with the same dataset and output directory.
+  Keep `archive-stage/pending` intact. It uses hard links to preserve exact
+  segment bytes for upload retries. A cached approval skips remote calls.
+  To refresh from changed remote data, use fresh download and staging directories.
 
 ## Reuse in a sweep
 
+A sweep runs the same data through multiple parameter settings. Validate
+once, then call `verify` before each run. The following template assumes
+you have your own `sampling.json` and `simulation.json` in the repository
+root. Use the same shell as the quickstart or set `PYTHONPATH=src`.
+For large recordings, build the three release binaries.
+
+```sh
+cargo build --release --bin market_data_quality --bin signal_sampling --bin strategy_simulation
+```
+
 ```python
-import json, os, subprocess
+import json
+import os
+import subprocess
 from pathlib import Path
 from monte.market_data.quality import stage, verify
 
@@ -196,6 +371,8 @@ dataset = json.loads(Path("dataset.json").read_text())
 result = stage(dataset, "stage", binary="target/release/market_data_quality")
 if not result["approved"]:
     raise RuntimeError("See stage/report.json")
+
+# For each run, verify the inputs and pass the environment to both binaries.
 env = os.environ | verify(dataset, "stage")
 root = env["MARKET_DATA_ROOT"]
 subprocess.run(["target/release/signal_sampling", "--spec", "sampling.json",
@@ -207,56 +384,73 @@ subprocess.run(["target/release/strategy_simulation", "--config", "simulation.st
                env=env, check=True)
 ```
 
-Use matching feed selections and the same replay window in both configs.
-Include any required size rules if removing an entire primary recording
-would remove its metadata. Sample mark feeds through that same view. For
-markouts use the instrument's `Microprice` with `exclude_own_orders: true`.
-For debugging, pass the original root and unset fallback in a separate process.
+For the 45-day example, use `env` from the [archive Python example](#python-api-and-retries)
+and start at `root = env["MARKET_DATA_ROOT"]`. The archive workflow already
+validated the recordings.
 
-Use the same Monte build and immutable local inputs throughout the sweep.
-The key includes detector version, thresholds, range, feed and fallback choices,
-and SHA-256 hashes of audited segments and sidecars including snapshot
-lookback. Repeating stage or calling verify checks inventory, file identity,
-size, modification and change times and the staged links. Use
-`verify(dataset, "stage", rehash=True)` to reread bytes on untrusted storage.
-This is a local cache, not a signed attestation. Keep previous view directories
-until all their readers finish. Bump the detector version when changing
-observation or policy semantics.
+Keep instrument selections and replay times consistent with the validated
+dataset. Supply size rules if a replacement omits required market metadata.
+Use the same verified directory for marks. For markouts (measuring price
+movement after a trade), use `Microprice` with `exclude_own_orders: true`.
+
+The approved directory includes only the selected market directories.
+Direct Tardis replay preserves receive timestamps. Both programs call their
+single input root primary, so use `report.json` → `sources` for the original
+archive identity. Keep `MARKET_DATA_FALLBACK_ROOT` empty. For raw replay,
+use the original root with fallback unset in a separate process.
+
+### Cache and compatibility
+
+Use immutable local files and the same Monte build throughout a sweep.
+The cache key includes detector version, thresholds, interval, source choices
+and SHA-256 hashes of audited segments and metadata files, including seed
+history. Retries reuse observations and recalculate peer evidence. Verification
+checks file identity, size, modification and change times, and links.
+Use `verify(dataset, "stage", rehash=True)` to reread the bytes. Keep the
+local cache private and retain previous views until all readers finish.
+
+Version 6 invalidates older approvals. Rebuild the scanner when updating
+Python. A missing or mismatched scanner version stops staging before new
+observations are cached. Bump the detector version when changing observation
+or policy semantics. Use default replay channels and standard engine seeding.
 
 ## Evidence and limits
 
-- Default `gap_ns` is 60 seconds. Longer silences including edges, no packets,
-  time reversal, replay errors and invalid packet-final books fail. The
-  last timestamped book update in packet order must be within this limit
-  of receipt in either direction. A stale snapshot or quote change remains
-  flagged on each side until a new snapshot or a book update confirms
-  or replaces that quote. A deeper update alone cannot clear it. For a seed
-  carried into the interval, check its validity and clock against
-  initialization until recovery.
-  The book must be seeded, two-sided, positive, finite and uncrossed.
-  Scalar-only mode checks arrival of finite scalar values on the feed,
-  without key-level checks.
-- Default `flat_ns` is 300 seconds. Track both prices and both sizes after
-  applying the packet to the standard engine. Repeated snapshots or reconnects
-  do not reset a run unless the top changes. This allows quiet periods and
-  coarse ticks while catching multi-minute outages. A changing size at a flat
-  midpoint counts as progress. Deeper levels alone do not. Trade-only
-  packets can invalidate the book. Track changes from snapshots and book
-  updates separately for each side so that inferred trade depletion cannot
-  count as progress on the next unrelated update. An explicit update at
-  the best price counts when it confirms a change from the last reported
-  quote, even if the engine already inferred the new quantity from trades.
-- An unchanged run fails with at least `trades` (3) prints, or two of three
-  indications of activity or staleness. These are at least `peer_moves` (10)
-  price changes at least a second apart on one peer, at most one distinct
-  book clock observation (venue timestamp or sequence, including missing
-  clocks), and a normal rate implying at least 20 top changes during the run
-  from at least 20 changes elsewhere in this window. Otherwise it warns.
-  A failure means unsuitable for automatic use. Internalized trades, low
-  liquidity or missing clocks can mislead this heuristic. A freeze without
-  corroboration can remain a warning. Replay can discard raw heartbeats.
-- Override positive integer defaults in a top-level or per-feed
-  `thresholds` object. For example, use `{"gap_ns": 180000000000}` for a
-  sparse macro feed. Calibrate on healthy sessions. Explicit source overrides,
-  custom engine seeding policies and non-default channels are outside this
-  utility's compatibility scope.
+| Check | Default behavior |
+| --- | --- |
+| `segment_gap` | Check every primary. Allow up to five seconds between segments and less than one second at each edge for rotation timing. Replacements need uninterrupted coverage. |
+| `packet_gap` | Fail if no packets arrive or silence exceeds `gap_ns` (60 seconds), including the edges. |
+| `invalid_book` | Require a valid starting book and valid state after each packet. Both sides need finite positive prices and quantities, with bid below ask. |
+| `stale_book_packet` | Check the last timestamped book update against receipt in both directions using `gap_ns`. Check the seed at initialization. A deeper update alone cannot clear a stale best quote. |
+| `time_regression` or `reader_error` | Fail if replay time moves backward or the recording cannot be read. |
+| `unchanged_bbo` | Check whether both best prices and both quantities stay fixed for at least `flat_ns` (300 seconds). BBO means best bid and offer, another name for best bid and ask. |
+
+For an unchanged book, Monte fails the interval if it sees at least
+`trades` (default 3) reported trades, or at least two of these three clues.
+
+1. A comparable market on another venue shows at least `peer_moves` (10)
+   best-price changes, counted at most once per second.
+2. The book clock (venue timestamp or sequence number) changes at most once,
+   including cases where the clock is missing.
+3. The instrument changed at least 20 times elsewhere in the requested
+   interval, at a rate that predicts at least 20 changes during the pause.
+
+Otherwise Monte warns. This gives quiet markets and markets with large
+minimum price increments room to stay flat. Repeated book snapshots and
+reconnects do not reset an unchanged run. A trade can reduce the quantity
+the engine displays. An explicit update confirming that size change counts
+as progress against the last venue-confirmed quote.
+
+Override positive integer defaults in the top-level or per-instrument
+`thresholds` object. For example, `"thresholds": {"gap_ns": 180000000000}`
+allows three minutes of silence for a sparse numeric input. Calibrate on
+healthy sessions. The packet limit and segment coverage check are independent.
+
+**Interpret results as evidence.** Trades outside the displayed book, missing
+clocks and low activity can mislead the detector. Replay can discard raw
+heartbeat messages. A freeze without corroboration can remain a warning.
+When two instruments stall at different times and each is the other's only
+corroboration, local backup availability can affect the decision. For split
+streams, combined file coverage can hide missing incremental events. After
+a trade exhausts the best level, an update at the next level can look like
+a quote change even if the venue never reported removing the old best.
