@@ -13,7 +13,8 @@ use crate::worker_venue::{WorkerLiveExecutionVenue, guard};
 use monte_config::{LighterNetworkConfig, LighterVenueConfig, VenueConfig};
 use monte_strategy::OrderSizeRules;
 use monte_venues::lighter::{
-    LighterLiveConfig, MarketDefinition, connect_lighter_live_venue, fetch_definition_blocking,
+    LighterKeyMode, LighterLiveConfig, MarketDefinition, connect_lighter_live_venue,
+    fetch_definition_blocking,
 };
 use monte_venues::strategy_key;
 use std::time::Duration;
@@ -109,17 +110,22 @@ pub fn build_lighter_live_venue(
     // The API key's nonces and the account's balance are each one strategy's.
     crate::wallet_lock::claim_lighter_api_key(account_index, api_key_index)?;
     crate::wallet_lock::claim_lighter_account(account_index)?;
-    let taker_key = if let Some(key) = venue.taker_key() {
+    let key_mode = if let Some(key) = venue.taker_key() {
         crate::wallet_lock::claim_lighter_api_key(account_index, key.api_key_index)?;
         let secret = strategy_key::from_env_named(&key.private_key_env).map_err(venue_error)?;
-        Some((key.api_key_index, secret))
+        LighterKeyMode::SplitMakerTaker {
+            taker_index: key.api_key_index,
+            taker_secret: secret,
+        }
+    } else if venue.api_keys.is_some() {
+        LighterKeyMode::Generic
     } else {
-        None
+        LighterKeyMode::Legacy
     };
     let definition = fetch_definition(network.rest_url, market_index)?;
     let order_rules = lighter_order_rules(&definition);
     let live = connect_lighter_live_venue(LighterLiveConfig {
-        taker_key,
+        key_mode,
         instrument,
         definition,
         tick_size,

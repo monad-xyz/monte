@@ -1,4 +1,4 @@
-use super::live::{LighterLiveConfig, RecoveryLimits, Rest, spawn_live_venue_with};
+use super::live::{LighterKeyMode, LighterLiveConfig, RecoveryLimits, Rest, spawn_live_venue_with};
 use super::orders::{
     CancelAction, ClientIndex, LighterOrders, MAX_BATCH, OutgoingBatch, SendReply,
 };
@@ -1648,7 +1648,7 @@ fn account_reply(position: &str) -> Value {
 
 fn live_config(socket: &MockSocket, api: &MockApi) -> LighterLiveConfig {
     LighterLiveConfig {
-        taker_key: None,
+        key_mode: LighterKeyMode::Legacy,
         instrument: instrument(),
         definition: mon(),
         tick_size: 0.00001,
@@ -2819,7 +2819,7 @@ fn live_venue_reports_each_order_a_cancel_all_removes() {
     let price = (best_bid * 0.9 * 1e5).round() / 1e5;
     let quantity = (250.0f64).max((11.0 / price * 10.0).ceil() / 10.0);
     let config = LighterLiveConfig {
-        taker_key: None,
+        key_mode: LighterKeyMode::Legacy,
         instrument: instrument(),
         definition,
         tick_size: 0.00001,
@@ -3044,7 +3044,10 @@ fn split_live_config(socket: &MockSocket, api: &MockApi) -> LighterLiveConfig {
     let public = LighterSigner::new(&secret).unwrap().public_key_hex();
     let mut config = live_config(socket, api);
     config.api_key_index = 6;
-    config.taker_key = Some((5, secret));
+    config.key_mode = LighterKeyMode::SplitMakerTaker {
+        taker_index: 5,
+        taker_secret: secret,
+    };
     api.reply(
         "apikeys",
         json!({"code":200,"api_keys":[
@@ -3058,6 +3061,41 @@ fn split_live_config(socket: &MockSocket, api: &MockApi) -> LighterLiveConfig {
     );
     api.replies("nextNonce", vec![json!({"nonce":40}), json!({"nonce":80})]);
     config
+}
+
+#[test]
+fn generic_key_rejects_maker_only_before_startup_cancellation() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut config = split_live_config(&socket, &api);
+    config.key_mode = LighterKeyMode::Generic;
+    let err = spawn(config, Duration::from_secs(1)).err().unwrap();
+    assert!(
+        err.message().contains("generic key 6 is maker-only"),
+        "{err}"
+    );
+    assert!(
+        !api.requests
+            .try_iter()
+            .any(|r| r.path == "accountActiveOrders")
+    );
+    assert_eq!(socket.connection_count(), 0);
+}
+
+#[test]
+fn unrestricted_generic_key_can_send_iocs() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut config = split_live_config(&socket, &api);
+    config.key_mode = LighterKeyMode::Generic;
+    api.reply(
+        "getMakerOnlyApiKeys",
+        json!({"code":200,"api_key_indexes":[5]}),
+    );
+    let mut venue = spawn(config, Duration::from_secs(1)).unwrap();
+    socket.expect_subscription("account_tx");
+    venue.submit(ioc("take", Side::Buy, 0.0102, 2500.)).unwrap();
+    assert_eq!(socket.expect_send().txs()[0].1["ApiKeyIndex"], 6);
 }
 
 #[test]

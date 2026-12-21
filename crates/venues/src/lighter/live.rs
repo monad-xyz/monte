@@ -89,6 +89,18 @@ const AUTH_REUSE: Duration = Duration::from_secs(60 * 60);
 /// queued cancels before falling back to `cancel_everything`.
 const SHUTDOWN_SEND_GRACE: Duration = Duration::from_secs(5);
 
+/// How the primary key is used and which restrictions startup must verify.
+#[derive(Clone)]
+pub enum LighterKeyMode {
+    /// Legacy single-key configurations skip the restrictions endpoint.
+    Legacy,
+    Generic,
+    SplitMakerTaker {
+        taker_index: u8,
+        taker_secret: String,
+    },
+}
+
 /// Everything the venue needs to trade one Lighter perp.
 #[derive(Clone)]
 pub struct LighterLiveConfig {
@@ -106,9 +118,7 @@ pub struct LighterLiveConfig {
     pub api_private_key_hex: String,
     pub account_index: i64,
     pub api_key_index: u8,
-    /// If present, the primary key is maker-only. This unrestricted key
-    /// signs non-post-only requests and their cancels.
-    pub taker_key: Option<(u8, String)>,
+    pub key_mode: LighterKeyMode,
 }
 
 /// Check the account, open the session, and start the venue. Sends no order.
@@ -202,26 +212,46 @@ fn start(
         config.api_key_index
     );
     let mut auth = AuthCache::default();
-    // Check both credentials and actual venue restrictions before even
-    // cancelling old orders. Registration alone does not imply maker-only.
-    let taker_rest = if let Some((index, secret)) = &config.taker_key {
-        let taker = Rest::new(&config.rest_url, config.account_index, *index)?;
-        let signer = LighterSigner::new(secret)?;
-        runtime.block_on(async {
-            if *index == config.api_key_index
-                || signer.public_key_hex() == public_key
-                || taker.api_key_public().await? != signer.public_key_hex()
-            {
-                return Err("Lighter taker key must be distinct and match the account".to_owned());
+    // Verify explicit roles before cancelling any resting orders.
+    let taker_rest = runtime.block_on(async {
+        match &config.key_mode {
+            LighterKeyMode::Legacy => Ok(None),
+            LighterKeyMode::Generic => {
+                let indexes = rest.maker_only_indexes(&auth.fresh(&mut orders)?).await?;
+                if indexes.contains(&config.api_key_index) {
+                    return Err(format!(
+                        "Lighter generic key {} is maker-only",
+                        config.api_key_index
+                    ));
+                }
+                Ok(None)
             }
-            rest.check_roles(*index, &auth.fresh(&mut orders)?).await?;
-            orders.add_taker(signer, *index, taker.next_nonce().await?);
-            Ok::<(), String>(())
-        })?;
-        Some(taker)
-    } else {
-        None
-    };
+            LighterKeyMode::SplitMakerTaker {
+                taker_index,
+                taker_secret,
+            } => {
+                let taker = Rest::new(&config.rest_url, config.account_index, *taker_index)?;
+                let signer = LighterSigner::new(taker_secret)?;
+                if *taker_index == config.api_key_index
+                    || signer.public_key_hex() == public_key
+                    || taker.api_key_public().await? != signer.public_key_hex()
+                {
+                    return Err(
+                        "Lighter taker key must be distinct and match the account".to_owned()
+                    );
+                }
+                let indexes = rest.maker_only_indexes(&auth.fresh(&mut orders)?).await?;
+                if !indexes.contains(&config.api_key_index) || indexes.contains(taker_index) {
+                    return Err(format!(
+                        "Lighter requires maker-only key {} and unrestricted key {taker_index}",
+                        config.api_key_index
+                    ));
+                }
+                orders.add_taker(signer, *taker_index, taker.next_nonce().await?);
+                Ok(Some(taker))
+            }
+        }
+    })?;
     cancel_resting_at_startup(
         &mut RestingLighterOrders {
             runtime,

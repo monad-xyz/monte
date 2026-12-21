@@ -148,8 +148,10 @@ recovery, each key cancels only its own pre-disconnect orders by client ID.
 A late cancel cannot remove fresh quotes. Orders never switch keys to work
 around a failure.
 
-A single `generic` entry can sign both types on one connection. Existing
-single-key configurations need no changes.
+A single `generic` entry can sign both types on one connection. Startup
+rejects a maker-only `generic` key before cancelling resting orders.
+Legacy single-key configurations using `api_key_index` skip this restriction
+check.
 
 For replay, set `simulator.order_entry_mode` in `simulation.json` to
 `"split_maker_taker"` for the pair or `"single_key"` (default) for one key.
