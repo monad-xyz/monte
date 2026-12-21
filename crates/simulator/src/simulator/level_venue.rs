@@ -249,69 +249,58 @@ impl OrderBookExchangeSimulator {
             return;
         }
         let key = LevelKey::new(resting_side, price);
-        // Consume shown volume in book order. An order joining between
-        // reductions can only participate in the later part of a print.
+        let book_lead_ns = self.level_book.feed().book_lead_ns;
+        let mut at_price = self
+            .live_orders
+            .iter()
+            .filter(|(_, order)| LevelKey::new(order.side, order.price) == key)
+            .map(|(id, order)| (order.sequence, id.clone(), 0.0))
+            .collect::<Vec<_>>();
+        at_price.sort_by_key(|(sequence, _, _)| *sequence);
+
+        // Consume reductions oldest first, then match any unexplained volume
+        // against all current orders. Each order participates only from its
+        // first eligible part of the print.
         let mut remaining = quantity;
         while remaining > QTY_EPSILON {
             let (shown, cutoff) = self
                 .level_book
                 .take_shown_drop(timestamp, key, remaining, batch);
-            let Some(cutoff) = cutoff else { break };
-            self.fill_level_trade_part(timestamp, key, shown, Some(cutoff), batch);
+            let part = if cutoff.is_some() { shown } else { remaining };
+            let mut filled =
+                self.fill_through_levels(timestamp, resting_side, price, part, cutoff, batch);
+            for (sequence, id, prior_fills) in &mut at_price {
+                if cutoff.is_some_and(|limit| *sequence >= limit) {
+                    break;
+                }
+                let Some(position) = self
+                    .live_orders
+                    .get_mut(id)
+                    .and_then(|order| order.level_queue.as_mut())
+                else {
+                    continue;
+                };
+                let reached = position.on_trade(part, shown, timestamp, book_lead_ns, batch);
+                // Queue depth counts only real orders. If earlier fills of
+                // ours exceed the volume reaching this order, deduct the
+                // difference from later parts of this same print.
+                let available = reached.min(part) - (*prior_fills + filled);
+                *prior_fills = (-available).max(0.0);
+                filled += self.fill_simulated_order(
+                    timestamp,
+                    id,
+                    price,
+                    available.max(0.0),
+                    FillLiquidity::Passive,
+                );
+            }
+            if cutoff.is_none() {
+                break;
+            }
             remaining -= shown;
-        }
-        if remaining > QTY_EPSILON {
-            self.fill_level_trade_part(timestamp, key, remaining, None, batch);
         }
         self.level_book
             .apply_trade(timestamp, resting_side, price, remaining, batch);
-    }
-
-    /// Match one part of a print against orders resting at its reduction.
-    /// Unexplained volume has no cutoff and can reach any current order.
-    fn fill_level_trade_part(
-        &mut self,
-        timestamp: Timestamp,
-        key: LevelKey,
-        quantity: f64,
-        cutoff: Option<u64>,
-        batch: Option<Timestamp>,
-    ) {
-        let price = key.price();
-        let shown = if cutoff.is_some() { quantity } else { 0.0 };
-        let mut filled =
-            self.fill_through_levels(timestamp, key.side(), price, quantity, cutoff, batch);
-        let book_lead_ns = self.level_book.feed().book_lead_ns;
-        let mut at_price = self
-            .live_orders
-            .iter()
-            .filter(|(_, order)| {
-                cutoff.is_none_or(|limit| order.sequence < limit)
-                    && LevelKey::new(order.side, order.price) == key
-            })
-            .map(|(local_order_id, order)| (order.sequence, local_order_id.clone()))
-            .collect::<Vec<_>>();
-        at_price.sort_by_key(|(sequence, _)| *sequence);
-        // Each order's queue is real quantity only, so a trade that reaches
-        // two of ours fills the earlier one first. What the trade filled
-        // through above is not there to fill again.
-        for (_, local_order_id) in at_price {
-            let Some(reached) = self
-                .live_orders
-                .get_mut(&local_order_id)
-                .and_then(|order| order.level_queue.as_mut())
-                .map(|position| position.on_trade(quantity, shown, timestamp, book_lead_ns, batch))
-            else {
-                continue;
-            };
-            filled += self.fill_simulated_order(
-                timestamp,
-                &local_order_id,
-                price,
-                reached.min(quantity) - filled,
-                FillLiquidity::Passive,
-            );
-        }
     }
 
     /// Walk the pre-fee CLMM tick levels for an IOC swap. The Aggressor's
