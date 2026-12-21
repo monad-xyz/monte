@@ -79,6 +79,9 @@ main() {
         git pull --ff-only
     fi
     CARGO=$(resolve_cargo)
+    # The fallbacks can find a cargo that ignores rust-toolchain.toml, such as
+    # a distro one: say which built the binaries.
+    echo "build-release.sh: building with $CARGO ($("$CARGO" --version))" >&2
     # Untracked files count only where the binaries are built from, the same
     # paths crates/build_git_commit.rs stamps -dirty for: cargo builds an
     # untracked src/bin/*.rs too.
