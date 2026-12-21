@@ -63,6 +63,20 @@ Live-only top-30 snapshot level-book and trade feed for Upbit spot markets.
 - **Disconnects & backfill:** Upbit is live-only with no backfill (see [Data Backfill](../../operations/data-backfill/README.md)). The recorder exits with an error when the connection closes or returns an error frame, and systemd restarts it.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
 
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 60 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model treats unexplained reductions as
+cancels and estimates how much was ahead. A matching print within the lead replaces
+that estimate to avoid counting the reduction twice.
+
+The model sees top-30 images about 100 ms apart. Trades can arrive on either side of
+an image, and multiple changes can net out between images. Set `fees_bps`
+explicitly.
+
 ## Recording and Development
 
 Shared recorder runtime settings, supervision, and spool rules: [Live Recording Setup](../../operations/recorder-setup/README.md).

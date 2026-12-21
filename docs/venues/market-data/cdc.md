@@ -60,6 +60,18 @@ Live-only incremental level-book and trade feed for Crypto.com Exchange spot pai
 - **Disconnects & backfill:** Crypto.com is live-only with no backfill.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
 
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 0 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model expects trades first and treats
+unexplained book reductions as cancels, estimating how much canceled size was ahead.
+
+A single 10 ms book update can include several fills. Individual prints advance the
+queue before the combined reduction arrives.
+
 ## Recording and Development
 
 Shared recorder runtime settings, supervision, and spool rules: [Live Recording Setup](../../operations/recorder-setup/README.md).

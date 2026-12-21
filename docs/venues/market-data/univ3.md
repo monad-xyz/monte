@@ -13,7 +13,7 @@ On-chain concentrated-liquidity AMM feed for Uniswap v3 pools across supported E
 | **Venue time ⇒ distinct event** | Yes on archived block `timestampNs` (different whole-second block times ⇒ different blocks and transactions; `venue_timestamp_ns` is `None` downstream). |
 | **Clock** | Following runs on `receivedTimestampNs`; backfills run on whole-second block time (`timestampNs`); `supports_venue_time`: **no** |
 | **Seeding & backfill** | Seeds from batched `eth_getStorageAt` (auto-repairs on window-boundary mismatch); **backfillable** with an archive RPC endpoint |
-| **Simulation & trading** | CLMM fill model (no order-queue model) · [UNIV3 Order Entry](../order-entry/univ3.md) |
+| **Simulation & trading** | CLMM fill model (no FIFO queue or book lead) · [UNIV3 Order Entry](../order-entry/univ3.md) |
 | **Units** | Units of the named base (`token0`, or `token1` for an inverted pool; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | No — restart `monte-recorder-univ3` after editing `instruments` |
 
@@ -79,6 +79,18 @@ Three pool events change the book:
 - At each window boundary (for recent blocks, under a 10 s engine deadline), verification reads only the pool's header and the bitmap words and ticks covering `tick ± 500` (`DEPTH_TICKS`), 100 slots per JSON-RPC batch (Monad's RPC refuses a batch of 1,000).
 - Only on a mismatch does it fetch the full pool state to repair the book. Old blocks are skipped, and RPC errors or timeouts are logged without stopping recording.
 - Over six hours of MON/USDC on 2026-11-29, no window boundary found a mismatch.
+
+## Simulation
+
+The simulator matches on receive time only. Block time serves as a replay clock for
+backfills. Matching on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time) is
+unavailable.
+
+The `Clmm` fill model uses neither a FIFO queue nor a book lead. Each swap prints
+before the updated curve in the same packet. IOC swaps walk the displayed tick
+levels. Resting range orders have no quantity ahead and can fill on a swap or when
+the curve crosses their price. The simulator removes the fixed pool fee from
+recorded prices before applying fees once.
 
 ## Recording and Development
 

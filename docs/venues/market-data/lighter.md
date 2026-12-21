@@ -48,7 +48,6 @@ Live-only full-book delta and trade feed for Lighter perpetual and spot markets.
 - **Deleveraging records:** forced off-book position unwinds during insolvencies arrive at a zero price. They are archived, but the normalizer drops any trade without a positive price and size so replay and the live stream agree; see [Trades](../../architecture/venue-book-messages.md#trades).
 - **Trades lead the book:** 2,589 of 2,592 matched BTC trades arrived before the book change that showed them (the change within 143 ms). On MON, the change often arrives in the same packet or within a few milliseconds; see [Handling Leading Trades](../../analysis/leading-trades.md).
 - **Engine adjustment:** the Engine applies each trade to the book as it arrives; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades).
-- **Simulation:** uses `QueueModel::Levels` with level changes, trades first, and zero book lead; see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#lighter).
 
 ### Clock and latency
 
@@ -62,6 +61,19 @@ Live-only full-book delta and trade feed for Lighter perpetual and spot markets.
 - **Disconnects:** the recorder exits with an error when the websocket closes, errors, or the venue sends a Close frame, so systemd restarts it. The restart resubscribes, bringing a new venue snapshot.
 - **No re-seed for late joiners:** because Lighter sends a snapshot only on subscribe and the recorder publishes no minute image, a consumer that joins later seeds from level updates and never holds a book it can prove complete; see [Feed Validity](../../architecture/feed-validity.md) and [Market Data Feeds](../../architecture/market-data-feeds.md).
 - **Feed validity:** a feed goes stale after 30 s without data.
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 0 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model expects trades first and treats
+unexplained book reductions as cancels, estimating how much canceled size was ahead.
+
+A crossing book update alone cannot fill an order with a pending cancel or modify. A
+trade still can. The first batch may include prints older than the initial snapshot.
+See [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#lighter).
 
 ## Recording and Development
 

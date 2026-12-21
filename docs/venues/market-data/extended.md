@@ -57,7 +57,6 @@ Live-only full-depth 100 ms book, 10 ms BBO overlay, and public trade feed for E
 - **Initial backlog skipped:** on subscribe (`seq == 1`), Extended replays a recent trade-history batch. Batches are sorted ascending by trade ID, and initial-batch prints older than `connect_time_ms - 2000 ms` are skipped so live and replay streams start cleanly at the connection boundary.
 - **Positive price and size only:** prints without a positive price and size are dropped before archiving and live publishing; see [Trades](../../architecture/venue-book-messages.md#trades).
 - **Trade-vs-book timing:** in a 7-minute live mainnet capture on `BTC-USD` (2026-12-11), 7 of 9 matched trades arrived 5.6–13.2 ms (median 8.9 ms) before the 10 ms BBO update, while 2 of 9 arrived 0.7–3.2 ms after it. `trades_lead_the_book` is left `false` so the Engine does not double-subtract book-first trades; see [Handling Leading Trades](../../analysis/leading-trades.md) and [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades).
-- **Simulation:** uses `QueueModel::Levels` configured for incremental level diffs rather than full book images (`images: false`), a 5 ms book lead (`book_lead_ns: 5 ms`), and standard cancel-race fills (`crossing_spares_canceling: false`, meaning an opposing quote crossing our resting price still fills our order while a cancel is in flight); see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#extended).
 
 ### Clock and latency
 
@@ -70,6 +69,19 @@ Live-only full-depth 100 ms book, 10 ms BBO overlay, and public trade feed for E
 - **Sequence continuity check:** on the `full` (`orderbooks/{market}`) stream, the recorder verifies monotonic sequence numbers (`seq == prev + 1`). On a book sequence gap, it emits an empty-snapshot unseed marker and exits with an error so systemd restarts and re-snapshots cleanly.
 - **Keepalive and fail-fast disconnects:** the recorder sends WebSocket pings every 20 s on all three streams and exits with an error on any websocket error, close frame, or 60 s silence (`DEFAULT_SILENCE_LIMIT`) on any stream so the service restarts and subscribes fresh.
 - **Feed validity:** a feed goes stale after 30 s without data; see [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 5 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model treats unexplained reductions as
+cancels and estimates how much was ahead. A matching print within the lead replaces
+that estimate to avoid counting the reduction twice.
+
+The 10 ms BBO sometimes beats the trade. An opposing quote that crosses a resting
+order can still fill it while a cancel is in flight. See [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#extended).
 
 ## Recording and Development
 

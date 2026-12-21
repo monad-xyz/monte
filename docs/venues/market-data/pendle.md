@@ -96,6 +96,12 @@ Each instrument ID follows the form `PENDLE.<chain_id>.<PT|YT>_<ASSET>_<DDMMMYYY
   - **Bounded backfill (historical blocks):** keeps reserve replay exact while refreshing out-of-band `pyIndex` and router fee overrides when the RPC serves archive state. Verification skips state-lag retries for historical blocks so a pruned read does not delay other pools. A decoding or pool update error stops the backfill before the incomplete window is published.
   - **Multi-window replay:** `PendleReplay::refresh_on_continue` reconciles the full pool state, including repaired reserves and router fees, and redraws for `timeToExpiry` drift at each minute boundary, independent of replay chunk size.
 
+## Simulation
+
+The simulator cannot match orders on receive time or on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time). The simulator
+has no fill model for the PT and YT books derived from the Pendle AMM. The feed can
+still drive Signals in strategy simulation.
+
 ## Recording and Development
 
 Shared on-chain recorder setup: [On-chain Venue Recording](../../operations/recorder-setup/onchain.md).

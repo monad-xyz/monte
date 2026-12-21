@@ -50,6 +50,19 @@ Live-only diff-depth and trade feed for **Based** on **Atlas** (LayerZero's Zero
 - **Disconnects & upstream errors:** Based sends an error frame (`code: -1001`) and closes (`1013`) if its upstream Atlas stream drops; any WS error frame (including top-level `code` error replies), Close frame, or 60 s silence exits the recorder with an error so `systemd` restarts it.
 - **Feed validity:** see [Feed Validity](../../architecture/feed-validity.md).
 
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 0 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model expects trades first and treats
+unexplained book reductions as cancels, estimating how much canceled size was ahead.
+
+Partial depth supplies images. The first incremental update switches the model to
+changes. The lead is provisional because the fixtures contain no trades to check
+ordering.
+
 ## Recording and Development
 
 ```json

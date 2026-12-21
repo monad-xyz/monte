@@ -111,6 +111,16 @@ Coinbase example, the middle span has `colo: "trds"`, `recording_colo: "nova"`
 and `shift_ns: 106000000`. The bounds `start_ns` and `end_ns` are in Tokyo
 replay time. A missing `shift_ns` means zero shift.
 
+## Simulation
+
+Tardis changes the recording source. The instrument still determines whether
+matching is available on receive time and on
+[venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+Use the underlying [venue’s market data page](README.md) for its queue model,
+book lead and fill assumptions. For example, [Coinbase](coinbase.md#simulation)
+keeps its 100 ms book lead. Differences in collector latency can change which
+book reductions and trades fall within that window on receive time.
+
 ## Populate `trds`
 
 Register `trds,"Tardis.dev historical backfill"` in your control repo's `deploy/colos.csv`. Write the

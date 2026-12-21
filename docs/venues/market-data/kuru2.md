@@ -13,7 +13,7 @@ On-chain order-by-order spot feed for Kuru's second-generation protocol on Monad
 | **Venue time ⇒ distinct event** | Yes on archived block `timestampNs` (different whole-second block times ⇒ different blocks and transactions; `venue_timestamp_ns` is `None` downstream). |
 | **Clock** | Following runs on `receivedTimestampNs`; backfills run on whole-second block time (`timestampNs`); `supports_venue_time`: **no** |
 | **Seeding & backfill** | Seeds from 1-minute `snapshot`s (fresh archive must start at/before deployment); **backfillable** from RPC or ClickHouse |
-| **Simulation & trading** | Order-by-order queue model · [KURU2 Order Entry](../order-entry/kuru2.md) (maker fills come from this live stream) |
+| **Simulation & trading** | Order-by-order queue model (no book lead) · [KURU2 Order Entry](../order-entry/kuru2.md) (maker fills come from this live stream) |
 | **Units** | Base units (no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | No — restart `monte-recorder-kuru2` after editing `instruments` |
 
@@ -77,6 +77,20 @@ What replay and live consumers receive (`SourceExchange::Kuru2`):
 
 - Full event replay from deployment has matched `getL2Book`'s top 5 levels exactly on `MON`, `XAUt0`, and `EWYx`.
 - Once per window (for blocks < 10 minutes old), the recorder compares its top 10 levels per side against `getL2Book`. Mismatches are logged without stopping recording and cannot be repaired from the aggregate view.
+
+## Simulation
+
+The simulator matches on receive time only. Block time serves as a replay clock for
+backfills. Matching on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time) is
+unavailable.
+
+The [`OrderByOrder` queue model](../../concepts/simulator-fill-model/README.md#queue-model) needs no book
+lead. A resting order joins behind the last named order at its price. Book updates
+maintain that FIFO queue. A maker fill walks the queue up to the named order,
+filling simulated orders it reaches along the way.
+
+Active fills include the maker’s remaining size. A silent `minSizeAfterBlock` cap
+can leave too much size ahead until a later update corrects the book.
 
 ## Recording and Development
 

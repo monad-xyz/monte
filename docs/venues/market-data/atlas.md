@@ -53,6 +53,19 @@ Live-only level-delta and trade feed for ATLAS perpetual and spot markets, from 
 - **Disconnects:** the recorder exits with an error when the socket ends, goes silent for 60 s, or the venue closes a subscription (`stream.closed`), so the service manager restarts it.
 - **Feed validity:** see [Feed Validity](../../architecture/feed-validity.md).
 
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 15 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model treats unexplained reductions as
+cancels and estimates how much was ahead. A matching print within the lead replaces
+that estimate to avoid counting the reduction twice.
+
+The real-time BBO can show a reduction before its trade, while the 50 ms book can
+combine several changes. The lead covers both spot and perpetuals.
+
 ## Recording and Development
 
 ```json

@@ -73,6 +73,20 @@ Live-only incremental UTA OBU level-book and trade feed for KuCoin spot and USDT
 - **Disconnects & backfill:** KuCoin is live-only with no backfill.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
 
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 10 ms for futures and 0 ms for spot. A resting order joins behind
+displayed size. Trades at its price consume that estimate first. The model treats
+unexplained reductions as cancels and estimates how much was ahead. A matching print
+within the lead replaces that estimate to avoid counting the reduction twice.
+
+Futures trades can follow depth updates. Replay also includes RPI prints inside the
+displayed spread even though the book excludes RPI orders. These prints can trigger
+simulated fills against liquidity unavailable to API orders.
+
 ## Recording and Development
 
 Shared recorder runtime settings, supervision, and spool rules: [Live Recording Setup](../../operations/recorder-setup/README.md).

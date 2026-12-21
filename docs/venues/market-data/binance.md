@@ -66,7 +66,6 @@ Live-only level-book and trade feed for Binance spot and USD-M perpetuals.
   - In 30 minutes of BTCUSDT perp on 2026-10-22 (218,780 trades), no book image stamped after a trade arrived before it; 470 (0.21%) arrived after an image stamped in the same millisecond.
   - In 30 minutes of spot BTCUSDT on 2026-10-25, 21,213 level-clearing trades arrived before the book image reflecting them.
   - Accordingly, `SourceExchange::trades_lead_the_book` is `true`, so the Engine applies each trade to its local book on arrival; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades) and [Handling Leading Trades](../../analysis/leading-trades.md#binance-exact-batch-examples).
-- **Simulation:** uses `QueueModel::Levels` with zero book lead (`QueueModel::for_instrument`). Trades often print at levels posted and traded between images; resting orders at that price fill first. See [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#binance-spot-and-perpetual).
 
 ### Clock and latency
 
@@ -92,6 +91,19 @@ Live-only level-book and trade feed for Binance spot and USD-M perpetuals.
 | --- | --- |
 | **2026-10-28** | Recorded `@depth20@100ms` (20-level partial snapshots) instead of `@depth@100ms` diffs. |
 | **2026-10-26** | Trade records had no `tradeType` (`X`) field. Replay drops non-positive price/size prints (`level_events::is_print`), which filters out `X: NA` trades, though any hypothetical `ADL`/`INSURANCE_FUND` print with positive price/size would replay as a normal print. |
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 0 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model expects trades first and treats
+unexplained book reductions as cancels, estimating how much canceled size was ahead.
+
+The model reads partial depth as images until the first diff. A price can appear and
+trade between images, leaving a simulated order first in line. Spot partial images
+lack venue timestamps and generally inherit the preceding venue time. See [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#binance-spot-and-perpetual).
 
 ## Recording and Development
 

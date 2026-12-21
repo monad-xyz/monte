@@ -10,8 +10,7 @@ Kraken Futures streams USD linear perpetual books and aggressor trades over the 
 | Book | Absolute price levels, 1,000 per side by default |
 | Trades | Base quantity, aggressor side, numeric trade ID |
 | Recovery | CRC32, resubscribe and minute images |
-| Simulation | Levels, 53 ms book lead, venue time supported |
-| Trading | [Kraken Futures order entry](../order-entry/kraken-futures.md) |
+| **Simulation & trading** | `Levels` queue model (53 ms book lead) · [Kraken Futures order entry](../order-entry/kraken-futures.md) |
 
 ::: warning Watch out
 Use native product IDs in the recorder. The instrument uses the base from the instruments API, so `XBT` becomes `BTC`. Inverse, dated and negative-precision products are unsupported.
@@ -52,6 +51,20 @@ The legacy socket had a small median advantage. Unified provides submillisecond 
 ## Gaps and Validity
 
 A checksum failure invalidates the book with an empty snapshot until a fresh snapshot verifies. Three consecutive mismatches, a rejected subscription, a closed connection or 15 seconds of silence end the recorder. Restart gaps remain visible in segment names. There is no backfill.
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 53 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model treats unexplained reductions as
+cancels and estimates how much was ahead. A matching print within the lead replaces
+that estimate to avoid counting the reduction twice.
+
+The simulator pairs delayed prints with reductions by resting side, price and venue
+timestamp. Only orders already resting at the reduction can fill from the matched
+quantity, even if a new order arrives before the print.
 
 ## Recording and Development
 

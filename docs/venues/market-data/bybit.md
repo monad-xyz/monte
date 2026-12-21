@@ -56,7 +56,6 @@ Live-only merged multi-depth level-book and trade feed for Bybit spot and linear
   - 502 of 523 matched spot `BTCUSDT` trades and 3,211 of 3,491 perpetual ones arrived before the book change that showed them, with changes following within 31 ms (measured on 50-level recordings before the merged recorder).
   - In an earlier sample of 100 MON perp trades, 96 led the book, with exact-batch matches following at a median of 8 ms.
   - Accordingly, `SourceExchange::trades_lead_the_book` is `true`, so the Engine applies each trade to its book on arrival; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades) and [Handling Leading Trades](../../analysis/leading-trades.md#bybit-exact-batch-examples).
-- **Simulation:** uses `QueueModel::Levels` of changes with zero book lead (`QueueModel::for_instrument`); see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#bybit-spot-and-perpetual).
 
 ### Clock and latency
 
@@ -76,6 +75,18 @@ Live-only merged multi-depth level-book and trade feed for Bybit spot and linear
 | Before | Difference in archived segments |
 | --- | --- |
 | **2026-10-29** | Recorded `orderbook.50` alone (one venue snapshot on subscribe, then level changes every 20 ms) with no multi-depth merging and no minute book images. |
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 0 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model expects trades first and treats
+unexplained book reductions as cancels, estimating how much canceled size was ahead.
+
+The merged book combines changes over 10–200 ms. Several trades can advance the
+queue before a single book update shows their combined effect. See [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#bybit-spot-and-perpetual).
 
 ## Recording and Development
 

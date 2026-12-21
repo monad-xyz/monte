@@ -63,6 +63,13 @@ Live-only incremental L2 order book and real-time public trade stream for Kalshi
 - **Heartbeats & disconnects:** sends WebSocket pings every 15 s and exits on close, read error, or silence beyond `DEFAULT_SILENCE_LIMIT` so systemd restarts it.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows [Feed Validity](../../architecture/feed-validity.md).
 
+## Simulation
+
+The simulator cannot match orders on receive time or on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time). Kalshi has
+live order entry, but the simulator has no queue model until recordings establish
+how far the book can lead trades. The feed can still drive Signals in strategy
+simulation.
+
 ## Recording and Development
 
 Shared recorder runtime settings, supervision, and spool rules: [Live Recording Setup](../../operations/recorder-setup/README.md).

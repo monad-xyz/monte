@@ -54,7 +54,6 @@ Live-only CRC32-checksummed level-book and trade feed for Kraken spot pairs over
 - **Non-positive prints:** trades without a positive price and size are dropped by the normalizer (`level_events::is_print`); see [Trades](../../architecture/venue-book-messages.md#trades).
 - **Trades lead the book on every pair recorded:** of 439 matched trades across `USDC/USD` (2026-11-11 from 05:29 UTC), `BTC/USD`, and `ETH/USD` (same day from 13:06 UTC), none came after the book change that showed it, and none hit an already-empty level. Book changes followed within 3.4 ms on `USDC/USD`, 22.2 ms on `BTC/USD`, and 6.0 ms on `ETH/USD` (0.2 ms or less at the median).
 - **Local trade book-cleaning:** `SourceExchange::trades_lead_the_book` is `true`, so the Engine applies each trade to its book on arrival; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades) and [Handling Leading Trades](../../analysis/leading-trades.md#kraken).
-- **Simulation:** uses `QueueModel::Levels` of changes with zero book lead (`QueueModel::for_instrument`); see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#kraken-spot).
 
 ### Clock and latency
 
@@ -69,6 +68,18 @@ Live-only CRC32-checksummed level-book and trade feed for Kraken spot pairs over
   - **Live** waits for a book image rather than seeding from level updates, so it is complete within 60 s. See [How each venue seeds](../../architecture/market-data-feeds.md#how-each-venue-seeds).
 - **Disconnects & exit conditions:** the recorder exits with an error for systemd to restart it on a `Close` frame, a request Kraken rejects, 15 s with no message (Kraken sends a heartbeat every second), or three book checksum mismatches with no verified update between them. The restart splits the window where data is missing. Kraken is live-only with no backfill (see [Data Backfill](../../operations/data-backfill/README.md)).
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 0 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model expects trades first and treats
+unexplained book reductions as cancels, estimating how much canceled size was ahead.
+
+A trade can report an average price. The simulator sees that print and cannot
+reconstruct the exact volume executed at each underlying price. See [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#kraken-spot).
 
 ## Recording and Development
 

@@ -82,6 +82,13 @@ Three pool events decoded by `crate::univ3::events` change the book:
   - **Multi-window replay:** when continuing into the next 15-minute window, `PoolReplay::refresh_on_continue` seeds the live book's `dynamic_fee_pips` and `unstaked_fee_pips` from that window's opening snapshot.
   - **Intra-window volatility fees:** because Slipstream fees adjust dynamically per swap/window rather than emitting `FeeUpdated` logs, intra-window fee moves between 15m boundary samples are not reflected until the next window boundary (for example, in the Elysium fixture window, swaps realized `501–529 pips` against a `549 pips` window-start fee).
 
+## Simulation
+
+The simulator cannot match orders on receive time or on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time). Slipstream
+can change swap fees while a pool is active. The CLMM fill model assumes a fixed
+rate, so setting explicit fees cannot enable it. The feed can still drive Signals in
+strategy simulation.
+
 ## Recording and Development
 
 Shared on-chain recorder setup: [On-chain Venue Recording](../../operations/recorder-setup/onchain.md).

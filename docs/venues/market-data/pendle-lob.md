@@ -89,7 +89,6 @@ size     = pySize / 10^pt_decimals
 ### Trades and book alignment
 
 - **No trade stream:** Pendle's Socket.IO server publishes no trade or fill stream. `trades_lead_the_book` is `false`.
-- **Simulation:** `QueueModel::for_instrument` returns `None` for `PENDLELOB`, and `default_fee_bps` returns `None` (`PendleLimitRouter` charges zero maker fee and an implied-rate-dependent taker fee). `PENDLELOB` instruments drive Signals (including [`ImpliedApy`](../../signals/implied-apy.md) and [`TimeToExpiry`](../../signals/time-to-expiry.md)) in research and live strategies. A simulation refuses to start, with `this venue has no fill model`.
 
 ### Clock and latency
 
@@ -132,6 +131,15 @@ Counters overlap. The largest costs included comparisons and Avro schema parsing
 - **Heartbeats and snapshots** have separate deadlines per room. The recorder answers Engine.IO pings (`"2"` → `"3"`). After the Engine.IO open frame, the read deadline is the server's `pingInterval + pingTimeout`, raised to at least 15 s and capped at `PENDLE_LOB_SILENCE_SECONDS` (default 60). Each room must also deliver its first and subsequent book snapshots within `PENDLE_LOB_SILENCE_SECONDS`. An empty snapshot counts. Heartbeats cannot extend this deadline. A disconnect, error or missed deadline ends the recorder so systemd restarts it.
 - **Quiet or empty books:** a valid one-sided book keeps the Feed valid; an empty book unseeds the Feed until an order rests again.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+The simulator cannot match orders on receive time or on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time). The feed
+supplies limit order snapshots without trade prints. The simulator has no queue
+model for these APY levels. The feed can still drive Signals such as
+[`ImpliedApy`](../../signals/implied-apy.md) and
+[`TimeToExpiry`](../../signals/time-to-expiry.md). The router charges zero maker
+fees and a taker fee that depends on the implied rate.
 
 ## Recording and Development
 

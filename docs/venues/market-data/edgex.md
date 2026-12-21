@@ -53,6 +53,18 @@ The recorder groups events from one socket read into a packet. Each trade retain
 - **Sequence gap.** The recorder clears the book with an empty snapshot, resubscribes to depth and discards changes until a fresh snapshot arrives. Three consecutive gaps on a market stop the recorder.
 - **Connection loss.** The recorder sends a ping every 10 s and answers venue pings. A close frame, socket error or 60 s of silence ends the run. The service must restart and subscribe again.
 
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 0 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model expects trades first and treats
+unexplained book reductions as cancels, estimating how much canceled size was ahead.
+
+Venue time covers only part of the feed. Untimed depth generally inherits the
+preceding venue time, while an empty book marking a gap clears liquidity at receipt.
+
 ## Recording and Development
 
 See [Live Recording Setup](../../operations/recorder-setup/README.md) for shared settings, supervision and spool handling.

@@ -13,7 +13,7 @@ On-chain concentrated-liquidity AMM feed for Uniswap v4 pools across supported E
 | **Venue time ⇒ distinct event** | Yes on archived block `timestampNs` (different whole-second block times ⇒ different blocks and transactions; `venue_timestamp_ns` is `None` downstream). |
 | **Clock** | Following runs on `receivedTimestampNs`; backfills run on whole-second block time (`timestampNs`); `supports_venue_time`: **no** |
 | **Seeding & backfill** | Seeds from PoolManager storage via `extsload` (auto-repairs on window-boundary mismatch); **backfillable** (~2 min for 6 h of MON/USDC) |
-| **Simulation & trading** | CLMM fill model (no order-queue model) · [UNIV4 Order Entry](../order-entry/univ4.md) |
+| **Simulation & trading** | CLMM fill model (no FIFO queue or book lead) · [UNIV4 Order Entry](../order-entry/univ4.md) |
 | **Units** | Units of the named base (`currency0`, or `currency1` for an inverted pool; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | No — restart `monte-recorder-univ4` after editing `instruments` |
 
@@ -141,6 +141,18 @@ What replay and live consumers receive (`SourceExchange::Univ4`, a level venue):
 - At each window boundary (for recent blocks, under a 10 s engine deadline), verification reads only the bitmap words and ticks covering `tick ± 500` (`DEPTH_TICKS`) and compares them with the recorder's book.
 - Only on a mismatch does it fetch the full pool state to repair the book before the window is published. Old blocks are skipped, and RPC errors or timeouts are logged without stopping recording.
 - Over a six-hour backfill of MON/USDC, no window boundary found a mismatch.
+
+## Simulation
+
+The simulator matches on receive time only. Block time serves as a replay clock for
+backfills. Matching on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time) is
+unavailable.
+
+The `Clmm` fill model uses neither a FIFO queue nor a book lead. Each swap prints
+before the updated curve in the same packet. IOC swaps walk the displayed tick
+levels. Resting range orders have no quantity ahead and can fill on a swap or when
+the curve crosses their price. The simulator removes the fixed pool fee from
+recorded prices before applying fees once.
 
 ## Recording and Development
 

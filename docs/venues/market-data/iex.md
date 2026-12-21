@@ -50,7 +50,6 @@ Other DBN schemas (`TBBO`, `BBO`, `OHLCV`, `Imbalance`, `Statistics`, `Status`) 
 - **One trade per message:** from `Trades`.
 - **Publishers:** `IEXG.TOPS` has a single publisher (publisher 38, IEX TOPS), so `trade_publishers` is empty in `crates/venues/src/databento.rs` and the instrument carries every trade.
 - **Side inference:** prints with side `N` (unattributed or hidden executions) are archived raw; live and replay infer `Buy`/`Sell` from the current BBO, falling back to the tick rule (whether the print price moved up or down from the prior trade). Prints without positive price and size are dropped (`level_events::is_print`); see [Trades](../../architecture/venue-book-messages.md#trades).
-- **Simulation:** no queue model or trading adapter is wired in (`QueueModel::for_instrument` returns none for `SourceExchange::Other`).
 
 ### Clock and latency
 
@@ -62,6 +61,12 @@ Other DBN schemas (`TBBO`, `BBO`, `OHLCV`, `Imbalance`, `Statistics`, `Status`) 
 - **Seeding:** `MBP-1` needs no seeding — every book packet is a full top-1 image, so a Feed is complete from the first book packet; see [How each venue seeds](../../architecture/market-data-feeds.md#how-each-venue-seeds).
 - **Backfill:** historical windows can be backfilled from Databento's historical API (see [Backfill](#backfill)).
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+The simulator cannot match orders on receive time or on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time). The simulator
+has no queue model for this feed. Recorded order priority alone does not enable
+simulated fills. The feed can still drive Signals in strategy simulation.
 
 ## Recording and Development
 

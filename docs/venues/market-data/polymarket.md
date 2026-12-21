@@ -54,7 +54,6 @@ Live-only level-book and trade feed for Polymarket CLOB prediction-market outcom
 - **Fees:** taker fees are market-dependent and nonlinear in price (`C * p * feeRate * (p * (1 - p))^exponent`, where `C` is outcome shares and `p` is price in `(0, 1)`). Raw `fee_rate_bps` is preserved in `TradePayload.feeRateBps`, and `crates/venues/src/fees.rs` returns `None` for `POLYMARKET`.
 - **Book leads trades:** on the checked-in 95.7 s test recording of `POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172` (2026-12-11 08:31–08:32 UTC, 376 live trades), 356 of 376 trades (94.7%) had an exact passive level reduction on the book *before* `last_trade_price` arrived (median `trade_rx - book_rx = 21.6 ms`, median `trade_ts - book_ts = 24.0 ms`), and zero had an immediate exact reduction after arrival; see [Handling Leading Trades](../../analysis/leading-trades.md#polymarket).
 - **Local trade book-cleaning:** `SourceExchange::trades_lead_the_book` is `false` for `POLYMARKET`.
-- **Simulation:** simulatable with `QueueModel::Levels` (incremental level updates, 50 ms book lead so late-arriving trades match the level drops that already showed them); see [Level-Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md).
 
 ### Clock and latency
 
@@ -77,6 +76,20 @@ Observed `receivedTimestampNs - timestampNs` latencies on the checked-in test re
 - **Keepalive & silence:** sends text `"PING"` every 10 s and expects `"PONG"`. Any WebSocket error, EOF, `Close` frame, or 30 s without any incoming frame exits with an error so systemd restarts it and any recording gap shows in the segment filenames.
 - **Disconnects & backfill:** live-only with no backfill.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 50 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model treats unexplained reductions as
+cancels and estimates how much was ahead. A matching print within the lead replaces
+that estimate to avoid counting the reduction twice.
+
+The book usually shrinks before `last_trade_price` arrives. Its timestamp reflects
+publication after the match, so switching clocks can still leave the print behind
+the book. See [Level-Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md).
 
 ## Recording and Development
 

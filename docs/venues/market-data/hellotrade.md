@@ -48,7 +48,6 @@ Live-only full-snapshot level book and trade feed for HelloTrade perpetuals on M
 - **Non-positive filtering:** any trade without a positive price and size is dropped by the normalizer, as on every level venue; see [Trades](../../architecture/venue-book-messages.md#trades).
 - **Trades lead the book:** over 2026-10-20 to 2026-10-22, 8,233 BTC trades arrived 50 ms (median) before the book image that showed them, and 89 after. Smaller samples at the touch (about a minute each) put the lead at 43 to 48 ms median, with every trade taken off its level by the next image; see [Handling Leading Trades](../../analysis/leading-trades.md#hellotrade).
 - **Engine adjustment:** because `trades_lead_the_book` is `true`, the Engine applies each trade to the book as it arrives; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades).
-- **Simulation:** uses `QueueModel::Levels` with book images, trades first, and zero book lead; see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#hellotrade). HelloTrade order entry has no modify, so a reprice keeps no queue priority.
 
 ### Clock and latency
 
@@ -61,6 +60,19 @@ Live-only full-snapshot level book and trade feed for HelloTrade perpetuals on M
 - **Disconnects & staleness:** the recorder exits with an error on a websocket close, 45 s with no message, or 60 s with no archived data (a socket can pong while the market-data subscription is stuck), so systemd restarts it. SIGINT flushes and finalizes files.
 - **Recovery & reconnect dedup:** a restart resubscribes, bringing a new full image on the next book message so the book recovers at once. Reconnects skip the initial recent-trade snapshot until each symbol's zero-quantity boundary arrives, avoiding duplicate prints.
 - **Feed validity:** a feed goes stale after 30 s without data. Instrument and snapshot-boundary messages are published as envelopes with no updates so the publisher sequence has no holes; see [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+The simulator matches on receive time only. The feed records no [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 0 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model expects trades first and treats
+unexplained book reductions as cancels, estimating how much canceled size was ahead.
+
+The model reads book images. A print through a resting price can fill at most its
+traded size, even for a `1e-8` BTC print. Repricing loses priority because
+HelloTrade has no modify. See [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#hellotrade).
 
 ## Recording and Development
 

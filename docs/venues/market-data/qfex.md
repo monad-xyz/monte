@@ -53,6 +53,18 @@ Live-only 500 ms pulsed L2 order book and real-time public trade stream for QFEX
 - **Heartbeats & disconnects:** sends WebSocket pings every 20 s and exits with an error on close, read error, or silence beyond the default limit so systemd restarts it.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows [Feed Validity](../../architecture/feed-validity.md).
 
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 0 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model expects trades first and treats
+unexplained book reductions as cancels, estimating how much canceled size was ahead.
+
+The model sees 20 levels per side every 500 ms. Real-time prints can advance the
+queue hundreds of milliseconds before the next image shows the change.
+
 ## Recording and Development
 
 Shared recorder runtime settings, supervision, and spool rules: [Live Recording Setup](../../operations/recorder-setup/README.md).

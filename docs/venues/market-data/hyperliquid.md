@@ -72,7 +72,6 @@ Live-only 20-level book, per-block BBO, and trade feed for Hyperliquid main-dex 
 - **Trade rows:** prints from `trades`, often several per message. The recorder remembers the last 64 distinct `(time, tid)` pairs per coin across reconnects so overlapping subscription batches do not repeat trades in live data or replay. Side codes normalize as `B`/`Buy` -> `Buy` and `A`/`Sell` -> `Sell`. Any trade without a positive price and size is dropped by the normalizer, as on every level venue; see [Trades](../../architecture/venue-book-messages.md#trades).
 - **Liquidations are not marked:** first-line (market) liquidations match on the book and print on `trades` as ordinary trades; backstop liquidations (taken over off-book by the HLP liquidator vault) and ADL (auto-deleveraging) never print on `trades` at all. The `liquidation` marker only exists on per-account `userFills`, so trade signals cannot tell liquidations apart from ordinary trades (an all-zero `hash` marks a TWAP slice — an order automatically sliced over time — not a liquidation).
 - **Book leads trades:** each block's image arrived about a tenth of a millisecond before that block's trades for all 205 matched BTC trades (2026-10-26). Accordingly, the Engine does not apply trades to the book; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades).
-- **Simulation:** uses `QueueModel::Levels` with 20 levels/side, book first, and a 5 ms book lead for perps/spot (0 ms for HIP-4 outcomes, which do not subscribe to `bbo`); see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#hyperliquid).
 
 ### Clock and latency
 
@@ -92,6 +91,21 @@ Live-only 20-level book, per-block BBO, and trade feed for Hyperliquid main-dex 
 | --- | --- |
 | **2026-12-09** | Subscribed to legacy `l2Book` instead of `l2`, so depth below the top of book refreshed only about every 5.4 s (~5–12 s). |
 | **2026-12-01** | The live stream also skipped `bbo` (sending a status update with no prices), so a live book moved only on ~5.4 s `l2Book` images while replay moved on every `bbo`. |
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 5 ms for perpetuals and spot and 0 ms for HIP-4 outcomes. A resting
+order joins behind displayed size. Trades at its price consume that estimate first.
+The model treats unexplained reductions as cancels and estimates how much was ahead.
+A matching print within the lead replaces that estimate to avoid counting the
+reduction twice.
+
+The model sees 20 levels per side. Per-block book updates can beat the trades on
+spot and perpetuals. HIP-4 outcomes lack the per-block BBO feed and use slower
+images. See [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#hyperliquid).
 
 ## Recording and Development
 

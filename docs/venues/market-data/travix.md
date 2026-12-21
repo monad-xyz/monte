@@ -12,7 +12,7 @@ Live-only level-book and trade feed for Travix perpetual markets over public Web
 | **Venue time ⇒ distinct event** | **No** — book frames carry no venue timestamp (`timestampNs = receivedTimestampNs`), while trades carry ms `timestamp`. |
 | **Clock** | Replay on `receivedTimestampNs`; book frames have no venue timestamp (`timestampNs = receivedTimestampNs`); trades preserve ms `timestamp`; `supports_venue_time`: **yes** (trades only) |
 | **Seeding & backfill** | Seeds from venue snapshots or 1-minute book images (`feed_waits_for_a_snapshot = true`); **live-only** (no backfill) |
-| **Simulation & trading** | [Level queue](../../concepts/simulator-fill-model/level-venue-measurements.md#travix) (provisional, explicit `fees_bps` required) · [Travix Order Entry](../order-entry/travix.md) |
+| **Simulation & trading** | [Level queue](../../concepts/simulator-fill-model/level-venue-measurements.md#travix) (provisional, 0 ms book lead, explicit `fees_bps` required) · [Travix Order Entry](../order-entry/travix.md) |
 | **Units** | Base units (`BASE_UNIT_VENUES`; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
 
@@ -51,6 +51,19 @@ Live-only level-book and trade feed for Travix perpetual markets over public Web
 - **Seeding:** `feed_waits_for_a_snapshot` is `true`; consumers wait for a venue snapshot or minute book image before marking the feed valid.
 - **Heartbeats & disconnects:** sends `{"type":"ping"}` every 25 s and exits on WebSocket error, close, or silence beyond the default limit. Travix is live-only with no backfill.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 0 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model expects trades first and treats
+unexplained book reductions as cancels, estimating how much canceled size was ahead.
+
+The lead is provisional because the fixtures contain no trades. Only trades carry
+venue timestamps, so an archive without prints stays on receive time. Set `fees_bps`
+explicitly.
 
 ## Recording and Development
 

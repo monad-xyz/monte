@@ -53,7 +53,6 @@ Live-only incremental level-book and trade feed for OKX spot and perpetual futur
 - **Public trades (`trades`):** messages carry several trades each. Trades without a positive price and size are archived but dropped by the normalizer (`level_events::is_print`), so replay and the live stream agree; see [Trades](../../architecture/venue-book-messages.md#trades).
 - **Trades lead the book:** all 399 matched spot `BTC-USDT` trades came before the book change that showed them, and 3,264 of 3,545 swap ones did, with book changes following within ~100 ms. The other 281 swap matches came 250 ms apart at the median — too slow to be the book leading rather than a cancel and a later trade at the same price.
 - **Local trade book-cleaning:** `SourceExchange::trades_lead_the_book` is `true`, so the Engine applies each trade to its book on arrival; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades) and [Handling Leading Trades](../../analysis/leading-trades.md#okx-exact-batch-examples).
-- **Simulation:** uses `QueueModel::Levels` of changes with zero book lead (`QueueModel::for_instrument`); see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#okx-spot-and-swap).
 
 ### Clock and latency
 
@@ -71,6 +70,19 @@ Live-only incremental level-book and trade feed for OKX spot and perpetual futur
 | Before | Difference in archived segments |
 | --- | --- |
 | **2026-07-04** | Recorded `books5` (a 5-level-per-side venue snapshot on every message) instead of 400-level incremental `books`. The exchange simulator reads those recordings as images. |
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 0 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model expects trades first and treats
+unexplained book reductions as cancels, estimating how much canceled size was ahead.
+
+Older `books5` recordings provide only five levels per side as images. Orders beyond
+that depth have no observed queue position until their price comes into view. See
+[Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#okx-spot-and-swap).
 
 ## Recording and Development
 

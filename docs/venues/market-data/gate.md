@@ -59,7 +59,6 @@ Live-only incremental OBU level-book and trade feed for Gate spot and USDT-settl
 - **Non-positive prints:** trades without a positive price and size are dropped by the normalizer (`level_events::is_print`), so replay and the live stream agree.
 - **Mixed ordering; book often leads in bursts:** measured on 65 seconds of live data on 2026-12-06 across `BTC_USDT` and `ETH_USDT` spot and USDT perpetuals, OBU delay stayed steady (~47 ms median), while the trade stream lagged in bursts (up to 90 ms on spot, 380–645 ms on perpetuals). As a result, 28–36% of spot trades and 35–49% of perpetual trades arrived after the OBU update that had already removed their liquidity (with `t_us > create_time_us`).
 - **No local trade book-cleaning:** `SourceExchange::trades_lead_the_book` is `false` so late-arriving trades do not erroneously consume fresh resting liquidity; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades).
-- **Simulation:** uses `QueueModel::Levels` with `images: false` and a 200 ms book lead (`GATE_BOOK_LEAD_NS`); see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#gate-spot-and-perpetual).
 
 ### Clock and latency
 
@@ -79,6 +78,20 @@ Live-only incremental OBU level-book and trade feed for Gate spot and USDT-settl
 - **Connection loss & silence:** any WebSocket error, EOF, `Close` frame, or 60 s of silence loses the connection, and the recorder [reconnects in process](../../operations/recorder-setup/README.md#reconnects): it unseeds every book with an empty `Snapshot`, resubscribes every market, and re-seeds from the new full `obu` snapshots, writing on into the open segments.
 - **Disconnects & backfill:** Gate is live-only with no backfill.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 200 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model treats unexplained reductions as
+cancels and estimates how much was ahead. A matching print within the lead replaces
+that estimate to avoid counting the reduction twice.
+
+Trade delays can exceed 600 ms. The shorter window limits how often a real cancel is
+mistaken for a trade, but a later print can count against the queue again. See
+[Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#gate-spot-and-perpetual).
 
 ## Recording and Development
 

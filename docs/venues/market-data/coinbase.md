@@ -55,7 +55,6 @@ Live-only incremental whole-book level and trade feed for Coinbase spot products
   - **Exchange `matches` vs. Advanced Trade `level2` (2026-12-13 live `BTC-USD` recording):** Exchange `matches` arrives ~62.5 ms faster at the median than Advanced Trade `market_trades` (p10 15 ms, p90 92 ms, n = 204). Against `level2` exact-size matches (n = 275), Exchange `matches` led `level2` on **247 / 275 (89.8%)** of trades (median +46.4 ms, p90 +226.4 ms), while **28 / 275 (10.2%)** still arrived after the `level2` update (p10 −1.1 ms, including multi-level sweeps arriving 6.8–8.4 ms after the batched `level2` removal).
   - **Historical `market_trades` archives:** 436 of 598 (~73%) matched `BTC-USD` trades came after the book change that showed them (by 14 ms at the median, and under 90 ms for 99 in 100). In the older fixtures, 29% and 40% did in 70 seconds of `BTC-USD` and `ETH-USD`. The other 162 trades came first, with their book changes up to 600 ms after.
 - **No local trade book-cleaning:** because ~10% of Exchange `matches` still arrive after the `level2` update (and historical `market_trades` archives were ~73% book-first), `SourceExchange::trades_lead_the_book` remains `false` so the Engine does not double-subtract liquidity on book-first fills; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades) and [Handling Leading Trades](../../analysis/leading-trades.md).
-- **Simulation:** uses `QueueModel::Levels` of changes with a 100 ms book lead (`COINBASE_BOOK_LEAD_NS` in `QueueModel::for_instrument`); see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#coinbase).
 
 ### Clock and latency
 
@@ -67,6 +66,19 @@ Live-only incremental whole-book level and trade feed for Coinbase spot products
 - **Seeding:** with no image after the subscribe snapshot, replay and live both build the book from level updates and mark the feed valid after `LEVEL_UPDATES_TO_SEED` updates. On the fixture feeds that takes under a second; a quiet market takes longer and arrives with less depth. See [How each venue seeds](../../architecture/market-data-feeds.md#how-each-venue-seeds).
 - **Disconnects & backfill:** Coinbase is live-only with no backfill (see [Data Backfill](../../operations/data-backfill/README.md)). The recorder exits when the Advanced Trade `level2` connection ends, systemd restarts it, and the restart resubscribes for a new venue snapshot. The Exchange `matches` connection reconnects in place with exponential backoff so a trade-stream drop does not disturb the L2 book.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 100 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model treats unexplained reductions as
+cancels and estimates how much was ahead. A matching print within the lead replaces
+that estimate to avoid counting the reduction twice.
+
+Exchange matches usually arrive first, but some sweeps and many older Advanced Trade
+prints follow the book. The same lead applies to both archives. See [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#coinbase).
 
 ## Recording and Development
 

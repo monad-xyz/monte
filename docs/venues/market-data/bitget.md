@@ -48,7 +48,6 @@ Live-only incremental level-book and trade feed for Bitget spot and USDT-settled
 - **Non-positive prints:** trades without a positive price and size are dropped by the normalizer (`level_events::is_print`), so replay and the live stream agree.
 - **Trades lead the book:** measured on live `BTCUSDT` spot and USDT perpetual streams on 2026-12-07, `publicTrade` publish lag (`outer_ts - T`) was 1 ms p50 (2–5 ms p99), while `books50` pushes on a 20 ms cadence. Across 238 spot trades and 1,771 perpetual trades over 25 s each, 100.0% arrived with `T >= last_book_ts` (0.0% after a book update stamped past the trade).
 - **Local trade book-cleaning:** `SourceExchange::trades_lead_the_book` is `true`, so the Engine applies each trade to its local book on arrival; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades).
-- **Simulation:** uses `QueueModel::Levels` configured for incremental level diffs rather than full book images (`images: false`) and zero book lead (`book_lead_ns: 0`); see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#bitget-spot-and-perpetual).
 
 ### Clock and latency
 
@@ -63,6 +62,18 @@ Live-only incremental level-book and trade feed for Bitget spot and USDT-settled
 - **Connection loss, silence, & heartbeats:** heartbeats send plain-text `"ping"` every 20 s and accept `"pong"`. Any WebSocket error, EOF, `Close` frame, or 60 s of silence loses the connection, and the recorder [reconnects in process](../../operations/recorder-setup/README.md#reconnects): it unseeds every book with an empty `Snapshot`, resubscribes every market, and re-seeds from the new `books1`/`books50` snapshots, writing on into the open segments.
 - **Disconnects & backfill:** Bitget is live-only with no backfill.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 0 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model expects trades first and treats
+unexplained book reductions as cancels, estimating how much canceled size was ahead.
+
+The real-time best quote can move ahead of the 20 ms depth updates. A trade can
+therefore reach an order before the deeper book shows the reduction. See [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#bitget-spot-and-perpetual).
 
 ## Recording and Development
 

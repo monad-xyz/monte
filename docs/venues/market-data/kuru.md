@@ -13,7 +13,7 @@ Retired on-chain order-by-order spot feed for Kuru's first protocol on Monad (`K
 | **Venue time ⇒ distinct event** | Yes on archived block `timestampNs` (different whole-second block times ⇒ different blocks and transactions; `venue_timestamp_ns` is `None` downstream). |
 | **Clock** | Replays on `receivedTimestampNs` when set, else block time (`timestampNs`); snapshots on `snapshotTimestampNs`; `supports_venue_time`: **no** |
 | **Seeding & backfill** | Seeds from archive snapshots only; missed historical ranges can still be backfilled with `kuru_recorder` |
-| **Simulation & trading** | **Refused for trading** (runtime configs reject `Kuru1` and `Kuru`); archived data replays for research/backtesting |
+| **Simulation & trading** | Order-by-order queue model (no book lead) · **Refused for live trading** (runtime configs reject `Kuru1` and `Kuru`); archived data replays for research/backtesting |
 | **Units** | Base units (no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — `kuru_recorder` re-reads market views whenever `MARKET_DATA_RECORDED_INSTRUMENTS` changes |
 
@@ -66,6 +66,20 @@ Book-maintenance and consumer rules:
 ### Seeding
 
 - **Archive only:** `kuru_recorder` seeds from archived snapshots only; see [Resume](../../reference/market-data-spec/onchain-engine.md#resume).
+
+## Simulation
+
+The simulator matches on receive time only. Block time serves as a replay clock for
+backfills. Matching on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time) is
+unavailable.
+
+The [`OrderByOrder` queue model](../../concepts/simulator-fill-model/README.md#queue-model) needs no book
+lead. A resting order joins behind the last named order at its price. Book updates
+maintain that FIFO queue. A maker fill walks the queue up to the named order,
+filling simulated orders it reaches along the way.
+
+Historical `Trade` logs supply the maker’s remaining size. Archived data can still
+drive simulated fills even though live trading is retired.
 
 ## Recording and Development
 
