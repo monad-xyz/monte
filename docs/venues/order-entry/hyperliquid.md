@@ -56,7 +56,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 - **Perps (cross margin):** `leverage` (whole number, e.g. `5` for 5x) is set via signed `updateLeverage` before session open; exceeding `maxLeverage` stops startup. Starting position is read from `clearinghouseState`.
 - **HIP-4 outcomes (fully collateralized):** `leverage` is refused and `updateLeverage` is skipped. Requires `target_base_quantity`; starting position is the `+<encoding>` share balance in `spotClearinghouseState` minus `target_base_quantity`.
-- **No subaccounts or vaults:** actions are signed for the account itself (`account_address`).
+- **Subaccounts and vaults:** set `vault_address` to trade a sub-account or vault (hashed into and sent with every signed action as `vaultAddress`, signed by the master account's key or API wallet). Without it, actions are signed for the account itself (`account_address`).
 
 ## Startup and Shutdown
 
@@ -213,6 +213,7 @@ HIP-4 outcome market (`encoding = 10 * outcome + side` with `side ∈ {0, 1}`; e
 | `leverage` | Perps only | — | Whole number ≤ `maxLeverage` for main-dex perps; refused for fully-collateralized HIP-4 outcomes |
 | `target_base_quantity` | HIP-4 outcomes only | — | Neutral outcome-share balance held when flat (`>= 0`); refused for perps |
 | `account_address` | When using API wallet | Signer address | Account traded; wallet lock claims both key and account |
+| `vault_address` | When trading sub-account/vault | *(none)* | Sub-account or vault address (`vaultAddress` on every signed action); signed by master key/API wallet; mutually exclusive with `account_address` |
 | `network` | No | `"mainnet"` | `"mainnet"` or `"testnet"` |
 | `shutdown_grace_secs` | No | `10` | Seconds to wait for shutdown cancels |
 | `max_order_quantity` | No | *(none)* | Optional per-order base size cap |
