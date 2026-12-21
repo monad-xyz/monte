@@ -22,7 +22,8 @@ mod events;
 mod replies;
 mod settle;
 
-pub(crate) use settle::{RestOrderStatus, RestTrade};
+pub(crate) use settle::RestOrderStatus;
+pub(crate) use crate::binance_compat::{FillInput, RestTrade};
 
 use super::Category;
 use super::signing::BinanceSigner;
@@ -944,20 +945,6 @@ pub(crate) fn classify_reject(code: i64, msg: &str, is_cancel: bool) -> RejectRe
         }
         _ => RejectReason::VenueError(detail),
     }
-}
-
-/// Normalized fill fields shared by stream events and REST recovery trades.
-pub(crate) struct FillInput<'a> {
-    pub(crate) internal_order_id: &'a InternalOrderId,
-    pub(crate) order_id: u64,
-    pub(crate) trade_id: u64,
-    pub(crate) price: f64,
-    pub(crate) qty_str: &'a str,
-    pub(crate) commission: f64,
-    pub(crate) commission_asset: Option<&'a str>,
-    pub(crate) is_maker: bool,
-    pub(crate) reported_filled: bool,
-    pub(crate) stamp: Stamp,
 }
 
 /// Fatal if `err` is unrecoverable; helper to keep reply/event signatures clean.

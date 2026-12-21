@@ -1,22 +1,10 @@
 //! Reconnect settlement: applying REST trade history and order status reads to
 //! reconcile any fills or cancellations missed while disconnected.
 
-use super::{BinanceOrders, CancelState, EventResult, FillInput};
+use super::{BinanceOrders, CancelState, EventResult, RestTrade};
 use crate::worker::{Stamp, VenueEvent};
 use monte_core::{InternalOrderId, Timestamp};
-use monte_execution::{ExecutionError, OrderEvent, RejectReason};
-
-#[derive(Clone, Debug)]
-pub(crate) struct RestTrade {
-    pub(crate) trade_id: u64,
-    pub(crate) order_id: u64,
-    pub(crate) price: f64,
-    pub(crate) qty_str: String,
-    pub(crate) commission: f64,
-    pub(crate) commission_asset: Option<String>,
-    pub(crate) is_maker: bool,
-    pub(crate) time_ms: u64,
-}
+use monte_execution::{OrderEvent, RejectReason};
 
 #[derive(Clone, Debug)]
 pub(crate) struct RestOrderStatus {
@@ -37,32 +25,9 @@ impl BinanceOrders {
     ) -> EventResult {
         let mut events = Vec::new();
         for trade in trades {
-            if self.seen_trades.contains(&trade.trade_id) {
-                continue;
+            if let Some(id) = trade.recovery_order("Binance", &self.seen_trades, &self.by_oid)? {
+                events.extend(self.apply_fill(trade.fill(&id, now_ns))?);
             }
-            let Some(internal_order_id) = self.by_oid.get(&trade.order_id).cloned() else {
-                // Only treat trades placed after this session started as
-                // foreign if we have no order for them; caller filters by
-                // `startTime` = session start.
-                return Err(ExecutionError::new(format!(
-                    "Binance recovery found a fill (tradeId={}, orderId={}) for an order this \
-                     strategy did not place",
-                    trade.trade_id, trade.order_id
-                )));
-            };
-            let stamp = Stamp::from_ms(Some(trade.time_ms), now_ns);
-            events.extend(self.apply_fill(FillInput {
-                internal_order_id: &internal_order_id,
-                order_id: trade.order_id,
-                trade_id: trade.trade_id,
-                price: trade.price,
-                qty_str: &trade.qty_str,
-                commission: trade.commission,
-                commission_asset: trade.commission_asset.as_deref(),
-                is_maker: trade.is_maker,
-                reported_filled: false,
-                stamp,
-            })?);
         }
         Ok(events)
     }

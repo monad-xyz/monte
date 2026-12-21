@@ -2,22 +2,10 @@
 //! max 500 rows per page on Based) and order status reads (`GET /fapi/v1/order`)
 //! to reconcile any fills or cancellations missed while disconnected.
 
-use super::{BasedOrders, CancelState, EventResult, FillInput};
+use super::{BasedOrders, CancelState, EventResult, RestTrade};
 use crate::worker::{Stamp, VenueEvent};
 use monte_core::{InternalOrderId, Timestamp};
-use monte_execution::{ExecutionError, OrderEvent, RejectReason};
-
-#[derive(Clone, Debug)]
-pub(crate) struct RestTrade {
-    pub(crate) trade_id: u64,
-    pub(crate) order_id: u64,
-    pub(crate) price: f64,
-    pub(crate) qty_str: String,
-    pub(crate) commission: f64,
-    pub(crate) commission_asset: Option<String>,
-    pub(crate) is_maker: bool,
-    pub(crate) time_ms: u64,
-}
+use monte_execution::{OrderEvent, RejectReason};
 
 #[derive(Clone, Debug)]
 pub(crate) struct RestOrderStatus {
@@ -32,29 +20,9 @@ impl BasedOrders {
     pub(crate) fn settle_trades(&mut self, trades: &[RestTrade], now_ns: Timestamp) -> EventResult {
         let mut events = Vec::new();
         for trade in trades {
-            if self.seen_trades.contains(&trade.trade_id) {
-                continue;
+            if let Some(id) = trade.recovery_order("Based", &self.seen_trades, &self.by_oid)? {
+                events.extend(self.apply_fill(trade.fill(&id, now_ns))?);
             }
-            let Some(internal_order_id) = self.by_oid.get(&trade.order_id).cloned() else {
-                return Err(ExecutionError::new(format!(
-                    "Based recovery found a fill (tradeId={}, orderId={}) for an order this \
-                     strategy did not place",
-                    trade.trade_id, trade.order_id
-                )));
-            };
-            let stamp = Stamp::from_ms(Some(trade.time_ms), now_ns);
-            events.extend(self.apply_fill(FillInput {
-                internal_order_id: &internal_order_id,
-                order_id: trade.order_id,
-                trade_id: trade.trade_id,
-                price: trade.price,
-                qty_str: &trade.qty_str,
-                commission: trade.commission,
-                commission_asset: trade.commission_asset.as_deref(),
-                is_maker: trade.is_maker,
-                reported_filled: false,
-                stamp,
-            })?);
         }
         Ok(events)
     }

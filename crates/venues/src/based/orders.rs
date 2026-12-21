@@ -25,7 +25,8 @@ mod settle;
 
 pub(crate) use events::{UserStreamFrame, parse_user_frame};
 pub(crate) use replies::RestCallResult;
-pub(crate) use settle::{RestOrderStatus, RestTrade};
+pub(crate) use settle::RestOrderStatus;
+pub(crate) use crate::binance_compat::{FillInput, RestTrade};
 
 use super::Category;
 use super::units::OrderUnits;
@@ -113,19 +114,6 @@ pub(crate) struct PreparedModify {
     pub(crate) parent_id: InternalOrderId,
     pub(crate) child_id: InternalOrderId,
     pub(crate) params: Vec<(&'static str, String)>,
-}
-
-pub(crate) struct FillInput<'a> {
-    pub(crate) internal_order_id: &'a InternalOrderId,
-    pub(crate) order_id: u64,
-    pub(crate) trade_id: u64,
-    pub(crate) price: f64,
-    pub(crate) qty_str: &'a str,
-    pub(crate) commission: f64,
-    pub(crate) commission_asset: Option<&'a str>,
-    pub(crate) is_maker: bool,
-    pub(crate) reported_filled: bool,
-    pub(crate) stamp: Stamp,
 }
 
 pub(crate) struct BasedOrders {

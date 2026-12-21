@@ -32,11 +32,11 @@ use crate::hellotrade::orders::{CancelAction, HelloTradeOrders};
 #[cfg(doc)]
 use crate::live_session::RecoveryLimits;
 use crate::live_session::{
-    Interrupt, SessionEnd, Socket, fatal, position_confirmed, post_json, read_frame, retry_until,
+    Interrupt, SessionEnd, Socket, fatal, position_confirmed, post_json, next_recovery_command,
+    retry_until,
 };
 use crate::worker::{WorkerCommand, now_timestamp_ns};
 use monte_execution::{ExecutionError, RejectReason};
-use futures_util::StreamExt;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -292,27 +292,14 @@ impl Session {
     async fn idle(&mut self, duration: Duration) -> Result<(), Interrupt> {
         let until = sleep(duration);
         tokio::pin!(until);
-        loop {
-            tokio::select! {
-                _ = &mut until => return Ok(()),
-                // Reports for orders being settled are dropped: the order
-                // history and the position check account for them.
-                frame = self.socket.next() => {
-                    read_frame(&mut self.socket, frame, VENUE)
-                        .await
-                        .map_err(Interrupt::Lost)?;
-                }
-                command = self.commands.recv() => match command {
-                    Some(command) => {
-                        // Nothing is sent for it: the cancel-all covers a
-                        // cancel, and a placement is refused.
-                        self.output.answered_locally(&command);
-                        self.on_recovery_command(command);
-                    }
-                    None => return Err(Interrupt::Shutdown),
-                },
-            }
+        while let Some(command) =
+            next_recovery_command(&mut self.socket, &mut self.commands, VENUE, until.as_mut())
+                .await?
+        {
+            self.output.answered_locally(&command);
+            self.on_recovery_command(command);
         }
+        Ok(())
     }
 
     fn on_recovery_command(&mut self, command: WorkerCommand) {

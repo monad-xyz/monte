@@ -3,6 +3,7 @@ mod asset_symbol;
 pub mod atlas;
 pub mod based;
 pub mod binance;
+mod binance_compat;
 pub mod bitget;
 pub mod bybit;
 pub mod cdc;

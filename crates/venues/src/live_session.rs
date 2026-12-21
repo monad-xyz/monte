@@ -196,6 +196,25 @@ pub(crate) async fn retry_until_or_shutdown<T>(
     }
 }
 
+/// Service pings until the next recovery poll or strategy command. Only
+/// sessions that reconcile from history can discard incoming order reports.
+pub(crate) async fn next_recovery_command(
+    socket: &mut Socket,
+    commands: &mut mpsc::Receiver<WorkerCommand>,
+    venue: &str,
+    mut until: std::pin::Pin<&mut tokio::time::Sleep>,
+) -> Result<Option<WorkerCommand>, Interrupt> {
+    loop {
+        tokio::select! {
+            _ = &mut until => return Ok(None),
+            frame = socket.next() => {
+                read_frame(socket, frame, venue).await.map_err(Interrupt::Lost)?;
+            }
+            command = commands.recv() => return command.map(Some).ok_or(Interrupt::Shutdown),
+        }
+    }
+}
+
 /// Sleep for `duration` between recovery polls while rejecting incoming
 /// commands and returning `Err(Interrupt::Shutdown)` if the strategy drops the
 /// venue.

@@ -12,7 +12,7 @@ use crate::binance::{parse_perp_position_amt, parse_spot_asset_total};
 use crate::worker::now_timestamp_ns;
 use serde_json::Value;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use crate::binance_compat::ServerClock;
 use std::time::Duration;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -29,7 +29,7 @@ pub(super) struct Rest {
     category: Category,
     symbol: String,
     signer: Arc<BasedSigner>,
-    clock_offset_ms: Arc<AtomicI64>,
+    clock: Arc<ServerClock>,
 }
 
 impl Rest {
@@ -49,7 +49,7 @@ impl Rest {
             category,
             symbol,
             signer: Arc::new(signer),
-            clock_offset_ms: Arc::new(AtomicI64::new(0)),
+            clock: Arc::new(ServerClock::default()),
         })
     }
 
@@ -57,48 +57,18 @@ impl Rest {
         &self.symbol
     }
 
-    fn local_now_ms() -> u64 {
-        now_timestamp_ns() / 1_000_000
-    }
-
     pub(super) fn adjusted_now_ms(&self) -> u64 {
-        let offset = self.clock_offset_ms.load(Ordering::Relaxed);
-        Self::local_now_ms().saturating_add_signed(offset)
+        self.clock.now_ms()
     }
 
-    /// Fetch server time (`/fapi/v1/time` or `/api/v3/time`) and record the midpoint clock offset.
     pub(super) async fn sync_server_time(&self) -> Result<i64, String> {
         let path = match self.category {
             Category::Spot => "/api/v3/time",
             Category::Perp => "/fapi/v1/time",
         };
-        let url = format!("{}{path}", self.base_url);
-        let t0 = Self::local_now_ms();
-        let resp = self
-            .client
-            .get(&url)
-            .send()
+        self.clock
+            .sync(&self.client, "Based", &self.base_url, path)
             .await
-            .map_err(|e| format!("Based {path}: {}", e.without_url()))?;
-        let t1 = Self::local_now_ms();
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| format!("Based {path} body: {e}"))?;
-        if !status.is_success() {
-            return Err(format!("Based {path} refused ({status}): {text}"));
-        }
-        let json: Value =
-            serde_json::from_str(&text).map_err(|e| format!("Based {path} JSON: {e}"))?;
-        let server_ms = json["serverTime"]
-            .as_u64()
-            .ok_or_else(|| format!("Based {path} missing serverTime: {json}"))?;
-        let midpoint = t0 + (t1.saturating_sub(t0)) / 2;
-        let offset = (server_ms as i128 - midpoint as i128)
-            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
-        self.clock_offset_ms.store(offset, Ordering::Relaxed);
-        Ok(offset)
     }
 
     /// Fetch `exchangeInfo` and verify `symbol` is listed and `TRADING`.

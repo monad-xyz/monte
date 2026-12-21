@@ -29,11 +29,10 @@
 use super::super::orders::CancelAction;
 use super::{Session, VENUE, open_session};
 use crate::live_session::{
-    Interrupt, SessionEnd, Socket, fatal, position_confirmed, read_frame, retry_until,
+    Interrupt, SessionEnd, Socket, fatal, position_confirmed, next_recovery_command, retry_until,
 };
 use crate::worker::{WorkerCommand, now_timestamp_ns};
 use monte_execution::{ExecutionError, OrderEvent, RejectReason};
-use futures_util::StreamExt;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
@@ -193,27 +192,14 @@ impl Session {
     async fn idle(&mut self, duration: Duration) -> Result<(), Interrupt> {
         let until = sleep(duration);
         tokio::pin!(until);
-        loop {
-            tokio::select! {
-                _ = &mut until => return Ok(()),
-                // Updates and trades for orders being settled are dropped:
-                // the order reads and the trade history account for them.
-                frame = self.socket.next() => {
-                    read_frame(&mut self.socket, frame, VENUE)
-                        .await
-                        .map_err(Interrupt::Lost)?;
-                }
-                command = self.commands.recv() => match command {
-                    Some(command) => {
-                        // Nothing is sent for it: the cancel-all covers a
-                        // cancel, and a placement is refused.
-                        self.output.answered_locally(&command);
-                        self.on_recovery_command(command);
-                    }
-                    None => return Err(Interrupt::Shutdown),
-                },
-            }
+        while let Some(command) =
+            next_recovery_command(&mut self.socket, &mut self.commands, VENUE, until.as_mut())
+                .await?
+        {
+            self.output.answered_locally(&command);
+            self.on_recovery_command(command);
         }
+        Ok(())
     }
 
     fn on_recovery_command(&mut self, command: WorkerCommand) {
