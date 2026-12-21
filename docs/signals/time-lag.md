@@ -1,28 +1,98 @@
-# `TimeLag`
+# TimeLag
 
-Event-time lagged value of another numeric Signal.
+`TimeLag(mid, 1.0)` gives you the midpoint one second ago. Use it to
+calculate a trailing return or compare how far two venues moved over the
+same interval, even when their books update at different times.
+
+The signal graph looks back from its current event time, [`Now`](now.md).
+It uses the **last value at or before the target time**. There is no
+interpolation between observations.
+
+```text
+target time = current event time − lag
+output      = input at the latest timestamp ≤ target time
+```
+
+## Example with irregular updates
+
+Suppose the midpoint starts at 100, rises to 102 at 0.3 seconds, then rises
+to 105 at 0.8 seconds. The remaining events are clock ticks. With a one-second
+lag, the output follows the same steps one second later.
+
+| Event time | Event | Current midpoint | Target time | TimeLag |
+| ---: | --- | ---: | ---: | ---: |
+| 0.0 s | First quote | 100 | −1.0 s | Invalid |
+| 0.3 s | Quote | 102 | −0.7 s | Invalid |
+| 0.8 s | Quote | 105 | −0.2 s | Invalid |
+| 1.0 s | Clock tick | 105 | 0.0 s | 100 |
+| 1.2 s | Clock tick | 105 | 0.2 s | 100 |
+| 1.3 s | Clock tick | 105 | 0.3 s | 102 |
+| 1.8 s | Clock tick | 105 | 0.8 s | 105 |
+
+At 1.2 s the target falls between quotes. The midpoint was still 100 at
+0.2 s, so the result stays at 100. At 1.3 s the target lands exactly on the
+second quote, so the result becomes 102.
+
+**TimeLag schedules no timer of its own.** If the graph receives no events
+between 1.0 s and 1.8 s, the output jumps directly from 100 to 105. Use a
+[`TimeClock`](time-clock.md) for regular graph ticks or a `ClockSampler` for
+regular rows in signal sampling.
+
+## Python usage
+
+### One-second return
+
+Compare the current [`Midpoint`](midpoint.md) with its lagged value. The
+factor of 10,000 converts the fractional return to basis points (bps).
+
+```python
+from monte.signals import Midpoint, TimeLag
+
+mid = Midpoint("BINANCE.BTCUSDT")
+past = TimeLag(mid, lag_seconds=1.0)
+return_bps = 10_000 * (mid - past) / past
+```
+
+At 1.3 s in the example, the return is
+`10,000 × (105 − 102) / 102 ≈ 294.12 bps`.
+
+### Cross-venue lead-lag differential
+
+Compare two trailing returns to find moves that have reached one venue
+more strongly than the other.
+
+```python
+from monte.signals import Midpoint, TimeLag
+
+def return_bps(instrument):
+    mid = Midpoint(instrument)
+    past = TimeLag(mid, lag_seconds=1.0)
+    return 10_000 * (mid - past) / past
+
+gap_bps = return_bps("BINANCE.BTCUSDT") - return_bps("OKX.BTCUSDT")
+```
+
+If Binance rose 8 bps and OKX rose 3 bps, the gap is +5 bps. To test whether
+Binance leads OKX, check whether that gap predicts a subsequent move on OKX.
+The gap alone cannot establish which venue leads.
 
 ## Parameters
 
-| Parameter | Type | Required | Description |
-| --- | --- | --- | --- |
-| `input` | `Signal` | Yes | Numeric Signal whose step-function trajectory is lagged. |
-| `lag_seconds` | `float` | Yes | Finite duration in seconds. After rounding to the nearest nanosecond, the duration must be at least 1 ns and fit in a `u64`. |
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `input` | `Signal` | Required numeric Signal to look up. |
+| `lag_seconds` | `float` | Required finite duration in seconds. Rounded to the nearest nanosecond, it must be at least 1 ns and fit in a `u64`. |
 
-## Behavior
+## History and validity
 
-- Tracks `(now_ns, value)` transitions of `input` in a bounded ring buffer, coalescing multiple updates at the same timestamp to the latest value, including after-packet updates. An impulse reset therefore replaces its packet value at the same timestamp.
-- Emits the latest recorded sample of `input` with timestamp `<= now_ns - lag_ns`.
-- Subscribes to `now_ns` changes (`on_now_changed`), so its output advances strictly by event time even during quiet intervals between `input` updates.
-- An initially valid input starts its history at the first event.
-- Invalid until at least `lag_seconds` have elapsed since the first sample, or when the lagged sample itself was invalid or non-finite.
-
-## Python Usage
-
-```python
-from monte.signals import Expression, Midpoint, TimeLag
-
-mid = Midpoint("HYPERLIQUID.HYPEUSDCP")
-mid_1s_ago = TimeLag(mid, lag_seconds=1.0)
-ret_1s_bps = Expression("10000.0 * (s0 - s1) / s1", [mid, mid_1s_ago])
-```
+- History starts at the first event, even for an input that starts valid.
+  The output stays invalid until a full lag has elapsed.
+- An invalid or non-finite observation produces an invalid result when the
+  target reaches it. The lookup never skips back to an older valid value.
+- If several updates share a timestamp, the last one wins, including
+  after-packet cleanup. For example, a [`TradeImpactImpulse`](trade-impact-impulse.md)
+  that resets from 40 to zero leaves zero in history. To retain trade flow,
+  accumulate it with [`Accumulator`](accumulator.md) before applying the lag.
+- The graph records changes in a queue. As time advances it discards older
+  entries, keeping the last observation at or before the target and all
+  newer observations.
