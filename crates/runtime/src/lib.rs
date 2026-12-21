@@ -398,13 +398,7 @@ pub fn build_runtime_options_with_prod_strategy_id(
         .with_prod_strategy_id(prod_strategy_id)
         .with_feeds_show_own_orders(true);
     for venue in &config.venues {
-        let instrument = venue
-            .instrument()
-            .cloned()
-            .ok_or(RuntimeBuildError::MissingField("venue.instrument"))?;
-        let tick_size = venue
-            .tick_size()
-            .ok_or(RuntimeBuildError::MissingField("venue.tick_size"))?;
+        let (instrument, tick_size) = instrument_and_tick_size(venue)?;
         options = options
             .with_cancel_identifier_for_instrument(
                 instrument.clone(),
@@ -465,6 +459,17 @@ pub fn build_kuru_market(venue_config: &VenueConfig) -> Result<KuruMarket, Runti
             .ok_or(RuntimeBuildError::MissingField("venue.market_address"))?,
         symbol,
     ))
+}
+
+fn instrument_and_tick_size(venue: &VenueConfig) -> Result<(InstrumentId, f64), RuntimeBuildError> {
+    let instrument = venue
+        .instrument()
+        .cloned()
+        .ok_or(RuntimeBuildError::MissingField("venue.instrument"))?;
+    let tick_size = venue
+        .tick_size()
+        .ok_or(RuntimeBuildError::MissingField("venue.tick_size"))?;
+    Ok((instrument, tick_size))
 }
 
 /// The AccountCore account a KURU2 venue trades, if configured; otherwise the
