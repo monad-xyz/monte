@@ -483,7 +483,10 @@ impl VenueConfig {
             Self::HelloTrade(config) => config.private_key_env.as_deref(),
             Self::Hyperliquid(config) => config.private_key_env.as_deref(),
             Self::Kraken(config) => config.private_key_env.as_deref(),
-            Self::Lighter(config) => config.private_key_env.as_deref(),
+            Self::Lighter(config) => config
+                .primary_key()
+                .map(|k| k.private_key_env.as_str())
+                .or(config.private_key_env.as_deref()),
             Self::Okx(_)
             | Self::Based(_)
             | Self::Binance(_)

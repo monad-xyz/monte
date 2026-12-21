@@ -43,7 +43,7 @@ impl MultiInstrumentOrderBookExchangeSimulator {
                     "simulator for instrument {instrument} cannot run on venue time without a fill model and venue timestamps"
                 )));
             }
-            if config.lighter_account_type.is_some()
+            if (config.lighter_account_type.is_some() || config.split_maker_taker)
                 && SourceExchange::from_instrument(&instrument) != SourceExchange::Lighter
             {
                 return Err(ExecutionError::new(format!(

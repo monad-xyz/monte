@@ -157,6 +157,12 @@ class StrategySimulationTests(unittest.TestCase):
             )
         self.assertAlmostEqual(summary["closed_usd"] + mark_value, summary["pnl"])
 
+    def test_lighter_order_entry_mode(self) -> None:
+        config = SimulatorConfig("LIGHTER.BTCUSDCP", 15, 15)
+        self.assertNotIn("order_entry_mode", config.to_dict())
+        split = replace(config, order_entry_mode="split_maker_taker")
+        self.assertEqual(split.to_dict()["order_entry_mode"], "split_maker_taker")
+
     def test_simulator_requires_submit_and_cancel_latencies(self) -> None:
         instrument = "KURU2.MONUSDC"
         for field in ("submit_latency_to_md_ms", "cancel_latency_to_md_ms"):

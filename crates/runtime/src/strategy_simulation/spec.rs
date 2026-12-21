@@ -339,6 +339,20 @@ impl SimulationSpec {
             );
         }
         if let Some(simulator) = self.simulators.iter().find(|simulator| {
+            simulator.order_entry_mode == OrderEntryMode::SplitMakerTaker
+                && (SourceExchange::from_instrument(&simulator.instrument)
+                    != SourceExchange::Lighter
+                    || !matches!(
+                        simulator.account_type,
+                        None | Some(AccountTypeSpec::Premium)
+                    ))
+        }) {
+            bail!(
+                "split_maker_taker requires Lighter Premium on {}",
+                simulator.instrument
+            );
+        }
+        if let Some(simulator) = self.simulators.iter().find(|simulator| {
             simulator.account_type.is_some()
                 && SourceExchange::from_instrument(&simulator.instrument) != SourceExchange::Lighter
         }) {
@@ -527,6 +541,16 @@ pub(crate) struct SimulatorSpec {
     /// Lighter only: `"premium"` (default), `"standard"`, or `"plus"`.
     #[serde(default)]
     pub(crate) account_type: Option<AccountTypeSpec>,
+    #[serde(default)]
+    pub(crate) order_entry_mode: OrderEntryMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OrderEntryMode {
+    #[default]
+    SingleKey,
+    SplitMakerTaker,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -1382,6 +1406,24 @@ mod tests {
         assert_eq!(
             fees[&InstrumentId::from("LIGHTER.BTCUSDCP")],
             FeeBps::new(0.0, 1.0).unwrap()
+        );
+    }
+
+    #[test]
+    fn split_keys_require_lighter_premium() {
+        let fields = r#""order_entry_mode":"split_maker_taker""#;
+        let spec = simulation_spec_with("LIGHTER.BTCUSDCP", fields).unwrap();
+        assert_eq!(
+            spec.simulators[1].order_entry_mode,
+            super::OrderEntryMode::SplitMakerTaker
+        );
+        assert!(simulation_spec_with("HYPERLIQUID.BTCUSDCP", fields).is_err());
+        assert!(
+            simulation_spec_with(
+                "LIGHTER.BTCUSDCP",
+                &format!(r#"{fields},"account_type":"standard""#)
+            )
+            .is_err()
         );
     }
 

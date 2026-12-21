@@ -10,8 +10,9 @@
 //!
 //! Requests queue until the session flushes them as one batch (`sendTxBatch`,
 //! at most 50 transactions), cancels first, each transaction taking the API
-//! key's next transaction nonce. One batch is in flight at a time, so the
-//! venue receives the nonces in order. A cancel, or cancel-all, of an order
+//! key's next transaction nonce. Each key has its own pipeline and ordered
+//! WebSocket. All keys share the account's orders and position.
+//! A cancel, or cancel-all, of an order
 //! still queued removes it locally and accepts the cancel, so neither its
 //! placement nor its cancel is signed or sent. The batch's reply says only whether
 //! the API server took it: a refusal consumes no nonce, so the next batch
@@ -104,6 +105,7 @@ struct Ending {
 
 #[derive(Debug)]
 struct Order {
+    key: usize,
     internal_order_id: InternalOrderId,
     side: Side,
     time_in_force: TimeInForce,
@@ -256,6 +258,7 @@ fn write_double_escaped_json_str(out: &mut String, s: &str) {
 /// settles it first.
 #[derive(Debug)]
 struct InFlight {
+    key: usize,
     id: String,
     first_nonce: i64,
     entries: Vec<(String, Option<Carried>)>,
@@ -284,26 +287,42 @@ pub(crate) enum CancelAction {
     Refused(RejectReason),
 }
 
+/// Slot zero is the single generic key or the maker key. Slot one, when
+/// present, is the unrestricted key for non-post-only orders.
+struct OrderKey {
+    signer: LighterSigner,
+    context: TxContext,
+    next_nonce: Option<i64>,
+    queued_places: Vec<ClientIndex>,
+    queued_cancels: Vec<ClientIndex>,
+}
+
+impl OrderKey {
+    fn new(signer: LighterSigner, context: TxContext, next_nonce: Option<i64>) -> Self {
+        Self {
+            signer,
+            context,
+            next_nonce,
+            queued_places: Vec::new(),
+            queued_cancels: Vec::new(),
+        }
+    }
+}
+
 pub(crate) struct LighterOrders {
     instrument: InstrumentId,
     units: MarketUnits,
-    signer: LighterSigner,
-    context: TxContext,
+    keys: Vec<OrderKey>,
     next_client_index: ClientIndex,
     next_request_id: u64,
-    /// The API key's next transaction nonce; `None` until read from the
-    /// venue, and again once a refusal leaves it unknown.
-    next_nonce: Option<i64>,
     orders: HashMap<ClientIndex, Order>,
     indexes: HashMap<InternalOrderId, ClientIndex>,
-    queued_places: Vec<ClientIndex>,
-    queued_cancels: Vec<ClientIndex>,
     /// Whether a cancel-all for the market waits to be sent.
     queued_cancel_all: bool,
     in_flight: VecDeque<InFlight>,
     /// Transactions the API server took, by hash, until `account_tx` says
     /// what they did.
-    executing: HashMap<String, Carried>,
+    executing: HashMap<String, (usize, Carried)>,
     /// Trade IDs already counted, so a trade that two reads report counts
     /// once.
     seen_trades: HashSet<i64>,
@@ -323,15 +342,11 @@ impl LighterOrders {
         Self {
             instrument,
             units,
-            signer,
-            context,
+            keys: vec![OrderKey::new(signer, context, None)],
             next_client_index: (now / 1_000_000) as i64 * 100,
             next_request_id: 1,
-            next_nonce: None,
             orders: HashMap::new(),
             indexes: HashMap::new(),
-            queued_places: Vec::new(),
-            queued_cancels: Vec::new(),
             queued_cancel_all: false,
             in_flight: VecDeque::new(),
             executing: HashMap::new(),
@@ -345,11 +360,11 @@ impl LighterOrders {
     }
 
     pub(crate) fn context(&self) -> &TxContext {
-        &self.context
+        &self.keys[0].context
     }
 
     pub(crate) fn signer(&mut self) -> &mut LighterSigner {
-        &mut self.signer
+        &mut self.keys[0].signer
     }
 
     pub(crate) fn has_open_orders(&self) -> bool {
@@ -366,14 +381,42 @@ impl LighterOrders {
     }
 
     /// Whether the nonce must be read from the venue before the next batch.
+    #[cfg(test)]
     pub(crate) fn needs_nonce(&self) -> bool {
-        self.next_nonce.is_none()
+        self.keys[0].next_nonce.is_none()
     }
 
     pub(crate) fn set_next_nonce(&mut self, nonce: i64) {
-        self.next_nonce = Some(nonce);
+        self.keys[0].next_nonce = Some(nonce);
     }
 
+    pub(crate) fn add_taker(&mut self, signer: LighterSigner, index: u8, nonce: i64) {
+        assert_eq!(self.keys.len(), 1);
+        let context = TxContext {
+            api_key_index: index,
+            ..self.keys[0].context
+        };
+        self.keys.push(OrderKey::new(signer, context, Some(nonce)));
+    }
+    pub(crate) fn needs_precompute(&self) -> bool {
+        self.keys.iter().any(|key| key.signer.needs_precompute())
+    }
+    pub(crate) fn precompute_one(&mut self) -> Result<bool, String> {
+        for key in &mut self.keys {
+            if key.signer.precompute_one()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    pub(crate) fn reset_nonce(&mut self, key: usize, nonce: i64) {
+        self.keys[key].next_nonce = Some(nonce);
+    }
+    pub(crate) fn refresh_needed(&self, key: usize) -> bool {
+        self.keys[key].next_nonce.is_none()
+            && self.has_queued_for(key)
+            && self.flight_count(key) == 0
+    }
     /// Queue `request`, or say why it cannot be sent.
     pub(crate) fn submit(
         &mut self,
@@ -433,9 +476,11 @@ impl LighterOrders {
         self.next_client_index += 1;
         self.indexes
             .insert(request.internal_order_id.clone(), index);
+        let key = usize::from(self.keys.len() == 2 && time_in_force != TimeInForce::PostOnly);
         self.orders.insert(
             index,
             Order {
+                key,
                 internal_order_id: request.internal_order_id.clone(),
                 side: request.side,
                 time_in_force,
@@ -450,7 +495,7 @@ impl LighterOrders {
                 ending: None,
             },
         );
-        self.queued_places.push(index);
+        self.keys[key].queued_places.push(index);
         Ok(())
     }
 
@@ -461,12 +506,13 @@ impl LighterOrders {
                 request.internal_order_id
             )));
         };
-        if let Some(pos) = self
+        let key = self.orders[&index].key;
+        if let Some(pos) = self.keys[key]
             .queued_places
             .iter()
             .position(|&queued| queued == index)
         {
-            self.queued_places.remove(pos);
+            self.keys[key].queued_places.remove(pos);
             self.remove(index);
             return CancelAction::CancelledLocally;
         }
@@ -477,7 +523,7 @@ impl LighterOrders {
         match order.cancel {
             CancelState::None => {
                 order.cancel = CancelState::Queued;
-                self.queued_cancels.push(index);
+                self.keys[key].queued_cancels.push(index);
                 CancelAction::Queued
             }
             CancelState::Queued | CancelState::Sent => CancelAction::Deferred,
@@ -507,12 +553,13 @@ impl LighterOrders {
                 });
                 continue;
             };
-            if let Some(pos) = self
+            let key = self.orders[&index].key;
+            if let Some(pos) = self.keys[key]
                 .queued_places
                 .iter()
                 .position(|&queued| queued == index)
             {
-                self.queued_places.remove(pos);
+                self.keys[key].queued_places.remove(pos);
                 let order = self.remove(index);
                 events.push(OrderEvent::CancelAccepted {
                     timestamp: now,
@@ -525,6 +572,15 @@ impl LighterOrders {
                 .orders
                 .get_mut(&index)
                 .expect("indexed orders are open");
+            // A maker-key sweep can overtake a taker-key placement. Queue
+            // an explicit cancel behind that placement on its own key.
+            if key != 0 {
+                if order.cancel == CancelState::None {
+                    order.cancel = CancelState::Queued;
+                    self.keys[key].queued_cancels.push(index);
+                }
+                continue;
+            }
             // An order whose own cancel is already sent needs nothing more.
             if order.cancel != CancelState::Sent {
                 order.cancel = CancelState::Queued;
@@ -536,6 +592,7 @@ impl LighterOrders {
     }
 
     /// Number of transactions currently awaiting their WebSocket send reply.
+    #[cfg(test)]
     pub(crate) fn in_flight_tx_count(&self) -> usize {
         self.in_flight.iter().map(|batch| batch.entries.len()).sum()
     }
@@ -550,24 +607,38 @@ impl LighterOrders {
         self.in_flight.iter().any(|batch| batch.id == id)
     }
 
-    /// Whether a flush has anything to send now: something queued, room in the
-    /// in-flight transaction window, and the nonce known.
-    pub(crate) fn can_send(&self) -> bool {
-        self.has_queued_requests()
-            && self.in_flight_tx_count() < MAX_IN_FLIGHT_TXS
-            && self.next_nonce.is_some()
+    fn flight_count(&self, key: usize) -> usize {
+        self.in_flight
+            .iter()
+            .filter(|b| b.key == key)
+            .map(|b| b.entries.len())
+            .sum()
     }
-
-    /// Whether anything waits to be sent, whatever holds it back.
+    fn has_queued_for(&self, key: usize) -> bool {
+        let queue = &self.keys[key];
+        !queue.queued_places.is_empty()
+            || !queue.queued_cancels.is_empty()
+            || (key == 0 && self.queued_cancel_all)
+    }
+    #[cfg(test)]
     pub(crate) fn has_queued_requests(&self) -> bool {
-        !self.queued_places.is_empty() || !self.queued_cancels.is_empty() || self.queued_cancel_all
+        (0..self.keys.len()).any(|k| self.has_queued_for(k))
+    }
+    #[cfg(test)]
+    pub(crate) fn can_send(&self) -> bool {
+        self.has_queued_for(0)
+            && self.keys[0].next_nonce.is_some()
+            && self.flight_count(0) < MAX_IN_FLIGHT_TXS
     }
 
     /// Whether a request for `internal_order_id` still waits to be sent: its
     /// placement, or a cancel of it.
     pub(crate) fn is_queued(&self, internal_order_id: &InternalOrderId) -> bool {
         self.indexes.get(internal_order_id).is_some_and(|index| {
-            self.queued_places.contains(index) || self.orders[index].cancel == CancelState::Queued
+            self.keys[self.orders[index].key]
+                .queued_places
+                .contains(index)
+                || self.orders[index].cancel == CancelState::Queued
         })
     }
 
@@ -575,12 +646,24 @@ impl LighterOrders {
     /// orders already sent, then placements, then any market-wide cancel-all.
     /// Cancels of unsent orders are short-circuited locally before reaching
     /// here. An error is fatal: the signer refused to sign.
+    #[cfg(test)]
     pub(crate) fn take_batch(&mut self, now: Timestamp) -> Result<Option<OutgoingBatch>, String> {
-        if !self.can_send() {
+        self.take_for(0, now)
+    }
+    pub(crate) fn take_for(
+        &mut self,
+        key: usize,
+        now: Timestamp,
+    ) -> Result<Option<OutgoingBatch>, String> {
+        let outstanding = self.flight_count(key);
+        if !self.has_queued_for(key)
+            || outstanding >= MAX_IN_FLIGHT_TXS
+            || self.keys[key].next_nonce.is_none()
+        {
             return Ok(None);
         }
         let mut carried = Vec::new();
-        let cancels: Vec<ClientIndex> = std::mem::take(&mut self.queued_cancels)
+        let cancels: Vec<ClientIndex> = std::mem::take(&mut self.keys[key].queued_cancels)
             .into_iter()
             .filter(|index| {
                 self.orders.get(index).is_some_and(|order| {
@@ -589,48 +672,56 @@ impl LighterOrders {
             })
             .collect();
         carried.extend(cancels.iter().map(|index| Carried::Cancel(*index)));
-        let places: Vec<ClientIndex> = std::mem::take(&mut self.queued_places)
+        let places: Vec<ClientIndex> = std::mem::take(&mut self.keys[key].queued_places)
             .into_iter()
             .filter(|index| self.orders.contains_key(index))
             .collect();
         carried.extend(places.iter().map(|index| Carried::Place(*index)));
-        if std::mem::take(&mut self.queued_cancel_all) {
+        if key == 0 && std::mem::take(&mut self.queued_cancel_all) {
             carried.push(Carried::CancelAll(Vec::new()));
         }
         // Anything past the batch limit (or remaining pipelining window when
         // another batch is already in flight) waits for the next flush, in order.
-        let limit = if self.in_flight.is_empty() {
+        let limit = if outstanding == 0 {
             MAX_BATCH
         } else {
-            MAX_IN_FLIGHT_TXS
-                .saturating_sub(self.in_flight_tx_count())
-                .min(MAX_BATCH)
+            MAX_IN_FLIGHT_TXS.saturating_sub(outstanding).min(MAX_BATCH)
         };
         let rest = carried.split_off(carried.len().min(limit));
         for entry in rest {
             match entry {
-                Carried::Place(index) => self.queued_places.push(index),
-                Carried::Cancel(index) => self.queued_cancels.push(index),
+                Carried::Place(index) => self.keys[key].queued_places.push(index),
+                Carried::Cancel(index) => self.keys[key].queued_cancels.push(index),
                 Carried::CancelAll(_) => self.queued_cancel_all = true,
             }
         }
         if carried.is_empty() {
             return Ok(None);
         }
-        self.sign_batch(carried, now).map(Some)
+        self.sign_batch(key, carried, now).map(Some)
     }
 
-    /// A batch cancelling every order on the market, for shutdown and
-    /// recovery. Each order still ends by its own update.
-    pub(crate) fn cancel_all_batch(&mut self, now: Timestamp) -> Result<OutgoingBatch, String> {
+    pub(crate) fn has_taker_gtc(&self) -> bool {
+        self.orders
+            .values()
+            .any(|o| o.key == 1 && o.time_in_force == TimeInForce::GoodTillTime)
+    }
+
+    pub(crate) fn cancel_all_batch(
+        &mut self,
+        key: usize,
+        now: Timestamp,
+    ) -> Result<OutgoingBatch, String> {
         for order in self.orders.values_mut() {
             if order.cancel == CancelState::Queued {
                 order.in_cancel_all = true;
             }
         }
-        self.queued_cancels.clear();
+        for key in &mut self.keys {
+            key.queued_cancels.clear();
+        }
         self.queued_cancel_all = false;
-        self.sign_batch(vec![Carried::CancelAll(Vec::new())], now)
+        self.sign_batch(key, vec![Carried::CancelAll(Vec::new())], now)
     }
 
     /// A batch cancelling `order_indexes` by the venue's order index, for the
@@ -641,7 +732,28 @@ impl LighterOrders {
         order_indexes: &[i64],
         now: Timestamp,
     ) -> Result<OutgoingBatch, String> {
-        let first_nonce = self
+        self.cancel_indexes(0, order_indexes, now)
+    }
+
+    // Use the originating nonce sequence and only pre-disconnect client IDs.
+    // IOC orders never rest, so they only need fill reconciliation.
+    pub(crate) fn recovery_indexes(&self, key: usize) -> Vec<ClientIndex> {
+        self.open_orders()
+            .into_iter()
+            .filter(|index| {
+                let order = &self.orders[index];
+                order.key == key && order.time_in_force != TimeInForce::ImmediateOrCancel
+            })
+            .collect()
+    }
+
+    pub(crate) fn cancel_indexes(
+        &mut self,
+        key: usize,
+        order_indexes: &[i64],
+        now: Timestamp,
+    ) -> Result<OutgoingBatch, String> {
+        let first_nonce = self.keys[key]
             .next_nonce
             .ok_or_else(|| "Lighter transaction nonce unknown".to_owned())?;
         let now_ms = (now / 1_000_000) as i64;
@@ -651,14 +763,15 @@ impl LighterOrders {
                 market_index: self.units.market_index,
                 index,
             };
+            let signing = &mut self.keys[key];
             txs.push(tx.sign(
-                &self.context,
-                &mut self.signer,
+                &signing.context,
+                &mut signing.signer,
                 first_nonce + offset as i64,
                 now_ms + TX_LIFETIME_MS,
             )?);
         }
-        self.next_nonce = Some(first_nonce + txs.len() as i64);
+        self.keys[key].next_nonce = Some(first_nonce + txs.len() as i64);
         let id = self.allocate_request_id();
         Ok(OutgoingBatch {
             id,
@@ -675,10 +788,11 @@ impl LighterOrders {
 
     fn sign_batch(
         &mut self,
+        key: usize,
         carried: Vec<Carried>,
         now: Timestamp,
     ) -> Result<OutgoingBatch, String> {
-        let first_nonce = self
+        let first_nonce = self.keys[key]
             .next_nonce
             .ok_or_else(|| "Lighter transaction nonce unknown".to_owned())?;
         let now_ms = (now / 1_000_000) as i64;
@@ -687,9 +801,10 @@ impl LighterOrders {
         let mut requests = Vec::new();
         for (offset, mut entry) in carried.into_iter().enumerate() {
             let tx = self.tx_for(&entry, now_ms);
+            let signing = &mut self.keys[key];
             let signed = tx.sign(
-                &self.context,
-                &mut self.signer,
+                &signing.context,
+                &mut signing.signer,
                 first_nonce + offset as i64,
                 now_ms + TX_LIFETIME_MS,
             )?;
@@ -716,9 +831,10 @@ impl LighterOrders {
             entries.push((signed.hash.clone(), Some(entry)));
             txs.push(signed);
         }
-        self.next_nonce = Some(first_nonce + txs.len() as i64);
+        self.keys[key].next_nonce = Some(first_nonce + txs.len() as i64);
         let id = self.allocate_request_id();
         self.in_flight.push_back(InFlight {
+            key,
             id: id.clone(),
             first_nonce,
             entries,
@@ -756,7 +872,7 @@ impl LighterOrders {
 
     /// Take a transaction's `Carried` entry from `executing`, or from
     /// `in_flight` if its `account_tx` outcome arrived before the send reply.
-    fn take_tracked_tx(&mut self, hash: &str) -> Option<Carried> {
+    fn take_tracked_tx(&mut self, hash: &str) -> Option<(usize, Carried)> {
         if let Some(entry) = self.executing.remove(hash) {
             return Some(entry);
         }
@@ -764,7 +880,7 @@ impl LighterOrders {
             if let Some((_, entry)) = batch.entries.iter_mut().find(|(ours, _)| ours == hash)
                 && let Some(taken) = entry.take()
             {
-                return Some(taken);
+                return Some((batch.key, taken));
             }
         }
         None
@@ -867,7 +983,7 @@ impl LighterOrders {
                     batch
                         .entries
                         .into_iter()
-                        .filter_map(|(hash, entry)| entry.map(|entry| (hash, entry))),
+                        .filter_map(|(hash, entry)| entry.map(|entry| (hash, (batch.key, entry)))),
                 );
             }
             SendReplyView::Refused { code, message } => {
@@ -881,14 +997,16 @@ impl LighterOrders {
                 // cleared (e.g. by an earlier pipelined refusal or dropped tx),
                 // keep `next_nonce` as `None` so we re-read the venue's nonce
                 // once in-flight batches settle.
-                if self.in_flight.is_empty() && self.next_nonce.is_some() {
-                    self.next_nonce = match code {
-                        Some(INVALID_NONCE | NON_INCREASING_NONCE) => None,
-                        _ => Some(batch.first_nonce),
-                    };
+                let key = batch.key;
+                let expected = batch.first_nonce + batch.entries.len() as i64;
+                self.keys[key].next_nonce = if self.flight_count(key) == 0
+                    && self.keys[key].next_nonce == Some(expected)
+                    && !matches!(code, Some(INVALID_NONCE | NON_INCREASING_NONCE))
+                {
+                    Some(batch.first_nonce)
                 } else {
-                    self.next_nonce = None;
-                }
+                    None
+                };
                 let reason = refusal_reason(code, &message);
                 for (_, entry) in batch.entries {
                     if let Some(entry) = entry {

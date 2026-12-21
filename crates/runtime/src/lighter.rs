@@ -2,9 +2,8 @@
 //!
 //! The market's units and order minimums come from Lighter's `orderBooks`;
 //! the config names the instrument, its market index, its tick, the account,
-//! and the API key's index on it. The only secret is the API key's private
-//! key, from `private_key_env` (by default `STRATEGY_PRIVATE_KEY`) in the
-//! `--secrets-env` file: it signs every transaction and auth token. Startup
+//! and the API key indexes. Each private key comes from a named environment
+//! variable. The primary key signs account reads and maker traffic. Startup
 //! refuses an API key or an account another live strategy holds. The account
 //! needs USDC collateral; the venue trades the account's margin mode and
 //! leverage as they are set on Lighter.
@@ -105,7 +104,9 @@ pub fn build_lighter_live_venue(
         .ok_or(RuntimeBuildError::MissingField("venue.account_index"))?;
     // Validation keeps it from 4 to 254.
     let api_key_index = venue
-        .api_key_index
+        .primary_key()
+        .map(|k| u64::from(k.api_key_index))
+        .or(venue.api_key_index)
         .ok_or(RuntimeBuildError::MissingField("venue.api_key_index"))?
         as u8;
     let network = lighter_network(venue);
@@ -114,9 +115,17 @@ pub fn build_lighter_live_venue(
     // The API key's nonces and the account's balance are each one strategy's.
     crate::wallet_lock::claim_lighter_api_key(account_index, api_key_index)?;
     crate::wallet_lock::claim_lighter_account(account_index)?;
+    let taker_key = if let Some(key) = venue.taker_key() {
+        crate::wallet_lock::claim_lighter_api_key(account_index, key.api_key_index)?;
+        let secret = strategy_key::from_env_named(&key.private_key_env).map_err(venue_error)?;
+        Some((key.api_key_index, secret))
+    } else {
+        None
+    };
     let definition = fetch_definition(network.rest_url, market_index)?;
     let order_rules = lighter_order_rules(&definition);
     let live = connect_lighter_live_venue(LighterLiveConfig {
+        taker_key,
         instrument,
         definition,
         tick_size,

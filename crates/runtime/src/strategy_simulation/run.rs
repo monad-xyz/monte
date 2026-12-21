@@ -713,6 +713,8 @@ fn simulator_configs(
         let config = OrderBookExchangeSimulatorConfig {
             clock: simulator.clock.into(),
             response_latency_ms: simulator.response_latency_ms,
+            split_maker_taker: simulator.order_entry_mode
+                == super::spec::OrderEntryMode::SplitMakerTaker,
             lighter_account_type: simulator.account_type.map(Into::into),
             kraken_futures: spec.kraken_futures.get(&simulator.instrument).copied(),
             ..config

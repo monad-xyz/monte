@@ -48,7 +48,7 @@ pub use kalshi::{
 };
 pub use kraken::{DEFAULT_KRAKEN_API_KEY_ENV, KrakenVenueConfig};
 pub use kuru::KuruVenueConfig;
-pub use lighter::{LighterNetworkConfig, LighterVenueConfig};
+pub use lighter::{LighterApiKey, LighterKeyRole, LighterNetworkConfig, LighterVenueConfig};
 pub use okx::{
     DEFAULT_OKX_API_KEY_ENV, DEFAULT_OKX_API_PASSPHRASE_ENV, DEFAULT_OKX_API_SECRET_ENV,
     OkxNetworkConfig, OkxVenueConfig,

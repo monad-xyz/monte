@@ -103,6 +103,8 @@ pub struct OrderBookExchangeSimulatorConfig {
     /// latencies. `None` defaults to `Premium` on Lighter; setting `Some(_)`
     /// on any other venue is rejected.
     pub lighter_account_type: Option<LighterAccountType>,
+    /// Independent transaction ordering for Premium maker-only and unrestricted keys.
+    pub split_maker_taker: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -112,6 +114,7 @@ pub struct OrderBookExchangeSimulatorConfigError {
 
 #[derive(Clone, Debug, PartialEq)]
 enum ConfigErrorKind {
+    NotPremium,
     LatencyBelowLookahead {
         field: &'static str,
         latency_ms: u64,
@@ -130,6 +133,7 @@ enum ConfigErrorKind {
 impl fmt::Display for OrderBookExchangeSimulatorConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind {
+            ConfigErrorKind::NotPremium => write!(f, "split_maker_taker requires Lighter Premium"),
             ConfigErrorKind::LatencyBelowLookahead {
                 field,
                 latency_ms,
@@ -174,6 +178,7 @@ impl OrderBookExchangeSimulatorConfig {
             fees: FeeBps::ZERO,
             clock: SimulatorClock::Receive,
             response_latency_ms: 0,
+            split_maker_taker: false,
             lighter_account_type: None,
             kraken_futures: None,
         }
@@ -213,6 +218,16 @@ impl OrderBookExchangeSimulatorConfig {
     }
 
     pub fn validate(self) -> Result<(), OrderBookExchangeSimulatorConfigError> {
+        if self.split_maker_taker
+            && !matches!(
+                self.lighter_account_type,
+                None | Some(LighterAccountType::Premium)
+            )
+        {
+            return Err(OrderBookExchangeSimulatorConfigError {
+                kind: ConfigErrorKind::NotPremium,
+            });
+        }
         let exponent = self.level_cancel_ahead_exponent;
         if !(exponent.is_finite() && exponent > 0.0) {
             return Err(OrderBookExchangeSimulatorConfigError {

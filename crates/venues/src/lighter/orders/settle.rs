@@ -18,10 +18,17 @@ impl LighterOrders {
     pub(crate) fn lose_connection(&mut self, now: Timestamp) -> Vec<OrderEvent> {
         self.in_flight.clear();
         self.executing.clear();
-        self.next_nonce = None;
+        for key in &mut self.keys {
+            key.next_nonce = None;
+        }
         self.cover_queued_cancels();
         let mut events = Vec::new();
-        for index in std::mem::take(&mut self.queued_places) {
+        let queued: Vec<_> = self
+            .keys
+            .iter_mut()
+            .flat_map(|key| key.queued_places.drain(..))
+            .collect();
+        for index in queued {
             if self.orders.contains_key(&index) {
                 let order = self.remove(index);
                 events.push(OrderEvent::Rejected {
@@ -42,7 +49,11 @@ impl LighterOrders {
     /// expired.
     pub(crate) fn cover_queued_cancels(&mut self) {
         self.queued_cancel_all = false;
-        for index in std::mem::take(&mut self.queued_cancels) {
+        for index in self
+            .keys
+            .iter_mut()
+            .flat_map(|key| key.queued_cancels.drain(..))
+        {
             if let Some(order) = self.orders.get_mut(&index) {
                 order.cancel = CancelState::Sent;
             }

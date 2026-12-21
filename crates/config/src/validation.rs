@@ -1080,6 +1080,14 @@ fn validate_separate_signing_keys(
         if !venue.signs_with_key() {
             continue;
         }
+        if let VenueConfig::Lighter(lighter) = venue
+            && let Some(taker) = lighter.taker_key()
+        {
+            by_key
+                .entry(&taker.private_key_env)
+                .or_default()
+                .push(index);
+        }
         by_key
             .entry(venue.private_key_env())
             .or_default()

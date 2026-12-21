@@ -119,6 +119,25 @@ impl Rest {
         })
     }
 
+    pub(super) async fn check_roles(&self, taker: u8, auth: &str) -> Result<(), String> {
+        let body = self
+            .get(
+                "getMakerOnlyApiKeys",
+                &[("account_index", self.account_index.to_string())],
+                Some(auth),
+            )
+            .await?;
+        let indexes: Vec<u8> = serde_json::from_value(body["api_key_indexes"].clone())
+            .map_err(|_| "Lighter returned invalid maker-only indexes".to_string())?;
+        if !indexes.contains(&self.api_key_index) || indexes.contains(&taker) {
+            return Err(format!(
+                "Lighter requires maker-only key {} and unrestricted key {taker}",
+                self.api_key_index
+            ));
+        }
+        Ok(())
+    }
+
     /// The API key's next transaction nonce.
     pub(crate) async fn next_nonce(&self) -> Result<i64, String> {
         let reply = self

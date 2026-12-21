@@ -1,11 +1,11 @@
 # Lighter Order Entry
 
-Live trading on Lighter perpetuals using Schnorr-signed (ECgFp5 / Poseidon2) transactions over REST with real-time order and trade updates over WebSocket, and no gas.
+Live trading on Lighter perpetuals using Schnorr-signed (ECgFp5 / Poseidon2) transactions over WebSocket with real-time order and trade updates over WebSocket, and no gas.
 
 | | |
 | --- | --- |
 | **Products & IDs** | Perpetuals (`LIGHTER.MONUSDCP`, `market_index: 91`) · spot markets refused |
-| **Transport** | REST `sendTxBatch` (1 batch in flight) + WS (`account_orders`, `account_all_trades`, `account_tx`; `lighter-oe` worker) |
+| **Transport** | WebSocket `jsonapi/sendtx` and `jsonapi/sendtxbatch` + account subscriptions (`account_orders`, `account_all_trades`, `account_tx`; `lighter-oe` worker) |
 | **Auth & gas** | Dedicated API key private key (Schnorr over ECgFp5) · no gas |
 | **Order types** | Limit `Gtc`, post-only, `Ioc` (`post_only` not required) |
 | **Client order IDs** | Yes (client order index, pre-ack cancels supported, nonce-ordered) |
@@ -16,14 +16,14 @@ Live trading on Lighter perpetuals using Schnorr-signed (ECgFp5 / Poseidon2) tra
 | **Startup** | Cancels own market; resting orders on another market stop startup |
 | **Shutdown** | One `CancelAllOrders` for the market (`shutdown_grace_secs`: `10` s) |
 | **Dead-man switch** | None |
-| **Reconnect & recovery** | 6 h proactive renewal; disconnects re-read `nextNonce`, send `CancelAllOrders`, settle orders/trades, verify position |
+| **Reconnect & recovery** | 6 h proactive renewal; disconnects re-read each nonce, cancel outstanding orders, settle orders/trades, verify position |
 | **Market data** | [Lighter Market Data](../market-data/lighter.md) |
 
 ::: warning Watch out
 - **Use a Premium account and watch Volume Quota:** Premium (0.4 / 2.8 bps, 0 ms cancel delay, 4,000–72,000 sends/min) is assumed by defaults; Standard is capped at 60 REST req/min with a 300 ms cancel/taker delay. On Plus/Premium, every `CreateOrder`, `ModifyOrder`, `CancelAllOrders`, and `CreateGroupedOrders` spends 1 [Volume Quota](https://docs.lighter.xyz/developers/reference/volume-quota) (single `CancelOrder` is free; 1 `sendTx`/15 s is free). New accounts start at 1,000 quota (shared across sub-accounts under the same L1 address); fills earn 1/$1 on most markets (1/$2 on BTC/ETH/SOL/majors, up to 15M), or buy via `POST /api/v1/buyVolumeQuota` at 0.0005 USDC/quota (up to 30M).
 - **Single API key head-of-line blocking:** transactions on one API key execute in nonce order and a batch waits for its slowest tx. On Premium, taking orders (IOC, market, non-post-only GTC) hit a 140 ms speed bump while cancels/post-only have 0 ms, so a taking order blocks cancels behind it on the same key.
 - **Large minimum sizes on small markets:** e.g. MON requires ≥ 250 MON and ≥ 10 USDC per order.
-- **Dedicated API key (index 4–254):** indices 0–3 belong to Lighter's apps; wallet lock claims key and account. Restrict keys to markets and IPs (`setApiKeyRestrictions`). Some jurisdictions are refused.
+- **Dedicated keys:** use indexes 5–254. The wallet lock claims the account and each key. Restrict keys to markets and IPs (`setApiKeyRestrictions`). Some jurisdictions are refused.
 :::
 
 Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.md) · Comparison: [Order Entry](README.md#comparison).
@@ -34,15 +34,15 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | --- | --- |
 | **Client order indexes** | Assigned before send (`run_start_ms * 100 + counter`); cancels name it. Nonce ordering guarantees pre-ack cancels never overtake their placement |
 | **Pre-ack cancels** | Cancelling a queued unsent order removes both locally (saving nonces and REST budget); cancelling an in-flight order queues behind it in nonce order |
-| **Batching** | Queued requests flush as one `sendTxBatch` (≤ **50** txs, cancels first, counts as 1 REST request) |
-| **In-flight limit** | **1** batch in flight at a time so nonces reach Lighter in order |
-| **Speed bumps** | **Premium:** 0 ms cancels/post-only, 140 ms taking (IOC, market, non-post-only GTC). **Standard / Plus:** 0 ms post-only, 300 ms cancels and taking. Multi-key routing (`setMakerOnlyApiKeys`) is not implemented |
+| **Batching** | Per-key batches of up to 50 transactions, individual cancels first |
+| **In-flight limit** | Each key pipelines up to 16 transactions. The first batch can use the full batch size. |
+| **Speed bumps** | **Premium:** 0 ms cancels/post-only, 140 ms taking (IOC, market, non-post-only GTC). **Standard / Plus:** 0 ms post-only, 300 ms cancels and taking. |
 | **Post-only** | Crossing post-only is cancelled (`canceled-post-only`) and counted toward [submit-reject policy](../../architecture/prod-strategy-architecture.md#submit-rejects) |
 | **IOC** | Unfilled remainder maps to `Expired` |
 | **Modify** | Refused (`price_change_mode: modify`): `ModifyOrder` reuses the order index (incompatible with order manager's parent/child) and waits as long as a cancel on Standard/Plus |
 | **Price grid** | `tick_size` must be a multiple of `10^-price_decimals` (0.00001 on MON, ~10 bps); off-tick rejected locally, never rounded |
 | **Size & notional limits** | Whole steps of `10^-size_decimals` (0.1 MON), ≥ `min_base_amount` (250 MON), and ≥ `min_quote_amount` (10 USDC). Off-grid or under-min fails fast (local check; 3 in a row stop strategy; simulation reads same limits from market definition) |
-| **Send times** | `send_start_ts` (after signing) and `send_done_ts` (on API reply) per batch ([Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps)) |
+| **Send times** | `send_start_ts` (after signing) and `send_done_ts` (after the WebSocket send) per batch ([Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps)) |
 | **Rate limits** | No local pacing; WS code `23000` and HTTP `429` map to `rate_limited` → strategy backoff |
 
 ## Fills and Fees
@@ -70,21 +70,21 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 Startup, before any order:
 
 1. Reads market from `orderBooks`, verifies `instrument` and `tick_size`.
-2. Verifies public key on Lighter (`apikeys`) matches this private key.
-3. Reads transaction nonce (`nextNonce`).
+2. Verifies each public key on Lighter (`apikeys`) and checks maker-only restrictions for a split pair.
+3. Reads each key's transaction nonce (`nextNonce`).
 4. Lists active orders across all markets (`accountActiveOrders`): any order on another market stops startup; cancels this market's orders by index and re-reads.
 5. Reads starting [account position](../../operations/live-strategies.md#position-at-startup).
 6. Reads recent trades (`trades`) within the recovery lookback window to seed `seen_trades` so reconnect recovery ignores prior-run fills.
-7. Opens WebSocket and subscribes to `account_orders` (this market), `account_all_trades`, and `account_tx` using a signed auth token.
+7. Opens a WebSocket per key. The primary socket subscribes to `account_orders` (this market), `account_all_trades`, and `account_tx` using a signed auth token.
 
 Shutdown:
 
 | Event | Behavior |
 | --- | --- |
-| **Graceful shutdown** | Sends one `CancelAllOrders` for the market after queued ops; each removed order ends as `CancelAccepted` |
+| **Graceful shutdown** | Sweeps the market and queues cancels behind outstanding taker GTC orders on their own key |
 | **Shutdown grace** | `shutdown_grace_secs` (default `10` s) |
 | **Dead-man switch** | None |
-| **Fatal / drop sweep** | Re-reads `nextNonce` and sends one `CancelAllOrders` for the market |
+| **Fatal / drop sweep** | Re-reads `nextNonce` and sweeps the market, also sweeping on the taker key if a taker GTC is outstanding |
 
 ## Failures and Recovery
 
@@ -94,8 +94,8 @@ Shutdown:
 | **Nonce refusal or sequencer-dropped tx** | Reject | Rejects affected order(s) and re-reads `nextNonce` |
 | **Applied tx error** (duplicate cloid, invalid price) | Reject | Consumes nonce and rejects order |
 | **Rate limits / Volume Quota** (WS `23000`, HTTP `429`) | Backoff | `rate_limited` → strategy backoff |
-| **6-hour connection renewal** | Seamless | Proactively opens second WS and subscribes before 7 h auth token expires, then closes first |
-| **Lost/silent WS or unknown send outcome** | Recoverable | Rejects submits meanwhile, reconnects, re-reads `nextNonce`, sends `CancelAllOrders`, settles open orders from active/inactive orders + trade history, and verifies position against trades |
+| **6-hour connection renewal** | Seamless | Only the subscribed primary renews its token. The taker socket stays open |
+| **Lost/silent WS or unknown send outcome** | Recoverable | Rejects submits meanwhile, reconnects, re-reads `nextNonce`, cancels by client ID on split keys or uses `CancelAllOrders` on a single key, settles open orders from active/inactive orders + trade history, and verifies position against trades |
 | **Unknown fill or unexplained update/trade** | Fatal | Re-reads `nextNonce`, sends `CancelAllOrders` for the market, and stops |
 | **Account liquidation or deleverage** | Fatal | Sends `CancelAllOrders` and stops (fills against another account's liquidation are normal) |
 | **WS error or refused signature** | Fatal | Sends `CancelAllOrders` and stops |
@@ -119,15 +119,52 @@ Shutdown:
 }
 ```
 
+### Separate maker and taker keys
+
+On Premium, replace the venue's `api_key_index` and `private_key_env` with
+this field. Keep the same account, market and order limits.
+
+```json
+{
+  "api_keys": [
+    {"role": "taker", "api_key_index": 5, "private_key_env": "STRATEGY_PRIVATE_KEY"},
+    {"role": "maker", "api_key_index": 6, "private_key_env": "STRATEGY_MAKER_PRIVATE_KEY"}
+  ]
+}
+```
+
+Configure the maker key as maker-only on Lighter first. Monte reads
+`getMakerOnlyApiKeys` at startup and refuses reversed or missing restrictions.
+It never changes them. The unrestricted key handles every non-post-only order,
+including emergency IOCs. Each cancel follows its original order's key even
+before acknowledgement. Use cancel and submit for replacements.
+
+The worker maintains a WebSocket, queue, nonce and in-flight limit per key.
+Both keys share client order IDs, account subscriptions, position, fill
+deduplication and risk checks. A nonce refusal only blocks the affected key.
+Each socket writes independently with a 10-second deadline. A failed or
+timed-out write pauses both paths for account reconciliation. During
+recovery, each key cancels only its own pre-disconnect orders by client ID.
+A late cancel cannot remove fresh quotes. Orders never switch keys to work
+around a failure.
+
+A single `generic` entry can sign both types on one connection. Existing
+single-key configurations need no changes.
+
+For replay, set `simulator.order_entry_mode` in `simulation.json` to
+`"split_maker_taker"` for the pair or `"single_key"` (default) for one key.
+Simulation needs no credentials.
+
 ### Config fields
 
 | Field | Required | Default | Notes |
 | --- | --- | --- | --- |
 | `market_index` | Yes | — | Market index (`91` for MON perp), matching recorded instruments; spot markets refused |
 | `account_index` | Yes | — | Account traded (`accountsByL1Address`; first is master) |
-| `api_key_index` | Yes | — | Dedicated API key index (`4`–`254`; `0`–`3` reserved) |
+| `api_key_index` | Single key | — | Legacy key index (4–254) |
+| `api_keys` | Alternative | — | One generic key or one maker and one taker (5–254) |
 | `tick_size` | Yes | — | Whole multiple of `10^-price_decimals` |
-| `private_key_env` | Yes | — | Env var holding the API key's private key in `--secrets-env` |
+| `private_key_env` | Single key | `STRATEGY_PRIVATE_KEY` | Env var holding the API key's private key in `--secrets-env` |
 | `network` | No | `"mainnet"` | `"mainnet"` or `"testnet"` |
 | `shutdown_grace_secs` | No | `10` | Seconds to wait for shutdown cancels |
 | `max_order_quantity` | No | *(none)* | Optional per-order base size cap |
@@ -136,7 +173,7 @@ Shutdown:
 ### Account & funding
 
 - Deposit USDC collateral first and switch tier to Premium (`changeAccountTier` or app; [fees and tiers](https://docs.lighter.xyz/trading/trading-fees)).
-- Register one dedicated API key per strategy (`ChangePubKey`, signed once with the account's Ethereum key); it can trade but not withdraw. Restrict keys to markets and IPs (`setApiKeyRestrictions`).
+- Register dedicated API keys per strategy (`ChangePubKey`, signed once with the account's Ethereum key); it can trade but not withdraw. Restrict keys to markets and IPs (`setApiKeyRestrictions`).
 
 ## Implementation Notes
 

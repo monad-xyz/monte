@@ -165,11 +165,10 @@ pub struct OrderBookExchangeSimulator {
     /// they prove stale, as the strategy's feed does.
     removes_stale_orders: bool,
     /// Lighter's account tier when simulating a Lighter instrument, which adds
-    /// matching-engine speed bumps and enforces single-key FIFO ordering.
+    /// matching-engine speed bumps and enforces per-key FIFO ordering.
     lighter_account_type: Option<LighterAccountType>,
-    /// Latest scheduled visibility timestamp on a single-key FIFO venue
-    /// (Lighter), so faster transactions wait behind slower ones sent earlier.
-    last_fifo_visible_timestamp: Timestamp,
+    /// Last visibility per key. Single-key traffic uses only slot zero.
+    last_fifo_visible_timestamp: [Timestamp; 2],
     next_request_sequence: u64,
     next_exchange_order_sequence: u64,
     next_order_sequence: u64,
@@ -205,7 +204,7 @@ impl OrderBookExchangeSimulator {
         let exchange = SourceExchange::from_instrument(&instrument);
         let is_lighter = exchange == SourceExchange::Lighter;
         assert!(
-            is_lighter || config.lighter_account_type.is_none(),
+            is_lighter || (config.lighter_account_type.is_none() && !config.split_maker_taker),
             "lighter_account_type is only supported on Lighter instruments; got {instrument}"
         );
         let lighter_account_type =
@@ -216,7 +215,7 @@ impl OrderBookExchangeSimulator {
             capabilities: venue_capabilities_for_instrument(&instrument),
             removes_stale_orders: exchange.is_order_by_order(),
             lighter_account_type,
-            last_fifo_visible_timestamp: 0,
+            last_fifo_visible_timestamp: [0; 2],
             queue_model,
             level_book: LevelBook::new(match queue_model {
                 QueueModel::Levels(feed) => feed,
@@ -319,12 +318,14 @@ impl OrderBookExchangeSimulator {
         &mut self,
         timestamp: Timestamp,
         latency_ns: Timestamp,
+        post_only: bool,
     ) -> Timestamp {
         let raw = timestamp.saturating_add(latency_ns);
         if self.lighter_account_type.is_some() {
-            let visible = raw.max(self.last_fifo_visible_timestamp);
-            self.last_fifo_visible_timestamp = visible;
-            visible
+            let key = usize::from(self.config.split_maker_taker && !post_only);
+            let last = &mut self.last_fifo_visible_timestamp[key];
+            *last = raw.max(*last);
+            *last
         } else {
             raw
         }
@@ -346,6 +347,7 @@ impl OrderBookExchangeSimulator {
         let visible_timestamp = self.schedule_visible_timestamp(
             timestamp,
             self.config.submit_latency_ns().saturating_add(speed_bump_ns),
+            post_only,
         );
         let exchange_order = SimulatedExchangeOrder {
             timestamp,
@@ -388,9 +390,10 @@ impl OrderBookExchangeSimulator {
             .config
             .cancel_latency_ns()
             .saturating_add(speed_bump_ns);
-        let can_cancel = self.can_cancel(&cancel.local_order_id);
-        let visible_timestamp = if can_cancel {
-            self.schedule_visible_timestamp(timestamp, latency_ns)
+        let route = self.order_post_only(&cancel.local_order_id);
+        let can_cancel = route.is_some();
+        let visible_timestamp = if let Some(post_only) = route {
+            self.schedule_visible_timestamp(timestamp, latency_ns, post_only)
         } else {
             timestamp.saturating_add(latency_ns)
         };
@@ -467,6 +470,15 @@ impl OrderBookExchangeSimulator {
         // On a venue that pipelines modifies, the parent can be the new order
         // of a modify that has not reached the book yet: it is there by the
         // time this one arrives, sent after it at the same latency.
+        if self.config.split_maker_taker
+            && self
+                .order_post_only(&replace.parent.local_order_id)
+                .is_some_and(|alo| alo != post_only)
+        {
+            return Err(ExecutionError::new(
+                "changing Lighter key requires cancel and submit",
+            ));
+        }
         let parent_pending = self.capabilities.pipelines_modifies()
             && self.pending_replaces.iter().any(|pending| {
                 pending.replace.order.local_order_id == replace.parent.local_order_id
@@ -476,7 +488,7 @@ impl OrderBookExchangeSimulator {
                 .live_orders
                 .contains_key(&replace.parent.local_order_id);
         let visible_timestamp = if can_replace {
-            self.schedule_visible_timestamp(timestamp, latency_ns)
+            self.schedule_visible_timestamp(timestamp, latency_ns, post_only)
         } else {
             timestamp.saturating_add(latency_ns)
         };
@@ -1346,6 +1358,7 @@ impl OrderBookExchangeSimulator {
         let (attached_behind_order_id, level_queue) =
             self.queue_back(LevelKey::new(pending.order.side, pending.order.price));
         let order = SimulatedOrder {
+            post_only: pending.post_only,
             local_order_id: pending.order.local_order_id.clone(),
             exchange_order_id: exchange_order_id.clone(),
             side: pending.order.side,
@@ -1748,6 +1761,7 @@ impl OrderBookExchangeSimulator {
         let (attached_behind_order_id, level_queue) =
             self.queue_back(LevelKey::new(replace.order.side, replace.order.price));
         let order = SimulatedOrder {
+            post_only: pending.post_only,
             local_order_id: replace.order.local_order_id.clone(),
             exchange_order_id: exchange_order_id.clone(),
             side: replace.order.side,
@@ -1847,16 +1861,22 @@ impl OrderBookExchangeSimulator {
         .min_by_key(|(_, key)| *key)
     }
 
-    fn can_cancel(&self, local_order_id: &InternalOrderId) -> bool {
-        self.live_orders.contains_key(local_order_id)
-            || self
-                .pending_submissions
-                .iter()
-                .any(|pending| &pending.order.local_order_id == local_order_id)
-            || self
-                .pending_replaces
-                .iter()
-                .any(|pending| &pending.replace.order.local_order_id == local_order_id)
+    fn order_post_only(&self, id: &InternalOrderId) -> Option<bool> {
+        self.live_orders
+            .get(id)
+            .map(|order| order.post_only)
+            .or_else(|| {
+                self.pending_submissions
+                    .iter()
+                    .find(|p| &p.order.local_order_id == id)
+                    .map(|p| p.post_only)
+            })
+            .or_else(|| {
+                self.pending_replaces
+                    .iter()
+                    .find(|p| &p.replace.order.local_order_id == id)
+                    .map(|p| p.post_only)
+            })
     }
 
     fn remove_pending_submission(

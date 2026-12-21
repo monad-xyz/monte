@@ -1057,7 +1057,7 @@ fn a_lost_connection_rejects_what_never_went_out_and_settles_the_rest() {
     ));
     assert!(orders.needs_nonce());
     orders.set_next_nonce(50);
-    let cancel_all = orders.cancel_all_batch(NOW).unwrap();
+    let cancel_all = orders.cancel_all_batch(0, NOW).unwrap();
     let (kind, info) = &txs(&cancel_all)[0];
     assert_eq!(*kind, 16);
     assert_eq!(info["L2TxAttributes"], json!({"5": MARKET}));
@@ -1648,6 +1648,7 @@ fn account_reply(position: &str) -> Value {
 
 fn live_config(socket: &MockSocket, api: &MockApi) -> LighterLiveConfig {
     LighterLiveConfig {
+        taker_key: None,
         instrument: instrument(),
         definition: mon(),
         tick_size: 0.00001,
@@ -2818,6 +2819,7 @@ fn live_venue_reports_each_order_a_cancel_all_removes() {
     let price = (best_bid * 0.9 * 1e5).round() / 1e5;
     let quantity = (250.0f64).max((11.0 / price * 10.0).ceil() / 10.0);
     let config = LighterLiveConfig {
+        taker_key: None,
         instrument: instrument(),
         definition,
         tick_size: 0.00001,
@@ -2948,4 +2950,267 @@ fn cancel_all_failure_only_rejects_its_own_orders() {
     ));
     assert_eq!(orders.cancel(&cancel("a")), CancelAction::Deferred);
     assert_eq!(orders.cancel(&cancel("b")), CancelAction::Queued);
+}
+
+fn split_orders() -> LighterOrders {
+    let mut o = orders();
+    o.add_taker(
+        LighterSigner::new(&format!("02{}", "00".repeat(39))).unwrap(),
+        5,
+        80,
+    );
+    o
+}
+
+#[test]
+fn split_keys_keep_cancels_after_their_placements_and_isolate_nonce_failures() {
+    let mut o = split_orders();
+    let mut gtc = submit("gtc", Side::Sell, 0.0102, 2500.);
+    gtc.post_only = false;
+    o.submit(&gtc, NOW).unwrap();
+    o.submit(&submit("alo", Side::Buy, 0.0098, 2500.), NOW)
+        .unwrap();
+    o.submit(&ioc("ioc", Side::Buy, 0.0102, 2500.), NOW)
+        .unwrap();
+    let maker = take(&mut o);
+    let taker = o.take_for(1, NOW).unwrap().unwrap();
+    assert_ne!(maker.id, taker.id);
+    let placed = txs(&maker);
+    assert_eq!(placed.len(), 1);
+    assert_eq!(placed[0].1["ApiKeyIndex"], API_KEY);
+    assert_eq!(placed[0].1["Nonce"], 40);
+    let taken = txs(&taker);
+    assert_eq!(taken.len(), 2);
+    for (i, (_, tx)) in taken.iter().enumerate() {
+        assert_eq!(tx["ApiKeyIndex"], 5);
+        assert_eq!(tx["Nonce"], 80 + i);
+        assert_ne!(tx["ClientOrderIndex"], placed[0].1["ClientOrderIndex"]);
+    }
+    assert_eq!(o.cancel(&cancel("alo")), CancelAction::Queued);
+    assert_eq!(o.cancel(&cancel("gtc")), CancelAction::Queued);
+    let cxl = take(&mut o);
+    let other = o.take_for(1, NOW).unwrap().unwrap();
+    assert_eq!(txs(&cxl)[0].1["Nonce"], 41);
+    assert_eq!(txs(&other)[0].1["Nonce"], 82);
+    o.on_send_reply_for(
+        &other.id,
+        SendReply::Refused {
+            code: Some(21104),
+            message: "invalid nonce".to_owned(),
+        },
+        NOW,
+    )
+    .unwrap();
+    o.on_send_reply_for(&taker.id, accepted(&taker), NOW)
+        .unwrap();
+    o.submit(&ioc("next", Side::Buy, 0.0102, 2500.), NOW)
+        .unwrap();
+    assert!(o.refresh_needed(1));
+    assert!(o.take_for(1, NOW).unwrap().is_none());
+    o.submit(&submit("fresh", Side::Buy, 0.0098, 2500.), NOW)
+        .unwrap();
+    assert_eq!(txs(&take(&mut o))[0].1["Nonce"], 42);
+    o.reset_nonce(1, 100);
+    assert_eq!(
+        txs(&o.take_for(1, NOW).unwrap().unwrap())[0].1["Nonce"],
+        100
+    );
+}
+
+#[test]
+fn split_keys_taker_saturation_does_not_block_maker_cancel() {
+    let mut o = split_orders();
+    o.submit(&submit("alo", Side::Buy, 0.0098, 2500.), NOW)
+        .unwrap();
+    take(&mut o);
+    for i in 0..super::orders::MAX_IN_FLIGHT_TXS {
+        o.submit(&ioc(&format!("take{i}"), Side::Buy, 0.0102, 2500.), NOW)
+            .unwrap();
+        assert!(o.take_for(1, NOW).unwrap().is_some());
+    }
+    o.submit(&ioc("held", Side::Buy, 0.0102, 2500.), NOW)
+        .unwrap();
+    assert!(o.take_for(1, NOW).unwrap().is_none());
+    o.cancel(&cancel("alo"));
+    let batch = take(&mut o);
+    assert_eq!(txs(&batch)[0].1["Nonce"], 41);
+    assert_eq!(o.lose_connection(NOW).len(), 1);
+    assert!(!o.has_in_flight());
+    assert!(!o.has_queued_requests());
+}
+
+fn split_live_config(socket: &MockSocket, api: &MockApi) -> LighterLiveConfig {
+    let secret = format!("02{}", "00".repeat(39));
+    let public = LighterSigner::new(&secret).unwrap().public_key_hex();
+    let mut config = live_config(socket, api);
+    config.api_key_index = 6;
+    config.taker_key = Some((5, secret));
+    api.reply(
+        "apikeys",
+        json!({"code":200,"api_keys":[
+            {"api_key_index":6,"public_key":TEST_PUBLIC_KEY},
+            {"api_key_index":5,"public_key":public}
+        ]}),
+    );
+    api.reply(
+        "getMakerOnlyApiKeys",
+        json!({"code":200,"api_key_indexes":[6]}),
+    );
+    api.replies("nextNonce", vec![json!({"nonce":40}), json!({"nonce":80})]);
+    config
+}
+
+#[test]
+fn split_keys_check_restrictions_before_trading() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let config = split_live_config(&socket, &api);
+    api.reply(
+        "getMakerOnlyApiKeys",
+        json!({"code":200,"api_key_indexes":[5]}),
+    );
+    let err = spawn(config, Duration::from_secs(1)).err().unwrap();
+    assert!(err.message().contains("maker-only"), "{err}");
+    assert_eq!(socket.connection_count(), 0);
+}
+
+#[test]
+fn split_keys_send_on_two_sockets_with_one_account_stream() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn(split_live_config(&socket, &api), Duration::from_secs(2)).unwrap();
+    socket.expect_subscription("account_tx");
+    assert_eq!(socket.connection_count(), 2);
+    venue.submit(ioc("take", Side::Buy, 0.0102, 2500.)).unwrap();
+    let taker = socket.expect_send().txs();
+    assert_eq!(taker[0].1["ApiKeyIndex"], 5);
+    assert_eq!(taker[0].1["Nonce"], 80);
+    venue
+        .submit(submit("make", Side::Buy, 0.0098, 2500.))
+        .unwrap();
+    let maker = socket.expect_send().txs();
+    assert_eq!(maker[0].1["ApiKeyIndex"], 6);
+    assert_eq!(maker[0].1["Nonce"], 40);
+    let index = maker[0].1["ClientOrderIndex"].as_i64().unwrap();
+    socket.connections.lock().unwrap()[0]
+        .send(MockAction::Text(ws_order(index, 700, "open", "0.0")))
+        .unwrap();
+    assert!(matches!(
+        wait_for(&mut venue, |events| !events.is_empty()).as_slice(),
+        [OrderEvent::Accepted { .. }]
+    ));
+}
+
+#[test]
+fn split_keys_drop_before_reply_invalidates_only_the_originating_key() {
+    let mut o = split_orders();
+    o.submit(&ioc("early", Side::Buy, 0.0102, 2500.), NOW)
+        .unwrap();
+    let batch = o.take_for(1, NOW).unwrap().unwrap();
+    let dropped = events(&mut o, tx_outcome(&batch.txs[0].hash, 0, ""));
+    assert!(matches!(dropped.as_slice(), [OrderEvent::Rejected { .. }]));
+    o.on_send_reply_for(&batch.id, accepted(&batch), NOW)
+        .unwrap();
+    o.submit(&ioc("later", Side::Buy, 0.0102, 2500.), NOW)
+        .unwrap();
+    assert!(o.refresh_needed(1));
+    assert!(!o.needs_nonce());
+    assert!(events(&mut o, tx_outcome(&batch.txs[0].hash, 0, "")).is_empty());
+}
+
+#[test]
+fn split_keys_cancel_all_cannot_overtake_a_taker_gtc() {
+    let mut o = split_orders();
+    let mut gtc = submit("gtc", Side::Buy, 0.0098, 2500.);
+    gtc.post_only = false;
+    o.submit(&gtc, NOW).unwrap();
+    o.submit(&submit("alo", Side::Buy, 0.0098, 2500.), NOW)
+        .unwrap();
+    take(&mut o);
+    o.take_for(1, NOW).unwrap().unwrap();
+    assert!(o.has_taker_gtc());
+    assert!(
+        o.cancel_all(&[cancel("gtc"), cancel("alo")], NOW)
+            .is_empty()
+    );
+    let maker = take(&mut o);
+    let taker = o.take_for(1, NOW).unwrap().unwrap();
+    assert_eq!(txs(&maker)[0].0, super::tx::TX_TYPE_CANCEL_ALL_ORDERS);
+    assert_eq!(txs(&taker)[0].0, super::tx::TX_TYPE_CANCEL_ORDER);
+    assert_eq!(txs(&taker)[0].1["Nonce"], 81);
+    assert_eq!(txs(&taker)[0].1["Index"], index(1));
+}
+
+#[test]
+fn lost_taker_socket_reconciles_open_maker_order() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn(split_live_config(&socket, &api), Duration::from_secs(2)).unwrap();
+    socket.expect_subscription("account_tx");
+    venue
+        .submit(submit("make", Side::Buy, 0.0098, 2500.))
+        .unwrap();
+    let order = socket.expect_send().txs();
+    let index = order[0].1["ClientOrderIndex"].as_i64().unwrap();
+    socket.connections.lock().unwrap()[0]
+        .send(MockAction::Text(ws_order(index, 700, "open", "0.0")))
+        .unwrap();
+    wait_for(&mut venue, |events| !events.is_empty());
+    api.replies("nextNonce", vec![json!({"nonce":41}), json!({"nonce":80})]);
+    api.reply(
+        "accountInactiveOrders",
+        json!({"code":200,"orders":[
+            order_json(index,700,"canceled","2500.0","0.0")
+        ]}),
+    );
+    socket.close();
+    let sweep = api.expect_send().txs();
+    assert_eq!(sweep[0].1["Nonce"], 41);
+    assert_eq!(sweep[0].1["ApiKeyIndex"], 6);
+    assert_eq!(sweep[0].0, super::tx::TX_TYPE_CANCEL_ORDER);
+    assert_eq!(sweep[0].1["Index"], index);
+    assert!(matches!(
+        wait_for(&mut venue, |events| !events.is_empty()).as_slice(),
+        [OrderEvent::Expired { .. }]
+    ));
+    assert!(venue.check_health().is_ok());
+    assert_eq!(socket.connection_count(), 4);
+}
+
+#[test]
+fn split_keys_renew_only_the_authenticated_socket() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = super::live::spawn_for_renewal(split_live_config(&socket, &api)).unwrap();
+    socket.expect_subscription("account_tx");
+    socket.expect_subscription("account_tx");
+    assert_eq!(socket.connection_count(), 3);
+    venue.submit(ioc("take", Side::Buy, 0.0102, 2500.)).unwrap();
+    assert_eq!(socket.expect_send().txs()[0].1["ApiKeyIndex"], 5);
+}
+
+#[test]
+fn split_keys_recovery_targets_only_old_orders_on_each_key() {
+    let mut o = split_orders();
+    let mut gtc = submit("gtc", Side::Buy, 0.0098, 2500.);
+    gtc.post_only = false;
+    o.submit(&gtc, NOW).unwrap();
+    o.submit(&submit("alo", Side::Buy, 0.0098, 2500.), NOW)
+        .unwrap();
+    o.submit(&ioc("ioc", Side::Buy, 0.0102, 2500.), NOW)
+        .unwrap();
+    take(&mut o);
+    o.take_for(1, NOW).unwrap().unwrap();
+    o.lose_connection(NOW);
+    for (key, expected) in [(0, index(2)), (1, index(1))] {
+        o.reset_nonce(key, 91);
+        let indexes = o.recovery_indexes(key);
+        assert_eq!(indexes, [expected]);
+        let batch = o.cancel_indexes(key, &indexes, NOW).unwrap();
+        let tx = &txs(&batch)[0];
+        assert_eq!(tx.0, super::tx::TX_TYPE_CANCEL_ORDER);
+        assert_eq!(tx.1["Index"], expected);
+        assert_eq!(tx.1["Nonce"], 91);
+        assert_eq!(tx.1["ApiKeyIndex"], if key == 0 { API_KEY } else { 5 });
+    }
 }

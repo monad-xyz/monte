@@ -1871,6 +1871,40 @@ const LIGHTER_VENUE: &str = r#"    "instrument": "LIGHTER.MONUSDCP",
     "max_order_quantity": 5000"#;
 
 #[test]
+fn lighter_key_roles_are_exclusive() {
+    let build = |keys: &str| {
+        RuntimeConfig::from_json(&lighter_runtime_json(
+            &LIGHTER_VENUE.replace(r#""api_key_index": 4"#, &format!(r#""api_keys": {keys}"#)),
+        ))
+    };
+    let keys = r#"[{"role":"taker","api_key_index":5,"private_key_env":"KEY_A"},{"role":"maker","api_key_index":6,"private_key_env":"KEY_B"}]"#;
+    let config = build(keys).unwrap();
+    assert_eq!(config.venues[0].private_key_env(), "KEY_B");
+    assert_eq!(
+        config.venues[0]
+            .as_lighter()
+            .unwrap()
+            .taker_key()
+            .unwrap()
+            .api_key_index,
+        5
+    );
+    for bad in [
+        keys.replace('6', "5"),
+        keys.replace("KEY_B", "KEY_A"),
+        keys.replace("KEY_B", "!"),
+        keys.replace("taker", "maker"),
+        keys.replace("maker", "generic"),
+        keys.replace('5', "4"),
+        "[]".to_owned(),
+        format!(r#"{keys},"api_key_index":5"#),
+    ] {
+        assert!(build(&bad).is_err(), "{bad}");
+    }
+    assert!(build(r#"[{"role":"generic","api_key_index":5,"private_key_env":"KEY_A"}]"#).is_ok());
+}
+
+#[test]
 fn parses_lighter_venue() {
     let config = RuntimeConfig::from_json(&lighter_runtime_json(LIGHTER_VENUE)).unwrap();
     assert_eq!(config.venues[0].venue_type(), "Lighter");

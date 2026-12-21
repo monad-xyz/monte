@@ -41,6 +41,8 @@ class SimulatorConfig:
     # speed bumps (and defaults Lighter's fee tier unless fees_bps overrides it).
     account_type: Literal["premium", "standard", "plus"] | None = None
 
+    order_entry_mode: Literal["single_key", "split_maker_taker"] | None = None
+
     def __post_init__(self) -> None:
         for name in ("submit_latency_to_md_ms", "cancel_latency_to_md_ms"):
             if getattr(self, name) is None:
@@ -61,6 +63,8 @@ class SimulatorConfig:
             payload["clock"] = self.clock
         if self.response_latency_ms:
             payload["response_latency_ms"] = self.response_latency_ms
+        if self.order_entry_mode is not None:
+            payload["order_entry_mode"] = self.order_entry_mode
         if self.account_type is not None:
             payload["account_type"] = self.account_type
         return payload

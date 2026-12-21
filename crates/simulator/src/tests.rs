@@ -3342,11 +3342,74 @@ fn clmm_ioc_degrosses_fee_and_resting_limit_fills_without_queue_ahead() {
 
 #[test]
 fn lighter_premium_defaults_apply_140ms_taker_speed_bump_and_fifo_blocking() {
+    check_lighter_cancel_timing(false);
+}
+
+#[test]
+fn lighter_split_keys_cancel_while_ioc_waits_for_speed_bump() {
+    check_lighter_cancel_timing(true);
+}
+
+#[test]
+fn lighter_split_keys_pending_taker_gtc_cancel_waits_for_placement() {
     const MS: u64 = 1_000_000;
     let instrument = InstrumentId::from("LIGHTER.BTCUSDCP");
     let mut simulator = OrderBookExchangeSimulator::new(
         instrument.clone(),
-        OrderBookExchangeSimulatorConfig::new(50, 50),
+        OrderBookExchangeSimulatorConfig {
+            split_maker_taker: true,
+            ..OrderBookExchangeSimulatorConfig::new(50, 50)
+        },
+    );
+    simulator.on_book_snapshot(&BookSnapshot {
+        instrument: instrument.clone(),
+        timestamp: 0,
+        bids: vec![monte_core::BookLevel::new(99.0, 10.0).into()],
+        asks: vec![monte_core::BookLevel::new(101.0, 10.0).into()],
+        curves: None,
+    });
+
+    let id = InternalOrderId::from("lighter-taker-gtc");
+    simulator
+        .submit(SubmitOrderRequest {
+            timestamp: 0,
+            internal_order_id: id.clone(),
+            actor_id: ActorId::from("Quoter:q1"),
+            instrument: instrument.clone(),
+            side: Side::Buy,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Gtc,
+            price: 99.0,
+            quantity: 1.0,
+            post_only: false,
+            reference_price: None,
+        })
+        .unwrap();
+    // The raw cancel time is 60 ms. It must wait for the original
+    // non-post-only placement on the taker key at 50 + 140 ms.
+    simulator
+        .cancel_order(10 * MS, GenericCancel::new(id.clone(), None))
+        .unwrap();
+    simulator.advance_to(189 * MS);
+    assert!(simulator.poll_order_events().is_empty());
+    simulator.advance_to(190 * MS);
+    assert!(matches!(
+        simulator.poll_order_events().as_slice(),
+        [OrderEvent::Accepted { .. }, OrderEvent::CancelAccepted { internal_order_id, timestamp, .. }]
+            if *internal_order_id == id && *timestamp == 190 * MS
+    ));
+    assert!(simulator.live_order(&id).is_none());
+}
+
+fn check_lighter_cancel_timing(split_maker_taker: bool) {
+    const MS: u64 = 1_000_000;
+    let instrument = InstrumentId::from("LIGHTER.BTCUSDCP");
+    let mut simulator = OrderBookExchangeSimulator::new(
+        instrument.clone(),
+        OrderBookExchangeSimulatorConfig {
+            split_maker_taker,
+            ..OrderBookExchangeSimulatorConfig::new(50, 50)
+        },
     );
     simulator.on_book_snapshot(&BookSnapshot {
         instrument: instrument.clone(),
@@ -3413,6 +3476,21 @@ fn lighter_premium_defaults_apply_140ms_taker_speed_bump_and_fifo_blocking() {
         })
         .unwrap();
 
+    if split_maker_taker {
+        simulator.advance_to(159 * MS);
+        assert!(simulator.poll_order_events().is_empty());
+        simulator.advance_to(160 * MS);
+        assert!(
+            matches!(simulator.poll_order_events().as_slice(),[OrderEvent::CancelAccepted{internal_order_id,timestamp,..}] if *internal_order_id==po && *timestamp==160*MS)
+        );
+        simulator.advance_to(289 * MS);
+        assert!(simulator.poll_order_events().is_empty());
+        simulator.advance_to(290 * MS);
+        assert!(
+            matches!(simulator.poll_order_events().as_slice(),[OrderEvent::Accepted{..},OrderEvent::Filled{internal_order_id,..}] if *internal_order_id==ioc)
+        );
+        return;
+    }
     simulator.advance_to(289 * MS);
     assert!(simulator.poll_order_events().is_empty());
 

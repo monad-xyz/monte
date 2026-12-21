@@ -32,6 +32,7 @@ pub struct SimulatedReplaceRequest {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SimulatedOrder {
+    pub(crate) post_only: bool,
     pub local_order_id: InternalOrderId,
     pub exchange_order_id: VenueOrderId,
     pub side: Side,
