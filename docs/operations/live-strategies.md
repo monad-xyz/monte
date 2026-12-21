@@ -179,26 +179,27 @@ target/release/monte_bot \
 ```
 
 Pass a JSON file with `--sim-config`. Every simulated instrument requires
-submit and cancel latencies. Set them globally with
-`default_submit_latency_to_md_ms` and `default_cancel_latency_to_md_ms` or
-per instrument under `simulators`. Per-instrument values override each
-default independently. Use `0` explicitly for zero latency.
+`cancel_latency_ms` and either `submit_latency_ms` or both submit classes.
+Choose one [submit timing form](../concepts/execution-and-simulator-semantics.md#latency-parameters)
+for global defaults using the `default_` prefix. Each instrument under
+`simulators` inherits that entire form or replaces it with a complete form
+of its own. Supplying only one submit class is an error, even with defaults.
+Cancel and modify delays inherit independently. Use `0` explicitly for zero latency.
 
 Fill delta defaults to `0 ms`, backlog recovery is disabled by default, and
 maker/taker fees default to each venue's rates in `bps` from `monte_venues::fees`.
 
 ```json
 {
-  "default_submit_latency_to_md_ms": 60,
-  "default_cancel_latency_to_md_ms": 60,
-  "default_modify_latency_to_md_ms": 60,
+  "default_submit_latency_ms": 60,
+  "default_cancel_latency_ms": 60,
   "default_fill_delta_vs_md_ms": 20,
   "max_feed_age_seconds": 2.0,
   "simulators": [
     {
       "instrument": "LIGHTER.ETHUSDCP",
-      "submit_latency_to_md_ms": 60,
-      "cancel_latency_to_md_ms": 60,
+      "alo_submit_latency_ms": 60,
+      "non_alo_submit_latency_ms": 200,
       "fill_delta_vs_md_ms": 20
     }
   ],

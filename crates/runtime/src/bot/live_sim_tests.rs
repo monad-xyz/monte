@@ -158,9 +158,9 @@ fn submit_and_cancel_latencies_are_enforced() {
         lighter_runtime_config_json(),
         Some(
             r#"{
-                "default_submit_latency_to_md_ms": 50,
-                "default_cancel_latency_to_md_ms": 0,
-                "simulators": [{"instrument": "LIGHTER.ETHUSDCP", "cancel_latency_to_md_ms": 40}]
+                "default_submit_latency_ms": 50,
+                "default_cancel_latency_ms": 0,
+                "simulators": [{"instrument": "LIGHTER.ETHUSDCP", "cancel_latency_ms": 40}]
             }"#,
         ),
     );
@@ -609,17 +609,28 @@ fn sim_config_validation_and_cli_parsing() {
         (
             "missing_both",
             "{}",
-            "missing submit_latency_to_md_ms and cancel_latency_to_md_ms",
+            "set either submit_latency_ms alone",
+        ),
+        (
+            "mixed_defaults",
+            r#"{"default_submit_latency_ms":10,"default_alo_submit_latency_ms":10}"#,
+            "default_non_alo_submit_latency_ms",
+        ),
+        (
+            "partial_override",
+            r#"{"default_submit_latency_ms":10,"default_cancel_latency_ms":10,
+                "simulators":[{"instrument":"LIGHTER.ETHUSDCP","non_alo_submit_latency_ms":150}]}"#,
+            "set either submit_latency_ms alone",
         ),
         (
             "missing_submit",
             r#"{"default_cancel_latency_to_md_ms":0}"#,
-            "missing submit_latency_to_md_ms",
+            "set either submit_latency_ms alone",
         ),
         (
             "missing_cancel",
-            r#"{"default_submit_latency_to_md_ms":0}"#,
-            "missing cancel_latency_to_md_ms",
+            r#"{"default_submit_latency_ms":0}"#,
+            "missing cancel_latency_ms",
         ),
         (
             "unknown_field",

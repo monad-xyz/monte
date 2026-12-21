@@ -169,13 +169,49 @@ class StrategySimulationTests(unittest.TestCase):
             with self.subTest(field=field):
                 kwargs = dict(submit_latency_to_md_ms=0, cancel_latency_to_md_ms=0)
                 del kwargs[field]
-                with self.assertRaisesRegex(TypeError, field):
+                with self.assertRaisesRegex(ValueError, field):
                     SimulatorConfig(instrument, **kwargs)
                 with self.assertRaisesRegex(ValueError, field):
                     SimulatorConfig(instrument, **kwargs, **{field: None})
         payload = SimulatorConfig(instrument, 0, 0).to_dict()
         self.assertEqual(payload["submit_latency_to_md_ms"], 0)
         self.assertEqual(payload["cancel_latency_to_md_ms"], 0)
+
+    def test_shared_submit_latency(self) -> None:
+        config = SimulatorConfig("LIGHTER.BTCUSDCP", submit_latency_ms=12, cancel_latency_ms=12)
+        self.assertEqual(config.to_dict(), {
+            "instrument": "LIGHTER.BTCUSDCP",
+            "submit_latency_ms": 12,
+            "cancel_latency_ms": 12,
+            "fill_delta_vs_md_ms": 0,
+        })
+        with self.assertRaisesRegex(ValueError, "duplicate submit"):
+            replace(config, submit_latency_to_md_ms=12)
+
+    def test_reject_mixed_or_incomplete_submit_latencies(self) -> None:
+        for shared in ({}, {"submit_latency_ms": 0}, {"submit_latency_to_md_ms": 0}):
+            for explicit in (
+                {"alo_submit_latency_ms": 0},
+                {"non_alo_submit_latency_ms": 0},
+                {"alo_submit_latency_ms": 0, "non_alo_submit_latency_ms": 0},
+            ):
+                if not shared and len(explicit) == 2:
+                    continue
+                with self.subTest(shared=shared, explicit=explicit):
+                    with self.assertRaisesRegex(ValueError, "set either submit_latency_ms alone"):
+                        SimulatorConfig("LIGHTER.BTCUSDCP", cancel_latency_ms=0, **shared, **explicit)
+
+    def test_request_latencies_on_venue_time(self) -> None:
+        fields = dict(alo_submit_latency_ms=0, non_alo_submit_latency_ms=500, cancel_latency_ms=4)
+        config = SimulatorConfig("QFEX.AAPLUSDP", clock="venue", **fields)
+        self.assertEqual(config.to_dict(), {
+            "instrument": "QFEX.AAPLUSDP", "clock": "venue", "fill_delta_vs_md_ms": 0, **fields,
+        })
+        for name in fields:
+            with self.assertRaisesRegex(ValueError, name):
+                replace(config, **{name: None})
+        with self.assertRaisesRegex(ValueError, "duplicate cancel"):
+            replace(config, cancel_latency_to_md_ms=0)
 
     def test_raw_simulation_rejects_missing_cancel_latency(self) -> None:
         if shutil.which("cargo") is None and not os.environ.get("MONTE_STRATEGY_SIMULATION_BINARY"):
@@ -190,7 +226,7 @@ class StrategySimulationTests(unittest.TestCase):
             config.write_text(json.dumps(payload))
             result = run_strategy_simulation_binary(config, self.REPO_ROOT)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("cancel_latency_to_md_ms", result.stderr)
+            self.assertIn("cancel_latency_ms", result.stderr)
 
     def test_strategy_simulation_serializes_runtime_spec(self) -> None:
         simulation = self._simulation(SimulationOutput(Path("/tmp"), {"fills", "states"}))

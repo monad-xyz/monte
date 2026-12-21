@@ -180,8 +180,9 @@ simulation = StrategySimulation(
     output=output,
     simulator=SimulatorConfig(
         "KURU2.MONUSDC",
-        submit_latency_to_md_ms=400,
-        cancel_latency_to_md_ms=400,
+        alo_submit_latency_ms=400,
+        non_alo_submit_latency_ms=400,
+        cancel_latency_ms=400,
     ),
     instruments=["KURU2.MONUSDC"],
     tick_sizes={"KURU2.MONUSDC": 0.000001},
@@ -202,12 +203,13 @@ print(states)
   unchanged; the simulator answers in the same order-event shape a live
   venue does.
 - **Latency is set per instrument** in `SimulatorConfig`:
-  `submit_latency_to_md_ms`, `cancel_latency_to_md_ms`,
-  `modify_latency_to_md_ms`, and `fill_delta_vs_md_ms` (`_to_md_` means latency
-  relative to market-data arrival). Submit and cancel latency are required.
-  Set both to `0` explicitly for a zero-latency baseline. In `--live-sim`,
+  use `submit_latency_ms` and `cancel_latency_ms` for shared timing, or supply
+  `alo_submit_latency_ms`, `non_alo_submit_latency_ms` and `cancel_latency_ms`
+  as totals including venue speed bumps. On receive time these run to market-data arrival.
+  Set all three to `0` explicitly for a zero-latency baseline. In `--live-sim`,
   provide each value globally or per instrument in `--sim-config`.
-  Modify latency defaults to cancel latency.
+  Modifies default to cancel latency with shared timing and to the replacement’s
+  submit latency with explicit totals. Set `modify_latency_ms` to override either.
   When replay supplies venue timestamps, `clock="venue"` matches on
   the venue's own time instead, with
   `response_latency_ms` from the venue to the Strategy; see
@@ -279,8 +281,9 @@ batch = StrategySimulationBatch(
     end_ns=1792421820000000000,
     simulator=SimulatorConfig(
         "KURU2.MONUSDC",
-        submit_latency_to_md_ms=400,
-        cancel_latency_to_md_ms=400,
+        alo_submit_latency_ms=400,
+        non_alo_submit_latency_ms=400,
+        cancel_latency_ms=400,
     ),
     instruments=["KURU2.MONUSDC"],
     tick_sizes={"KURU2.MONUSDC": 0.000001},
@@ -365,8 +368,8 @@ the live host measures, not by fitting simulated volume to live.
 ### Hyperliquid
 
 - **Simulate on venue time** (`clock="venue"`).
-- **Request latencies** (`submit_latency_to_md_ms`,
-  `modify_latency_to_md_ms`, `cancel_latency_to_md_ms`): the median trip
+- **Request latencies** (`alo_submit_latency_ms`, `non_alo_submit_latency_ms`,
+  `modify_latency_ms`, `cancel_latency_ms`): the median trip
   from the strategy's host to the venue; see
   [Hyperliquid order entry timestamps](../venues/order-entry/hyperliquid.md#timestamps).
   225 ms from the tok colo.

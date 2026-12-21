@@ -8,8 +8,8 @@ use monte_market_data::replay::{
     recorded_base_asset, recorded_kraken_futures_definition, recorded_size_rules,
 };
 use monte_simulator::{
-    KrakenFuturesRules, LighterAccountType, OrderBookExchangeSimulator, SimulatorClock,
-    supports_venue_time,
+    KrakenFuturesRules, LighterAccountType, OrderBookExchangeSimulator,
+    OrderBookExchangeSimulatorConfig, SimulatorClock, SubmitLatency, supports_venue_time,
 };
 use monte_strategy::OrderSizeRules;
 use monte_venues::fees::{
@@ -331,7 +331,8 @@ impl SimulationSpec {
             );
         }
         if let Some(simulator) = self.simulators.iter().find(|simulator| {
-            simulator.clock == ClockSpec::Venue && !supports_venue_time(&simulator.instrument)
+            simulator.timing.clock == SimulatorClock::Venue
+                && !supports_venue_time(&simulator.instrument)
         }) {
             bail!(
                 "cannot simulate {} on venue time because replay supplies no venue timestamps",
@@ -518,31 +519,74 @@ fn load_strategy_config(config_path: &Path, strategy_path: &Path) -> Result<Stra
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawSimulatorSpec")]
 pub(crate) struct SimulatorSpec {
     pub(crate) instrument: InstrumentId,
-    pub(crate) submit_latency_to_md_ms: u64,
-    pub(crate) cancel_latency_to_md_ms: u64,
+    pub(crate) timing: OrderBookExchangeSimulatorConfig,
+    pub(crate) account_type: Option<AccountTypeSpec>,
+    pub(crate) order_entry_mode: OrderEntryMode,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSimulatorSpec {
+    instrument: InstrumentId,
+    #[serde(alias = "submit_latency_to_md_ms")]
+    submit_latency_ms: Option<u64>,
+    alo_submit_latency_ms: Option<u64>,
+    non_alo_submit_latency_ms: Option<u64>,
+    #[serde(alias = "cancel_latency_to_md_ms")]
+    cancel_latency_ms: u64,
+    #[serde(alias = "modify_latency_to_md_ms")]
+    modify_latency_ms: Option<u64>,
     #[serde(default)]
-    pub(crate) modify_latency_to_md_ms: Option<u64>,
-    #[serde(default)]
-    pub(crate) fill_delta_vs_md_ms: i64,
+    fill_delta_vs_md_ms: i64,
     /// See `OrderBookExchangeSimulatorConfig::level_cancel_ahead_exponent`.
     #[serde(default)]
-    pub(crate) level_cancel_ahead_exponent: Option<f64>,
+    level_cancel_ahead_exponent: Option<f64>,
     /// `"receive"` (the default) or `"venue"`; see
     /// `monte_simulator::SimulatorClock`.
     #[serde(default)]
-    pub(crate) clock: ClockSpec,
+    clock: ClockSpec,
     /// On venue time, from the venue stamping a response to the strategy
     /// receiving it.
     #[serde(default)]
-    pub(crate) response_latency_ms: u64,
+    response_latency_ms: u64,
     /// Lighter only: `"premium"` (default), `"standard"`, or `"plus"`.
     #[serde(default)]
-    pub(crate) account_type: Option<AccountTypeSpec>,
+    account_type: Option<AccountTypeSpec>,
     #[serde(default)]
-    pub(crate) order_entry_mode: OrderEntryMode,
+    order_entry_mode: OrderEntryMode,
+}
+
+impl TryFrom<RawSimulatorSpec> for SimulatorSpec {
+    type Error = String;
+
+    fn try_from(raw: RawSimulatorSpec) -> Result<Self, String> {
+        let submit = SubmitLatency::from_fields(
+            raw.submit_latency_ms,
+            raw.alo_submit_latency_ms,
+            raw.non_alo_submit_latency_ms,
+        )
+        .map_err(|error| format!("{}: {error}", raw.instrument))?;
+        let timing = OrderBookExchangeSimulatorConfig::with_latencies(
+            submit, raw.cancel_latency_ms, raw.modify_latency_ms,
+        );
+        Ok(Self {
+            instrument: raw.instrument,
+            timing: OrderBookExchangeSimulatorConfig {
+                clock: raw.clock.into(),
+                response_latency_ms: raw.response_latency_ms,
+                fill_delta_vs_md_ms: raw.fill_delta_vs_md_ms,
+                level_cancel_ahead_exponent: raw
+                    .level_cancel_ahead_exponent
+                    .unwrap_or(timing.level_cancel_ahead_exponent),
+                ..timing
+            },
+            account_type: raw.account_type,
+            order_entry_mode: raw.order_entry_mode,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -675,14 +719,48 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn shared_submit_latency_accepts_either_spelling_once() {
+        let mut input = serde_json::json!({
+            "instrument": "LIGHTER.BTCUSDCP",
+            "submit_latency_ms": 12,
+            "cancel_latency_ms": 12
+        });
+        let current = serde_json::from_value::<SimulatorSpec>(input.clone()).unwrap();
+        input["submit_latency_to_md_ms"] = 12.into();
+        assert!(serde_json::from_value::<SimulatorSpec>(input.clone()).is_err());
+        input.as_object_mut().unwrap().remove("submit_latency_ms");
+        let old = serde_json::from_value::<SimulatorSpec>(input).unwrap();
+        assert_eq!(current.timing, old.timing);
+        assert_eq!(current.timing, OrderBookExchangeSimulatorConfig::new(12, 12));
+    }
+
+    #[test]
+    fn shared_latency_cannot_be_combined_with_class_totals() {
+        for shared in ["submit_latency_ms", "submit_latency_to_md_ms"] {
+            for (alo, non_alo) in [(Some(0), None), (None, Some(0)), (Some(0), Some(0))] {
+                let input = serde_json::json!({
+                    "instrument": "LIGHTER.BTCUSDCP",
+                    (shared): 0,
+                    "alo_submit_latency_ms": alo,
+                    "non_alo_submit_latency_ms": non_alo,
+                    "cancel_latency_ms": 0
+                });
+                let error = serde_json::from_value::<SimulatorSpec>(input).unwrap_err();
+                assert!(error.to_string().contains("set either submit_latency_ms alone"));
+            }
+        }
+    }
+
+    #[test]
     fn request_latencies_are_required_even_for_zero_latency() {
         let input = serde_json::json!({
             "instrument": "KURU2.MONUSDC",
-            "submit_latency_to_md_ms": 0,
-            "cancel_latency_to_md_ms": 0
+            "alo_submit_latency_ms": 0,
+            "non_alo_submit_latency_ms": 0,
+            "cancel_latency_ms": 0
         });
         serde_json::from_value::<SimulatorSpec>(input.clone()).unwrap();
-        for field in ["submit_latency_to_md_ms", "cancel_latency_to_md_ms"] {
+        for field in ["alo_submit_latency_ms", "non_alo_submit_latency_ms", "cancel_latency_ms"] {
             let mut invalid = input.clone();
             invalid.as_object_mut().unwrap().remove(field);
             let error = serde_json::from_value::<SimulatorSpec>(invalid.clone()).unwrap_err();
@@ -692,6 +770,9 @@ mod tests {
                 assert!(serde_json::from_value::<SimulatorSpec>(invalid.clone()).is_err());
             }
         }
+        let mut duplicate = input;
+        duplicate["cancel_latency_to_md_ms"] = 0.into();
+        assert!(serde_json::from_value::<SimulatorSpec>(duplicate).is_err());
     }
 
     #[test]
@@ -1058,9 +1139,9 @@ mod tests {
 
         assert_eq!(spec.simulators.len(), 2);
         assert_eq!(spec.simulators[0].instrument, "KURU1.MONUSDC".into());
-        assert_eq!(spec.simulators[0].submit_latency_to_md_ms, 1);
+        assert_eq!(spec.simulators[0].timing.submit_latency, SubmitLatency::Shared(1));
         assert_eq!(spec.simulators[1].instrument, "CRYSTAL.MONUSDC".into());
-        assert_eq!(spec.simulators[1].submit_latency_to_md_ms, 2);
+        assert_eq!(spec.simulators[1].timing.submit_latency, SubmitLatency::Shared(2));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1206,9 +1287,9 @@ mod tests {
             simulation_spec_with(instrument, r#""clock": "venue", "response_latency_ms": 3"#)
         };
         let spec = on_venue_time("HYPERLIQUID.BTCUSDCP").unwrap();
-        assert_eq!(spec.simulators[0].clock, ClockSpec::Receive);
-        assert_eq!(spec.simulators[1].clock, ClockSpec::Venue);
-        assert_eq!(spec.simulators[1].response_latency_ms, 3);
+        assert_eq!(spec.simulators[0].timing.clock, SimulatorClock::Receive);
+        assert_eq!(spec.simulators[1].timing.clock, SimulatorClock::Venue);
+        assert_eq!(spec.simulators[1].timing.response_latency_ms, 3);
         for instrument in [
             "ATLAS.BTCUSDTP",
             "BASED.BTCUSDTP",

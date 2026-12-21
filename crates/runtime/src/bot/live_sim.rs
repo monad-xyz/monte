@@ -12,7 +12,7 @@ use crate::strategy_simulation::{
 use monte_core::StrategyId;
 use monte_simulator::{
     DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT, MultiInstrumentOrderBookExchangeSimulator,
-    OrderBookExchangeSimulator, OrderBookExchangeSimulatorConfig,
+    OrderBookExchangeSimulator, OrderBookExchangeSimulatorConfig, SubmitLatency,
 };
 use monte_strategy::OrderSizeRules;
 use serde::Deserialize;
@@ -24,12 +24,14 @@ const MIN_SIM_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LiveSimConfig {
-    #[serde(default)]
-    default_submit_latency_to_md_ms: Option<u64>,
-    #[serde(default)]
-    default_cancel_latency_to_md_ms: Option<u64>,
-    #[serde(default)]
-    default_modify_latency_to_md_ms: Option<u64>,
+    #[serde(alias = "default_submit_latency_to_md_ms")]
+    default_submit_latency_ms: Option<u64>,
+    default_alo_submit_latency_ms: Option<u64>,
+    default_non_alo_submit_latency_ms: Option<u64>,
+    #[serde(alias = "default_cancel_latency_to_md_ms")]
+    default_cancel_latency_ms: Option<u64>,
+    #[serde(alias = "default_modify_latency_to_md_ms")]
+    default_modify_latency_ms: Option<u64>,
     #[serde(default)]
     default_fill_delta_vs_md_ms: Option<i64>,
     #[serde(default)]
@@ -50,12 +52,14 @@ struct LiveSimConfig {
 #[serde(deny_unknown_fields)]
 struct LiveSimInstrumentSpec {
     instrument: InstrumentId,
-    #[serde(default)]
-    submit_latency_to_md_ms: Option<u64>,
-    #[serde(default)]
-    cancel_latency_to_md_ms: Option<u64>,
-    #[serde(default)]
-    modify_latency_to_md_ms: Option<u64>,
+    #[serde(alias = "submit_latency_to_md_ms")]
+    submit_latency_ms: Option<u64>,
+    alo_submit_latency_ms: Option<u64>,
+    non_alo_submit_latency_ms: Option<u64>,
+    #[serde(alias = "cancel_latency_to_md_ms")]
+    cancel_latency_ms: Option<u64>,
+    #[serde(alias = "modify_latency_to_md_ms")]
+    modify_latency_ms: Option<u64>,
     #[serde(default)]
     fill_delta_vs_md_ms: Option<i64>,
     #[serde(default)]
@@ -254,9 +258,18 @@ pub(super) fn live_sim_runtime(
     let fees = resolve_fees_for_instruments(&instruments, &sim_config.fees_bps)
         .map_err(|error| CliError::Usage(error.to_string()))?;
 
-    let default_submit_ms = sim_config.default_submit_latency_to_md_ms;
-    let default_cancel_ms = sim_config.default_cancel_latency_to_md_ms;
-    let default_modify_ms = sim_config.default_modify_latency_to_md_ms;
+    let defaults = (
+        sim_config.default_submit_latency_ms,
+        sim_config.default_alo_submit_latency_ms,
+        sim_config.default_non_alo_submit_latency_ms,
+    );
+    let default_submit = match defaults {
+        (None, None, None) => None,
+        (shared, alo, non_alo) => Some(SubmitLatency::from_fields(shared, alo, non_alo)
+            .map_err(|_| CliError::Usage("--sim-config: set either default_submit_latency_ms alone or both default_alo_submit_latency_ms and default_non_alo_submit_latency_ms".into()))?),
+    };
+    let default_cancel_ms = sim_config.default_cancel_latency_ms;
+    let default_modify_ms = sim_config.default_modify_latency_ms;
     let default_fill_delta_ms = sim_config.default_fill_delta_vs_md_ms.unwrap_or(0);
 
     let per_instrument: BTreeMap<InstrumentId, &LiveSimInstrumentSpec> = sim_config
@@ -274,29 +287,28 @@ pub(super) fn live_sim_runtime(
             )));
         }
         let spec = per_instrument.get(instrument).copied();
-        let submit = spec
-            .and_then(|s| s.submit_latency_to_md_ms)
-            .or(default_submit_ms);
-        let cancel = spec
-            .and_then(|s| s.cancel_latency_to_md_ms)
-            .or(default_cancel_ms);
-        let (Some(submit_ms), Some(cancel_ms)) = (submit, cancel) else {
-            let missing = if submit.is_some() {
-                "cancel_latency_to_md_ms"
-            } else if cancel.is_some() {
-                "submit_latency_to_md_ms"
-            } else {
-                "submit_latency_to_md_ms and cancel_latency_to_md_ms"
-            };
-            return Err(CliError::Usage(format!(
-                "{instrument}: missing {missing} in --sim-config. Set per-instrument values \
-                 or default_submit_latency_to_md_ms and default_cancel_latency_to_md_ms."
-            )));
+        // A local submit specification replaces the entire default specification.
+        let local = spec.map(|s| {
+            (
+                s.submit_latency_ms,
+                s.alo_submit_latency_ms,
+                s.non_alo_submit_latency_ms,
+            )
+        });
+        let submit = match (local, default_submit) {
+            (None | Some((None, None, None)), Some(default)) => default,
+            _ => {
+                let (shared, alo, non_alo) = local.unwrap_or_default();
+                SubmitLatency::from_fields(shared, alo, non_alo).map_err(|error| {
+                    CliError::Usage(format!("{instrument}: {error} in --sim-config"))
+                })?
+            }
         };
-        let modify_ms = spec
-            .and_then(|s| s.modify_latency_to_md_ms)
-            .or(default_modify_ms)
-            .unwrap_or(cancel_ms);
+        let cancel = spec.and_then(|s| s.cancel_latency_ms).or(default_cancel_ms);
+        let cancel_ms = cancel.ok_or_else(|| CliError::Usage(format!(
+            "{instrument}: missing cancel_latency_ms in --sim-config or default_cancel_latency_ms"
+        )))?;
+        let modify = spec.and_then(|s| s.modify_latency_ms).or(default_modify_ms);
         let fill_delta_ms = spec
             .and_then(|s| s.fill_delta_vs_md_ms)
             .unwrap_or(default_fill_delta_ms);
@@ -304,11 +316,11 @@ pub(super) fn live_sim_runtime(
             .and_then(|s| s.level_cancel_ahead_exponent)
             .unwrap_or(DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT);
 
-        let mut sim_cfg = OrderBookExchangeSimulatorConfig::new(submit_ms, cancel_ms)
-            .with_modify_latency_to_md_ms(modify_ms)
-            .with_fill_delta_vs_md_ms(fill_delta_ms)
-            .with_fees(fees[instrument])
-            .with_level_cancel_ahead_exponent(cancel_ahead_exponent);
+        let mut sim_cfg =
+            OrderBookExchangeSimulatorConfig::with_latencies(submit, cancel_ms, modify)
+                .with_fill_delta_vs_md_ms(fill_delta_ms)
+                .with_fees(fees[instrument])
+                .with_level_cancel_ahead_exponent(cancel_ahead_exponent);
         let rules = spec.and_then(|s| s.kraken_futures.as_ref());
         if monte_engine::SourceExchange::from_instrument(instrument)
             == monte_engine::SourceExchange::KrakenFutures
@@ -334,9 +346,12 @@ pub(super) fn live_sim_runtime(
             )));
         }
         max_order_latency_ms = max_order_latency_ms
-            .max(submit_ms)
+            .max(match submit {
+                SubmitLatency::Shared(ms) => ms,
+                SubmitLatency::Explicit { alo_ms, non_alo_ms } => alo_ms.max(non_alo_ms),
+            })
             .max(cancel_ms)
-            .max(modify_ms)
+            .max(modify.unwrap_or_default())
             .max(fill_delta_ms as u64);
         simulator_configs.push((instrument.clone(), sim_cfg));
     }

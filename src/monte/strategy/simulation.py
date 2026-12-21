@@ -22,8 +22,9 @@ JsonObject = dict[str, Any]
 @dataclass(frozen=True)
 class SimulatorConfig:
     instrument: str
-    submit_latency_to_md_ms: int
-    cancel_latency_to_md_ms: int
+    # Preserve positional arguments and serialized names for legacy runs.
+    submit_latency_to_md_ms: int | None = None
+    cancel_latency_to_md_ms: int | None = None
     modify_latency_to_md_ms: int | None = None
     fill_delta_vs_md_ms: int = 0
     # On a level venue, the share of a level's cancel that was ahead of an
@@ -37,26 +38,55 @@ class SimulatorConfig:
     # docs/concepts/execution-and-simulator-semantics.md.
     clock: str = "receive"
     response_latency_ms: int = 0
-    # Lighter only: "premium" (default), "standard", or "plus". Adds Lighter's
-    # speed bumps (and defaults Lighter's fee tier unless fees_bps overrides it).
+    # Lighter only: "premium" (default), "standard", or "plus". Sets the fee tier and,
+    # for shared submit latency, the speed bumps.
     account_type: Literal["premium", "standard", "plus"] | None = None
 
     order_entry_mode: Literal["single_key", "split_maker_taker"] | None = None
 
+    # Use the shared base or both explicit totals, never a mix.
+    submit_latency_ms: int | None = field(default=None, kw_only=True)
+    # Explicit class delays already include speed bumps.
+    alo_submit_latency_ms: int | None = field(default=None, kw_only=True)
+    non_alo_submit_latency_ms: int | None = field(default=None, kw_only=True)
+    cancel_latency_ms: int | None = field(default=None, kw_only=True)
+    modify_latency_ms: int | None = field(default=None, kw_only=True)
+
     def __post_init__(self) -> None:
-        for name in ("submit_latency_to_md_ms", "cancel_latency_to_md_ms"):
-            if getattr(self, name) is None:
-                raise ValueError(f"{self.instrument}: {name} is required, use 0 for zero latency")
+        for action in ("submit", "cancel", "modify"):
+            if (
+                getattr(self, f"{action}_latency_ms") is not None
+                and getattr(self, f"{action}_latency_to_md_ms") is not None
+            ):
+                raise ValueError(f"{self.instrument}: duplicate {action} latency")
+        if self.cancel_latency_ms is None and self.cancel_latency_to_md_ms is None:
+            raise ValueError(
+                f"{self.instrument}: cancel_latency_ms (formerly cancel_latency_to_md_ms) is required"
+            )
+        shared = self.submit_latency_ms is not None or self.submit_latency_to_md_ms is not None
+        alo = self.alo_submit_latency_ms is not None
+        non_alo = self.non_alo_submit_latency_ms is not None
+        if (shared, alo, non_alo) not in ((True, False, False), (False, True, True)):
+            raise ValueError(
+                f"{self.instrument}: set either submit_latency_ms alone "
+                "(formerly submit_latency_to_md_ms) or both alo_submit_latency_ms and "
+                "non_alo_submit_latency_ms, without mixing the two forms"
+            )
 
     def to_dict(self) -> JsonObject:
         payload: JsonObject = {
             "instrument": self.instrument,
-            "submit_latency_to_md_ms": self.submit_latency_to_md_ms,
-            "cancel_latency_to_md_ms": self.cancel_latency_to_md_ms,
             "fill_delta_vs_md_ms": self.fill_delta_vs_md_ms,
         }
-        if self.modify_latency_to_md_ms is not None:
-            payload["modify_latency_to_md_ms"] = self.modify_latency_to_md_ms
+        for name in (
+            "submit_latency_to_md_ms", "cancel_latency_to_md_ms", "modify_latency_to_md_ms",
+            "submit_latency_ms", "alo_submit_latency_ms", "non_alo_submit_latency_ms",
+            "cancel_latency_ms",
+            "modify_latency_ms",
+        ):
+            value = getattr(self, name)
+            if value is not None:
+                payload[name] = value
         if self.level_cancel_ahead_exponent is not None:
             payload["level_cancel_ahead_exponent"] = self.level_cancel_ahead_exponent
         if self.clock != "receive":

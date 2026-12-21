@@ -53,7 +53,12 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 - **Fees:** computed from each trade's maker/taker rate (in millionths) × notional (`maker_fee_bps` / `taker_fee_bps` refused).
 - **Simulation tiers (`account_type`):**
 
-  | `account_type` | Maker / Taker bps | Extra latency offset |
+  With [ALO and non-ALO submit latencies](../../concepts/execution-and-simulator-semantics.md#latency-parameters),
+  include the offsets in each explicit total. Monte adds the taking offset
+  when deriving non-ALO latency from `submit_latency_ms`. It adds the cancel
+  offset when neither submit class has an explicit total.
+
+  | `account_type` | Maker / Taker bps | Speed bump |
   | --- | --- | --- |
   | `"premium"` *(default)* | `0.4` / `2.8` | +140 ms on taking orders |
   | `"plus"` | `1.5` / `1.5` | +300 ms on cancels and taking orders |

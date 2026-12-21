@@ -382,7 +382,7 @@ fn negative_fill_delta_requires_request_latencies_at_least_lookahead() {
             .validate()
             .unwrap_err()
             .to_string()
-            .contains("submit_latency_to_md_ms")
+            .contains("submit_latency_ms")
     );
     assert!(
         OrderBookExchangeSimulatorConfig::new(5, 4)
@@ -390,7 +390,7 @@ fn negative_fill_delta_requires_request_latencies_at_least_lookahead() {
             .validate()
             .unwrap_err()
             .to_string()
-            .contains("cancel_latency_to_md_ms")
+            .contains("cancel_latency_ms")
     );
     assert!(
         OrderBookExchangeSimulatorConfig::new(5, 5)
@@ -399,7 +399,7 @@ fn negative_fill_delta_requires_request_latencies_at_least_lookahead() {
             .validate()
             .unwrap_err()
             .to_string()
-            .contains("modify_latency_to_md_ms")
+            .contains("modify_latency_ms")
     );
     assert!(
         OrderBookExchangeSimulatorConfig::new(5, 5)
@@ -3578,6 +3578,105 @@ fn clmm_ioc_degrosses_fee_and_resting_limit_fills_without_queue_ahead() {
 }
 
 #[test]
+fn only_shared_latency_adds_lighter_speed_bumps() {
+    let premium = Some(LighterAccountType::Premium);
+    let base = OrderBookExchangeSimulatorConfig::new(12, 12);
+    assert_eq!(base.submit_latency_ns(true, premium), 12 * MS);
+    assert_eq!(base.submit_latency_ns(false, premium), 152 * MS);
+    assert_eq!(base.cancel_latency_ns(premium), 12 * MS);
+    assert_eq!(base.submit_latency_ns(false, None), 12 * MS);
+    let explicit = explicit_latencies(12, 312, 12);
+    for tier in [LighterAccountType::Standard, LighterAccountType::Plus] {
+        assert_eq!(base.cancel_latency_ns(Some(tier)), 312 * MS);
+        assert_eq!(explicit.cancel_latency_ns(Some(tier)), 12 * MS);
+        assert_eq!(explicit.submit_latency_ns(false, Some(tier)), 312 * MS);
+    }
+}
+
+fn explicit_latencies(alo_ms: u64, non_alo_ms: u64, cancel_ms: u64) -> OrderBookExchangeSimulatorConfig {
+    OrderBookExchangeSimulatorConfig::with_latencies(
+        SubmitLatency::Explicit { alo_ms, non_alo_ms }, cancel_ms, None,
+    )
+}
+
+#[test]
+fn request_totals_distinguish_alo_non_alo_and_cancel_on_both_clocks() {
+    let instrument = "QFEX.AAPLUSDP";
+    let config = explicit_latencies(5, 505, 3);
+    for config in [config, config.on_venue_time(0)] {
+        let mut sim = OrderBookExchangeSimulator::new(instrument, config);
+        sim.on_book_snapshot(&BookSnapshot::new(
+            0,
+            instrument,
+            vec![FeedBookLevel::aggregate(99.0, 1.0)],
+            vec![FeedBookLevel::aggregate(101.0, 1.0)],
+        ));
+        for (id, post_only) in [("regular", false), ("alo", true)] {
+            sim.submit(SubmitOrderRequest {
+                timestamp: MS,
+                post_only,
+                ..submit_request(id, instrument, Side::Buy)
+            })
+            .unwrap();
+        }
+        sim.advance_to(6 * MS);
+        assert!(matches!(sim.poll_order_events().as_slice(),
+            [OrderEvent::Accepted { internal_order_id, timestamp, .. }]
+                if *internal_order_id == InternalOrderId::from("alo") && *timestamp == 6 * MS));
+        let cancel = sim
+            .cancel_generic(7 * MS, GenericCancel::new("alo", None))
+            .unwrap();
+        assert_eq!(cancel.visible_timestamp, 10 * MS);
+        sim.advance_to(505 * MS);
+        assert_eq!(sim.poll_order_events(), vec![canceled("alo", 10 * MS)]);
+        sim.advance_to(506 * MS);
+        assert!(sim.live_order(&InternalOrderId::from("regular")).is_some());
+    }
+}
+
+#[test]
+fn a_faster_alo_modify_waits_for_its_non_alo_parent() {
+    let instrument = "HYPERLIQUID.MONUSDCP";
+    let config = explicit_latencies(1, 5, 2);
+    let mut sim = OrderBookExchangeSimulator::new(instrument, config);
+    sim.on_book_snapshot(&BookSnapshot::new(
+        0,
+        instrument,
+        vec![FeedBookLevel::aggregate(99.0, 1.0)],
+        vec![FeedBookLevel::aggregate(101.0, 1.0)],
+    ));
+    sim.submit_order(0, GenericOrder::new("one", Side::Buy, 99.0, 10.0))
+        .unwrap();
+    sim.advance_to(5 * MS);
+    sim.poll_order_events();
+    let mut first = replace_on(instrument, 10 * MS, "one", "two", 99.5);
+    first.submit.post_only = false;
+    sim.replace(first).unwrap();
+    sim.replace(replace_on(instrument, 11 * MS, "two", "three", 99.4))
+        .unwrap();
+    sim.advance_to(14 * MS);
+    assert!(sim.poll_order_events().is_empty());
+    sim.advance_to(15 * MS);
+    assert!(sim.live_order(&InternalOrderId::from("three")).is_some());
+}
+
+#[test]
+fn request_totals_validate_lookahead_and_modify_override() {
+    for (alo, non_alo, field) in [
+        (3, 4, "alo_submit_latency_ms"),
+        (4, 3, "non_alo_submit_latency_ms"),
+    ] {
+        let config = explicit_latencies(alo, non_alo, 4)
+            .with_modify_latency_to_md_ms(8)
+            .with_fill_delta_vs_md_ms(-4);
+        assert!(config.validate().unwrap_err().to_string().contains(field));
+        for post_only in [true, false] {
+            assert_eq!(config.modify_latency_ns(post_only, None), 8 * MS);
+        }
+    }
+}
+
+#[test]
 fn lighter_premium_defaults_apply_140ms_taker_speed_bump_and_fifo_blocking() {
     check_lighter_cancel_timing(false);
 }
@@ -3639,13 +3738,22 @@ fn lighter_split_keys_pending_taker_gtc_cancel_waits_for_placement() {
 }
 
 fn check_lighter_cancel_timing(split_maker_taker: bool) {
+    for config in [
+        OrderBookExchangeSimulatorConfig::new(50, 50),
+        explicit_latencies(50, 190, 50),
+    ] {
+        check_lighter_config_timing(split_maker_taker, config);
+    }
+}
+
+fn check_lighter_config_timing(split_maker_taker: bool, config: OrderBookExchangeSimulatorConfig) {
     const MS: u64 = 1_000_000;
     let instrument = InstrumentId::from("LIGHTER.BTCUSDCP");
     let mut simulator = OrderBookExchangeSimulator::new(
         instrument.clone(),
         OrderBookExchangeSimulatorConfig {
             split_maker_taker,
-            ..OrderBookExchangeSimulatorConfig::new(50, 50)
+            ..config
         },
     );
     simulator.on_book_snapshot(&BookSnapshot {

@@ -36,7 +36,7 @@ pub enum SimulatorTimeline {
 }
 
 /// A Lighter account tier, which sets Lighter's matching-engine speed bumps
-/// (added on top of the configured request latencies).
+/// (added automatically only for shared submit latency).
 ///
 /// - `Premium` (default): `0 ms` post-only and cancel; `+140 ms` non-post-only
 ///   or IOC.
@@ -64,14 +64,6 @@ impl LighterAccountType {
             Self::Standard | Self::Plus => 300,
         }
     }
-
-    pub(crate) const fn taker_speed_bump_ns(self) -> Timestamp {
-        self.taker_speed_bump_ms().saturating_mul(NS_PER_MS)
-    }
-
-    pub(crate) const fn cancel_speed_bump_ns(self) -> Timestamp {
-        self.cancel_speed_bump_ms().saturating_mul(NS_PER_MS)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -81,12 +73,35 @@ pub struct KrakenFuturesRules {
     pub maker_protection_millis: u64,
 }
 
+/// Request timing is either a shared base or a complete pair of totals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmitLatency {
+    Shared(u64),
+    Explicit { alo_ms: u64, non_alo_ms: u64 },
+}
+
+impl SubmitLatency {
+    pub fn from_fields(
+        shared: Option<u64>,
+        alo: Option<u64>,
+        non_alo: Option<u64>,
+    ) -> Result<Self, &'static str> {
+        match (shared, alo, non_alo) {
+            (Some(ms), None, None) => Ok(Self::Shared(ms)),
+            (None, Some(alo_ms), Some(non_alo_ms)) => Ok(Self::Explicit { alo_ms, non_alo_ms }),
+            _ => Err(
+                "set either submit_latency_ms alone or both alo_submit_latency_ms and non_alo_submit_latency_ms, without mixing the two forms",
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OrderBookExchangeSimulatorConfig {
     pub kraken_futures: Option<KrakenFuturesRules>,
-    pub submit_latency_to_md_ms: u64,
-    pub cancel_latency_to_md_ms: u64,
-    pub modify_latency_to_md_ms: u64,
+    pub submit_latency: SubmitLatency,
+    pub cancel_latency_ms: u64,
+    pub modify_latency_ms: Option<u64>,
     pub fill_delta_vs_md_ms: i64,
     /// On a level venue, the share of a level's canceled quantity that was
     /// ahead of an order of ours is `(ahead / level) ^ exponent`. 1 spreads
@@ -99,9 +114,8 @@ pub struct OrderBookExchangeSimulatorConfig {
     /// On venue time, from the venue stamping a response to the strategy
     /// receiving it. Must be 0 on receive time.
     pub response_latency_ms: u64,
-    /// Lighter only: the account tier whose speed bumps are added to request
-    /// latencies. `None` defaults to `Premium` on Lighter; setting `Some(_)`
-    /// on any other venue is rejected.
+    /// Lighter tier for fees and automatic speed bumps. Defaults to Premium.
+    /// Setting this on any other venue is rejected.
     pub lighter_account_type: Option<LighterAccountType>,
     /// Independent transaction ordering for Premium maker-only and unrestricted keys.
     pub split_maker_taker: bool,
@@ -168,11 +182,23 @@ impl fmt::Display for OrderBookExchangeSimulatorConfigError {
 impl Error for OrderBookExchangeSimulatorConfigError {}
 
 impl OrderBookExchangeSimulatorConfig {
-    pub fn new(submit_latency_to_md_ms: u64, cancel_latency_to_md_ms: u64) -> Self {
+    pub fn new(submit_latency_ms: u64, cancel_latency_ms: u64) -> Self {
+        Self::with_latencies(
+            SubmitLatency::Shared(submit_latency_ms),
+            cancel_latency_ms,
+            None,
+        )
+    }
+
+    pub fn with_latencies(
+        submit_latency: SubmitLatency,
+        cancel_latency_ms: u64,
+        modify_latency_ms: Option<u64>,
+    ) -> Self {
         Self {
-            submit_latency_to_md_ms,
-            cancel_latency_to_md_ms,
-            modify_latency_to_md_ms: cancel_latency_to_md_ms,
+            submit_latency,
+            cancel_latency_ms,
+            modify_latency_ms,
             fill_delta_vs_md_ms: 0,
             level_cancel_ahead_exponent: DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT,
             fees: FeeBps::ZERO,
@@ -208,7 +234,7 @@ impl OrderBookExchangeSimulatorConfig {
     }
 
     pub fn with_modify_latency_to_md_ms(mut self, modify_latency_to_md_ms: u64) -> Self {
-        self.modify_latency_to_md_ms = modify_latency_to_md_ms;
+        self.modify_latency_ms = Some(modify_latency_to_md_ms);
         self
     }
 
@@ -260,21 +286,19 @@ impl OrderBookExchangeSimulatorConfig {
         let Some(required_ms) = self.negative_fill_delta_ms() else {
             return Ok(());
         };
-        self.validate_latency(
-            "submit_latency_to_md_ms",
-            self.submit_latency_to_md_ms,
-            required_ms,
-        )?;
-        self.validate_latency(
-            "cancel_latency_to_md_ms",
-            self.cancel_latency_to_md_ms,
-            required_ms,
-        )?;
-        self.validate_latency(
-            "modify_latency_to_md_ms",
-            self.modify_latency_to_md_ms,
-            required_ms,
-        )?;
+        match self.submit_latency {
+            SubmitLatency::Shared(ms) => {
+                self.validate_latency("submit_latency_ms", ms, required_ms)?
+            }
+            SubmitLatency::Explicit { alo_ms, non_alo_ms } => {
+                self.validate_latency("alo_submit_latency_ms", alo_ms, required_ms)?;
+                self.validate_latency("non_alo_submit_latency_ms", non_alo_ms, required_ms)?;
+            }
+        }
+        self.validate_latency("cancel_latency_ms", self.cancel_latency_ms, required_ms)?;
+        if let Some(modify) = self.modify_latency_ms {
+            self.validate_latency("modify_latency_ms", modify, required_ms)?;
+        }
         Ok(())
     }
 
@@ -302,16 +326,60 @@ impl OrderBookExchangeSimulatorConfig {
             .saturating_mul(NS_PER_MS)
     }
 
-    pub(crate) fn submit_latency_ns(self) -> Timestamp {
-        self.submit_latency_to_md_ms.saturating_mul(NS_PER_MS)
+    pub(crate) fn submit_latency_ns(
+        self,
+        post_only: bool,
+        tier: Option<LighterAccountType>,
+    ) -> Timestamp {
+        let ms = match self.submit_latency {
+            SubmitLatency::Shared(ms) if post_only => ms,
+            SubmitLatency::Shared(ms) => {
+                ms.saturating_add(tier.map_or(0, LighterAccountType::taker_speed_bump_ms))
+            }
+            SubmitLatency::Explicit { alo_ms, non_alo_ms } => {
+                if post_only {
+                    alo_ms
+                } else {
+                    non_alo_ms
+                }
+            }
+        };
+        ms.saturating_mul(NS_PER_MS)
     }
 
-    pub(crate) fn cancel_latency_ns(self) -> Timestamp {
-        self.cancel_latency_to_md_ms.saturating_mul(NS_PER_MS)
+    pub(crate) fn cancel_latency_ns(self, tier: Option<LighterAccountType>) -> Timestamp {
+        let bump = tier
+            .filter(|_| matches!(self.submit_latency, SubmitLatency::Shared(_)))
+            .map_or(0, LighterAccountType::cancel_speed_bump_ms);
+        self.cancel_latency_ms
+            .saturating_add(bump)
+            .saturating_mul(NS_PER_MS)
     }
 
-    pub(crate) fn modify_latency_ns(self) -> Timestamp {
-        self.modify_latency_to_md_ms.saturating_mul(NS_PER_MS)
+    pub(crate) fn modify_latency_ns(
+        self,
+        post_only: bool,
+        tier: Option<LighterAccountType>,
+    ) -> Timestamp {
+        if matches!(self.submit_latency, SubmitLatency::Explicit { .. }) {
+            return match self.modify_latency_ms {
+                Some(ms) => ms.saturating_mul(NS_PER_MS),
+                None => self.submit_latency_ns(post_only, tier),
+            };
+        }
+        // Shared timing retains the original cancel-based modify model.
+        let bump = tier.map_or(0, |account| {
+            let cancel = account.cancel_speed_bump_ms();
+            if post_only {
+                cancel
+            } else {
+                cancel.max(account.taker_speed_bump_ms())
+            }
+        });
+        self.modify_latency_ms
+            .unwrap_or(self.cancel_latency_ms)
+            .saturating_add(bump)
+            .saturating_mul(NS_PER_MS)
     }
 
     pub(crate) fn fill_visible_timestamp(self, timestamp: Timestamp) -> Timestamp {

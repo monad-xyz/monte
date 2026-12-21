@@ -196,8 +196,9 @@ def run_experiment(out_dir: Path) -> None:
         end_ns=END_NS,
         simulator=SimulatorConfig(
             instrument=TRADED,
-            submit_latency_to_md_ms=400,
-            cancel_latency_to_md_ms=400,
+            alo_submit_latency_ms=400,
+            non_alo_submit_latency_ms=400,
+            cancel_latency_ms=400,
         ),
         instruments=[*REFS, TRADED],
         tick_sizes={TRADED: 0.000001},

@@ -371,6 +371,9 @@ telemetry, and accepting control commands, but not trading.
 
 ## Orders
 
+- **ALO** (Add Liquidity Only) means an order with `post_only: true`.
+  A **non-ALO** order can take liquidity, even if it eventually rests.
+  This includes IOC orders and GTC limits with `post_only: false`.
 - **Order intent**: what an actor asks for (`OrderIntent`).
 - **Action**: an order request the strategy sends, as recorded in post-trade
   output. **Response**: the venue's reply, as recorded in post-trade output.

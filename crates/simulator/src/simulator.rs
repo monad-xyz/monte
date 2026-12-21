@@ -164,8 +164,7 @@ pub struct OrderBookExchangeSimulator {
     /// Whether the venue is order-by-order, so updates remove the real orders
     /// they prove stale, as the strategy's feed does.
     removes_stale_orders: bool,
-    /// Lighter's account tier when simulating a Lighter instrument, which adds
-    /// matching-engine speed bumps and enforces per-key FIFO ordering.
+    /// Lighter enforces per-key FIFO with both legacy and explicit latencies.
     lighter_account_type: Option<LighterAccountType>,
     /// Last visibility per key. Single-key traffic uses only slot zero.
     last_fifo_visible_timestamp: [Timestamp; 2],
@@ -340,13 +339,9 @@ impl OrderBookExchangeSimulator {
     ) -> Result<SimulatedExchangeOrder, ExecutionError> {
         validate_positive_finite("price", order.price)?;
         validate_positive_finite("size", order.size)?;
-        let speed_bump_ns = match self.lighter_account_type {
-            Some(account_type) if !post_only => account_type.taker_speed_bump_ns(),
-            _ => 0,
-        };
         let visible_timestamp = self.schedule_visible_timestamp(
             timestamp,
-            self.config.submit_latency_ns().saturating_add(speed_bump_ns),
+            self.config.submit_latency_ns(post_only, self.lighter_account_type),
             post_only,
         );
         let exchange_order = SimulatedExchangeOrder {
@@ -383,13 +378,7 @@ impl OrderBookExchangeSimulator {
         timestamp: Timestamp,
         cancel: GenericCancel,
     ) -> Result<SimulatedCancelRequest, ExecutionError> {
-        let speed_bump_ns = self
-            .lighter_account_type
-            .map_or(0, LighterAccountType::cancel_speed_bump_ns);
-        let latency_ns = self
-            .config
-            .cancel_latency_ns()
-            .saturating_add(speed_bump_ns);
+        let latency_ns = self.config.cancel_latency_ns(self.lighter_account_type);
         let route = self.order_post_only(&cancel.local_order_id);
         let can_cancel = route.is_some();
         let visible_timestamp = if let Some(post_only) = route {
@@ -454,22 +443,7 @@ impl OrderBookExchangeSimulator {
         validate_positive_finite("size", replace.order.size)?;
         // A replace submits a new order, so it counts like any other submit.
         self.submitted_order_count += 1;
-        let speed_bump_ns = self.lighter_account_type.map_or(0, |account_type| {
-            if post_only {
-                account_type.cancel_speed_bump_ns()
-            } else {
-                account_type
-                    .cancel_speed_bump_ns()
-                    .max(account_type.taker_speed_bump_ns())
-            }
-        });
-        let latency_ns = self
-            .config
-            .modify_latency_ns()
-            .saturating_add(speed_bump_ns);
-        // On a venue that pipelines modifies, the parent can be the new order
-        // of a modify that has not reached the book yet: it is there by the
-        // time this one arrives, sent after it at the same latency.
+        let latency_ns = self.config.modify_latency_ns(post_only, self.lighter_account_type);
         if self.config.split_maker_taker
             && self
                 .order_post_only(&replace.parent.local_order_id)
@@ -479,16 +453,20 @@ impl OrderBookExchangeSimulator {
                 "changing Lighter key requires cancel and submit",
             ));
         }
-        let parent_pending = self.capabilities.pipelines_modifies()
-            && self.pending_replaces.iter().any(|pending| {
-                pending.replace.order.local_order_id == replace.parent.local_order_id
-            });
-        let can_replace = parent_pending
+        // A faster modify cannot overtake the modify that creates its parent.
+        let parent_visible = self
+            .pending_replaces
+            .iter()
+            .find(|pending| pending.replace.order.local_order_id == replace.parent.local_order_id)
+            .filter(|_| self.capabilities.pipelines_modifies())
+            .map(|pending| pending.visible_timestamp);
+        let can_replace = parent_visible.is_some()
             || self
                 .live_orders
                 .contains_key(&replace.parent.local_order_id);
         let visible_timestamp = if can_replace {
             self.schedule_visible_timestamp(timestamp, latency_ns, post_only)
+                .max(parent_visible.unwrap_or_default())
         } else {
             timestamp.saturating_add(latency_ns)
         };

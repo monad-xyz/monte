@@ -343,8 +343,9 @@ def run_quickstart(out_dir: Path) -> dict[str, object]:
         end_ns=TEST_END_NS,
         simulator=SimulatorConfig(
             instrument=TRADED_INSTRUMENT,
-            submit_latency_to_md_ms=400,
-            cancel_latency_to_md_ms=400,
+            alo_submit_latency_ms=400,
+            non_alo_submit_latency_ms=400,
+            cancel_latency_ms=400,
         ),
         instruments=[*REFERENCE_INSTRUMENTS.values(), TRADED_INSTRUMENT],
         tick_sizes={TRADED_INSTRUMENT: 0.000001},

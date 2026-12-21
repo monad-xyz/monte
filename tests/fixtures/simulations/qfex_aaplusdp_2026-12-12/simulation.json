@@ -13,8 +13,9 @@
   },
   "simulator": {
     "instrument": "QFEX.AAPLUSDP",
-    "submit_latency_to_md_ms": 50,
-    "cancel_latency_to_md_ms": 50,
+    "alo_submit_latency_ms": 50,
+    "non_alo_submit_latency_ms": 550,
+    "cancel_latency_ms": 50,
     "fill_delta_vs_md_ms": 0
   },
   "output": {

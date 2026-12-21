@@ -30,8 +30,8 @@ use monte_market_data::replay::{
 };
 use monte_signals::SignalRegistry;
 use monte_simulator::{
-    DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT, MultiInstrumentOrderBookExchangeSimulator,
-    OrderBookExchangeSimulatorConfig, SimulatorTimeline, venue_time_packets,
+    MultiInstrumentOrderBookExchangeSimulator, OrderBookExchangeSimulatorConfig, SimulatorTimeline,
+    venue_time_packets,
 };
 use monte_strategy::{
     RuntimeBuildOptions, StrategyEngine, StrategyRunner, cancel_identifier_for_instrument,
@@ -693,31 +693,13 @@ fn simulator_configs(
     spec: &SimulationSpec,
 ) -> impl Iterator<Item = (InstrumentId, OrderBookExchangeSimulatorConfig)> + '_ {
     spec.simulators.iter().map(|simulator| {
-        let config = OrderBookExchangeSimulatorConfig::new(
-            simulator.submit_latency_to_md_ms,
-            simulator.cancel_latency_to_md_ms,
-        )
-        .with_modify_latency_to_md_ms(
-            simulator
-                .modify_latency_to_md_ms
-                .unwrap_or(simulator.cancel_latency_to_md_ms),
-        )
-        .with_fill_delta_vs_md_ms(simulator.fill_delta_vs_md_ms)
-        .with_fees(spec.fees[&simulator.instrument])
-        .with_level_cancel_ahead_exponent(
-            simulator
-                .level_cancel_ahead_exponent
-                .unwrap_or(DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT),
-        );
-        // `new` refuses a response latency on receive time, with its reason.
         let config = OrderBookExchangeSimulatorConfig {
-            clock: simulator.clock.into(),
-            response_latency_ms: simulator.response_latency_ms,
+            fees: spec.fees[&simulator.instrument],
             split_maker_taker: simulator.order_entry_mode
                 == super::spec::OrderEntryMode::SplitMakerTaker,
             lighter_account_type: simulator.account_type.map(Into::into),
             kraken_futures: spec.kraken_futures.get(&simulator.instrument).copied(),
-            ..config
+            ..simulator.timing
         };
         (simulator.instrument.clone(), config)
     })

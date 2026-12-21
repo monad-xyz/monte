@@ -6,8 +6,7 @@ in for the venue, replaying recorded market data and answering with the same
 `OrderEvent`s.
 
 - **Replay timeline, not wall clock:** requests become visible after their
-  configured latency (`submit_latency_to_md_ms`, `cancel_latency_to_md_ms`,
-  `modify_latency_to_md_ms`), and fills are stamped from the market data that
+  configured [request latency](#latency-parameters), and fills are stamped from the market data that
   caused them (see [Venue Time](#venue-time) for venues that can match on
   venue time instead of receive time).
 - **Fills come only from recorded market data:** passive orders fill from
@@ -82,37 +81,54 @@ timestamps of historical market-data packets and scheduled `TimeClock` ticks.
 
 Each simulator config has one executable instrument and these timing fields:
 
+Choose exactly one form per instrument. Both require `cancel_latency_ms`.
+Use `submit_latency_ms` alone for shared timing, or set both
+`alo_submit_latency_ms` and `non_alo_submit_latency_ms` for explicit totals.
+Monte rejects mixed or incomplete submit settings.
+
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `submit_latency_to_md_ms` | required | Delay from a submit decision until the order is visible on the replay timeline. Explicit `0` is valid. |
-| `cancel_latency_to_md_ms` | required | Delay from a cancel decision until the cancel reaches the simulated exchange. Explicit `0` is valid. |
-| `modify_latency_to_md_ms` | `cancel_latency_to_md_ms` | Delay from a modify decision until it reaches the simulated exchange. |
+| `submit_latency_ms` | shared form only | Base delay for both submit classes. Monte adds the applicable Lighter speed bump. |
+| `alo_submit_latency_ms` | explicit form only | Total delay for ALO (Add Liquidity Only, `post_only: true`) submits. |
+| `non_alo_submit_latency_ms` | explicit form only | Total delay for IOC and non-ALO GTC submits, including any speed bump. |
+| `cancel_latency_ms` | required | Delay for a cancel. With shared timing only, Lighter adds its tier’s cancel speed bump. |
+| `modify_latency_ms` | submit class or cancel | Uses the replacement’s submit latency with explicit totals and the cancel latency with shared timing. |
 | `fill_delta_vs_md_ms` | `0` | Shift of the fill response timestamp relative to the market-data event that caused the fill. May be negative. |
 | `level_cancel_ahead_exponent` | `2` | On a level venue, the share of a level's cancel taken from ahead of a simulated order is `(ahead / level) ^ exponent`. See [fills](#submit-cancel-modify-and-fill-behavior). |
 | `clock` | `"receive"` | The clock the simulator matches on: `"receive"`, the recorder's receive time, or `"venue"`, the venue's own time. See [Venue Time](#venue-time). |
 | `response_latency_ms` | `0` | Venue time only: delay from the venue stamping a response (an ack, reject, cancel response, or fill) to the Strategy receiving it. |
-| `account_type` | `"premium"` (Lighter only) | Lighter account tier (`"premium"`, `"standard"`, or `"plus"`). Adds Lighter's speed bumps on top of the configured latencies, enforces per-key FIFO ordering, and sets Lighter's default fee tier unless `fees_bps` overrides it. Refused on other venues. |
+| `account_type` | `"premium"` (Lighter only) | Sets the default fee tier and automatic speed bumps. Explicit ALO and non-ALO timings already include speed bumps. |
 | `order_entry_mode` | `"single_key"` | Use `"split_maker_taker"` on Lighter Premium to simulate separate API keys. |
 
-Request latencies are nonnegative delays: a submit sent at `t` with
-`submit_latency_to_md_ms = 400` can be accepted, match, or rest from
-`t + 400ms`.
+Measure each delay from the Strategy sending the request. On receive time,
+measure to the market data showing its effect. On venue time, measure to
+the venue stamping it. Use integer milliseconds, including explicit zeroes.
 
-On Lighter, simulations assume a `"premium"` account by default. Configure
-`submit_latency_to_md_ms` and `cancel_latency_to_md_ms` as the base
-transport/sequencer latency without speed bumps (venue-imposed artificial
-delays on aggressive/non-post-only orders so makers can cancel stale resting
-orders; matching `"premium"`'s `0 ms` speed bump on post-only orders and
-cancels). The simulator adds the tier's speed bump as an offset on top of those
-configured latencies (`+140 ms` for non-post-only/IOC submits on `"premium"`;
-`+300 ms` for cancels and non-post-only/IOC submits on `"standard"` and
-`"plus"`; `+0 ms` for post-only submits on all tiers) and enforces FIFO
-ordering per key. In `split_maker_taker` mode post-only orders and their
-cancels can pass an earlier IOC. Cancels of non-post-only orders still
-queue behind them. This changes sequencing only, with no assumed extra
-latency discount for maker-only scheduling. Do not
-add the speed bump to `submit_latency_to_md_ms` or `cancel_latency_to_md_ms`
-yourself. Default fees also follow the tier (`0.4 bps maker / 2.8 bps taker`
+**Shared base.** Set `submit_latency_ms` and `cancel_latency_ms` to let Monte
+derive the submit delays. With both set to 12 ms, most venues use 12 ms for
+all three requests. Lighter Premium uses 12 ms for ALO, 152 ms for non-ALO
+and 12 ms for cancels. Standard and Plus use 12, 312 and 312 ms respectively.
+Modifies default to the cancel delay with the applicable Lighter speed bump.
+
+**Explicit totals.** Set both submit classes and `cancel_latency_ms` to specify
+all three totals, including any speed bumps. Modifies follow the
+replacement's submit class unless you set
+`modify_latency_ms`. A pipelined modify waits for its parent.
+
+For example, with 50 ms of transport latency and a 500 ms speed bump on
+QFEX non-ALO orders, use `alo_submit_latency_ms: 50`,
+`non_alo_submit_latency_ms: 550` and `cancel_latency_ms: 50`. The simulator
+does not add another delay. A non-ALO GTC pays the same delay as an IOC
+even when it rests.
+
+**Compatibility.** `submit_latency_to_md_ms`, `cancel_latency_to_md_ms` and
+`modify_latency_to_md_ms` are aliases for `submit_latency_ms`,
+`cancel_latency_ms` and `modify_latency_ms`. Use one spelling per field.
+
+Lighter enforces FIFO ordering per key with either configuration. In
+`split_maker_taker` mode ALO orders and their cancels can pass an earlier
+IOC. Cancels of non-ALO orders still queue behind them.
+Default fees also follow the tier (`0.4 bps maker / 2.8 bps taker`
 for `"premium"`, `0 / 0 bps` for `"standard"`, `1.5 / 1.5 bps` for `"plus"`)
 unless `fees_bps` overrides them.
 
@@ -156,7 +172,7 @@ the simulator matches as the venue did:
   packet at its receive time, so the simulator usually runs ahead of the
   Strategy's books.
 - **Request latencies run to the venue stamping the request.** A submit sent
-  at `t` reaches the venue at `t + submit_latency_to_md_ms`, between the
+  at `t` reaches the venue at `t` plus its ALO or non-ALO delay, between the
   updates the venue stamped either side of it. The same goes for cancels and
   modifies. Our clock is taken to agree with the venue's, so any steady
   offset between them is part of the latency.
@@ -289,7 +305,7 @@ burst. A fill or reject in that window is not simulated.
 Submits ([GTC](../trading-primer.md#7-quant-jargon-cheat-sheet) — Good-Til-Canceled
 resting limit — and IOC):
 
-- Scheduled at `request.timestamp + submit_latency_to_md_ms`.
+- Scheduled at `request.timestamp` plus the applicable submit latency.
 - Duplicate local order IDs are rejected.
 - Post-only orders (maker-only limits) that would cross (immediately match
   against) real resting liquidity are rejected. These rejects feed the same
@@ -304,7 +320,7 @@ resting limit — and IOC):
 Cancels:
 
 - For an order that is resting or pending submission, scheduled at
-  `request.timestamp + cancel_latency_to_md_ms`.
+  `request.timestamp + cancel_latency_ms`.
 - Arriving before a pending submit is visible: the submit is removed and
   `CancelAccepted` is emitted.
   The simulator takes such a cancel on any instrument. Strategy simulation
