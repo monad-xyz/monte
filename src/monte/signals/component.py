@@ -963,6 +963,42 @@ class TreeEnsemble(Signal):
         return set.union(*[signal.required_instruments for signal in self.signals])
 
 
+@dataclass(frozen=True)
+class TimeLag(Signal):
+    """Event-time lagged value of another numeric signal."""
+
+    def __init__(
+        self,
+        input: Signal | Mapping[str, Any],
+        lag_seconds: int | float,
+    ) -> None:
+        if (
+            not isinstance(lag_seconds, int | float)
+            or isinstance(lag_seconds, bool)
+            or lag_seconds <= 0
+        ):
+            raise ValueError("lag_seconds must be positive")
+        super().__init__(
+            name="TimeLag",
+            params={"input": input, "lag_seconds": float(lag_seconds)},
+        )
+
+    @property
+    def input(self) -> Signal:
+        return self.params["input"]
+
+    @property
+    def lag_seconds(self) -> float:
+        return float(self.params["lag_seconds"])
+
+    def _readable_str(self) -> str:
+        return f"TimeLag({_readable_ref(self.input)}, {self.lag_seconds}s)"
+
+    @property
+    def required_instruments(self) -> set[str]:
+        return set(self.input.required_instruments)
+
+
 __all__ = [
     "Accumulator",
     "BollingerBand",
@@ -976,6 +1012,7 @@ __all__ = [
     "Now",
     "PreviousPacket",
     "TimeClock",
+    "TimeLag",
     "TreeEnsemble",
     "VolumeClockedEMA",
     "WeightedEMA",
