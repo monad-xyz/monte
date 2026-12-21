@@ -112,7 +112,13 @@ jobs:
             dist/monte-*.tar.gz.sha256 \
             dist/SHA256SUMS \
             --clobber
-          gh release edit "${TAG}" --draft=false
+          notes="${RUNNER_TEMP}/release-notes.md"
+          gh release view "${TAG}" --json body --jq .body > "${notes}"
+          glibc_note="Linux binaries need glibc 2.39 or newer (Ubuntu 24.04, Debian 13 or newer)."
+          if ! grep -qF "${glibc_note}" "${notes}"; then
+            printf '\n%s\n' "${glibc_note}" >> "${notes}"
+          fi
+          gh release edit "${TAG}" --notes-file "${notes}" --draft=false
           immutable=$(gh api "repos/${GH_REPO}/releases/tags/${TAG}" --jq '.immutable')
           if [ "${immutable}" != "true" ]; then
             echo "ERROR: release ${TAG} is not immutable (enable Immutable Releases)" >&2
