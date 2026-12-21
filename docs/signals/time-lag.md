@@ -33,10 +33,25 @@ At 1.2 s the target falls between quotes. The midpoint was still 100 at
 0.2 s, so the result stays at 100. At 1.3 s the target lands exactly on the
 second quote, so the result becomes 102.
 
-**TimeLag schedules no timer of its own.** If the graph receives no events
-between 1.0 s and 1.8 s, the output jumps directly from 100 to 105. Use a
-[`TimeClock`](time-clock.md) for regular graph ticks or a `ClockSampler` for
-regular rows in signal sampling.
+## Why TimeLag uses existing events
+
+**TimeLag schedules no timer of its own.** It looks up the correct historical
+value whenever an event advances the graph's time. This avoids scheduling
+an extra wakeup for every input change at every lag horizon.
+
+The trade-off is that downstream Signals can miss intermediate values.
+In the example above, remove the clock ticks between 1.0 s and 1.8 s.
+The output jumps from 100 to 105 at 1.8 s. A packet for another subscribed
+instrument at 1.4 s would instead let the graph observe 102 at that point.
+Changing which feeds the graph receives can therefore change when a
+strategy reacts.
+
+For example, a price jump can roll out of a one-second return window while
+the market is quiet. A strategy waiting for the return to fall below a
+threshold can only react when graph time next advances. If timing matters,
+include a [`TimeClock`](time-clock.md) in the graph. A 10 ms clock gives
+the graph a chance to update every 10 ms, even without market data.
+For regular observations in signal sampling, use a `ClockSampler`.
 
 ## Python usage
 
