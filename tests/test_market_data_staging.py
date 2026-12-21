@@ -226,3 +226,41 @@ class DatasetStagingTests(unittest.TestCase):
         self.assertEqual(self.backfills, [(self.a, self.b)])
         self.assertEqual(Path(upload[3]).read_bytes(), original)
         self.assertFalse(saved.exists())
+
+    def test_failed_checksum_never_enters_fallback_inventory(self):
+        for batch in (False, True):
+            with self.subTest(batch=batch):
+                root = Path(self.remote) / self.trds.data_prefix
+                if batch:
+                    self.segment(root, self.name, "fallback", self.a - quality.SECOND, self.a)
+                file = self.segment(root, self.name, "fallback", self.a, self.b)
+                self.index(self.trds)
+                valid = file.read_bytes()
+                file.write_bytes(valid + b"corrupt")
+                for _ in range(2):
+                    with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                        self.stage()
+                    self.assertFalse(list(Path(self.spec["fallback"]).rglob("*.avro")))
+                    self.assertFalse((self.out / "approved.json").exists())
+                    self.assertFalse(self.backfills)
+                file.write_bytes(valid)
+                self.assertTrue(self.stage()["approved"])
+                shutil.rmtree(self.out)
+                shutil.rmtree(self.spec["fallback"])
+
+    def test_preexisting_bad_fallback_is_rechecked_before_selection(self):
+        root = Path(self.remote) / self.trds.data_prefix
+        file = self.segment(root, self.name, "fallback", self.a, self.b)
+        self.index(self.trds)
+        valid = file.read_bytes()
+        local = Path(self.spec["fallback"]) / file.relative_to(root)
+        local.parent.mkdir(parents=True)
+        local.write_bytes(b"failed download")
+        file.write_bytes(local.read_bytes())
+        with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+            self.stage()
+        self.assertFalse((self.out / "approved.json").exists())
+        self.assertNotIn((self.name, True), self.scans)
+        file.write_bytes(valid)
+        self.assertTrue(self.stage()["approved"])
+        self.assertEqual(local.read_bytes(), valid)

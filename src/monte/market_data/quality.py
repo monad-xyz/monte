@@ -18,7 +18,7 @@ from .fallback import get_tardis_shift_ns, uncovered_intervals
 from .segment_paths import parse_avro_window
 
 SECOND = 10**9
-VERSION = 4
+VERSION = 5
 SEED_LOOKBACK_NS = 901 * SECOND
 DEFAULTS = dict(gap_ns=60 * SECOND, flat_ns=300 * SECOND, peer_moves=10, trades=3)
 
@@ -170,7 +170,10 @@ def _scan(spec, name, view, binary):
     )
     r = subprocess.run([binary], input=json.dumps(request), capture_output=True, text=True)
     r.check_returncode()
-    return json.loads(r.stdout)
+    result = json.loads(r.stdout)
+    if result.pop("version", None) != VERSION:
+        raise ValueError(f"incompatible scanner {binary}, rebuild market_data_quality for detector version {VERSION}")
+    return result
 
 
 def _classify(spec, results):
@@ -282,7 +285,7 @@ def _observe(spec, name, source, files, output, binary, hashes):
     return data
 
 
-def _select(spec, files, output, binary, hashes):
+def _select(spec, files, output, binary, hashes, fetched=None):
     """Replay each candidate at most once. Restoring a peer can reveal another freeze."""
     sources = dict.fromkeys(spec["feeds"], "primary")
     observations = {}
@@ -315,7 +318,9 @@ def _select(spec, files, output, binary, hashes):
             if not failures:
                 continue
             gaps = _coverage(spec, files, name, "fallback")
-            if gaps:
+            # Archive staging checks the catalog even for a full local
+            # alternate. Offline callers rely on their own local inputs.
+            if gaps or (fetched is not None and name not in fetched):
                 requests[name] = dict(
                     instrument=name,
                     colo="trds",
@@ -357,6 +362,10 @@ def _write(path, data):
 
 def stage(spec: dict, output: Path | str, *, binary="market_data_quality") -> dict:
     """Validate one immutable dataset. Use a dedicated output directory per writer."""
+    return _stage(spec, output, binary=binary, fetched=None)
+
+
+def _stage(spec, output, *, binary, fetched):
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     approval = output / "approved.json"
@@ -369,7 +378,7 @@ def stage(spec: dict, output: Path | str, *, binary="market_data_quality") -> di
     files = _inventory(spec)
     hashes = {}
     key_before = _key(spec, {})
-    sources, initial, final, requests = _select(spec, files, output, binary, hashes)
+    sources, initial, final, requests = _select(spec, files, output, binary, hashes, fetched)
     if files != _inventory(spec) or key_before != _key(spec, {}):
         raise ValueError("archive changed during validation")
     failures = _failures(final)

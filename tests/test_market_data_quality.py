@@ -115,6 +115,20 @@ class QualityTests(unittest.TestCase):
         self.assertFalse(self.stage()["approved"])
         self.assertFalse((self.out / "approved.json").exists())
 
+    def test_incompatible_scanner_cannot_populate_cache(self):
+        self.write(quantities=True)
+        for version in ({}, {"version": q.VERSION - 1}):
+            payload = dict(issues=[], moves=[], spans=[], changes=59, **version)
+            result = subprocess.CompletedProcess([BIN], 0, json.dumps(payload), "")
+            with (
+                patch.object(subprocess, "run", return_value=result),
+                self.assertRaisesRegex(ValueError, "incompatible scanner"),
+            ):
+                self.stage()
+            self.assertFalse((self.out / "approved.json").exists())
+            self.assertFalse(list((self.out / "observations").glob("*.json")))
+        self.assertTrue(self.stage()["approved"])
+
     def test_sampling_identical_with_macro_across_rotation(self):
         from tests import test_external_scalar_signal_sampling as sampling
 
@@ -229,10 +243,10 @@ class QualityTests(unittest.TestCase):
         schema = Path("crates/market_data/schemas/tardis_market_event.avsc").read_bytes()
         n = avro._zigzag
 
-        def row(i, *, lag=0, trade=False, invalid=False):
+        def row(i, *, lag=0, trade=False, invalid=False, depth=False):
             t = a + i * S
             header = (
-                n(3 if trade else 1)
+                n(3 if trade else 2 if depth else 1)
                 + n(i + 1)
                 + n(t - lag)
                 + n(t)
@@ -241,6 +255,8 @@ class QualityTests(unittest.TestCase):
             )
             if trade:
                 return header + n(2) + n(0) + n(1) + struct.pack("<dd", 101, 0.01)
+            if depth:
+                return header + n(1) + n(1) + n(1) + struct.pack("<dd", 98, 10 + i) + n(0)
             bids = n(1) + struct.pack("<dd", 99, 2 + i) + n(0)
             asks = n(0) if invalid else n(1) + struct.pack("<dd", 101, 1) + n(0)
             return header + n(0) + bids + asks
@@ -259,6 +275,16 @@ class QualityTests(unittest.TestCase):
         trades = check([row(i, trade=i > 0) for i in ticks], "unchanged_bbo")
         self.assertEqual(trades["changes"], 0)
         self.assertEqual(trades["issues"][0]["trades"], 59)
+        interleaved = [row(0)] + [row(i, trade=True) if i % 20 else row(i, depth=True) for i in ticks if i]
+        deep = check(interleaved, "unchanged_bbo")
+        self.assertEqual(deep["changes"], 0)
+        self.assertEqual(deep["issues"][0]["trades"], 30)
+        stale = [r for i in ticks for r in (row(i, lag=3600 * S), row(i, depth=True))]
+        check(stale, "stale_book_packet")
+        # An unrelated update in a later packet also cannot refresh the seed.
+        check(
+            [row(0, lag=3600 * S), row(5, depth=True), *[row(i) for i in ticks if i]], "stale_book_packet", a + 10 * S
+        )
         check([row(i, lag=-3600 * S) for i in ticks], "stale_book_packet")
         check([row(i, lag=lag) for i in ticks for lag in (S, 3600 * S)], "stale_book_packet")
         recovery = [row(i) for i in ticks if i > 0]

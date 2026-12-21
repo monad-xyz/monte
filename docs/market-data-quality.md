@@ -84,8 +84,9 @@ partitions under one root. Tardis partitions use Monte's direct
 The verified environment explicitly clears `MARKET_DATA_FALLBACK_ROOT`.
 Keep that setting for both consumers. Their replay provenance labels the
 single input root as primary even for a Tardis feed, so use the quality
-report for the original archive identity. Version 3 requires restaging older
-approvals.
+report for the original archive identity. Version 5 requires restaging older
+approvals. Rebuild the Rust scanner when updating Python. An absent or
+mismatched detector version stops staging before observations are cached.
 
 ## Stage from object storage
 
@@ -135,11 +136,16 @@ PYTHONPATH=src python3 -m monte.market_data.staging dataset.json stage \
   --backfill-upload
 ```
 
-1. Fetch primary partitions using Monte's archive prefetcher, then audit.
+1. Fetch primary partitions with Monte's archive planner, then audit.
+   Each download batch stays in a temporary directory until sync verifies
+   the checksums supplied by its manifest. A failed batch never becomes
+   visible to replay.
 2. For failed feeds only, fetch the full requested interval from `trds` and
-   check what remains uncovered. Both fetches include 901 seconds before
-   initialization for replay seeds. Only gaps inside the requested window
-   trigger backfill. Healthy feeds require no Tardis downloads.
+   check what remains uncovered. On a cold run, check existing local
+   replacements against available manifests before selecting them. Both
+   fetches include 901 seconds before initialization for replay seeds.
+   Only gaps inside the requested window trigger backfill. Healthy feeds
+   require no Tardis downloads.
 3. By default the remote is read-only. With `backfill_upload=True` or
    `--backfill-upload`, run the existing [Tardis backfill](venues/market-data/tardis.md#populate-trds)
    for missing ranges only. This requires Tardis access and archive write
@@ -218,8 +224,11 @@ observation or policy semantics.
 - Default `gap_ns` is 60 seconds. Longer silences including edges, no packets,
   time reversal, replay errors and invalid packet-final books fail. The
   last timestamped book update in packet order must be within this limit
-  of receipt in either direction. For a seed carried into the interval,
-  check its validity and clock against initialization until recovery.
+  of receipt in either direction. A stale snapshot or quote change remains
+  flagged on each side until a new snapshot or a book update changing that
+  side replaces it. A deeper update alone cannot clear it. For a seed
+  carried into the interval, check its validity and clock against
+  initialization until recovery.
   The book must be seeded, two-sided, positive, finite and uncrossed.
   Scalar-only mode checks arrival of finite scalar values on the feed,
   without key-level checks.
@@ -228,8 +237,9 @@ observation or policy semantics.
   do not reset a run unless the top changes. This allows quiet periods and
   coarse ticks while catching multi-minute outages. A changing size at a flat
   midpoint counts as progress. Deeper levels alone do not. Trade-only
-  packets can invalidate the book, but inferred depletion from those trades
-  does not reset the freeze timer or count as peer movement.
+  packets can invalidate the book. Track changes from snapshots and book
+  updates separately for each side so that inferred trade depletion cannot
+  count as progress on the next unrelated update.
 - An unchanged run fails with at least `trades` (3) prints, or two of three
   indications of activity or staleness. These are at least `peer_moves` (10)
   price changes at least a second apart on one peer, at most one distinct

@@ -54,13 +54,15 @@ fn main() -> Result<()> {
     let q: Request = serde_json::from_reader(std::io::stdin())?;
     // Only a completed scanner can report a replay failure. Process
     // failures (including panics and signals) must abort staging.
-    let result = scan(&q).unwrap_or_else(|err| {
+    let mut result = scan(&q).unwrap_or_else(|err| {
         json!({
             "issues":[{"kind":"reader_error","start_ns":q.start_ns,"end_ns":q.end_ns,
                        "error":format!("{err:#}")}],
             "moves":[],"changes":0,"spans":[]
         })
     });
+    // Keep in sync with monte.market_data.quality.VERSION.
+    result["version"] = json!(5);
     println!("{result}");
     Ok(())
 }
@@ -82,6 +84,10 @@ fn scan(q: &Request) -> Result<Value> {
     let mut changes = 0u64;
     let mut delayed = None;
     let mut saw_book = false;
+    let mut actual = [None; 2];
+    let mut quoted = [None; 2];
+    let mut stale_quote = [None; 2];
+    let mut cycles = Vec::new();
     let mut run = Run {
         start: last,
         ..Run::default()
@@ -134,14 +140,36 @@ fn scan(q: &Request) -> Result<Value> {
             .rev()
             .filter(|u| u.updates_book())
             .find_map(|u| u.header.venue_timestamp_ns.or(u.header.source_sequence));
-        // Check the final timestamped book update in application order.
-        // Seed history collapses to the state carried into the window.
-        if let Some(venue) = updates
-            .iter()
-            .rev()
-            .filter(|u| u.updates_book())
-            .find_map(|u| u.header.venue_timestamp_ns)
-        {
+        // Apply updates in the same order as on_packet. Track quote evidence
+        // separately on each side: trades can deplete the engine's book, and
+        // an unrelated delta must not get credit for that inferred change.
+        let mut last_stamp = None;
+        for update in packet.into_updates() {
+            let book = update.updates_book();
+            let snapshot = update.as_book_snapshot().is_some();
+            let stamp = update.header.venue_timestamp_ns;
+            engine.on_update_into(update, &mut cycles);
+            cycles.clear();
+            let feed = engine.feeds.get(&id).unwrap();
+            let next = [feed.best_bid(), feed.best_ask()]
+                .map(|level| level.map(|x| [x.price, x.quantity]));
+            if book {
+                last_stamp = stamp.or(last_stamp);
+                for side in 0..2 {
+                    if snapshot || next[side] != actual[side] {
+                        quoted[side] = next[side];
+                        stale_quote[side] = stamp.filter(|v| t.abs_diff(*v) > q.gap_ns);
+                    }
+                }
+            }
+            actual = next;
+        }
+        engine.on_before_end_of_packet();
+        engine.on_after_packet();
+
+        // A fresh deep delta cannot repair a stale snapshot still supplying
+        // either quote. Seed history collapses to the state at initialization.
+        if let Some(venue) = stale_quote[0].or(stale_quote[1]).or(last_stamp) {
             if t.abs_diff(venue) > q.gap_ns {
                 if seed {
                     delayed = Some((t, venue));
@@ -154,20 +182,17 @@ fn scan(q: &Request) -> Result<Value> {
                 issues.push(json!({"kind":"stale_book_packet","start_ns":start,"end_ns":t,"venue_ns":stamp}));
             }
         }
-        engine.on_packet(packet);
-        engine.on_before_end_of_packet();
-        engine.on_after_packet();
-        let feed = engine.feeds.get(&id).unwrap();
-        let top = feed
-            .best_bid()
-            .zip(feed.best_ask())
-            .map(|(b, a)| [b.price, b.quantity, a.price, a.quantity])
-            .filter(|x| {
-                feed.is_valid() && x[0] < x[2] && x.iter().all(|v| v.is_finite() && *v > 0.)
-            });
-        // The engine can infer size depletion from trades. A trade-only
-        // packet can invalidate the book, but cannot prove a quote refresh.
-        if top != run.top && (books > 0 || top.is_none()) {
+        let top = match (actual, quoted) {
+            ([Some(b), Some(a)], [Some(bid), Some(ask)])
+                if engine.feeds.get(&id).unwrap().is_valid()
+                    && b[0] < a[0]
+                    && b.iter().chain(&a).all(|v| v.is_finite() && *v > 0.) =>
+            {
+                Some([bid[0], bid[1], ask[0], ask[1]])
+            }
+            _ => None,
+        };
+        if top != run.top {
             if !seed && let (Some(a), Some(b)) = (run.top, top) {
                 changes += 1;
                 if (a[0] != b[0] || a[2] != b[2])

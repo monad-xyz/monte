@@ -13,31 +13,59 @@ import subprocess
 import tempfile
 
 from monte._subprocess import run_checked
-from monte.signal_sampling.cloud_prefetch import prefetch_market_data
+from monte.signal_sampling.cloud_prefetch import (
+    _filter_plan_to_window,
+    _is_missing_remote_manifest_error,
+    partitions_for_range,
+)
 
 from . import quality
 from .backfill import BackfillRequest, build_backfill_plan, execute_backfill_plan, promote_closed_segments
 from .catalog import TARDIS_EXCHANGE_VENUES, build_catalog
 from .segment_paths import parse_avro_window
-from .sync import ObjectStore, build_upload_plan, execute_upload_plan
+from .sync import ObjectStore, build_fetch_partition_plan, build_upload_plan, execute_fetch_plan, execute_upload_plan
 
 
 def _fetch(spec, names, source, remote, catalog, rclone_bin):
     colo = spec["colo"] if source == "primary" else "trds"
     # Tardis also seeds from snapshots in the preceding segment.
     start = max(0, spec["start_ns"] - quality.SEED_LOOKBACK_NS)
-    prefetch_market_data(
-        instruments=names,
-        start=start,
-        end=spec["end_ns"],
-        segment_window_start=start,
-        segment_window_end=spec["end_ns"],
-        market_data_root=spec[source],
-        catalog_root=catalog,
-        store=ObjectStore.for_colo(remote, colo),
-        ignore_missing_manifest=True,
-        rclone_bin=rclone_bin,
-    )
+    end = spec["end_ns"]
+    root = Path(spec[source]).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    store = ObjectStore.for_colo(remote, colo)
+    for partition in partitions_for_range(names, start=start, end=end):
+        options = dict(market_data_root=root, catalog_root=catalog, store=store, partition=partition)
+        plan = build_fetch_partition_plan(**options)
+        if plan.needs_remote_manifest:
+            try:
+                execute_fetch_plan(plan, rclone_bin=rclone_bin)
+            except subprocess.CalledProcessError as exc:
+                if _is_missing_remote_manifest_error(exc):
+                    continue
+                raise
+            plan = build_fetch_partition_plan(**options)
+        plan = _filter_plan_to_window(plan, start_ns=start, end_ns=end)
+        if not plan.actions:
+            continue
+        # Plan against existing files so retries reuse verified days. Sync
+        # checks hashes after rclone writes, so keep the entire batch outside
+        # replay discovery until all checks succeed.
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            staged = replace(
+                plan,
+                actions=tuple(
+                    replace(action, local_path=str(Path(tmp) / Path(action.local_path).relative_to(root)))
+                    for action in plan.actions
+                ),
+            )
+            execute_fetch_plan(staged, rclone_bin=rclone_bin)
+            for action, target in zip(staged.actions, plan.actions, strict=True):
+                path = Path(action.local_path)
+                if action.kind == "download_sidecar" and not path.exists():
+                    continue
+                Path(target.local_path).parent.mkdir(parents=True, exist_ok=True)
+                path.replace(target.local_path)
 
 
 def _mapping(spec, name):
@@ -222,8 +250,8 @@ def stage_dataset(
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         work = Path(tmp)
         _fetch(spec, list(spec["feeds"]), "primary", remote, work / "primary", rclone_bin)
-        report = quality.stage(spec, output, binary=binary)
         fetched = set()
+        report = quality._stage(spec, output, binary=binary, fetched=fetched)
         filled = set()
         while report["status"] == "needs_fallback":
             requests = {r["instrument"]: r for r in report["requests"]}
@@ -240,7 +268,7 @@ def stage_dataset(
                     filled.add(name)
             else:
                 break
-            report = quality.stage(spec, output, binary=binary)
+            report = quality._stage(spec, output, binary=binary, fetched=fetched)
         return report
 
 
