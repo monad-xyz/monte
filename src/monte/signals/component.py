@@ -886,7 +886,7 @@ class TreeEnsemble(Signal):
 
     def __init__(
         self,
-        signals: Sequence[Signal | Mapping[str, Any]],
+        signals: Sequence[Signal],
         trees: Sequence[Mapping[str, Any]],
         base_margin: int | float = 0.0,
         link: str = "identity",
@@ -905,7 +905,12 @@ class TreeEnsemble(Signal):
         if not isinstance(allow_missing, bool):
             raise ValueError("allow_missing must be a bool")
 
+        if isinstance(signals, Mapping):
+            raise TypeError("signals must be a sequence of Signals")
         signal_list = list(signals)
+        for idx, signal in enumerate(signal_list):
+            if not isinstance(signal, Signal):
+                raise TypeError(f"signals[{idx}] must be a Signal, got {type(signal).__name__}")
         normalized_trees = [
             _normalize_tree(tree, len(signal_list), idx) for idx, tree in enumerate(trees)
         ]
