@@ -26,6 +26,7 @@ Related docs:
   - [Pull and rebuild](#pull-and-rebuild)
   - [Build on another host](#build-on-another-host)
   - [Running commit](#running-commit)
+- [Releases](#releases)
 - [Reference](#reference)
   - [Services config](#services-config)
   - [Recorded instruments](#recorded-instruments)
@@ -381,6 +382,33 @@ same line. `monte_bot` posts this line to the strategy log shown in LiveViewer.
 ```sh
 journalctl -u monte-recorder-kuru2 -o cat --no-pager | grep git_commit= | tail -1
 ```
+
+## Releases
+
+Releases are GitHub Releases of `monte`, versioned from the Conventional Commit
+titles merged to `main`.
+
+- Every push to `main` updates the Release PR, which bumps the version in
+  `pyproject.toml`, `Cargo.toml`, and `Cargo.lock`. Merging it creates the
+  `v<version>` tag and a draft release.
+- Version: before 1.0, a breaking change (`!` or `BREAKING CHANGE`) or a `feat`
+  bumps the minor version; any other type bumps the patch.
+- Release notes list `feat`, `fix`, `perf`, and `revert` changes. They are on
+  the GitHub Release only; [the changelog](../changelog.md) stays curated by
+  hand.
+- The release commit is built without caches for `x86_64-unknown-linux-gnu`
+  (on Ubuntu 24.04, so glibc 2.39 or newer) and `aarch64-apple-darwin`, with
+  `build-release.sh --stage`.
+- Publishing waits for a reviewer's approval of the `release` environment; the
+  person who triggered it cannot approve. Build archives are kept 7 days, so
+  approve within that.
+- A published release is immutable. Its assets are
+  `monte-<tag>-<target>.tar.gz`, each with a `.sha256`, a combined
+  `SHA256SUMS`, and build provenance attestations. Verify an archive with
+  `gh attestation verify <archive> -R monad-xyz/monte`.
+- The same build runs on PRs that change the release workflows, the release
+  config, `build-release.sh`, or `rust-toolchain.toml`; weekly on `main`; and
+  by hand from the Release Build workflow.
 
 ## Reference
 
