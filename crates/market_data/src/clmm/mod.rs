@@ -7,6 +7,7 @@
 //! [`PoolChange`]s, archiving them, reading its own state from the chain, and
 //! naming its own pools.
 pub(crate) mod abi;
+pub(crate) mod address_pool;
 pub(crate) mod book;
 pub(crate) mod math;
 pub(crate) mod pool;

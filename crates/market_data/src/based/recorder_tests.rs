@@ -1,6 +1,6 @@
 use super::config::{BookStream, Config, MarketConfig};
 use crate::binance::depth_snapshot::DepthSnapshot;
-use super::diff_book::SnapshotResult;
+use crate::binance::depth_snapshot::SnapshotResult;
 use super::*;
 use crate::level_events::Level;
 use crate::replay::based::{

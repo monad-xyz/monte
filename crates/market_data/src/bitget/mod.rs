@@ -30,6 +30,7 @@ use crate::live_publish::{
 use crate::local_book::PrevSequenceCheck;
 use crate::merged_book::{DepthSpec, MergedBook, MergedUpdate};
 use crate::recorded_instruments::RECORDED_INSTRUMENTS_ENV;
+use crate::recorder_output;
 use crate::recorder_common::{
     IMAGE_TICK, next_image_ns, now_timestamp_ns, optional_long_value, periodic_images_enabled,
 };
@@ -597,25 +598,19 @@ impl CategoryApp {
     }
 
     fn close_expired_writers(&mut self, now_ns: i64) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close_expired(now_ns)?;
-        }
-        Ok(())
+        recorder_output::close_expired(self.markets.values_mut().map(|m| &mut m.writer), now_ns)
     }
 
     fn flush_live(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.live.flush();
-            market.writer.release()?;
-        }
-        Ok(())
+        recorder_output::flush_each(
+            self.markets
+                .values_mut()
+                .map(|m| (&mut m.live, &mut m.writer)),
+        )
     }
 
     fn close_writers(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close()?;
-        }
-        Ok(())
+        recorder_output::close(self.markets.values_mut().map(|m| &mut m.writer))
     }
 }
 

@@ -22,8 +22,8 @@
 //!   newest one (`replay::binance`). Its `sourceSequence` is the last canonical
 //!   update id it holds.
 
-use super::book_sync::{BookSync, DepthDiff, DepthSequencing, DiffOutcome, SnapshotRejection};
-use super::depth_snapshot::{self, DepthSnapshot, FIRST_RETRY_DELAY, MAX_RETRY_DELAY};
+use super::book_sync::{BookSync, DepthDiff, DepthSequencing, DiffOutcome};
+use crate::binance::depth_snapshot::{SnapshotRequest, SnapshotResult};
 use super::{
     BinanceCategory, BinanceEvent, BinancePayload, BookStream, CategoryApp, VENUE, WsDepth,
     levels_from_ws,
@@ -33,7 +33,6 @@ use crate::level_events::{Level, LevelChange};
 use crate::recorder_common::{next_image_ns, now_timestamp_ns, timestamp_ms_to_ns};
 use anyhow::Result;
 use monte_core::Side;
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::{Duration, Instant};
 
 /// How often retries and minute images are checked. Its own rather than
@@ -67,10 +66,7 @@ impl FastDepthTracker {
 pub(super) struct DiffBook {
     sync: BookSync<BinanceEvent>,
     fast_depth: FastDepthTracker,
-    fetch_in_flight: bool,
-    /// When to fetch again after a failed or unbridged snapshot.
-    retry_at: Option<Instant>,
-    retry_delay: Duration,
+    request: SnapshotRequest,
     /// When the next minute image is due, once the book is in sync.
     next_image_ns: Option<i64>,
     /// Receive time of the last venue book message applied to the book.
@@ -86,17 +82,10 @@ impl DiffBook {
         (stream == BookStream::Diff).then(|| Self {
             sync: BookSync::new(sequencing),
             fast_depth: FastDepthTracker::default(),
-            fetch_in_flight: false,
-            retry_at: None,
-            retry_delay: FIRST_RETRY_DELAY,
+            request: SnapshotRequest::default(),
             next_image_ns: None,
             last_book_received_ns: None,
         })
-    }
-
-    fn schedule_retry(&mut self, now: Instant) {
-        self.retry_at = Some(now + self.retry_delay);
-        self.retry_delay = (self.retry_delay * 2).min(MAX_RETRY_DELAY);
     }
 
     /// Start over, as before the first diff. A fetch in flight seeds the book
@@ -104,57 +93,9 @@ impl DiffBook {
     fn forget(&mut self) {
         self.sync.reset();
         self.fast_depth.reset();
-        self.retry_at = None;
-        self.retry_delay = FIRST_RETRY_DELAY;
+        self.request.reset_backoff();
         self.next_image_ns = None;
         self.last_book_received_ns = None;
-    }
-}
-
-/// A fetched snapshot, or why it could not be fetched.
-pub(super) struct SnapshotResult {
-    symbol: String,
-    snapshot: Result<DepthSnapshot>,
-}
-
-/// Fetches REST snapshots off the websocket loop, sending each back as a
-/// [`SnapshotResult`].
-pub(super) struct SnapshotFetcher {
-    http: reqwest::Client,
-    base_url: String,
-    category: BinanceCategory,
-    limit: u16,
-    results: UnboundedSender<SnapshotResult>,
-}
-
-impl SnapshotFetcher {
-    pub(super) fn new(
-        http: reqwest::Client,
-        base_url: String,
-        category: BinanceCategory,
-        limit: u16,
-        results: UnboundedSender<SnapshotResult>,
-    ) -> Self {
-        Self {
-            http,
-            base_url,
-            category,
-            limit,
-            results,
-        }
-    }
-
-    fn spawn(&self, symbol: String) {
-        let http = self.http.clone();
-        let base_url = self.base_url.clone();
-        let category = self.category;
-        let limit = self.limit;
-        let results = self.results.clone();
-        tokio::spawn(async move {
-            let snapshot = depth_snapshot::fetch(&http, &base_url, category, &symbol, limit).await;
-            // The loop has stopped if nobody receives it.
-            let _ = results.send(SnapshotResult { symbol, snapshot });
-        });
     }
 }
 
@@ -329,9 +270,7 @@ impl CategoryApp {
                 request_snapshot
             }
         };
-        if request_snapshot && !diff_book.fetch_in_flight {
-            diff_book.fetch_in_flight = true;
-            diff_book.retry_at = None;
+        if request_snapshot && diff_book.request.start() {
             self.fetcher.spawn(symbol);
         }
         Ok(())
@@ -346,33 +285,15 @@ impl CategoryApp {
         ) else {
             return Ok(());
         };
-        diff_book.fetch_in_flight = false;
-        let snapshot = match snapshot {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                eprintln!("{error:#}; retrying");
-                diff_book.schedule_retry(Instant::now());
-                return Ok(());
-            }
+        let Some((snapshot, replay)) = diff_book.request.accept(
+            &mut diff_book.sync,
+            snapshot,
+            VENUE,
+            category.as_str(),
+            &symbol,
+        ) else {
+            return Ok(());
         };
-        let replay = match diff_book.sync.accept_snapshot(snapshot.last_update_id) {
-            Ok(replay) => replay,
-            Err(SnapshotRejection::NotAwaited) => return Ok(()),
-            Err(SnapshotRejection::DoesNotBridge {
-                last_update_id,
-                diff,
-            }) => {
-                eprintln!(
-                    "{VENUE} {} {symbol} snapshot lastUpdateId={last_update_id} does not \
-                     bridge buffered diff {diff}; fetching another",
-                    category.as_str()
-                );
-                diff_book.schedule_retry(Instant::now());
-                return Ok(());
-            }
-        };
-        diff_book.retry_delay = FIRST_RETRY_DELAY;
-        diff_book.retry_at = None;
         let accepted_ns = now_timestamp_ns()?;
         let event_timestamp_ns = snapshot
             .event_time_ms
@@ -441,12 +362,7 @@ impl CategoryApp {
             if !self.markets.contains_key(symbol) {
                 continue;
             }
-            if diff_book.sync.awaiting_snapshot()
-                && !diff_book.fetch_in_flight
-                && diff_book.retry_at.is_some_and(|at| at <= now)
-            {
-                diff_book.fetch_in_flight = true;
-                diff_book.retry_at = None;
+            if diff_book.sync.awaiting_snapshot() && diff_book.request.retry_due(now) {
                 self.fetcher.spawn(symbol.clone());
             }
         }
@@ -513,7 +429,7 @@ fn snapshot_event(
     }
 }
 
-pub(super) fn level_changes(bids: Vec<Level>, asks: Vec<Level>) -> Vec<LevelChange> {
+pub(crate) fn level_changes(bids: Vec<Level>, asks: Vec<Level>) -> Vec<LevelChange> {
     let change = |side| {
         move |level: Level| LevelChange {
             side,
@@ -582,17 +498,5 @@ mod tests {
     fn only_the_diff_stream_keeps_a_book() {
         assert!(DiffBook::for_stream(BookStream::Diff, BinanceCategory::Spot).is_some());
         assert!(DiffBook::for_stream(BookStream::Partial, BinanceCategory::Usdm).is_none());
-    }
-
-    #[test]
-    fn retries_back_off_to_a_ceiling() {
-        let mut book = DiffBook::for_stream(BookStream::Diff, BinanceCategory::Usdm).unwrap();
-        let now = Instant::now();
-        book.schedule_retry(now);
-        assert_eq!(book.retry_at, Some(now + FIRST_RETRY_DELAY));
-        for _ in 0..20 {
-            book.schedule_retry(now);
-        }
-        assert_eq!(book.retry_at, Some(now + MAX_RETRY_DELAY));
     }
 }

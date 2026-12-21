@@ -8,6 +8,7 @@ use crate::live_publish::{
     new_publisher_session_id,
 };
 use crate::recorded_instruments::RECORDED_INSTRUMENTS_ENV;
+use crate::recorder_output;
 use crate::recorder_common::{
     WsStr, normalize_symbol, now_timestamp_ns, optional_long_value, optional_value,
     parse_decimal_f64, periodic_images_enabled, timestamp_ms_to_ns,
@@ -80,7 +81,9 @@ mod diff_book;
 mod sbe;
 
 use config::{BinanceCategory, BookStream, Config, MarketConfig, market_streams};
-use diff_book::{DiffBook, SnapshotFetcher, SnapshotResult, level_changes};
+pub(crate) use diff_book::level_changes;
+use crate::binance::depth_snapshot::{SnapshotFetcher, SnapshotResult};
+use diff_book::DiffBook;
 use sbe::SbeStreamEvent;
 
 pub async fn run_from_env() -> Result<()> {
@@ -215,7 +218,8 @@ impl CategoryApp {
                 fetcher: SnapshotFetcher::new(
                     http.clone(),
                     config.rest_url(category).to_string(),
-                    category,
+                    VENUE,
+                    category == BinanceCategory::Usdm,
                     config.snapshot_limit,
                     snapshot_sender,
                 ),
@@ -497,29 +501,17 @@ impl CategoryApp {
     }
 
     fn close_expired_writers(&mut self, now_ns: i64) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close_expired(now_ns)?;
-        }
-        Ok(())
+        recorder_output::close_expired(self.markets.values_mut().map(|m| &mut m.writer), now_ns)
     }
 
     /// Publishes every market's gathered live envelope, then queues the
     /// archive rows held for it.
     fn flush_live(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.live.flush();
-        }
-        for market in self.markets.values_mut() {
-            market.writer.release()?;
-        }
-        Ok(())
+        recorder_output::flush_all(&mut self.markets, |m| (&mut m.live, &mut m.writer))
     }
 
     fn close_writers(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close()?;
-        }
-        Ok(())
+        recorder_output::close(self.markets.values_mut().map(|m| &mut m.writer))
     }
 
     fn handle_text(&mut self, text: &str, received_timestamp_ns: i64) -> Result<Handled> {

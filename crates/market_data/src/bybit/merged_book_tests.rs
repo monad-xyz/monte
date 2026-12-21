@@ -1,4 +1,7 @@
 use super::*;
+use crate::level_events::LevelChange;
+use crate::merged_book::{DepthBook, diff_levels};
+use monte_core::Side;
 
 fn levels(levels: &[(f64, f64)]) -> Vec<Level> {
     levels
@@ -289,6 +292,7 @@ fn rebuilt_reference(book: &MergedBook) -> (Levels, Levels) {
         _ => f64::INFINITY,
     };
     let mut synced = book
+        .inner
         .books
         .iter()
         .filter(|book| book.synced)
@@ -351,7 +355,7 @@ fn merging_only_what_moved_matches_rebuilding_the_whole_book() {
             seq += 1;
             let message_seq = seq - rng.random_range(0..4);
             let mid = rng.random_range(95..105);
-            let synced = book.books[index].synced;
+            let synced = book.inner.books[index].synced;
             let whole = depth == 1 || !synced || rng.random_bool(0.03);
             let mut side = |below: bool| {
                 let count = if whole {
@@ -391,12 +395,13 @@ fn merging_only_what_moved_matches_rebuilding_the_whole_book() {
             } else {
                 delta(depth, message_seq, update_ids[index], &bids, &asks)
             };
-            let before = (book.bids.clone(), book.asks.clone());
-            let was_started = book.started;
+            let (bids, asks) = book.inner.levels();
+            let before = (bids.clone(), asks.clone());
+            let was_started = book.is_started();
             let applied = book.apply(message).unwrap();
             let expected = rebuilt_reference(&book);
             assert_eq!(
-                (&book.bids, &book.asks),
+                book.inner.levels(),
                 (&expected.0, &expected.1),
                 "seed {seed}"
             );
@@ -411,4 +416,25 @@ fn merging_only_what_moved_matches_rebuilding_the_whole_book() {
             }
         }
     }
+}
+
+#[test]
+fn older_shallow_book_still_supplies_prices_beyond_the_deep_window() {
+    let mut book = MergedBook::new(&[1, 2]);
+    book.apply(snapshot(1, 100, &[(94.0, 5.0)], &[(94.1, 5.0)]))
+        .unwrap();
+    book.apply(snapshot(
+        2,
+        105,
+        &[(100.0, 1.0), (99.0, 2.0)],
+        &[(101.0, 1.0), (102.0, 2.0)],
+    ))
+    .unwrap();
+    assert_eq!(
+        image(&book),
+        (
+            levels(&[(100.0, 1.0), (99.0, 2.0), (94.0, 5.0)]),
+            levels(&[(101.0, 1.0), (102.0, 2.0)]),
+        )
+    );
 }
