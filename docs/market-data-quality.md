@@ -10,7 +10,9 @@ with a single writer. Reports contain local paths and reader errors.
 List **every** instrument in the union of the consuming configs, including
 leaders, macro inputs, targets and mark feeds. Use the actual replay
 `[start_ns, end_ns)` in Unix nanoseconds, starting at initialization **including
-warmup**. Split at scheduled session closures and stage each open session
+warmup**. By default both consumers initialize ten seconds before evaluation.
+Include any extra receive lookahead used by Strategy Simulation at the end.
+Split at scheduled session closures and stage each open session
 separately. The tool does not infer schedules or dependencies from strategies.
 
 Each path under a feed names a partition relative to its archive root, down to
@@ -57,17 +59,31 @@ and a feed entry such as
 }
 ```
 
-Only same-colo (zero shift in Monte's latency table) alternates are eligible.
-The existing replay planner handles missing segments, rotation jitter, seed
-snapshots and half-open source transitions. For a failure inside a complete
-segment the utility removes links to affected **whole segments** in its private
-view, then replays the resulting dataset including neighboring transitions.
-The alternate must cover the resulting holes. A reader error can require
-replacement of the full window. Check `excluded`, `before_repair` and final
-`spans` for provenance. A freeze shared by both sources may indicate a venue
-halt or a common upstream fault. It stays unresolved. Movement in an independent
-same-venue archive supports a recording problem. Neither observation proves
-the cause.
+### One source per feed
+
+Each instrument uses one archive for the full requested interval. The check
+starts with the primary and keeps it on warnings. For feeds with a configured
+alternate, it also checks for missing segments using the catalog's normal
+rotation tolerance. If the primary fails, the check tries that feed's local
+Tardis archive from initialization through the end. The alternate must be
+same-colo (zero shift), cover the entire interval without segment gaps and
+pass the same replay checks. A file covering just the outage is insufficient.
+Other healthy feeds stay on their primaries.
+
+Each candidate replays in isolation. After a switch the check reevaluates
+cross-venue evidence, so a restored leader can reveal a freeze on another
+feed. Each feed can switch at most once. A freeze seen in both archives may
+indicate a venue halt or a common upstream fault and remains unresolved.
+
+`report.json` records the selected archive in `sources` and the original
+failures in `before_repair`. The approved file view links only the chosen
+partitions under one root. Tardis partitions use Monte's direct
+`tardis/<exchange>/events/...` layout, with original receive timestamps.
+The verified environment explicitly clears `MARKET_DATA_FALLBACK_ROOT`.
+Keep that setting for both consumers. Their replay provenance labels the
+single input root as primary even for a Tardis feed, so use the quality
+report for the original archive identity. Version 2 requires restaging older
+approvals.
 
 ## Reuse in a sweep
 
@@ -86,8 +102,8 @@ subprocess.run(["target/release/signal_sampling", "--spec", "sampling.json",
                 "--market-data-root", root, "--output-path", "samples.csv"], env=env, check=True)
 simulation = json.loads(Path("simulation.json").read_text())
 simulation["market_data_root"] = root
-Path("stage/run.json").write_text(json.dumps(simulation))
-subprocess.run(["target/release/strategy_simulation", "--config", "stage/run.json"],
+Path("simulation.staged.json").write_text(json.dumps(simulation))
+subprocess.run(["target/release/strategy_simulation", "--config", "simulation.staged.json"],
                env=env, check=True)
 ```
 

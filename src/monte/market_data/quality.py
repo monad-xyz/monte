@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from bisect import bisect_left
+from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -12,10 +13,11 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from .fallback import get_tardis_shift_ns
+from .fallback import get_tardis_shift_ns, uncovered_intervals
+from .segment_paths import parse_avro_window
 
 SECOND = 10**9
-VERSION = 1
+VERSION = 2
 DEFAULTS = dict(gap_ns=60 * SECOND, flat_ns=300 * SECOND, peer_moves=10, trades=3)
 
 
@@ -28,11 +30,6 @@ def _policy(spec, name):
     if policy.keys() != DEFAULTS.keys() or any(type(n) is not int or n <= 0 for n in policy.values()):
         raise ValueError(f"invalid thresholds for {name}")
     return policy
-
-
-def _window(path):
-    start, _, stop = path.stem.partition("_")
-    return int(start), int(stop) if stop else 2**63 - 1
 
 
 def _paths(partition, start, end):
@@ -58,8 +55,11 @@ def _inventory(spec):
     for name, source, root, partition in _partitions(spec):
         for path in _paths(partition, start, end):
             if path.suffix == ".avro":
-                a, b = _window(path)
-                if a > end + SECOND or b < start - 901 * SECOND:
+                window = parse_avro_window(path)
+                if window is None:
+                    continue
+                a, b = window
+                if a > end + SECOND or (b is not None and b < start - 901 * SECOND):
                     continue
             key = str(Path(source) / path.relative_to(root))
             if key in files:
@@ -119,7 +119,7 @@ def _key(spec, hashes):
 def verify(spec: dict, output: Path | str, *, rehash=False) -> dict:
     """Return replay environment only for the exact approved dataset and policy."""
     m = json.loads((Path(output) / "approved.json").read_text())
-    if not m["report"]["approved"] or m["excluded"] != m["report"]["excluded"]:
+    if m.get("version") != VERSION or not m["report"]["approved"]:
         raise ValueError("invalid approval")
     files = _inventory(spec)
     if m["files"] != files or m["key"] != _key(spec, m["sha256"]):
@@ -127,9 +127,18 @@ def verify(spec: dict, output: Path | str, *, rehash=False) -> dict:
     if rehash and {k: _hash(v["path"]) for k, v in files.items()} != m["sha256"]:
         raise ValueError("content changed")
     view = Path(m["view"])
-    expected = {k: v["path"] for k, v in files.items() if k not in m["excluded"]}
-    actual = {str(p.relative_to(view)): str(p.readlink()) for p in view.rglob("*") if p.is_symlink()}
-    if not view.is_dir() or expected != actual or any(not p.is_symlink() and not p.is_dir() for p in view.rglob("*")):
+    expected = _links(files, m["report"]["sources"])
+    directories = {parent for path in expected for parent in path.parents}
+    actual = set()
+    for path in view.rglob("*"):
+        relative = path.relative_to(view)
+        if path.is_symlink():
+            if str(path.readlink()) != expected.get(relative):
+                raise ValueError("staged link changed")
+            actual.add(relative)
+        elif not path.is_dir() or relative not in directories:
+            raise ValueError("staged view changed")
+    if not view.is_dir() or actual != expected.keys():
         raise ValueError("staged view changed")
     return _env(view, spec)
 
@@ -137,40 +146,37 @@ def verify(spec: dict, output: Path | str, *, rehash=False) -> dict:
 def _env(view, spec):
     return dict(
         MARKET_DATA_ROOT=str(view / "primary"),
-        MARKET_DATA_FALLBACK_ROOT=str(view / "fallback") if spec.get("fallback") else "",
+        MARKET_DATA_FALLBACK_ROOT="",
         MARKET_DATA_COLO=spec["colo"],
     )
 
 
-def _scan(spec, view, binary):
+def _scan(spec, name, view, binary):
     env = _env(view, spec)
-    results = {}
-    for name, feed in spec["feeds"].items():
-        policy = _policy(spec, name)
-        request = dict(
-            root=env["MARKET_DATA_ROOT"],
-            fallback=env["MARKET_DATA_FALLBACK_ROOT"] or None,
-            colo=spec["colo"],
-            instrument=name,
-            start_ns=spec["start_ns"],
-            end_ns=spec["end_ns"],
-            gap_ns=policy["gap_ns"],
-            flat_ns=policy["flat_ns"],
-            scalar=feed.get("scalar", False),
+    feed = spec["feeds"][name]
+    policy = _policy(spec, name)
+    request = dict(
+        root=env["MARKET_DATA_ROOT"],
+        fallback=None,
+        colo=spec["colo"],
+        instrument=name,
+        start_ns=spec["start_ns"],
+        end_ns=spec["end_ns"],
+        gap_ns=policy["gap_ns"],
+        flat_ns=policy["flat_ns"],
+        scalar=feed.get("scalar", False),
+    )
+    r = subprocess.run([binary], input=json.dumps(request), capture_output=True, text=True)
+    if r.returncode:
+        return dict(
+            issues=[
+                dict(kind="reader_error", start_ns=spec["start_ns"], end_ns=spec["end_ns"], error=r.stderr.strip())
+            ],
+            moves=[],
+            spans=[],
+            changes=0,
         )
-        r = subprocess.run([binary], input=json.dumps(request), capture_output=True, text=True)
-        if r.returncode:
-            results[name] = dict(
-                issues=[
-                    dict(kind="reader_error", start_ns=spec["start_ns"], end_ns=spec["end_ns"], error=r.stderr.strip())
-                ],
-                moves=[],
-                spans=[],
-                changes=0,
-            )
-        else:
-            results[name] = json.loads(r.stdout)
-    return results
+    return json.loads(r.stdout)
 
 
 def _classify(spec, results):
@@ -218,40 +224,88 @@ def _failures(results):
     return [x for r in results.values() for x in r["issues"] if x["severity"] == "failure"]
 
 
-def _repair(spec, view, files, initial):
-    excluded = []
+def _links(files, sources):
+    # Direct Tardis replay looks under <root>/tardis, alongside native partitions.
+    links = {}
     for key, file in files.items():
-        name = file["instrument"]
-        if not key.startswith("primary/") or not key.endswith(".avro") or not spec["feeds"][name].get("fallback"):
+        source, relative = key.split("/", 1)
+        if sources.get(file["instrument"]) == source:
+            links[Path("primary") / relative] = file["path"]
+    return links
+
+
+def _mount(view, files, sources):
+    (view / "primary").mkdir()
+    for path, target in _links(files, sources).items():
+        (view / path).parent.mkdir(parents=True, exist_ok=True)
+        (view / path).symlink_to(target)
+
+
+def _coverage(spec, files, name, source):
+    start, end = spec["start_ns"], spec["end_ns"]
+    intervals = []
+    for key, file in files.items():
+        if file["instrument"] != name or not key.startswith(source + "/"):
             continue
-        a, b = _window(Path(key))
-        for issue in initial[name]["issues"]:
-            if issue["severity"] == "failure" and a < issue["end_ns"] and issue["start_ns"] < b:
-                (view / key).unlink()
-                excluded.append(key)
-                break
-    return excluded
+        window = parse_avro_window(key)
+        if window:
+            a, b = window
+            a, b = max(start, a), min(end, b if b is not None else end)
+            if a < b:
+                intervals.append((a, b))
+    return uncovered_intervals(intervals, start, end, allow_jitter=source == "primary")
+
+
+def _select(spec, files, output, binary):
+    """Replay each candidate at most once. Restoring a peer can reveal another freeze."""
+    sources = dict.fromkeys(spec["feeds"], "primary")
+    observations = {}
+    before = {}
+    pending = list(sources)
+    while pending:
+        for name in pending:
+            feed = spec["feeds"][name]
+            source = sources[name]
+            # Isolate candidates so another feed's files cannot satisfy a
+            # missing or misassigned partition, even on the same exchange.
+            with tempfile.TemporaryDirectory(dir=output) as tmp:
+                _mount(Path(tmp), files, {name: source})
+                data = _scan(spec, name, Path(tmp), binary)
+            if feed.get("fallback"):
+                for a, b in _coverage(spec, files, name, source):
+                    data["issues"].append(dict(kind="segment_gap", start_ns=a, end_ns=b))
+            if source == "fallback":
+                # Direct replay labels its input primary. Preserve the physical
+                # source in the report even though the staged root is shared.
+                for span in data["spans"] or []:
+                    span.update(source="tardis_fallback", colo="trds")
+            observations[name] = data
+        final = _classify(spec, deepcopy(observations))
+        pending = []
+        for name, result in final.items():
+            if sources[name] == "fallback" or not spec["feeds"][name].get("fallback"):
+                continue
+            if any(issue["severity"] == "failure" for issue in result["issues"]):
+                before[name] = result
+                sources[name] = "fallback"
+                pending.append(name)
+    _check_repairs(before, final)
+    return sources, before, final
 
 
 def _check_repairs(initial, final):
-    """A different baseline on the second pass must never erase a failure."""
-    for old in _failures(initial):
-        result = final[old["instrument"]]
-        alternate = any(s["source"] == "tardis_fallback" and _overlap(old, s) for s in result["spans"] or [])
-        overlapping = [issue for issue in result["issues"] if _overlap(old, issue)]
-        if alternate and not overlapping:
-            old["decision"] = "replaced"
-            continue
-        for issue in overlapping:
-            if (
-                alternate
-                and "primary" in old["source"]
-                and "tardis_fallback" in issue["source"]
-                and issue["kind"] == old["kind"] == "unchanged_bbo"
+    """A shared freeze remains unresolved even if the alternate only warned."""
+    for name, primary in initial.items():
+        alternate = final[name]
+        failures = [issue for issue in primary["issues"] if issue["severity"] == "failure"]
+        for issue in alternate["issues"]:
+            if issue["kind"] == "unchanged_bbo" and any(
+                old["kind"] == "unchanged_bbo" and _overlap(old, issue) for old in failures
             ):
                 issue.update(severity="failure", decision="reject", possible_venue_halt=True)
-        if not any(x["severity"] == "failure" for x in overlapping):
-            result["issues"].append(old | {"kind": "unverified_repair"})
+        if not any(issue["severity"] == "failure" for issue in alternate["issues"]):
+            for old in failures:
+                old["decision"] = "replaced"
 
 
 def _write(path, data):
@@ -274,25 +328,16 @@ def stage(spec: dict, output: Path | str, *, binary="market_data_quality") -> di
     files = _inventory(spec)
     hashes = {k: _hash(v["path"]) for k, v in files.items()}
     key_before = _key(spec, hashes)
-    view = Path(tempfile.mkdtemp(dir=output, prefix="view-"))
-    for source in ("primary", "fallback"):
-        (view / source).mkdir()
-    for key, file in files.items():
-        (view / key).parent.mkdir(parents=True, exist_ok=True)
-        (view / key).symlink_to(file["path"])
-    initial = _classify(spec, _scan(spec, view, binary))
-    excluded = _repair(spec, view, files, initial)
-    final = initial
-    if excluded:
-        final = _classify(spec, _scan(spec, view, binary))
-        _check_repairs(initial, final)
+    sources, initial, final = _select(spec, files, output, binary)
     if files != _inventory(spec) or key_before != _key(spec, hashes):
         raise ValueError("archive changed during validation")
-    report = dict(approved=not _failures(final), cached=False, feeds=final, excluded=excluded)
-    if excluded:
+    report = dict(approved=not _failures(final), cached=False, feeds=final, sources=sources)
+    if initial:
         report["before_repair"] = initial
     _write(output / "report.json", report)
     if report["approved"]:
+        view = Path(tempfile.mkdtemp(dir=output, prefix="view-"))
+        _mount(view, files, sources)
         _write(
             approval,
             dict(
@@ -302,7 +347,6 @@ def stage(spec: dict, output: Path | str, *, binary="market_data_quality") -> di
                 files=files,
                 sha256=hashes,
                 view=str(view),
-                excluded=excluded,
                 report=report,
             ),
         )

@@ -101,13 +101,13 @@ class QualityTests(unittest.TestCase):
         raw = self.root / "raw"
         raw.mkdir()
         (raw / "primary").symlink_to(self.root, target_is_directory=True)
-        self.assertEqual(report["feeds"], q._classify(self.spec, q._scan(self.spec, raw, BIN)))
+        self.assertEqual(report["feeds"], q._classify(self.spec, {NAME: q._scan(self.spec, NAME, raw, BIN)}))
         with patch.object(q, "_scan", side_effect=AssertionError), patch.object(q, "_hash", side_effect=AssertionError):
             self.assertTrue(self.stage()["cached"])
         for change in [dict(end_ns=self.start + 400 * S), dict(thresholds=dict(flat_ns=30 * S))]:
             with self.assertRaises(ValueError):
                 q.verify(self.spec | change, self.out)
-        with patch.object(q, "VERSION", 2), self.assertRaises(ValueError):
+        with patch.object(q, "VERSION", q.VERSION + 1), self.assertRaises(ValueError):
             q.verify(self.spec, self.out)
         path.write_bytes(b"broken")
         with self.assertRaises(ValueError):
@@ -179,6 +179,40 @@ class QualityTests(unittest.TestCase):
                 else:
                     self.assertEqual(issue["decision"], "replaced")
 
+    def test_restoring_peer_exposes_another_freeze(self):
+        a, b = self.start, self.start + 600 * S
+        target, peer = "BINANCE.BTCUSDT", "BYBIT.BTCUSDTP"
+        feeds = {}
+        for name in (target, peer):
+            feeds[name] = dict(primary=name, fallback=f"tardis/{name}", asset="BTC")
+            for partition in (name, f"tardis/{name}"):
+                day = self.root / partition / "2026/11/23"
+                day.mkdir(parents=True)
+                (day / f"{a}_{b}.avro").touch()
+        self.spec.update(feeds=feeds, fallback=str(self.root))
+        calls = []
+
+        def scan(spec, name, view, binary):
+            alternate = (view / "primary/tardis").exists()
+            calls.append((name, alternate))
+            span = dict(start_ns=a, end_ns=b, source="primary")
+            if alternate:
+                return dict(spans=[span], issues=[], moves=list(range(a, b, S)), changes=599)
+            issue = dict(
+                kind="unchanged_bbo" if name == target else "invalid_book",
+                start_ns=a,
+                end_ns=b,
+                clock_changes=0,
+                trades=0,
+            )
+            return dict(spans=[span], issues=[issue], moves=[], changes=0)
+
+        with patch.object(q, "_scan", scan):
+            report = self.stage()
+        self.assertTrue(report["approved"], report)
+        self.assertEqual(calls, [(target, False), (peer, False), (peer, True), (target, True)])
+        self.assertEqual(report["sources"], {peer: "fallback", target: "fallback"})
+
     def test_tardis_repair(self):
         name = "BINANCE.BTCUSDT"
         primary = "binance/spot/events/BTCUSDT"
@@ -226,14 +260,21 @@ class QualityTests(unittest.TestCase):
             avro._write_avro_ocf(path, {"avro.schema": schema}, list(range(500)))
         report = self.stage()
         self.assertTrue(report["approved"], str(report)[:1500])
-        self.assertEqual(len(report["excluded"]), 1)
+        self.assertEqual(report["sources"], {name: "fallback"})
+        env = q.verify(self.spec, self.out, rehash=True)
+        self.assertEqual(env["MARKET_DATA_FALLBACK_ROOT"], "")
+        view = Path(env["MARKET_DATA_ROOT"])
+        self.assertFalse((view / primary).exists())
+        self.assertTrue((view / path.relative_to(self.root)).samefile(path))
+        self.assertTrue(self.stage()["cached"])
+        self._check_tardis_consumers(env, a, b, name)
         self.assertEqual(report["feeds"][name]["packets"], 500)
         self.assertEqual(report["feeds"][name]["spans"][0]["source"], "tardis_fallback")
         with self.assertRaises(ValueError):
             q.verify(self.spec | dict(colo="fal"), self.out)
-        # End primary at an exact alternate snapshot. No pre-boundary
-        # snapshot should be counted twice by the combined replay.
-        cut = a + 2 * S
+        # The last half second is shorter than the replay planner's edge
+        # tolerance. Still switch the entire feed, even for healthy early data.
+        cut = b - S // 2
         partial = self.root / primary
         day = partial / "2026/10/25"
         day.mkdir(parents=True)
@@ -241,11 +282,41 @@ class QualityTests(unittest.TestCase):
         shutil.copy(next((ROOT / primary / "2026/10/25").glob("*.avro")), day / f"{a - S}_{cut}.avro")
         short = self.spec | dict(primary=str(self.root), thresholds={}, end_ns=cut)
         first = q.stage(short, self.root / "first", binary=BIN)
-        both = q.stage(short | dict(end_ns=b), self.root / "both", binary=BIN)
+        self.assertEqual(first["sources"], {name: "primary"})
+        self.assertTrue(first["approved"], first)
+        self.assertFalse((Path(q.verify(short, self.root / "first")["MARKET_DATA_ROOT"]) / "tardis").exists())
+
+        # Keep the healthy leader native in the same view.
+        leader = "external/ext_synth/monusdc/default"
+        rows = [
+            avro._canonical_row(
+                a + i * S, "EXT_SYNTH", NAME, "default", i, [avro._book_snapshot([(98, 1 + i)], [(102, 1)])]
+            )
+            for i in range(5)
+        ]
+        avro._write_avro_ocf(self.root / leader / "2026/10/25" / f"{a}_{b}.avro", {}, rows)
+        whole = short | dict(end_ns=b, feeds=short["feeds"] | {NAME: dict(primary=leader)})
+        both = q.stage(whole, self.root / "both", binary=BIN)
         self.assertTrue(both["approved"], both)
-        combined = both["feeds"][name]
-        self.assertEqual([span["source"] for span in combined["spans"]], ["primary", "tardis_fallback"])
-        self.assertEqual(combined["packets"], first["feeds"][name]["packets"] + 300)
+        self.assertEqual(both["sources"], {name: "fallback", NAME: "primary"})
+        mixed = Path(q.verify(whole, self.root / "both")["MARKET_DATA_ROOT"])
+        self.assertTrue((mixed / leader).is_dir())
+        self.assertFalse((mixed / primary).exists())
+        self.assertTrue((mixed / alternate).is_dir())
+        self.assertEqual(both["feeds"][name]["packets"], 500)
+        (span,) = both["feeds"][name]["spans"]
+        self.assertEqual((span["source"], span["start_ns"], span["end_ns"]), ("tardis_fallback", a, b))
+
+        # The two archives together cover this range, but neither is complete.
+        path.unlink()
+        tail = path.with_name(f"{cut}_{b}.avro")
+        with patch.object(avro, "_encode_canonical_event", snapshot):
+            avro._write_avro_ocf(tail, {"avro.schema": schema}, list(range(450, 500)))
+        rejected = q.stage(whole, self.root / "both", binary=BIN)
+        self.assertFalse(rejected["approved"], rejected)
+        self.assertIn("segment_gap", [x["kind"] for x in rejected["feeds"][name]["issues"]])
+        self.assertFalse((self.root / "both/approved.json").exists())
+        tail.unlink()
 
         lag = S
         with patch.object(avro, "_encode_canonical_event", snapshot):
@@ -253,6 +324,42 @@ class QualityTests(unittest.TestCase):
         report = self.stage()
         self.assertFalse(report["approved"])
         self.assertIn("stale_book_packet", [x["kind"] for x in report["feeds"][name]["issues"]])
+
+    def _check_tardis_consumers(self, env, start, end, name):
+        from monte.signal_sampling import BookSampler, SignalSampling, SignalSamplingSpec
+        from monte.signals import Microprice
+        from monte.strategy.simulation import run_strategy_simulation_binary
+
+        fixture = ROOT.parent / "simulations/binance_btcusdt_2026-10-25_222220_222320"
+        config = json.loads((fixture / "simulation.json").read_text())
+        config.update(
+            market_data_root=env["MARKET_DATA_ROOT"],
+            init_ns=start,
+            start_ns=start + S,
+            end_ns=end,
+            strategy_path=str((fixture / "strategy.json").resolve()),
+        )
+        config["output"] = {key: str(self.root / Path(value).name) for key, value in config["output"].items()}
+        path = self.root / "run.json"
+        path.write_text(json.dumps(config))
+        result = run_strategy_simulation_binary(path, Path.cwd(), env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mark = Microprice(name, exclude_own_orders=True)
+        csv = self.root / "marks.csv"
+        sampling = SignalSamplingSpec(
+            signals=[mark],
+            output_signals=[mark],
+            samplers=[BookSampler(instrument=name, intra_packet=False)],
+            init_ts=start,
+            start_ts=start + S,
+            end_ts=end,
+            output_path=str(csv),
+            output_format="csv",
+        )
+        SignalSampling.run(sampling, env=env)
+        marks = [float(line.split(",")[-1]) for line in csv.read_text().splitlines()[1:]]
+        self.assertTrue(marks)
+        self.assertTrue(all(99 < m < 101 for m in marks))
 
     def test_simulation_and_mark_share_approved_view(self):
         from monte.signal_sampling import BookSampler, SignalSampling, SignalSamplingSpec
@@ -265,7 +372,7 @@ class QualityTests(unittest.TestCase):
         self.spec = dict(
             primary=str(ROOT),
             colo="tok",
-            start_ns=config["start_ns"],
+            start_ns=config["start_ns"] - 10 * S,
             end_ns=config["end_ns"],
             feeds={name: dict(primary="binance/spot/events/BTCUSDT")},
         )
