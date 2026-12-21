@@ -123,22 +123,82 @@
   it done, check on testnet or with minimum size: fills and position, reject
   texts, startup and shutdown cancels, and recovery after a disconnect.
   Say in the PR which of these was checked live.
-- Document it: add a page under `docs/venues/order-entry/` following the
-  standard **Order Entry Briefing** format (see `binance.md`, `kuru2.md`, or
-  `hyperliquid.md` as templates): 1-line summary + **At a Glance** spec table,
-  `::: warning Watch out` caveats callout, `## Orders`, `## Fills and Fees`,
-  `## Position and Margin`, `## Startup and Shutdown`,
-  `## Failures and Recovery` (with a Failure Handling table), optional
-  `## Timestamps`, `## Configuration` (copy-pasteable `runtime.json`, config
-  fields table, and secrets/env table), and `## Implementation Notes` (with
-  `::: details` blocks for nonces, benchmarks, or live-check records). Add a
-  row to `docs/venues/order-entry/README.md`'s venue and comparison tables,
-  add the venue to the venue table in `docs/README.md`, the sidebar in
+- Add `docs/venues/order-entry/<venue>.md` using the
+  [Order entry page standard](#order-entry-page-standard) below.
+  Add a row to `docs/venues/order-entry/README.md`'s venue and comparison tables.
+  Add the venue to the venue table in `docs/README.md`, the sidebar in
   `apps/docs/.vitepress/config.mts`, and the venue lists in
   `docs/operations/live-strategies.md` and
   `docs/reference/config-schema.md`.
-- In the PR description, flag notable design decisions, trade-offs, and
-  exchange-specific quirks (for example, order-entry transport or batching
-  choices, signing or nonce rules, rate limits, reject semantics, reconnect
-  recovery edge cases, and what was checked live) so reviewers do not have to
-  infer them from the diff.
+
+## PR description
+
+Include the following in the PR description.
+
+- **Scope and size** — List the main directories or modules changed and what
+  changed in each. Report total lines added and removed separately across the
+  full PR. Use `git diff --stat origin/main...HEAD` for a PR targeting `main`.
+- **Decisions and trade-offs** — Explain each nontrivial decision, why you
+  chose that approach and any venue-specific constraints or consequences.
+  Cover transport and batching choices, signing or nonce rules, rate limits,
+  reject semantics and reconnect recovery where relevant.
+- **Live verification** — State which behaviors you checked live and which
+  remain unverified.
+
+## Order entry page standard
+
+Use [Binance Order Entry](../venues/order-entry/binance.md) as the
+model for the **Order Entry Briefing**. Start with `# <Venue> Order Entry`
+and one sentence identifying the products and order entry transport.
+
+Follow with a two-column **At a Glance** table. Use these rows in order.
+Distinguish products where their behavior differs and explicitly mark
+unsupported capabilities.
+
+| Row | What to document |
+| --- | --- |
+| **Products & IDs** | Supported products and an instrument ID example for each. |
+| **Transport** | Submission and private event channels, and the worker that owns them. |
+| **Auth & gas** | Signing method, credential variable names and any gas requirements. |
+| **Order types** | Supported order types, time in force and post-only restrictions. |
+| **Client order IDs** | ID support and whether a cancel can precede acknowledgement. |
+| **Native modify** | In-place or cancel/replace semantics, ID changes and whether a rejected modify leaves the parent live. |
+| **Fills** | Authoritative fill source for each product. |
+| **Fees** | Reported or configured fees and any fallback. |
+| **Position & margin** | Position source, account mode and leverage requirements. |
+| **Startup** | Checks that block startup and scope of cancellations. |
+| **Shutdown** | Cancellation scope and grace period. |
+| **Dead-man switch** | Availability, expiry and renewal behavior. |
+| **Reconnect & recovery** | What happens to resting orders and how the worker reconciles state. |
+| **Market data** | Link to the market data page and its **Simulation** section (`../market-data/<venue>.md#simulation`). |
+
+Put a `::: warning Watch out` callout immediately below the table. Highlight
+account prerequisites and order or balance behavior that could surprise an
+operator. Link to [Running Live Strategies](../operations/live-strategies.md)
+and the [venue comparison](../venues/order-entry/README.md#comparison).
+
+Use these level-two headings in order.
+
+1. **Orders** covers **Endpoints & wire mapping** and **Order mechanics**.
+   Map submit, cancel and modify to venue requests. Explain rounding, limits,
+   acknowledgements, rejects and the fate of the parent order.
+   Document any differences between simulated and live order behavior here.
+   Keep clock support and fill model assumptions on the market data page.
+2. **Fills and Fees** explains fill identification, deduplication, fee assets,
+   conversion and handling of missing or unexpected fees.
+3. **Position and Margin** explains how balances or positions become signed
+   inventory and which account settings the worker checks.
+4. **Startup and Shutdown** walks through checks, locks, cancellation scope,
+   timeouts and final cleanup in execution order.
+5. **Failures and Recovery** uses a failure handling table with columns
+   **Condition**, **Severity** and **Behavior**. Cover rate limits, disconnects,
+   unknown orders or fills, position mismatches and failed recovery. Say
+   when trading resumes or stops and what happens to open orders.
+6. **Timestamps** is optional for venue-specific timing details.
+7. **Configuration** gives copyable `runtime.json` examples for each distinct
+   configuration, a **Config fields** table with requirements and defaults,
+   and a **Secrets (`secrets.env`)** table with variable names and overrides.
+   Keep credential values out of examples.
+8. **Implementation Notes** maps components to source paths and summarizes
+   transport choices. Use `::: details` for nonce rules, benchmark tables
+   and live-check records.

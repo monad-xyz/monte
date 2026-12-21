@@ -199,18 +199,79 @@
   example one generated from the production services config (currently under
   `recorders`, as `monte-recorder-<name>.service`). Then confirm
   its rows appear in `market_data_segments` with status `uploaded`.
-- Document it: add a page under `docs/venues/market-data/` following the
-  standard **Feed Briefing** format (see `binance.md`, `kuru2.md`, or
-  `nasdaq.md` as templates): 1-line summary + **At a Glance** spec table,
-  `::: warning Watch out` caveats callout, `## How the Feed Works`
-  (`Instruments`, `Book`, `Trades and book alignment`, `Clock and latency`),
-  `## Gaps and Validity`, and `## Recording and Development` (copy-pasteable
-  `production-services.json` `recorders[]` JSON entry, env vars, output layout,
-  and `::: details` blocks for wire/benchmark tables). Add it to
-  `docs/venues/market-data/README.md`, to the venue table in `docs/README.md`,
-  and to the sidebar in `apps/docs/.vitepress/config.mts`.
-- In the PR description, flag notable design decisions, trade-offs, and
-  exchange-specific quirks (for example, feed/transport choices, timestamp
-  behavior, contract multipliers, sequence-gap or snapshot quirks, and any
-  documented invariant exceptions) so reviewers do not have to infer them from
-  the diff.
+- Add `docs/venues/market-data/<venue>.md` using the
+  [Market data page standard](#market-data-page-standard) below.
+  Link it from `docs/venues/market-data/README.md`, the venue table in `docs/README.md`,
+  and the sidebar in `apps/docs/.vitepress/config.mts`.
+
+## PR description
+
+Include the following in the PR description.
+
+- **Scope and size** — List the main directories or modules changed and what
+  changed in each. Report total lines added and removed separately across the
+  full PR. Use `git diff --stat origin/main...HEAD` for a PR targeting `main`.
+- **Decisions and trade-offs** — Explain each nontrivial decision, why you
+  chose that approach and any venue-specific constraints or consequences.
+  Cover feed and transport choices, timestamp behavior, contract multipliers,
+  sequence gaps, snapshot handling and any exceptions to documented invariants
+  where relevant.
+- **Symbology** — Explain how native IDs map to symbols and full instrument
+  IDs. Show concrete native ID → instrument ID examples from the new venue
+  for each supported product type. Include any fields or suffixes needed to
+  distinguish markets that share a ticker.
+
+## Market data page standard
+
+Use [Binance Market Data](../venues/market-data/binance.md) as the
+model for the **Feed Briefing**. Start with `# <Venue> Market Data`
+and one sentence identifying the products and feed coverage.
+
+Follow with a two-column **At a Glance** table. Use these rows in order.
+Distinguish products and streams where their behavior differs. State when a
+capability is absent or unknown.
+
+| Row | What to document |
+| --- | --- |
+| **Products & IDs** | Supported products and an instrument ID example for each. |
+| **Book** | Book model, streams, cadence, snapshot source, depth limits and overlays. |
+| **Trades vs. book** | Which stream leads and how the Engine applies trades to the book. |
+| **Per-event updates** | Separately for book and trades, whether updates represent individual events, batches or sampled state. |
+| **Same-event correlation** | Which IDs or sequence ranges link rows within or across streams, and where matching is ambiguous. |
+| **Venue time ⇒ distinct event** | Whether a venue timestamp identifies a single event and where batching, precision or fallback clocks break that assumption. |
+| **Clock** | Replay clock, preserved venue timestamps and `supports_venue_time`. |
+| **Seeding & backfill** | Live and replay seed sources, lookback limits and whether missing history can be recovered. |
+| **Simulation & trading** | Simulator queue model, book lead and a link to the order entry page if supported. |
+| **Units** | Quantity units, contract multipliers and required instrument metadata. |
+| **Config hot-reload** | Which changes take effect live, how soon and what requires a restart. |
+| **Tardis support** | Availability and a link to [Tardis](../venues/market-data/tardis.md) when supported. |
+
+Put a `::: warning Watch out` callout immediately below the table. Explain
+the consequences of feed quirks for recording, replay and simulation.
+
+Use these level-two headings in order.
+
+1. **How the Feed Works**
+   - **Instruments** maps native IDs to instrument IDs and explains validation
+     and unit conversion.
+   - **Book** walks through snapshot seeding, update ordering, depth and how
+     the Engine combines streams.
+   - **Trades and book alignment** explains trade filtering, deduplication
+     and how to interpret the book at a trade.
+   - **Clock and latency** maps wire timestamps to recorded fields by stream.
+     Include fallbacks, measured clock drift and delivery delays.
+2. **Gaps and Validity** explains how gaps are detected, when the book
+   becomes invalid and how validity returns. Add **Recording history** for
+   dated changes that affect interpretation of older recordings.
+3. **Simulation** is required even when the venue has no live order entry.
+   State separately whether the simulator can match on receive time and on
+   [venue time](../concepts/execution-and-simulator-semantics.md#venue-time).
+   If simulation is unsupported, say so and explain why. Otherwise, name
+   the queue model and book lead, explain how the fill model uses book
+   updates and trades, and describe its assumptions. Flag any feed quirks
+   or limitations that affect simulated fill timing or quantity.
+4. **Recording and Development** includes **Configuration** with a copyable
+   `production-services.json` `recorders[]` entry and environment variables,
+   **Output** with file layout and stream contents, and **Venue documentation**
+   with links to the upstream specifications. Summarize transport choices
+   inline and use `::: details` for wire mappings and benchmark tables.
