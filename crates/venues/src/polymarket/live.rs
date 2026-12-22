@@ -256,7 +256,7 @@ pub(crate) fn connect_polymarket_live_venue_with_limits(
             .with_owner(config.credentials.api_key.clone());
             tracker.seed_existing_trades(&existing_trades);
 
-            let worker = PolymarketWorker {
+            let mut worker = PolymarketWorker {
                 instrument: config.instrument,
                 ws_url,
                 rest,
@@ -276,6 +276,7 @@ pub(crate) fn connect_polymarket_live_venue_with_limits(
                 limits,
             };
 
+            rt.block_on(worker.refresh_heartbeat())?;
             Ok((info, worker.run(socket, rx, output)))
         },
     )
@@ -423,6 +424,15 @@ impl PolymarketWorker {
         }
     }
 
+    async fn refresh_heartbeat(&mut self) -> Result<(), String> {
+        if self.enable_heartbeats {
+            let response = self.rest.post_heartbeat(self.heartbeat_id.as_deref()).await
+                .map_err(|err| format!("Polymarket heartbeat failed: {err}"))?;
+            self.heartbeat_id = Some(response.heartbeat_id);
+        }
+        Ok(())
+    }
+
     async fn run_session(
         &mut self,
         socket: &mut Socket,
@@ -502,12 +512,8 @@ impl PolymarketWorker {
                     }
                 }
                 _ = hb_tick.tick(), if self.enable_heartbeats => {
-                    match self.rest.post_heartbeat(self.heartbeat_id.as_deref()).await {
-                        Ok(resp) => self.heartbeat_id = Some(resp.heartbeat_id),
-                        Err(err) => {
-                            self.heartbeat_id = None;
-                            return live_session::disconnected(format!("heartbeat failed: {err}"));
-                        }
+                    if let Err(err) = self.refresh_heartbeat().await {
+                        return live_session::disconnected(err);
                     }
                 }
             }
@@ -959,9 +965,6 @@ impl PolymarketWorker {
         commands: &mut mpsc::Receiver<WorkerCommand>,
         output: &WorkerOutput,
     ) -> Result<Option<Socket>, ExecutionError> {
-        // Always reset the heartbeat chain so the recovered session starts fresh.
-        self.heartbeat_id = None;
-
         // Cancel resting orders on this market and poll until all fills, order
         // states, and on-chain CONDITIONAL balances settle.
         let mut settle_deadline = self.settlement_deadline(Instant::now() + self.limits.settle);
@@ -1024,6 +1027,8 @@ impl PolymarketWorker {
             Some(Err(err)) => return Err(ExecutionError::new(err)),
         };
 
+        // A User WS reconnect does not reset the API key's heartbeat.
+        self.refresh_heartbeat().await.map_err(ExecutionError::new)?;
         if drain_commands_during_recovery(commands, output, VENUE_NAME) {
             return Ok(None);
         }
