@@ -43,7 +43,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Price grid** | Startup checks `tick_size` is a positive integer multiple of `minPriceChange` (`price_tick`); off-tick orders are rejected locally without hitting the network |
 | **Size & notional limits** | Whole steps of `minOrderSizeChange` (`size_step`), >= `minOrderSize`, and <= `maxLimitOrderValue` (when set); checked locally before signing (`order_rules.rs` uses `units_per_step`, matching simulation) |
 | **Send times** | `send_start_ts` (immediately before HTTP dispatch, after signing) and `send_done_ts` (on HTTP reply) recorded on every submit, replace, cancel, and `massCancel` ([Latency Timestamps](../../core-workflow/post-trade-analysis.md#latency-timestamps)) |
-| **Rate limits** | HTTP `429` and rate-limit error codes map to `RejectReason::RateLimited` -> strategy backoff |
+| **Rate limits** | HTTP `429` (even with an empty body) and rate-limit error codes map to `RejectReason::RateLimited` -> strategy backoff |
 
 ## Fills and Fees
 
@@ -94,7 +94,7 @@ Shutdown:
 | --- | --- | --- |
 | **Local tick / size / notional check failure** | Reject | Rejected immediately without hitting REST (`InvalidPrice`, `InvalidSize`, `InvalidOrder`) |
 | **Definitive REST reject** (e.g. `POST_ONLY_FAILED`, `OrderNotLive`, `429`) | Reject / Backoff | Maps to `RejectReason`; reverts `cancel_requested` on failed cancel or rolls back parent with `CancelRejected(BatchRolledBack)` on failed replace; `429` triggers strategy backoff |
-| **Uncertain submit or replacement** | Recoverable until the reconnect deadline | Polls open orders and history for the external ID. If the order is neither open nor confirmed terminal by the deadline, attempts a market-wide cancellation and stops with the dead-man switch armed. |
+| **Uncertain submit or replacement** | Recoverable until the reconnect deadline | Refreshes the dead-man switch during reconnect and settlement. Each poll replays missed trades while checking open orders and history for the external ID. If the order is still unresolved at the deadline, attempts a market-wide cancellation and stops with the switch armed. |
 | **WS disconnect, 30 s silence, or ambiguous cancel transport error** | Recoverable | Rejects new submits while reconnecting, reconnects account WS, fetches `open` + `history` to index venue IDs, replays missed trades, emits `CancelRejected` for still-open `PendingCancel` orders, `CancelAccepted` / `Rejected` / `Expired` for absent orders, and verifies perp position. Failed reads are retried |
 | **Reconnect or its REST reads still failing after `60` s** | Fatal | Sends best-effort `massCancel` (DMS stays armed) and stops |
 | **Malformed `ORDER`/`TRADE` WS JSON or non-finite/non-positive trade values** | Fatal | Sends best-effort `massCancel` and stops |

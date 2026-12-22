@@ -255,6 +255,13 @@ impl OrderTracker {
         }
     }
 
+    pub(crate) fn is_terminal_external_id(&self, external_id: &str) -> bool {
+        self.external_to_internal
+            .get(external_id)
+            .and_then(|id| self.orders.get(id))
+            .is_some_and(|order| order.terminal)
+    }
+
     pub(crate) fn mark_terminal(&mut self, id: &InternalOrderId) {
         if let Some(order) = self.orders.get_mut(id) {
             order.terminal = true;

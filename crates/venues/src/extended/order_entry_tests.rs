@@ -67,7 +67,7 @@ struct FakeState {
     delayed_placement: bool,
     hidden_order: Option<Value>,
     next_venue_id: u64,
-    reject_next_place: Option<(u16, Value)>,
+    reject_next_place: Option<(u16, String)>,
     /// Paths whose next `GET` fails with a 503.
     fail_next_get: HashSet<&'static str>,
     hold_next_dms: Option<(
@@ -322,7 +322,7 @@ fn handle_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<FakeState
     }
     if method == "POST" && path == "/api/v1/user/order" {
         if let Some((status, err_body)) = st.reject_next_place.take() {
-            return (status, err_body.to_string());
+            return (status, err_body);
         }
         let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
         let ext_id = parsed["id"].as_str().unwrap_or("").to_owned();
@@ -376,6 +376,63 @@ fn startup_requires_a_working_dead_man_switch() {
         .err()
         .expect("a failed timer must prevent order entry");
     assert!(error.to_string().contains("deadmanswitch HTTP 503"), "{error}");
+}
+
+#[test]
+fn empty_429_backs_off_without_recovery() {
+    let server = FakeServer::start(FakeState {
+        reject_next_place: Some((429, String::new())),
+        ..Default::default()
+    });
+    let (mut venue, _) = connect_extended_live_venue(server.config()).unwrap();
+    venue.submit(submit_req("limited", Side::Buy, 46700.0, 0.001, true)).unwrap();
+    assert!(matches!(
+        poll_events(&mut venue, 1).as_slice(),
+        [OrderEvent::Rejected { reason: RejectReason::RateLimited(_), .. }]
+    ));
+    assert_eq!(server.state.lock().unwrap().mass_cancel_count, 0);
+}
+
+#[test]
+fn unresolved_submit_replays_other_fills_once_and_refreshes_switch() {
+    let server = FakeServer::start(Default::default());
+    let (mut venue, _) = connect_extended_live_venue(server.config()).unwrap();
+    venue.submit(submit_req("first", Side::Buy, 46700.0, 0.001, true)).unwrap();
+    for _ in 0..100 {
+        if !server.state.lock().unwrap().placed_bodies.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    {
+        let mut st = server.state.lock().unwrap();
+        let ext = st.placed_bodies[0]["id"].clone();
+        st.reject_next_place = Some((503, String::new()));
+        st.trades.push(json!({
+            "id": 777, "market": "BTC-USD", "orderId": 1, "externalOrderId": ext,
+            "side": "BUY", "price": "46700", "qty": "0.001", "fee": "0.0",
+            "tradeType": "TRADE", "createdTime": 1700000001000u64, "isTaker": false
+        }));
+    }
+    venue.submit(submit_req("pending", Side::Buy, 46700.0, 0.001, true)).unwrap();
+    let events = poll_events(&mut venue, 2);
+    assert!(matches!(
+        events.as_slice(),
+        [OrderEvent::Accepted { .. }, OrderEvent::Filled { internal_order_id, .. }]
+            if internal_order_id.as_str() == "first"
+    ), "{events:?}");
+
+    // Startup, immediate recovery refresh, then the next periodic refresh.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while server.state.lock().unwrap().dms_countdowns.len() < 3 {
+        venue.check_health().unwrap();
+        assert!(std::time::Instant::now() < deadline, "switch was not refreshed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(venue.poll().is_empty());
+    drop(venue);
+    let st = server.state.lock().unwrap();
+    assert!(st.dms_countdowns.iter().all(|&secs| secs == 30));
 }
 
 #[test]
@@ -665,7 +722,7 @@ fn failed_replace_emits_cancel_rejected_for_parent_and_rest_ws_rejects_map() {
     // 2. REST 429 rate-limit reject on submit.
     server.state.lock().unwrap().reject_next_place = Some((
         429,
-        json!({"status": "ERROR", "error": {"code": 429, "message": "rate limit"}}),
+        json!({"status": "ERROR", "error": {"code": 429, "message": "rate limit"}}).to_string(),
     ));
     venue
         .submit(submit_req("rl-1", Side::Buy, 46700.0, 0.001, true))
