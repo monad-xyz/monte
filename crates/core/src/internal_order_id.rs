@@ -2,7 +2,8 @@ use super::{ActorId, Side, StrategyId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     cmp::Ordering,
-    fmt,
+    collections::BTreeMap,
+    fmt::{self, Write},
     hash::{Hash, Hasher},
     sync::{Arc, OnceLock},
 };
@@ -15,14 +16,15 @@ struct Page {
     prefix: Arc<str>,
     group: u64,
     digits: u32,
-    labels: Option<Box<[OnceLock<String>; WIDTH as usize]>>,
+    labels: OnceLock<Box<[OnceLock<Box<str>>; WIDTH as usize]>>,
 }
 
-/// Cache the active prefix and nonce group for one side of an order manager.
+/// Keep one current page per actor so alternating actors can reuse their pages.
+/// An order manager uses a separate buffer for each side.
 #[derive(Default)]
 pub struct OrderIdBuffer {
-    key: Option<(StrategyId, ActorId, Side)>,
-    page: Option<Arc<Page>>,
+    key: Option<(StrategyId, Side)>,
+    pages: BTreeMap<ActorId, Arc<Page>>,
 }
 
 impl OrderIdBuffer {
@@ -35,28 +37,27 @@ impl OrderIdBuffer {
     ) -> InternalOrderId {
         let group = nonce / WIDTH;
         let digits = nonce.checked_ilog10().unwrap_or(0) + 1;
-        let prefix = match (&self.key, &self.page) {
-            (Some((s, a, d)), Some(page)) if s == strategy && a == actor && *d == side => {
-                if page.group == group && page.digits == digits {
-                    return InternalOrderId {
-                        page: page.clone(),
-                        nonce,
-                    };
-                }
-                page.prefix.clone()
+        if !matches!(&self.key, Some((s, d)) if s == strategy && *d == side) {
+            self.pages.clear();
+            self.key = Some((strategy.clone(), side));
+        }
+        let prefix = match self.pages.get(actor) {
+            Some(page) if page.group == group && page.digits == digits => {
+                return InternalOrderId {
+                    page: page.clone(),
+                    nonce,
+                };
             }
-            _ => {
-                self.key = Some((strategy.clone(), actor.clone(), side));
-                Arc::from(format!("{strategy}|{actor}|{}|", side.as_str()))
-            }
+            Some(page) => page.prefix.clone(),
+            None => Arc::from(format!("{strategy}|{actor}|{}|", side.as_str())),
         };
         let page = Arc::new(Page {
             prefix,
             group,
             digits,
-            labels: Some(Box::default()),
+            labels: OnceLock::new(),
         });
-        self.page = Some(page.clone());
+        self.pages.insert(actor.clone(), page.clone());
         InternalOrderId { page, nonce }
     }
 }
@@ -73,11 +74,18 @@ impl InternalOrderId {
         Self::from(value.into())
     }
     pub fn as_str(&self) -> &str {
-        match &self.page.labels {
-            None => &self.page.prefix,
-            Some(labels) => labels[(self.nonce % WIDTH) as usize]
-                .get_or_init(|| format!("{}{}", self.page.prefix, self.nonce)),
+        if self.page.digits == 0 {
+            return &self.page.prefix;
         }
+        // Sparse pages need no label storage until the first text consumer.
+        let labels = self.page.labels.get_or_init(Box::default);
+        labels[(self.nonce % WIDTH) as usize].get_or_init(|| {
+            let mut label =
+                String::with_capacity(self.page.prefix.len() + self.page.digits as usize);
+            label.push_str(&self.page.prefix);
+            write!(label, "{}", self.nonce).expect("writing to a String cannot fail");
+            label.into_boxed_str()
+        })
     }
 
     fn text(text: Arc<str>) -> Self {
@@ -86,7 +94,7 @@ impl InternalOrderId {
                 prefix: text,
                 group: 0,
                 digits: 0,
-                labels: None,
+                labels: OnceLock::new(),
             }),
             nonce: 0,
         }
@@ -238,6 +246,28 @@ mod tests {
     }
 
     #[test]
+    fn alternating_actors_reuse_pages_without_mixing_labels() {
+        let mut buffer = OrderIdBuffer::default();
+        let strategy = StrategyId::from("Strategy:test");
+        let actors = [ActorId::from("Quoter:a"), ActorId::from("Quoter:b")];
+        let ids: Vec<_> = (32..64)
+            .map(|n| buffer.next_id(&strategy, &actors[n as usize % 2], Side::Buy, n))
+            .collect();
+        for (i, id) in ids.iter().enumerate() {
+            let first = &ids[i / 16 * 16 + i % 2];
+            assert!(Arc::ptr_eq(&id.page, &first.page));
+            assert!(id.page.labels.get().is_none());
+        }
+        assert!(!Arc::ptr_eq(&ids[0].page, &ids[16].page));
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(
+                id.as_str(),
+                format!("{strategy}|{}|buy|{}", actors[i % 2], i + 32)
+            );
+        }
+    }
+
+    #[test]
     fn plain_lookups_do_not_materialize_labels() {
         let mut buffer = OrderIdBuffer::default();
         let mut make = |n| buffer.next_id(&"strategy".into(), &"actor".into(), Side::Buy, n);
@@ -247,23 +277,15 @@ mod tests {
         let ninety = make(90);
         assert!(nine < ninety);
         assert!(ninety > eight);
-        assert!(
-            ninety
-                .page
-                .labels
-                .as_ref()
-                .unwrap()
-                .iter()
-                .all(|l| l.get().is_none())
-        );
+        assert!(ninety.page.labels.get().is_none());
         assert_eq!(nine, nine.clone());
-        let labels = nine.page.labels.as_ref().unwrap();
-        assert!(labels.iter().all(|l| l.get().is_none()));
+        assert!(nine.page.labels.get().is_none());
         let cloned = nine.clone();
         std::thread::spawn(move || assert_eq!(cloned.as_str(), "strategy|actor|buy|9"))
             .join()
             .unwrap();
         assert_eq!(nine.as_str(), "strategy|actor|buy|9");
+        let labels = nine.page.labels.get().unwrap();
         assert_eq!(labels.iter().filter(|l| l.get().is_some()).count(), 1);
     }
 }
