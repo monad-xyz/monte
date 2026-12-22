@@ -8,11 +8,18 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+// Sharing a prefix also guarantees equal decimal width. This keeps the
+// width out of each ID and lets comparisons skip digit counting entirely.
+struct Prefix {
+    text: String,
+    width: u32,
+}
+
 /// Cache only immutable prefixes. An order manager uses one buffer per side.
 #[derive(Default)]
 pub struct OrderIdBuffer {
     key: Option<(StrategyId, Side)>,
-    prefixes: BTreeMap<ActorId, Arc<String>>,
+    prefixes: BTreeMap<ActorId, Arc<Prefix>>,
 }
 
 impl OrderIdBuffer {
@@ -27,34 +34,39 @@ impl OrderIdBuffer {
             self.prefixes.clear();
             self.key = Some((strategy.clone(), side));
         }
+        let width = digits(nonce);
         let prefix = match self.prefixes.get(actor) {
-            Some(prefix) => prefix.clone(),
-            None => {
-                let prefix = Arc::new(format!("{strategy}|{actor}|{}|", side.as_str()));
+            Some(prefix) if prefix.width == width => prefix.clone(),
+            _ => {
+                // Replace the cached prefix at powers of ten, also allowing
+                // the nonce to move backwards after a batch rollback.
+                let prefix = Arc::new(Prefix {
+                    text: format!("{strategy}|{actor}|{}|", side.as_str()),
+                    width,
+                });
                 self.prefixes.insert(actor.clone(), prefix.clone());
                 prefix
             }
         };
-        InternalOrderId(Repr::Generated {
+        InternalOrderId(Arc::new(Repr::Generated {
             prefix,
             nonce,
             label: OnceLock::new(),
-        })
+        }))
     }
 }
 
-/// A generated ID shares its prefix and owns its lazy wire spelling. Clones
-/// made after formatting share that spelling. Earlier clones render independently.
+/// Clones share one ID and its lazy wire spelling. The last clone releases
+/// the label independently of any other order with the same prefix.
 #[derive(Clone)]
-pub struct InternalOrderId(Repr);
+pub struct InternalOrderId(Arc<Repr>);
 
-#[derive(Clone)]
 enum Repr {
-    Text(Arc<str>),
+    Text(String),
     Generated {
-        prefix: Arc<String>,
+        prefix: Arc<Prefix>,
         nonce: u64,
-        label: OnceLock<Arc<str>>,
+        label: OnceLock<Box<str>>,
     },
 }
 
@@ -64,15 +76,15 @@ impl InternalOrderId {
     }
 
     pub fn as_str(&self) -> &str {
-        match &self.0 {
+        match self.0.as_ref() {
             Repr::Text(text) => text,
             Repr::Generated {
                 prefix,
                 nonce,
                 label,
             } => label.get_or_init(|| {
-                let mut text = String::with_capacity(prefix.len() + digits(*nonce) as usize);
-                text.push_str(prefix);
+                let mut text = String::with_capacity(prefix.text.len() + prefix.width as usize);
+                text.push_str(&prefix.text);
                 write!(text, "{nonce}").expect("writing to a String cannot fail");
                 text.into()
             }),
@@ -85,7 +97,11 @@ fn digits(n: u64) -> u32 {
 }
 
 impl Ord for InternalOrderId {
+    #[inline]
     fn cmp(&self, rhs: &Self) -> Ordering {
+        if Arc::ptr_eq(&self.0, &rhs.0) {
+            return Ordering::Equal;
+        }
         if let (
             Repr::Generated {
                 prefix: a,
@@ -97,21 +113,44 @@ impl Ord for InternalOrderId {
                 nonce: y,
                 ..
             },
-        ) = (&self.0, &rhs.0)
+        ) = (self.0.as_ref(), rhs.0.as_ref())
+            && Arc::ptr_eq(a, b)
         {
-            if Arc::ptr_eq(a, b) || a == b {
+            return x.cmp(y);
+        }
+        self.compare_other_prefix(rhs)
+    }
+}
+
+impl InternalOrderId {
+    #[inline(never)]
+    fn compare_other_prefix(&self, rhs: &Self) -> Ordering {
+        if let (
+            Repr::Generated {
+                prefix: a,
+                nonce: x,
+                ..
+            },
+            Repr::Generated {
+                prefix: b,
+                nonce: y,
+                ..
+            },
+        ) = (self.0.as_ref(), rhs.0.as_ref())
+        {
+            if a.text == b.text {
                 let (x, y) = (*x, *y);
                 // Compare matching decimal widths, then put the shorter
                 // spelling first when it is a prefix. The gap is at most 19.
-                let (dx, dy) = (digits(x), digits(y));
+                let (dx, dy) = (a.width, b.width);
                 return match dx.cmp(&dy) {
                     Ordering::Equal => x.cmp(&y),
                     Ordering::Less => x.cmp(&(y / 10u64.pow(dy - dx))).then(Ordering::Less),
                     Ordering::Greater => (x / 10u64.pow(dx - dy)).cmp(&y).then(Ordering::Greater),
                 };
             }
-            let n = a.len().min(b.len());
-            let order = a.as_bytes()[..n].cmp(&b.as_bytes()[..n]);
+            let n = a.text.len().min(b.text.len());
+            let order = a.text.as_bytes()[..n].cmp(&b.text.as_bytes()[..n]);
             if order != Ordering::Equal {
                 return order;
             }
@@ -140,12 +179,12 @@ impl Hash for InternalOrderId {
 }
 impl From<String> for InternalOrderId {
     fn from(s: String) -> Self {
-        Self(Repr::Text(s.into()))
+        Self(Arc::new(Repr::Text(s)))
     }
 }
 impl From<&str> for InternalOrderId {
     fn from(s: &str) -> Self {
-        Self(Repr::Text(s.into()))
+        Self::from(s.to_owned())
     }
 }
 impl fmt::Display for InternalOrderId {
@@ -226,8 +265,8 @@ mod tests {
         }
     }
 
-    fn generated(id: &InternalOrderId) -> (&Arc<String>, &OnceLock<Arc<str>>) {
-        let Repr::Generated { prefix, label, .. } = &id.0 else {
+    fn generated(id: &InternalOrderId) -> (&Arc<Prefix>, &OnceLock<Box<str>>) {
+        let Repr::Generated { prefix, label, .. } = id.0.as_ref() else {
             panic!("expected generated ID");
         };
         (prefix, label)
@@ -255,6 +294,26 @@ mod tests {
     }
 
     #[test]
+    fn width_changes_and_rollback_preserve_lexical_order_without_labels() {
+        let mut buffer = OrderIdBuffer::default();
+        let mut make = |n| buffer.next_id(&"strategy".into(), &"actor".into(), Side::Buy, n);
+        for exp in 1..=19 {
+            let boundary = 10u64.pow(exp);
+            let before = make(boundary - 1);
+            let after = make(boundary);
+            let restored = make(boundary - 1);
+            let earlier = make(boundary - 2);
+            assert!(after < before);
+            assert_eq!(before, restored);
+            assert!(earlier < restored);
+            assert!(Arc::ptr_eq(generated(&earlier).0, generated(&restored).0));
+            for id in [&before, &after, &restored, &earlier] {
+                assert!(generated(id).1.get().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn plain_lookups_do_not_materialize_labels() {
         let mut buffer = OrderIdBuffer::default();
         let mut make = |n| buffer.next_id(&"strategy".into(), &"actor".into(), Side::Buy, n);
@@ -271,6 +330,7 @@ mod tests {
         std::thread::spawn(move || assert_eq!(cloned.as_str(), "strategy|actor|buy|9"))
             .join()
             .unwrap();
+        assert!(generated(&nine).1.get().is_some());
         assert_eq!(nine.as_str(), "strategy|actor|buy|9");
         assert!(generated(&eight).1.get().is_none());
     }
@@ -283,7 +343,7 @@ mod tests {
         let canceled = make(2);
         assert_eq!(filled.as_str(), "strategy|actor|buy|1");
         assert_eq!(canceled.as_str(), "strategy|actor|buy|2");
-        let label = Arc::downgrade(generated(&canceled).1.get().unwrap());
+        let label = Arc::downgrade(&canceled.0);
         let cloned = canceled.clone();
         drop(canceled);
         assert!(label.upgrade().is_some());
