@@ -2,6 +2,24 @@
 
 Thank you for your interest in contributing! This guide covers how to set up your environment, run tests, review fixtures, and submit pull requests.
 
+## Reviewing fork pull requests
+
+Review, build and run fork changes only in a disposable environment such as
+a fresh Codespace without secrets, write credentials, SSH agent forwarding,
+a control repo or venue keys. Inspect agent settings, hooks, instructions
+and devcontainer files from a trusted checkout before loading the branch.
+Never open a fork branch in a trusted agent session on a control host.
+
+For optional local Claude Code guards, review the scripts and settings in
+`examples/maintainer-hooks/` at a trusted revision. Copy the scripts into
+`~/.config/monte/hooks/` outside the checkout and merge the example hooks
+into your user settings. Keep those copies private and review updates manually.
+
+A code owner reviewing changes to agent settings or instructions from a
+fork should apply the `agent-ok-<head SHA>` label after inspecting the
+diff. The label applies to that commit only.
+
+
 Before making substantial changes, also read [AGENTS.md](AGENTS.md) (our detailed engineering checklists for signals, parsers, market-data sources, trading venues, and actors) and the [Glossary](docs/glossary.md) so terminology stays consistent across code, configs, and docs.
 
 ---
