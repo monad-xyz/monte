@@ -86,6 +86,21 @@ cargo run --release -p monte-signal-sampling --bin signal_sampling -- \
   --output-path /tmp/kuru2-depth.csv
 ```
 
+To run compatible specs together, add `--also-sample <spec.json> <output.csv>` once
+per extra spec. The Rust CLI reads market data once. Each spec keeps its own
+Signal state, samplers, lookaheads and output file.
+
+```sh
+cargo run --release -p monte-signal-sampling --bin signal_sampling -- \
+  --spec /path/to/first.json --output-path /tmp/first.csv \
+  --also-sample /path/to/second.json /tmp/second.csv
+```
+
+Use the same initialization, start and end times, feeds in the same order,
+feed settings and clock schedules. Clock samplers must have the same intervals
+and positions in the sampler list. Use distinct output paths. This option
+supports CSV only. Each file is published separately after all runs finish.
+
 ## Samplers
 
 Exported from `monte.signal_sampling`; implemented in
