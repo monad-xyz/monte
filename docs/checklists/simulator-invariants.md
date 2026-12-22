@@ -66,6 +66,11 @@ depth. Set its limit to isolate the levels under test.
 - [ ] Place two orders behind known depth. Trade less than, exactly, then
   more than the queue ahead in separate runs. Check FIFO at equal prices,
   best price first on a trade through, and total fills bounded by the print.
+- [ ] Where book updates can fill resting orders without a trade print,
+  move a one-unit ask through a resting two-unit simulated bid. Keep the
+  real book uncrossed. Verify one unit fills at the bid price. Repeat the
+  same book image, then send a buy IOC limited to that ask. Neither should
+  fill another unit.
 - [ ] Replay a trade and its corresponding depth reduction in each ordering
   the venue publishes. Count the reduction once. Check cancels ahead and
   behind, and a level leaving and reentering a depth-limited snapshot.
