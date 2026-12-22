@@ -1,9 +1,10 @@
 use super::*;
 use crate::CSV_WRITE_BUFFER_BYTES;
-use crate::cli::{create_temp_output_file, resolve_existing_prefix};
+use crate::cli::{create_output_parent, create_temp_output_file};
 use anyhow::{Context, ensure};
 use monte_engine::{ClockTick, EventLoopHandler, MarketDataPacket};
 use std::io::BufWriter;
+use std::path::Path;
 
 /// One replay and clock schedule, with independent engines, samplers and writers.
 struct Handlers<'a>(Vec<SampleTableCsvHandler<'a, 'a>>);
@@ -60,12 +61,24 @@ pub(crate) fn write_shared(
         compatible(&configs[0].0, &config).with_context(|| path.display().to_string())?;
         configs.push((config, dest));
     }
+    // Resolve parent components (including new/..) after creating them. A
+    // rename replaces the final entry itself, even when it is a symlink.
+    for (_, path) in &configs {
+        create_output_parent(path)?;
+    }
     let mut destinations = std::collections::BTreeSet::new();
     let mut runs = Vec::new();
     let mut outputs = Vec::new();
     for (config, path) in configs {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let name = path
+            .file_name()
+            .context("sampling output requires a filename")?;
         ensure!(
-            destinations.insert(resolve_existing_prefix(&path)?),
+            destinations.insert(parent.canonicalize()?.join(name)),
             "duplicate sampling destination {}",
             path.display()
         );
@@ -103,7 +116,27 @@ pub(crate) fn write_shared(
                 )
                 .collect(),
         );
+        #[cfg(not(feature = "profiling"))]
         first.event_loop.run_replay(&mut stream, &mut handlers)?;
+        #[cfg(feature = "profiling")]
+        {
+            let enabled = handlers.0[0].signal_sampling.profile.enabled();
+            let elapsed =
+                run_profiled_replay(&mut first.event_loop, &mut stream, &mut handlers, enabled)?;
+            // All jobs see the same input. Charge the shared load time once.
+            for handler in &mut handlers.0 {
+                let profile = &mut handler.signal_sampling.profile;
+                profile.packets_loaded = stream.packet_count() as u64;
+                profile.updates_loaded = stream.update_count() as u64;
+            }
+            if enabled {
+                handlers.0[0]
+                    .signal_sampling
+                    .profile
+                    .replay_load_total
+                    .record(elapsed);
+            }
+        }
         stream.take_error()?;
     }
     for (run, (writer, _, path)) in runs.iter_mut().zip(&mut outputs) {
@@ -116,7 +149,10 @@ pub(crate) fn write_shared(
             .with_context(|| format!("failed to write {}", path.display()))?;
         #[cfg(feature = "profiling")]
         if let Some(summary) = run.profiling_summary() {
-            eprintln!("{summary}");
+            eprintln!(
+                "sampling output {} (shared replay timed on first output):\n{summary}",
+                path.display()
+            );
         }
     }
     runs[0].replay.write_provenance_if_configured()?;

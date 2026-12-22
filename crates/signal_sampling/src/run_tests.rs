@@ -357,6 +357,16 @@ fn shared_sampling_matches_separate_runs_and_checks_clocks_before_writing() {
     assert!(write().is_err());
     assert!(!first.exists() && !second.exists());
     std::fs::write(&spec, make_second(1000)).unwrap();
+    let error = shared::write_shared(
+        base.clone(),
+        root.join("missing/../second.csv"),
+        vec![(spec.clone(), second.clone())],
+        Some(fixture_root()),
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("duplicate sampling destination"));
+    assert!(!second.exists());
     write().unwrap();
     assert_eq!(std::fs::read_to_string(first).unwrap(), unchunked_csv(base));
     assert_eq!(

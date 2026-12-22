@@ -71,7 +71,7 @@ fn resolve_confined_spec_output_path(spec_output_path: &str, sampling_root: &Pat
     Ok(resolved_candidate)
 }
 
-pub(crate) fn resolve_existing_prefix(path: &Path) -> Result<PathBuf> {
+fn resolve_existing_prefix(path: &Path) -> Result<PathBuf> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {

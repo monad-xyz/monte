@@ -1007,6 +1007,49 @@ class SignalSamplingSpecTests(unittest.TestCase):
             self.assertNotIn("--also-sample", mixed.args)
             self.assertTrue((root / "ask.csv").exists())
 
+    def test_failed_replacements_preserve_cached_csv_and_spec(self) -> None:
+        def spec(side, **kwargs):
+            signal = BookField("KURU1.MONUSDC", side, "price", 0)
+            return SignalSamplingSpec(
+                signals=[signal],
+                output_signals=[signal],
+                samplers=[ClockSampler(1000)],
+                start_ts="2026-05-26T00:00:00 GMT",
+                end_ts="2026-05-26T00:03:00 GMT",
+                **kwargs,
+            )
+
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            env = {
+                "SIGNAL_SAMPLING_ROOT": root,
+                "MARKET_DATA_ROOT": self.FIXTURES / "market_data",
+            }
+            bid = spec("bid", name="price")
+            SignalSampling.run(bid, env=env)
+            folder = root / "price"
+            saved_spec = folder / "spec.json"
+            original = {p.name: p.read_bytes() for p in folder.iterdir()}
+
+            # The second rename fails after Rust publishes its first output.
+            bad_output = root / "directory"
+            bad_output.mkdir()
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                SignalSampling.run_many(
+                    [spec("ask", name="price"), spec("bid", output_path=bad_output)],
+                    env=env,
+                )
+            self.assertIn("failed to move", error.exception.stderr)
+            self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()}, original)
+            with self.assertRaises(subprocess.CalledProcessError):
+                SignalSampling.run(spec("ask", name="price", output_format="invalid"), env=env)
+            self.assertEqual(saved_spec.read_bytes(), original["spec.json"])
+
+            # Repair a stale spec left by an older failed standalone run.
+            saved_spec.write_text(spec("ask", name="price").to_json())
+            self.assertIn("reused sampling", SignalSampling.run(bid, env=env).stdout)
+            self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()}, original)
+
     def test_run_many_rejects_conflicts_without_publishing_results(self) -> None:
         with self.assertRaisesRegex(ValueError, "at least one"):
             SignalSampling.run_many([])

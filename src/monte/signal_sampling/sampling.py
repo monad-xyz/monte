@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
@@ -288,11 +289,11 @@ class SignalSampling:
             raise ValueError("run_many requires at least one sampling spec")
         sampling_env = _sampling_env(env)
         command, binary = _sampling_command_and_binary(binary_path, sampling_env)
-        with TemporaryDirectory(prefix="monte-sampling-spec-") as tmpdir:
+        with ExitStack() as stack:
+            tmpdir = stack.enter_context(TemporaryDirectory(prefix="monte-sampling-spec-"))
             jobs = [
                 _prepare_sampling(
                     spec, command, sampling_env, binary, Path(tmpdir) / f"{i}.json",
-                    shared=len(specs) > 1,
                 )
                 for i, spec in enumerate(specs)
             ]
@@ -305,19 +306,35 @@ class SignalSampling:
                         raise ValueError(f"duplicate sampling destination {path}")
                     destinations.add(resolved)
 
-            pending = [job for job in jobs if not job.reusable()]
+            pending = []
+            for job in jobs:
+                if job.reusable():
+                    job.save_spec()
+                else:
+                    pending.append(job)
+
+            # Rust renames CSVs individually. Keep managed batch outputs away
+            # from existing cache entries until every rename has succeeded.
+            outputs = []
+            for job in pending or jobs:
+                output = job.output_path
+                if len(pending) > 1 and job.metadata is not None:
+                    output.parent.mkdir(parents=True, exist_ok=True)
+                    stage = stack.enter_context(TemporaryDirectory(dir=output.parent))
+                    output = Path(stage) / output.name
+                outputs.append(output)
+
             first, *others = pending or jobs
             args = [*command, "--spec", str(first.spec_path)]
-            if not first.named_output:
-                args.extend(["--output-path", str(first.output_path)])
-            for job in others:
-                args.extend(["--also-sample", str(job.spec_path), str(job.output_path)])
+            if not first.named_output or outputs[0] != first.output_path:
+                args.extend(["--output-path", str(outputs[0])])
+            for job, output in zip(others, outputs[1:]):
+                args.extend(["--also-sample", str(job.spec_path), str(output)])
             if not pending:
                 stdout = "".join(f"reused sampling {job.output_path}\n" for job in jobs)
                 return subprocess.CompletedProcess(args, 0, stdout, "")
 
             for job in pending:
-                job.spec_path.parent.mkdir(parents=True, exist_ok=True)
                 job.spec_path.write_text(f"{job.spec_json}\n", encoding="utf-8")
             result = subprocess.run(
                 args,
@@ -327,12 +344,19 @@ class SignalSampling:
                 cwd=_repo_root(),
                 env=sampling_env,
             )
-            for job in pending:
+            for job, output in zip(pending, outputs):
                 if job.metadata is not None:
-                    if job.spec_path != job.cached_spec_path:
-                        job.cached_spec_path.parent.mkdir(parents=True, exist_ok=True)
-                        job.cached_spec_path.write_text(f"{job.spec_json}\n", encoding="utf-8")
+                    # A failure during publication must leave a cache miss.
+                    job.metadata_path.unlink(missing_ok=True)
+                    if output != job.output_path:
+                        output.replace(job.output_path)
+                    job.save_spec()
                     _write_sampling_metadata(job.metadata_path, job.metadata)
+            # Callers use the returned paths to locate hash-named outputs.
+            published = {
+                str(output): str(job.output_path) for job, output in zip(pending, outputs)
+            }
+            result.args = [published.get(arg, arg) for arg in args]
             return result
 
     @staticmethod
@@ -520,6 +544,10 @@ class _SamplingJob:
             return (self.output_path,)
         return self.output_path, self.cached_spec_path, self.metadata_path
 
+    def save_spec(self) -> None:
+        self.cached_spec_path.parent.mkdir(parents=True, exist_ok=True)
+        self.cached_spec_path.write_text(f"{self.spec_json}\n", encoding="utf-8")
+
     def reusable(self) -> bool:
         return self.metadata is not None and _can_reuse_sampling(
             self.output_path,
@@ -536,8 +564,6 @@ def _prepare_sampling(
     env: Mapping[str, str],
     binary: JsonObject,
     temporary_spec: Path,
-    *,
-    shared: bool,
 ) -> _SamplingJob:
     spec_json = spec.to_json(indent=2)
     sampling_id = _sampling_run_id(
@@ -559,8 +585,7 @@ def _prepare_sampling(
     )
     return _SamplingJob(
         spec_json,
-        # Keep cached specs intact if Rust rejects a batch.
-        temporary_spec if shared else output_path.parent / SAMPLING_SPEC_FILENAME,
+        temporary_spec,
         output_path,
         spec.name is not None,
         metadata,
