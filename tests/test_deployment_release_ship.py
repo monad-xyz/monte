@@ -249,6 +249,7 @@ class InstallBundleScriptTests(unittest.TestCase):
         self,
         commit: str,
         *,
+        executable: Path | None = None,
         include_sha256sums: bool = True,
         sha256sums_override: str | None = None,
         extra_unlisted_binary: str | None = None,
@@ -259,7 +260,7 @@ class InstallBundleScriptTests(unittest.TestCase):
         (stage / "COMMIT").write_text(commit + "\n")
         # A real dynamic executable, so readelf sees actual dependencies.
         bot = stage / "bin" / "monte_bot"
-        shutil.copy(shutil.which("true"), bot)
+        shutil.copy(executable or shutil.which("true"), bot)
         if include_sha256sums:
             manifest = (
                 sha256sums_override
@@ -371,10 +372,42 @@ class InstallBundleScriptTests(unittest.TestCase):
         self.assertEqual(_git(self.checkout, "rev-parse", "HEAD"), self.first)
         self.assertEqual(self._release("monte_bot").read_text(), "old")
 
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_refuses_unavailable_library_version_before_updating_checkout_or_binaries(self) -> None:
+        # Link against a build-only version of a library present on the target.
+        # The archive and the SONAME are valid, but the target lacks this version.
+        root = Path(self._tmp.name)
+        (root / "library.c").write_text("int example(void) { return 0; }\n")
+        (root / "versions.map").write_text("GLIBCXX_3.4.99 { global: example; };\n")
+        (root / "program.c").write_text("int example(void); int main(void) { return example(); }\n")
+        subprocess.run(
+            ["cc", "-shared", "-fPIC", "-Wl,-soname,libstdc++.so.6", "-Wl,--version-script=versions.map",
+             "-o", "library.so", "library.c"],
+            cwd=root, check=True,
+        )
+        subprocess.run(["cc", "program.c", "./library.so", "-o", "program"], cwd=root, check=True)
+        self._write_bundle(self.second, executable=root / "program")
+
+        result = self._install()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("libstdc++.so.6", result.stderr)
+        self.assertIn("GLIBCXX_3.4.99", result.stderr)
+        self.assertEqual(_git(self.checkout, "rev-parse", "HEAD"), self.first)
+        self.assertEqual((self.checkout / "file").read_text(), "one\n")
+        self.assertEqual(self._release("monte_bot").read_bytes(), b"old")
+        self.assertEqual(self._release("untouched").read_bytes(), b"keep")
+
     def test_refuses_a_binary_this_host_cannot_link(self) -> None:
         self._write_bundle(self.second)
         fake_readelf = self.fake_bin / "readelf"
-        fake_readelf.write_text("#!/bin/sh\necho 'Name: GLIBC_2.99'\n")
+        readelf = shlex.quote(shutil.which("readelf"))
+        fake_readelf.write_text(
+            "#!/bin/sh\n"
+            'if [ "$2" = target/ship-incoming/bin/monte_bot ]; then\n'
+            f"""  {readelf} "$@" | sed 's/Name: GLIBC_[0-9.]*/Name: GLIBC_2.99/g'\n"""
+            f'else exec {readelf} "$@"; fi\n'
+        )
         fake_readelf.chmod(0o755)
 
         result = self._install()

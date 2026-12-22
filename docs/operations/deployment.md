@@ -360,10 +360,11 @@ and repo path.
 - Each target checks the uploaded archive against the builder's digest before
   extraction. It checks `SHA256SUMS` for every binary and verifies the commit
   is on the configured branch at origin. Install `binutils` on Debian or Ubuntu
-  targets for `readelf`, which inspects direct dependencies and the required
-  glibc version. The helper then fast-forwards the checkout and installs the
-  binaries in `target/release`. Hosts are updated individually. Check which
-  targets finished if the run stops midway.
+  targets for `readelf`. The Python 3 helper inspects binaries without loading
+  them and checks that each direct dependency in the target library cache
+  provides every required symbol version. It then fast-forwards the checkout
+  and installs the binaries in `target/release`. Hosts are updated individually.
+  Check which targets finished if the run stops midway.
 - Nothing is restarted automatically; restart services when ready.
 - Set `"build_release": false` in target host configs so `hosts.py` does not
   build on them either.
