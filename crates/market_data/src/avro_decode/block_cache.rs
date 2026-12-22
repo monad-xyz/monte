@@ -5,7 +5,7 @@ use super::decompress_zstd_block;
 use anyhow::Result;
 use std::{
     fs::{self, File},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -18,6 +18,20 @@ pub(super) fn directory() -> Option<PathBuf> {
     let directory = PathBuf::from(root).join("monte-avro-zstd-v1");
     fs::create_dir_all(&directory).ok()?;
     Some(directory)
+}
+
+fn read_entry(path: &Path) -> Option<Vec<u8>> {
+    let file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len > MAX_ENTRY as u64 {
+        return None;
+    }
+    // Bound the read even if the file grows after the metadata check.
+    let mut entry = Vec::with_capacity(len as usize);
+    file.take(MAX_ENTRY as u64 + 1)
+        .read_to_end(&mut entry)
+        .ok()?;
+    (entry.len() <= MAX_ENTRY).then_some(entry)
 }
 
 fn hit<'a>(entry: &'a [u8], raw: &[u8]) -> Option<&'a [u8]> {
@@ -36,7 +50,7 @@ pub(super) fn decompress(directory: &Path, raw: &[u8], out: &mut Vec<u8>) -> Res
     }
     let slot = crc32fast::hash(raw) % SLOTS;
     let path = directory.join(format!("{slot:04x}.block"));
-    if let Ok(entry) = fs::read(&path)
+    if let Some(entry) = read_entry(&path)
         && let Some(decoded) = hit(&entry, raw)
     {
         out.clear();
@@ -89,7 +103,12 @@ mod tests {
         assert_eq!(out, data);
         let mut damaged = entry.clone();
         *damaged.last_mut().unwrap() ^= 1;
-        for bad in [&damaged[..], &entry[..3]] {
+        // An oversized slot must miss even if its payload passes the checksum.
+        let mut oversized = entry.clone();
+        oversized.resize(MAX_ENTRY + 1, 0);
+        let checksum = crc32fast::hash(&oversized[HEADER + raw.len()..]);
+        oversized[4..HEADER].copy_from_slice(&checksum.to_le_bytes());
+        for bad in [&damaged[..], &entry[..3], &oversized[..]] {
             fs::write(&path, bad).unwrap();
             out.clear();
             decompress(&root, &raw, &mut out).unwrap();
