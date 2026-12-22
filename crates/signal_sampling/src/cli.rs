@@ -164,21 +164,23 @@ impl Drop for TempFileGuard {
     }
 }
 
-pub(crate) fn create_temp_output_file(output_path: &Path) -> Result<(File, TempFileGuard)> {
-    create_output_parent(output_path)?;
-    let parent = output_path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = output_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("output");
-    let pid = std::process::id();
+/// Give every temporary file in one batch the same suffix. Exclusive creation
+/// then checks destination aliases using the output filesystem's own rules.
+pub(crate) struct OutputBatch(u64);
 
-    for _ in 0..128 {
-        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp_path = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+impl OutputBatch {
+    pub(crate) fn new() -> Self {
+        Self(TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub(crate) fn create(&self, output: &Path) -> io::Result<(File, TempFileGuard)> {
+        let name = output.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "sampling output requires a filename")
+        })?;
+        let mut temporary = std::ffi::OsString::from(".");
+        temporary.push(name);
+        temporary.push(format!(".{}.{}.tmp", std::process::id(), self.0));
+        let path = output.with_file_name(temporary);
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -186,21 +188,22 @@ pub(crate) fn create_temp_output_file(output_path: &Path) -> Result<(File, TempF
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NOFOLLOW);
         }
-        match options.open(&temp_path) {
-            Ok(file) => return Ok((file, TempFileGuard { path: Some(temp_path) })),
+        let file = options.open(&path)?;
+        Ok((file, TempFileGuard { path: Some(path) }))
+    }
+}
+
+pub(crate) fn create_temp_output_file(output_path: &Path) -> Result<(File, TempFileGuard)> {
+    create_output_parent(output_path)?;
+    for _ in 0..128 {
+        match OutputBatch::new().create(output_path) {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!("failed to create temporary file {}", temp_path.display())
-                });
-            }
+            result => return result.with_context(|| {
+                format!("failed to create temporary file for {}", output_path.display())
+            }),
         }
     }
-
-    bail!(
-        "failed to create unique temporary file in {}",
-        parent.display()
-    )
+    bail!("failed to create unique temporary file for {}", output_path.display())
 }
 
 #[derive(Default)]
@@ -410,6 +413,24 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn batch_uses_the_filesystems_filename_comparison() {
+        let base = make_temp_dir("batch-case");
+        fs::write(base.join("Probe"), "").unwrap();
+        let insensitive = base.join("probe").exists();
+        let batch = OutputBatch::new();
+        {
+            let _first = batch.create(&base.join("Bid.csv")).unwrap();
+            let second = batch.create(&base.join("bid.csv"));
+            if insensitive {
+                assert!(matches!(second, Err(err) if err.kind() == io::ErrorKind::AlreadyExists));
+            } else {
+                assert!(second.is_ok());
+            }
+        }
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

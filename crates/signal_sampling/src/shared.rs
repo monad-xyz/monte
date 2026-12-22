@@ -1,10 +1,9 @@
 use super::*;
 use crate::CSV_WRITE_BUFFER_BYTES;
-use crate::cli::{create_output_parent, create_temp_output_file};
+use crate::cli::{OutputBatch, create_output_parent};
 use anyhow::{Context, ensure};
 use monte_engine::{ClockTick, EventLoopHandler, MarketDataPacket};
 use std::io::BufWriter;
-use std::path::Path;
 
 /// One replay and clock schedule, with independent engines, samplers and writers.
 struct Handlers<'a>(Vec<SampleTableCsvHandler<'a, 'a>>);
@@ -61,33 +60,27 @@ pub(crate) fn write_shared(
         compatible(&configs[0].0, &config).with_context(|| path.display().to_string())?;
         configs.push((config, dest));
     }
-    // Resolve parent components (including new/..) after creating them. A
-    // rename replaces the final entry itself, even when it is a symlink.
-    for (_, path) in &configs {
-        create_output_parent(path)?;
-    }
-    let mut destinations = std::collections::BTreeSet::new();
+    let batch = OutputBatch::new();
     let mut runs = Vec::new();
     let mut outputs = Vec::new();
     for (config, path) in configs {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let name = path
-            .file_name()
-            .context("sampling output requires a filename")?;
-        ensure!(
-            destinations.insert(parent.canonicalize()?.join(name)),
-            "duplicate sampling destination {}",
-            path.display()
-        );
+        create_output_parent(&path)?;
+        let (file, guard) = match batch.create(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                bail!(
+                    "duplicate sampling destination or existing temporary file for {}",
+                    path.display()
+                )
+            }
+            result => result.with_context(|| {
+                format!("failed to create temporary file for {}", path.display())
+            })?,
+        };
         runs.push(HistoricalSignalSamplingRun::new_with_registry(
             config,
             root.clone(),
             registry,
         )?);
-        let (file, guard) = create_temp_output_file(&path)?;
         outputs.push((
             BufWriter::with_capacity(CSV_WRITE_BUFFER_BYTES, file),
             guard,

@@ -990,6 +990,15 @@ class SignalSamplingSpecTests(unittest.TestCase):
             result = SignalSampling.run_many([named, hashed, explicit], env=env)
             self.assertEqual(result.args.count("--also-sample"), 2)
             hashed_path = Path(result.args[result.args.index("--also-sample") + 2])
+            self.assertEqual(
+                result.output_paths,
+                (root / "bid" / "samples.csv", hashed_path, root / "ask.csv"),
+            )
+            self.assertEqual(Path(result.args[result.args.index("--spec") + 1]), root / "bid" / "spec.json")
+            self.assertEqual(
+                Path(result.args[result.args.index("--also-sample") + 1]),
+                hashed_path.parent / "spec.json",
+            )
             for path, side, field in [
                 (root / "bid" / "samples.csv", "bid", "price"),
                 (hashed_path, "ask", "quantity"),
@@ -1002,8 +1011,12 @@ class SignalSamplingSpecTests(unittest.TestCase):
             self.assertIn("reused sampling", SignalSampling.run(hashed, env=env).stdout)
             reused = SignalSampling.run_many([named, hashed], env=env)
             self.assertEqual(reused.stdout.count("reused sampling"), 2)
+            self.assertEqual(reused.output_paths, result.output_paths[:2])
+            self.assertTrue(Path(reused.args[reused.args.index("--spec") + 1]).is_file())
             (root / "ask.csv").unlink()
-            mixed = SignalSampling.run_many([named, explicit], env=env)
+            mixed = SignalSampling.run_many([hashed, explicit], env=env)
+            self.assertEqual(mixed.output_paths, (hashed_path, root / "ask.csv"))
+            self.assertIn(f"reused sampling {hashed_path}", mixed.stdout)
             self.assertNotIn("--also-sample", mixed.args)
             self.assertTrue((root / "ask.csv").exists())
 
@@ -1072,9 +1085,16 @@ class SignalSamplingSpecTests(unittest.TestCase):
                     end_ts="2026-05-26T00:03:00 GMT",
                 )
 
+            for jobs in ([spec("a", 100)], [spec("a", 100), spec("b", 100)]):
+                with self.assertRaisesRegex(ValueError, "SIGNAL_SAMPLING_ROOT"):
+                    SignalSampling.run_many(jobs, env={**env, "SIGNAL_SAMPLING_ROOT": ""})
             with self.assertRaisesRegex(ValueError, "duplicate sampling destination"):
                 SignalSampling.run_many([spec("a", 100), spec("a", 200)], env=env)
             self.assertFalse((root / "a").exists())
+            (root / "Probe").touch()
+            if (root / "probe").exists():
+                with self.assertRaisesRegex(ValueError, "duplicate sampling destination"):
+                    SignalSampling.run_many([spec("A", 100), spec("a", 100)], env=env)
             with self.assertRaises(subprocess.CalledProcessError) as error:
                 SignalSampling.run_many([spec("a", 100), spec("b", 200)], env=env)
             self.assertIn("clock schedules", error.exception.stderr)
@@ -1134,6 +1154,11 @@ output_path.write_text("timestamp,value\\n1,2\\n")
             )
             self.assertEqual(count_path.read_text(), "1")
             self.assertEqual(reused_output_path, output_path)
+            for run in (first, reused):
+                self.assertEqual(
+                    Path(run.args[run.args.index("--spec") + 1]),
+                    output_path.parent / "spec.json",
+                )
             self.assertIn("reused sampling", reused.stdout)
 
             changed_spec = SignalSamplingSpec(
