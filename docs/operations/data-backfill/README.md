@@ -206,13 +206,18 @@ PYTHONPATH=src python3 scripts/market_data/backfill.py run \
 ## Perpetual Funding
 
 Set `include_funding=True` on `StrategySimulation` or `StrategySimulationBatch`
-to replay historical funding for simulated perpetuals on the venues below. Reference
-feeds, spot markets and other venues incur no funding. Leave it off to reproduce
-runs made before the archive was available.
+to replay funding for simulated perpetuals and nonzero perpetual starting
+positions, including static hedges. Each case uses its own starting positions
+when supplied, even an empty map. Spot markets and feeds used only as
+references incur no funding. An unsupported perpetual fails preflight when
+funding is enabled. Leave funding off to reproduce earlier simulations.
 
 At each settlement in `[start_ns, end_ns)`, after packets, clock ticks and
 responses delivered by that timestamp, each case applies the following cash flow
-to its own position.
+to its own position. On venue time this includes fills executed by settlement
+even if their responses are still in flight. Response latency still delays
+when the strategy sees those fills. On receive time the position follows
+delivered fills.
 
 ```text
 payment = -signed_position * reference_price * funding_rate
@@ -290,8 +295,17 @@ cannot be substituted for these files.
 Sparse settlements use one daily Avro segment
 per instrument at `YYYY/MM/DD/<start_ns>_<end_ns>.avro`. The current day's
 `<start_ns>.avro` is replaced atomically and readable locally through the last
-query. Closed days enter the segment spool and become available remotely
-after upload and manifest export.
+query. Each hourly run also publishes a rolling copy of each verified open
+segment to `univ/funding-open/v1/<instrument>.avro`. Grant the collector write
+access to this prefix and researchers read access. Local and remote Python
+simulations fetch just the requested instruments for today into
+`<funding_root>/.funding-open/`. Replay checks the instrument, coverage and
+row count and fails if a snapshot ends before the requested window. For
+example, a sync through 10:05 UTC cannot support replay through 10:30 yet.
+
+Closed days enter the segment spool and become available remotely after
+upload and manifest export. Finalized files always take precedence. Rolling
+copies stay outside the spool and catalog.
 
 To backfill an individual instrument, including an unregistered one, run
 the following from the checkout with the release binary built. Use
@@ -309,6 +323,27 @@ target/release/funding_sync --instrument BINANCE.BTCUSDTP \
 
 For a private local archive, set `MARKET_DATA_SEGMENT_SPOOL=none`.
 
+### Collection health
+
+The independent `monte-funding-health.timer` checks coverage at 35 minutes
+past each UTC hour, even when the sync timer stops. To inspect the result
+on the collector host, run the following commands.
+
+```bash
+PYTHONPATH=src python3 -m monte.deployment.funding check
+journalctl -u monte-funding-sync.service -u monte-funding-health.service -p err
+```
+
+The check reads `/var/lib/monte-funding-sync/status.json` and exits nonzero
+if a run failed, a report is missing or two hours behind, today's coverage
+is incomplete, or a gap has remained unresolved for 24 hours. Registry,
+collection, snapshot upload and current coverage failures also fail the
+systemd job. Historical
+gaps appear in the journal at error priority after 24 hours and remain in
+the check until reconciliation clears them or the market is deregistered.
+Some venues have permanent history gaps. Inspect the reported days before
+retrying a backfill.
+
 ### Coverage
 
 Several APIs return only a rolling history. The collector keeps archived
@@ -324,14 +359,19 @@ cash flow. The archive cannot distinguish all missing observations.
 The collector checks observed settlement intervals, allowing changes between
 one, two, four and eight hours. It withholds days with unexpected gaps,
 isolated longer intervals or overdue settlements based on the last interval.
-The scheduled job continues with the remaining days and retries gaps daily.
+When the last interval lengthens, the collector withholds the affected days
+until another settlement can confirm a cadence change. The scheduled job
+continues with the remaining days and retries gaps daily.
 An explicit backfill reports an error for incomplete days. A sustained
 change in cadence can resemble missing rows, so this check cannot prove
 the historical schedule was complete. Each header stores the queried
 interval and row count independently of the events. A covered window with
 zero settlements is valid.
 
-Simulations read the sibling `univ` tree or an explicit `funding_root`.
+After midnight UTC, only a finalized file can cover the previous day.
+A cached rolling copy cannot substitute for a withheld or missing day.
+Simulations use an explicit `funding_root`, then `MONTE_FUNDING_ROOT`, then
+the sibling `univ` tree.
 The Python wrapper can fetch missing partitions via the configured object
 store (`MARKET_DATA_RCLONE_REMOTE`, `MONTE_RCLONE_REMOTE` or S3 settings).
 Remote research prefetch includes `univ`. The Rust CLI reads local files.
