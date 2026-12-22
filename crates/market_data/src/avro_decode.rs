@@ -1209,22 +1209,20 @@ impl<'de> de::VariantAccess<'de> for Decoder<'_, 'de> {
 /// drops, such as one outside the requested window, costs no allocation.
 #[cfg_attr(test, derive(Debug, PartialEq))]
 #[derive(Clone)]
-pub(crate) struct RawBytes(Stored);
+pub(crate) struct RawBytes<const N: usize = 40>(Stored<N>);
 
 #[cfg_attr(test, derive(Debug, PartialEq))]
 #[derive(Clone)]
-enum Stored {
-    Inline { len: u8, buf: [u8; INLINE_BYTES] },
+enum Stored<const N: usize> {
+    Inline { len: u8, buf: [u8; N] },
     Heap(Vec<u8>),
 }
 
-const INLINE_BYTES: usize = 40;
-
-impl RawBytes {
+impl<const N: usize> RawBytes<N> {
     fn new(bytes: &[u8]) -> Self {
         Self(match u8::try_from(bytes.len()) {
-            Ok(len) if bytes.len() <= INLINE_BYTES => {
-                let mut buf = [0; INLINE_BYTES];
+            Ok(len) if bytes.len() <= N => {
+                let mut buf = [0; N];
                 buf[..bytes.len()].copy_from_slice(bytes);
                 Stored::Inline { len, buf }
             }
@@ -1240,28 +1238,29 @@ impl RawBytes {
     }
 }
 
-impl<'de> de::Deserialize<'de> for RawBytes {
+impl<'de, const N: usize> de::Deserialize<'de> for RawBytes<N> {
     fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct BytesVisitor;
-        impl Visitor<'_> for BytesVisitor {
-            type Value = RawBytes;
+        struct BytesVisitor<const N: usize>;
+        impl<const N: usize> Visitor<'_> for BytesVisitor<N> {
+            type Value = RawBytes<N>;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("Avro bytes")
             }
-            fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<RawBytes, E> {
+            fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<RawBytes<N>, E> {
                 Ok(RawBytes::new(bytes))
             }
         }
-        deserializer.deserialize_bytes(BytesVisitor)
+        deserializer.deserialize_bytes(BytesVisitor::<N>)
     }
 }
 
 /// An Avro decimal's unscaled value: its two's-complement bytes, converted
-/// only when read.
+/// only when read. Sixteen inline bytes cover common prices and the
+/// 13-byte raw sizes. Wider values retain every byte on the heap.
 #[cfg_attr(test, derive(Debug, PartialEq))]
 #[derive(serde::Deserialize)]
 #[serde(transparent)]
-pub(crate) struct UnscaledDecimal(RawBytes);
+pub(crate) struct UnscaledDecimal(RawBytes<16>);
 
 impl UnscaledDecimal {
     pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
@@ -1301,7 +1300,18 @@ impl UnscaledDecimal {
     pub(crate) fn to_decimal_string(&self) -> String {
         match self.small() {
             Some(value) => value.to_string(),
-            None => self.value().to_str_radix(10),
+            None => {
+                // Fixed 13-byte raw sizes fit in a signed i128 even when
+                // they are too wide for the i64 path. Preserve the sign bit.
+                let bytes = self.0.as_slice();
+                if bytes.len() <= 16 {
+                    let mut buf = [if bytes[0] & 0x80 == 0 { 0 } else { 0xff }; 16];
+                    buf[16 - bytes.len()..].copy_from_slice(bytes);
+                    i128::from_be_bytes(buf).to_string()
+                } else {
+                    self.value().to_str_radix(10)
+                }
+            }
         }
     }
 }

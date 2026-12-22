@@ -562,3 +562,16 @@ fn decompress_zstd_block_handles_edge_cases() {
     decompress_zstd_block(&valid_compressed, &mut out).unwrap();
     assert_eq!(out, b"hello world zstd recovery");
 }
+
+#[test]
+fn decimal_storage_preserves_the_sign_across_the_inline_boundary() {
+    for len in [8, 9, 13, 15, 16, 17, 33] {
+        for leading in [0x7f, 0x80] {
+            let mut bytes = vec![0xab; len];
+            bytes[0] = leading;
+            let decimal = UnscaledDecimal::from_bytes(&bytes);
+            assert_eq!(decimal.value(), BigInt::from_signed_bytes_be(&bytes));
+            assert_eq!(decimal.to_decimal_string(), decimal.value().to_string());
+        }
+    }
+}
