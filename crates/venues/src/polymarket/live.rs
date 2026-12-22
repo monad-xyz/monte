@@ -426,8 +426,15 @@ impl PolymarketWorker {
 
     async fn refresh_heartbeat(&mut self) -> Result<(), String> {
         if self.enable_heartbeats {
-            let response = self.rest.post_heartbeat(self.heartbeat_id.as_deref()).await
-                .map_err(|err| format!("Polymarket heartbeat failed: {err}"))?;
+            // The venue expires registrations after ten seconds. Reserve a
+            // full refresh interval even if the first response was delayed.
+            let response = tokio::time::timeout(
+                HEARTBEAT_INTERVAL,
+                self.rest.post_heartbeat(self.heartbeat_id.as_deref()),
+            )
+            .await
+            .map_err(|_| "Polymarket heartbeat timed out".to_owned())?
+            .map_err(|err| format!("Polymarket heartbeat failed: {err}"))?;
             self.heartbeat_id = Some(response.heartbeat_id);
         }
         Ok(())

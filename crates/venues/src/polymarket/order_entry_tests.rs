@@ -47,6 +47,7 @@ struct FakeClobState {
     reject_post_order_with: Option<(u16, String)>,
     unmatched_next_order: bool,
     cancel_market_orders_calls: usize,
+    heartbeat_delay: Duration,
     heartbeat_ids: Vec<Value>,
     heartbeat_mismatches: usize,
     http_requests: usize,
@@ -228,6 +229,10 @@ async fn handle_http_connection(stream: &mut tokio::net::TcpStream, state: &Arc<
     let body = String::from_utf8_lossy(&raw[body_start..body_end]);
 
     let (status, resp_body) = route_http(method, path, query, &body, state);
+    if path == "/v1/heartbeats" {
+        let delay = state.lock().unwrap().heartbeat_delay;
+        tokio::time::sleep(delay).await;
+    }
     let response = format!(
         "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
         resp_body.len()
@@ -700,6 +705,20 @@ fn reconnect_preserves_heartbeat_and_retries_with_expected_id() {
     let state = server.state.lock().unwrap();
     assert_eq!(state.heartbeat_ids, [json!(""), json!("id-1"), json!("expected")]);
     assert_eq!(state.ws_connections, 2);
+}
+
+#[test]
+fn slow_heartbeat_does_not_enable_order_entry() {
+    let server = FakeClobServer::start(FakeClobState {
+        heartbeat_delay: Duration::from_secs(6),
+        ..Default::default()
+    });
+    let mut config = server.config();
+    config.enable_heartbeats = true;
+    let error = connect_polymarket_live_venue_with_limits(config, RecoveryLimits::default())
+        .err()
+        .expect("delayed heartbeat must block startup");
+    assert!(error.to_string().contains("heartbeat timed out"), "{error}");
 }
 
 #[test]

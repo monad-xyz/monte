@@ -83,6 +83,7 @@ Shutdown:
 | --- | --- | --- |
 | **Local price / tick / size check failure** | Reject | Rejected immediately without hitting REST (`InvalidPrice`, `InvalidSize`, `InvalidOrder`) |
 | **Definitive REST reject** (e.g. post-only cross, `503 post_only_mode`, `425 Too Early`, `429`) | Reject / Backoff | Maps to specific `RejectReason`; `429` and `425` trigger strategy backoff |
+| **Heartbeat timeout** | Recovery or stop | Each heartbeat, including any ID retry, has a five-second deadline. A timeout blocks startup or resumption of trading. During trading it triggers recovery. |
 | **Heartbeat ID mismatch** | Retry once | Retries with the ID returned by the venue. On reconnect, keeps the last ID and requires a successful heartbeat before resuming order entry. If that fails, stops trading. |
 | **User WS disconnect or 30 s silence** | Recoverable | Rejects submits while reconnecting (`Reconnecting`), reconnects User WS with backoff (up to `60` s), reconciles missed fills (`GET /data/trades`) and open orders (`GET /data/order/{id}`), verifies `CONDITIONAL` share balance |
 | **Reconnect timeout (`60` s)** | Fatal | Cancels market orders and stops |
