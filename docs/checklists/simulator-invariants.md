@@ -1,16 +1,40 @@
 # Simulator Invariants
 
-Use this checklist when enabling a venue or changing how the exchange
-simulator fills orders. For a new queue model, work through every applicable
-section. For a fix, focus on the affected behavior and check other models
-that share the assumption. Link the tests in the change description and
-explain any venue-specific exceptions.
+Use this checklist for every venue enabled in strategy simulation and every
+change to how the exchange simulator fills orders. Link the tests in the
+change description and explain any venue-specific exceptions.
+
+## Which checks apply?
+
+- **New venue using an existing queue model.** Run the venue integration
+  checks below. Cite shared tests for unchanged behavior such as FIFO and
+  liquidity conservation. Add coverage only where the venue exercises a
+  different assumption or the shared tests leave a gap.
+- **New queue model.** Run the venue integration checks and every applicable
+  check in the remaining sections. Add dedicated regression tests, randomized
+  event sequences with reproducible seeds, and an end-to-end simulation test
+  on recorded market data.
+- **Change to an existing fill rule.** Test the affected invariants and
+  check for regressions on other venues that use the rule. If the change
+  also enables a venue, run its integration checks too.
+
+## Venue integration checks
 
 Start with the [Simulator Fill Model](../concepts/simulator-fill-model/README.md)
 and [Execution And Simulator Semantics](../concepts/execution-and-simulator-semantics.md).
 Use recorded packets to establish venue behavior. For level venues, follow
 [Level Venue Measurements](../concepts/simulator-fill-model/level-venue-measurements.md)
 to establish how trades and book updates are ordered.
+
+- [ ] Verify that the instrument selects the intended queue model. Compare
+  the configured clock, snapshot and recovery rules, depth limits and trade
+  ordering with the recorded feed.
+- [ ] Replay recorded packets through the exchange simulator. Trace an IOC
+  to visible depth and, where supported, a passive fill to a recorded trade.
+  Check order restrictions, prices, quantities and fees against venue rules.
+- [ ] For each feed behavior the shared tests do not cover, exercise the
+  relevant checks below. For example, if snapshots truncate depth, check
+  what happens when a resting order's level leaves the snapshot and returns.
 
 ## Can the same liquidity fill twice?
 

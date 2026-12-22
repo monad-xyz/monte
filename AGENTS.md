@@ -88,7 +88,9 @@
 
 - When enabling a venue in strategy simulation or changing the exchange
   simulator's fill rules, read and follow
-  `docs/checklists/simulator-invariants.md` before writing code.
+  `docs/checklists/simulator-invariants.md` before writing code. Use
+  "Which checks apply?" to scope testing. A venue using an unchanged
+  queue model can rely on shared tests for behavior they already cover.
 
 ## Markouts
 
