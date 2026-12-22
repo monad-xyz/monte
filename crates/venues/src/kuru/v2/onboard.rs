@@ -57,6 +57,8 @@ pub struct OnboardOutcome {
     pub tx_hash: String,
     /// The root's authorization epoch after the grant.
     pub authorization_epoch: u128,
+    /// UTC seconds at which the submitted trading grant expires.
+    pub grant_expiry: u64,
 }
 
 pub struct Onboarding {
@@ -166,7 +168,9 @@ impl Onboarding {
             ));
         }
         if plan.is_done() {
-            return Err(KuruClientError::new("already onboarded; nothing to do"));
+            return Err(KuruClientError::new(
+                "already onboarded; existing grant expiry unchanged and grant not renewed",
+            ));
         }
         let core = self.account_core();
         let owner = self.owner;
@@ -234,6 +238,7 @@ impl Onboarding {
         Ok(OnboardOutcome {
             tx_hash,
             authorization_epoch: core.authorization_epoch(plan.account_id)?,
+            grant_expiry: grant.expiry,
         })
     }
 

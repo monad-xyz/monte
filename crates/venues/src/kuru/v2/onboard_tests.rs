@@ -176,6 +176,7 @@ fn a_fresh_key_is_delegated_and_granted_in_one_relay_request() {
         OnboardOutcome {
             tx_hash: hash("aa"),
             authorization_epoch: 5,
+            grant_expiry: expiry.as_str().unwrap().parse().unwrap(),
         }
     );
     rpc_server.join().unwrap();
@@ -193,6 +194,10 @@ fn a_fresh_key_is_delegated_and_granted_in_one_relay_request() {
     );
     assert_eq!(send["payload"]["nonce"], "4");
     assert_eq!(send["payload"]["expiry"], expiry);
+    assert!(
+        format!("{outcome:?}").contains(expiry.as_str().unwrap()),
+        "{outcome:?} lacks signed expiry"
+    );
     assert_eq!(send["authorization7702"]["nonce"], "7");
     assert_eq!(send["authorization7702"]["authority"], WALLET);
 }
@@ -236,4 +241,30 @@ fn an_owner_without_an_account_must_deposit_first() {
 
     assert!(error.message().contains("deposit"), "{error}");
     rpc_server.join().unwrap();
+}
+
+#[test]
+fn an_active_delegated_key_does_not_renew_its_grant() {
+    let delegated = format!("0xef0100{}", &MAINNET_WALLET[2..]);
+    let (rpc_url, rpc_server) = mock_rpc(vec![
+        ("eth_call", word(12)),
+        ("eth_getCode", json!({"result": delegated})),
+        ("eth_call", word(1)),
+    ]);
+    let onboarding = Onboarding::new(
+        &rpc_url,
+        Some("http://127.0.0.1:1".into()),
+        Some(143),
+        OWNER,
+        &key(1),
+    )
+    .unwrap();
+    let plan = onboarding.plan().unwrap();
+    assert!(plan.is_done());
+    let error = onboarding
+        .execute(&plan, 2, |_| panic!("unexpected signing request"))
+        .unwrap_err();
+    rpc_server.join().unwrap();
+    assert!(error.message().contains("expiry unchanged"), "{error}");
+    assert!(error.message().contains("not renewed"), "{error}");
 }

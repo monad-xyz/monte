@@ -78,7 +78,7 @@ fn run(args: Vec<String>) -> Result<String, String> {
     let plan = onboarding.plan().map_err(|error| error.to_string())?;
     let summary = describe(&plan);
     if plan.is_done() {
-        return Ok(format!("{summary}\nalready onboarded; nothing to do"));
+        return Ok(format_already_onboarded(&summary));
     }
     if !submit {
         return Ok(format!(
@@ -101,12 +101,30 @@ fn run(args: Vec<String>) -> Result<String, String> {
             Ok(line.trim().to_owned())
         })
         .map_err(|error| format!("{summary}\n{error}"))?;
-    Ok(format!(
+    Ok(format_outcome(&summary, &plan, &outcome))
+}
+
+fn format_already_onboarded(summary: &str) -> String {
+    format!(
+        "{summary}\nalready onboarded; the existing grant expiry has not changed and the grant was not renewed"
+    )
+}
+
+fn format_outcome(
+    summary: &str,
+    plan: &OnboardPlan,
+    outcome: &monte_venues::kuru::v2::onboard::OnboardOutcome,
+) -> String {
+    let expiry = chrono::DateTime::from_timestamp(outcome.grant_expiry as i64, 0)
+        .map(|date| date.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .unwrap_or_else(|| format!("Unix timestamp {}", outcome.grant_expiry));
+    format!(
         "{summary}\nonboarded in {}; account {} authorization epoch is now {}.\n\
+         Trading grant expires at {expiry}.\n\
          Set \"account_id\": {} in the strategy's venue config and restart any strategy \
          already trading this account: its signed orders now revert.",
         outcome.tx_hash, plan.account_id, outcome.authorization_epoch, plan.account_id
-    ))
+    )
 }
 
 fn describe(plan: &OnboardPlan) -> String {
@@ -163,4 +181,29 @@ fn submitting_requires_a_positive_grant_lifetime() {
         let error = run(args.into_iter().map(String::from).collect()).unwrap_err();
         assert!(error.contains("--expiry-days"));
     }
+}
+
+#[test]
+fn onboarding_messages_report_grant_expiry_and_no_renewal() {
+    let plan = OnboardPlan {
+        chain_id: 143,
+        owner: "0x0000000000000000000000000000000000000001".into(),
+        trading_wallet: "0x0000000000000000000000000000000000000002".into(),
+        account_id: 7,
+        needs_delegation: false,
+        needs_grant: true,
+    };
+    let outcome = monte_venues::kuru::v2::onboard::OnboardOutcome {
+        tx_hash: "0xtest".into(),
+        authorization_epoch: 4,
+        grant_expiry: 1_800_000_000,
+    };
+    let message = format_outcome("test plan", &plan, &outcome);
+    assert!(
+        message.contains("Trading grant expires at 2027-01-15 08:00:00 UTC"),
+        "{message}"
+    );
+    let message = format_already_onboarded("test plan");
+    assert!(message.contains("expiry has not changed"), "{message}");
+    assert!(message.contains("grant was not renewed"), "{message}");
 }
