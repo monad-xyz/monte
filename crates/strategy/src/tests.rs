@@ -1251,32 +1251,49 @@ fn blocked_submit_then_cancel_reprice_cancels_the_stale_sell() {
         runtime.set_position_for_instrument(instrument.clone(), 1000.0);
         let quoter = Quoter::with_price_change_mode(
             ActorParams::new(
-                "Quoter:q1", instrument.clone(), 1000.0,
+                "Quoter:q1",
+                instrument.clone(),
+                1000.0,
                 monte_actors::IterationLimits::quoter(50.0, 100.0, 0.0),
-                2.0, 0.5, 0.25,
+                2.0,
+                0.5,
+                0.25,
             ),
             0.5,
             monte_actors::QuoterPriceChangeMode::SubmitThenCancel,
         );
-        runtime.add_actor(ActorSlot::new(
-            Box::new(quoter), "Midpoint:fair", instrument.clone(), 0.01,
-        ).with_resting_orders(vec![RestingOrder {
-            internal_order_id: InternalOrderId::from("old-sell"),
-            side: Side::Sell,
-            price: 100.0,
-            remaining_quantity: 1000.0,
-            filled_quantity: 0.0,
-            status: ActorOrderStatus::Resting,
-            parent_internal_order_id: None,
-            modify_group: None,
-        }]));
+        assert!(!monte_actors::Actor::cancel_side_on_blocked_submit(
+            &quoter.clone().with_levels(3, None)
+        ));
+        runtime.add_actor(
+            ActorSlot::new(Box::new(quoter), "Midpoint:fair", instrument.clone(), 0.01)
+                .with_resting_orders(vec![RestingOrder {
+                    internal_order_id: InternalOrderId::from("old-sell"),
+                    side: Side::Sell,
+                    price: 100.0,
+                    remaining_quantity: 1000.0,
+                    filled_quantity: 0.0,
+                    status: ActorOrderStatus::Resting,
+                    parent_internal_order_id: None,
+                    modify_group: None,
+                }]),
+        );
         let intents = runtime.collect_actor_intents(fair_value(105.0, true), &books());
-        assert!(intents.contains(&OrderIntent::Cancel {
-            actor_id: ActorId::from("Quoter:q1"),
-            instrument: instrument.clone(),
-            side: Side::Sell,
-        }), "{intents:?}");
-        assert!(!intents.iter().any(|i| matches!(i, OrderIntent::SubmitLimit { side: Side::Sell, .. })));
+        assert!(
+            intents.contains(&OrderIntent::Cancel {
+                actor_id: ActorId::from("Quoter:q1"),
+                instrument: instrument.clone(),
+                side: Side::Sell,
+            }),
+            "{intents:?}"
+        );
+        assert!(!intents.iter().any(|i| matches!(
+            i,
+            OrderIntent::SubmitLimit {
+                side: Side::Sell,
+                ..
+            }
+        )));
     }
 }
 

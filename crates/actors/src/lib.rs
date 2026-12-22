@@ -255,8 +255,8 @@ pub struct ActorOrderEvent {
 }
 
 pub trait Actor {
-    /// Does a new limit on this side leave an old quote exposed until accepted?
-    fn submits_before_cancel(&self) -> bool {
+    /// Does a blocked limit submit imply the current quote on this side is stale?
+    fn cancel_side_on_blocked_submit(&self) -> bool {
         false
     }
 

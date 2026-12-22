@@ -905,20 +905,40 @@ impl StrategyRuntime {
     /// normally trigger cancellation of the old quote.
     pub(crate) fn cancel_blocked_replacement(&self, intent: OrderIntent) -> Option<OrderIntent> {
         match intent {
-            OrderIntent::SubmitLimit { actor_id, instrument, side, .. } => {
+            OrderIntent::SubmitLimit {
+                actor_id,
+                instrument,
+                side,
+                ..
+            } => {
                 let slot = self.actor_slot(&actor_id, &instrument)?;
-                let cancelable = slot.actor.submits_before_cancel() && slot.resting_orders.iter().any(|order| {
-                    order.side == side && match order.status {
-                        monte_actors::ActorOrderStatus::Resting => true,
-                        monte_actors::ActorOrderStatus::PendingSubmit => slot.can_cancel_pending_submit,
-                        _ => false,
-                    }
-                });
-                cancelable.then_some(OrderIntent::Cancel { actor_id, instrument, side })
+                let cancelable = slot.actor.cancel_side_on_blocked_submit()
+                    && slot.resting_orders.iter().any(|order| {
+                        order.side == side
+                            && match order.status {
+                                monte_actors::ActorOrderStatus::Resting => true,
+                                monte_actors::ActorOrderStatus::PendingSubmit => {
+                                    slot.can_cancel_pending_submit
+                                }
+                                _ => false,
+                            }
+                    });
+                cancelable.then_some(OrderIntent::Cancel {
+                    actor_id,
+                    instrument,
+                    side,
+                })
             }
-            OrderIntent::ModifyLimit { actor_id, instrument, side, .. } => {
-                Some(OrderIntent::Cancel { actor_id, instrument, side })
-            }
+            OrderIntent::ModifyLimit {
+                actor_id,
+                instrument,
+                side,
+                ..
+            } => Some(OrderIntent::Cancel {
+                actor_id,
+                instrument,
+                side,
+            }),
             _ => None,
         }
     }
