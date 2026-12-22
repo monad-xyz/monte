@@ -6702,3 +6702,54 @@ mod pendle_lob_priority {
         check_consumption(false);
     }
 }
+
+#[test]
+fn lighter_shared_book_matches_separate_replays_with_different_resting_orders() {
+    use monte_engine::MarketDataPacket;
+    const PAIR: &str = "LIGHTER.BTCUSDCP";
+    let make = || OrderBookExchangeSimulator::new(PAIR, explicit_latencies(0, 0, 0));
+    let mut shared = [make(), make()];
+    let mut separate = [make(), make()];
+    let image = |at, asks| {
+        MarketDataPacket::book_snapshot(BookSnapshot::new(
+            at,
+            PAIR,
+            Vec::<FeedBookLevel>::new(),
+            asks,
+        ))
+    };
+    let ask = |at, qty| {
+        MarketDataPacket::book_update(PAIR, BookUpdate::new(at, Side::Sell, 100.0, 0.0, qty))
+    };
+    for (index, packet) in [
+        image(1, vec![FeedBookLevel::aggregate(101.0, 5.0)]),
+        ask(3, 1.0),
+        ask(4, 1.0),
+        image(5, vec![]),
+        image(6, vec![FeedBookLevel::aggregate(100.0, 2.0)]),
+        ask(7, 3.0),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let [a, b] = &mut shared;
+        OrderBookExchangeSimulator::replay_lighter_batch(&mut [a, b], packet);
+        for (i, sim) in separate.iter_mut().enumerate() {
+            sim.on_market_data_packet(packet);
+            let events = shared[i].poll_events();
+            assert_eq!(events, sim.poll_events());
+            if index == 0 {
+                for case in [&mut shared[i], sim] {
+                    case.submit_order(
+                        2,
+                        GenericOrder::new("bid", Side::Buy, 100.0 - i as f64, 4.0),
+                    )
+                    .unwrap();
+                }
+            }
+            if index == 1 {
+                assert_eq!(filled_quantities(&events).len(), usize::from(i == 0));
+            }
+        }
+    }
+}

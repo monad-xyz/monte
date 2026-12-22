@@ -1345,11 +1345,12 @@ impl LookaheadReplayHandler for MultiSimulationReplayHandler {
         #[cfg(feature = "profiling")]
         let venue_start = profile_start(self.profile.enabled());
         self.invalidate_venue_work();
-        for case in &mut self.cases {
-            case.runner
-                .venue
-                .on_market_data_packet_for_timeline(timeline, packet);
-        }
+        MultiInstrumentOrderBookExchangeSimulator::replay_batch(
+            &mut self.cases,
+            |case| &mut case.runner.venue,
+            Some(timeline),
+            packet,
+        );
         #[cfg(feature = "profiling")]
         record_profile_counter(&mut self.profile.venue_on_market_data, venue_start);
     }
@@ -1450,9 +1451,12 @@ impl EventLoopHandler for MultiSimulationReplayHandler {
         #[cfg(feature = "profiling")]
         let venue_start = profile_start(self.profile.enabled());
         self.invalidate_venue_work();
-        for case in &mut self.cases {
-            case.runner.venue.on_market_data_packet(&packet);
-        }
+        MultiInstrumentOrderBookExchangeSimulator::replay_batch(
+            &mut self.cases,
+            |case| &mut case.runner.venue,
+            None,
+            &packet,
+        );
         #[cfg(feature = "profiling")]
         record_profile_counter(&mut self.profile.venue_on_market_data, venue_start);
         self.poll_all_venues("before packet", timestamp)?;
