@@ -826,6 +826,20 @@ fn multi_fill_order_and_partial_fill_then_cancel_do_not_drop_fills() {
         } if fill_id == "t-unacked-1"
     ));
     orders.check_position(0.003).unwrap();
+
+    orders.prepare_cancel(&CancelOrderRequest {
+        internal_order_id: req3.internal_order_id.clone(),
+        venue_order_id: Some(monte_core::VenueOrderId::from("v-unacked")),
+        actor_id: ActorId::from("test"),
+        instrument: InstrumentId::from("TRAVIX.BTCUSDCP"),
+        side: Side::Buy,
+        timestamp: 650,
+    }).unwrap();
+    let events = orders.reconcile_open_orders_and_trades(&open_orders, &[], 700).unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(matches!(&events[0].event, OrderEvent::CancelRejected { internal_order_id, .. }
+        if internal_order_id == &req3.internal_order_id));
+    assert!(orders.reconcile_open_orders_and_trades(&open_orders, &[], 800).unwrap().is_empty());
 }
 
 #[test]

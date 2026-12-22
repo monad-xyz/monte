@@ -1328,6 +1328,20 @@ fn reconnect_modify_landed_and_partial_fill_without_cloid() {
     // settle_after_reconnect keeps o1_mod resting cleanly.
     let settle_evs = tracker.settle_after_reconnect(&active, 220);
     assert!(settle_evs.is_empty());
+
+    tracker.prepare_cancel(&CancelOrderRequest {
+        timestamp: 230,
+        internal_order_id: InternalOrderId::from("o1_mod"),
+        venue_order_id: Some(VenueOrderId::from("vid-2")),
+        actor_id: ActorId::from("quoter"),
+        instrument: InstrumentId::from("QFEX.AAPLUSDP"),
+        side: Side::Buy,
+    }, 230).unwrap();
+    let events = tracker.settle_after_reconnect(&active, 240);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(&events[0].event, OrderEvent::CancelRejected { internal_order_id, .. }
+        if internal_order_id.as_str() == "o1_mod"));
+    assert!(tracker.settle_after_reconnect(&active, 250).is_empty());
 }
 
 #[test]

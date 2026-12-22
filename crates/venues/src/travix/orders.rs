@@ -609,6 +609,20 @@ impl TravixOrders {
             events.push(VenueEvent::local(ev));
         }
 
+        // Gone orders are settled above. Release any remaining pending
+        // cancels so the strategy can cancel the still-resting orders again.
+        for order in self.active.values_mut() {
+            if order.cancel_requested {
+                order.cancel_requested = false;
+                events.push(VenueEvent::local(OrderEvent::CancelRejected {
+                    timestamp: now,
+                    internal_order_id: order.internal_order_id.clone(),
+                    reason: RejectReason::NotSent("order still open after reconnect".to_owned()),
+                    transaction_hash: None,
+                }));
+            }
+        }
+
         Ok(events)
     }
 

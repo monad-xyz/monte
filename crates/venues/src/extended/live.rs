@@ -262,8 +262,8 @@ pub fn connect_extended_live_venue(
             // 8. Connect private account WebSocket before accepting any orders.
             let ws = rt.block_on(connect_account_ws(config.ws_url(), &config.api_key))?;
 
-            // 9. Best-effort arm dead man's switch.
-            let _ = rt.block_on(rest.set_deadmanswitch(DMS_COUNTDOWN_SECS));
+            // 9. Require a working dead-man switch before accepting orders.
+            rt.block_on(rest.set_deadmanswitch(DMS_COUNTDOWN_SECS))?;
 
             let info = ExtendedStartupInfo {
                 units: units.clone(),
@@ -583,6 +583,11 @@ impl SessionState {
 
         match res {
             Ok((status, text)) => {
+                if status >= 500 || serde_json::from_str::<ApiEnvelope<Value>>(&text).is_err() {
+                    return Some(disconnected(format!(
+                        "Extended submit HTTP {status}: outcome unknown"
+                    )));
+                }
                 if let Some(reason) = parse_rest_reject(status, &text, is_replace, false) {
                     self.emit_submit_reject(id, reason, parent_id.as_ref(), output);
                     return None;
@@ -591,8 +596,9 @@ impl SessionState {
                     && let Some(data) = env.data
                 {
                     self.tracker.record_venue_id(&id, data.id);
+                    return None;
                 }
-                None
+                Some(disconnected("Extended submit missing order ID".to_owned()))
             }
             Err(err) => {
                 // Ambiguous transport error: order may have reached Extended. Leave it
@@ -885,7 +891,12 @@ async fn run_worker(
                             drain_after_fatal(&mut rx, &output).await;
                             return;
                         }
-                        let _ = state.rest.set_deadmanswitch(DMS_COUNTDOWN_SECS).await;
+                        if let Err(err) = state.rest.set_deadmanswitch(DMS_COUNTDOWN_SECS).await {
+                            let _ = state.rest.mass_cancel_market(&state.config.market_name).await;
+                            output.stop(ExecutionError::new(format!("Extended re-arm failed: {err}")));
+                            drain_after_fatal(&mut rx, &output).await;
+                            return;
+                        }
                         // Refuse anything queued during reconnect, settlement, or
                         // dead-man switch re-arm so stale orders never reach `run_session()`.
                         if drain_commands_during_recovery(&mut rx, &output, "Extended") {
@@ -906,10 +917,21 @@ async fn run_worker(
 }
 
 async fn shutdown_cleanup(state: &SessionState) {
-    if state.tracker.has_live_orders() {
-        let _ = state.rest.mass_cancel_market(&state.config.market_name).await;
+    if state.tracker.has_live_orders()
+        && let Err(err) = state.rest.mass_cancel_market(&state.config.market_name).await
+    {
+        eprintln!("Extended shutdown cancel failed, leaving switch armed: {err}");
+        return;
     }
-    let _ = state.rest.set_deadmanswitch(0).await;
+    // The switch covers the account. Only disarm on a confirmed empty account.
+    match state.rest.fetch_open_orders(None).await {
+        Ok(open) if open.is_empty() => {
+            if let Err(err) = state.rest.set_deadmanswitch(0).await {
+                eprintln!("Extended switch disarm failed: {err}");
+            }
+        }
+        _ => eprintln!("Extended open orders may remain, leaving switch armed"),
+    }
 }
 
 async fn run_session(
@@ -980,7 +1002,9 @@ async fn run_session(
                 }
             }
             _ = dms_tick.tick() => {
-                let _ = state.rest.set_deadmanswitch(DMS_COUNTDOWN_SECS).await;
+                if let Err(err) = state.rest.set_deadmanswitch(DMS_COUNTDOWN_SECS).await {
+                    return fatal(ExecutionError::new(format!("Extended switch refresh failed: {err}")));
+                }
             }
         }
     }

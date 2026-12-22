@@ -287,6 +287,9 @@ fn parse_order_response(
     status: reqwest::StatusCode,
     body: &str,
 ) -> Result<Result<OrderAck, RejectReason>, String> {
+    if status.is_server_error() {
+        return Err(format!("Travix {context} HTTP {status}: outcome unknown"));
+    }
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         return Ok(Err(RejectReason::RateLimited(format!(
             "Travix {context} HTTP 429: {body}"
@@ -735,4 +738,10 @@ pub(crate) fn format_wallet_balances(
             kind: "position".into(),
         },
     ])
+}
+
+#[test]
+fn server_error_with_a_json_error_requires_recovery() {
+    let body = r#"{"error":{"code":500,"message":"unavailable"}}"#;
+    assert!(parse_order_response("POST /api/v1/order", reqwest::StatusCode::BAD_GATEWAY, body).is_err());
 }

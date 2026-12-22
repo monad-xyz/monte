@@ -14,7 +14,7 @@ Live trading on Extended order-book perpetual and spot markets using Starknet SN
 | **Fees** | Reported per trade (`fills_report_fees: true`; fee config keys refused); signed upper bound from `GET /api/v1/user/fees` |
 | **Position & margin** | Perps read position from `GET /api/v1/user/positions` (optional `leverage` set at startup); spot uses `spot/balances` minus `target_base_quantity` |
 | **Startup** | Verifies market, `tick_size`, `l2Key`/`l2Vault`; cancels own market via `massCancel`; resting orders on another market stop startup |
-| **Shutdown** | One `massCancel` for the market (if resting orders remain), clears DMS (`countdownTime=0`), waits `shutdown_grace_secs` (`10` s) |
+| **Shutdown** | One `massCancel` for the market (if resting orders remain), clears DMS only after confirming no open orders, waits `shutdown_grace_secs` (`10` s) |
 | **Dead-man switch** | Yes — `POST /api/v1/user/deadmanswitch` (`30` s countdown, refreshed every `10` s; cleared on graceful shutdown, left armed on fatal) |
 | **Reconnect & recovery** | Rejects submits while reconnecting; indexes `open` + `history` venue IDs, replays missed trades, settles open/absent/`PendingCancel` orders, verifies perp position |
 | **Market data** | [Extended Market Data](../market-data/extended.md) |
@@ -77,13 +77,13 @@ Startup, before any order:
 5. For perpetuals with `leverage` configured, calls `PATCH /api/v1/user/leverage`.
 6. Lists open orders via `GET /api/v1/user/orders`: any open order on another market stops startup; cancels resting orders on this market via `POST /api/v1/user/order/massCancel` and confirms they cleared.
 7. Seeds `seen_trade_ids` from `GET /api/v1/user/trades` so prior trade history is ignored on reconnect, then reads the starting [account position](../../operations/live-strategies.md#position-at-startup).
-8. Opens the authenticated account WebSocket and arms the dead-man's switch (`30` s countdown, refreshed every `10` s).
+8. Opens the authenticated account WebSocket and arms the dead-man's switch (`30` s countdown, refreshed every `10` s). Arming and refresh failures stop trading. Ambiguous submit responses, including server errors, trigger reconciliation.
 
 Shutdown:
 
 | Event | Behavior |
 | --- | --- |
-| **Graceful shutdown** | Sends `POST /api/v1/user/order/massCancel` for the market (if resting orders remain), clears DMS (`countdownTime=0`), and waits for open orders to settle |
+| **Graceful shutdown** | Sends `POST /api/v1/user/order/massCancel` for the market (if resting orders remain), clears DMS only after confirming no open orders, and waits for open orders to settle |
 | **Shutdown grace** | `shutdown_grace_secs` (default `10` s) |
 | **Dead-man switch** | `POST /api/v1/user/deadmanswitch` (`30` s countdown, refreshed every `10` s); cleared on graceful shutdown, left armed on fatal |
 | **Fatal / drop sweep** | Sends best-effort `massCancel` for the market and leaves DMS armed as a backstop |
