@@ -10,7 +10,7 @@ fn config(policy: Policy) -> Config {
     }
 }
 
-fn buy(id: &str) -> Order {
+pub(super) fn buy(id: &str) -> Order {
     Order {
         id: id.into(),
         side: Side::Buy,
@@ -49,7 +49,7 @@ fn reply(m: &mut RecoveryManager, now: Timestamp, r: Reply) -> Vec<Action> {
     m.apply(now, Input::Reply(m.sequence, r))
 }
 
-fn connected(policy: Policy, orders: Vec<Order>) -> RecoveryManager {
+pub(super) fn connected(policy: Policy, orders: Vec<Order>) -> RecoveryManager {
     let (mut m, actions) = RecoveryManager::start(config(policy), 0, 0, orders, vec![]);
     assert_eq!(actions, [Action::Request(1, Step::Connect)]);
     let actions = reply(&mut m, 1, Reply::Connected);

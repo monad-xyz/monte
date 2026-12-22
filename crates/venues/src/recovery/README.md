@@ -13,6 +13,7 @@ timers, credentials, order identity mapping and the normal trading loop.
 | Hyperliquid | `SweepMarket` | Cover cancels during recovery, sweep late opens, verify complete fill history and give the final position check a fresh budget. Re-arm when enabled. |
 | Lighter, one key | `SweepSingleKey` | Sweep the market and verify the position within the original settlement budget. |
 | Lighter, split keys | `SweepByKey` | Cancel only pre-disconnect orders eligible to rest, using the originating key. Still settle IOC fills. |
+| KURU2 Relay | `Kuru2` | Compare finalized account slots with the local slot book and require a verified signing-gate sweep on shutdown. |
 
 ## Worker contract
 
@@ -34,6 +35,27 @@ timers, credentials, order identity mapping and the normal trading loop.
    immediately. Drain queued commands through the reducer before replying
    `Drained`. Only `Resume` authorizes trading. `Stop` requires escalation even
    if the final cancellation attempt succeeds.
+
+## KURU2 Relay evidence
+
+The KURU2 tests pass decoded receipt events and real local slot snapshots
+to the shadow adapter. The tests supply the finalized anchor, account read,
+passive fills and sweep confirmation. A live integration would have to
+obtain those inputs from the worker and runtime. In particular, a periodic
+`ReconcileObservation` alone cannot establish finality.
+
+- Pin the slot and balance read to a finalized block at least as recent as
+  the evidence it checks. Wait strictly past the signed deadline for lost
+  intents. Only a matching non-execution result from the lost-intent resolver
+  can turn `NotSent` into a definitive rejection.
+- Check every slot by index and order ID. A slot with an unsettled leg blocks
+  readiness even when it looks empty. Use AccountCore free plus reserved base
+  minus the target base quantity, in the same size units used for orders.
+- `StartKuru2Sweep` requests the existing one-shot Relay shutdown procedure.
+  It closes signing across keys, waits for finality past the latest deadline,
+  cancels remaining slots and verifies the result. An empty read cannot
+  substitute for completion of that procedure. The reducer still needs
+  terminal order evidence to finish accounting.
 
 ## Limits before live integration
 

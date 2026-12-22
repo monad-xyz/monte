@@ -25,6 +25,14 @@ enum Policy {
     SweepSingleKey,
     // Lighter with split keys must target only pre-disconnect resting orders.
     SweepByKey,
+    // Keep resting orders only after comparing finalized account slots.
+    Kuru2,
+}
+
+impl Policy {
+    fn keeps_resting(self) -> bool {
+        matches!(self, Self::Keep | Self::Kuru2)
+    }
 }
 
 #[derive(Debug)]
@@ -125,6 +133,8 @@ enum Action {
     // Adapter refreshes nonces and sends in key order, batching as required.
     CancelByKey(BTreeMap<usize, Vec<Id>>),
     CancelMarket,
+    // Close the signing gate and run the existing finalized Relay sweep once.
+    StartKuru2Sweep,
     CancelVenueOrder(VenueOrderId),
     RefuseSubmit(Id),
     RefuseCancel(Id),
@@ -221,6 +231,12 @@ impl RecoveryManager {
     }
 
     fn sweep(&self, out: &mut Vec<Action>) {
+        if self.config.policy == Policy::Kuru2 {
+            if !self.shutdown {
+                out.push(Action::StartKuru2Sweep);
+            }
+            return;
+        }
         if self.config.policy == Policy::SweepByKey {
             let mut targets = BTreeMap::<usize, Vec<Id>>::new();
             for order in self.orders.values().filter(|o| !o.ioc) {
@@ -261,7 +277,7 @@ impl RecoveryManager {
             Input::Submit(id) => out.push(Action::RefuseSubmit(id)),
             Input::Cancel(id) => {
                 if let Some(order) = self.orders.get_mut(&id)
-                    && (self.config.policy != Policy::Keep || self.shutdown)
+                    && (!self.config.policy.keeps_resting() || self.shutdown)
                     && !order.cancel_pending
                 {
                     order.cancel_pending = true;
@@ -271,8 +287,8 @@ impl RecoveryManager {
                 }
             }
             Input::Shutdown if !self.shutdown => {
-                self.shutdown = true;
                 self.sweep(&mut out);
+                self.shutdown = true;
                 self.request(Step::Read, &mut out);
             }
             Input::Shutdown => {}
@@ -317,7 +333,7 @@ impl RecoveryManager {
                     (Step::Connect, Reply::Connected) => {
                         self.settle_deadline
                             .get_or_insert(now.saturating_add(self.config.settle_ns));
-                        if self.config.policy != Policy::Keep || self.shutdown {
+                        if !self.config.policy.keeps_resting() || self.shutdown {
                             self.sweep(&mut out);
                         }
                         self.request(Step::Read, &mut out);
@@ -427,7 +443,7 @@ impl RecoveryManager {
         for fill in snapshot.fills {
             self.fill(fill, out)?;
         }
-        let keep = self.config.policy == Policy::Keep && !self.shutdown;
+        let keep = self.config.policy.keeps_resting() && !self.shutdown;
         let mut confirmed = BTreeSet::new();
         let mut stale_open = false;
         for (id, status) in snapshot.orders {
@@ -520,6 +536,8 @@ impl RecoveryManager {
         Ok(())
     }
 }
+
+pub(crate) mod kuru2;
 
 #[cfg(test)]
 mod tests;
