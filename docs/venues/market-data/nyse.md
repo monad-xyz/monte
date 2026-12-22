@@ -7,6 +7,9 @@ US equities market data on NYSE recorded via Databento under venue ID `XNYS`, ac
 | **Products & IDs** | US equities, namespaced by subscription: `XNYS.DBMBP10.SPY`, `XNYS.DBMBO.SPY` |
 | **Book** | 10-level images (`MBP-10`) or full L3 order-by-order (`MBO` + 1-minute snapshots); not depth-capped |
 | **Trades vs. book** | **No local trade cleaning** — the Engine does not apply trades to the book (`MBO` carries trades inline) |
+| **Per-event updates** | **Yes** for `MBO` (full L3 order-by-order on `XNYS.PILLAR`; `Fill` archived only); **No** for `MBP-10` (top 10 levels + trades only). |
+| **Same-event correlation** | In archive: **yes** for `MBO` (`flags` preserves `F_LAST`, plus `sourceSequence` and `tsEventNs`); **partial** for `MBP-10` (`flags` dropped; `sourceSequence` and `tsEventNs` archived). Downstream (`MarketDataUpdate`): **no** (`flags` and `sourceSequence` are not exposed; packets group by `tsRecvNs`). |
+| **Venue time ⇒ distinct event** | **Yes** on `tsEventNs` (single NYSE Pillar matching engine; excludes `F_SNAPSHOT` seed records). |
 | **Clock** | Replay on `tsRecvNs` (**Databento's gateway clock**, not our host); `tsEventNs` preserved; `supports_venue_time`: **no** |
 | **Seeding & backfill** | `MBP-10` valid immediately; `MBO` seeds via `use_snapshot(true)` + 1-minute snapshots; **backfillable** via Databento historical API |
 | **Simulation & trading** | **Signals only** — no queue model or order-entry adapter (simulation refuses orders on `XNYS.*`) |
@@ -15,8 +18,9 @@ US equities market data on NYSE recorded via Databento under venue ID `XNYS`, ac
 
 ::: warning Watch out
 - **Not simulatable for execution:** `XNYS.*` instruments drive signals in signal sampling and simulation, but `QueueModel::for_instrument` returns none, so the simulator refuses orders placed on NYSE instruments.
-- **CMS symbology:** `XNYS.PILLAR` uses CMS raw symbols (for example `BRK B` rather than `BRK.B`); both normalize to `XNYS.DBMBO.BRKB`.
+- **CMS symbology:** `XNYS.PILLAR` uses NYSE's space-separated share-class convention (for example `BRK B` rather than Nasdaq's dot-separated `BRK.B`); both normalize to `XNYS.DBMBO.BRKB`.
 - **Replay clock is Databento's gateway (`ts_recv`), not our host:** unlike every other WebSocket venue (which replays on local recorder receive time), `tsRecvNs` reflects arrival at Databento's gateway. Live runs still use the strategy's local receive time.
+- **Unknown trade sides (`N`) are inferred:** some equity prints (such as hidden midpoint fills or unattributed reports) arrive with aggressor side `N`; raw `N` is archived, and live/replay infer buy/sell from the current BBO and fall back to the tick rule (comparing the print price to the previous trade).
 - **MBO backfills download pre-window volume:** seeding `MBO` defaults to the prior `20:30 America/New_York` closed window, which incurs metered historical data volume before `WRITE_START_NS`.
 :::
 
@@ -28,12 +32,12 @@ Each `(dataset, schema)` subscription is its own namespace, so the same share re
 
 | Dataset | Schema (`DATABENTO_SCHEMA`) | Namespace | Book | Trades |
 | --- | --- | --- | --- | --- |
-| `XNYS.PILLAR` | `mbp-10` *(default)* | `DBMBP10` | 10-level depth on NYSE Integrated (`MBP-10`) | NYSE Integrated prints (publisher 9) |
-| `XNYS.PILLAR` | `mbo` | `DBMBO` | Full L3 order-by-order book on NYSE Integrated (`MBO`) + 1-minute snapshots in `snapshots/` | Inline `MBO` `Trade` records (`Fill` records are archived without emitting duplicate trades or book reductions) |
+| `XNYS.PILLAR` | `mbp-10` *(default)* | `DBMBP10` | Market-by-Price top 10 aggregated levels on NYSE Integrated (`MBP-10`) | NYSE Integrated prints (publisher 9) |
+| `XNYS.PILLAR` | `mbo` | `DBMBO` | Full L3 Market-by-Order (`MBO`, individual resting orders with queue position) on NYSE Integrated + 1-minute snapshots in `snapshots/` | Inline `MBO` `Trade` records (`Fill` records are archived without emitting duplicate trades or book reductions) |
 
 Other DBN schemas (`MBP-1`, `OHLCV`, `TBBO`, `BBO`, `Imbalance`, `Statistics`, `Status`) are not recorded. Databento's top-of-book and trades-only NYSE datasets (`XNYS.TRADESBBO`, `XNYS.BBO`, `XNYS.TRADES`) are not recorded; `XNYS.PILLAR` is the full-depth NYSE Integrated dataset. (Sibling NYSE Group equities exchanges — [NYSE Arca](arca.md) `ARCX.PILLAR`, NYSE American `XASE.PILLAR`, NYSE National `XCIS.PILLAR` / `XCIS.TRADESBBO`, and NYSE Texas `XCHI.PILLAR` — are separate datasets.)
 
-- **Native ID:** `raw_symbol`, trimmed and uppercase (e.g. `{"raw_symbol": "SPY"}`). `XNYS.PILLAR` uses the CMS symbology convention (for example `BRK B` rather than `BRK.B`).
+- **Native ID:** `raw_symbol`, trimmed and uppercase (e.g. `{"raw_symbol": "SPY"}`). `XNYS.PILLAR` uses the CMS symbology convention (NYSE's space-separated share-class spelling, such as `BRK B` rather than Nasdaq's `BRK.B`).
 - **Instrument ID:** `XNYS.<namespace>.<symbol>`, keeping only letters and digits in `<symbol>` (`BRK B` on `XNYS.PILLAR` `mbo` → `XNYS.DBMBO.BRKB`). Split on the first dot only (`DBMBO.BRKB`). Defined in `crates/venues/src/databento.rs`.
 - **No pre-start symbol lookup:** Databento's only symbol lookup is its keyed historical API, so the live recorder exits with an error if the gateway rejects a symbol or fails to send a symbol mapping for every configured symbol within 60 s. A backfill's historical requests refuse an unknown symbol themselves.
 - **Market definitions:** each segment header embeds instrument, raw symbol, dataset, kind, base, and quote under `market_definition`; see [Market Definitions](../../architecture/market-definitions.md).
@@ -49,10 +53,9 @@ Other DBN schemas (`MBP-1`, `OHLCV`, `TBBO`, `BBO`, `Imbalance`, `Statistics`, `
 
 ### Trades and book alignment
 
-- **One trade per message:** from `Trades` (`MBP-10`) or inline `Action::Trade` (`MBO`). `MBO` `Action::Fill` records are archived without emitting a second trade or mutating the book (Databento pairs fills with `Cancel` records).
+- **One trade per message:** from `Trades` (`MBP-10`) or inline `Action::Trade` (`MBO`). `MBO` `Action::Fill` records are archived but ignored downstream because Databento already pairs each fill with a `Cancel` for book removal and a `Trade` for the execution print.
 - **Publishers:** `XNYS.PILLAR` has a single publisher (publisher 9, NYSE Integrated), so `trade_publishers` is empty in `crates/venues/src/databento.rs` and the instrument carries every trade.
-- **Side inference:** prints with side `N` are archived raw; live and replay infer `Buy`/`Sell` from the current BBO, falling back to the tick rule. Prints without positive price and size are dropped (`level_events::is_print`); see [Trades](../../architecture/venue-book-messages.md#trades).
-- **Simulation:** no queue model or trading adapter is wired in (`QueueModel::for_instrument` returns none for `SourceExchange::Other` and `SourceExchange::DatabentoMbo`).
+- **Side inference:** prints with side `N` (unattributed or hidden executions) are archived raw; live and replay infer `Buy`/`Sell` from the current BBO, falling back to the tick rule (whether the print price moved up or down from the prior trade). Prints without positive price and size are dropped (`level_events::is_print`); see [Trades](../../architecture/venue-book-messages.md#trades).
 
 ### Clock and latency
 
@@ -67,6 +70,12 @@ Other DBN schemas (`MBP-1`, `OHLCV`, `TBBO`, `BBO`, `Imbalance`, `Statistics`, `
 - **Backfill fills gaps:** any recorder downtime can be backfilled from Databento's historical API (see [Backfill](#backfill)).
 - **Unresolved symbols:** the live recorder exits with an error if any configured symbol fails to map within 60 s.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+The simulator cannot match orders on receive time or on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time). The simulator
+has no queue model for this feed. Recorded order priority alone does not enable
+simulated fills. The feed can still drive Signals in strategy simulation.
 
 ## Recording and Development
 

@@ -1,4 +1,4 @@
-use super::live::{LighterLiveConfig, RecoveryLimits, spawn_live_venue_with};
+use super::live::{LighterKeyMode, LighterLiveConfig, RecoveryLimits, Rest, spawn_live_venue_with};
 use super::orders::{
     CancelAction, ClientIndex, LighterOrders, MAX_BATCH, OutgoingBatch, SendReply,
 };
@@ -7,7 +7,7 @@ use super::signing::tests::{TEST_KEY, TEST_PUBLIC_KEY};
 use super::tx::TxContext;
 use super::units::MarketUnits;
 use super::units::tests::mon;
-use crate::worker::VenueEvent;
+use crate::worker::{VenueEvent, now_timestamp_ns};
 use monte_core::{ActorId, InstrumentId, OrderType, Side, TimeInForce, Timestamp};
 use monte_execution::{
     CancelOrderRequest, ExecutionVenue, FillLiquidity, OrderEvent, RejectKind, RejectReason,
@@ -144,6 +144,26 @@ fn trade_json(
     size: &str,
     maker: bool,
 ) -> Value {
+    trade_json_at(
+        id,
+        index,
+        order_index,
+        side,
+        size,
+        maker,
+        1_790_000_000_400u64,
+    )
+}
+
+fn trade_json_at(
+    id: i64,
+    index: ClientIndex,
+    order_index: i64,
+    side: Side,
+    size: &str,
+    maker: bool,
+    timestamp_ms: u64,
+) -> Value {
     let (bid_account, ask_account, bid_client, ask_client) = match side {
         Side::Buy => (ACCOUNT, 999, index, 7),
         Side::Sell => (999, ACCOUNT, 7, index),
@@ -158,7 +178,7 @@ fn trade_json(
         "trade_id": id, "type": "trade", "market_id": MARKET, "size": size, "price": "0.00980",
         "ask_id": ask_id, "bid_id": bid_id, "ask_client_id": ask_client, "bid_client_id": bid_client,
         "ask_account_id": ask_account, "bid_account_id": bid_account, "is_maker_ask": is_maker_ask,
-        "timestamp": 1_790_000_000_400u64, "maker_fee": 40, "taker_fee": 280,
+        "timestamp": timestamp_ms, "maker_fee": 40, "taker_fee": 280,
     })
 }
 
@@ -1024,20 +1044,27 @@ fn another_accounts_liquidation_filling_our_order_is_an_ordinary_fill() {
 fn a_lost_connection_rejects_what_never_went_out_and_settles_the_rest() {
     let mut orders = orders();
     let first = resting(&mut orders, "o1", 281_474_976_710_700);
-    orders
-        .submit(&submit("o2", Side::Buy, 0.0097, 2500.0), NOW)
-        .unwrap();
+    // A full burst of queued placements must not count toward a strategy stop.
+    for n in 2..=7 {
+        orders
+            .submit(&submit(&format!("o{n}"), Side::Buy, 0.0097, 2500.0), NOW)
+            .unwrap();
+    }
     let lost = orders.lose_connection(NOW);
-    assert!(matches!(
-        lost.as_slice(),
-        [OrderEvent::Rejected {
-            reason: RejectReason::NotSent(_),
-            ..
-        }]
-    ));
+    assert_eq!(lost.len(), 6);
+    for (n, event) in (2..=7).zip(&lost) {
+        assert!(matches!(
+            event,
+            OrderEvent::Rejected {
+                internal_order_id,
+                reason: RejectReason::Reconnecting(_),
+                ..
+            } if internal_order_id.as_str() == format!("o{n}")
+        ));
+    }
     assert!(orders.needs_nonce());
     orders.set_next_nonce(50);
-    let cancel_all = orders.cancel_all_batch(NOW).unwrap();
+    let cancel_all = orders.cancel_all_batch(0, NOW).unwrap();
     let (kind, info) = &txs(&cancel_all)[0];
     assert_eq!(*kind, 16);
     assert_eq!(info["L2TxAttributes"], json!({"5": MARKET}));
@@ -1125,6 +1152,9 @@ enum MockAction {
     Text(Value),
     Ping(Vec<u8>),
     Close,
+    CloseAndWait,
+    Abort,
+    Stall,
 }
 
 struct WsSend {
@@ -1161,6 +1191,8 @@ struct MockSocket {
     send_replies: Arc<Mutex<VecDeque<Value>>>,
     hold_sends: Arc<std::sync::atomic::AtomicBool>,
     held_replies: Arc<Mutex<Vec<Value>>>,
+    /// Action on the old connection just as a new one connects.
+    late_on_old: Arc<Mutex<Option<MockAction>>>,
 }
 
 impl MockSocket {
@@ -1170,14 +1202,17 @@ impl MockSocket {
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let (received_tx, received) = std_mpsc::channel();
         let (pongs_tx, pongs) = std_mpsc::channel();
-        let connections = Arc::new(Mutex::new(Vec::new()));
+        let connections: Arc<Mutex<Vec<tokio::sync::mpsc::UnboundedSender<MockAction>>>> =
+            Arc::default();
         let send_replies = Arc::new(Mutex::new(VecDeque::new()));
         let hold_sends = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let held_replies = Arc::new(Mutex::new(Vec::new()));
+        let late_on_old = Arc::new(Mutex::new(None));
         let shared = connections.clone();
         let shared_replies = send_replies.clone();
         let shared_hold = hold_sends.clone();
         let shared_held = held_replies.clone();
+        let shared_late = late_on_old.clone();
         thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1187,7 +1222,13 @@ impl MockSocket {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                 while let Ok((stream, _)) = listener.accept().await {
                     let (to_client, from_test) = tokio::sync::mpsc::unbounded_channel();
-                    shared.lock().unwrap().push(to_client);
+                    let mut connections = shared.lock().unwrap();
+                    if let Some(late) = shared_late.lock().unwrap().take() {
+                        let old = connections.last().unwrap();
+                        old.send(late).unwrap();
+                    }
+                    connections.push(to_client);
+                    drop(connections);
                     tokio::spawn(serve(
                         stream,
                         received_tx.clone(),
@@ -1208,6 +1249,7 @@ impl MockSocket {
             send_replies,
             hold_sends,
             held_replies,
+            late_on_old,
         }
     }
 
@@ -1336,7 +1378,12 @@ async fn serve(
                         let _ = pongs.send(payload.to_vec());
                         continue;
                     }
-                    None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return,
+                    Some(Ok(Message::Close(_))) => {
+                        // Flush tungstenite's queued close reply before dropping the stream.
+                        let _ = socket.flush().await;
+                        return;
+                    }
+                    None | Some(Err(_)) => return,
                     Some(Ok(_)) => continue,
                 };
                 let request: Value = serde_json::from_str(&text).unwrap();
@@ -1383,6 +1430,24 @@ async fn serve(
                 }
                 Some(MockAction::Ping(payload)) => {
                     socket.send(Message::Ping(payload.into())).await.unwrap();
+                }
+                Some(MockAction::CloseAndWait) => {
+                    // A queued heartbeat Pong is no proof of overlap. Keep TCP open
+                    // so the client can still write after the peer initiates Close.
+                    socket.send(Message::Pong(Vec::new().into())).await.unwrap();
+                    socket.close(None).await.unwrap();
+                    while let Some(Ok(frame)) = socket.next().await {
+                        if frame.is_close() {
+                            break;
+                        }
+                    }
+                    return;
+                }
+                Some(MockAction::Abort) => return,
+                Some(MockAction::Stall) => {
+                    // Leave the connection open without answering the renewal probe.
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    return;
                 }
                 Some(MockAction::Close) | None => {
                     let _ = socket.close(None).await;
@@ -1628,6 +1693,7 @@ fn account_reply(position: &str) -> Value {
 
 fn live_config(socket: &MockSocket, api: &MockApi) -> LighterLiveConfig {
     LighterLiveConfig {
+        key_mode: LighterKeyMode::Legacy,
         instrument: instrument(),
         definition: mon(),
         tick_size: 0.00001,
@@ -1994,11 +2060,12 @@ fn a_lost_connection_reconnects_and_settles_the_missed_fills() {
             order_json(index, 700, "canceled", "2500.0", "1500.0"),
         ]}),
     );
+    let now_ms = now_timestamp_ns() / 1_000_000;
     api.reply(
         "trades",
         json!({"code": 200, "trades": [
-            trade_json(1, index, 700, Side::Buy, "1000.0", true),
-            trade_json(2, index, 700, Side::Buy, "500.0", true),
+            trade_json_at(1, index, 700, Side::Buy, "1000.0", true, now_ms),
+            trade_json_at(2, index, 700, Side::Buy, "500.0", true, now_ms),
         ]}),
     );
     api.reply("account", account_reply("1500.0"));
@@ -2015,6 +2082,227 @@ fn a_lost_connection_reconnects_and_settles_the_missed_fills() {
     );
     assert!(venue.check_health().is_ok());
     assert!(socket.connection_count() >= 2);
+}
+
+/// `Rest::trades_since` paginates until a page contains a trade older than
+/// `since_ms` and excludes trades with `timestamp < since_ms` from the final
+/// page.
+#[test]
+fn trades_since_excludes_trades_older_than_since_ms_on_the_final_page() {
+    let api = MockApi::start();
+    let since_ms = 1_790_000_100_000u64;
+    // Page 1: full page (100 trades) all >= since_ms, with a next_cursor.
+    let page1: Vec<Value> = (0..100i64)
+        .map(|i| trade_json_at(1000 - i, 10, 700, Side::Buy, "10.0", true, since_ms + 500 - i as u64))
+        .collect();
+    // Page 2: full page (100 trades) with two trades >= since_ms (including
+    // exact boundary) and 98 older trades < since_ms, plus a next_cursor that
+    // must not be followed (proving `reached` stops pagination).
+    let mut page2 = vec![
+        trade_json_at(50, 10, 700, Side::Buy, "10.0", true, since_ms + 10),
+        trade_json_at(49, 10, 700, Side::Buy, "10.0", true, since_ms),
+    ];
+    for i in 0..98i64 {
+        page2.push(trade_json_at(
+            48 - i,
+            9,
+            699,
+            Side::Buy,
+            "10.0",
+            true,
+            since_ms - 1 - i as u64,
+        ));
+    }
+    api.replies(
+        "trades",
+        vec![
+            json!({"code": 200, "trades": page1, "next_cursor": "cursor-2"}),
+            json!({"code": 200, "trades": page2, "next_cursor": "cursor-3"}),
+            json!({"code": 500, "message": "page 3 must not be requested"}),
+        ],
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let rest = Rest::new(&api.url, ACCOUNT, API_KEY).unwrap();
+    let fetched = rt
+        .block_on(rest.trades_since(MARKET, since_ms, "test-auth"))
+        .unwrap();
+    let req1 = api.expect("trades");
+    assert!(!req1.fields.contains_key("cursor"));
+    let req2 = api.expect("trades");
+    assert_eq!(
+        req2.fields.get("cursor").map(String::as_str),
+        Some("cursor-2")
+    );
+    assert_eq!(fetched.len(), 102);
+    assert!(
+        fetched
+            .iter()
+            .all(|t| t["timestamp"].as_u64().unwrap() >= since_ms),
+        "returned trades must all have timestamp >= since_ms"
+    );
+    let ids: Vec<i64> = fetched
+        .iter()
+        .map(|t| t["trade_id"].as_i64().unwrap())
+        .collect();
+    assert!(ids.contains(&50));
+    assert!(ids.contains(&49));
+    assert!(!ids.contains(&48));
+    assert!(!ids.contains(&-49));
+
+    // Single page containing only older trades returns an empty vec.
+    api.reply(
+        "trades",
+        json!({"code": 200, "trades": [
+            trade_json_at(10, 1, 100, Side::Buy, "10.0", true, since_ms - 1_000),
+        ]}),
+    );
+    let empty = rt
+        .block_on(rest.trades_since(MARKET, since_ms, "test-auth"))
+        .unwrap();
+    assert!(empty.is_empty(), "expected no trades, got {empty:?}");
+}
+
+/// Reconnect recovery succeeds when `GET /trades` returns older trades from
+/// prior runs on the same page as the current run's trades.
+#[test]
+fn reconnect_recovery_ignores_older_prior_run_trades_on_same_page() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, index) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(2));
+    let now_ms = now_timestamp_ns() / 1_000_000;
+    let prior_run_client_index = index - 1_000_000;
+    api.reply("nextNonce", json!({"code": 200, "nonce": 41}));
+    api.reply(
+        "accountInactiveOrders",
+        json!({"code": 200, "orders": [
+            order_json(index, 700, "canceled", "2500.0", "1500.0"),
+        ]}),
+    );
+    api.reply(
+        "trades",
+        json!({"code": 200, "trades": [
+            trade_json_at(2, index, 700, Side::Buy, "500.0", true, now_ms),
+            trade_json_at(1, index, 700, Side::Buy, "1000.0", true, now_ms),
+            trade_json_at(
+                99,
+                prior_run_client_index,
+                650,
+                Side::Sell,
+                "500.0",
+                true,
+                now_ms.saturating_sub(60_000),
+            ),
+        ]}),
+    );
+    api.reply("account", account_reply("1500.0"));
+    socket.close();
+    api.expect_send();
+    let events = wait_for(&mut venue, |events| events.len() >= 2);
+    assert!(
+        matches!(events.as_slice(), [OrderEvent::Filled { quantity, .. }, OrderEvent::Expired { .. }] if *quantity == 500.0),
+        "{events:?}"
+    );
+    assert!(venue.check_health().is_ok());
+}
+
+/// Reconnect recovery succeeds when a prior run's trade occurred within
+/// `TRADE_LOOKBACK_MS` of startup, because startup seeds `seen_trades`.
+#[test]
+fn reconnect_recovery_ignores_recent_prior_run_trade_within_lookback_window() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let startup_ms = now_timestamp_ns() / 1_000_000;
+    let prior_trade = trade_json_at(98, 42, 640, Side::Sell, "500.0", true, startup_ms);
+    // Startup reads recent trades and seeds `seen_trades` with trade 98.
+    api.reply("trades", json!({"code": 200, "trades": [prior_trade.clone()]}));
+    let (mut venue, index) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(2));
+    let recovery_now_ms = now_timestamp_ns() / 1_000_000;
+    api.reply("nextNonce", json!({"code": 200, "nonce": 41}));
+    api.reply(
+        "accountInactiveOrders",
+        json!({"code": 200, "orders": [
+            order_json(index, 700, "canceled", "2500.0", "1500.0"),
+        ]}),
+    );
+    // Recovery's `GET /trades` still sees prior_trade within TRADE_LOOKBACK_MS.
+    api.reply(
+        "trades",
+        json!({"code": 200, "trades": [
+            trade_json_at(2, index, 700, Side::Buy, "500.0", true, recovery_now_ms),
+            trade_json_at(1, index, 700, Side::Buy, "1000.0", true, recovery_now_ms),
+            prior_trade,
+        ]}),
+    );
+    api.reply("account", account_reply("1500.0"));
+    socket.close();
+    api.expect_send();
+    let events = wait_for(&mut venue, |events| events.len() >= 2);
+    assert!(
+        matches!(events.as_slice(), [OrderEvent::Filled { quantity, .. }, OrderEvent::Expired { .. }] if *quantity == 500.0),
+        "{events:?}"
+    );
+    assert!(venue.check_health().is_ok());
+}
+
+/// `seed_seen_trades` records trade IDs for this market so prior-run trades
+/// (including non-ordinary trades like liquidations, deleverages, or
+/// self-trades) are skipped without mutating position, while unseeded foreign
+/// trades on this market remain fatal and other-market/malformed entries are
+/// ignored.
+#[test]
+fn seed_seen_trades_skips_seeded_prior_run_trades_and_keeps_unseeded_fatal() {
+    let mut orders = orders();
+    let prior_ordinary = trade_json(501, 42, 600, Side::Sell, "100.0", true);
+    let mut prior_liquidation = trade_json(502, 43, 601, Side::Buy, "100.0", false);
+    prior_liquidation["type"] = json!("liquidation");
+    let mut prior_deleverage = trade_json(503, 44, 602, Side::Sell, "100.0", true);
+    prior_deleverage["type"] = json!("deleverage");
+    let mut prior_self_trade = trade_json(504, 45, 603, Side::Buy, "100.0", true);
+    prior_self_trade["bid_account_id"] = json!(ACCOUNT);
+    prior_self_trade["ask_account_id"] = json!(ACCOUNT);
+    let mut other_market = trade_json(505, 46, 604, Side::Buy, "100.0", true);
+    other_market["market_id"] = json!(MARKET + 1);
+    let missing_id = json!({"market_id": MARKET, "type": "trade"});
+
+    orders.seed_seen_trades(&[
+        prior_ordinary.clone(),
+        prior_liquidation.clone(),
+        prior_deleverage.clone(),
+        prior_self_trade.clone(),
+        other_market,
+        missing_id,
+    ]);
+
+    // All seeded prior-run trades on this market are skipped with no events
+    // and no position change.
+    let events = orders
+        .apply_trades(
+            &[
+                prior_ordinary,
+                prior_liquidation,
+                prior_deleverage,
+                prior_self_trade,
+            ],
+            NOW,
+        )
+        .unwrap();
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(orders.position(), 0);
+
+    // Trade ID 505 was on another market when seeded, so an unseeded trade with
+    // ID 505 on this market is still fatal.
+    let unseeded_same_id = trade_json(505, 46, 604, Side::Buy, "100.0", true);
+    let err = orders.apply_trades(&[unseeded_same_id], NOW).unwrap_err();
+    assert!(err.message().contains("did not place"), "{err}");
+
+    // Any brand-new foreign trade on this market is still fatal.
+    let new_foreign = trade_json(506, 47, 605, Side::Buy, "100.0", true);
+    let err = orders.apply_trades(&[new_foreign], NOW).unwrap_err();
+    assert!(err.message().contains("did not place"), "{err}");
 }
 
 /// A server's websocket ping is answered with a pong carrying its payload.
@@ -2050,10 +2338,11 @@ fn commands_queued_during_recovery_are_timed() {
             order_json(index, 700, "canceled", "2500.0", "1000.0"),
         ]}),
     );
+    let now_ms = now_timestamp_ns() / 1_000_000;
     api.reply(
         "trades",
         json!({"code": 200, "trades": [
-            trade_json(1, index, 700, Side::Buy, "1000.0", true),
+            trade_json_at(1, index, 700, Side::Buy, "1000.0", true, now_ms),
         ]}),
     );
     api.reply("account", account_reply("1000.0"));
@@ -2072,7 +2361,7 @@ fn commands_queued_during_recovery_are_timed() {
             event,
             OrderEvent::Rejected { internal_order_id, reason, .. }
                 if internal_order_id.as_str() == "o2"
-                    && matches!(reason, RejectReason::NotSent(text) if text.contains("reconnecting"))
+                    && matches!(reason, RejectReason::Reconnecting(text) if text.contains("reconnecting"))
         )),
         "{events:?}"
     );
@@ -2575,6 +2864,7 @@ fn live_venue_reports_each_order_a_cancel_all_removes() {
     let price = (best_bid * 0.9 * 1e5).round() / 1e5;
     let quantity = (250.0f64).max((11.0 / price * 10.0).ceil() / 10.0);
     let config = LighterLiveConfig {
+        key_mode: LighterKeyMode::Legacy,
         instrument: instrument(),
         definition,
         tick_size: 0.00001,
@@ -2669,4 +2959,442 @@ fn ws_message_batch_matches_serde_json_reference() {
         batch.id
     );
     assert_eq!(batch.ws_message(), expected);
+}
+
+#[test]
+fn cancel_all_failure_only_rejects_its_own_orders() {
+    let mut orders = orders();
+    resting(&mut orders, "a", 281_474_976_710_700);
+    resting(&mut orders, "b", 281_474_976_710_701);
+    assert_eq!(orders.cancel(&cancel("a")), CancelAction::Queued);
+    let first = take(&mut orders);
+    send(&mut orders, &first);
+    assert!(orders.cancel_all(&[cancel("b")], NOW).is_empty());
+    let second = take(&mut orders);
+    send(&mut orders, &second);
+    // The individual cancel fails while the batch for B is pending.
+    // A becomes eligible for the next shutdown round.
+    assert_eq!(
+        events(
+            &mut orders,
+            tx_outcome(&first.txs[0].hash, 2, "too many requests")
+        )
+        .len(),
+        1
+    );
+    assert!(orders.cancel_all(&[cancel("a")], NOW).is_empty());
+    let third = take(&mut orders);
+    send(&mut orders, &third);
+    let rejected = events(
+        &mut orders,
+        tx_outcome(&second.txs[0].hash, 2, "too many requests"),
+    );
+    assert!(matches!(
+        rejected.as_slice(),
+        [OrderEvent::CancelRejected { internal_order_id, .. }] if internal_order_id.as_str() == "b"
+    ));
+    assert_eq!(orders.cancel(&cancel("a")), CancelAction::Deferred);
+    assert_eq!(orders.cancel(&cancel("b")), CancelAction::Queued);
+}
+
+fn split_orders() -> LighterOrders {
+    let mut o = orders();
+    o.add_taker(
+        LighterSigner::new(&format!("02{}", "00".repeat(39))).unwrap(),
+        5,
+        80,
+    );
+    o
+}
+
+#[test]
+fn split_keys_keep_cancels_after_their_placements_and_isolate_nonce_failures() {
+    let mut o = split_orders();
+    let mut gtc = submit("gtc", Side::Sell, 0.0102, 2500.);
+    gtc.post_only = false;
+    o.submit(&gtc, NOW).unwrap();
+    o.submit(&submit("alo", Side::Buy, 0.0098, 2500.), NOW)
+        .unwrap();
+    o.submit(&ioc("ioc", Side::Buy, 0.0102, 2500.), NOW)
+        .unwrap();
+    let maker = take(&mut o);
+    let taker = o.take_for(1, NOW).unwrap().unwrap();
+    assert_ne!(maker.id, taker.id);
+    let placed = txs(&maker);
+    assert_eq!(placed.len(), 1);
+    assert_eq!(placed[0].1["ApiKeyIndex"], API_KEY);
+    assert_eq!(placed[0].1["Nonce"], 40);
+    let taken = txs(&taker);
+    assert_eq!(taken.len(), 2);
+    for (i, (_, tx)) in taken.iter().enumerate() {
+        assert_eq!(tx["ApiKeyIndex"], 5);
+        assert_eq!(tx["Nonce"], 80 + i);
+        assert_ne!(tx["ClientOrderIndex"], placed[0].1["ClientOrderIndex"]);
+    }
+    assert_eq!(o.cancel(&cancel("alo")), CancelAction::Queued);
+    assert_eq!(o.cancel(&cancel("gtc")), CancelAction::Queued);
+    let cxl = take(&mut o);
+    let other = o.take_for(1, NOW).unwrap().unwrap();
+    assert_eq!(txs(&cxl)[0].1["Nonce"], 41);
+    assert_eq!(txs(&other)[0].1["Nonce"], 82);
+    o.on_send_reply_for(
+        &other.id,
+        SendReply::Refused {
+            code: Some(21104),
+            message: "invalid nonce".to_owned(),
+        },
+        NOW,
+    )
+    .unwrap();
+    o.on_send_reply_for(&taker.id, accepted(&taker), NOW)
+        .unwrap();
+    o.submit(&ioc("next", Side::Buy, 0.0102, 2500.), NOW)
+        .unwrap();
+    assert!(o.refresh_needed(1));
+    assert!(o.take_for(1, NOW).unwrap().is_none());
+    o.submit(&submit("fresh", Side::Buy, 0.0098, 2500.), NOW)
+        .unwrap();
+    assert_eq!(txs(&take(&mut o))[0].1["Nonce"], 42);
+    o.reset_nonce(1, 100);
+    assert_eq!(
+        txs(&o.take_for(1, NOW).unwrap().unwrap())[0].1["Nonce"],
+        100
+    );
+}
+
+#[test]
+fn split_keys_taker_saturation_does_not_block_maker_cancel() {
+    let mut o = split_orders();
+    o.submit(&submit("alo", Side::Buy, 0.0098, 2500.), NOW)
+        .unwrap();
+    take(&mut o);
+    for i in 0..super::orders::MAX_IN_FLIGHT_TXS {
+        o.submit(&ioc(&format!("take{i}"), Side::Buy, 0.0102, 2500.), NOW)
+            .unwrap();
+        assert!(o.take_for(1, NOW).unwrap().is_some());
+    }
+    o.submit(&ioc("held", Side::Buy, 0.0102, 2500.), NOW)
+        .unwrap();
+    assert!(o.take_for(1, NOW).unwrap().is_none());
+    o.cancel(&cancel("alo"));
+    let batch = take(&mut o);
+    assert_eq!(txs(&batch)[0].1["Nonce"], 41);
+    assert!(matches!(
+        o.lose_connection(NOW).as_slice(),
+        [OrderEvent::Rejected {
+            internal_order_id,
+            reason: RejectReason::Reconnecting(_),
+            ..
+        }] if internal_order_id.as_str() == "held"
+    ));
+    assert!(!o.has_in_flight());
+    assert!(!o.has_queued_requests());
+}
+
+fn split_live_config(socket: &MockSocket, api: &MockApi) -> LighterLiveConfig {
+    let secret = format!("02{}", "00".repeat(39));
+    let public = LighterSigner::new(&secret).unwrap().public_key_hex();
+    let mut config = live_config(socket, api);
+    config.api_key_index = 6;
+    config.key_mode = LighterKeyMode::SplitMakerTaker {
+        taker_index: 5,
+        taker_secret: secret,
+    };
+    api.reply(
+        "apikeys",
+        json!({"code":200,"api_keys":[
+            {"api_key_index":6,"public_key":TEST_PUBLIC_KEY},
+            {"api_key_index":5,"public_key":public}
+        ]}),
+    );
+    api.reply(
+        "getMakerOnlyApiKeys",
+        json!({"code":200,"api_key_indexes":[6]}),
+    );
+    api.replies("nextNonce", vec![json!({"nonce":40}), json!({"nonce":80})]);
+    config
+}
+
+#[test]
+fn generic_key_rejects_maker_only_before_startup_cancellation() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut config = split_live_config(&socket, &api);
+    config.key_mode = LighterKeyMode::Generic;
+    let err = spawn(config, Duration::from_secs(1)).err().unwrap();
+    assert!(
+        err.message().contains("generic key 6 is maker-only"),
+        "{err}"
+    );
+    assert!(
+        !api.requests
+            .try_iter()
+            .any(|r| r.path == "accountActiveOrders")
+    );
+    assert_eq!(socket.connection_count(), 0);
+}
+
+#[test]
+fn unrestricted_generic_key_can_send_iocs() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut config = split_live_config(&socket, &api);
+    config.key_mode = LighterKeyMode::Generic;
+    api.reply(
+        "getMakerOnlyApiKeys",
+        json!({"code":200,"api_key_indexes":[5]}),
+    );
+    let mut venue = spawn(config, Duration::from_secs(1)).unwrap();
+    socket.expect_subscription("account_tx");
+    venue.submit(ioc("take", Side::Buy, 0.0102, 2500.)).unwrap();
+    assert_eq!(socket.expect_send().txs()[0].1["ApiKeyIndex"], 6);
+}
+
+#[test]
+fn split_keys_check_restrictions_before_trading() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let config = split_live_config(&socket, &api);
+    api.reply(
+        "getMakerOnlyApiKeys",
+        json!({"code":200,"api_key_indexes":[5]}),
+    );
+    let err = spawn(config, Duration::from_secs(1)).err().unwrap();
+    assert!(err.message().contains("maker-only"), "{err}");
+    assert_eq!(socket.connection_count(), 0);
+}
+
+#[test]
+fn split_keys_send_on_two_sockets_with_one_account_stream() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn(split_live_config(&socket, &api), Duration::from_secs(2)).unwrap();
+    socket.expect_subscription("account_tx");
+    assert_eq!(socket.connection_count(), 2);
+    venue.submit(ioc("take", Side::Buy, 0.0102, 2500.)).unwrap();
+    let taker = socket.expect_send().txs();
+    assert_eq!(taker[0].1["ApiKeyIndex"], 5);
+    assert_eq!(taker[0].1["Nonce"], 80);
+    venue
+        .submit(submit("make", Side::Buy, 0.0098, 2500.))
+        .unwrap();
+    let maker = socket.expect_send().txs();
+    assert_eq!(maker[0].1["ApiKeyIndex"], 6);
+    assert_eq!(maker[0].1["Nonce"], 40);
+    let index = maker[0].1["ClientOrderIndex"].as_i64().unwrap();
+    socket.connections.lock().unwrap()[0]
+        .send(MockAction::Text(ws_order(index, 700, "open", "0.0")))
+        .unwrap();
+    assert!(matches!(
+        wait_for(&mut venue, |events| !events.is_empty()).as_slice(),
+        [OrderEvent::Accepted { .. }]
+    ));
+}
+
+#[test]
+fn split_keys_drop_before_reply_invalidates_only_the_originating_key() {
+    let mut o = split_orders();
+    o.submit(&ioc("early", Side::Buy, 0.0102, 2500.), NOW)
+        .unwrap();
+    let batch = o.take_for(1, NOW).unwrap().unwrap();
+    let dropped = events(&mut o, tx_outcome(&batch.txs[0].hash, 0, ""));
+    assert!(matches!(dropped.as_slice(), [OrderEvent::Rejected { .. }]));
+    o.on_send_reply_for(&batch.id, accepted(&batch), NOW)
+        .unwrap();
+    o.submit(&ioc("later", Side::Buy, 0.0102, 2500.), NOW)
+        .unwrap();
+    assert!(o.refresh_needed(1));
+    assert!(!o.needs_nonce());
+    assert!(events(&mut o, tx_outcome(&batch.txs[0].hash, 0, "")).is_empty());
+}
+
+#[test]
+fn split_keys_cancel_all_cannot_overtake_a_taker_gtc() {
+    let mut o = split_orders();
+    let mut gtc = submit("gtc", Side::Buy, 0.0098, 2500.);
+    gtc.post_only = false;
+    o.submit(&gtc, NOW).unwrap();
+    o.submit(&submit("alo", Side::Buy, 0.0098, 2500.), NOW)
+        .unwrap();
+    take(&mut o);
+    o.take_for(1, NOW).unwrap().unwrap();
+    assert!(o.has_taker_gtc());
+    assert!(
+        o.cancel_all(&[cancel("gtc"), cancel("alo")], NOW)
+            .is_empty()
+    );
+    let maker = take(&mut o);
+    let taker = o.take_for(1, NOW).unwrap().unwrap();
+    assert_eq!(txs(&maker)[0].0, super::tx::TX_TYPE_CANCEL_ALL_ORDERS);
+    assert_eq!(txs(&taker)[0].0, super::tx::TX_TYPE_CANCEL_ORDER);
+    assert_eq!(txs(&taker)[0].1["Nonce"], 81);
+    assert_eq!(txs(&taker)[0].1["Index"], index(1));
+}
+
+#[test]
+fn lost_taker_socket_reconciles_open_maker_order() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn(split_live_config(&socket, &api), Duration::from_secs(2)).unwrap();
+    socket.expect_subscription("account_tx");
+    venue
+        .submit(submit("make", Side::Buy, 0.0098, 2500.))
+        .unwrap();
+    let order = socket.expect_send().txs();
+    let index = order[0].1["ClientOrderIndex"].as_i64().unwrap();
+    socket.connections.lock().unwrap()[0]
+        .send(MockAction::Text(ws_order(index, 700, "open", "0.0")))
+        .unwrap();
+    wait_for(&mut venue, |events| !events.is_empty());
+    api.replies("nextNonce", vec![json!({"nonce":41}), json!({"nonce":80})]);
+    api.reply(
+        "accountInactiveOrders",
+        json!({"code":200,"orders":[
+            order_json(index,700,"canceled","2500.0","0.0")
+        ]}),
+    );
+    socket.close();
+    let sweep = api.expect_send().txs();
+    assert_eq!(sweep[0].1["Nonce"], 41);
+    assert_eq!(sweep[0].1["ApiKeyIndex"], 6);
+    assert_eq!(sweep[0].0, super::tx::TX_TYPE_CANCEL_ORDER);
+    assert_eq!(sweep[0].1["Index"], index);
+    assert!(matches!(
+        wait_for(&mut venue, |events| !events.is_empty()).as_slice(),
+        [OrderEvent::Expired { .. }]
+    ));
+    assert!(venue.check_health().is_ok());
+    assert_eq!(socket.connection_count(), 4);
+}
+
+#[test]
+fn split_keys_renew_only_the_authenticated_socket() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (_, begin) = tokio::sync::oneshot::channel();
+    let mut venue =
+        super::live::spawn_for_renewal(split_live_config(&socket, &api), begin).unwrap();
+    socket.expect_subscription("account_tx");
+    socket.expect_subscription("account_tx");
+    assert_eq!(socket.connection_count(), 3);
+    venue.submit(ioc("take", Side::Buy, 0.0102, 2500.)).unwrap();
+    assert_eq!(socket.expect_send().txs()[0].1["ApiKeyIndex"], 5);
+}
+
+fn open_order_before_renewal(
+    socket: &MockSocket,
+    api: &MockApi,
+) -> (crate::worker::WorkerVenue, ClientIndex) {
+    // Renewal waits for the held reply.
+    socket.hold_sends();
+    let (begin, begun) = tokio::sync::oneshot::channel();
+    let mut venue = super::live::spawn_for_renewal(live_config(socket, api), begun).unwrap();
+    venue
+        .submit(submit("o1", Side::Buy, 0.0098, 2500.0))
+        .unwrap();
+    begin.send(()).unwrap();
+    let index = socket.expect_send().txs()[0].1["ClientOrderIndex"]
+        .as_i64()
+        .unwrap();
+    socket.send(ws_order(index, 700, "open", "0.0"));
+    wait_for(&mut venue, |events| !events.is_empty());
+    (venue, index)
+}
+
+/// A fill Lighter sends on the old connection while a renewal opens the new
+/// one is applied, not dropped with the old socket.
+#[test]
+fn renewal_applies_a_fill_sent_on_the_old_connection() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, index) = open_order_before_renewal(&socket, &api);
+    let fill = trade_json(1, index, 700, Side::Buy, "1000.0", true);
+    *socket.late_on_old.lock().unwrap() = Some(MockAction::Text(trades(vec![fill])));
+    socket.release_sends();
+    let events = wait_for(&mut venue, |events| !events.is_empty());
+    assert!(
+        matches!(events.as_slice(), [OrderEvent::Filled { quantity, .. }] if *quantity == 1000.0),
+        "{events:?}"
+    );
+    // Wait for the worker to finish draining and service the replacement.
+    socket.send_ping(vec![1]);
+    assert_eq!(socket.expect_pong(), vec![1]);
+    assert_eq!(socket.connection_count(), 2);
+    venue.check_health().unwrap();
+}
+
+fn assert_renewal_recovers_missed_fill(action: MockAction) {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, index) = open_order_before_renewal(&socket, &api);
+    api.reply(
+        "accountInactiveOrders",
+        json!({"code": 200, "orders": [
+            order_json(index, 700, "canceled", "2500.0", "1000.0"),
+        ]}),
+    );
+    let now_ms = now_timestamp_ns() / 1_000_000;
+    api.reply(
+        "trades",
+        json!({"code": 200, "trades": [
+            trade_json_at(1, index, 700, Side::Buy, "1000.0", true, now_ms),
+        ]}),
+    );
+    api.reply("account", account_reply("1000.0"));
+    *socket.late_on_old.lock().unwrap() = Some(action);
+    socket.release_sends();
+
+    let events = wait_for(&mut venue, |events| events.len() >= 2);
+    assert!(
+        matches!(events.as_slice(), [OrderEvent::Filled { quantity, .. }, OrderEvent::Expired { .. }] if *quantity == 1000.0),
+        "{events:?}"
+    );
+    assert_eq!(socket.connection_count(), 3);
+    venue.check_health().unwrap();
+}
+
+#[test]
+fn renewal_recovers_a_missed_fill_when_the_peer_closes_before_subscription() {
+    assert_renewal_recovers_missed_fill(MockAction::CloseAndWait);
+}
+
+#[test]
+fn renewal_recovers_a_missed_fill_after_an_abrupt_disconnect() {
+    assert_renewal_recovers_missed_fill(MockAction::Abort);
+}
+
+#[test]
+fn renewal_recovers_a_missed_fill_after_a_malformed_frame() {
+    assert_renewal_recovers_missed_fill(MockAction::Text(json!({"type": 42})));
+}
+
+#[test]
+fn renewal_recovers_a_missed_fill_when_the_old_socket_stalls() {
+    assert_renewal_recovers_missed_fill(MockAction::Stall);
+}
+
+#[test]
+fn split_keys_recovery_targets_only_old_orders_on_each_key() {
+    let mut o = split_orders();
+    let mut gtc = submit("gtc", Side::Buy, 0.0098, 2500.);
+    gtc.post_only = false;
+    o.submit(&gtc, NOW).unwrap();
+    o.submit(&submit("alo", Side::Buy, 0.0098, 2500.), NOW)
+        .unwrap();
+    o.submit(&ioc("ioc", Side::Buy, 0.0102, 2500.), NOW)
+        .unwrap();
+    take(&mut o);
+    o.take_for(1, NOW).unwrap().unwrap();
+    o.lose_connection(NOW);
+    for (key, expected) in [(0, index(2)), (1, index(1))] {
+        o.reset_nonce(key, 91);
+        let indexes = o.recovery_indexes(key);
+        assert_eq!(indexes, [expected]);
+        let batch = o.cancel_indexes(key, &indexes, NOW).unwrap();
+        let tx = &txs(&batch)[0];
+        assert_eq!(tx.0, super::tx::TX_TYPE_CANCEL_ORDER);
+        assert_eq!(tx.1["Index"], expected);
+        assert_eq!(tx.1["Nonce"], 91);
+        assert_eq!(tx.1["ApiKeyIndex"], if key == 0 { API_KEY } else { 5 });
+    }
 }

@@ -14,13 +14,14 @@
   segment gets registered in the segment index and uploaded.
 - **Order-by-order venues write a full book snapshot every minute,** so
   replay can seed a book close to any start time.
-- **A websocket recorder exits whenever its connection ends,** so the service
-  manager restarts it and the gap shows in the names. Each connection gets its
-  own process.
+- **A live-only recorder exits if any required connection fails.** Multiple
+  connections can share a process when they restart together. The service
+  manager restarts the recorder and the gap shows in the segment names.
 - **The live stream must match replay exactly,** and a recorder publishes
   every envelope it numbers, even one that normalizes to no updates: a hole in
   `publisher_sequence` holds the consumer's feed invalid.
 
+Book models and feed semantics: [Market Data](../concepts/market-data.md).
 Settings and supervision: [Live Recording Setup](../operations/recorder-setup/README.md).
 On-chain engine and storage: [Market Data Storage And Replay Spec](../reference/market-data-spec/README.md).
 Past ranges: [Data Backfill](../operations/data-backfill/README.md). Output
@@ -46,12 +47,19 @@ and OKX, and one per Databento `(dataset, schema)` subscription).
 
 | Kind | Venues | Writer | Can re-fetch the past |
 | --- | --- | --- | --- |
-| Websocket, level-based | Binance, Bitget, Bybit, CDC, Coinbase, Gate, Hyperliquid, Kraken, KuCoin, Lighter, OKX, Polymarket, Upbit | `RotatingAvroWriter` | No: a stopped recorder leaves a gap |
+| Websocket, level-based | Binance, Bitget, Bybit, CDC, Coinbase, Gate, Hyperliquid, Kraken, KuCoin, Lighter, OKX, PENDLELOB, Polymarket, QFEX, Travix, Upbit | `RotatingAvroWriter` | No: a stopped recorder leaves a gap |
 | Websocket, level-based | HelloTrade | Its own archive writer | No |
 | Market-data API | Databento | `RotatingAvroWriter`; `databento_backfill` for history | Yes, through the historical API |
 | Market-data API, quotes only | [Pyth Pro](../venues/market-data/pyth.md) | `RotatingAvroWriter`; `pyth_backfill` for history | Yes, through the REST history API |
-| On-chain, order-by-order | Crystal, KURU2, Perpl | The shared on-chain engine (`OnchainVenue`) | Yes, from chain logs |
-| On-chain, levels drawn from a pool | UNIV3, UNIV4 | The shared on-chain engine (`OnchainVenue`) | Yes, from chain logs |
+| On-chain, order-by-order | Crystal, KURU2 | The shared on-chain engine (`OnchainVenue`) | Yes, from chain logs |
+| On-chain, levels drawn from a pool | PENDLE, SLIPSTREAM, UNIV3, UNIV4 | The shared on-chain engine (`OnchainVenue`) | Yes, from chain logs |
+
+In this table and below, **level-based** feeds report aggregated quantity per
+price level (`price → qty`), **order-by-order** feeds report individual resting
+orders with order IDs, **pool** feeds discretize an on-chain AMM liquidity
+curve into price levels, and Databento's **MBO** vs. **MBP-N** schemas stand
+for Market-By-Order (individual orders) vs. top-N Market-By-Price (aggregated
+levels).
 
 Whether a venue can re-fetch the past is the main difference between the
 kinds: it decides how restarts work, whether a gap is permanent, and whether
@@ -136,14 +144,14 @@ book.
   snapshot every minute, in their own snapshot stream (so also one segment per
   window), plus one when a run starts or a market joins. Without one, an
   order-keyed book cannot be rebuilt from events alone.
-- **UNIV3 and UNIV4** write each pool's state every minute in their own
+- **PENDLE, SLIPSTREAM, UNIV3, and UNIV4** write each pool's state every minute in their own
   snapshot stream, from which the level book is drawn.
 - **Binance (diff stream), Bitget, Bybit, CDC, Gate, Kraken, KuCoin, and
   Polymarket** recorders keep the book and write an image of it every minute
   into the event stream.
 - **Hyperliquid, non-MBO Databento (`MBP-1`, `CMBP-1`, `MBP-10`), HelloTrade,
-  and Upbit** receive a full top-N book on every book message, so every message
-  is an image.
+  PENDLELOB, QFEX, and Upbit** receive a full book snapshot on every book
+  message, so every message is an image.
 - **Pyth Pro** sends one quote (best bid and ask) per feed per channel tick;
   every fresh quote is a top-of-book image, and a carried-forward tick changes
   nothing.
@@ -170,19 +178,26 @@ stop recorders with SIGINT and allow 60 seconds before killing them.
   from the segment names, re-seeds each book from its newest book snapshot
   (from the archive, or by walking the chain at that snapshot's block), and
   re-records the open window into its single segment. There is no checkpoint
-  file, except Perpl's expired-order metadata. Details are under "Resume" in
+  file. Details are under "Resume" in
   the [on-chain engine spec](../reference/market-data-spec/onchain-engine.md).
 
 ## Connections
 
-A websocket recorder exits with an error whenever its connection ends,
-including on a Close frame, and the service manager restarts it. Silently
-reconnecting would hide a gap that the segment names should show.
+For live-only feeds, the recorder must exit with an error if any required
+WebSocket ends, sends a Close frame, or exceeds its silence deadline. Finalize
+the open segments so the gap is visible in their names. The service manager
+restarts the recorder.
 
-Each connection gets its own process. Binance, Bybit, and OKX once ran spot
-and perp in one process: a category whose connection ended went unrecorded
-while the other kept the process alive. They (plus Bitget, Gate, and KuCoin)
-now run one unit per category (`<VENUE>_CATEGORY`).
+Choose the process boundary based on which markets can restart together.
+
+- **Shared process.** Extended and PENDLELOB manage multiple sockets in one
+  process. Track each connection independently and propagate any failure to
+  the main loop. Traffic on a healthy socket must never mask a stalled one.
+  A single failure interrupts all markets in the process.
+- **Separate processes.** Use separate units when categories should restart
+  independently. Binance, Bitget, Bybit, Gate, KuCoin and OKX run one unit per
+  category (`<VENUE>_CATEGORY`). Earlier shared recorders could keep recording
+  one category after another stopped, leaving the service manager unaware.
 
 On-chain recorders follow finalized blocks over a websocket and reconnect
 with backoff when it drops, then catch up the finalized head over RPC. Chain

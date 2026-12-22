@@ -60,6 +60,8 @@ enum Function {
     Pow,
     Sign,
     If,
+    Floor,
+    Mod,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -239,6 +241,23 @@ impl Expr {
                         args.get(1)?.eval(ctx, dependencies)
                     } else {
                         args.get(2)?.eval(ctx, dependencies)
+                    }
+                }
+                Function::Floor => Some(args.first()?.eval(ctx, dependencies)?.floor()),
+                Function::Mod => {
+                    let a = args.first()?.eval(ctx, dependencies)?;
+                    let b = args.get(1)?.eval(ctx, dependencies)?;
+                    if b == 0.0 {
+                        None
+                    } else {
+                        let remainder = a.rem_euclid(b);
+                        // Adding |b| to a tiny negative remainder can round up to |b|.
+                        // Keep it in the final bucket of the period (e.g. hour 23).
+                        Some(if remainder == b.abs() {
+                            b.abs().next_down()
+                        } else {
+                            remainder
+                        })
                     }
                 }
             },
@@ -594,6 +613,8 @@ impl Parser {
             "pow" => Function::Pow,
             "sign" => Function::Sign,
             "if" => Function::If,
+            "floor" => Function::Floor,
+            "mod" => Function::Mod,
             _ => return Err(format!("unknown function {ident}")),
         };
         self.expect_lparen()?;
@@ -635,6 +656,12 @@ impl Parser {
             }
             Function::If if args.len() != 3 => {
                 Err("if requires exactly three arguments".to_owned())
+            }
+            Function::Floor if args.len() != 1 => {
+                Err("floor requires exactly one argument".to_owned())
+            }
+            Function::Mod if args.len() != 2 => {
+                Err("mod requires exactly two arguments".to_owned())
             }
             _ => Ok(Expr::Function { function, args }),
         }

@@ -7,8 +7,8 @@
 //! startup cancels have left nothing resting, so no fill can move it before
 //! the first quote, and the strategy starts from it:
 //!
-//! - a perpetual (Perpl, HelloTrade, Hyperliquid, Lighter) from the account's
-//!   position;
+//! - a perpetual (HelloTrade, Hyperliquid, Lighter, ATLAS, Bitget) from the
+//!   account's position;
 //! - a spot venue (KURU2, Crystal) from its base balance minus the venue's
 //!   `target_base_quantity`, the balance it holds when flat. A fill moves the
 //!   base balance by exactly its size, so a restart resumes the last run's
@@ -29,11 +29,15 @@ pub fn venue_starting_positions(
 ) -> Result<BTreeMap<InstrumentId, f64>, String> {
     let read = match config {
         VenueConfig::AftermathPerps(_)
-        | VenueConfig::Perpl(_)
+        | VenueConfig::EdgeX(_)
+        | VenueConfig::Atlas(_)
+        | VenueConfig::Bitget(_)
         | VenueConfig::HelloTrade(_)
-        | VenueConfig::Hyperliquid(_)
         | VenueConfig::Lighter(_)
+        | VenueConfig::Ondo(_)
+        | VenueConfig::Qfex(_)
         | VenueConfig::Travix(_) => AccountRead::Position,
+        VenueConfig::Hyperliquid(venue) if !venue.is_outcome() => AccountRead::Position,
         VenueConfig::Extended(venue)
             if venue
                 .instrument
@@ -43,26 +47,33 @@ pub fn venue_starting_positions(
         {
             AccountRead::Position
         }
+        VenueConfig::Kraken(venue) if venue.is_perp() => AccountRead::Position,
         VenueConfig::Okx(venue) if venue.is_perp() => AccountRead::Position,
+        VenueConfig::Based(venue) if venue.is_perp() => AccountRead::Position,
         VenueConfig::Binance(venue) if venue.is_perp() => AccountRead::Position,
+        VenueConfig::Kalshi(venue) if venue.is_perp() => AccountRead::Position,
         VenueConfig::Bybit(venue)
             if venue.category == Some(monte_config::BybitCategoryConfig::Linear) =>
         {
             AccountRead::Position
         }
-        VenueConfig::Kuru2(_)
+        VenueConfig::Hyperliquid(_)
+        | VenueConfig::Kuru2(_)
         | VenueConfig::Crystal(_)
         | VenueConfig::Kraken(_)
         | VenueConfig::Extended(_)
         | VenueConfig::Okx(_)
+        | VenueConfig::Kalshi(_)
+        | VenueConfig::Based(_)
         | VenueConfig::Binance(_)
         | VenueConfig::Bybit(_)
         | VenueConfig::Coinbase(_)
+        | VenueConfig::Polymarket(_)
         | VenueConfig::Univ3(_)
         | VenueConfig::Univ4(_) => {
             AccountRead::BaseBalance(config.target_base_quantity().ok_or(
-                "venue.target_base_quantity is required to trade spot live: set it to the base \
-                 balance the account holds when flat",
+                "venue.target_base_quantity is required to trade spot/outcomes live: set it to \
+                 the base balance the account holds when flat",
             )?)
         }
     };
@@ -82,25 +93,25 @@ pub fn venue_starting_positions(
 /// The account whose balances and position the strategy reads: the signing
 /// key's own, on Hyperliquid the account an API wallet signs for, on Lighter
 /// the configured account index, on Kraken the API key's fingerprint, on OKX,
-/// Binance, and Bybit a non-secret label once the API key and secret are in
-/// the environment, and on Coinbase the CDP API key name.
+/// Binance, Bitget, and Bybit a non-secret label once the API key and secret
+/// are in the environment, and on Coinbase the CDP API key name.
 pub(crate) fn account_address(config: &VenueConfig) -> Result<String, String> {
     if let VenueConfig::AftermathPerps(venue) = config {
         return crate::aftermath_perps::aftermath_perps_account(venue);
     }
-    if let VenueConfig::Perpl(venue) = config
-        && venue.forwarded()
-    {
-        return venue
-            .account_address
-            .clone()
-            .map(|address| address.to_ascii_lowercase())
-            .ok_or_else(|| {
-                "venue.account_address is required with order_entry forwarded".to_owned()
-            });
+    if let VenueConfig::EdgeX(v) = config {
+        let account = crate::edgex::account(v)?;
+        return Ok(format!("edgex-{}", account.account_id));
     }
     if let VenueConfig::Extended(venue) = config {
         return crate::extended::extended_account_label(venue);
+    }
+    if let VenueConfig::Atlas(venue) = config {
+        strategy_key::from_env_named(config.private_key_env())?;
+        return crate::atlas::atlas_account(venue);
+    }
+    if let VenueConfig::Polymarket(venue) = config {
+        return crate::polymarket::polymarket_account_address(venue, config.private_key_env());
     }
     if let VenueConfig::Lighter(venue) = config {
         strategy_key::from_env_named(config.private_key_env())?;
@@ -111,6 +122,12 @@ pub(crate) fn account_address(config: &VenueConfig) -> Result<String, String> {
     }
     if let VenueConfig::Okx(venue) = config {
         return crate::okx::okx_account(venue);
+    }
+    if let VenueConfig::Bitget(venue) = config {
+        return crate::bitget::bitget_account(venue);
+    }
+    if let VenueConfig::Based(venue) = config {
+        return crate::based::based_account_label(venue);
     }
     if let VenueConfig::Binance(venue) = config {
         return crate::binance::binance_account_label(venue);
@@ -123,6 +140,15 @@ pub(crate) fn account_address(config: &VenueConfig) -> Result<String, String> {
     if let VenueConfig::Coinbase(venue) = config {
         strategy_key::from_env_named(config.private_key_env())?;
         return crate::coinbase::coinbase_api_key_name(venue);
+    }
+    if let VenueConfig::Ondo(v) = config {
+        return Ok(v.account_id.clone());
+    }
+    if let VenueConfig::Qfex(venue) = config {
+        return crate::qfex::qfex_account_label(venue);
+    }
+    if let VenueConfig::Kalshi(venue) = config {
+        return crate::kalshi::kalshi_account_label(venue);
     }
     let key_address = strategy_key::from_env_named(config.private_key_env())
         .and_then(|key| strategy_key::address(&key))?;
@@ -251,6 +277,14 @@ mod tests {
     }
 
     #[test]
+    fn keyless_edgex_has_no_wallet_monitor() {
+        let venue = VenueConfig::EdgeX(serde_json::from_str(
+            r#"{"instrument":"EDGEX.BTCUSDCP","account_id":42,"contract_id":30000001,"tick_size":0.1,"api_key_env":"MONTE_MISSING_EDGEX_TEST_KEY"}"#,
+        ).unwrap());
+        assert!(account_address(&venue).is_err());
+    }
+
+    #[test]
     fn a_spot_venue_without_a_target_does_not_start() {
         let config = runtime(
             r#"{"type": "Kuru2", "instrument": "KURU2.WETHUSDC", "tick_size": 0.01,
@@ -285,5 +319,31 @@ mod tests {
             engine.strategy.starting_positions_by_instrument(),
             &BTreeMap::from([(weth, 0.006)])
         );
+    }
+
+    #[test]
+    fn hyperliquid_outcome_uses_target_base_quantity_and_base_balance() {
+        let balances = vec![
+            balance("+713380", "15", "deposited"),
+            balance("USDC", "997.745", "deposited"),
+        ];
+        assert_eq!(AccountRead::BaseBalance(10.0).position(&balances).unwrap(), 5.0);
+        // A HIP-4 outcome config without target_base_quantity is refused before any network call.
+        let venue = VenueConfig::Hyperliquid(monte_config::HyperliquidVenueConfig {
+            instrument: Some(InstrumentId::from("HYPERLIQUID.OUTCOME.71338_YES")),
+            tick_size: Some(0.001),
+            native_id: Some("#713380".to_owned()),
+            leverage: None,
+            target_base_quantity: None,
+            network: None,
+            account_address: None,
+            vault_address: None,
+            shutdown_grace_secs: None,
+            max_order_quantity: None,
+            max_order_quote_notional: None,
+            private_key_env: None,
+        });
+        let err = venue_starting_positions(&venue).unwrap_err();
+        assert!(err.contains("target_base_quantity is required"), "{err}");
     }
 }

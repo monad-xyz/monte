@@ -49,7 +49,7 @@ impl WalletSnapshot {
                 .filter(|value| value.is_finite() && *value >= 0.0)
         };
         self.deposit_value = match self.balances.as_slice() {
-            [collateral, position]
+            [collateral, .., position]
                 if collateral.kind == "deposited collateral" && position.kind == "position" =>
             {
                 Some(DepositValue {
@@ -100,17 +100,24 @@ impl WalletMonitor {
             VenueConfig::AftermathPerps(v) => v.instrument.clone(),
             VenueConfig::Kuru2(v) => v.instrument.clone(),
             VenueConfig::Crystal(v) => v.instrument.clone(),
+            VenueConfig::EdgeX(v) => v.instrument.clone(),
             VenueConfig::Extended(v) => v.instrument.clone(),
-            VenueConfig::Perpl(v) => v.instrument.clone(),
             VenueConfig::HelloTrade(v) => v.instrument.clone(),
             VenueConfig::Hyperliquid(v) => v.instrument.clone(),
             VenueConfig::Kraken(v) => v.instrument.clone(),
             VenueConfig::Lighter(v) => v.instrument.clone(),
+            VenueConfig::Atlas(v) => v.instrument.clone(),
             VenueConfig::Okx(v) => v.instrument.clone(),
+            VenueConfig::Based(v) => v.instrument.clone(),
             VenueConfig::Binance(v) => v.instrument.clone(),
+            VenueConfig::Bitget(v) => v.instrument.clone(),
             VenueConfig::Bybit(v) => v.instrument.clone(),
             VenueConfig::Coinbase(v) => v.instrument.clone(),
+            VenueConfig::Ondo(v) => v.instrument.clone(),
+            VenueConfig::Qfex(v) => v.instrument.clone(),
+            VenueConfig::Kalshi(v) => v.instrument.clone(),
             VenueConfig::Travix(v) => v.instrument.clone(),
+            VenueConfig::Polymarket(v) => v.instrument.clone(),
             VenueConfig::Univ3(v) => v.instrument.clone(),
             VenueConfig::Univ4(v) => v.instrument.clone(),
         };
@@ -217,17 +224,19 @@ pub(crate) fn balance_reader(
         VenueConfig::Kuru2(v) => BalanceSource::Kuru2 {
             market: required(&v.market_address)?,
             account_id: v.params.get("account_id").and_then(|v| v.as_u64()),
+            order_entry: monte_venues::kuru::v2::Kuru2OrderEntry::from_config(
+                v.params.get("order_entry").and_then(|v| v.as_str()),
+            )
+            .map_err(|e| e.to_string())?,
         },
         VenueConfig::Crystal(v) => BalanceSource::Crystal {
             market: required(&v.market_address)?,
-            router: v
-                .router_address
-                .clone()
-                .unwrap_or_else(|| monte_venues::crystal::DEFAULT_ROUTER.into()),
+            router: crate::crystal::crystal_router_address(v).map_err(|e| e.to_string())?,
             deposited: v.deposited_balances.ok_or("Missing balance source")?,
         },
         VenueConfig::Univ3(v) => {
             BalanceSource::Clmm(monte_venues::clmm::balances::ClmmBalanceSource::Univ3 {
+                chain_id: v.resolved_chain_id(),
                 pool: v
                     .pool_address
                     .clone()
@@ -240,6 +249,7 @@ pub(crate) fn balance_reader(
         }
         VenueConfig::Univ4(v) => {
             BalanceSource::Clmm(monte_venues::clmm::balances::ClmmBalanceSource::Univ4 {
+                chain_id: v.resolved_chain_id(),
                 currency0: v
                     .currency0
                     .clone()
@@ -254,22 +264,6 @@ pub(crate) fn balance_reader(
                     .ok_or_else(|| "Missing executor address".to_owned())?,
             })
         }
-        VenueConfig::Perpl(v) => {
-            let instrument = v
-                .instrument
-                .as_ref()
-                .ok_or("Missing instrument")?
-                .to_string();
-            BalanceSource::Perpl {
-                exchange: v
-                    .exchange_address
-                    .clone()
-                    .unwrap_or_else(|| monte_venues::perpl::DEFAULT_EXCHANGE.into()),
-                market_id: monte_market_data::perpl::market_id(&instrument)
-                    .ok_or("Unknown Perpl instrument")?,
-                instrument,
-            }
-        }
         VenueConfig::HelloTrade(v) => BalanceSource::HelloTrade {
             api_url: match v.network.unwrap_or_default() {
                 HelloTradeNetworkConfig::Mainnet => HelloTradeNetwork::Mainnet,
@@ -282,6 +276,10 @@ pub(crate) fn balance_reader(
         VenueConfig::Hyperliquid(v) => BalanceSource::Hyperliquid {
             info_url: crate::hyperliquid::hyperliquid_network(v).info_url(),
             coin: v.native_id.clone().ok_or("Missing Hyperliquid coin")?,
+        },
+        VenueConfig::Kraken(v) if v.is_perp() => BalanceSource::KrakenFutures {
+            symbol: v.native_id.clone().ok_or("Missing perpetual symbol")?,
+            creds: crate::kraken::kraken_credentials(config)?,
         },
         VenueConfig::Kraken(v) => {
             let pair = v.native_id.as_deref().ok_or("Missing Kraken pair")?;
@@ -296,6 +294,9 @@ pub(crate) fn balance_reader(
                 creds,
             }
         }
+        VenueConfig::EdgeX(v) => BalanceSource::EdgeX(
+            monte_venues::edgex::BalanceSession::new(crate::edgex::account(v)?)?.into(),
+        ),
         VenueConfig::Extended(v) => {
             let market_name = v
                 .market_name
@@ -325,6 +326,15 @@ pub(crate) fn balance_reader(
                 is_perp,
             })
         }
+        VenueConfig::Atlas(v) => BalanceSource::Atlas {
+            api_url: crate::atlas::atlas_api_url(v).into(),
+            market_id: v.market_id.ok_or("Missing ATLAS market")?,
+            instrument: v
+                .instrument
+                .as_ref()
+                .map(|instrument| instrument.to_string())
+                .ok_or("Missing instrument")?,
+        },
         VenueConfig::Lighter(v) => BalanceSource::Lighter {
             rest_url: crate::lighter::lighter_network(v).rest_url.into(),
             market_index: v.market_index.ok_or("Missing Lighter market")?,
@@ -339,6 +349,23 @@ pub(crate) fn balance_reader(
             inst_id: v.native_id.clone().ok_or("Missing OKX native_id")?,
             credentials: crate::okx::okx_credentials(v)?,
         },
+        VenueConfig::Based(v) => {
+            let category = crate::based::based_category(v)?;
+            let symbol = v.symbol.clone().ok_or("Missing Based symbol")?;
+            let rest_url = crate::based::based_network(v).rest_url().to_owned();
+            let api_key = monte_venues::strategy_key::from_env_named(v.api_key_env())?;
+            let api_secret = monte_venues::strategy_key::from_env_named(v.api_secret_env())?;
+            let def = monte_venues::based::fetch_definition_blocking(&rest_url, category, &symbol)?;
+            BalanceSource::Based(monte_venues::based::BalanceConfig {
+                rest_url,
+                category,
+                symbol,
+                base: def.base,
+                quote: def.quote,
+                api_key,
+                api_secret,
+            })
+        }
         VenueConfig::Binance(v) => {
             let category = crate::binance::binance_category(v)?;
             let symbol = v.symbol.clone().ok_or("Missing Binance symbol")?;
@@ -360,6 +387,11 @@ pub(crate) fn balance_reader(
                 api_secret,
             }
         }
+        VenueConfig::Bitget(v) => BalanceSource::Bitget {
+            rest_url: crate::bitget::bitget_network(v)?.rest_url,
+            symbol: v.symbol.clone().ok_or("Missing Bitget symbol")?,
+            credentials: crate::bitget::bitget_credentials(v)?,
+        },
         VenueConfig::Bybit(v) => {
             let category = crate::bybit::bybit_category(
                 v.category.ok_or("Missing Bybit category")?,
@@ -391,6 +423,54 @@ pub(crate) fn balance_reader(
                 signer,
             }
         }
+        VenueConfig::Ondo(v) => BalanceSource::Ondo(ondo_account(v)?),
+        VenueConfig::Qfex(v) => {
+            let rest_url = crate::qfex::qfex_endpoints(v).rest_url;
+            let venue_symbol = v
+                .symbol
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or("Missing QFEX symbol")?;
+            let instrument = v
+                .instrument
+                .as_ref()
+                .map(|instrument| instrument.to_string())
+                .ok_or("Missing QFEX instrument")?;
+            let credentials = crate::qfex::qfex_credentials(v)?;
+            BalanceSource::Qfex(monte_venues::qfex::QfexBalanceParams {
+                rest_url,
+                venue_symbol,
+                instrument,
+                credentials,
+            })
+        }
+        VenueConfig::Kalshi(v) => {
+            let endpoints = crate::kalshi::kalshi_endpoints(v)?;
+            let category = crate::kalshi::kalshi_category(v)?;
+            let ticker = v
+                .ticker
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or("Missing Kalshi ticker")?;
+            let instrument_label = v
+                .instrument
+                .as_ref()
+                .map(|instrument| instrument.to_string())
+                .ok_or("Missing Kalshi instrument")?;
+            let credentials = crate::kalshi::kalshi_credentials(v)?;
+            BalanceSource::Kalshi(monte_venues::kalshi::KalshiBalanceParams {
+                rest_url: endpoints.rest_url,
+                category,
+                ticker,
+                instrument_label,
+                subaccount: v.subaccount,
+                credentials,
+            })
+        }
         VenueConfig::Travix(v) => {
             let rest_url = crate::travix::travix_endpoints(v).rest_url;
             let pair_name = v
@@ -411,25 +491,74 @@ pub(crate) fn balance_reader(
                 private_key_hex,
             }
         }
+        VenueConfig::Polymarket(v) => {
+            let token_id = v
+                .token_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or("Missing Polymarket token_id")?;
+            let outcome_label = v
+                .instrument
+                .as_ref()
+                .map(|i| i.as_str().to_owned())
+                .unwrap_or_else(|| "SHARES".to_owned());
+            let private_key_hex =
+                monte_venues::strategy_key::from_env_named(config.private_key_env())?;
+            let sig_type = crate::polymarket::polymarket_signature_type(v);
+            let network = crate::polymarket::polymarket_network(v);
+            let signer = monte_venues::polymarket::PolymarketSigner::new(
+                &private_key_hex,
+                v.funder_address.as_deref(),
+                sig_type,
+                network.chain_id(),
+            )?;
+            let credentials = crate::polymarket::polymarket_credentials(v)?;
+            BalanceSource::Polymarket(monte_venues::polymarket::PolymarketBalanceParams {
+                rest_url: network.default_rest_url().to_owned(),
+                token_id,
+                outcome_label,
+                signer_address: signer.signer_address(),
+                signature_type: sig_type,
+                credentials,
+            })
+        }
     };
-    let rpc_url = if matches!(
-        source,
-        BalanceSource::HelloTrade { .. }
-            | BalanceSource::Hyperliquid { .. }
-            | BalanceSource::Extended(_)
-            | BalanceSource::Kraken { .. }
-            | BalanceSource::Lighter { .. }
-            | BalanceSource::Okx { .. }
-            | BalanceSource::Binance { .. }
-            | BalanceSource::Bybit { .. }
-            | BalanceSource::Coinbase { .. }
-            | BalanceSource::Travix { .. }
-    ) {
-        None
-    } else {
-        Some(fees::rpc_url_from_env().map_err(|e| e.to_string())?)
-    };
+    let rpc_url = balance_rpc_url(&source)?;
     BalanceReader::new(source, address, rpc_url).map_err(|e| e.to_string())
+}
+
+/// The RPC endpoint `source` reads balances through, or `None` for a source
+/// read over the venue's own API. Every source is named, so one added later
+/// cannot fall through to requiring `RPC_URL`.
+fn balance_rpc_url(source: &BalanceSource) -> Result<Option<String>, String> {
+    let url = match source {
+        BalanceSource::Clmm(clmm) => fees::rpc_url_for_chain_from_env(clmm.chain_id()),
+        BalanceSource::AftermathPerps(_)
+        | BalanceSource::Kuru2 { .. }
+        | BalanceSource::Crystal { .. } => fees::rpc_url_from_env(),
+        BalanceSource::Atlas { .. }
+        | BalanceSource::HelloTrade { .. }
+        | BalanceSource::Hyperliquid { .. }
+        | BalanceSource::EdgeX(_)
+        | BalanceSource::Extended(_)
+        | BalanceSource::KrakenFutures { .. }
+        | BalanceSource::Kraken { .. }
+        | BalanceSource::Lighter { .. }
+        | BalanceSource::Okx { .. }
+        | BalanceSource::Based(_)
+        | BalanceSource::Binance { .. }
+        | BalanceSource::Bitget { .. }
+        | BalanceSource::Bybit { .. }
+        | BalanceSource::Coinbase { .. }
+        | BalanceSource::Ondo(_)
+        | BalanceSource::Qfex(_)
+        | BalanceSource::Kalshi(_)
+        | BalanceSource::Travix { .. }
+        | BalanceSource::Polymarket(_) => return Ok(None),
+    };
+    url.map(Some).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -515,4 +644,47 @@ mod tests {
         assert_eq!(value.currency, "USDC");
         assert_eq!(value.amount, Some(125.0));
     }
+
+    #[test]
+    fn bitget_equity_and_optional_base_do_not_change_collateral_value() {
+        let mut snapshot = wallet(true);
+        snapshot.balances[0].asset = "USDT".into();
+        for (asset, kind) in [("USD", "account equity"), ("ETH", "deposited")] {
+            snapshot.balances.insert(
+                1,
+                WalletBalance {
+                    asset: asset.into(),
+                    amount: "10".into(),
+                    kind: kind.into(),
+                },
+            );
+            snapshot.value_deposits(None, 2000);
+            let value = snapshot.deposit_value.as_ref().unwrap();
+            assert_eq!(value.currency, "USDT");
+            assert_eq!(value.amount, Some(125.0));
+        }
+    }
+
+    /// A Bitget account is read over Bitget's REST API alone, so `--live`
+    /// starts without `RPC_URL`.
+    #[test]
+    fn a_bitget_account_is_read_without_an_rpc_endpoint() {
+        let source = BalanceSource::Bitget {
+            rest_url: String::new(),
+            symbol: "ETHUSDT".to_owned(),
+            credentials: monte_venues::bitget::BitgetCredentials::default(),
+        };
+        assert_eq!(balance_rpc_url(&source), Ok(None));
+    }
+}
+
+pub(crate) fn ondo_account(
+    v: &monte_config::OndoVenueConfig,
+) -> Result<monte_venues::ondo::Account, String> {
+    monte_venues::ondo::Account::new(
+        v.account_id.clone(),
+        v.market.clone(),
+        monte_venues::strategy_key::from_env_named(v.api_key_env())?,
+        monte_venues::strategy_key::from_env_named(v.api_secret_env())?,
+    )
 }

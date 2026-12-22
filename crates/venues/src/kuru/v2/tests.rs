@@ -1200,7 +1200,15 @@ fn a_relayed_quote_is_a_signed_intent_answered_from_its_receipt() {
         .with_fees(100, 2);
     let mut tx_client = KuruRpcTransactionClient::try_new(config).unwrap();
     tx_client.kuru2_relays = vec![Kuru2Relay::for_test(relay_url, 3, LOST_LAST_NONCE)];
-    let mut client = KuruAsyncExecutionClient::new(tx_client, params(&context));
+    let mut client = KuruAsyncExecutionClient::new(tx_client, params(&context))
+        .with_relay_fee_provider(|cancels, submits| {
+            assert!(cancels.is_empty());
+            assert_eq!(submits[0].internal_order_id.as_str(), "rests");
+            crate::kuru::KuruRelayFees {
+                prio_fee_wei: std::num::NonZeroU128::new(45_000_000_000),
+                fastlane_bid_wei: std::num::NonZeroU128::new(50_000_000_000_000_000),
+            }
+        });
 
     client
         .submit_limit(limit("rests", Side::Buy, 0.0206, 1000.0))
@@ -1222,6 +1230,8 @@ fn a_relayed_quote_is_a_signed_intent_answered_from_its_receipt() {
     assert_eq!(client.gas_spent().wei(), 0);
     rpc_server.join().unwrap();
     let send = &relay_server.join().unwrap()[2].body;
+    assert_eq!(send["prioFeeWei"], "45000000000");
+    assert_eq!(send["fastlaneBidWei"], "50000000000000000");
     assert_eq!(send["method"], "wallet.execute_replace_by_slot_packed");
     let size = raw_size(&params(&context), 1000.0).unwrap();
     let op = packed_op(0, PACKED_FLAG_BUY | PACKED_FLAG_ALO, 2_060_000, size);
@@ -1231,6 +1241,46 @@ fn a_relayed_quote_is_a_signed_intent_answered_from_its_receipt() {
         send["payload"]["header"]["clientOrderId"],
         hex_data(client_order_id_word(&[&InternalOrderId::from("rests")]))
     );
+}
+
+#[test]
+fn relay_fees_are_sampled_only_for_queued_maker_calls() {
+    use crate::kuru::{KuruAsyncSendCommand, KuruRelayFees};
+    use std::num::NonZeroU128;
+
+    let config = KuruRpcTransactionClientConfig::new("http://127.0.0.1:1", format!("{:064x}", 1))
+        .with_chain_id(143)
+        .with_fees(100, 2);
+    let mut tx = KuruRpcTransactionClient::try_new(config).unwrap();
+    tx.kuru2_relays = vec![Kuru2Relay::for_test("http://127.0.0.1:1".into(), 3, 0)];
+    let mut client = KuruAsyncExecutionClient::new(tx, params(&context(&[(0, 300)])))
+        .with_relay_fee_provider(|cancels, submits| {
+            assert_eq!(cancels.len(), 1);
+            assert!(submits.is_empty());
+            KuruRelayFees {
+                prio_fee_wei: NonZeroU128::new(45_000_000_000),
+                ..Default::default()
+            }
+        });
+    // Inspect the queued requests without sending them to a socket.
+    let (sender, receiver) = std::sync::mpsc::sync_channel(4);
+    client.command_tx = sender;
+    client.cancel_order(cancel("gone", 999)).unwrap();
+    assert!(receiver.try_recv().is_err());
+    client.cancel_order(cancel("live", 300)).unwrap();
+    let mut taking = limit("taking", Side::Buy, 0.0206, 1000.0);
+    taking.post_only = false;
+    client.submit_limit(taking).unwrap();
+    client
+        .submit_ioc(ioc("ioc", Side::Buy, 0.0206, 1000.0))
+        .unwrap();
+    let next_fees = || match receiver.try_recv().unwrap() {
+        KuruAsyncSendCommand::Send(request) => request.relay_fees,
+        KuruAsyncSendCommand::Shutdown => panic!("unexpected shutdown"),
+    };
+    assert_eq!(next_fees().prio_fee_wei, NonZeroU128::new(45_000_000_000));
+    assert_eq!(next_fees(), KuruRelayFees::default());
+    assert_eq!(next_fees(), KuruRelayFees::default());
 }
 
 /// Two quotes sent through Kuru Relay by `relays`, with the receipt poller

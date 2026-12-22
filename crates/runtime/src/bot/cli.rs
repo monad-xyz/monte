@@ -172,6 +172,12 @@ impl CliArgs {
             ));
         }
 
+        if sim_config_path.is_none() && matches!(mode, Some(CliMode::LiveSim { .. })) {
+            return Err(CliError::Usage(
+                "--live-sim requires --sim-config PATH with submit and cancel latencies".to_owned(),
+            ));
+        }
+
         if matches!(
             mode,
             Some(CliMode::ShadowLive(_) | CliMode::LiveSim { .. } | CliMode::Live(_))
@@ -328,5 +334,5 @@ fn parse_initial_strategy_mode(value: &str) -> Result<StrategyMode, CliError> {
 }
 
 fn usage() -> &'static str {
-    "usage: monte_bot --config <RUNTIME_JSON> --strategy <STRATEGY_JSON> [--secrets-env PATH] [--prod-strategy-id ID] (--validate-only | --dry-run | --shadow-live | --live-sim [--sim-config PATH] | --live [--nats-url URL] [--allow-unauthenticated-nats] [--disable-kuru2-reconcile] [--subject SUBJECT]... [--max-messages N] [--initial-strategy-mode MODE] [--strategy-status-subject SUBJECT] [--strategy-control-subject SUBJECT] [--output-dir DIR] [--busy-poll] [--pin-cpu CPU])"
+    "usage: monte_bot --config <RUNTIME_JSON> --strategy <STRATEGY_JSON> [--secrets-env PATH] [--prod-strategy-id ID] (--validate-only | --dry-run | --shadow-live | --live-sim --sim-config PATH | --live [--nats-url URL] [--allow-unauthenticated-nats] [--disable-kuru2-reconcile] [--subject SUBJECT]... [--max-messages N] [--initial-strategy-mode MODE] [--strategy-status-subject SUBJECT] [--strategy-control-subject SUBJECT] [--output-dir DIR] [--busy-poll] [--pin-cpu CPU])"
 }

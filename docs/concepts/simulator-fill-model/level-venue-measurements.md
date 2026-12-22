@@ -18,17 +18,29 @@ Each venue's book messages and book lead are set in
 
 | Venue | Book messages | Order | Book lead |
 | --- | --- | --- | --- |
+| ATLAS (spot, perpetual) | Real-time BBO and 50 ms depth changes | Mixed | 15 ms |
+| Based | Changes or partial images | Unmeasured | none (provisional) |
+| CDC | Changes every 10 ms | Trades first | none |
+| KuCoin | BBO and 10 ms changes | Spot trades first, futures mixed | none on spot, 10 ms on futures |
+| Travix | Changes | Unmeasured | none (provisional) |
+| Upbit | Top 30 images every ~100 ms | Mixed | 60 ms |
 | HelloTrade | Image of visible levels, every message | Trades first | none |
 | Binance (spot, perpetual) | Changes every 100 ms (image of 20 levels before 2026-10-28) | Trades first | none |
 | Bitget (spot, perpetual) | Changes every 20 ms | Trades first | none |
 | Bybit (spot, perpetual) | Changes every 20 ms | Trades first | none |
-| OKX (spot, swap) | Changes every 100 ms | Trades first | none |
-| Lighter | Changes | Trades first | none |
-| Extended (spot, perpetual) | Changes (100 ms full + 10 ms BBO) | Mixed (7/9 trades first, 2/9 book first up to 3.2 ms) | 5 ms |
-| Kraken (spot) | Changes | Trades first | none |
 | Coinbase | Changes | Book usually first | 100 ms |
+| Extended (spot, perpetual) | Changes (100 ms full + 10 ms BBO) | Mixed (7/9 trades first, 2/9 book first up to 3.2 ms) | 5 ms |
 | Gate (spot, perpetual) | Changes every 20 ms | Mixed; book leads in bursts | 200 ms |
 | Hyperliquid | Image of 20 levels a side | Book first | 5 ms |
+| [Kalshi](../../venues/market-data/kalshi.md) (Event, Perp) | Changes | Unmeasured | 5 ms provisional |
+| Kraken (spot) | Changes | Trades first | none |
+| Kraken Futures | Changes | Mixed, book leads by up to 52.314 ms | 53 ms |
+| Lighter | Changes | Trades first | none |
+| OKX (spot, swap) | Changes every 100 ms | Trades first | none |
+| Pendle LOB | Full APY-keyed limit-order images (~5 s) | Unmeasured | none (provisional) |
+| Polymarket (prediction market) | Changes (`price_change`) + post-match `book` | Book first (90–95% of trades, p50 21.6 ms, p90 39.5 ms) | 50 ms |
+| Ondo Perps | Image of 100 levels per side | Trades first | none |
+| QFEX | Image of 20 levels a side, every 500 ms | Trades first | none |
 
 ## How trades were matched
 
@@ -39,7 +51,82 @@ Each venue's book messages and book lead are set in
   2026-10-26 from 02:30:07 UTC, the recording the simulation fixtures are cut
   from.
 
+### ATLAS and Upbit calibration
+
+We sampled one-hour blocks of Tokyo recordings starting at 04:00 UTC on
+December 16 and 14:00 on December 18, 2026 across all available markets.
+For ATLAS we also sampled BTC, ETH, SOL and ZRO perpetuals and ZRO spot
+at 14:00 on December 16 and 01:00 on December 19. We checked the chosen
+windows on December 20 separately.
+
+For each passive side and price, we summed prints by venue time between
+consecutive level observations. Upbit uses the interval after the prior
+snapshot through the current one. ATLAS includes ties with the previous
+update and looks back at most 50 ms. We kept exact quantity drops and
+measured each print's receive time minus the drop's receive time.
+This excludes ambiguous changes such as a fill offset by a simultaneous join.
+
+We tried windows from 0 to 300 ms in 5 ms steps, counting two cases equally:
+
+- A matched print arrived after the window closed.
+- A print arrived before its matching drop but within the window of an
+  earlier drop at the same side and price with no corresponding prints.
+
+The second count estimates the risk of treating a cancel as a fill.
+These counts measure timing, not realized order fills or PnL.
+
 ## Per venue
+
+### ATLAS
+
+Of 2,308 prints across 26 markets, 1,700 matched exact drops and 1,293
+followed the drop (median 3.68 ms, p99 10.05 ms). Only two matches were
+spot trades, so spot shares the perpetual estimate.
+
+At **15 ms** the calibration sample had one late print and 11 potential
+cancel matches, versus six and eight at 10 ms. On December 20 (14:00 UTC
+for the five selected markets and 19:00 for all markets), 15 ms missed
+one of 438 book-first prints versus seven at 10 ms. Neither window flagged
+a potential cancel match in that sample.
+
+### Based
+
+The checked-in BTC perpetual recording contains no trades. The model assumes
+zero book lead pending measurement. Like Binance, Based starts in image mode
+for partial depth and switches to changes on the first diff.
+
+### CDC
+
+Across 683 spot trades and 398 perpetual trades, no trade followed a book
+update with a newer venue timestamp. The simulator assumes zero book lead.
+See [CDC trade ordering](../../analysis/leading-trades.md#cdc).
+
+### KuCoin
+
+In the 2026-12-07 fixtures, matching each print to the nearest equal-sized
+drop at its passive price within 100 ms yielded 417 spot matches with no
+positive book lead. Of 145 futures matches, eight drops led by up to 5.4 ms.
+The 10 ms futures window allows for jitter. Matches are approximate because
+sizes can repeat. Replay includes RPI trades even though the book omits RPI
+liquidity, so simulated fills may overstate executable volume.
+See [KuCoin trade ordering](../../venues/market-data/kucoin.md#trades-and-book-alignment).
+
+### Travix
+
+Neither checked-in recording contains trades. The simulator assumes zero
+book lead pending measurement. Only trades can carry venue time.
+
+### Upbit
+
+Of 96,166 prints across nine markets, 81,935 matched exact drops and
+33,653 followed the drop (median 27.69 ms, p99 124.93 ms).
+
+The calibration sample favored 75 ms over 60 ms (498 versus 614 combined
+cases). We retained **60 ms** after checking four hours on December 20
+starting at 04:00, 10:00, 14:00 and 19:00 UTC. Across 50,630 matched
+prints, widening the window would have reduced late prints from 726 to 351
+but increased potential cancel matches from 245 to 642. Most of the extra
+cancel risk came from the busiest hour, 14:00 UTC.
 
 ### HelloTrade
 
@@ -50,8 +137,9 @@ Each venue's book messages and book lead are set in
 - **One order per level.** A level is almost always one order at a price with
   eight decimals, so an order of ours on a coarser tick is usually at the
   front of its own level.
-- **No modify priority.** Live HelloTrade order entry sends a modify as a
-  cancel and a new order, so it keeps no priority there either.
+- **No modify priority** (keeping queue position when amending a resting order
+  in place). Live HelloTrade order entry sends a modify as a cancel and a new
+  order, so it loses queue priority there too.
 
 ### Binance (spot and perpetual)
 
@@ -91,8 +179,9 @@ Each venue's book messages and book lead are set in
   perpetual trades over 25 s each, 100.0% arrived with `T >= last_book_ts`
   (0.0% after a book update stamped past the trade).
 - **Depth.** 50 levels a side (`books50`), with zero-size updates for levels
-  leaving depth; zero locked or crossed books across 3,155 spot packets and
-  3,875 perpetual packets in the 65 s validation recordings.
+  leaving depth; zero [locked (`best_bid == best_ask`) or crossed](../../trading-primer.md#7-quant-jargon-cheat-sheet)
+  books across 3,155 spot packets and 3,875 perpetual packets in the 65 s
+  validation recordings.
 - **Book lead:** none (`0`).
 
 ### Bybit (spot and perpetual)
@@ -105,7 +194,8 @@ Each venue's book messages and book lead are set in
 ### OKX (spot and swap)
 
 - **Trades first.** All 399 matched spot BTC-USDT trades came first, and
-  3,264 of 3,545 swap ones. Their changes followed within about 100 ms.
+  3,264 of 3,545 swap (OKX's name for perpetual futures) ones. Their changes
+  followed within about 100 ms.
 - **The other 281 swap matches** came 250 ms apart at the median: too slow to
   be the book leading rather than a cancel and a later trade at the same
   price.
@@ -129,7 +219,8 @@ Each venue's book messages and book lead are set in
   10 ms BBO update that already reflected them (-0.7 ms and -3.2 ms). Because
   over 20% of trades arrive after the BBO tick, `trades_lead_the_book` is
   `false` on the live Engine.
-- **Book lead:** `5 ms` (`5_000_000` ns), `crossing_spares_canceling: false`.
+- **Book lead:** `5 ms` (`5_000_000` ns),
+  [`crossing_spares_canceling`](level-venues.md#book-messages-that-cross-our-orders): `false`.
 
 ### Kraken (spot)
 
@@ -183,9 +274,88 @@ Each venue's book messages and book lead are set in
 - **Depth.** 20 levels a side, in whole dollars on BTC.
 - **Book lead:** 5 ms.
 
+### Pendle LOB
+
+Pendle's Socket.IO stream pushes full pure limit-order snapshots (`includeAmm = false`) every ~5 s, while limit-order fills settle on chain through `PendleLimitRouter.OrderFilledV2` and are observed over RPC (`PENDLE_LOB_FILLS_POLL_MS`, default 1 s). Across the checked-in 5-minute Monad recording (`2026-12-16`, `sUSDe` 18 decimals and `USDat` 6 decimals) and a 6-minute multi-chain live capture across 11 Ethereum markets plus Monad `sUSDe` (`2026-12-21`, 3,400 snapshots across 24 instruments, 0 on-chain fills in the 6-minute window; 23 fills observed over the preceding 8 hours on Ethereum), Pendle's Socket.IO server refreshes its cached clock roughly every 3 minutes, shifting every `PT` level upward and every `YT` level downward at fixed implied APY.
+
+The simulator uses `QueueModel::PendleLob` (full images keyed by `0.001%` quantized implied-APY buckets) with `book_lead_ns = 0` (provisional) and `trades_lead_the_book = false` pending a longer multi-hour live capture with matched on-chain fills and Socket.IO depth drops.
+
+### Polymarket
+
+- **Book first.** Measured on two live 5-minute BTC Up/Down recordings on
+  2026-12-11 (123 trades on `btc-updown-5m-1796976900` Up and 376 trades on the
+  checked-in `POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172` recording): 90.2%
+  and 94.7% of trades had an exact passive level reduction on the book *before*
+  `last_trade_price` arrived (median `trade_rx - book_rx = 21.6 ms`, p90 =
+  `39.5 ms`; see [Handling Leading Trades](../../analysis/leading-trades.md#polymarket)).
+- **Depth.** Uncapped full book (`price_change` deltas + post-match `book` snapshots).
+- **Book lead:** 50 ms.
+
+### QFEX
+
+Measured 2026-12-12 on live `wss://mds.qfex.com` across `US100-USD`, `US500-USD`,
+`CL-USD`, `GOLD-USD`, `SILVER-USD`, `NVDA-USD`, `TSLA-USD`, and `AAPL-USD`:
+
+- **Trades first.** `level2` pulses a full 20-level snapshot every 500 ms
+  (median `recv - venue` 119 ms), while `trade` prints in real time (median
+  `recv - venue` 74 ms). All 11 observed trades arrived 167–497 ms before the
+  next 500 ms `level2` image that reflected them.
+- **Depth.** 20 levels a side (`images = true`).
+- **Book lead:** 0 ms.
+
 ## Enabling another venue
 
 - **Check how its trades are ordered against its book messages** first, as
   above.
 - **Databento** (`mbp-1`/`cmbp-1` send only the best level, and `mbp-10` /
   `mbo` have no queue model wired in yet).
+
+### Kraken Futures
+
+On the [Unified capture](../../analysis/leading-trades.md#kraken-futures),
+190 of 503 exact matches were book-first. The largest book lead in that
+sample was 6 ms. Three recorder captures of PF_XBTUSD on 2026-12-20 gave
+1,106 exact matches by venue timestamp, price, opposite side and size
+(130, 645 and 331). In one batch, two buys of 0.0005 and 0.0368 BTC at
+46,666 arrived 52.314 ms after their ask reductions. All other matched
+trades followed by less than 1 ms, shared a receive timestamp, or led.
+
+Allow up to 53 ms for the delayed prints. Match reductions by price,
+resting side and venue timestamp. Two sells totaling 0.696 BTC at 46,631 arrived
+20.636 ms after an unrelated 0.0214 BTC bid reduction. Their venue times
+differed by 2.173 ms. Pairing them by receive time alone left 0.0214 BTC
+of phantom liquidity until the matching bid updates arrived.
+
+Only orders already resting when the reduction arrived can fill from
+the matched quantity, including orders at better prices. The simulator
+records the order sequence at the reduction to disambiguate equal receive
+times. Prints consume the queue that was ahead at the first reduction in
+the batch, in order. A later cancellation cannot expose a resting order
+to an earlier print. For updates
+without venue timestamps, combine successive reductions up to 6 ms apart.
+The feed uses incremental levels (`images = false`). Minute images are
+local replay seeds.
+
+### EdgeX
+
+In the [BTCUSDC capture](../../analysis/leading-trades.md#edgex), none
+of 160 unique matches showed the reduction in an earlier millisecond.
+Use incremental levels with zero book lead. The periodic snapshots are
+local replay seeds. The measurement cannot distinguish sub-millisecond
+ordering within a tie.
+
+The separate 309-second recorder sample also had no book-first matches
+at nanosecond resolution. Of 177 matches, 33 shared a read. In the
+35-second Quoter fixture, four bid moves reached resting sells and four
+ask moves reached resting buys. These eight passive fills come from book
+crosses, with no additional fills from the 52 recorded trades.
+
+## Ondo Perps
+
+On 2026-12-21 we observed 99 prints across BTC, ETH, SOL, HYPE, NVDA
+and SPCX. For each passive side and price, we summed prints by venue
+time between consecutive images. For 36 prints their sum exactly matched
+the depth reduction. Of these, 35 arrived before the image and one tied at
+millisecond resolution. The largest trade lead was 271 ms. We excluded
+ambiguous reductions and replenishments. Use `images = true` and
+`book_lead_ns = 0`. Recheck on a larger sample if the feed changes.

@@ -3,6 +3,7 @@
 let bookDisplayMeta = new Map();
 let syncingBookScroll = false;
 const PRICE_SCALE = 100000000;
+const MAX_PRICE_DECIMALS = 8;
 const DENSE_LEVEL_LIMIT = 50;
 const ALIGNED_BOOK_MIDPOINT_TOLERANCE = 0.05;
 const BOOK_HEADER_HEIGHT_PX = 24;
@@ -62,7 +63,10 @@ function updateBookStats(stats, value, kind) {
   if (!Number.isFinite(value)) return;
   const decimalKey = kind === "price" ? "priceDecimals" : "quantityDecimals";
   const valuesKey = kind === "price" ? "priceValues" : "quantityValues";
-  const decimals = kind === "price" ? decimalPlaces(value) : quantityDecimalPlaces(value);
+  const decimals =
+    kind === "price"
+      ? Math.min(MAX_PRICE_DECIMALS, decimalPlaces(value))
+      : quantityDecimalPlaces(value);
   stats[decimalKey] = Math.max(stats[decimalKey], decimals);
   stats[valuesKey].push(value);
 }
@@ -253,7 +257,12 @@ function sideMap(levels) {
   const levelsByPrice = new Map();
   for (const level of levels) {
     const key = priceInt(level.price);
-    if (key !== null && hasDisplayQuantity(level.quantity)) levelsByPrice.set(key, level);
+    if (key === null || !hasDisplayQuantity(level.quantity)) continue;
+    // Distinct AMM levels can share a display price near maturity.
+    const previous = levelsByPrice.get(key);
+    levelsByPrice.set(key, previous
+      ? { ...previous, quantity: Number(previous.quantity) + Number(level.quantity) }
+      : level);
   }
   return levelsByPrice;
 }
@@ -626,20 +635,17 @@ function setSharedBookScrollTop(scrollTop, root = document) {
   syncingBookScroll = false;
 }
 
+// A compact ladder's scroll offset means nothing to a dense one, so only a dense ladder's is kept.
+let booksRenderedDense = false;
+
 function currentBookScrollTops() {
   const scrollTops = new Map();
-  if (hideEmptyLevels) return scrollTops;
+  if (hideEmptyLevels || !booksRenderedDense) return scrollTops;
   for (const panel of document.querySelectorAll(".order-book-panel")) {
     const scroll = panel.querySelector(".book-scroll");
     if (scroll) scrollTops.set(panel.dataset.instrument || "", scroll.scrollTop);
   }
   return scrollTops;
-}
-
-function currentSharedBookScrollTop() {
-  if (hideEmptyLevels) return null;
-  const scroll = document.querySelector(".order-book-panel .book-scroll");
-  return scroll ? scroll.scrollTop : null;
 }
 
 function clampScrollTop(scroll, scrollTop) {
@@ -833,7 +839,7 @@ function orderBookGroupHtml(kind, books, updated, orderCellsByInstrument) {
   </div>`;
 }
 
-function renderBookGroup(root, frame, books, orderCellsByInstrument, scrollTops, sharedScrollTop) {
+function renderBookGroup(root, frame, books, orderCellsByInstrument, scrollTops) {
   const body = root.querySelector(".book-group-body");
   if (!body) return;
   const layout = alignedBookLayout(books, orderCellsByInstrument);
@@ -850,7 +856,8 @@ function renderBookGroup(root, frame, books, orderCellsByInstrument, scrollTops,
     );
   }
   setupSharedBookScroll(body, layout);
-  if (layout) restoreAlignedBookScrollOrCenter(layout, sharedScrollTop, body);
+  // Aligned ladders scroll together, so the group's first ladder holds the group's position.
+  if (layout) restoreAlignedBookScrollOrCenter(layout, scrollTops.get(books[0]?.instrument || ""), body);
 }
 
 function renderOrderBooks(frame) {
@@ -858,7 +865,6 @@ function renderOrderBooks(frame) {
   const updated = frameUpdatedInstruments(frame);
   const orderBooks = $("order-books");
   const scrollTops = currentBookScrollTops();
-  const sharedScrollTop = currentSharedBookScrollTop();
   if (!books.length) {
     orderBooks.innerHTML = `<section class="order-book-panel"><div class="content">No order books</div></section>`;
     return;
@@ -874,8 +880,9 @@ function renderOrderBooks(frame) {
       : "",
   ].join("");
   orderBooks.innerHTML = groupHtml;
+  booksRenderedDense = !hideEmptyLevels;
   for (const group of orderBooks.querySelectorAll("[data-book-group]")) {
     const booksInGroup = group.dataset.bookGroup === "traded" ? groups.traded : groups.reference;
-    renderBookGroup(group, frame, booksInGroup, orderCellsByInstrument, scrollTops, sharedScrollTop);
+    renderBookGroup(group, frame, booksInGroup, orderCellsByInstrument, scrollTops);
   }
 }

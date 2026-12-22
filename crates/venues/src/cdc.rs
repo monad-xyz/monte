@@ -16,7 +16,7 @@
 //! (`contract_size == "1"` on perpetuals; any other contract size or dated
 //! `FUTURE` is refused), so `CDC` is in `BASE_UNIT_VENUES`.
 
-use crate::market_rest::{DistinctNames, get_json, is_symbol, parse_positive_decimal};
+use crate::market_rest::{DistinctNames, get_json, parse_positive_decimal, validate_symbol};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -94,11 +94,8 @@ pub fn is_valid_instrument_name(instrument_name: &str) -> bool {
 
 /// The instrument ID the naming rule gives a market.
 pub fn instrument_id(kind: MarketKind, base: &str, quote: &str) -> Result<String, String> {
-    if !is_symbol(base) || !is_symbol(quote) {
-        return Err(format!(
-            "CDC base {base:?} and quote {quote:?} must be uppercase ASCII letters and digits"
-        ));
-    }
+    validate_symbol("CDC base", base)?;
+    validate_symbol("CDC quote", quote)?;
     Ok(match kind {
         MarketKind::Spot => format!("{VENUE}.{base}{quote}"),
         MarketKind::Perp => format!("{VENUE}.{base}{quote}P"),

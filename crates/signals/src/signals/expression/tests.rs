@@ -443,9 +443,76 @@ fn rejects_functions_with_wrong_argument_count() {
         ("pow(2)", "pow requires exactly two arguments"),
         ("sign()", "sign requires exactly one argument"),
         ("if(1, 2)", "if requires exactly three arguments"),
+        ("floor(1, 2)", "floor requires exactly one argument"),
+        ("mod(1)", "mod requires exactly two arguments"),
     ];
 
     for (expression, message) in cases {
         assert_eq!(parse_expression(expression).unwrap_err(), message);
     }
+}
+
+#[test]
+fn expression_evaluates_floor_and_mod_and_invalidates_mod_by_zero() {
+    let runtime = SignalGraph::from_configs(
+        &[
+            signal_config("Constant:pos", "Constant", vec![("value", Value::from(3.7))]),
+            signal_config("Constant:neg", "Constant", vec![("value", Value::from(-1.2))]),
+            signal_config("Constant:zero", "Constant", vec![("value", Value::from(0.0))]),
+            signal_config(
+                "Expression:floor_pos",
+                "Expression",
+                vec![
+                    ("expression", Value::String("floor(s0)".to_owned())),
+                    ("signals", Value::Array(vec![Value::String("Constant:pos".to_owned())])),
+                ],
+            ),
+            signal_config(
+                "Expression:floor_neg",
+                "Expression",
+                vec![
+                    ("expression", Value::String("floor(s0)".to_owned())),
+                    ("signals", Value::Array(vec![Value::String("Constant:neg".to_owned())])),
+                ],
+            ),
+            signal_config(
+                "Expression:mod_pos",
+                "Expression",
+                vec![
+                    ("expression", Value::String("mod(s0, 2)".to_owned())),
+                    ("signals", Value::Array(vec![Value::String("Constant:pos".to_owned())])),
+                ],
+            ),
+            signal_config(
+                "Expression:mod_neg",
+                "Expression",
+                vec![
+                    ("expression", Value::String("mod(s0, 7)".to_owned())),
+                    ("signals", Value::Array(vec![Value::String("Constant:neg".to_owned())])),
+                ],
+            ),
+            signal_config(
+                "Expression:mod_zero",
+                "Expression",
+                vec![
+                    ("expression", Value::String("mod(s0, s1)".to_owned())),
+                    (
+                        "signals",
+                        Value::Array(vec![
+                            Value::String("Constant:pos".to_owned()),
+                            Value::String("Constant:zero".to_owned()),
+                        ]),
+                    ),
+                ],
+            ),
+        ],
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+
+    crate::test_support::assert_signal_number_close(&runtime, "Expression:floor_pos", 3.0);
+    crate::test_support::assert_signal_number_close(&runtime, "Expression:floor_neg", -2.0);
+    crate::test_support::assert_signal_number_close(&runtime, "Expression:mod_pos", 1.7);
+    crate::test_support::assert_signal_number_close(&runtime, "Expression:mod_neg", 5.8);
+    assert!(!runtime.is_valid(&SignalId::from("Expression:mod_zero")));
 }

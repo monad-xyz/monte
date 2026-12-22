@@ -3,9 +3,72 @@
 
 use super::{CancelState, Cloid, HyperliquidOrders, fatal};
 use crate::worker::VenueEvent;
-use monte_core::Timestamp;
-use monte_execution::{ExecutionError, OrderEvent, RejectReason};
+use monte_core::{Side, Timestamp};
+use monte_execution::{ExecutionError, FillLiquidity, GroupFill, OrderEvent, RejectReason};
 use serde_json::Value;
+
+#[derive(PartialEq)]
+struct RecoveredTrade {
+    oid: u64,
+    tid: u64,
+    lots: u64,
+    timestamp: Timestamp,
+    fill: GroupFill,
+}
+
+#[derive(PartialEq)]
+struct TerminalGroup {
+    filled: Vec<u64>,
+    oids: Vec<u64>,
+    trades: Vec<RecoveredTrade>,
+}
+
+/// Only ambiguous modifications are staged. No guessed order bindings,
+/// inventory changes, or deduplication entries until account confirmation.
+#[derive(PartialEq)]
+pub(crate) struct GroupPlan {
+    groups: Vec<(Cloid, Vec<Cloid>, TerminalGroup)>,
+    trades: Vec<RecoveredTrade>,
+    tids: std::collections::HashMap<u64, u64>,
+}
+
+impl GroupPlan {
+    pub(crate) fn confirmed_by(&self, coin: &str, fills: &[Value]) -> bool {
+        let mut missing = self.tids.clone();
+        for fill in fills {
+            if let Some(tid) = fill["tid"].as_u64()
+                && let Some(&oid) = missing.get(&tid)
+                && fill["coin"] == coin
+                && fill["oid"] == oid
+            {
+                missing.remove(&tid);
+            }
+        }
+        missing.is_empty()
+    }
+
+    pub(crate) fn projected_position(&self, orders: &HyperliquidOrders) -> Option<i128> {
+        let covered: usize = self.groups.iter().map(|(_, keys, _)| keys.len()).sum();
+        if covered != orders.orders.len()
+            || !orders.unexpected_oids.is_empty()
+            || orders.parked_fills.iter().any(|f| {
+                !f["tid"]
+                    .as_u64()
+                    .is_some_and(|tid| self.tids.contains_key(&tid))
+            })
+        {
+            return None;
+        }
+        Some(
+            self.trades
+                .iter()
+                .fold(orders.position, |position, trade| match trade.fill.side {
+                    Side::Buy => position + i128::from(trade.lots),
+                    Side::Sell => position - i128::from(trade.lots),
+                }),
+        )
+    }
+}
 
 impl HyperliquidOrders {
     /// The connection is gone: what was queued never went out, and no reply
@@ -16,53 +79,61 @@ impl HyperliquidOrders {
     /// the venue says what became of them.
     pub(crate) fn lose_connection(&mut self, now: Timestamp) -> Vec<OrderEvent> {
         self.in_flight.clear();
-        for cloid in std::mem::take(&mut self.queued_cancels) {
-            if let Some(order) = self.orders.get_mut(&cloid) {
+        for order in self.orders.values_mut() {
+            // Recovery cancels the whole group. Never restore a survivor.
+            order.replacing = false;
+        }
+        for target in std::mem::take(&mut self.queued_cancels) {
+            if let Some(order) = self.orders.get_mut(&target.key) {
                 order.cancel = CancelState::Sent;
             }
         }
-        let mut events = Vec::new();
-        // A modify never sent: its old order is already marked cancelled,
-        // which recovery's cancel-all carries out, and its new order never
-        // existed.
-        let unsent_children: Vec<Cloid> = std::mem::take(&mut self.queued_modifies)
-            .into_iter()
-            .map(|(_, child)| child)
-            .collect();
-        for cloid in unsent_children
-            .into_iter()
-            .chain(std::mem::take(&mut self.queued_places))
-        {
-            if self.orders.contains_key(&cloid) {
-                let order = self.remove(cloid);
-                events.push(OrderEvent::Rejected {
-                    timestamp: now,
-                    internal_order_id: order.internal_order_id,
-                    reason: RejectReason::NotSent(
-                        "Hyperliquid connection lost before the order was sent".to_owned(),
-                    ),
-                    transaction_hash: None,
-                });
-            }
-        }
-        events
+        self.reject_unsent(now)
     }
 
-    /// A websocket post cancelling every open order by cloid, with its ID,
-    /// or `None` when nothing is open. Its caller reads the reply. Each order
+    /// Include posts removed from the queues for signing but never written.
+    /// For a modify only its child is unsent. The parent still needs a cancel.
+    pub(crate) fn reject_unsent(&mut self, now: Timestamp) -> Vec<OrderEvent> {
+        self.queued_places.clear();
+        self.queued_modifies.clear();
+        let mut unsent: Vec<_> = self
+            .orders
+            .iter()
+            .filter_map(|(&key, order)| (!order.placement_sent).then_some(key))
+            .collect();
+        unsent.sort_unstable();
+        unsent
+            .into_iter()
+            .map(|key| OrderEvent::Rejected {
+                timestamp: now,
+                internal_order_id: self.remove(key).internal_order_id,
+                reason: RejectReason::NotSent(
+                    "Hyperliquid session ended before the order was sent".to_owned(),
+                ),
+                transaction_hash: None,
+            })
+            .collect()
+    }
+
+    /// Websocket posts cancelling every open order by cloid, chunked to at most
+    /// [`super::MAX_BATCH_SIZE`] cancels per signed action, with each post's
+    /// ID and cancel count. Empty when nothing is open. Its caller reads each reply. Each order
     /// still ends by its own update: cancelled as requested if the strategy
     /// asked, expired if not.
-    pub(crate) fn cancel_all_post(
+    pub(crate) fn cancel_all_posts(
         &mut self,
         now: Timestamp,
-    ) -> Result<Option<(u64, String)>, String> {
-        let cloids = self.open_orders();
-        if cloids.is_empty() {
-            return Ok(None);
+    ) -> Result<Vec<(u64, String, usize)>, String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut cloids = self.open_orders();
+        cloids.retain(|key| seen.insert(self.orders[key].wire_cloid));
+        let mut posts = Vec::new();
+        for chunk in cloids.chunks(super::MAX_BATCH_SIZE) {
+            let action = self.cancel_action(chunk.iter().map(|key| self.orders[key].wire_cloid));
+            let id = self.next_post_id;
+            posts.push((id, self.post(action, None, now)?.text, chunk.len()));
         }
-        let action = self.cancel_action(&cloids);
-        let id = self.next_post_id;
-        Ok(Some((id, self.post(action, None, now)?.text)))
+        Ok(posts)
     }
 
     /// Every open order, oldest first.
@@ -70,6 +141,399 @@ impl HyperliquidOrders {
         let mut cloids: Vec<Cloid> = self.orders.keys().copied().collect();
         cloids.sort_unstable();
         cloids
+    }
+
+    /// A cloid lookup only returns one order. Query known incarnations by
+    /// oid, and recover modifies whose post replies were lost from history.
+    pub(crate) fn status_queries(&self) -> (Vec<Value>, bool) {
+        let mut history = false;
+        let mut queries = Vec::new();
+        for key in self.open_orders() {
+            let order = &self.orders[&key];
+            if !self.groups.contains_key(&order.wire_cloid) {
+                queries.push(Value::String(super::cloid_text(order.wire_cloid)));
+            } else if let Some(oid) = order.oid {
+                queries.push(Value::from(oid));
+            } else {
+                history = true;
+            }
+        }
+        queries.extend(self.unexpected_oids.iter().copied().map(Value::from));
+        (queries, history)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settle_history(
+        &mut self,
+        history: &Value,
+        now: Timestamp,
+    ) -> Result<Vec<VenueEvent>, ExecutionError> {
+        let mut events = Vec::new();
+        let plan = self.stage_history(history, now, &mut events)?;
+        events.extend(self.commit_groups(plan, now));
+        Ok(events)
+    }
+
+    pub(crate) fn stage_history(
+        &mut self,
+        history: &Value,
+        now: Timestamp,
+        events: &mut Vec<VenueEvent>,
+    ) -> Result<GroupPlan, ExecutionError> {
+        // History can contain both an open and a terminal row for one oid.
+        // Prefer its terminal row regardless of the response order.
+        let mut rows = std::collections::BTreeMap::new();
+        let mut opens = std::collections::HashMap::new();
+        for update in history
+            .as_array()
+            .ok_or_else(|| fatal("invalid Hyperliquid order history".to_owned()))?
+        {
+            let row = &update["order"];
+            let Some(wire) = row["cloid"].as_str().and_then(super::parse_cloid) else {
+                continue;
+            };
+            let Some(group) = self.groups.get(&wire) else {
+                continue;
+            };
+            let Some(oid) = row["oid"].as_u64() else {
+                continue;
+            };
+            if self.oids.contains_key(&oid) || group.retired.contains(&oid) {
+                continue;
+            }
+            if update["status"] == "open" {
+                opens.insert(oid, update);
+                rows.entry(oid).or_insert((wire, update));
+            } else if let Some((_, previous)) = rows.insert(oid, (wire, update))
+                && previous["status"] != "open"
+                && (previous["status"] != update["status"]
+                    || previous["order"] != update["order"])
+            {
+                return Err(fatal(format!(
+                    "conflicting Hyperliquid terminal history for oid {oid}"
+                )));
+            }
+        }
+        // Validate the entire mapping before emitting accepts or applying
+        // parked fills. History order cannot identify which request ran first.
+        let mut matches = Vec::new();
+        // The same wire cloid, price and original size always select the
+        // same set of pending requests. Count distinct oids for that set.
+        let mut duplicates = std::collections::BTreeMap::<Vec<Cloid>, Vec<(u64, &Value)>>::new();
+        let mut claimed = std::collections::HashSet::new();
+        for (oid, (wire, update)) in rows {
+            let group = &self.groups[&wire];
+            let row = &update["order"];
+            let price = row["limitPx"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .and_then(|p| self.units.price(p).ok());
+            let size = row["origSz"]
+                .as_str()
+                .and_then(|s| self.units.reported_quantity(s).ok());
+            let (Some(price), Some(size)) = (price, size) else {
+                continue;
+            };
+            let status = update["status"].as_str().unwrap_or_default();
+            // A refusal already handled by its post must not claim an
+            // identical unanswered request. At the tracking limit we can
+            // still recover successful orders, but cannot trust refusals.
+            if (status == "rejected" || status.ends_with("Rejected"))
+                && (group.rejected_without_oid.len() >= super::HISTORY_LIMIT
+                    || group.rejected_without_oid.contains(&(price.clone(), size)))
+            {
+                continue;
+            }
+            let mut candidates = group.members.iter().copied().filter(|key| {
+                let order = &self.orders[key];
+                order.placing && order.price == price && order.quantity == size
+            });
+            let Some(key) = candidates.next() else {
+                continue;
+            };
+            if let Some(second) = candidates.next() {
+                let mut keys = vec![key, second];
+                keys.extend(candidates);
+                duplicates.entry(keys).or_default().push((oid, update));
+                continue;
+            }
+            if !claimed.insert(key) {
+                return Err(fatal(format!(
+                    "ambiguous Hyperliquid modify history for oid {oid}: cannot identify the internal order"
+                )));
+            }
+            matches.push((wire, oid, key, update));
+        }
+        let mut terminal_groups = Vec::new();
+        for (keys, updates) in duplicates {
+            if let Some(group) = self.terminal_group(&keys, &updates)? {
+                terminal_groups.push((self.orders[&keys[0]].wire_cloid, keys, group));
+            }
+        }
+        // Validate all groups before changing inventory. One trade ID
+        // cannot belong to two orders, even across distinct price groups.
+        let mut trades = Vec::new();
+        let mut tids = std::collections::HashMap::new();
+        for (_, _, group) in &mut terminal_groups {
+            for trade in group.trades.drain(..) {
+                if tids.insert(trade.tid, trade.oid).is_some()
+                    || self.seen_fills.contains(&trade.tid)
+                {
+                    return Err(fatal(format!("conflicting Hyperliquid tid {}", trade.tid)));
+                }
+                trades.push(trade);
+            }
+        }
+        for fill in &self.parked_fills {
+            if let Some(tid) = fill["tid"].as_u64()
+                && let Some(oid) = tids.get(&tid)
+                && fill["oid"] != *oid
+            {
+                return Err(fatal(format!("conflicting Hyperliquid tid {tid}")));
+            }
+        }
+        for (wire, oid, key, update) in matches {
+            self.oids.insert(oid, key);
+            self.orders.get_mut(&key).unwrap().oid = Some(oid);
+            self.changed_groups.insert(wire);
+            // A terminal row settles the order, but only the open row
+            // times acceptance. Preserve it before releasing parked fills.
+            if update["status"] != "open"
+                && let Some(open) = opens.remove(&oid)
+            {
+                self.groups
+                    .get_mut(&wire)
+                    .unwrap()
+                    .waiting
+                    .push(open.clone());
+            }
+            self.on_order_update(update, now, events)?;
+        }
+        // History can still show an order open after the socket reported
+        // its cancellation. Replay buffered updates now that the oids bind.
+        self.reconcile_modifies(now, events)?;
+        // An unmatched socket open must survive removal of the last
+        // group member, even when the REST openOrders snapshot lags.
+        for (wire, group) in &mut self.groups {
+            let resolved = terminal_groups.iter().filter(|(w, _, _)| w == wire);
+            let covered: usize = resolved.clone().map(|(_, keys, _)| keys.len()).sum();
+            if covered != group.members.len() {
+                continue;
+            }
+            let known: std::collections::HashSet<_> = resolved
+                .flat_map(|(_, _, g)| g.oids.iter().copied())
+                .collect();
+            for update in &group.waiting {
+                if update["status"] == "open"
+                    && let Some(oid) = update["order"]["oid"].as_u64()
+                    && !known.contains(&oid)
+                    && !group.retired.contains(&oid)
+                {
+                    self.unexpected_oids.insert(oid);
+                }
+            }
+            group.waiting.retain(|u| {
+                !u["order"]["oid"]
+                    .as_u64()
+                    .is_some_and(|oid| self.unexpected_oids.contains(&oid))
+            });
+        }
+        trades.sort_by_key(|trade| (trade.timestamp, trade.tid));
+        Ok(GroupPlan {
+            groups: terminal_groups,
+            trades,
+            tids,
+        })
+    }
+
+    /// This step is infallible. All status parsing, fill validation and
+    /// account checks precede the first change to group accounting.
+    pub(crate) fn commit_groups(&mut self, plan: GroupPlan, now: Timestamp) -> Vec<VenueEvent> {
+        let GroupPlan {
+            groups,
+            trades,
+            tids,
+        } = plan;
+        let mut events = vec![];
+
+        for trade in trades {
+            self.position += match trade.fill.side {
+                Side::Buy => i128::from(trade.lots),
+                Side::Sell => -i128::from(trade.lots),
+            };
+            self.seen_fills.insert(trade.tid);
+            events.push(VenueEvent::venue(trade.fill.into_event(trade.timestamp)));
+        }
+        self.parked_fills
+            .retain(|f| !f["tid"].as_u64().is_some_and(|tid| tids.contains_key(&tid)));
+        for (wire, keys, terminal) in groups {
+            let group = self.groups.get_mut(&wire).unwrap();
+            eprintln!(
+                "Hyperliquid recovered terminal orders {:?} for cloid {} without individual attribution",
+                terminal.oids,
+                super::cloid_text(wire)
+            );
+            for oid in terminal.oids {
+                group.retire_oid(oid);
+            }
+            for &oid in &terminal.filled {
+                self.remember_completed_fill(oid);
+            }
+            // Trades were accounted for on the group. Each individual
+            // request releases its reservation without claiming any fill.
+            for key in keys {
+                let order = self.remove(key);
+                let internal_order_id = order.internal_order_id;
+                events.push(VenueEvent::local(
+                    if terminal.filled.is_empty() && order.cancel != CancelState::None {
+                        OrderEvent::CancelAccepted {
+                            timestamp: now,
+                            internal_order_id,
+                            transaction_hash: None,
+                        }
+                    } else {
+                        OrderEvent::Expired {
+                            timestamp: now,
+                            internal_order_id,
+                            transaction_hash: None,
+                        }
+                    },
+                ));
+            }
+        }
+        events
+    }
+
+    /// A missing reply can still land. Require a distinct terminal oid per
+    /// request and match fill totals separately for each oid. Socket and
+    /// REST trades are compared together before a trade ID is consumed.
+    fn terminal_group(
+        &self,
+        keys: &[Cloid],
+        updates: &[(u64, &Value)],
+    ) -> Result<Option<TerminalGroup>, ExecutionError> {
+        let first = &self.orders[&keys[0]];
+        let wire = first.wire_cloid;
+        let conflict = || {
+            fatal(format!(
+                "ambiguous Hyperliquid modify history for cloid {}: inconsistent order or fills",
+                super::cloid_text(wire)
+            ))
+        };
+        if updates.len() > keys.len() || keys.iter().any(|k| self.orders[k].side != first.side) {
+            return Err(conflict());
+        }
+        let side = match first.side {
+            Side::Buy => "B",
+            Side::Sell => "A",
+        };
+        let lots = |value: &Value| {
+            value
+                .as_str()
+                .and_then(|s| self.units.reported_quantity(s).ok())
+                .ok_or_else(conflict)
+        };
+        let mut group = TerminalGroup {
+            filled: Vec::new(),
+            oids: Vec::new(),
+            trades: Vec::new(),
+        };
+        for &(oid, update) in updates {
+            let row = &update["order"];
+            let remaining = lots(&row["sz"])?;
+            if row["coin"] != self.units.coin
+                || row["side"] != side
+                || remaining > first.quantity
+                || (remaining == 0) != (update["status"] == "filled")
+                || !matches!(
+                    update["status"].as_str(),
+                    Some("open" | "canceled" | "scheduledCancel" | "filled")
+                )
+            {
+                return Err(conflict());
+            }
+            if update["status"] == "open" {
+                continue;
+            }
+            for other in &self.groups[&wire].waiting {
+                let order = &other["order"];
+                if order["oid"] != oid || other["status"] == "open" {
+                    continue;
+                }
+                if other["status"] != update["status"]
+                    || order["coin"] != self.units.coin
+                    || order["side"] != side
+                    || lots(&order["origSz"])? != first.quantity
+                    || lots(&order["sz"])? != remaining
+                {
+                    return Err(conflict());
+                }
+            }
+            let mut missing = first.quantity - remaining;
+            let mut distinct = std::collections::BTreeMap::new();
+            for fill in self.parked_fills.iter().filter(|f| f["oid"] == oid) {
+                let tid = fill["tid"].as_u64().ok_or_else(conflict)?;
+                let size = lots(&fill["sz"])?;
+                let decimal = |field: &str| super::decimal_opt(fill[field].as_str(), field, fill);
+                let price = decimal("px")?;
+                let limit = first.price.parse::<f64>().map_err(|_| conflict())?;
+                if fill["coin"] != self.units.coin
+                    || fill["side"] != side
+                    || size == 0
+                    || price <= 0.0
+                    || (first.side == Side::Buy && price > limit)
+                    || (first.side == Side::Sell && price < limit)
+                {
+                    return Err(conflict());
+                }
+                let timestamp = fill["time"]
+                    .as_u64()
+                    .filter(|t| *t > 0)
+                    .and_then(|ms| ms.checked_mul(1_000_000))
+                    .ok_or_else(conflict)?;
+                let trade = GroupFill {
+                    candidates: keys
+                        .iter()
+                        .map(|k| self.orders[k].internal_order_id.clone())
+                        .collect(),
+                    venue_order_id: oid.to_string().into(),
+                    fill_id: tid.to_string(),
+                    liquidity: match fill["crossed"].as_bool() {
+                        Some(true) => FillLiquidity::Aggressive,
+                        Some(false) => FillLiquidity::Passive,
+                        None => FillLiquidity::Unknown,
+                    },
+                    side: first.side,
+                    price,
+                    quantity: decimal("sz")?,
+                    fee_quote: decimal("fee")?,
+                    transaction_hash: None,
+                };
+                let recovered = RecoveredTrade {
+                    oid,
+                    tid,
+                    lots: size,
+                    timestamp,
+                    fill: trade,
+                };
+                if let Some(previous) = distinct.get(&tid) {
+                    if *previous != recovered {
+                        return Err(conflict());
+                    }
+                    continue;
+                }
+                distinct.insert(tid, recovered);
+                missing = missing.checked_sub(size).ok_or_else(conflict)?;
+            }
+            group.trades.extend(distinct.into_values());
+            if missing == 0 {
+                group.oids.push(oid);
+                if remaining == 0 {
+                    group.filled.push(oid);
+                }
+            }
+        }
+        Ok((group.oids.len() == keys.len()).then_some(group))
     }
 
     /// When the oldest open order was submitted: no fill for an open order
@@ -111,28 +575,43 @@ impl HyperliquidOrders {
         Ok(events)
     }
 
-    /// The venue never showed this order after a lost connection: it never
-    /// arrived, so it is rejected. One the venue acknowledged did arrive, and
-    /// losing it is fatal.
-    pub(crate) fn lose(
-        &mut self,
-        cloid: Cloid,
-        now: Timestamp,
-    ) -> Result<OrderEvent, ExecutionError> {
-        let order = &self.orders[&cloid];
-        if order.accepted {
-            return Err(fatal(format!(
-                "Hyperliquid order {} is still unsettled after the cancel-all",
-                order.internal_order_id
-            )));
-        }
-        let order = self.remove(cloid);
-        Ok(OrderEvent::Rejected {
-            timestamp: now,
-            internal_order_id: order.internal_order_id,
-            reason: RejectReason::NotSent("Hyperliquid never received the order".to_owned()),
-            transaction_hash: None,
-        })
+    /// A sent placement or modify can still arrive. A terminal update
+    /// waiting for its last fill also needs reconciliation before restart.
+    pub(crate) fn has_unresolved_transmission(&self) -> bool {
+        self.orders
+            .values()
+            .any(|order| order.placement_sent && (!order.accepted || order.ending.is_some()))
+    }
+
+    /// A shared wire cloid can represent several unanswered modifies.
+    /// Keep every internal ID and any known venue ID for reconciliation.
+    pub(crate) fn unsettled_orders(&self) -> String {
+        self.open_orders()
+            .into_iter()
+            .filter(|key| self.orders[key].placement_sent)
+            .map(|key| {
+                let order = &self.orders[&key];
+                format!(
+                    "{} (cloid {}, oid {}, {} {:?} {} at {}, submitted {} ms)",
+                    order.internal_order_id,
+                    super::cloid_text(order.wire_cloid),
+                    order
+                        .oid
+                        .map_or_else(|| "unknown".to_owned(), |oid| oid.to_string()),
+                    self.units.coin,
+                    order.side,
+                    self.units.quantity_text(order.quantity),
+                    order.price,
+                    order.submitted_ms
+                )
+            })
+            .chain(
+                self.unexpected_oids
+                    .iter()
+                    .map(|oid| format!("untracked oid {oid}")),
+            )
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// Fills that waited for an `oid` the venue never named are fills this
@@ -157,6 +636,30 @@ impl HyperliquidOrders {
                 .as_str()
                 .ok_or_else(|| format!("Hyperliquid position without szi: {entry}"))?;
             total += self.units.reported_signed_quantity(size)?;
+        }
+        Ok(total)
+    }
+
+    /// This HIP-4 outcome side's share balance (`+<encoding>`) in a
+    /// `spotClearinghouseState` reply, in lots (whole shares). Missing entry
+    /// means zero shares held.
+    pub(crate) fn spot_balance_position(
+        &self,
+        state: &Value,
+        balance_coin: &str,
+    ) -> Result<i128, String> {
+        let balances = state["balances"]
+            .as_array()
+            .ok_or_else(|| format!("Hyperliquid spot state without balances: {state}"))?;
+        let mut total = 0i128;
+        for entry in balances {
+            if entry["coin"].as_str() != Some(balance_coin) {
+                continue;
+            }
+            let size = entry["total"]
+                .as_str()
+                .ok_or_else(|| format!("Hyperliquid spot balance without total: {entry}"))?;
+            total += i128::from(self.units.reported_quantity(size)?);
         }
         Ok(total)
     }

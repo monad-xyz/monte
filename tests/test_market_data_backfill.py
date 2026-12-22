@@ -36,6 +36,23 @@ class MarketDataBackfillTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "seed-checkpoint or --replay-start-block"):
                 build_backfill_plan(request)
 
+    def test_remote_upload_requires_colo(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            request = BackfillRequest(
+                exchange="tardis",
+                write_start_ns=100,
+                write_end_ns=200,
+                market_data_root=root / "market_data",
+                staging_root=root / "staging",
+                repo_root=Path("."),
+                catalog_root=root / "catalog",
+                remote="remote:bucket",
+            )
+
+            with self.assertRaisesRegex(ValueError, "colo is required"):
+                request.validate()
+
     def test_plan_without_end_block_stops_at_the_finalized_head(self) -> None:
         class FakeRpc(RpcClient):
             """One block per second; latest is 90, finalized is 80."""
@@ -115,7 +132,7 @@ class MarketDataBackfillTests(unittest.TestCase):
             self.assertEqual(plan.writer_env["SEGMENT_SECONDS"], "900")
 
     def test_onchain_plans_run_their_recorder_without_a_config(self) -> None:
-        for exchange in ["perpl"]:
+        for exchange in ["kuru"]:
             with self.subTest(exchange=exchange), TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 request = BackfillRequest(
@@ -418,7 +435,7 @@ class MarketDataBackfillTests(unittest.TestCase):
             self.assertEqual(result.promotion.copied, (str(target),))
             self.assertEqual(result.finalizer.returncode, 0)
 
-    def test_cli_plan_outputs_json(self) -> None:
+    def test_tardis_cli_plan_outputs_json(self) -> None:
         with TemporaryDirectory() as tmp:
             stdout = io.StringIO()
             with contextlib.redirect_stdout(stdout):
@@ -426,25 +443,21 @@ class MarketDataBackfillTests(unittest.TestCase):
                     [
                         "plan",
                         "--exchange",
-                        "perpl",
+                        "tardis",
                         "--start",
-                        "2026-06-20T00:00:00Z",
+                        "2026-12-01T00:00:00Z",
                         "--end",
-                        "2026-06-20T00:01:00Z",
+                        "2026-12-01T00:15:00Z",
                         "--market-data-root",
                         str(Path(tmp) / "market_data"),
-                        "--replay-start-block",
-                        "100",
-                        "--end-block",
-                        "200",
                     ]
                 )
 
             self.assertEqual(rc, 0)
             payload = json.loads(stdout.getvalue())
-            self.assertEqual(payload["exchange"], "perpl")
-            self.assertEqual(payload["replay_start_block"], 100)
-            self.assertEqual(payload["end_block"], 200)
+            self.assertEqual(payload["exchange"], "tardis")
+            self.assertIn("tardis_backfill", payload["writer_command"])
+            self.assertIsNone(payload["end_block"])
 
 
 if __name__ == "__main__":

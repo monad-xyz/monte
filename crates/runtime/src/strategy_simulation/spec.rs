@@ -4,9 +4,12 @@ use monte_core::fees::{MAX_FEE_BPS, valid_fee_bps};
 use monte_core::{InstrumentId, Timestamp};
 use monte_engine::SourceExchange;
 use monte_execution::FeeBps;
-use monte_market_data::replay::{recorded_base_asset, recorded_size_rules};
+use monte_market_data::replay::{
+    recorded_base_asset, recorded_kraken_futures_definition, recorded_size_rules,
+};
 use monte_simulator::{
-    LighterAccountType, OrderBookExchangeSimulator, SimulatorClock, supports_venue_time,
+    KrakenFuturesRules, LighterAccountType, OrderBookExchangeSimulator,
+    OrderBookExchangeSimulatorConfig, SimulatorClock, SubmitLatency, supports_venue_time,
 };
 use monte_strategy::OrderSizeRules;
 use monte_venues::fees::{
@@ -24,6 +27,9 @@ use std::{
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSimulationSpec {
+    #[serde(default)]
+    include_funding: bool,
+    funding_root: Option<PathBuf>,
     #[serde(default)]
     strategy_path: Option<PathBuf>,
     market_data_root: PathBuf,
@@ -81,6 +87,7 @@ struct RawSimulationCaseSpec {
 
 #[derive(Clone, Debug)]
 pub(crate) struct SimulationSpec {
+    pub(crate) funding: Option<monte_market_data::funding::Schedule>,
     pub(crate) strategy_cases: Vec<SimulationStrategyCaseSpec>,
     pub(crate) market_data_root: PathBuf,
     pub(crate) instruments: Vec<InstrumentId>,
@@ -88,6 +95,7 @@ pub(crate) struct SimulationSpec {
     pub(crate) end_ns: Timestamp,
     pub(crate) init_ns: Option<Timestamp>,
     pub(crate) default_tick_size: f64,
+    pub(crate) kraken_futures: BTreeMap<InstrumentId, KrakenFuturesRules>,
     pub(crate) tick_sizes: BTreeMap<InstrumentId, f64>,
     pub(crate) size_steps: BTreeMap<InstrumentId, f64>,
     pub(crate) min_order_notionals: BTreeMap<InstrumentId, f64>,
@@ -139,8 +147,10 @@ impl SimulationSpec {
             .with_context(|| format!("failed to parse {}", path.display()))?;
         let strategy_cases = raw.load_strategy_cases(path)?;
         let simulators = raw.load_simulators()?;
-        let spec = Self {
+        let mut spec = Self {
+            funding: None,
             strategy_cases,
+            kraken_futures: BTreeMap::new(),
             market_data_root: raw.market_data_root,
             // Two names for one market (`KURU1.MONUSDC`, `KURU1.MONUSDC`) read
             // as one instrument; replay it once.
@@ -157,14 +167,78 @@ impl SimulationSpec {
             fees: BTreeMap::new(),
             gas: BTreeMap::new(),
         };
+        let mut futures_sizes = BTreeMap::new();
+        for simulator in &spec.simulators {
+            let instrument = &simulator.instrument;
+            if SourceExchange::from_instrument(instrument) != SourceExchange::KrakenFutures {
+                continue;
+            }
+            let Some((definition, sizes)) = recorded_kraken_futures_definition(
+                &spec.market_data_root,
+                instrument.as_str(),
+                spec.start_ns,
+                spec.end_ns,
+            )?
+            else {
+                continue;
+            };
+            futures_sizes.insert(instrument.clone(), sizes);
+            let tick_size: f64 = definition
+                .tick_size
+                .context("missing Kraken Futures tick")?
+                .parse()?;
+            let configured = *spec
+                .tick_sizes
+                .entry(instrument.clone())
+                .or_insert(tick_size);
+            let ticks = configured / tick_size;
+            if !ticks.is_finite()
+                || ticks.round() < 1.
+                || (ticks - ticks.round()).abs() > ticks * 1e-9
+            {
+                bail!(
+                    "{instrument} tick_size {configured} must be a positive multiple of {tick_size}"
+                );
+            }
+            spec.kraken_futures.insert(
+                instrument.clone(),
+                KrakenFuturesRules {
+                    tick_size,
+                    price_precision: definition.price_precision,
+                    maker_protection_millis: definition.maker_protection_millis.unwrap_or(0),
+                },
+            );
+        }
         spec.validate_with_registry(validation_registry)?;
-        let order_rules = spec.resolve_order_rules()?;
+        let order_rules = spec.resolve_order_rules(&futures_sizes)?;
         let fees = resolve_fees(&spec.simulators, &raw.fees_bps)?;
         let simulated: BTreeSet<&InstrumentId> = spec
             .simulators
             .iter()
             .map(|simulator| &simulator.instrument)
             .collect();
+        let funding = if raw.include_funding {
+            // A static hedge is marked and settles funding even without an
+            // order simulator. Cases already have their effective overrides.
+            let mut exposed = simulated.clone();
+            for case in &spec.strategy_cases {
+                exposed.extend(case.starting_positions.iter().filter_map(|(id, &position)| {
+                    (position != 0.0).then_some(id)
+                }));
+            }
+            let root = raw
+                .funding_root
+                .or_else(|| std::env::var_os("MONTE_FUNDING_ROOT").map(PathBuf::from))
+                .unwrap_or_else(|| spec.market_data_root.with_file_name("univ"));
+            Some(monte_market_data::funding::load(
+                &root,
+                exposed.into_iter(),
+                spec.start_ns,
+                spec.end_ns,
+            )?)
+        } else {
+            None
+        };
         let gas = resolve_gas(&simulated, &raw.gas, |instrument| {
             recorded_base_asset(&spec.market_data_root, instrument.as_str())
                 .with_context(|| format!("failed to read {instrument}'s recorded base asset"))
@@ -173,16 +247,20 @@ impl SimulationSpec {
             order_rules,
             fees,
             gas,
+            funding,
             ..spec
         })
     }
 
     /// The rules of every simulated instrument and every one the spec gives
     /// rules for, each field from the spec if it gives it, else from the
-    /// recording. A Hyperliquid main-dex perp's minimum, which its recording
-    /// does not carry, is the one live order entry applies. An instrument
-    /// with none of these has none.
-    fn resolve_order_rules(&self) -> Result<BTreeMap<InstrumentId, OrderSizeRules>> {
+    /// recording. Hyperliquid main-dex perp (10 USDC) and HIP-4 outcome (1 USDC)
+    /// minimums, which recordings do not carry, are the ones live order entry
+    /// applies. An instrument with none of these has none.
+    fn resolve_order_rules(
+        &self,
+        futures_sizes: &BTreeMap<InstrumentId, monte_market_data::replay::RecordedSizeRules>,
+    ) -> Result<BTreeMap<InstrumentId, OrderSizeRules>> {
         let instruments: BTreeSet<&InstrumentId> = self
             .simulators
             .iter()
@@ -192,9 +270,15 @@ impl SimulationSpec {
             .collect();
         let mut rules = BTreeMap::new();
         for instrument in instruments {
-            let recorded = recorded_size_rules(&self.market_data_root, instrument.as_str())
-                .with_context(|| format!("failed to read {instrument}'s recorded size rules"))?
-                .unwrap_or_default();
+            let recorded = if SourceExchange::from_instrument(instrument)
+                == SourceExchange::KrakenFutures
+            {
+                futures_sizes.get(instrument).copied().unwrap_or_default()
+            } else {
+                recorded_size_rules(&self.market_data_root, instrument.as_str())
+                    .with_context(|| format!("failed to read {instrument}'s recorded size rules"))?
+                    .unwrap_or_default()
+            };
             let mut instrument_rules = build_order_rules(
                 instrument,
                 self.size_steps.get(instrument).copied(),
@@ -261,25 +345,39 @@ impl SimulationSpec {
             bail!("simulation requires at least one simulator");
         }
         // The simulator queues behind venue order ids on an order-by-order
-        // venue, and behind a level's quantity on a level venue. On a venue
-        // this build does not know, its orders would join an empty queue and
-        // fill on every trade at their price.
+        // venue, and behind a level's quantity on a level venue that has a
+        // fill model. A venue without one, including a dynamic-fee pool such as
+        // SLIPSTREAM, is refused: an order there would join an empty queue.
         if let Some(simulator) = self
             .simulators
             .iter()
             .find(|simulator| !OrderBookExchangeSimulator::simulates(&simulator.instrument))
         {
             bail!(
-                "cannot simulate {}: the simulator models order-by-order and level venues only",
+                "cannot simulate {}: this venue has no fill model",
                 simulator.instrument
             );
         }
         if let Some(simulator) = self.simulators.iter().find(|simulator| {
-            simulator.clock == ClockSpec::Venue && !supports_venue_time(&simulator.instrument)
+            simulator.timing.clock == SimulatorClock::Venue
+                && !supports_venue_time(&simulator.instrument)
         }) {
             bail!(
-                "cannot simulate {} on venue time, which only Hyperliquid, Binance perps, \
-                 Bitget, Bybit, and OKX support",
+                "cannot simulate {} on venue time because replay supplies no venue timestamps",
+                simulator.instrument
+            );
+        }
+        if let Some(simulator) = self.simulators.iter().find(|simulator| {
+            simulator.order_entry_mode == OrderEntryMode::SplitMakerTaker
+                && (SourceExchange::from_instrument(&simulator.instrument)
+                    != SourceExchange::Lighter
+                    || !matches!(
+                        simulator.account_type,
+                        None | Some(AccountTypeSpec::Premium)
+                    ))
+        }) {
+            bail!(
+                "split_maker_taker requires Lighter Premium on {}",
                 simulator.instrument
             );
         }
@@ -449,31 +547,78 @@ fn load_strategy_config(config_path: &Path, strategy_path: &Path) -> Result<Stra
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawSimulatorSpec")]
 pub(crate) struct SimulatorSpec {
     pub(crate) instrument: InstrumentId,
+    pub(crate) timing: OrderBookExchangeSimulatorConfig,
+    pub(crate) account_type: Option<AccountTypeSpec>,
+    pub(crate) order_entry_mode: OrderEntryMode,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSimulatorSpec {
+    instrument: InstrumentId,
+    #[serde(alias = "submit_latency_to_md_ms")]
+    submit_latency_ms: Option<u64>,
+    alo_submit_latency_ms: Option<u64>,
+    non_alo_submit_latency_ms: Option<u64>,
+    #[serde(alias = "cancel_latency_to_md_ms")]
+    cancel_latency_ms: u64,
     #[serde(default)]
-    pub(crate) submit_latency_to_md_ms: u64,
-    #[serde(default)]
-    pub(crate) cancel_latency_to_md_ms: u64,
-    #[serde(default)]
-    pub(crate) modify_latency_to_md_ms: Option<u64>,
-    #[serde(default)]
-    pub(crate) fill_delta_vs_md_ms: i64,
+    fill_delta_vs_md_ms: i64,
     /// See `OrderBookExchangeSimulatorConfig::level_cancel_ahead_exponent`.
     #[serde(default)]
-    pub(crate) level_cancel_ahead_exponent: Option<f64>,
+    level_cancel_ahead_exponent: Option<f64>,
     /// `"receive"` (the default) or `"venue"`; see
     /// `monte_simulator::SimulatorClock`.
     #[serde(default)]
-    pub(crate) clock: ClockSpec,
+    clock: ClockSpec,
     /// On venue time, from the venue stamping a response to the strategy
     /// receiving it.
     #[serde(default)]
-    pub(crate) response_latency_ms: u64,
+    response_latency_ms: u64,
     /// Lighter only: `"premium"` (default), `"standard"`, or `"plus"`.
     #[serde(default)]
-    pub(crate) account_type: Option<AccountTypeSpec>,
+    account_type: Option<AccountTypeSpec>,
+    #[serde(default)]
+    order_entry_mode: OrderEntryMode,
+}
+
+impl TryFrom<RawSimulatorSpec> for SimulatorSpec {
+    type Error = String;
+
+    fn try_from(raw: RawSimulatorSpec) -> Result<Self, String> {
+        let submit = SubmitLatency::from_fields(
+            raw.submit_latency_ms,
+            raw.alo_submit_latency_ms,
+            raw.non_alo_submit_latency_ms,
+        )
+        .map_err(|error| format!("{}: {error}", raw.instrument))?;
+        let timing = OrderBookExchangeSimulatorConfig::with_latencies(submit, raw.cancel_latency_ms);
+        Ok(Self {
+            instrument: raw.instrument,
+            timing: OrderBookExchangeSimulatorConfig {
+                clock: raw.clock.into(),
+                response_latency_ms: raw.response_latency_ms,
+                fill_delta_vs_md_ms: raw.fill_delta_vs_md_ms,
+                level_cancel_ahead_exponent: raw
+                    .level_cancel_ahead_exponent
+                    .unwrap_or(timing.level_cancel_ahead_exponent),
+                ..timing
+            },
+            account_type: raw.account_type,
+            order_entry_mode: raw.order_entry_mode,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OrderEntryMode {
+    #[default]
+    SingleKey,
+    SplitMakerTaker,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -598,6 +743,77 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn shared_submit_latency_accepts_either_spelling_once() {
+        let mut input = serde_json::json!({
+            "instrument": "LIGHTER.BTCUSDCP",
+            "submit_latency_ms": 12,
+            "cancel_latency_ms": 12
+        });
+        let current = serde_json::from_value::<SimulatorSpec>(input.clone()).unwrap();
+        input["submit_latency_to_md_ms"] = 12.into();
+        assert!(serde_json::from_value::<SimulatorSpec>(input.clone()).is_err());
+        input.as_object_mut().unwrap().remove("submit_latency_ms");
+        let old = serde_json::from_value::<SimulatorSpec>(input).unwrap();
+        assert_eq!(current.timing, old.timing);
+        assert_eq!(current.timing, OrderBookExchangeSimulatorConfig::new(12, 12));
+    }
+
+    #[test]
+    fn modify_delay_cannot_be_configured() {
+        for field in ["modify_latency_ms", "modify_latency_to_md_ms"] {
+            let input = serde_json::json!({
+                "instrument": "LIGHTER.BTCUSDCP",
+                "submit_latency_ms": 12,
+                "cancel_latency_ms": 10,
+                (field): 5
+            });
+            let error = serde_json::from_value::<SimulatorSpec>(input).unwrap_err();
+            assert!(error.to_string().contains(field));
+        }
+    }
+
+    #[test]
+    fn shared_latency_cannot_be_combined_with_class_totals() {
+        for shared in ["submit_latency_ms", "submit_latency_to_md_ms"] {
+            for (alo, non_alo) in [(Some(0), None), (None, Some(0)), (Some(0), Some(0))] {
+                let input = serde_json::json!({
+                    "instrument": "LIGHTER.BTCUSDCP",
+                    (shared): 0,
+                    "alo_submit_latency_ms": alo,
+                    "non_alo_submit_latency_ms": non_alo,
+                    "cancel_latency_ms": 0
+                });
+                let error = serde_json::from_value::<SimulatorSpec>(input).unwrap_err();
+                assert!(error.to_string().contains("set either submit_latency_ms alone"));
+            }
+        }
+    }
+
+    #[test]
+    fn request_latencies_are_required_even_for_zero_latency() {
+        let input = serde_json::json!({
+            "instrument": "KURU2.MONUSDC",
+            "alo_submit_latency_ms": 0,
+            "non_alo_submit_latency_ms": 0,
+            "cancel_latency_ms": 0
+        });
+        serde_json::from_value::<SimulatorSpec>(input.clone()).unwrap();
+        for field in ["alo_submit_latency_ms", "non_alo_submit_latency_ms", "cancel_latency_ms"] {
+            let mut invalid = input.clone();
+            invalid.as_object_mut().unwrap().remove(field);
+            let error = serde_json::from_value::<SimulatorSpec>(invalid.clone()).unwrap_err();
+            assert!(error.to_string().contains(field));
+            for value in [serde_json::Value::Null, (-1).into(), 0.5.into()] {
+                invalid[field] = value;
+                assert!(serde_json::from_value::<SimulatorSpec>(invalid.clone()).is_err());
+            }
+        }
+        let mut duplicate = input;
+        duplicate["cancel_latency_to_md_ms"] = 0.into();
+        assert!(serde_json::from_value::<SimulatorSpec>(duplicate).is_err());
+    }
+
+    #[test]
     fn a_size_step_is_one_over_a_whole_number_of_units() {
         assert_eq!(size_units(0.00001), Some(100_000.0));
         assert_eq!(size_units(0.00000001), Some(100_000_000.0));
@@ -623,12 +839,13 @@ mod tests {
                     r#"{{
                       "strategy_path": "strategy.json",
                       "market_data_root": {market_data:?},
-                      "instruments": ["PERPL.MONAUSDP", "KURU2.MONUSDC"],
+                      "instruments": ["CRYSTAL.MONUSDC", "KURU2.MONUSDC"],
                       "start_ns": 1,
                       "end_ns": 2,
                       "default_tick_size": 0.000001,
                       {rules}
-                      "simulators": [{{"instrument": "PERPL.MONAUSDP"}}, {{"instrument": "KURU2.MONUSDC"}}],
+                      "simulators": [{{"instrument": "CRYSTAL.MONUSDC", "submit_latency_to_md_ms": 0, "cancel_latency_to_md_ms": 0}},
+                                     {{"instrument": "KURU2.MONUSDC", "submit_latency_to_md_ms": 0, "cancel_latency_to_md_ms": 0}}],
                       "output": {{"actions_csv": "actions.csv", "responses_csv": "responses.csv"}}
                     }}"#
                 ),
@@ -641,14 +858,6 @@ mod tests {
 
         let recorded = spec("");
         assert_eq!(
-            recorded[&InstrumentId::from("PERPL.MONAUSDP")],
-            OrderSizeRules {
-                size_units: Some(1.0),
-                min_notional: 0.0,
-                min_quantity: 0.0,
-            }
-        );
-        assert_eq!(
             recorded[&InstrumentId::from("KURU2.MONUSDC")],
             OrderSizeRules {
                 size_units: Some(1e10),
@@ -658,7 +867,7 @@ mod tests {
         );
 
         let given = spec(
-            r#""min_order_notionals": {"KURU2.MONUSDC": 25}, "size_steps": {"PERPL.MONAUSDP": 0.1},"#,
+            r#""min_order_notionals": {"KURU2.MONUSDC": 25}, "size_steps": {"CRYSTAL.MONUSDC": 0.1},"#,
         );
         assert_eq!(
             given[&InstrumentId::from("KURU2.MONUSDC")],
@@ -669,18 +878,18 @@ mod tests {
             }
         );
         assert_eq!(
-            given[&InstrumentId::from("PERPL.MONAUSDP")].size_units,
+            given[&InstrumentId::from("CRYSTAL.MONUSDC")].size_units,
             Some(10.0)
         );
     }
 
-    /// A Hyperliquid main-dex perp's recording carries no minimum, so it
-    /// takes the 10 USDC live order entry applies, unless the spec gives one.
+    /// Hyperliquid main-dex perps default to 10 USDC and HIP-4 outcomes to
+    /// 1 USDC, unless the spec overrides `min_order_notionals`.
     #[test]
-    fn hyperliquid_perps_take_the_live_minimum() {
+    fn hyperliquid_markets_take_the_live_minimum() {
         let dir = test_dir("hyperliquid-order-rules");
         std::fs::write(dir.join("strategy.json"), minimal_strategy_json()).unwrap();
-        let spec = |rules: &str| {
+        let spec = |instrument: &str, rules: &str| {
             let simulation_path = dir.join("simulation.json");
             std::fs::write(
                 &simulation_path,
@@ -688,12 +897,12 @@ mod tests {
                     r#"{{
                       "strategy_path": "strategy.json",
                       "market_data_root": "market_data",
-                      "instruments": ["HYPERLIQUID.BTCUSDCP"],
+                      "instruments": ["{instrument}"],
                       "start_ns": 1,
                       "end_ns": 2,
-                      "default_tick_size": 1,
+                      "default_tick_size": 0.001,
                       {rules}
-                      "simulators": [{{"instrument": "HYPERLIQUID.BTCUSDCP"}}],
+                      "simulators": [{{"instrument": "{instrument}", "submit_latency_to_md_ms": 0, "cancel_latency_to_md_ms": 0}}],
                       "output": {{"actions_csv": "actions.csv", "responses_csv": "responses.csv"}}
                     }}"#
                 ),
@@ -701,12 +910,25 @@ mod tests {
             .unwrap();
             SimulationSpec::from_path(&simulation_path)
                 .unwrap()
-                .order_rules[&InstrumentId::from("HYPERLIQUID.BTCUSDCP")]
+                .order_rules[&InstrumentId::from(instrument)]
         };
-        assert_eq!(spec("").min_notional, 10.0);
+        assert_eq!(spec("HYPERLIQUID.BTCUSDCP", "").min_notional, 10.0);
         assert_eq!(
-            spec(r#""min_order_notionals": {"HYPERLIQUID.BTCUSDCP": 25},"#).min_notional,
+            spec(
+                "HYPERLIQUID.BTCUSDCP",
+                r#""min_order_notionals": {"HYPERLIQUID.BTCUSDCP": 25},"#,
+            )
+            .min_notional,
             25.0
+        );
+        assert_eq!(spec("HYPERLIQUID.OUTCOME.71338_YES", "").min_notional, 1.0);
+        assert_eq!(
+            spec(
+                "HYPERLIQUID.OUTCOME.71338_YES",
+                r#""min_order_notionals": {"HYPERLIQUID.OUTCOME.71338_YES": 2.5},"#,
+            )
+            .min_notional,
+            2.5
         );
     }
 
@@ -736,7 +958,7 @@ mod tests {
                       "end_ns": 2,
                       "default_tick_size": 0.000001,
                       {rules},
-                      "simulator": {{"instrument": "KURU1.MONUSDC"}},
+                      "simulator": {{"instrument": "KURU1.MONUSDC", "submit_latency_to_md_ms": 0, "cancel_latency_to_md_ms": 0}},
                       "output": {{"actions_csv": "actions.csv", "responses_csv": "responses.csv"}}
                     }}"#
                 ),
@@ -784,7 +1006,7 @@ mod tests {
                       "start_ns": 1,
                       "end_ns": 2,
                       "default_tick_size": 0.000001,
-                      "simulator": {{"instrument": "KURU1.MONUSDC"}},
+                      "simulator": {{"instrument": "KURU1.MONUSDC", "submit_latency_to_md_ms": 0, "cancel_latency_to_md_ms": 0}},
                       "strategy_cases": [{cases}]
                     }}"#
                 ),
@@ -836,7 +1058,9 @@ mod tests {
               "end_ns": 2,
               "default_tick_size": 0.000001,
               "simulator": {
-                "instrument": "KURU1.MONUSDC"
+                "instrument": "KURU1.MONUSDC",
+                "submit_latency_to_md_ms": 0,
+                "cancel_latency_to_md_ms": 0
               },
               "output": {
                 "actions_csv": "actions.csv",
@@ -873,7 +1097,9 @@ mod tests {
               "end_ns": 2,
               "default_tick_size": 0.000001,
               "simulator": {
-                "instrument": "KURU1.MONUSDC"
+                "instrument": "KURU1.MONUSDC",
+                "submit_latency_to_md_ms": 0,
+                "cancel_latency_to_md_ms": 0
               },
               "strategy_cases": [
                 {
@@ -923,18 +1149,20 @@ mod tests {
             r#"{
               "strategy_path": "strategy.json",
               "market_data_root": "/data/market_data",
-              "instruments": ["KURU1.MONUSDC", "PERPL.MONAUSDP"],
+              "instruments": ["KURU1.MONUSDC", "CRYSTAL.MONUSDC"],
               "start_ns": 1,
               "end_ns": 2,
               "default_tick_size": 0.000001,
               "simulators": [
                 {
                   "instrument": "KURU1.MONUSDC",
-                  "submit_latency_to_md_ms": 1
+                  "submit_latency_to_md_ms": 1,
+                  "cancel_latency_to_md_ms": 0
                 },
                 {
-                  "instrument": "PERPL.MONAUSDP",
-                  "submit_latency_to_md_ms": 2
+                  "instrument": "CRYSTAL.MONUSDC",
+                  "submit_latency_to_md_ms": 2,
+                  "cancel_latency_to_md_ms": 0
                 }
               ],
               "output": {
@@ -949,9 +1177,9 @@ mod tests {
 
         assert_eq!(spec.simulators.len(), 2);
         assert_eq!(spec.simulators[0].instrument, "KURU1.MONUSDC".into());
-        assert_eq!(spec.simulators[0].submit_latency_to_md_ms, 1);
-        assert_eq!(spec.simulators[1].instrument, "PERPL.MONAUSDP".into());
-        assert_eq!(spec.simulators[1].submit_latency_to_md_ms, 2);
+        assert_eq!(spec.simulators[0].timing.submit_latency, SubmitLatency::Shared(1));
+        assert_eq!(spec.simulators[1].instrument, "CRYSTAL.MONUSDC".into());
+        assert_eq!(spec.simulators[1].timing.submit_latency, SubmitLatency::Shared(2));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -972,7 +1200,9 @@ mod tests {
               "default_tick_size": 0.000001,
               "not_a_field": true,
               "simulator": {
-                "instrument": "KURU1.MONUSDC"
+                "instrument": "KURU1.MONUSDC",
+                "submit_latency_to_md_ms": 0,
+                "cancel_latency_to_md_ms": 0
               },
               "output": {
                 "actions_csv": "actions.csv",
@@ -989,21 +1219,23 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// NEWVENUE is a venue this build has no `SourceExchange` for, and
-    /// Databento sends only the top of the book.
+    /// NEWVENUE is a venue this build has no `SourceExchange` for.
+    /// Databento sends only the top of the book. Malformed Pendle symbols
+    /// have no fill model.
     #[test]
     fn rejects_a_simulator_on_a_venue_it_cannot_queue_on() {
         for instrument in [
             "NEWVENUE.MONUSD",
             "DB.EQUSM.SPY",
-            "CDC.BTCUSD",
-            "CDC.BTCUSDP",
-            "POLYMARKET.FED-JAN-2027_YES_01234567",
             "PYTH.METAL.XAUUSD",
+            "PENDLE.143.INVALID",
+            "PENDLELOB.143.INVALID",
         ] {
             let message = simulation_error(instrument);
             assert!(
-                message.contains(&format!("cannot simulate {instrument}")),
+                message.contains(&format!(
+                    "cannot simulate {instrument}: this venue has no fill model"
+                )),
                 "{message}"
             );
         }
@@ -1013,8 +1245,14 @@ mod tests {
     fn accepts_a_simulator_on_an_order_by_order_or_level_venue() {
         for instrument in [
             "AFPERPS.BTCUSDCP",
-            "PERPL.MONAUSDP",
+            "CRYSTAL.MONUSDC",
             "HELLOTRADE.BTCUSDCP",
+            "ATLAS.BTCUSDTP",
+            "BASED.BTCUSDTP",
+            "CDC.BTCUSD",
+            "CDC.BTCUSDP",
+            "KUCOIN.BTCUSDT",
+            "KUCOIN.BTCUSDTP",
             "BINANCE.BTCUSDT",
             "BINANCE.BTCUSDTP",
             "BITGET.BTCUSDT",
@@ -1022,53 +1260,188 @@ mod tests {
             "BYBIT.BTCUSDT",
             "BYBIT.BTCUSDTP",
             "COINBASE.BTCUSD",
+            "EDGEX.BTCUSDCP",
             "EXTENDED.BTCUSDCP",
             "EXTENDED.BTCUSDC",
             "GATE.BTCUSDT",
             "GATE.BTCUSDTP",
             "HYPERLIQUID.BTCUSDCP",
+            "HYPERLIQUID.OUTCOME.53892_YES",
             "KRAKEN.BTCUSD",
+            "KRAKEN.BTCUSDP",
             "LIGHTER.BTCUSDCP",
             "OKX.BTCUSDT",
             "OKX.BTCUSDTP",
+            "QFEX.AAPLUSDP",
+            "ONDO.BTCUSDP",
             "UNIV3.143.MONUSDC_3000",
             "UNIV4.143.MONUSDC_500",
+            "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C",
+            "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C",
         ] {
             assert!(simulation_spec(instrument).is_ok(), "{instrument}");
         }
     }
 
     #[test]
+    fn accepts_venue_time_with_explicit_fees() {
+        for instrument in [
+            "POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172",
+            "TRAVIX.BTCUSDCP",
+            "UPBIT.BTCKRW",
+        ] {
+            let dir = test_dir("explicit-fees-simulator-venue");
+            let strategy_path = dir.join("strategy.json");
+            let simulation_path = dir.join("simulation.json");
+            std::fs::write(&strategy_path, minimal_strategy_json()).unwrap();
+            std::fs::write(
+                &simulation_path,
+                format!(
+                    r#"{{
+                  "strategy_path": "strategy.json",
+                  "market_data_root": "/data/market_data",
+                  "instruments": ["KURU1.MONUSDC", "{instrument}"],
+                  "start_ns": 1,
+                  "end_ns": 2,
+                  "default_tick_size": 0.01,
+                  "fees_bps": {{"{instrument}": {{"maker": 0, "taker": 0}}}},
+                  "simulators": [
+                    {{"instrument": "KURU1.MONUSDC", "submit_latency_to_md_ms": 0, "cancel_latency_to_md_ms": 0}},
+                    {{"instrument": "{instrument}", "clock": "venue", "submit_latency_to_md_ms": 0, "cancel_latency_to_md_ms": 0}}
+                  ],
+                  "output": {{
+                    "actions_csv": "actions.csv",
+                    "responses_csv": "responses.csv"
+                  }}
+                }}"#
+                ),
+            )
+            .unwrap();
+            let spec = SimulationSpec::from_path(&simulation_path);
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(spec.is_ok(), "{instrument} simulator spec failed: {spec:?}");
+        }
+    }
+
+    #[test]
+    fn accepts_pendle_lob_with_explicit_fees_and_refuses_missing_fees_or_venue_time() {
+        for instrument in [
+            "PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C",
+            "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C",
+        ] {
+            // Missing fees_bps is refused because PENDLELOB taker fees scale with T and implied rate.
+            let missing_fee = simulation_error(instrument);
+            assert!(
+                missing_fee.contains(&format!("{instrument} has no default maker fee")),
+                "{missing_fee}"
+            );
+
+            // Receive time with explicit fees_bps is accepted.
+            let dir = test_dir("pendle-lob-explicit-fees");
+            let strategy_path = dir.join("strategy.json");
+            let simulation_path = dir.join("simulation.json");
+            std::fs::write(&strategy_path, minimal_strategy_json()).unwrap();
+            std::fs::write(
+                &simulation_path,
+                format!(
+                    r#"{{
+                  "strategy_path": "strategy.json",
+                  "market_data_root": "/data/market_data",
+                  "instruments": ["KURU1.MONUSDC", "{instrument}"],
+                  "start_ns": 1,
+                  "end_ns": 2,
+                  "default_tick_size": 0.000001,
+                  "fees_bps": {{"{instrument}": {{"maker": 0, "taker": 5}}}},
+                  "simulators": [
+                    {{"instrument": "KURU1.MONUSDC", "submit_latency_to_md_ms": 0, "cancel_latency_to_md_ms": 0}},
+                    {{"instrument": "{instrument}", "submit_latency_to_md_ms": 0, "cancel_latency_to_md_ms": 0}}
+                  ],
+                  "output": {{
+                    "actions_csv": "actions.csv",
+                    "responses_csv": "responses.csv"
+                  }}
+                }}"#
+                ),
+            )
+            .unwrap();
+            let spec = SimulationSpec::from_path(&simulation_path);
+            assert!(spec.is_ok(), "{instrument} simulator spec failed: {spec:?}");
+
+            // Venue time is refused even when explicit fees_bps are provided.
+            std::fs::write(
+                &simulation_path,
+                format!(
+                    r#"{{
+                  "strategy_path": "strategy.json",
+                  "market_data_root": "/data/market_data",
+                  "instruments": ["KURU1.MONUSDC", "{instrument}"],
+                  "start_ns": 1,
+                  "end_ns": 2,
+                  "default_tick_size": 0.000001,
+                  "fees_bps": {{"{instrument}": {{"maker": 0, "taker": 5}}}},
+                  "simulators": [
+                    {{"instrument": "KURU1.MONUSDC", "submit_latency_to_md_ms": 0, "cancel_latency_to_md_ms": 0}},
+                    {{"instrument": "{instrument}", "submit_latency_ms": 0, "cancel_latency_ms": 0, "clock": "venue", "response_latency_ms": 3}}
+                  ],
+                  "output": {{
+                    "actions_csv": "actions.csv",
+                    "responses_csv": "responses.csv"
+                  }}
+                }}"#
+                ),
+            )
+            .unwrap();
+            let venue_err = SimulationSpec::from_path(&simulation_path)
+                .unwrap_err()
+                .to_string();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(
+                venue_err.contains(&format!("cannot simulate {instrument} on venue time")),
+                "{venue_err}"
+            );
+        }
+    }
+
+    #[test]
     fn simulates_on_venue_time_only_where_supported() {
         let on_venue_time = |instrument| {
-            simulation_spec_with(
-                instrument,
-                r#""clock": "venue", "submit_latency_to_md_ms": 2, "response_latency_ms": 3"#,
-            )
+            simulation_spec_with(instrument, r#""clock": "venue", "response_latency_ms": 3"#)
         };
         let spec = on_venue_time("HYPERLIQUID.BTCUSDCP").unwrap();
-        assert_eq!(spec.simulators[0].clock, ClockSpec::Receive);
-        assert_eq!(spec.simulators[1].clock, ClockSpec::Venue);
-        assert_eq!(spec.simulators[1].response_latency_ms, 3);
+        assert_eq!(spec.simulators[0].timing.clock, SimulatorClock::Receive);
+        assert_eq!(spec.simulators[1].timing.clock, SimulatorClock::Venue);
+        assert_eq!(spec.simulators[1].timing.response_latency_ms, 3);
         for instrument in [
+            "ATLAS.BTCUSDTP",
+            "BASED.BTCUSDTP",
+            "CDC.BTCUSD",
+            "CDC.BTCUSDP",
+            "KUCOIN.BTCUSDT",
+            "KUCOIN.BTCUSDTP",
             "BINANCE.BTCUSDTP",
             "BITGET.BTCUSDT",
             "BITGET.BTCUSDTP",
             "BYBIT.BTCUSDTP",
+            "LIGHTER.BTCUSDCP",
             "OKX.BTCUSDTP",
-        ] {
-            assert!(on_venue_time(instrument).is_ok(), "{instrument}");
-        }
-        for instrument in [
             "BINANCE.BTCUSDT",
             "COINBASE.BTCUSD",
+            "EDGEX.BTCUSDCP",
             "EXTENDED.BTCUSDCP",
             "EXTENDED.BTCUSDC",
             "GATE.BTCUSDT",
             "GATE.BTCUSDTP",
-            "LIGHTER.BTCUSDCP",
-            "PERPL.MONAUSDP",
+            "HYPERLIQUID.OUTCOME.53892_YES",
+            "KRAKEN.BTCUSD",
+            "QFEX.AAPLUSDP",
+            "ONDO.BTCUSDP",
+        ] {
+            on_venue_time(instrument).unwrap();
+        }
+        for instrument in [
+            "CRYSTAL.MONUSDC",
             "HELLOTRADE.BTCUSDCP",
+            "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C",
         ] {
             let message = on_venue_time(instrument).unwrap_err().to_string();
             assert!(
@@ -1105,8 +1478,8 @@ mod tests {
               "end_ns": 2,
               "default_tick_size": 0.000001,
               "simulators": [
-                {{"instrument": "KURU1.MONUSDC"}},
-                {{"instrument": "{instrument}"{fields}}}
+                {{"instrument": "KURU1.MONUSDC", "submit_latency_to_md_ms": 0, "cancel_latency_to_md_ms": 0}},
+                {{"instrument": "{instrument}", "submit_latency_to_md_ms": 0, "cancel_latency_to_md_ms": 0{fields}}}
               ],
               "output": {{
                 "actions_csv": "actions.csv",
@@ -1126,7 +1499,11 @@ mod tests {
         instruments
             .iter()
             .map(|instrument| {
-                serde_json::from_value(serde_json::json!({ "instrument": instrument })).unwrap()
+                serde_json::from_value(serde_json::json!({
+                    "instrument": instrument,
+                    "submit_latency_to_md_ms": 0,
+                    "cancel_latency_to_md_ms": 0
+                })).unwrap()
             })
             .collect()
     }
@@ -1209,7 +1586,11 @@ mod tests {
             (Some("standard"), LIGHTER_STANDARD_FEE_BPS),
             (Some("plus"), LIGHTER_PLUS_FEE_BPS),
         ] {
-            let mut spec_json = serde_json::json!({ "instrument": "LIGHTER.BTCUSDCP" });
+            let mut spec_json = serde_json::json!({
+                "instrument": "LIGHTER.BTCUSDCP",
+                "submit_latency_to_md_ms": 0,
+                "cancel_latency_to_md_ms": 0
+            });
             if let Some(account_type) = account_type {
                 spec_json["account_type"] = serde_json::json!(account_type);
             }
@@ -1222,6 +1603,8 @@ mod tests {
         let standard: Vec<SimulatorSpec> = vec![
             serde_json::from_value(serde_json::json!({
                 "instrument": "LIGHTER.BTCUSDCP",
+                "submit_latency_to_md_ms": 0,
+                "cancel_latency_to_md_ms": 0,
                 "account_type": "standard"
             }))
             .unwrap(),
@@ -1231,6 +1614,24 @@ mod tests {
         assert_eq!(
             fees[&InstrumentId::from("LIGHTER.BTCUSDCP")],
             FeeBps::new(0.0, 1.0).unwrap()
+        );
+    }
+
+    #[test]
+    fn split_keys_require_lighter_premium() {
+        let fields = r#""order_entry_mode":"split_maker_taker""#;
+        let spec = simulation_spec_with("LIGHTER.BTCUSDCP", fields).unwrap();
+        assert_eq!(
+            spec.simulators[1].order_entry_mode,
+            super::OrderEntryMode::SplitMakerTaker
+        );
+        assert!(simulation_spec_with("HYPERLIQUID.BTCUSDCP", fields).is_err());
+        assert!(
+            simulation_spec_with(
+                "LIGHTER.BTCUSDCP",
+                &format!(r#"{fields},"account_type":"standard""#)
+            )
+            .is_err()
         );
     }
 
@@ -1261,6 +1662,8 @@ mod tests {
         let invalid =
             serde_json::from_value::<SimulatorSpec>(serde_json::json!({
                 "instrument": "LIGHTER.BTCUSDCP",
+                "submit_latency_to_md_ms": 0,
+                "cancel_latency_to_md_ms": 0,
                 "account_type": "vip"
             }))
             .unwrap_err();
@@ -1269,6 +1672,8 @@ mod tests {
         let unknown_field =
             serde_json::from_value::<SimulatorSpec>(serde_json::json!({
                 "instrument": "LIGHTER.BTCUSDCP",
+                "submit_latency_to_md_ms": 0,
+                "cancel_latency_to_md_ms": 0,
                 "lighter_account_type": "standard"
             }))
             .unwrap_err();

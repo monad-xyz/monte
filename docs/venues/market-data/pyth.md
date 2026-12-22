@@ -7,6 +7,9 @@ Aggregate top-of-book price feed from Pyth Pro (formerly Pyth Lazer), venue ID `
 | **Products & IDs** | Cross-asset price feeds (`PYTH.METAL.XAUUSD`, `PYTH.EQUITY.US.SPYUSD`, `PYTH.FX.EURUSD`) |
 | **Book** | Synthetic top-of-book `BookSnapshot` from best bid and ask at nominal quantity `1.0` (default channel `fixed_rate@200ms`); not depth-capped |
 | **Trades vs. book** | **No trades** — Pyth publishes aggregate prices, not prints |
+| **Per-event updates** | **N/A (price-feed aggregator, not a matching engine)** — publishes aggregate quotes on a fixed-rate channel (default `fixed_rate@200ms`), repeating every feed on every tick including carried-forward values. |
+| **Same-event correlation** | **N/A for matching-engine events**; consecutive rows sharing `tsFeedNs` are carried-forward repeats of the same aggregate quote. |
+| **Venue time ⇒ distinct event** | **N/A for matching-engine events**; for aggregate quotes, **No** on `tsUpdateNs` (advances every tick even on carry-forward), **Yes** on non-null `tsFeedNs` (generation time of the aggregate quote). |
 | **Clock** | Replay and live envelopes run on `tsUpdateNs` (Pyth's channel tick clock); `tsFeedNs` is `venue_timestamp_ns`; `tsLocalRecvNs` archived; `supports_venue_time`: **no** |
 | **Seeding & backfill** | Valid on the first fresh quote (no seeding step); **backfillable** from Pyth Pro REST history (`price/range`) |
 | **Simulation & trading** | **Signals only** — not a trading venue; simulation refuses orders on `PYTH.*` |
@@ -52,7 +55,6 @@ Getting started: acquire [an API key](#api-key), then record. Coding agents can 
 ### Trades and book alignment
 
 - **No trades:** Pyth publishes aggregate quotes, not prints.
-- **Simulation:** `QueueModel::for_instrument` returns `None` for `SourceExchange::Other`, so simulations cannot place orders on `PYTH.*` instruments, though they can drive Signals (e.g. fair-value references).
 
 ### Clock and latency
 
@@ -68,6 +70,12 @@ Getting started: acquire [an API key](#api-key), then record. Coding agents can 
 - **Late ticks:** segments close 2 s after their window ends by the host clock; ticks stamped before the boundary arriving within that 2 s grace period are filed into their window, while later ticks are dropped and counted at exit.
 - **Backfill:** fills gaps from REST history in 1-minute windows; empty minutes are logged and counted without error.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+The simulator cannot match orders on receive time or on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time). The feed
+supplies reference prices without executable depth or trades. The feed can still
+drive Signals in strategy simulation.
 
 ## Recording and Development
 

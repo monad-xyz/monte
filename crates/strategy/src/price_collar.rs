@@ -77,7 +77,7 @@ impl StrategyRuntime {
                         ActorOrderStatus::Resting | ActorOrderStatus::PendingCancel
                     )
                 })
-                .map(|order| (order.side, order.price, order.quantity)),
+                .map(|order| (order.side, order.price, order.remaining_quantity)),
         );
         book_reference_price(book, Some(&own_orders))
     }

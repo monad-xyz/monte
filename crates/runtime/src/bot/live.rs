@@ -41,6 +41,10 @@ pub(super) trait LiveVenue: ExecutionVenue + Sized {
         packet: &MarketDataPacket,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, CliError>;
 
+    /// Inspect the applied book before another envelope or timer changes feed validity.
+    #[cfg(test)]
+    fn after_market_data_packet(&self, _engine: &StrategyEngine) {}
+
     /// Publish strategy positions and open orders to venues with background reconciliation.
     fn sync_positions(&mut self, _engine: &StrategyEngine) {}
 
@@ -74,8 +78,16 @@ pub(super) trait LiveVenue: ExecutionVenue + Sized {
     fn shutdown_summary(&self) -> Option<String> { None }
     /// The venue's last step of a graceful shutdown, after the strategy's own
     /// cancels: cancel whatever the account still rests that the strategy
-    /// does not know of. Returns a summary for the shutdown line, if it ran.
-    fn sweep_after_shutdown(&mut self) -> Result<Option<String>, CliError> { Ok(None) }
+    /// does not know of. `unresolved` lists instruments that still have open
+    /// orders (`None` when shutdown cancels were skipped or panicked and every
+    /// venue with a sweep should run it). Returns a summary for the shutdown
+    /// line, if it ran.
+    fn sweep_after_shutdown(
+        &mut self,
+        _unresolved: Option<&BTreeSet<InstrumentId>>,
+    ) -> Result<Option<String>, CliError> {
+        Ok(None)
+    }
 }
 
 /// Run a live venue: NATS market data in, venue orders out, until a signal,
@@ -138,6 +150,11 @@ pub(super) fn run_live<V: LiveVenue>(
 }
 
 pub(super) trait LiveFeed {
+    #[cfg(test)]
+    fn simulation_complete(&self) -> bool {
+        false
+    }
+
     fn has_pending_data(&mut self) -> anyhow::Result<bool>;
 
     fn next_message(&mut self, timeout: Duration, busy_poll: bool) -> anyhow::Result<LiveRead>;
@@ -254,6 +271,10 @@ fn live_loop<V: LiveVenue>(
             continue;
         }
 
+        #[cfg(test)]
+        if feed.simulation_complete() {
+            return graceful_shutdown(runtime, stats, "simulation end");
+        }
         let timeout = live_poll_timeout(runtime.next_wakeup_ns(), now);
         stats.busy.finish(&mut stats.busy_timings);
         let message = match feed.next_message(timeout, settings.busy_poll) {
@@ -486,7 +507,7 @@ pub(super) fn live_error_after_shutdown_result(
 
 /// Every live exit runs through here, so this is the one place that has to get
 /// the shutdown's own log entries out before the process goes away.
-fn graceful_shutdown<V: LiveVenue>(
+pub(super) fn graceful_shutdown<V: LiveVenue>(
     runtime: &mut LiveRuntime<V>,
     stats: &mut ShadowLiveStats,
     reason: &str,
@@ -494,14 +515,32 @@ fn graceful_shutdown<V: LiveVenue>(
     runtime.runner.venue.begin_shutdown();
     // A panic in the cancels, such as from state a panic in the loop left
     // half-updated, must still reach the sweep.
-    let result = panic::catch_unwind(AssertUnwindSafe(|| {
-        cancel_open_orders_for_shutdown(runtime, stats, reason)
-    }))
-    .unwrap_or_else(|payload| {
-        Err(CliError::Live(format!(
-            "shutdown cancels panicked: {}",
-            panic_message(payload.as_ref())
-        )))
+    let (result, unresolved) = match panic::catch_unwind(AssertUnwindSafe(|| {
+        let result = cancel_open_orders_for_shutdown(runtime, stats, reason);
+        let open_instruments = runtime.open_order_instruments();
+        (result, open_instruments)
+    })) {
+        Ok((result, open_instruments)) => (result, (reason != "panic").then_some(open_instruments)),
+        Err(payload) => (
+            Err(CliError::Live(format!(
+                "shutdown cancels panicked: {}",
+                panic_message(payload.as_ref())
+            ))),
+            None,
+        ),
+    };
+    // Include terminal events delivered by the sweep in the final counters.
+    let sweep = finish_shutdown(runtime, stats, unresolved.as_ref());
+    let result = result.and_then(|failure| {
+        let summary = format!(
+            "live graceful shutdown reason={reason} open_orders={} {}",
+            runtime.open_order_count(),
+            stats.status_line(runtime.post_trade_metrics())
+        );
+        match failure {
+            None => Ok(summary),
+            Some(error) => Err(CliError::Live(format!("{error}; {summary}"))),
+        }
     });
     // A venue that failed during the cancels fails the shutdown, though the
     // others' cancels went out.
@@ -510,9 +549,6 @@ fn graceful_shutdown<V: LiveVenue>(
         (Err(error), Some(undone)) => Err(CliError::Live(format!("{error} {undone}"))),
         (result, None) => result,
     };
-    // Runs even when the cancels failed: it is the backstop for what they
-    // left resting.
-    let sweep = runtime.runner.venue.sweep_after_shutdown();
     if let Err(error) = &sweep {
         runtime
             .strategy_log
@@ -555,7 +591,7 @@ fn cancel_open_orders_for_shutdown<V: LiveVenue>(
     runtime: &mut LiveRuntime<V>,
     stats: &mut ShadowLiveStats,
     reason: &str,
-) -> Result<String, CliError> {
+) -> Result<Option<String>, CliError> {
     let grace = runtime.shutdown_grace();
     eprintln!(
         "live graceful shutdown requested ({reason}); canceling open orders for up to {}s",
@@ -591,14 +627,7 @@ fn cancel_open_orders_for_shutdown<V: LiveVenue>(
 
         let open_orders = runtime.open_order_count();
         if open_orders == 0 || venue_down || instant_now() >= deadline {
-            let summary = format!(
-                "live graceful shutdown reason={reason} open_orders={open_orders} {}",
-                stats.status_line(runtime.post_trade_metrics())
-            );
-            return match first_error {
-                None => Ok(summary),
-                Some(error) => Err(CliError::Live(format!("{error}; {summary}"))),
-            };
+            return Ok(first_error);
         }
 
         monte_core::clock::sleep(SHUTDOWN_POLL_INTERVAL);
@@ -614,10 +643,44 @@ fn shutdown_cancel_round<V: LiveVenue>(
     if let Ok(cycle) = &cancel_result {
         stats.record_market_cycles(std::slice::from_ref(cycle));
     }
-    let drain_result = drain_venue(runtime, stats);
+    let drain_result = account_shutdown_events(runtime, stats);
+    runtime
+        .runner
+        .venue
+        .check_health()
+        .map_err(|error| CliError::Live(error.to_string()))?;
     cancel_result?;
     drain_result?;
     Ok(())
+}
+
+fn account_shutdown_events<V: LiveVenue>(
+    runtime: &mut LiveRuntime<V>,
+    stats: &mut ShadowLiveStats,
+) -> Result<(), CliError> {
+    let cycles = runtime
+        .runner
+        .drain_for_shutdown()
+        .map_err(|error| CliError::Live(format!("{error:?}")))?;
+    runtime.record_order_event_cycles(&cycles);
+    stats.record_order_event_cycles(&cycles);
+    runtime.runner.venue.sync_positions(&runtime.runner.engine);
+    Ok(())
+}
+
+fn finish_shutdown<V: LiveVenue>(
+    runtime: &mut LiveRuntime<V>,
+    stats: &mut ShadowLiveStats,
+    unresolved: Option<&BTreeSet<InstrumentId>>,
+) -> Result<Option<String>, CliError> {
+    let sweep = runtime.runner.venue.sweep_after_shutdown(unresolved);
+    // Workers may have enqueued fills between the last poll and termination.
+    let accounting = account_shutdown_events(runtime, stats);
+    match (sweep, accounting) {
+        (Err(sweep), Err(accounting)) => Err(CliError::Live(format!("{sweep}, {accounting}"))),
+        (sweep, Ok(())) => sweep,
+        (_, Err(error)) => Err(error),
+    }
 }
 
 fn maybe_handle_cancel_reject_policy<V: LiveVenue>(
@@ -628,7 +691,7 @@ fn maybe_handle_cancel_reject_policy<V: LiveVenue>(
         runtime
             .strategy_log
             .error(now_timestamp_ns(), format!("stopping: {reason}"));
-        let sweep = runtime.runner.venue.sweep_after_shutdown();
+        let sweep = finish_shutdown(runtime, stats, None);
         if let Err(error) = &sweep {
             runtime
                 .strategy_log
@@ -769,9 +832,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
         })
     }
 
-    /// Report the feeds still waiting for their first snapshot, and the point
-    /// at which the last one arrives. The strategy quotes nothing until then,
-    /// so an operator watching a silent bot can see what is holding it.
+    /// Report when the strategy first meets its feed requirements.
     fn report_feed_validity(&mut self) {
         if self.feeds_valid {
             return;
@@ -779,12 +840,12 @@ impl<V: LiveVenue> LiveRuntime<V> {
         if self.runner.engine.feeds_valid() {
             self.feeds_valid = true;
             self.status_dirty = true;
-            println!("live feeds seeded: every feed has applied a snapshot");
+            println!("live feed requirements met");
         }
     }
 
     /// Appended to the periodic status line while the strategy is held back,
-    /// and empty once every feed is seeded.
+    /// and empty while all feed requirements are met.
     fn waiting_for_feeds_suffix(&self) -> String {
         let waiting = self
             .runner
@@ -922,20 +983,36 @@ impl<V: LiveVenue> LiveRuntime<V> {
         // The packet's `now_ns`, cycles, feed checks and logs all read this
         // one time, not the recorder's clock the packet carries.
         let now = self.runner.engine.market_data.set_live_now_ns(received_ns);
+        let crossed_before = self.runner.engine.crossed_feeds().clone();
         // Marked before the packet is applied, so data the strategy cannot
         // trust never prices an order, and recovering releases the hold in the
-        // same cycle.
-        // A snapshot the filter below drops as not from its recorder, or a
-        // repeated/older off-chain timestamp (such as a synthetic minute book
-        // image), says nothing new about feed freshness, so it is left out.
-        let age_change = match !self.feed_silence.last_envelope_was_new(packet.instrument())
-            || is_unexpected_snapshot(&packet, &self.runner.engine.market_data)
-        {
-            true => None,
-            false => update_feed_age(&mut self.runner.engine.market_data, &packet, envelope, now),
+        // same cycle. Strictly older out-of-order off-chain packets are dropped
+        // before mutating the book, while repeated timestamps (minute images)
+        // and unexpected venue snapshots skip feed-age checks.
+        let (packet, age_change, unexpected_snapshots) = match self.feed_sequences.prepare_packet(
+            &mut self.runner.engine.market_data,
+            packet,
+            envelope,
+            now,
+            &mut self.feed_silence,
+        ) {
+            crate::live_feed_health::PreparePacketOutcome::DroppedOutOfOrder(report) => {
+                if let Some(drop) = report {
+                    let message = out_of_order_drop_message(&drop);
+                    println!("live {message}");
+                    self.strategy_log.warn(now, message);
+                }
+                return Ok(cycles);
+            }
+            crate::live_feed_health::PreparePacketOutcome::Processed {
+                packet,
+                age_change,
+                unexpected_snapshots,
+            } => (packet, age_change, unexpected_snapshots),
         };
-        let fresh_again = age_change.as_ref().is_some_and(|hold| !hold.holds);
-        if let Some(hold) = age_change
+        let age_hold = age_change.map(feed_age_change_to_hold);
+        let fresh_again = age_hold.as_ref().is_some_and(|hold| !hold.holds);
+        if let Some(hold) = age_hold
             && let Some(trigger) = report_feed_hold(
                 &hold,
                 "live",
@@ -950,15 +1027,9 @@ impl<V: LiveVenue> LiveRuntime<V> {
                     .map_err(|error| CliError::Live(format!("{error:?}")))?,
             );
         }
-        let crossed_before = self.runner.engine.crossed_feeds().clone();
-        let packet = without_seeded_recorder_snapshots(
-            packet,
-            &self.runner.engine.market_data,
-            &mut self.feed_sequences,
-        );
-        if !self.feed_sequences.errors.is_empty() {
-            report_snapshot_errors(
-                &mut self.feed_sequences,
+        if !unexpected_snapshots.is_empty() {
+            report_snapshot_drops(
+                &unexpected_snapshots,
                 "live",
                 &mut self.strategy_log,
                 &mut self.status_dirty,
@@ -1039,7 +1110,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
     /// for, then the cycle a released feed hold is owed, then a PnL-mark
     /// resume or trading hours boundary.
     #[cfg(test)]
-    fn on_timed_event(&mut self, now: u64) -> Result<Vec<StrategyEngineCycle>, CliError> {
+    pub(super) fn on_timed_event(&mut self, now: u64) -> Result<Vec<StrategyEngineCycle>, CliError> {
         self.on_timed_event_with_silence_check(now, true)
     }
 
@@ -1134,6 +1205,17 @@ impl<V: LiveVenue> LiveRuntime<V> {
             .values()
             .filter(|order| order.is_open())
             .count()
+    }
+
+    fn open_order_instruments(&self) -> BTreeSet<InstrumentId> {
+        self.runner
+            .engine
+            .order_manager
+            .orders()
+            .values()
+            .filter(|order| order.is_open())
+            .map(|order| order.instrument.clone())
+            .collect()
     }
 
     fn post_trade_metrics(&self) -> monte_post_trade::AsyncPostTradeMetrics {
@@ -1318,6 +1400,10 @@ impl<V: LiveVenue> EventLoopHandler for LiveRuntimeLoopHandler<'_, V> {
                 )
                 .map_err(|error| CliError::Live(format!("{error:?}")))?,
         );
+        #[cfg(test)]
+        self.runner
+            .venue
+            .after_market_data_packet(&self.runner.engine);
         Ok(())
     }
 }

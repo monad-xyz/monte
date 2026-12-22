@@ -9,7 +9,7 @@ import re
 import shlex
 from typing import Any
 
-from . import recorded_instruments
+from . import funding, recorded_instruments
 from .recorded_instruments import (
     DEFAULT_RECORDED_INSTRUMENTS_DIR,
     RECORDED_INSTRUMENTS_ENV,
@@ -134,6 +134,7 @@ class DeploymentConfig:
     python_bin: str = "python3"
     rclone_bin: str = "rclone"
     recorders: tuple[RecorderService, ...] = ()
+    funding_sync: bool = False
     market_stats_job: MarketStatsJob = MarketStatsJob()
     viewer_service: ViewerService = ViewerService()
     segment_compaction: SegmentCompaction = SegmentCompaction()
@@ -173,9 +174,14 @@ class DeploymentConfig:
             if key in data:
                 raise ValueError(f"{key} is derived from colo; remove it")
         colo = require_colo(data.get("colo"))
+        enabled = data.get("funding_sync", False)
+        if not isinstance(enabled, bool) or (enabled and colo != "univ"):
+            raise ValueError("funding_sync must be a boolean enabled only on a univ host")
+
         return cls(
             repo_path=repo_path,
             colo=colo,
+            funding_sync=enabled,
             user=str(data.get("user", DEFAULT_USER)),
             group=str(data.get("group", DEFAULT_GROUP)),
             env_file=str(data.get("env_file", DEFAULT_ENV_FILE)),
@@ -235,6 +241,7 @@ def generate_deployment(config: DeploymentConfig, output_dir: str | Path) -> lis
         )
         written.append(instruments_path)
 
+    written.extend(funding.generate(config, output_dir))
     written.extend(generate_spool_ingest(config, output_dir))
 
     upload_script = bin_dir / "monte-catalog-upload.sh"
@@ -346,11 +353,24 @@ def validate_deployment(
             errors.append("viewer_service.book_depth must be positive")
 
     seen_units: set[str] = set()
+    single_writers: dict[str, str] = {}
     seen_categories: dict[tuple[str, str], str] = {}
     for service in config.recorders:
         if service.unit_name in seen_units:
             errors.append(f"duplicate recorder unit {service.unit_name}")
         seen_units.add(service.unit_name)
+
+        venue = {
+            "pendle_lob_recorder": "PENDLELOB",
+            "kraken_futures_recorder": "KRAKEN",
+        }.get(service.binary)
+        if venue is not None:
+            if venue in single_writers:
+                errors.append(
+                    f"{single_writers[venue]} and {service.name} both record {venue}. "
+                    "Combine their instruments in one unit."
+                )
+            single_writers[venue] = service.name
 
         category_recorder = CATEGORY_RECORDERS.get(service.binary)
         if category_recorder is not None:
@@ -516,6 +536,7 @@ def catalog_upload_script(config: DeploymentConfig) -> str:
             f"MARKET_DATA_ROOT={shlex.quote(config.market_data_root)}",
             f"CATALOG_ROOT={shlex.quote(config.catalog_root)}",
             remote_note,
+            *funding.publish_lines(config),
             "",
             f'if [ -n "${{{DEFAULT_MARKET_DATA_SEGMENTS_DATABASE_URL_ENV}:-}}" ]; then',
             f"  {shlex.quote(config.python_bin)} scripts/market_data/sync.py upload-db \\",
@@ -664,13 +685,14 @@ def catalog_upload_timer(config: DeploymentConfig) -> str:
 
 
 def env_example(config: DeploymentConfig) -> str:
+    # Every unit reads this one file, and systemd lets EnvironmentFile= override
+    # Environment=, so a recorder's own settings stay in its unit.
     lines = [
         f"MARKET_DATA_ROOT={config.market_data_root}",
         f"AVRO_CODEC={config.avro_codec}",
         "MARKET_DATA_NATS_URL=nats://127.0.0.1:4222",
         f"MONTE_CATALOG_ROOT={config.catalog_root}",
         f"MONTE_RCLONE_REMOTE={config.rclone_remote or 'hetzner:your-bucket-name'}",
-        f"MARKET_DATA_SEGMENT_SPOOL={config.segment_spool_root}",
         f"MARKET_DATA_DIAGNOSTIC_SPOOL={config.diagnostic_spool_root}",
         "# Postgres/Neon URL used to publish market-data segment metadata.",
         f"# {DEFAULT_MARKET_DATA_SEGMENTS_DATABASE_URL_ENV}=postgresql://user:password@host/db?sslmode=require",
@@ -685,17 +707,10 @@ def env_example(config: DeploymentConfig) -> str:
         "# Pyth Pro access token. Required only for Pyth recorders.",
         "# PYTH_PRO_API_KEY=replace-me",
     ]
+    if not config.segment_compaction.enabled:
+        lines.append(f"MARKET_DATA_SEGMENT_SPOOL={config.segment_spool_root}")
     if config.rclone_config_path:
         lines.append(f"RCLONE_CONFIG={config.rclone_config_path}")
-    for service in config.recorders:
-        for key, value in sorted((service.extra_env or {}).items()):
-            # The category a recorder records differs per unit, and this file
-            # is shared by all of them: systemd lets EnvironmentFile= override
-            # Environment=, so a second unit's line here would decide the
-            # category for both. The unit carries it instead.
-            if key in CATEGORY_RECORDER_ENV:
-                continue
-            lines.append(f"{key}={value}")
     return "\n".join(lines) + "\n"
 
 
@@ -784,7 +799,6 @@ def main(argv: list[str] | None = None) -> int:
 
 _RENAMED_RECORDER_BINARIES = {
     "kuru_historical_market_data_writer": "kuru_recorder",
-    "perpl_backfill": "perpl_recorder",
 }
 
 
@@ -833,18 +847,16 @@ def _resolve_databento_schema(dataset: str, raw_schema: object) -> str:
 # one category left the other keeping the process alive, so systemd never
 # restarted it and the first category went unrecorded for days.
 CATEGORY_RECORDERS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "based_recorder": ("BASED_CATEGORY", SPOT_OR_PERP),
     "binance_recorder": ("BINANCE_CATEGORY", SPOT_OR_PERP),
     "bitget_recorder": ("BITGET_CATEGORY", SPOT_OR_PERP),
     "bybit_recorder": ("BYBIT_CATEGORY", SPOT_OR_PERP),
     "gate_recorder": ("GATE_CATEGORY", SPOT_OR_PERP),
+    "kalshi_recorder": ("KALSHI_CATEGORY", ("event", "perp")),
     "kucoin_recorder": ("KUCOIN_CATEGORY", SPOT_OR_PERP),
     "okx_recorder": ("OKX_CATEGORY", SPOT_OR_PERP),
     "databento_recorder": ("DATABENTO_DATASET", DATABENTO_DATASETS),
 }
-
-CATEGORY_RECORDER_ENV = frozenset(env for env, _ in CATEGORY_RECORDERS.values()) | frozenset(
-    {"DATABENTO_SCHEMA"}
-)
 
 
 def _recorder_service_from_dict(data: JsonObject) -> RecorderService:

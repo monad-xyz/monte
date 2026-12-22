@@ -33,6 +33,7 @@ Running a strategy (onboarding, config, env vars):
 - [Failures](#failures)
 - [Lost Replies](#lost-replies)
 - [Shutdown Sweep](#shutdown-sweep)
+- [Optional Maker Fees](#optional-maker-fees)
 - [Configuration](#configuration)
 - [Code Map](#code-map)
 
@@ -65,7 +66,9 @@ Running a strategy (onboarding, config, env vars):
 - Two intent kinds are used:
   - `wallet.execute_replace_by_slot_packed`: resting orders and cancels, one
     32-byte op per slot ([Order Slots](#order-slots)).
-  - `wallet.execute_batch`: IOC orders, as a native order with `tif = IOC`.
+  - `wallet.execute_batch`: IOC (Immediate-or-Cancel) orders, as a native order
+    with `tif = IOC` (time-in-force: match immediately and cancel any unfilled
+    remainder).
 - `"order_entry": "direct"` in the venue config sends the same calls as the
   signer's own transactions instead. Nothing below about nonces, keys, or Relay applies
   to it; slots and receipts work the same.
@@ -110,7 +113,8 @@ Running a strategy (onboarding, config, env vars):
   30 s without one, the chain has settled whether its intent ran) before it
   takes another call.
 - With one key, that bounds the update rate at one call per Relay round trip
-  plus inclusion. One call can still carry a whole ladder: up to 62 slot ops.
+  plus inclusion. One call can still carry a whole ladder (multi-level stack of
+  resting orders): up to 62 slot ops.
 
 ## Several Trading Keys
 
@@ -148,9 +152,11 @@ Each key has its own nonce sequence, so N keys allow N calls in flight.
   post-only), price, size.
   - Price and size set: place an order in the slot. If the slot holds an
     order, that order is cancelled first, in the same op (**in-place
-    replace**). The new order loses the old one's queue priority.
+    replace**). The new order loses the old one's queue priority (its FIFO
+    matching position among resting orders at that price).
   - Price and size zero: cancel what the slot holds. An empty slot is a no-op.
-  - A post-only order that would cross is skipped, not reverted. In an
+  - A post-only order (a maker-only limit order that must rest rather than
+    match immediately) that would cross is skipped, not reverted. In an
     in-place replace, the old order is still cancelled.
 - **The client picks slots**, not the contract. The venue keeps one slot map
   per market for all its keys: the order each slot holds, and how many
@@ -330,6 +336,34 @@ Each key has its own nonce sequence, so N keys allow N calls in flight.
 - A process killed without a graceful shutdown skips the sweep; the next
   startup's cancels are the backstop, as before.
 - Direct order entry has no sweep.
+
+## Optional Maker Fees
+
+For an account with a Relay maker grant, use a nonblocking callback to read
+the strategy's current fees. This keeps Kuru-specific fees out of Monte's
+generic execution interface.
+
+```rust
+use monte_venues::kuru::KuruRelayFees;
+use std::num::NonZeroU128;
+
+let client = client.with_relay_fee_provider(|_cancels, _submits| KuruRelayFees {
+    prio_fee_wei: NonZeroU128::new(45_000_000_000),
+    fastlane_bid_wei: NonZeroU128::new(50_000_000_000_000_000),
+});
+```
+
+For dynamic fees, the callback can read from a shared struct. Update it on
+the strategy thread so another thread can't change fees between decision
+and submission. Monte reads fees synchronously before queuing each cancel-only
+or all-post-only packed call. Retries reuse those fees.
+
+IOC, taking-capable calls, onboarding and the shutdown sweep skip the callback.
+The optional fields are positive decimal strings at the top level of the
+WebSocket request, not part of the signed payload. Relay checks both supplied
+values against its limits, then uses `prioFeeWei` on ordinary routes or
+`fastlaneBidWei` on FastLane routes. Omit either with `None` to keep its
+default. Without a callback, the request is unchanged.
 
 ## Configuration
 

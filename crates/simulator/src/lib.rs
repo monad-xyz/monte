@@ -6,6 +6,7 @@
 //!
 //! The queue and fill rules are in `docs/concepts/simulator-fill-model/README.md`.
 
+pub mod candles;
 mod config;
 mod multi;
 mod orders;
@@ -16,8 +17,9 @@ mod util;
 mod venue_time;
 
 pub use config::{
-    DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT, LighterAccountType, OrderBookExchangeSimulatorConfig,
-    OrderBookExchangeSimulatorConfigError, SimulatorClock, SimulatorTimeline,
+    DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT, KrakenFuturesRules, LighterAccountType,
+    OrderBookExchangeSimulatorConfig, OrderBookExchangeSimulatorConfigError, SimulatorClock,
+    SimulatorTimeline, SubmitLatency,
 };
 pub use multi::{GasLimits, MultiInstrumentOrderBookExchangeSimulator, SimulatedGas};
 pub use orders::{
@@ -26,7 +28,7 @@ pub use orders::{
 pub use records::{SimulatedFillLogRecord, SimulatedOrderLogRecord};
 pub use reject_reason::RejectReason;
 pub use simulator::OrderBookExchangeSimulator;
-pub use venue_time::{supports_venue_time, venue_time_packets};
+pub use venue_time::{VenueTimeClock, supports_venue_time, venue_time_packets};
 
 #[cfg(test)]
 mod tests;

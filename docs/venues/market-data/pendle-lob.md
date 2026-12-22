@@ -1,0 +1,236 @@
+# Pendle Limit Order Book (PENDLELOB) Market Data
+
+Live-only off-chain limit order book for Pendle V2 markets over Pendle's public Socket.IO stream (`wss://api-v2.pendle.finance/socket.io/`), normalizing pure limit-order depth (`includeAmm = false`) into paired Principal Token (`PT`) and Yield Token (`YT`) books quoted in the Standardized Yield (`SY`) token's `accountingAsset`.
+
+| | |
+| --- | --- |
+| **Products & IDs** | Multi-chain Pendle PT and YT limit order books (`PENDLELOB.<chain ID>.<PT\|YT>_<ASSET>_<DDMMMYYYY>_<ADDR6>`, e.g. `PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C`, `PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C`) |
+| **Chains** | Ethereum (`1`), Monad (`143`), HyperEVM (`999`), Base (`8453`), Arbitrum One (`42161`) |
+| **Book** | Full limit-order L2 snapshots (`BookSnapshot`) pushed every few seconds per subscribed room at configurable implied-APY `precision_decimal` (`-3` to `3`, default `3` = `0.001%` = `0.1 bp` APY), pure limit orders only (`includeAmm = false`); uncapped (`caps_book_depth = false`) |
+| **Trades vs. book** | **Optional on-chain `OrderFilledV2` fills** (Socket.IO streams book snapshots only; when a chain RPC is configured or `PENDLE_LOB_ENABLE_FILLS=true`, the recorder watches `PendleLimitRouter.OrderFilledV2` and `YT.NewInterestIndex` logs and emits paired `PT` and `YT` trade prints; `trades_lead_the_book = false`) |
+| **Per-event updates** | **Trades only** (book updates arrive as periodic full snapshots on each room; on-chain `OrderFilledV2` fills emit individual trade prints when enabled) |
+| **Same-event correlation** | **Archived fills carry `tradeId`** (`<tx_hash>:<log_index>`). Book frames carry no sequence number or order ID; paired `PT` and `YT` updates share the same `receivedTimestampNs` |
+| **Venue time ⇒ distinct event** | **No** (Socket.IO frames have no server timestamp and multiple fills can share a block timestamp) |
+| **Clock** | Replay and live envelopes run on `receivedTimestampNs` (recorder observe time, monotonic per instrument across snapshots and fills); `supports_venue_time`: **no** |
+| **Seeding & backfill** | Seeds on the first non-empty book snapshot (`feed_waits_for_a_snapshot = true`); **live-only** (no backfill) |
+| **Simulation & trading** | **Simulatable** (`QueueModel::PendleLob`, APY-keyed level images on receive time; `default_fee_bps` returns `None`, so explicit `fees_bps` is required) · No order entry |
+| **Units** | Natural `PT` or `YT` units (`10^pt_decimals`), quoted in `accountingAsset`. Prices lie in `(0, 1)`. Listed in `BASE_UNIT_VENUES`; no `instrument-metadata.json` entry is needed. |
+| **Config hot-reload** | No (restart `monte-recorder-<name>` after editing `instruments`) |
+
+::: warning Watch out
+- **Pure limit orders only (`includeAmm = false`):** `PENDLELOB` carries only off-chain Pendle limit orders and excludes on-chain AMM liquidity. Combine `PENDLELOB.*` with [`PENDLE.*`](pendle.md) when you need both the limit order book and the on-chain AMM curve side by side without double-counting depth.
+- **Run one service for all markets.** Each `order-book` event omits the market and chain, so the recorder opens one socket per market. PT and YT share that socket. A connection failure restarts all markets together. A venue-wide archive lock prevents a second writer.
+- **Separate book and fill streams:** Pendle's Socket.IO stream pushes book images only with no server timestamp. When a chain RPC is available (or `PENDLE_LOB_ENABLE_FILLS=true`), the recorder also polls on-chain `PendleLimitRouter` (`OrderFilledV2`) fills and `YT.NewInterestIndex` updates, attributing each fill to both paired `PT` and `YT` instruments. All rows run on local monotonic `receivedTimestampNs`.
+- **Book validity.** Pendle can publish a locked book (`best_bid == best_ask`). The recorder preserves both sides and their quantities, and the Feed stays valid. This also applies when rounding locks only the YT book. A crossed PT book (`best_bid > best_ask`) triggers a warning and an empty snapshot for each configured side, which unseeds the Feed until the next non-empty valid image.
+- **`caps_book_depth` is `false`:** `YT` tokens trade near zero (e.g. `~0.0056 USDe` on Monad `sUSDe`), where bps-based depth capping would drop most resting `YT` levels.
+- **Book snapshots are not order-flow impulses:** every frame is a full `BookSnapshot`. `PassiveOFIImpulse` treats a book snapshot as a resync and does not score it as passive flow, so on `PENDLELOB` that signal stays at 0 when the resting book changes. Book-state signals (`Midpoint`, `Microprice`, `PriceForNotional`, `ImpliedApy`, `TimeToExpiry`) update on each image.
+- **Live-only:** a stopped recorder leaves a permanent gap that cannot be backfilled from Pendle's API.
+:::
+
+Related venue page for on-chain AMM liquidity on the same markets: [Pendle V2 AMM (PENDLE)](pendle.md).
+
+## How the Feed Works
+
+### Instruments
+
+The recorder resolves each market at startup from Pendle's public REST API (`GET https://api-v2.pendle.finance/core/v1/{chain_id}/markets/{market_address}`) with no EVM RPC endpoint required. By default it records both the Principal Token (`PT`) and the Yield Token (`YT`). Set `kind` to `"pt"` or `"yt"` to record just one.
+
+For example, this recorder entry selects the `sUSDe` market on Monad maturing on 28 January 2027:
+
+```json
+{"chain_id": 143, "market_address": "0x9bf15c1824a4158d6f9c4ba8a19819e700f5e88b"}
+```
+
+| Instrument | Resolved instrument ID |
+| --- | --- |
+| Principal Token | `PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C` |
+| Yield Token | `PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C` |
+
+Here `SUSDE` identifies the yield-bearing asset (`sUSDe`). **Both books quote prices in `USDe`**, the SY's `accountingAsset`. The instrument ID omits the quote asset and shares the exact symbol format of [`PENDLE`](pendle.md#instruments), differing only in the `PENDLELOB.` venue prefix.
+
+Each instrument ID follows the form `PENDLELOB.<chain_id>.<PT|YT>_<ASSET>_<DDMMMYYYY>_<ADDR6>`:
+
+- `<ASSET>` is the sanitized `SY.symbol()` with leading `SY-` and trailing `-scaled18` stripped, the same rule as [`PENDLE`](pendle.md#instruments).
+- `<DDMMMYYYY>` is `expiry` formatted in UTC.
+- `<ADDR6>` is the first six hex digits after `0x` in `market_address`, uppercased. This reduces the chance of an ID collision when multiple pools share the same asset and expiry. Two addresses can still share the same prefix.
+
+Startup validation checks:
+
+- **Chain allowlist:** `chain_id` must be one of `1` (Ethereum), `143` (Monad), `999` (HyperEVM), `8453` (Base), or `42161` (Arbitrum One). One unit can record markets on multiple chains.
+- **Limit-order whitelist:** `isWhitelistedLimitOrder` must be `true` in the REST market response.
+- **Decimals check:** `pt.decimals`, `yt.decimals`, and `accountingAsset.decimals` must agree (and be at most `38`), matching Pendle's wire convention where `pySize` and `notionalSize` both use raw scale `10^pt_decimals`.
+- **Precision check:** `precision_decimal` must be an integer in `-3..=3` (default `3`, corresponding to `0.001%` = `0.1 bp` implied-APY bucket resolution). The instrument ID does not include it, so a second precision on the same market is refused.
+- **Market definitions:** embedded in every segment header under `market_definition` (`schema_version`, `instrument`, `chain_id`, `token_kind`, `market_address`, `sy_address`, `pt_address`, `yt_address`, `accounting_asset_address`, `pt_symbol`, `sy_symbol`, `accounting_asset_symbol`, `pt_decimals`, `sy_decimals`, `accounting_asset_decimals`, `expiry`, `precision_decimal`). See [Market Definitions](../../architecture/market-definitions.md).
+
+### Book
+
+Each unique `(chain_id, market_address, precision_decimal)` room connects to `wss://api-v2.pendle.finance/socket.io/?EIO=4&transport=websocket`, joins namespace `/pendle-v2`, and sends `["subscribe","market:<chain_id>-<market_address>:order-book:precision-<precision_decimal>"]`.
+
+Each `order-book` snapshot must include at least one of the following arrays. An explicit empty array counts as a snapshot. An event missing both fields is malformed and ends the recorder.
+
+- `shortYieldEntries`: makers offering to buy `PT` (equivalently sell `YT`).
+- `longYieldEntries`: makers offering to sell `PT` (equivalently buy `YT`).
+
+Each entry reports `pySize` (in `10^pt_decimals` `PT`/`YT` units) and `notionalSize` (in `10^pt_decimals` `accountingAsset` units). Normalization computes:
+
+```text
+pt_price = notionalSize / pySize      (strictly in (0, 1))
+yt_price = 1.0 - pt_price             (strictly in (0, 1))
+size     = pySize / 10^pt_decimals
+```
+
+- **Side mapping:**
+  - On `PT`: `shortYieldEntries` form **Bids** (sorted strictly descending by price) and `longYieldEntries` form **Asks** (sorted strictly ascending by price).
+  - On `YT`: `longYieldEntries` form **Bids** (sorted strictly descending by price) and `shortYieldEntries` form **Asks** (sorted strictly ascending by price).
+- **Exact PT/YT duality:** `P_YT_bid = 1 - P_PT_ask` and `P_YT_ask = 1 - P_PT_bid` with identical level sizes at every price level. One Socket.IO frame publishes two envelopes at the same `receivedTimestampNs`, one for `PT` and one for `YT`.
+- **Duplicate prices & edge entries:** the recorder rounds the integer ratio once so equal prices stay equal at different sizes. Distinct wire entries that normalize to the same `f64` price have their quantities summed into a single level. Entries with zero size, or with `notionalSize >= pySize` (price at or above 1), are skipped. A ratio that is strictly below 1 in integers but rounds up to 1 in `f64` is kept at the last price below 1, so the paired price stays positive and the two prices still sum to 1. If a tiny PT price produces a YT price that rounds to 1, both books omit the level. The recorder checks for a crossed PT book before calculating YT prices so rounding cannot hide a cross on YT.
+- **Live stream subjects:** publishes normalized envelopes on `md.pendlelob.<symbol>.default` (with `.` replaced by `_`, e.g. `md.pendlelob.143_pt_susde_28jan2027_9bf15c.default`).
+
+### Trades and book alignment
+
+Pendle's Socket.IO server publishes book snapshots only. Limit-order fills settle on chain through Pendle's deterministic `PendleLimitRouter` proxy (`0x000000000000c9b3e2c3ec88b1b4c0cd853f4321` on all five supported chains), emitting `OrderFilledV2`.
+
+- **Enabling fill ingestion:** by default (`PENDLE_LOB_ENABLE_FILLS` unset), the recorder watches `OrderFilledV2` on any recorded chain whose HTTP RPC environment variable is set (`ETHEREUM_RPC_URL`, `RPC_URL` on Monad, `HYPEREVM_RPC_URL`, `BASE_RPC_URL`, or `ARBITRUM_RPC_URL`). Set `PENDLE_LOB_ENABLE_FILLS=true` to require fill watching across every recorded chain (falling back to each chain's default public RPC when its env var is unset), or `PENDLE_LOB_ENABLE_FILLS=false` to disable fill watching completely.
+- **Startup checks and liveness:** each active chain fill watcher verifies `eth_chainId` against the configured `chain_id`, checks that `PendleLimitRouter` has deployed bytecode (`eth_getCode`), seeds the canonical head header (`eth_getBlockByNumber("latest", false)`), and seeds `YT.pyIndexCurrent()`. Startup checks fail closed immediately. WebSocket `eth_subscribe("newHeads")` setup (when `<CHAIN>_RPC_WEBSOCKET_URL` is set) is bounded by a timeout (capped at `PENDLE_LOB_SILENCE_SECONDS`) and falls back to HTTP polling rather than stalling fills.
+- **Canonical log reads:** The watcher verifies that each range starts at a child of the retained ancestor, checks header continuity and requests `eth_getLogs` by `blockHash` for each block, including `NewInterestIndex` lookups. Providers must support this filter and report unknown hashes as errors. A poll can issue up to eight concurrent requests. Missing headers, unknown blocks, and failed historical index reads retry without advancing the cursor. Historical index reads require RPC support for an EIP-1898 `eth_call` block selector with `blockHash` and `requireCanonical: true`. This ties the index to the same chain as the fill logs.
+- **Progress and reorgs:** The watcher attempts HTTP polling even when WebSocket notifications go quiet. A scan that advances the cursor resets the silence timer. A stale HTTP response cannot erase a higher pending head seen over either transport. If the cursor stops advancing while a head is pending, the watcher exits after `PENDLE_LOB_SILENCE_SECONDS`. It rescans same-height replacements and shallow reorgs using recent block hashes. Already published orphaned fills remain in the stream. Dispatched fills are stamped after RPC completion and lower-bounded by the last segment rotation cutoff so a delayed fill cannot reopen a finalized Avro segment. For each instrument, a separately flushed batch starts at least one nanosecond after the previous batch ends so replay preserves packet boundaries.
+- **Exact price and side normalization:** in Pendle's `LimitMathCore.sol`, `YT.NewInterestIndex` logs on fill blocks keep `pyIndex` exact (refreshing `YT.pyIndexCurrent()` if an earlier block without limit fills moved `_pyIndexStored`). For direct `SY` settlements (`order.token == sy_address`) on `YT_FOR_SY` (`3`) and `SY_FOR_YT` (`2`), `yt_price` is computed directly from exact `SY` proceeds (`netOutputToMaker` or `netInputFromMaker`) without dividing by `(r - 1)`, avoiding integer-truncation amplification on small `YT` fills. For `SY_FOR_PT` (`0`), `PT_FOR_SY` (`1`), and routed non-`SY` settlements (`order.token != sy_address`), `notionalVolume` is denominated in `SY` (PT-equivalent, even when a routed maker/taker settles in a 6-decimal ERC-20 such as USDC). Both paths compute exact single-rounding rational ratios to `f64`:
+
+```text
+py_raw   = netOutputToMaker   for SY_FOR_PT (0), SY_FOR_YT (2)
+         = netInputFromMaker  for PT_FOR_SY (1), YT_FOR_SY (3)
+direct SY YT_FOR_SY / SY_FOR_YT:
+  yt_price = (sy_raw * pyIndex / 1e18) / py_raw
+  pt_price = 1 - yt_price   (computed from exact rational complement)
+SY_FOR_PT / PT_FOR_SY / routed non-SY:
+  pt_price = (notionalVolume * pyIndex / 1e18) / py_raw
+  yt_price = 1 - pt_price   (computed from exact rational complement)
+size     = py_raw / 10^pt_decimals
+```
+
+  - `SY_FOR_PT` (`0`) and `YT_FOR_SY` (`3`) consume makers resting in `shortYieldEntries` (`PT` bids / `YT` asks), so the aggressor side is `Sell` on `PT` and `Buy` on `YT`.
+  - `PT_FOR_SY` (`1`) and `SY_FOR_YT` (`2`) consume makers resting in `longYieldEntries` (`PT` asks / `YT` bids), so the aggressor side is `Buy` on `PT` and `Sell` on `YT`.
+  - The archive keeps `tradeId = "<tx_hash>:<log_index>"`. For reorg deduplication, the watcher remembers the last 4,096 fills by transaction hash, event topics, data, and occurrence within the transaction. Moving a transaction within a block changes its log indices but preserves those identities.
+  - Both configured sides (`PT` and `YT`) receive the normalized trade print because a single `OrderFilledV2` removes liquidity from both complementary limit books.
+- **No local book cleaning:** `trades_lead_the_book` stays `false` because on-chain fills and off-chain Socket.IO snapshots arrive over independent paths and Socket.IO updates are full images. See [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#pendle-lob).
+
+### Clock and latency
+
+- **Replay clock:** `receivedTimestampNs` (recorder socket-read time).
+- **Venue time:** absent on Socket.IO frames. Snapshot rows write `timestampNs = receivedTimestampNs`. Each fill stores its block time in `timestampNs`. Live and replay updates expose that time as `venue_timestamp_ns` when it differs from receive time. Older fills without block time use receive time to estimate APY. See [Clock field per venue](../../reference/market-data-spec/README.md#clock-field-per-venue).
+
+::: details Socket.IO and REST comparison
+
+On 17 December 2026 we subscribed to the Monad USDat market expiring 14 January 2027 and polled `GET /core/v2/limit-orders/book/143` once a second for five minutes from the same host. Both feeds used precision 3 and excluded AMM orders. REST requested the maximum 200 entries. We compared ordered APY and size pairs on both sides using the same monotonic clock.
+
+| Measurement | Socket.IO | REST |
+|---|---|---|
+| Responses | 60 snapshots | 300 successful requests |
+| Time to first book | 5.18 s | 0.91 s |
+| Median / p95 | 4.22 / 8.90 s between snapshots | 60 / 393 ms request time |
+| First observation of the changed book | 144.660 s | 145.361 s |
+
+Both feeds showed the same two states. Socket.IO exposed the only observed change 701 ms earlier. One change cannot establish a general latency advantage. Request time measures a round trip, not book freshness. The recorder uses Socket.IO because it supplies both `pySize` and `notionalSize`. REST supplied `limitOrderSize` and bucketed implied APY without the notional needed to reproduce the price.
+:::
+
+::: details Replay and wire parser measurements
+
+We replayed both books for Monad USDat and sUSDe from 16:41:30 to 16:46:30 UTC on 17 December 2026, with 17 seconds of warmup. A one-second `ClockSampler` sampled midpoint, microprice excluding own orders, top-of-book imbalance, price for notional (25 bps), passive OFI, trade flow imbalance and cumulative trade volume. There were no trades. The release build processed 252 snapshots including warmup and wrote 299 rows.
+
+| Measurement | Result |
+| --- | ---: |
+| Callgrind instructions, release with debug info and profiling disabled | 17,322,557 |
+| Wall time with profiling enabled, median of 11 warm runs | 5.97 ms |
+| Avro read / packet normalization, cumulative | 1.969 / 0.132 ms |
+| Feed apply / mutate, cumulative | 0.107 / 0.059 ms |
+| Parse one WebSocket frame and normalize PT and YT, excluding I/O | 5.7–7.2 µs |
+
+Counters overlap. The largest costs included comparisons and Avro schema parsing. All three runs (plain, Callgrind and profiled) produced byte-identical CSVs. The separate optimized wire benchmark repeated 60 captured USDat frames 1,000 times per run over six runs.
+:::
+
+## Gaps and Validity
+
+- **Seeding:** `feed_waits_for_a_snapshot` is `true`; consumers seed on the first non-empty `BookSnapshot` (typically within a few seconds of connecting).
+- **Startup.** The recorder opens up to 16 WebSockets concurrently and services each as soon as it connects. Each connection has 15 s to complete the WebSocket upgrade and another 15 s to join the namespace and send the subscription. Control writes time out after at most 15 s.
+- **Heartbeats and snapshots** have separate deadlines per room. The recorder answers Engine.IO pings (`"2"` → `"3"`). After the Engine.IO open frame, the read deadline is the server's `pingInterval + pingTimeout`, raised to at least 15 s and capped at `PENDLE_LOB_SILENCE_SECONDS` (default 60). Each room must also deliver its first and subsequent book snapshots within `PENDLE_LOB_SILENCE_SECONDS`. An empty snapshot counts. Heartbeats cannot extend this deadline. A disconnect, error or missed deadline ends the recorder so systemd restarts it.
+- **Quiet or empty books:** a valid one-sided book keeps the Feed valid; an empty book unseeds the Feed until an order rests again.
+- **Feed validity** (unseeded, stale, crossed, gapped) follows [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+`PENDLELOB` is simulatable on receive time via `QueueModel::PendleLob` (`crates/simulator/src/simulator/pendle_lob.rs`).
+
+- **APY-native queue tracking:** Pendle makers rest orders at fixed implied APY rather than fixed `accountingAsset` prices. Every few minutes, Pendle's Socket.IO server refreshes its clock and shifts all `PT` prices upward (and `YT` prices downward) without canceling orders, while on-chain `OrderFilledV2` fills print at exact `block.timestamp`. `QueueModel::PendleLob` keys the simulator's `LevelBook` by canonical quantized implied APY (`0.001%` = `1e-5` bucket, matching `precision_decimal = 3`) while holding the inferred Socket.IO pricing clock steady across repeated cached images, so resting queues and consumed liquidity survive both cached repeats and clock refreshes.
+- **Accounting-asset prices externally:** the `Feed`, strategy orders, passive fill prices, aggressive crossing fills, and PnL marks remain in `accountingAsset` prices. Within each APY bucket, executable depth is preserved per exact `accountingAsset` price slice; post-only admission, aggressive execution, and passive crossing fills all use the same exact-price marketability check. Passive fills execute at the resting order's submitted price; crossing GTC and IOC orders walk exact-price slices at each slice's own `accountingAsset` price.
+- **Expiry:** as soon as simulated time reaches or passes the maturity timestamp encoded in the instrument ID (`T <= 0`), snapshots, trades, and pending submissions or replacements invalidate the book and clear simulated liquidity even without another snapshot arriving.
+- **Explicit `fees_bps` required:** `default_fee_bps` returns `None` because `PendleLimitRouter` charges `0 bps` to makers and a dynamic taker fee that scales with implied rate and time to maturity (and is amplified by `1 / (r - 1)` in `YT` price terms). Pass explicit `fees_bps` (for example `{"maker": 0, "taker": 5}` on `PT`) in your simulation config.
+- **Receive time only:** `supports_venue_time` is `false` because Socket.IO snapshots have no venue timestamp. Block time determines the APY of a fill. Receive time determines when the simulator processes it.
+
+See [Pendle LOB (APY-Keyed Levels)](../../concepts/simulator-fill-model/level-venues.md#pendle-lob-apy-keyed-levels) for details.
+
+## Recording and Development
+
+Shared recorder runtime settings, supervision, and spool rules: [Live Recording Setup](../../operations/recorder-setup/README.md).
+
+### Configuration
+
+- **Binary & code:** `pendle_lob_recorder` (`crates/market_data_recorder/src/bin/pendle_lob_recorder.rs`), market definitions in `crates/venues/src/pendle_lob.rs`, Socket.IO recorder and parser in `crates/market_data/src/pendle_lob/`, replay in `crates/market_data/src/replay/pendle_lob.rs`.
+- **`production-services.json` recorder entry:**
+
+  ```json
+  {
+    "name": "pendle-lob",
+    "binary": "pendle_lob_recorder",
+    "instruments": [
+      {
+        "chain_id": 143,
+        "market_address": "0x9bf15c1824a4158d6f9c4ba8a19819e700f5e88b",
+        "kind": "both",
+        "precision_decimal": 3,
+        "expected_pt_instrument": "PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C",
+        "expected_yt_instrument": "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C",
+        "comment": "Monad sUSDe 28Jan2027 PT+YT LOB"
+      }
+    ]
+  }
+  ```
+
+  To add another market, append its object to the same `instruments` array. Use one precision per market for both PT and YT.
+
+  `"kind"` defaults to `"both"` (`"pt"`, `"yt"`, or `"both"`); `"precision_decimal"` defaults to `3` (`-3..=3`); `"comment"` is optional and ignored by the recorder; `"expected_instrument"` (for single-side entries) and `"expected_pt_instrument"` / `"expected_yt_instrument"` assert resolved instrument IDs at startup. For manual runs, pass the same `{"instruments": [...]}` JSON via `MARKET_DATA_RECORDED_INSTRUMENTS`. Restart `monte-recorder-<name>` after editing `instruments`.
+
+- **Environment variables:**
+
+  | Variable | Default | Notes |
+  | --- | --- | --- |
+  | `PENDLE_LOB_REST_URL` | `https://api-v2.pendle.finance/core` | REST base URL for `/v1/{chain_id}/markets/{address}` startup resolution |
+  | `PENDLE_LOB_WS_URL` | `wss://api-v2.pendle.finance/socket.io/?EIO=4&transport=websocket` | Engine.IO v4 / Socket.IO v4 WebSocket URL |
+  | `PENDLE_LOB_SILENCE_SECONDS` | `60` | Maximum seconds without an order-book snapshot per subscribed room. Also caps read silence and transient fill RPC retries. The deadline is `pingInterval + pingTimeout` (at least 15 s) capped by this value. Set below 15 to use that tighter bound as-is. Must be at least 1 |
+  | `PENDLE_LOB_ENABLE_FILLS` | auto (unset) | `true` requires on-chain `OrderFilledV2` watching on every recorded chain (using default public RPCs if env vars are unset); `false` disables fills; unset enables fills on chains whose HTTP RPC env var (`ETHEREUM_RPC_URL`, `RPC_URL`, `HYPEREVM_RPC_URL`, `BASE_RPC_URL`, `ARBITRUM_RPC_URL`) is set |
+  | `PENDLE_LOB_FILLS_POLL_MS` | `1000` | HTTP `eth_getBlockByNumber` polling interval in milliseconds (minimum `50`) for active fill watchers; WebSocket `newHeads` is also subscribed (with bounded startup timeout and HTTP fallback) when `<CHAIN>_RPC_WEBSOCKET_URL` is set |
+  | `PENDLE_LOB_LIMIT_ROUTER` | `0x000000000000c9b3e2c3ec88b1b4c0cd853f4321` | Optional override for the `PendleLimitRouter` contract address |
+
+::: details Local smoke-test command
+```bash
+printf '{"instruments":[{"chain_id":143,"market_address":"0x9bf15c1824a4158d6f9c4ba8a19819e700f5e88b","kind":"both"}]}\n' > /tmp/pendle-lob-recorded.json
+MARKET_DATA_ROOT=/tmp/pendle-lob-md \
+MARKET_DATA_SEGMENT_SPOOL=none \
+MARKET_DATA_RECORDED_INSTRUMENTS=/tmp/pendle-lob-recorded.json \
+RUN_SECONDS=15 \
+cargo run -p monte-market-data-recorder --bin pendle_lob_recorder
+```
+:::
+
+### Output
+
+```text
+MARKET_DATA_ROOT/pendlelob/events/<chain_id>_<market_address>_{pt,yt}/YYYY/MM/DD/<segment_start_ns>_<segment_end_ns>.avro
+```
+
+- **Live stream:** source is `PENDLELOB`, subject is `md.pendlelob.<symbol>.default` (with `.` replaced by `_`, e.g. `md.pendlelob.143_pt_susde_28jan2027_9bf15c.default`).
+- **Schema:** [pendle_lob_event.avsc](../../../crates/market_data/schemas/pendle_lob_event.avsc).
+
+### Venue documentation
+
+- [Pendle Hosted SDK & Limit Order Book API](https://api-v2.pendle.finance/core/docs)
+- [Pendle Limit Order Documentation](https://docs.pendle.finance/pendle-v2-dev/LimitOrder/Overview)

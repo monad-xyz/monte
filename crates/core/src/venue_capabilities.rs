@@ -27,10 +27,9 @@ pub enum ModifyPipelining {
     None,
     /// The venue applies a modify to whichever order holds the named client
     /// order ID when it arrives, but may apply modifies sent together out of
-    /// order (Hyperliquid, measured on testnet). With a new client order ID per
-    /// order, a modify that overtakes the one it names finds no order and is
-    /// refused, rather than leaving an older price resting. The simulator
-    /// applies them in the order sent.
+    /// order (Hyperliquid, measured on testnet). The adapter keeps the
+    /// client order ID across modifies and reconciles the surviving order.
+    /// The simulator applies them in the order sent.
     Unordered,
 }
 
@@ -165,13 +164,6 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             requires_post_only: true,
             ..NO_ADAPTER
         },
-        // `Change` names the exchange's order ID, which only the ack provides.
-        // No cancel-all: `execOrders` takes a `Cancel` per order.
-        "PERPL" => VenueCapabilities {
-            client_order_ids: false,
-            requires_post_only: true,
-            ..NO_ADAPTER
-        },
         // The trader order ID is assigned before sending; no modify. A signed
         // `cancelAll` with `targetScope` `Instrument` cancels the instrument,
         // and each order it removes gets its own `Cancelled` report (measured
@@ -184,10 +176,8 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             ..NO_ADAPTER
         },
         // Orders are named by client order ID (cloid), assigned before
-        // sending, and cancelled by it. A modify names the old order by cloid
-        // and gives the new one its own, so it finds the order an earlier
-        // unanswered modify created; one that overtakes the modify it names is
-        // refused rather than misapplied. A post-only replacement that would
+        // sending, and cancelled by it. Modifies share the original cloid
+        // and get distinct oids. A post-only replacement that would
         // cross cancels the old order and rests nothing (measured on testnet).
         // No cancel-all: `cancel` and `cancelByCloid` name each order, and
         // `scheduleCancel` is a dead man's switch, not an immediate cancel.
@@ -216,6 +206,31 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             fills_report_fees: true,
             cancel_all: true,
         },
+        // EdgeX V2 accepts client IDs, but the REST worker serializes writes:
+        // cancels wait for the create ack. The SDK exposes contract cancel-all,
+        // no replace, and fillFee on trades.
+        "EDGEX" => VenueCapabilities {
+            client_order_ids: false,
+            modify: ModifySupport::Unsupported,
+            rejected_modify_keeps_parent: false,
+            modify_pipelining: ModifyPipelining::None,
+            requires_post_only: false,
+            fills_report_fees: true,
+            cancel_all: true,
+        },
+        // Orders are named by client order ID (`clientOrderId`, 16 bytes),
+        // assigned before sending; `cancelOrder` takes it as its target, so an
+        // order can be cancelled before its answer (ATLAS API docs, Trading).
+        // The adapter sends no modify: `replaceOrder` always rests a GTC
+        // order and loses queue priority, which a taker does not need.
+        // Resting orders need not be post-only. Each fill report on
+        // `stream.orders` carries its fee. No cancel-all: `cancelAllOrders`
+        // takes every order the account rests on the market, other writers'
+        // too, so shutdown cancels each order by client order ID.
+        "ATLAS" => VenueCapabilities {
+            modify: ModifySupport::Unsupported,
+            ..NO_ADAPTER
+        },
         // Orders are named by client order index, assigned before sending;
         // cancels take it (docs.lighter.xyz, Signing Transactions: "Cancel
         // and modify accept either your client_order_index or the
@@ -243,6 +258,9 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
         // trade on the `executions` channel reports its fee in quote currency
         // (every order sets `fee_preference` to `quote`). No cancel-all:
         // Kraken's `cancel_all` spans the entire account rather than one pair.
+        // Unified WS v2 derivatives add_order and cancel_order use cl_ord_id
+        // (UUIDv4). GTC limits can cross. Executions include signed USD fees.
+        // The adapter issues neither edits nor account-wide cancels.
         "KRAKEN" => VenueCapabilities {
             modify: ModifySupport::Unsupported,
             ..NO_ADAPTER
@@ -265,6 +283,24 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             requires_post_only: false,
             fills_report_fees: true,
             cancel_all: false,
+        },
+        // Established from Based API documentation (docs.based.trade/differences)
+        // and the Based API server implementation (apps/api, rust/crates/based-api):
+        // orders carry a client order ID (`newClientOrderId`) assigned before
+        // sending, and cancels (`DELETE /fapi/v1/order`) and modifies
+        // (`PUT /fapi/v1/order`) take `origClientOrderId`. `PUT /fapi/v1/order`
+        // runs Atlas's atomic one-step replace under the same `orderId` and
+        // `clientOrderId`; a refused modify (such as a post-only `GTX` order
+        // moved to a crossing price, `-5022`) leaves the parent resting.
+        // Because `clientOrderId` is reused across modifies, modifies are not
+        // pipelined. Resting orders need not be post-only. Every fill reports
+        // its commission and quote commission asset (`n`/`N` and `commission`).
+        // `DELETE /fapi/v1/allOpenOrders` scoped to one symbol cancels all
+        // resting orders on that symbol and emits a `CANCELED` report per order.
+        "BASED" => VenueCapabilities {
+            rejected_modify_keeps_parent: true,
+            cancel_all: true,
+            ..NO_ADAPTER
         },
         // Established from Binance Spot and USD-M Futures API documentation;
         // `rejected_modify_keeps_parent: false` was measured on USD-M testnet,
@@ -295,6 +331,13 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
         "BYBIT" => VenueCapabilities {
             modify: ModifySupport::Unsupported,
             cancel_all: true,
+            ..NO_ADAPTER
+        },
+        // Bitget UTA v3, checked on mainnet: a cancel by `clientOid` may precede
+        // the placement's ack; no modify (`modify-order`'s partial-fill `qty` is
+        // unverified); no cancel-all (`batch-cancel` frames of up to 20 instead).
+        "BITGET" => VenueCapabilities {
+            modify: ModifySupport::Unsupported,
             ..NO_ADAPTER
         },
         // Established from Coinbase Advanced Trade API docs
@@ -362,6 +405,87 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             modify: ModifySupport::Unsupported,
             ..NO_ADAPTER
         },
+        // Established from Polymarket CLOB V2 API docs and `Polymarket/rs-clob-client-v2`
+        // (2026-12): `POST /order` returns a CLOB-assigned `orderID` (order hash)
+        // and `DELETE /order` cancels by `orderID` (not a client-assigned ID);
+        // there is no native modify or cancel-replace endpoint; limit orders
+        // support GTC, GTD, FOK, and FAK (IOC) plus optional `postOnly: true`,
+        // so resting orders need not be post-only; user WS `trade` events and
+        // `GET /data/trades` report `fee_rate_bps` and `trader_side`; and
+        // `DELETE /cancel-market-orders` scoped by `market` + `asset_id` cancels
+        // all resting orders on one outcome token and returns the `canceled`
+        // order IDs alongside user WS `CANCELLATION` events.
+        "POLYMARKET" => VenueCapabilities {
+            client_order_ids: false,
+            modify: ModifySupport::Unsupported,
+            cancel_all: true,
+            ..NO_ADAPTER
+        },
+        // Ondo Perps REST orders use orderId for cancellation. The adapter
+        // supports post-only and IOC, individual cancels and ApiFill fees.
+        // PATCH amendments are not exposed as atomic replacements.
+        "ONDO" => VenueCapabilities {
+            client_order_ids: false,
+            modify: ModifySupport::Unsupported,
+            rejected_modify_keeps_parent: false,
+            modify_pipelining: ModifyPipelining::None,
+            requires_post_only: false,
+            fills_report_fees: true,
+            cancel_all: false,
+        },
+        // Established from QFEX API docs (`docs.qfex.com`, 2026-12):
+        // - Orders carry a unique `client_order_id` assigned before sending,
+        //   and `cancel_order` with `cancel_order_id_type: "client_order_id"`
+        //   cancels by it (enabling cancels before ACK).
+        // - `modify_order` takes the venue-assigned `order_id` (known after
+        //   ACK), replaces `order_id` on success, and rejects partially filled
+        //   orders (`CANNOT_MODIFY_PARTIAL_FILL`), so modifies are supported
+        //   without pipelining (`ModifyPipelining::None`). Rejected modifies
+        //   leave the resting order intact per QFEX error status docs (should
+        //   be verified live).
+        // - Both `LIMIT GTC` (500 ms speed bump) and `ALO GTC` (no speed bump)
+        //   are accepted, so resting orders need not be post-only.
+        // - `fill_response` and `get_user_trades` report per-fill `fee`.
+        // - `cancel_all_orders` has no symbol filter and spans the whole
+        //   account, so `cancel_all` stays false.
+        "QFEX" => VenueCapabilities {
+            client_order_ids: true,
+            modify: ModifySupport::Supported,
+            rejected_modify_keeps_parent: true,
+            modify_pipelining: ModifyPipelining::None,
+            requires_post_only: false,
+            fills_report_fees: true,
+            cancel_all: false,
+        },
+        // Established from Kalshi Trade API V2 and Perps/Margin API docs
+        // (`docs.kalshi.com`, 2026-12):
+        // - `POST /portfolio/events/orders` and `POST /margin/orders` accept a
+        //   `client_order_id` for idempotency/correlation, but cancels
+        //   (`DELETE .../orders/{order_id}`) and amends
+        //   (`POST .../orders/{order_id}/amend`) address the venue-assigned
+        //   `order_id` in the path, so `client_order_ids: false` (no pre-ack
+        //   cancels).
+        // - Native amend (`POST .../orders/{order_id}/amend`) updates price
+        //   and/or total fillable count in place; rejected amends leave the
+        //   resting order intact (`rejected_modify_keeps_parent: true`,
+        //   `ModifyPipelining::None`).
+        // - Both resting `good_till_canceled` (with or without `post_only`)
+        //   and `immediate_or_cancel` / `fill_or_kill` are supported, so
+        //   `requires_post_only: false`.
+        // - User WS `fill` and REST `GET /portfolio/fills` / `GET /margin/fills`
+        //   report per-fill `fee_cost` (`fills_report_fees: true`).
+        // - `DELETE /portfolio/events/orders` and `DELETE /margin/orders` have
+        //   no ticker filter and cancel all orders on the account/subaccount,
+        //   so `cancel_all: false`.
+        "KALSHI" => VenueCapabilities {
+            client_order_ids: false,
+            modify: ModifySupport::Supported,
+            rejected_modify_keeps_parent: true,
+            modify_pipelining: ModifyPipelining::None,
+            requires_post_only: false,
+            fills_report_fees: true,
+            cancel_all: false,
+        },
         _ => NO_ADAPTER,
     }
 }
@@ -424,16 +548,6 @@ mod tests {
                 false,
             ),
             (
-                "PERPL",
-                false,
-                ModifySupport::Supported,
-                true,
-                ModifyPipelining::None,
-                true,
-                true,
-                false,
-            ),
-            (
                 "HELLOTRADE",
                 true,
                 ModifySupport::Unsupported,
@@ -449,6 +563,16 @@ mod tests {
                 ModifySupport::Supported,
                 false,
                 ModifyPipelining::Unordered,
+                false,
+                true,
+                false,
+            ),
+            (
+                "ATLAS",
+                true,
+                ModifySupport::Unsupported,
+                true,
+                ModifyPipelining::None,
                 false,
                 true,
                 false,
@@ -494,6 +618,16 @@ mod tests {
                 true,
             ),
             (
+                "BITGET",
+                true,
+                ModifySupport::Unsupported,
+                true,
+                ModifyPipelining::None,
+                false,
+                true,
+                false,
+            ),
+            (
                 "COINBASE",
                 false,
                 ModifySupport::Unsupported,
@@ -502,6 +636,16 @@ mod tests {
                 false,
                 true,
                 false,
+            ),
+            (
+                "BASED",
+                true,
+                ModifySupport::Supported,
+                true,
+                ModifyPipelining::None,
+                false,
+                true,
+                true,
             ),
             (
                 "BINANCE",
@@ -534,6 +678,16 @@ mod tests {
                 true,
             ),
             (
+                "EDGEX",
+                false,
+                ModifySupport::Unsupported,
+                false,
+                ModifyPipelining::None,
+                false,
+                true,
+                true,
+            ),
+            (
                 "UNIV4",
                 true,
                 ModifySupport::Supported,
@@ -547,6 +701,46 @@ mod tests {
                 "TRAVIX",
                 false,
                 ModifySupport::Unsupported,
+                true,
+                ModifyPipelining::None,
+                false,
+                true,
+                false,
+            ),
+            (
+                "POLYMARKET",
+                false,
+                ModifySupport::Unsupported,
+                true,
+                ModifyPipelining::None,
+                false,
+                true,
+                true,
+            ),
+            (
+                "ONDO",
+                false,
+                ModifySupport::Unsupported,
+                false,
+                ModifyPipelining::None,
+                false,
+                true,
+                false,
+            ),
+            (
+                "QFEX",
+                true,
+                ModifySupport::Supported,
+                true,
+                ModifyPipelining::None,
+                false,
+                true,
+                false,
+            ),
+            (
+                "KALSHI",
+                false,
+                ModifySupport::Supported,
                 true,
                 ModifyPipelining::None,
                 false,
@@ -602,6 +796,8 @@ mod tests {
         assert!(venue_capabilities("LIGHTER").cancels_before_ack());
         assert!(!venue_capabilities("KRAKEN").allows_modify(true));
         assert!(venue_capabilities("KRAKEN").cancels_before_ack());
+        assert!(!venue_capabilities("BITGET").allows_modify(true));
+        assert!(venue_capabilities("BITGET").cancels_before_ack());
         assert!(venue_capabilities("HYPERLIQUID").allows_modify(true));
         assert!(venue_capabilities("HYPERLIQUID").pipelines_modifies());
         // Pipelining needs modifies.

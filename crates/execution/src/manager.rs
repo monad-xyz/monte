@@ -20,14 +20,19 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// pruned, or a long run would keep every order it ever placed.
 pub const PRUNED_ORDER_RETENTION_NS: Timestamp = 120 * 1_000_000_000;
 
+/// Bound outstanding modifies on each Actor side, including requests
+/// still waiting for replies after a newer modify was acknowledged.
+pub const MAX_PIPELINED_MODIFY_DEPTH: usize = 8;
+
 pub struct OrderManager {
     strategy_id: StrategyId,
     next_nonce: u64,
+    kalshi_count_fixed_at_intent: bool,
     default_cancel_identifier: CancelOrderIdentifier,
     cancel_identifiers_by_instrument: BTreeMap<InstrumentId, CancelOrderIdentifier>,
     orders: BTreeMap<InternalOrderId, LiveOrder>,
     resting_order_ids_by_actor_instrument:
-        BTreeMap<RestingOrderIndexKey, BTreeSet<InternalOrderId>>,
+        BTreeMap<RestingOrderIndexKey, BTreeMap<u64, InternalOrderId>>,
     open_ioc_ids_by_actor_instrument: BTreeMap<RestingOrderIndexKey, BTreeSet<InternalOrderId>>,
     /// Orders in the order they ended without filling completely, with
     /// when, for pruning.
@@ -61,6 +66,7 @@ impl OrderManager {
         Self {
             strategy_id: strategy_id.into(),
             next_nonce: 1,
+            kalshi_count_fixed_at_intent: false,
             default_cancel_identifier: CancelOrderIdentifier::default(),
             cancel_identifiers_by_instrument: BTreeMap::new(),
             orders: BTreeMap::new(),
@@ -69,6 +75,13 @@ impl OrderManager {
             ended_unfilled: VecDeque::new(),
             reverted_order_ids: BTreeSet::new(),
         }
+    }
+
+    /// In simulation the intent fixes the Kalshi amend count immediately.
+    /// Live, the worker computes it later using its own fill state.
+    pub fn with_kalshi_count_fixed_at_intent(mut self, enabled: bool) -> Self {
+        self.kalshi_count_fixed_at_intent = enabled;
+        self
     }
 
     pub fn with_cancel_identifier(mut self, cancel_identifier: CancelOrderIdentifier) -> Self {
@@ -109,6 +122,7 @@ impl OrderManager {
         self.orders.get(internal_order_id)
     }
 
+    /// Resting orders in creation order, oldest first, including pending requests.
     pub fn resting_orders_for(
         &self,
         actor_id: &ActorId,
@@ -116,8 +130,18 @@ impl OrderManager {
     ) -> Vec<RestingOrder> {
         self.resting_order_ids(actor_id, instrument)
             .filter_map(|internal_order_id| self.orders.get(internal_order_id))
-            .map(resting_order_from_live_order)
+            .map(|order| self.resting_order_for_actor(order))
             .collect()
+    }
+
+    fn resting_order_for_actor(&self, order: &LiveOrder) -> RestingOrder {
+        let mut resting = resting_order_from_live_order(order);
+        // A full fill consumes the shared cloid. A cancel or reject of
+        // one version alone says nothing about later pending modifies.
+        if self.is_doomed_modify(order) {
+            resting.status = ActorOrderStatus::PendingCancel;
+        }
+        resting
     }
 
     /// This strategy's orders on `instrument` that the venue's book shows:
@@ -131,7 +155,7 @@ impl OrderManager {
         self.resting_order_ids_by_actor_instrument
             .iter()
             .filter(move |(key, _)| &key.instrument == instrument)
-            .flat_map(|(_, ids)| ids)
+            .flat_map(|(_, ids)| ids.values())
             .filter_map(|internal_order_id| self.orders.get(internal_order_id))
             .filter(|order| {
                 order.time_in_force == TimeInForce::Gtc
@@ -145,10 +169,8 @@ impl OrderManager {
     /// Whether any order can still fill: a resting order, including one
     /// whose submit or cancel the venue has not answered, or an open IOC.
     pub fn has_open_orders(&self) -> bool {
-        self.resting_order_ids_by_actor_instrument
-            .values()
-            .chain(self.open_ioc_ids_by_actor_instrument.values())
-            .any(|ids| !ids.is_empty())
+        !self.resting_order_ids_by_actor_instrument.is_empty()
+            || !self.open_ioc_ids_by_actor_instrument.is_empty()
     }
 
     /// The actor's open IOC orders on `instrument`, per side: their unfilled
@@ -402,7 +424,7 @@ impl OrderManager {
         let order = self.orders.remove(internal_order_id)?;
         let key = RestingOrderIndexKey::from_order(&order);
         if order.is_resting() {
-            self.remove_resting_order_id(&key, internal_order_id);
+            self.remove_resting_order_id(&key, order.nonce);
         }
         if order.is_open_ioc() {
             self.remove_open_ioc_order_id(&key, internal_order_id);
@@ -414,8 +436,32 @@ impl OrderManager {
         &mut self,
         event: OrderEvent,
     ) -> Result<Option<OrderEvent>, OrderManagerError> {
+        if let OrderEvent::GroupFill {
+            timestamp,
+            internal_order_id,
+            fill,
+        } = event
+        {
+            return self.apply_group_fill(timestamp, internal_order_id, *fill);
+        }
         let internal_order_id = event.internal_order_id().clone();
         if !self.orders.contains_key(&internal_order_id) && self.was_pruned(&internal_order_id) {
+            if let OrderEvent::Filled {
+                fill_id,
+                side,
+                price,
+                quantity,
+                ..
+            } = event
+            {
+                return Err(OrderManagerError::PrunedOrderFill {
+                    internal_order_id,
+                    fill_id,
+                    side,
+                    price,
+                    quantity,
+                });
+            }
             return Ok(None);
         }
         let index_update = {
@@ -429,6 +475,7 @@ impl OrderManager {
             let was_open_ioc = order.is_open_ioc();
 
             let changed = match &event {
+                OrderEvent::GroupFill { .. } => unreachable!(),
                 OrderEvent::Accepted {
                     timestamp,
                     venue_order_id,
@@ -472,6 +519,7 @@ impl OrderManager {
 
             RestingIndexUpdate {
                 key,
+                nonce: order.nonce,
                 internal_order_id: internal_order_id.clone(),
                 was_resting,
                 is_resting: order.is_resting(),
@@ -483,13 +531,142 @@ impl OrderManager {
 
         let changed = index_update.changed;
         self.apply_resting_index_update(index_update);
+        if changed && let OrderEvent::Filled { quantity, .. } = &event {
+            self.adjust_kalshi_amend_quantity(&internal_order_id, *quantity);
+        }
         Ok(changed.then_some(event))
+    }
+
+    /// Keep the actual trade on a closed record per venue order. Never
+    /// expose that record as a quote or assign the trade to a candidate.
+    fn apply_group_fill(
+        &mut self,
+        timestamp: Timestamp,
+        id: InternalOrderId,
+        fill: crate::GroupFill,
+    ) -> Result<Option<OrderEvent>, OrderManagerError> {
+        let invalid = || OrderManagerError::InvalidOrder {
+            field: "group_fill",
+            message: "expected unanswered orders in one modify chain".into(),
+        };
+        if fill.candidates.len() < 2
+            || id != fill.accounting_id()
+            || fill.candidates.windows(2).any(|pair| pair[0] >= pair[1])
+            || fill.fill_id.is_empty()
+            || fill.venue_order_id.as_str().is_empty()
+        {
+            return Err(invalid());
+        }
+        let mut record = if let Some(record) = self.orders.get(&id) {
+            if record.group_members.as_deref() != Some(fill.candidates.as_slice())
+                || record.venue_order_id.as_ref() != Some(&fill.venue_order_id)
+            {
+                return Err(invalid());
+            }
+            record.clone()
+        } else {
+            let first = self.orders.get(&fill.candidates[0]).ok_or_else(invalid)?;
+            let root = first
+                .modify_root
+                .as_ref()
+                .unwrap_or(&first.internal_order_id);
+            // The adapter matched price and size in venue units. The original
+            // floats can differ even when both orders encode identically.
+            for key in &fill.candidates {
+                let member = self.orders.get(key).ok_or_else(invalid)?;
+                if member.modify_root.as_ref().unwrap_or(key) != root
+                    || member.actor_id != first.actor_id
+                    || member.instrument != first.instrument
+                    || member.side != first.side
+                    || member.venue_order_id.is_some()
+                    || member.filled_quantity != 0.0
+                    || !matches!(
+                        member.status,
+                        OrderStatus::PendingSubmit | OrderStatus::PendingSubmitAndCancel
+                    )
+                {
+                    return Err(invalid());
+                }
+            }
+            LiveOrder {
+                internal_order_id: id.clone(),
+                venue_order_id: Some(fill.venue_order_id),
+                group_members: Some(fill.candidates.into_boxed_slice()),
+                status: OrderStatus::Canceled,
+                remaining_quantity: 0.0,
+                replaced_by: None,
+                parent_internal_order_id: None,
+                modify_root: Some(root.clone()),
+                created_timestamp: timestamp,
+                ..first.clone()
+            }
+        };
+        if !apply_fill(
+            &mut record,
+            timestamp,
+            &fill.fill_id,
+            fill.liquidity,
+            fill.side,
+            fill.price,
+            fill.quantity,
+            fill.fee_quote,
+        )? {
+            return Ok(None);
+        }
+        if self.orders.insert(id.clone(), record).is_none() {
+            self.ended_unfilled.push_back((timestamp, id.clone()));
+        }
+        Ok(Some(OrderEvent::Filled {
+            timestamp,
+            internal_order_id: id,
+            fill_id: fill.fill_id,
+            liquidity: fill.liquidity,
+            side: fill.side,
+            price: fill.price,
+            quantity: fill.quantity,
+            fee_quote: fill.fee_quote,
+            transaction_hash: fill.transaction_hash,
+            left_book: false,
+        }))
+    }
+
+    /// Kalshi amends specify a cumulative maximum. A late fill on a replaced
+    /// order consumes capacity on successors whose count is fixed. The fill itself
+    /// belongs only to the original order, including its fee and execution price.
+    fn adjust_kalshi_amend_quantity(&mut self, id: &InternalOrderId, quantity: f64) {
+        let original = &self.orders[id];
+        if original.replaced_by.is_none()
+            || (!self.kalshi_count_fixed_at_intent && original.status != OrderStatus::Canceled)
+            || !original.instrument.as_str().starts_with("KALSHI.")
+        {
+            return;
+        }
+        let mut next = original.replaced_by.clone();
+        while let Some(child_id) = next {
+            let Some(child) = self.orders.get_mut(&child_id) else {
+                break;
+            };
+            // Only simulation fixes the count before the worker sees the fill.
+            if !self.kalshi_count_fixed_at_intent && child.venue_order_id.is_none() {
+                break;
+            }
+            if child.is_open() {
+                child.remaining_quantity = (child.remaining_quantity - quantity).max(0.0);
+            }
+            next = child.replaced_by.clone();
+        }
+    }
+
+    pub fn next_unfilled_prune_ns(&self) -> Option<Timestamp> {
+        self.ended_unfilled
+            .front()
+            .map(|(at, _)| at.saturating_add(PRUNED_ORDER_RETENTION_NS))
     }
 
     /// Drop orders that ended without filling completely at least
     /// [`PRUNED_ORDER_RETENTION_NS`] before `now`. Such an order rests
     /// nowhere, so no index refers to it.
-    fn prune_ended_unfilled(&mut self, now: Timestamp) {
+    pub fn prune_ended_unfilled(&mut self, now: Timestamp) {
         while let Some((ended_at, _)) = self.ended_unfilled.front() {
             if ended_at.saturating_add(PRUNED_ORDER_RETENTION_NS) > now {
                 break;
@@ -507,8 +684,9 @@ impl OrderManager {
 
     /// Whether `internal_order_id` names an order this manager created that
     /// is no longer kept: its id has this strategy's prefix and a nonce
-    /// already issued, and it was not reverted as unsent. A late event for a
-    /// pruned order is ignored rather than failing.
+    /// already issued, and it was not reverted as unsent. Late non-fill events
+    /// for a pruned order are ignored; late fills fail so real position
+    /// changes are never dropped.
     fn was_pruned(&self, internal_order_id: &InternalOrderId) -> bool {
         if self.reverted_order_ids.contains(internal_order_id) {
             return false;
@@ -548,8 +726,28 @@ impl OrderManager {
         timestamp: Timestamp,
         undo_log: &mut Vec<OrderUndo>,
     ) -> SubmitOrderRequest {
-        let internal_order_id = self.next_internal_order_id(&draft.actor_id, draft.side);
+        let nonce = self.next_nonce;
+        self.next_nonce += 1;
+        let internal_order_id = InternalOrderId::from(format!(
+            "{}|{}|{}|{}",
+            self.strategy_id,
+            draft.actor_id,
+            draft.side.as_str(),
+            nonce
+        ));
+        let modify_root = parent_internal_order_id
+            .as_ref()
+            .filter(|_| venue_capabilities_for_instrument(&draft.instrument).pipelines_modifies())
+            .map(|parent| {
+                self.orders[parent]
+                    .modify_root
+                    .as_ref()
+                    .unwrap_or(parent)
+                    .clone()
+            });
         let order = LiveOrder {
+            nonce,
+            modify_root,
             internal_order_id: internal_order_id.clone(),
             venue_order_id: None,
             strategy_id: self.strategy_id.clone(),
@@ -569,6 +767,7 @@ impl OrderManager {
             updated_timestamp: timestamp,
             parent_internal_order_id,
             replaced_by: None,
+            group_members: None,
             fill_ids: BTreeSet::new(),
         };
         self.index_resting_order(&order);
@@ -800,71 +999,67 @@ impl OrderManager {
         }))
     }
 
-    fn next_internal_order_id(&mut self, actor_id: &ActorId, side: Side) -> InternalOrderId {
-        let nonce = self.next_nonce;
-        self.next_nonce += 1;
-        InternalOrderId::from(format!(
-            "{}|{}|{}|{}",
-            self.strategy_id,
-            actor_id,
-            side.as_str(),
-            nonce
-        ))
-    }
-
-    /// A replace cancels its parent, so the parent must be cancelable too: a
-    /// venue that cancels by venue order ID needs the ack first.
-    ///
-    /// On a venue that pipelines modifies (the venue capability table), the
-    /// new order of a modify can be modified again before the venue answers:
-    /// the venue applies the second modify to whichever order the first one
-    /// left, as long as that chain still leads to an order on the book (see
-    /// [`Self::chain_reaches_the_book`]). Any other order must be resting.
     fn is_replaceable(&self, order: &LiveOrder) -> bool {
-        let modifiable = order.is_modifiable()
-            || (order.status == OrderStatus::PendingSubmit
-                && order.order_type == OrderType::Limit
-                && order.time_in_force == TimeInForce::Gtc
-                && venue_capabilities_for_instrument(&order.instrument).pipelines_modifies()
-                && self.chain_reaches_the_book(order));
-        modifiable && self.is_cancelable(order)
+        if !self.is_cancelable(order) {
+            return false;
+        }
+        if !venue_capabilities_for_instrument(&order.instrument).pipelines_modifies() {
+            return order.is_modifiable();
+        }
+        // An ack for the most recent request does not retire earlier ones.
+        // Count all unanswered modifies, even across gaps in the replies.
+        let pending = self
+            .resting_order_ids(&order.actor_id, &order.instrument)
+            .filter_map(|id| self.orders.get(id))
+            .filter(|other| {
+                other.side == order.side
+                    && other.parent_internal_order_id.is_some()
+                    && matches!(
+                        other.status,
+                        OrderStatus::PendingSubmit | OrderStatus::PendingSubmitAndCancel
+                    )
+            })
+            .count();
+        if pending >= MAX_PIPELINED_MODIFY_DEPTH {
+            return false;
+        }
+        if order.is_modifiable() {
+            return true;
+        }
+        if order.status != OrderStatus::PendingSubmit || order.order_type != OrderType::Limit {
+            return false;
+        }
+        // A fresh placement needs an ack. Pause further repricing if the
+        // last confirmed order ended while the modifies were outstanding.
+        matches!(
+            self.pipeline_parent_status(order),
+            Some(OrderStatus::Resting | OrderStatus::PendingCancel)
+        )
     }
 
-    /// Whether the unanswered modifies `order` ends still lead to an order on
-    /// the book: walking up through parents the venue has not answered, the
-    /// first answered one is still resting (with its own modify in flight, or
-    /// not).
-    ///
-    /// Once that order has filled, been rejected, or otherwise left the book,
-    /// the modify naming it fails, and so does every modify chained on that
-    /// one: each names an order that never rests. Modifying the newest of
-    /// them again only adds another reject, and in a fast market an Actor
-    /// requoting on every update can extend such a chain until the strategy
-    /// stops on its reject limit. So the chain is left to fail; once its
-    /// rejects arrive the Actor has no order and submits a fresh one.
-    fn chain_reaches_the_book(&self, order: &LiveOrder) -> bool {
+    fn pipeline_parent_status(&self, order: &LiveOrder) -> Option<OrderStatus> {
         let mut parent = order.parent_internal_order_id.as_ref();
-        while let Some(internal_order_id) = parent {
-            let Some(ancestor) = self.orders.get(internal_order_id) else {
-                return false;
-            };
-            match ancestor.status {
-                OrderStatus::PendingSubmit | OrderStatus::PendingSubmitAndCancel => {
-                    parent = ancestor.parent_internal_order_id.as_ref();
-                }
-                OrderStatus::Resting | OrderStatus::PendingCancel => return true,
-                OrderStatus::Filled
-                | OrderStatus::PendingFill
-                | OrderStatus::Canceled
-                | OrderStatus::Rejected
-                | OrderStatus::Expired => return false,
+        while let Some(ancestor) = parent.and_then(|id| self.orders.get(id)) {
+            if ancestor.status != OrderStatus::PendingSubmitAndCancel {
+                return Some(ancestor.status);
             }
+            parent = ancestor.parent_internal_order_id.as_ref();
         }
-        false
+        None
+    }
+
+    fn is_doomed_modify(&self, order: &LiveOrder) -> bool {
+        order.status == OrderStatus::PendingSubmit
+            && match self.pipeline_parent_status(order) {
+                Some(OrderStatus::Filled) => true,
+                Some(OrderStatus::PendingFill) => order.modify_root.is_none(),
+                _ => false,
+            }
     }
 
     fn is_cancelable(&self, order: &LiveOrder) -> bool {
-        order.is_cancelable_with(self.cancel_identifier_for(&order.instrument))
+        !self.is_doomed_modify(order)
+            && order.is_cancelable_with(self.cancel_identifier_for(&order.instrument))
     }
 
     fn resting_order_ids(
@@ -879,7 +1074,7 @@ impl OrderManager {
         self.resting_order_ids_by_actor_instrument
             .get(&key)
             .into_iter()
-            .flatten()
+            .flat_map(BTreeMap::values)
     }
 
     fn index_resting_order(&mut self, order: &LiveOrder) {
@@ -888,6 +1083,7 @@ impl OrderManager {
         }
         self.add_resting_order_id(
             RestingOrderIndexKey::from_order(order),
+            order.nonce,
             order.internal_order_id.clone(),
         );
     }
@@ -895,21 +1091,18 @@ impl OrderManager {
     fn add_resting_order_id(
         &mut self,
         key: RestingOrderIndexKey,
+        nonce: u64,
         internal_order_id: InternalOrderId,
     ) {
         self.resting_order_ids_by_actor_instrument
             .entry(key)
             .or_default()
-            .insert(internal_order_id);
+            .insert(nonce, internal_order_id);
     }
 
-    fn remove_resting_order_id(
-        &mut self,
-        key: &RestingOrderIndexKey,
-        internal_order_id: &InternalOrderId,
-    ) {
+    fn remove_resting_order_id(&mut self, key: &RestingOrderIndexKey, nonce: u64) {
         if let Some(internal_order_ids) = self.resting_order_ids_by_actor_instrument.get_mut(key) {
-            internal_order_ids.remove(internal_order_id);
+            internal_order_ids.remove(&nonce);
             if internal_order_ids.is_empty() {
                 self.resting_order_ids_by_actor_instrument.remove(key);
             }
@@ -934,8 +1127,10 @@ impl OrderManager {
             self.remove_open_ioc_order_id(&update.key, &update.internal_order_id);
         }
         match (update.was_resting, update.is_resting) {
-            (false, true) => self.add_resting_order_id(update.key, update.internal_order_id),
-            (true, false) => self.remove_resting_order_id(&update.key, &update.internal_order_id),
+            (false, true) => {
+                self.add_resting_order_id(update.key, update.nonce, update.internal_order_id)
+            }
+            (true, false) => self.remove_resting_order_id(&update.key, update.nonce),
             _ => {}
         }
     }
@@ -973,6 +1168,7 @@ impl RestingOrderIndexKey {
 }
 
 struct RestingIndexUpdate {
+    nonce: u64,
     key: RestingOrderIndexKey,
     internal_order_id: InternalOrderId,
     was_resting: bool,
@@ -1007,9 +1203,20 @@ fn resting_order_from_live_order(order: &LiveOrder) -> RestingOrder {
         internal_order_id: order.internal_order_id.clone(),
         side: order.side,
         price: order.price,
-        quantity: order.remaining_quantity,
+        remaining_quantity: order.remaining_quantity,
+        filled_quantity: order.filled_quantity,
         status: actor_order_status(order.status),
         parent_internal_order_id: order.parent_internal_order_id.clone(),
+        modify_group: if order.status == OrderStatus::PendingFill
+            && venue_capabilities_for_instrument(&order.instrument).pipelines_modifies()
+        {
+            Some(monte_actors::ModifyGroup::AwaitingFill)
+        } else {
+            order
+                .modify_root
+                .clone()
+                .map(monte_actors::ModifyGroup::Shared)
+        },
     }
 }
 

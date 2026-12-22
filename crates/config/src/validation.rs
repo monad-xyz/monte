@@ -1,12 +1,9 @@
 use crate::{
-    ActorConfig, ActorFields, BinanceCategoryConfig, BinanceVenueConfig, BybitCategoryConfig,
-    BybitVenueConfig, CoinbaseVenueConfig, CrystalVenueConfig, FeedConfig, FeedSettings,
-    GlobalPositionProjectorConfig, HelloTradeVenueConfig, HyperliquidVenueConfig,
-    KrakenVenueConfig, KuruVenueConfig, LighterVenueConfig, LookaheadConfig, OkxVenueConfig,
-    PerplVenueConfig, PnlMarkSignalConfig, PnlMonitorParams, PostTradeConfig, PriceChangeMode,
-    QuoterConfig, SamplerConfig, SignalConfig, StrategyConfig, VenueConfig,
+    ActorConfig, ActorFields, ArchiveSource, FeedConfig, FeedSettings,
+    GlobalPositionProjectorConfig, LookaheadConfig, PnlMarkSignalConfig, PnlMonitorParams,
+    PostTradeConfig, PriceChangeMode, QuoterConfig, SamplerConfig, SignalConfig, StrategyConfig,
+    VenueConfig,
 };
-use monte_core::fees::{MAX_FEE_BPS, valid_fee_bps};
 use monte_core::venue_capabilities::{ModifySupport, venue_capabilities};
 use monte_core::{InstrumentId, SignalId, StrategyId};
 use serde_json::{Map, Value};
@@ -59,6 +56,12 @@ impl ValidationRegistry {
         Self::new(signal_types, Self::DEFAULT_SAMPLER_TYPES.iter().copied())
     }
 
+    pub fn validate_candle_signals(&self, signals: &[SignalConfig]) -> Result<(), ConfigError> {
+        let mut errors = Vec::new();
+        validate_signal_graph(signals, self, &mut errors);
+        finish_validation(errors)
+    }
+
     pub fn register_signal_type(&mut self, signal_type: impl Into<String>) {
         self.signal_types.insert(signal_type.into());
     }
@@ -103,13 +106,20 @@ impl Default for ValidationRegistry {
             "Hold",
             "PreviousPacket",
             "BookField",
+            "CandleField",
             "PassiveOFIImpulse",
             "BlockchainAttr",
+            "ExternalScalar",
             "TradeAttrImpulse",
             "TradePacketAccumulatorImpulse",
+            "AggressorTradeImpulse",
             "MarketDataCounter",
             "Now",
+            "TimeToExpiry",
+            "ImpliedApy",
             "TreeEnsemble",
+            "TimeLag",
+            "TradeImpactImpulse",
         ])
     }
 }
@@ -179,7 +189,24 @@ pub(crate) struct SignalGraph {
     pub(crate) dependencies: BTreeMap<SignalId, BTreeSet<SignalId>>,
 }
 
+/// Strategy and signal sampling configs consume tick feeds.
 pub(crate) fn validate_signals(
+    signals: &[SignalConfig],
+    registry: &ValidationRegistry,
+    errors: &mut Vec<ValidationError>,
+) -> SignalGraph {
+    for (index, signal) in signals.iter().enumerate() {
+        if signal.signal_type.as_deref() == Some("CandleField") {
+            errors.push(ValidationError::new(
+                format!("signals[{index}].type"),
+                "CandleField requires historical candle replay",
+            ));
+        }
+    }
+    validate_signal_graph(signals, registry, errors)
+}
+
+fn validate_signal_graph(
     signals: &[SignalConfig],
     registry: &ValidationRegistry,
     errors: &mut Vec<ValidationError>,
@@ -473,7 +500,7 @@ pub(crate) fn validate_actors(
 ///   each requote then stacks another order. KURU2 sends a post-only Quoter's
 ///   modify as one in-place `replaceBySlotPacked` op, so it takes a post-only
 ///   `modify` Quoter only.
-/// - Crystal and Perpl refuse resting orders that could take liquidity, so a
+/// - Crystal, Univ3, and Univ4 refuse resting orders that could take liquidity, so a
 ///   Quoter left at the default `post_only: false` would have every order
 ///   rejected.
 fn validate_quoter_venue_rules(
@@ -486,24 +513,35 @@ fn validate_quoter_venue_rules(
         .as_str()
         .split_once('.')
         .map_or(instrument.as_str(), |(venue, _)| venue);
-    let capabilities = venue_capabilities(venue);
-    if quoter.price_change_mode == PriceChangeMode::Modify
-        && !capabilities.allows_modify(quoter.post_only)
-    {
-        let message = if capabilities.modify == ModifySupport::PostOnlyOnly {
-            format!(
-                "{venue} sends a modify as one in-place replace only for a post-only Quoter; set \
-                 post_only: true, or use cancel_then_submit, cancel_and_submit, or submit_then_cancel"
-            )
-        } else {
-            format!(
-                "{venue} has no native modify; use cancel_then_submit, cancel_and_submit, or submit_then_cancel"
-            )
-        };
+    if venue == "PENDLE" {
         errors.push(ValidationError::new(
-            format!("{path}.price_change_mode"),
-            message,
+            path.to_owned(),
+            "PENDLE is an AMM pool that only accepts IOC swaps and does not support a Quoter; \
+             use an Aggressor on PENDLE or quote on PENDLELOB",
         ));
+        return;
+    }
+    let capabilities = venue_capabilities(venue);
+    if quoter.price_change_mode == PriceChangeMode::Modify {
+        let message = crate::based::spot_modify_error(venue, instrument.as_str())
+            .map(str::to_owned)
+            .or_else(|| {
+                (!capabilities.allows_modify(quoter.post_only)).then(|| {
+                    if capabilities.modify == ModifySupport::PostOnlyOnly {
+                        format!(
+                            "{venue} sends a modify as one in-place replace only for a post-only Quoter; set \
+                             post_only: true, or use cancel_then_submit, cancel_and_submit, or submit_then_cancel"
+                        )
+                    } else {
+                        format!(
+                            "{venue} has no native modify; use cancel_then_submit, cancel_and_submit, or submit_then_cancel"
+                        )
+                    }
+                })
+            });
+        if let Some(message) = message {
+            errors.push(ValidationError::new(format!("{path}.price_change_mode"), message));
+        }
     }
     if capabilities.requires_post_only && !quoter.post_only {
         errors.push(ValidationError::new(
@@ -898,6 +936,26 @@ pub(crate) fn validate_feed_settings(
                 "must be a non-negative number of basis points, or 0 to keep every level",
             ));
         }
+        if let Some(channel) = &settings.archive_channel {
+            let valid = !channel.is_empty()
+                && !channel.starts_with('_')
+                && !channel.ends_with('_')
+                && channel.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
+                });
+            if !valid {
+                errors.push(ValidationError::new(
+                    format!("{owner}.archive_channel"),
+                    "must be a non-empty lowercase ASCII token ([a-z0-9_-]) without leading or trailing underscores",
+                ));
+            }
+            if settings.archive_source == Some(ArchiveSource::Native) {
+                errors.push(ValidationError::new(
+                    format!("{owner}.archive_channel"),
+                    "cannot be set when archive_source is \"native\"",
+                ));
+            }
+        }
     }
 }
 
@@ -906,7 +964,7 @@ pub(crate) fn validate_feed_settings(
 /// The longest `max_feed_silence_seconds` a feed may set: a day. A limit is a
 /// wall-clock deadline the live loop wakes for, so it must stay far from
 /// overflowing nanoseconds.
-const MAX_FEED_SILENCE_SECONDS: f64 = 86_400.0;
+pub(crate) const MAX_FEED_SILENCE_SECONDS: f64 = 86_400.0;
 
 pub(crate) fn validate_max_feed_silence(
     max_feed_silence_seconds: &BTreeMap<InstrumentId, f64>,
@@ -1018,7 +1076,7 @@ fn validate_private_key_env(venue: &VenueConfig, errors: &mut Vec<ValidationErro
 
 /// Venues signing with one key must not collide on its nonces (see
 /// [`crate::KeyUse::can_share`]): a KURU2 venue through Relay can share a key
-/// with a Perpl or Crystal venue, but two venues that each send their own
+/// with a Crystal venue, but two venues that each send their own
 /// transactions cannot. A venue that sets no `private_key_env` signs with
 /// `STRATEGY_PRIVATE_KEY`. Two names holding the same key are refused at
 /// startup, when the keys are read.
@@ -1031,6 +1089,14 @@ fn validate_separate_signing_keys(
     for (index, venue) in venues.iter().enumerate() {
         if !venue.signs_with_key() {
             continue;
+        }
+        if let VenueConfig::Lighter(lighter) = venue
+            && let Some(taker) = lighter.taker_key()
+        {
+            by_key
+                .entry(&taker.private_key_env)
+                .or_default()
+                .push(index);
         }
         by_key
             .entry(venue.private_key_env())
@@ -1053,15 +1119,15 @@ fn validate_separate_signing_keys(
             format!("{}.private_key_env", paths[paths.len() - 1]),
             format!(
                 "{} all sign with {name}, and their nonces would collide; give each venue \
-                 that sends its own transactions (Perpl, Crystal, Kuru2 direct, Univ3, Univ4) or trades \
-                 HelloTrade, Hyperliquid, Kraken, Lighter, Extended, Coinbase, or Travix its own key. A Kuru2 venue through Relay may share \
+                 that sends its own transactions (Crystal, Kuru2 direct, Univ3, Univ4) or trades \
+                 HelloTrade, Hyperliquid, Kraken, Lighter, Atlas, Extended, Coinbase, Travix, or Polymarket its own key. A Kuru2 venue through Relay may share \
                  one",
                 paths.join(", ")
             ),
         ));
     }
-    // API-key venues (Kraken, OKX, Binance, Bybit, Coinbase) must not share an
-    // API key / account across two venues on the same exchange in one strategy.
+    // API-key venues (Kraken, OKX, Binance, Bybit, Coinbase, Polymarket) must not
+    // share an API key / account across two venues on the same exchange in one strategy.
     validate_distinct_api_key_envs(
         venues,
         listed_venues,
@@ -1092,6 +1158,7 @@ fn validate_separate_signing_keys(
         },
         errors,
     );
+    crate::based::validate_distinct_based_api_keys(venues, listed_venues, errors);
     validate_distinct_api_key_envs(
         venues,
         listed_venues,
@@ -1137,9 +1204,49 @@ fn validate_separate_signing_keys(
         },
         errors,
     );
+    validate_distinct_api_key_envs(
+        venues,
+        listed_venues,
+        "api_key_env",
+        |venue| match venue {
+            VenueConfig::Polymarket(pm) => Some(pm.api_key_env()),
+            _ => None,
+        },
+        |paths, name| {
+            format!(
+                "{paths} all use Polymarket API key {name}; give each Polymarket venue its own API key and account"
+            )
+        },
+        errors,
+    );
+    crate::venues::bitget::validate_bitget_multi_venue(venues, listed_venues, errors);
+    validate_distinct_api_key_envs(
+        venues,
+        listed_venues,
+        "api_key_env",
+        |venue| match venue {
+            VenueConfig::Ondo(v) => Some(v.api_key_env()),
+            _ => None,
+        },
+        |paths, name| format!("{paths} share Ondo API key {name}. Use a separate key per venue"),
+        errors,
+    );
+    validate_distinct_api_key_envs(
+        venues,
+        listed_venues,
+        "account_id",
+        |venue| match venue {
+            VenueConfig::Ondo(v) => Some(v.account_id.as_str()),
+            _ => None,
+        },
+        |paths, _| format!("{paths} share an Ondo account. Use a separate account per venue"),
+        errors,
+    );
+    crate::venues::qfex::validate_qfex_multi_venue(venues, listed_venues, errors);
+    crate::venues::kalshi::validate_kalshi_multi_venue(venues, listed_venues, errors);
 }
 
-fn validate_distinct_api_key_envs<'a>(
+pub(crate) fn validate_distinct_api_key_envs<'a>(
     venues: &'a [VenueConfig],
     listed_venues: bool,
     field: &str,
@@ -1178,21 +1285,46 @@ pub(crate) fn validate_venue(venue: &VenueConfig, errors: &mut Vec<ValidationErr
         VenueConfig::AftermathPerps(config) => {
             crate::aftermath_perps::validate_aftermath_perps_venue(config, errors)
         }
-        VenueConfig::Kuru2(config) => validate_kuru2_venue(config, errors),
-        VenueConfig::Crystal(config) => validate_crystal_venue(config, errors),
-        VenueConfig::HelloTrade(config) => validate_hellotrade_venue(config, errors),
-        VenueConfig::Hyperliquid(config) => validate_hyperliquid_venue(config, errors),
-        VenueConfig::Kraken(config) => validate_kraken_venue(config, errors),
-        VenueConfig::Extended(config) => crate::extended::validate_extended_venue(config, errors),
-        VenueConfig::Lighter(config) => validate_lighter_venue(config, errors),
-        VenueConfig::Okx(config) => validate_okx_venue(config, errors),
-        VenueConfig::Coinbase(config) => validate_coinbase_venue(config, errors),
-        VenueConfig::Perpl(config) => validate_perpl_venue(config, errors),
-        VenueConfig::Binance(config) => validate_binance_venue(config, errors),
-        VenueConfig::Bybit(config) => validate_bybit_venue(config, errors),
-        VenueConfig::Travix(config) => crate::travix::validate_travix_venue(config, errors),
-        VenueConfig::Univ3(config) => crate::clmm_validation::validate_univ3_venue(config, errors),
-        VenueConfig::Univ4(config) => crate::clmm_validation::validate_univ4_venue(config, errors),
+        VenueConfig::Kuru2(config) => crate::venues::kuru::validate_kuru2_venue(config, errors),
+        VenueConfig::Crystal(config) => {
+            crate::venues::crystal::validate_crystal_venue(config, errors)
+        }
+        VenueConfig::HelloTrade(config) => {
+            crate::venues::hellotrade::validate_hellotrade_venue(config, errors)
+        }
+        VenueConfig::Hyperliquid(config) => {
+            crate::venues::hyperliquid::validate_hyperliquid_venue(config, errors)
+        }
+        VenueConfig::Kraken(config) => crate::venues::kraken::validate_kraken_venue(config, errors),
+        VenueConfig::Atlas(config) => crate::atlas::validate_atlas_venue(config, errors),
+        VenueConfig::Based(config) => crate::based::validate_based_venue(config, errors),
+        VenueConfig::EdgeX(config) => config.validate(errors),
+        VenueConfig::Extended(config) => {
+            crate::venues::extended::validate_extended_venue(config, errors)
+        }
+        VenueConfig::Lighter(config) => {
+            crate::venues::lighter::validate_lighter_venue(config, errors)
+        }
+        VenueConfig::Okx(config) => crate::venues::okx::validate_okx_venue(config, errors),
+        VenueConfig::Coinbase(config) => {
+            crate::venues::coinbase::validate_coinbase_venue(config, errors)
+        }
+        VenueConfig::Binance(config) => {
+            crate::venues::binance::validate_binance_venue(config, errors)
+        }
+        VenueConfig::Bitget(config) => crate::venues::bitget::validate_bitget_venue(config, errors),
+        VenueConfig::Bybit(config) => crate::venues::bybit::validate_bybit_venue(config, errors),
+        VenueConfig::Ondo(config) => config.validate(errors),
+        VenueConfig::Qfex(config) => crate::venues::qfex::validate_qfex_venue(config, errors),
+        VenueConfig::Kalshi(config) => crate::venues::kalshi::validate_kalshi_venue(config, errors),
+        VenueConfig::Travix(config) => {
+            crate::venues::travix::validate_travix_venue(config, errors)
+        }
+        VenueConfig::Polymarket(config) => {
+            crate::venues::polymarket::validate_polymarket_venue(config, errors)
+        }
+        VenueConfig::Univ3(config) => crate::venues::clmm::validate_univ3_venue(config, errors),
+        VenueConfig::Univ4(config) => crate::venues::clmm::validate_univ4_venue(config, errors),
     }
 }
 
@@ -1247,338 +1379,7 @@ pub(crate) fn validate_order_caps(
     }
 }
 
-fn validate_hellotrade_venue(venue: &HelloTradeVenueConfig, errors: &mut Vec<ValidationError>) {
-    validate_venue_instrument(
-        venue.instrument.as_ref(),
-        "HELLOTRADE.",
-        "HelloTrade",
-        errors,
-    );
-    validate_positive_option(venue.tick_size, "venue.tick_size", errors);
-    validate_required_string_option(venue.native_id.as_deref(), "venue.native_id", errors);
-    // HelloTrade takes whole leverage; its cap is checked at startup.
-    if let Some(leverage) = validate_positive_option(venue.leverage, "venue.leverage", errors)
-        && (leverage.fract() != 0.0 || leverage > f64::from(u32::MAX / 100))
-    {
-        errors.push(ValidationError::new(
-            "venue.leverage",
-            "must be a whole number, e.g. 5",
-        ));
-    }
-    for (value, path) in [
-        (venue.maker_fee_bps, "venue.maker_fee_bps"),
-        (venue.taker_fee_bps, "venue.taker_fee_bps"),
-    ] {
-        if value.is_some_and(|bps| !valid_fee_bps(bps)) {
-            errors.push(ValidationError::new(
-                path,
-                format!("must be in bps, below {MAX_FEE_BPS} in magnitude (2 is 0.02%)"),
-            ));
-        }
-    }
-    validate_nonzero_options(
-        &[(venue.shutdown_grace_secs, "venue.shutdown_grace_secs")],
-        errors,
-    );
-    validate_order_caps(
-        venue.max_order_quantity,
-        venue.max_order_quote_notional,
-        errors,
-    );
-}
-
-fn validate_hyperliquid_venue(venue: &HyperliquidVenueConfig, errors: &mut Vec<ValidationError>) {
-    validate_venue_instrument(
-        venue.instrument.as_ref(),
-        "HYPERLIQUID.",
-        "Hyperliquid",
-        errors,
-    );
-    validate_positive_option(venue.tick_size, "venue.tick_size", errors);
-    validate_required_string_option(venue.native_id.as_deref(), "venue.native_id", errors);
-    // Order entry trades main-dex perps only: a spot pair (`@107`,
-    // `PURR/USDC`) or a builder-dex perp (`xyz:TSLA`) has other asset IDs.
-    if let Some(coin) = venue.native_id.as_deref()
-        && (coin.starts_with('@') || coin.contains('/') || coin.contains(':'))
-    {
-        errors.push(ValidationError::new(
-            "venue.native_id",
-            "must be a perp on Hyperliquid's main dex, such as BTC",
-        ));
-    }
-    // Hyperliquid takes whole leverage; its cap is checked at startup.
-    validate_whole_leverage(venue.leverage, errors);
-    if let Some(account) = venue.account_address.as_deref()
-        && !is_address(account)
-    {
-        errors.push(ValidationError::new(
-            "venue.account_address",
-            "must be a 0x-prefixed 20-byte hex address",
-        ));
-    }
-    validate_nonzero_options(
-        &[(venue.shutdown_grace_secs, "venue.shutdown_grace_secs")],
-        errors,
-    );
-    validate_order_caps(
-        venue.max_order_quantity,
-        venue.max_order_quote_notional,
-        errors,
-    );
-}
-
-fn validate_kraken_venue(venue: &KrakenVenueConfig, errors: &mut Vec<ValidationError>) {
-    validate_venue_instrument(venue.instrument.as_ref(), "KRAKEN.", "Kraken", errors);
-    validate_positive_option(venue.tick_size, "venue.tick_size", errors);
-    validate_required_string_option(venue.native_id.as_deref(), "venue.native_id", errors);
-    if let Some(pair) = venue.native_id.as_deref()
-        && !pair.trim().is_empty()
-    {
-        let valid_pair = pair
-            .split_once('/')
-            .is_some_and(|(base, quote)| !base.is_empty() && !quote.is_empty() && !quote.contains('/'));
-        if !valid_pair {
-            errors.push(ValidationError::new(
-                "venue.native_id",
-                "must be a Kraken websocket v2 spot pair, such as BTC/USD",
-            ));
-        }
-    }
-    validate_env_names(
-        &[(venue.api_key_env.as_deref(), "venue.api_key_env")],
-        errors,
-    );
-    validate_nonzero_options(
-        &[(venue.shutdown_grace_secs, "venue.shutdown_grace_secs")],
-        errors,
-    );
-    validate_order_caps(
-        venue.max_order_quantity,
-        venue.max_order_quote_notional,
-        errors,
-    );
-}
-
-fn validate_lighter_venue(venue: &LighterVenueConfig, errors: &mut Vec<ValidationError>) {
-    validate_venue_instrument(venue.instrument.as_ref(), "LIGHTER.", "Lighter", errors);
-    validate_positive_option(venue.tick_size, "venue.tick_size", errors);
-    match venue.market_index {
-        None => errors.push(ValidationError::new(
-            "venue.market_index",
-            "missing integer field",
-        )),
-        Some(index) if index < 0 => errors.push(ValidationError::new(
-            "venue.market_index",
-            "must be a market index, such as 91",
-        )),
-        Some(_) => {}
-    }
-    match venue.account_index {
-        None => errors.push(ValidationError::new(
-            "venue.account_index",
-            "missing integer field",
-        )),
-        Some(index) if index < 1 => errors.push(ValidationError::new(
-            "venue.account_index",
-            "must be the account's index, a positive integer",
-        )),
-        Some(_) => {}
-    }
-    // Lighter reserves API keys 0 to 3 for its own apps, and 255 is no key.
-    match venue.api_key_index {
-        None => errors.push(ValidationError::new(
-            "venue.api_key_index",
-            "missing integer field",
-        )),
-        Some(index) if !(4..=254).contains(&index) => errors.push(ValidationError::new(
-            "venue.api_key_index",
-            "must be from 4 to 254",
-        )),
-        Some(_) => {}
-    }
-    validate_nonzero_options(
-        &[(venue.shutdown_grace_secs, "venue.shutdown_grace_secs")],
-        errors,
-    );
-    validate_order_caps(
-        venue.max_order_quantity,
-        venue.max_order_quote_notional,
-        errors,
-    );
-}
-
-fn validate_okx_venue(venue: &OkxVenueConfig, errors: &mut Vec<ValidationError>) {
-    validate_venue_instrument(venue.instrument.as_ref(), "OKX.", "Okx", errors);
-    validate_positive_option(venue.tick_size, "venue.tick_size", errors);
-    validate_required_string_option(venue.native_id.as_deref(), "venue.native_id", errors);
-    if let (Some(instrument), Some(native_id)) = (venue.instrument.as_ref(), venue.native_id.as_deref()) {
-        if let Some((_, symbol)) = instrument.as_str().split_once('.') {
-            let inst_perp = monte_core::is_perp_symbol(symbol);
-            let native_perp = native_id.ends_with("-SWAP");
-            if inst_perp != native_perp {
-                errors.push(ValidationError::new(
-                    "venue.native_id",
-                    format!(
-                        "native_id {native_id:?} does not match {} instrument {instrument}",
-                        if inst_perp { "perpetual" } else { "spot" }
-                    ),
-                ));
-            }
-        }
-    }
-    if venue.is_perp() {
-        validate_whole_leverage(venue.leverage, errors);
-        if venue.target_base_quantity.is_some() {
-            errors.push(ValidationError::new(
-                "venue.target_base_quantity",
-                "only used for spot pairs, not perpetual swaps",
-            ));
-        }
-    } else {
-        if venue.leverage.is_some() {
-            errors.push(ValidationError::new(
-                "venue.leverage",
-                "only used for perpetual swaps, not spot pairs",
-            ));
-        }
-        // `target_base_quantity` is validated once in `validate_venue`.
-    }
-    validate_env_names(
-        &[
-            (venue.api_key_env.as_deref(), "venue.api_key_env"),
-            (venue.api_secret_env.as_deref(), "venue.api_secret_env"),
-            (
-                venue.api_passphrase_env.as_deref(),
-                "venue.api_passphrase_env",
-            ),
-        ],
-        errors,
-    );
-    validate_nonzero_options(
-        &[(venue.shutdown_grace_secs, "venue.shutdown_grace_secs")],
-        errors,
-    );
-    validate_order_caps(
-        venue.max_order_quantity,
-        venue.max_order_quote_notional,
-        errors,
-    );
-}
-
-fn validate_binance_venue(venue: &BinanceVenueConfig, errors: &mut Vec<ValidationError>) {
-    validate_venue_instrument(venue.instrument.as_ref(), "BINANCE.", "Binance", errors);
-    validate_positive_option(venue.tick_size, "venue.tick_size", errors);
-    validate_required_string_option(venue.symbol.as_deref(), "venue.symbol", errors);
-    if let Some(symbol) = venue.symbol.as_deref()
-        && (symbol.is_empty()
-            || !symbol
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
-    {
-        errors.push(ValidationError::new(
-            "venue.symbol",
-            "must be uppercase ASCII letters and digits, e.g. BTCUSDT",
-        ));
-    }
-
-    let inferred = venue
-        .instrument
-        .as_ref()
-        .and_then(|id| id.as_str().strip_prefix("BINANCE."))
-        .map(|sym| {
-            if monte_core::is_perp_symbol(sym) {
-                BinanceCategoryConfig::Perp
-            } else {
-                BinanceCategoryConfig::Spot
-            }
-        });
-    if let (Some(explicit), Some(inferred)) = (venue.category, inferred)
-        && explicit != inferred
-    {
-        errors.push(ValidationError::new(
-            "venue.category",
-            "does not match venue.instrument (perp instruments end in P)",
-        ));
-    }
-
-    match venue.resolved_category() {
-        Some(BinanceCategoryConfig::Perp) => {
-            validate_whole_leverage(venue.leverage, errors);
-            if venue.target_base_quantity.is_some() {
-                errors.push(ValidationError::new(
-                    "venue.target_base_quantity",
-                    "only used for Binance spot; perps read position from the account",
-                ));
-            }
-        }
-        Some(BinanceCategoryConfig::Spot) => {
-            if venue.leverage.is_some() {
-                errors.push(ValidationError::new(
-                    "venue.leverage",
-                    "only used for Binance perp, not spot",
-                ));
-            }
-        }
-        None => {}
-    }
-
-    validate_env_names(
-        &[
-            (venue.api_key_env.as_deref(), "venue.api_key_env"),
-            (venue.api_secret_env.as_deref(), "venue.api_secret_env"),
-        ],
-        errors,
-    );
-    validate_nonzero_options(
-        &[(venue.shutdown_grace_secs, "venue.shutdown_grace_secs")],
-        errors,
-    );
-    validate_order_caps(
-        venue.max_order_quantity,
-        venue.max_order_quote_notional,
-        errors,
-    );
-}
-
-fn validate_coinbase_venue(venue: &CoinbaseVenueConfig, errors: &mut Vec<ValidationError>) {
-    validate_venue_instrument(venue.instrument.as_ref(), "COINBASE.", "Coinbase", errors);
-    validate_positive_option(venue.tick_size, "venue.tick_size", errors);
-    validate_required_string_option(venue.product_id.as_deref(), "venue.product_id", errors);
-    if let Some(product_id) = venue.product_id.as_deref()
-        && !product_id.trim().is_empty()
-    {
-        let valid_spot = product_id.split_once('-').is_some_and(|(base, quote)| {
-            !base.is_empty()
-                && !quote.is_empty()
-                && !quote.contains('-')
-                && !quote.eq_ignore_ascii_case("PERP")
-                && !quote.eq_ignore_ascii_case("INTX")
-                && base.bytes().all(|b| b.is_ascii_alphanumeric())
-                && quote.bytes().all(|b| b.is_ascii_alphanumeric())
-        });
-        if !valid_spot {
-            errors.push(ValidationError::new(
-                "venue.product_id",
-                "must be a Coinbase spot product ID, such as MON-USD or BTC-USD",
-            ));
-        }
-    }
-    validate_env_names(
-        &[(venue.api_key_name_env.as_deref(), "venue.api_key_name_env")],
-        errors,
-    );
-    validate_nonzero_options(
-        &[(venue.shutdown_grace_secs, "venue.shutdown_grace_secs")],
-        errors,
-    );
-    validate_order_caps(
-        venue.max_order_quantity,
-        venue.max_order_quote_notional,
-        errors,
-    );
-}
-
-fn validate_whole_leverage(leverage: Option<f64>, errors: &mut Vec<ValidationError>) {
+pub(crate) fn validate_whole_leverage(leverage: Option<f64>, errors: &mut Vec<ValidationError>) {
     if let Some(leverage) = validate_positive_option(leverage, "venue.leverage", errors)
         && (leverage.fract() != 0.0 || leverage > f64::from(u32::MAX))
     {
@@ -1589,7 +1390,7 @@ fn validate_whole_leverage(leverage: Option<f64>, errors: &mut Vec<ValidationErr
     }
 }
 
-fn validate_env_names(fields: &[(Option<&str>, &str)], errors: &mut Vec<ValidationError>) {
+pub(crate) fn validate_env_names(fields: &[(Option<&str>, &str)], errors: &mut Vec<ValidationError>) {
     for &(name, field) in fields {
         if name.is_some_and(|name| !is_env_name(name)) {
             errors.push(ValidationError::new(
@@ -1606,361 +1407,10 @@ pub(crate) fn is_address(value: &str) -> bool {
         .is_some_and(|digits| digits.len() == 40 && digits.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn validate_crystal_venue(venue: &CrystalVenueConfig, errors: &mut Vec<ValidationError>) {
-    validate_venue_instrument(venue.instrument.as_ref(), "CRYSTAL.", "Crystal", errors);
-    validate_positive_option(venue.tick_size, "venue.tick_size", errors);
-    validate_required_string_option(
-        venue.market_address.as_deref(),
-        "venue.market_address",
-        errors,
-    );
-    if let Some(router) = venue.router_address.as_deref() {
-        validate_required_string_option(Some(router), "venue.router_address", errors);
-    }
-    if venue.deposited_balances.is_none() {
-        errors.push(ValidationError::new(
-            "venue.deposited_balances",
-            "required: true settles from Crystal deposits, false from the wallet",
-        ));
-    }
-    validate_nonzero_options(
-        &[
-            (venue.pending_timeout_secs, "venue.pending_timeout_secs"),
-            (venue.shutdown_grace_secs, "venue.shutdown_grace_secs"),
-        ],
-        errors,
-    );
-    validate_order_caps(
-        venue.max_order_quantity,
-        venue.max_order_quote_notional,
-        errors,
-    );
-}
-
-fn validate_perpl_venue(venue: &PerplVenueConfig, errors: &mut Vec<ValidationError>) {
-    validate_venue_instrument(venue.instrument.as_ref(), "PERPL.", "Perpl", errors);
-    validate_positive_option(venue.tick_size, "venue.tick_size", errors);
-    // The exchange takes leverage in hundredths, and its own cap is checked
-    // per order.
-    if let Some(leverage) = validate_positive_option(venue.leverage, "venue.leverage", errors)
-        && ((leverage * 100.0).round() - leverage * 100.0).abs() > 1e-6
-    {
-        errors.push(ValidationError::new(
-            "venue.leverage",
-            "must be a whole number of hundredths, e.g. 5 or 2.5",
-        ));
-    }
-    if let Some(exchange) = venue.exchange_address.as_deref() {
-        validate_required_string_option(Some(exchange), "venue.exchange_address", errors);
-    }
-    validate_nonzero_options(
-        &[
-            (venue.pending_timeout_secs, "venue.pending_timeout_secs"),
-            (venue.shutdown_grace_secs, "venue.shutdown_grace_secs"),
-        ],
-        errors,
-    );
-    validate_order_caps(
-        venue.max_order_quantity,
-        venue.max_order_quote_notional,
-        errors,
-    );
-    if venue.forwarded() {
-        match venue.account_address.as_deref() {
-            None => errors.push(ValidationError::new(
-                "venue.account_address",
-                "required with order_entry forwarded: the wallet that owns the Perpl account",
-            )),
-            Some(address) if !is_address(address) => errors.push(ValidationError::new(
-                "venue.account_address",
-                "must be a 0x-prefixed 20-byte address",
-            )),
-            Some(_) => {}
-        }
-        if venue.private_key_env.is_some() {
-            errors.push(ValidationError::new(
-                "venue.private_key_env",
-                "not used with order_entry forwarded, which signs no transaction; the API key \
-                 comes from api_key_env and api_secret_env",
-            ));
-        }
-        validate_env_names(
-            &[
-                (venue.api_key_env.as_deref(), "venue.api_key_env"),
-                (venue.api_secret_env.as_deref(), "venue.api_secret_env"),
-            ],
-            errors,
-        );
-    } else {
-        for (set, field) in [
-            (venue.account_address.is_some(), "venue.account_address"),
-            (venue.api_key_env.is_some(), "venue.api_key_env"),
-            (venue.api_secret_env.is_some(), "venue.api_secret_env"),
-            (venue.network.is_some(), "venue.network"),
-        ] {
-            if set {
-                errors.push(ValidationError::new(
-                    field,
-                    "only used with order_entry forwarded",
-                ));
-            }
-        }
-    }
-}
-
-fn validate_bybit_venue(venue: &BybitVenueConfig, errors: &mut Vec<ValidationError>) {
-    validate_venue_instrument(venue.instrument.as_ref(), "BYBIT.", "Bybit", errors);
-    validate_positive_option(venue.tick_size, "venue.tick_size", errors);
-    let symbol = venue.symbol.as_deref();
-    match symbol {
-        None | Some("") => errors.push(ValidationError::new(
-            "venue.symbol",
-            "missing non-empty string field",
-        )),
-        Some(sym)
-            if !sym
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) =>
-        {
-            errors.push(ValidationError::new(
-                "venue.symbol",
-                "must be uppercase ASCII letters and digits, e.g. BTCUSDT",
-            ));
-        }
-        Some(_) => {}
-    }
-    match venue.category {
-        None => errors.push(ValidationError::new(
-            "venue.category",
-            "missing string field: spot or linear",
-        )),
-        Some(BybitCategoryConfig::Spot) => {
-            if let (Some(inst), Some(sym)) = (venue.instrument.as_ref(), symbol)
-                && !sym.is_empty()
-            {
-                let expected = format!("BYBIT.{sym}");
-                if inst.as_str() != expected {
-                    errors.push(ValidationError::new(
-                        "venue.instrument",
-                        format!("Bybit spot symbol {sym} must use instrument {expected}"),
-                    ));
-                }
-            }
-            if venue.leverage.is_some() {
-                errors.push(ValidationError::new(
-                    "venue.leverage",
-                    "only used for linear perpetuals, not spot",
-                ));
-            }
-        }
-        Some(BybitCategoryConfig::Linear) => {
-            if let (Some(inst), Some(sym)) = (venue.instrument.as_ref(), symbol)
-                && !sym.is_empty()
-            {
-                let expected = format!("BYBIT.{sym}P");
-                if inst.as_str() != expected {
-                    errors.push(ValidationError::new(
-                        "venue.instrument",
-                        format!("Bybit linear symbol {sym} must use instrument {expected}"),
-                    ));
-                }
-            }
-            if let Some(leverage) = validate_positive_option(venue.leverage, "venue.leverage", errors)
-                && leverage < 1.0
-            {
-                errors.push(ValidationError::new(
-                    "venue.leverage",
-                    "must be at least 1",
-                ));
-            }
-            if venue.target_base_quantity.is_some() {
-                errors.push(ValidationError::new(
-                    "venue.target_base_quantity",
-                    "only used for spot, not linear perpetuals",
-                ));
-            }
-        }
-    }
-    validate_env_names(
-        &[
-            (venue.api_key_env.as_deref(), "venue.api_key_env"),
-            (venue.api_secret_env.as_deref(), "venue.api_secret_env"),
-        ],
-        errors,
-    );
-    validate_nonzero_options(
-        &[(venue.shutdown_grace_secs, "venue.shutdown_grace_secs")],
-        errors,
-    );
-    validate_order_caps(
-        venue.max_order_quantity,
-        venue.max_order_quote_notional,
-        errors,
-    );
-}
-
 fn is_env_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with(|c: char| c.is_ascii_digit())
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-const KURU2_PARAMS: [&str; 7] = [
-    "account_id",
-    "gas",
-    "max_fee_per_gas_gwei",
-    "max_order_quantity",
-    "max_order_quote_notional",
-    "max_priority_fee_per_gas_gwei",
-    "order_entry",
-];
-
-/// The gas limits a `direct` KURU2 venue may set in `venue.gas`.
-const KURU2_GAS_FIELDS: [&str; 3] = ["ioc", "packed_base", "packed_per_op"];
-
-/// `venue.gas` and the `venue.*_gwei` fee caps: what a `direct` venue's own
-/// transactions pay. Under Relay, Kuru pays the gas, so they would do nothing
-/// and are refused rather than ignored.
-fn validate_kuru2_gas(venue: &KuruVenueConfig, direct: bool, errors: &mut Vec<ValidationError>) {
-    if let Some(gas) = venue.params.get("gas") {
-        match gas.as_object() {
-            None => errors.push(ValidationError::new(
-                "venue.gas",
-                format!(
-                    "must be an object with any of {}",
-                    KURU2_GAS_FIELDS.join(", ")
-                ),
-            )),
-            Some(gas) => {
-                for (key, value) in gas {
-                    let path = format!("venue.gas.{key}");
-                    if !KURU2_GAS_FIELDS.contains(&key.as_str()) {
-                        errors.push(ValidationError::new(
-                            path,
-                            format!(
-                                "unknown gas field; expected one of {}",
-                                KURU2_GAS_FIELDS.join(", ")
-                            ),
-                        ));
-                    } else if value.as_u64().is_none_or(|gas| gas == 0) {
-                        errors.push(ValidationError::new(
-                            path,
-                            "must be a positive whole number of gas",
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    let gwei = |key: &str| {
-        venue.params.get(key).map(|value| {
-            value
-                .as_f64()
-                .filter(|gwei| gwei.is_finite() && *gwei >= 0.0)
-        })
-    };
-    let max_fee = gwei("max_fee_per_gas_gwei");
-    let priority_fee = gwei("max_priority_fee_per_gas_gwei");
-    if matches!(max_fee, Some(None) | Some(Some(0.0))) {
-        errors.push(ValidationError::new(
-            "venue.max_fee_per_gas_gwei",
-            "must be a positive number of gwei",
-        ));
-    }
-    if matches!(priority_fee, Some(None)) {
-        errors.push(ValidationError::new(
-            "venue.max_priority_fee_per_gas_gwei",
-            "must be a number of gwei, 0 or more",
-        ));
-    }
-    // Keep in sync with `monte_venues::evm::fees::DEFAULT_MAX_FEE_PER_GAS_WEI` (500 gwei).
-    match (max_fee, priority_fee) {
-        (Some(Some(max)), Some(Some(prio))) if prio > max => errors.push(ValidationError::new(
-            "venue.max_priority_fee_per_gas_gwei",
-            "is above venue.max_fee_per_gas_gwei",
-        )),
-        (None, Some(Some(prio))) if prio > 500.0 => errors.push(ValidationError::new(
-            "venue.max_priority_fee_per_gas_gwei",
-            "is above the default max fee ceiling (500 gwei); set venue.max_fee_per_gas_gwei explicitly",
-        )),
-        _ => {}
-    }
-    if !direct {
-        for key in ["gas", "max_fee_per_gas_gwei", "max_priority_fee_per_gas_gwei"] {
-            if venue.params.contains_key(key) {
-                errors.push(ValidationError::new(
-                    format!("venue.{key}"),
-                    "only applies with venue.order_entry direct: through Relay, Kuru pays the gas",
-                ));
-            }
-        }
-    }
-}
-
-/// KURU2 takes its own instruments, an AccountCore
-/// `account_id` (a `uint40`), and `order_entry`; `symbol` is not needed.
-/// `order_entry` is `relay` (the default: signed intents sent by Kuru Relay)
-/// or `direct` (the signer's own transactions). Relay needs `account_id`,
-/// since a Relay trading key owns no account.
-fn validate_kuru2_venue(venue: &KuruVenueConfig, errors: &mut Vec<ValidationError>) {
-    validate_venue_instrument(venue.instrument.as_ref(), "KURU2.", "Kuru2", errors);
-    validate_positive_option(venue.tick_size, "venue.tick_size", errors);
-    validate_required_string_option(
-        venue.market_address.as_deref(),
-        "venue.market_address",
-        errors,
-    );
-    // A misspelt safety limit must fail loudly, not fall back to no limit.
-    for key in venue.params.keys() {
-        if !KURU2_PARAMS.contains(&key.as_str()) {
-            errors.push(ValidationError::new(
-                format!("venue.{key}"),
-                format!(
-                    "unknown Kuru2 field; expected one of {}",
-                    KURU2_PARAMS.join(", ")
-                ),
-            ));
-        }
-    }
-    if let Some(account_id) = venue.params.get("account_id")
-        && !account_id
-            .as_u64()
-            .is_some_and(|id| id > 0 && id < (1 << 40))
-    {
-        errors.push(ValidationError::new(
-            "venue.account_id",
-            "must be a positive integer below 2^40",
-        ));
-    }
-    match venue.params.get("order_entry").map(Value::as_str) {
-        None | Some(Some("relay")) => {
-            if !venue.params.contains_key("account_id") {
-                errors.push(ValidationError::new(
-                    "venue.account_id",
-                    "is required when venue.order_entry is relay (the default); a Relay \
-                     trading key owns no account, so name the owner's, or set \
-                     venue.order_entry to direct",
-                ));
-            }
-        }
-        Some(Some("direct")) => {}
-        _ => errors.push(ValidationError::new(
-            "venue.order_entry",
-            "must be \"relay\" or \"direct\"",
-        )),
-    }
-    let direct = venue.params.get("order_entry").and_then(Value::as_str) == Some("direct");
-    validate_kuru2_gas(venue, direct, errors);
-    validate_kuru_order_params(venue, errors);
-}
-
-fn validate_kuru_order_params(venue: &KuruVenueConfig, errors: &mut Vec<ValidationError>) {
-    if venue.params.contains_key("max_order_quantity") {
-        validate_positive_param(&venue.params, "venue", "max_order_quantity", errors);
-    }
-    if venue.params.contains_key("max_order_quote_notional") {
-        validate_positive_param(&venue.params, "venue", "max_order_quote_notional", errors);
-    }
 }
 
 pub(crate) fn validate_post_trade(

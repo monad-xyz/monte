@@ -50,6 +50,7 @@ struct FakeState {
 
 enum WsCommand {
     Send(Value),
+    Ping(std::sync::mpsc::Sender<()>),
     Close,
 }
 
@@ -171,6 +172,20 @@ impl FakeCoinbase {
         if let Some(tx) = state.ws_txs.last() {
             let _ = tx.send(WsCommand::Send(msg));
         }
+    }
+
+    // Settlement emits the terminal event before the final balance read and
+    // command drain. With a matching balance, the next frame is handled by
+    // the resumed session. Wait for it before submitting another order.
+    fn wait_for_pong(&self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let state = self.state.lock().unwrap();
+            let socket = state.ws_txs.last().unwrap();
+            socket.send(WsCommand::Ping(tx)).unwrap();
+        }
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("no pong after recovery");
     }
 
     fn close_ws(&self) {
@@ -398,6 +413,7 @@ async fn handle_ws(stream: tokio::net::TcpStream, state: Arc<Mutex<FakeState>>) 
     // Read subscribe frames and send subscriptions confirmation with seq 0
     // confirming both `user` and `heartbeats`.
     let mut subscribed = false;
+    let mut waiting_for_pong: Option<std::sync::mpsc::Sender<()>> = None;
     loop {
         tokio::select! {
             frame = ws.next() => {
@@ -424,6 +440,11 @@ async fn handle_ws(stream: tokio::net::TcpStream, state: Arc<Mutex<FakeState>>) 
                             }
                         }
                     }
+                    Some(Ok(Message::Pong(_))) => {
+                        if let Some(tx) = waiting_for_pong.take() {
+                            let _ = tx.send(());
+                        }
+                    }
                     Some(Ok(Message::Ping(p))) => {
                         let _ = ws.send(Message::Pong(p)).await;
                     }
@@ -433,6 +454,12 @@ async fn handle_ws(stream: tokio::net::TcpStream, state: Arc<Mutex<FakeState>>) 
             }
             cmd = rx.recv() => {
                 match cmd {
+                    Some(WsCommand::Ping(tx)) => {
+                        waiting_for_pong = Some(tx);
+                        if ws.send(Message::Ping(Default::default())).await.is_err() {
+                            break;
+                        }
+                    }
                     Some(WsCommand::Send(val)) => {
                         if ws.send(Message::Text(val.to_string().into())).await.is_err() {
                             break;
@@ -737,6 +764,7 @@ fn recovers_after_websocket_disconnect_and_settles_open_orders() {
     assert!(venue.check_health().is_ok());
 
     // After recovery, new orders work normally.
+    fake.wait_for_pong();
     venue
         .submit(submit_req("ord-after", Side::Buy, 0.025, 100.0, true))
         .unwrap();
@@ -1066,7 +1094,8 @@ fn recovery_advances_sequence_across_idle_heartbeats_without_reconnecting() {
         "events": [{"current_time": "2026-12-06T00:00:02Z", "heartbeat_counter": "2"}]
     }));
 
-    // Submit a new order and verify it succeeds on the same connection (no 3rd WS).
+    // Wait for the heartbeat to be processed on the resumed connection.
+    fake.wait_for_pong();
     venue
         .submit(submit_req("after-idle", Side::Buy, 0.025, 100.0, true))
         .unwrap();

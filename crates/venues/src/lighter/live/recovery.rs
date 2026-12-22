@@ -7,8 +7,8 @@
 //!
 //! 1. Reconnect and subscribe, read the API key's nonce again (a batch in
 //!    flight may or may not have consumed some), and cancel every order on
-//!    the market with one cancel-all. After it executes no order of ours can
-//!    fill or change.
+//!    the market. Split keys cancel by client ID on the original key so
+//!    a late cancel cannot sweep another key's new quotes.
 //! 2. Settle each open order from the account's active and recently ended
 //!    orders, and count the trades it missed from the trade history, read
 //!    back to the oldest open order's submission. Trades already counted are
@@ -26,20 +26,19 @@
 //! so no quote goes out at a stale price, and its cancels are recorded as
 //! requested: the cancel-all already covers them.
 
-use super::super::orders::{CancelAction, SendReply};
+use super::super::orders::CancelAction;
 use super::{Session, VENUE, open_session};
 use crate::live_session::{
-    Interrupt, SessionEnd, Socket, fatal, position_confirmed, read_frame, retry_until,
+    Interrupt, SessionEnd, Socket, fatal, position_confirmed, next_recovery_command, retry_until,
 };
 use crate::worker::{WorkerCommand, now_timestamp_ns};
 use monte_execution::{ExecutionError, OrderEvent, RejectReason};
-use futures_util::StreamExt;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
 /// Trades read back before the oldest open order's submission, for clock
 /// skew between this host and the venue.
-const TRADE_LOOKBACK_MS: u64 = 5_000;
+pub(super) const TRADE_LOOKBACK_MS: u64 = 5_000;
 
 impl Session {
     /// Reconnect and settle every open order. An error ends the session.
@@ -101,17 +100,25 @@ impl Session {
         let token = self.auth.fresh(&mut self.orders)?;
         let market = self.orders.units().market_index;
         let socket = open_session(&self.websocket_url, &self.rest, market, &token).await?;
-        self.orders.set_next_nonce(self.rest.next_nonce().await?);
-        if self.orders.has_open_orders() {
-            let batch = self.orders.cancel_all_batch(now_timestamp_ns())?;
-            let reply = self.rest.send(&batch).await?;
-            let refused = matches!(reply, SendReply::Refused { .. });
-            self.orders
-                .on_send_reply_for(&batch.id, reply.clone(), now_timestamp_ns())
-                .map_err(|error| error.to_string())?;
-            if refused {
-                return Err(format!("Lighter refused the cancel-all: {reply:?}"));
+        if let Some(taker) = &mut self.taker {
+            for (key, rest) in [&self.rest, &taker.rest].into_iter().enumerate() {
+                self.orders.reset_nonce(key, rest.next_nonce().await?);
+                let indexes = self.orders.recovery_indexes(key);
+                for chunk in indexes.chunks(super::super::orders::MAX_BATCH) {
+                    let batch = self.orders.cancel_indexes(key, chunk, now_timestamp_ns())?;
+                    if let super::SendReply::Refused { code, message } = rest.send(&batch).await? {
+                        return Err(format!(
+                            "Lighter refused recovery cancels ({code:?}): {message}"
+                        ));
+                    }
+                }
             }
+            taker.socket = super::connect(&self.websocket_url).await?;
+            taker.last_frame = Instant::now();
+        } else if self.orders.has_open_orders() {
+            self.sweep_key(0).await?;
+        } else {
+            self.orders.set_next_nonce(self.rest.next_nonce().await?);
         }
         Ok(socket)
     }
@@ -185,27 +192,14 @@ impl Session {
     async fn idle(&mut self, duration: Duration) -> Result<(), Interrupt> {
         let until = sleep(duration);
         tokio::pin!(until);
-        loop {
-            tokio::select! {
-                _ = &mut until => return Ok(()),
-                // Updates and trades for orders being settled are dropped:
-                // the order reads and the trade history account for them.
-                frame = self.socket.next() => {
-                    read_frame(&mut self.socket, frame, VENUE)
-                        .await
-                        .map_err(Interrupt::Lost)?;
-                }
-                command = self.commands.recv() => match command {
-                    Some(command) => {
-                        // Nothing is sent for it: the cancel-all covers a
-                        // cancel, and a placement is refused.
-                        self.output.answered_locally(&command);
-                        self.on_recovery_command(command);
-                    }
-                    None => return Err(Interrupt::Shutdown),
-                },
-            }
+        while let Some(command) =
+            next_recovery_command(&mut self.socket, &mut self.commands, VENUE, until.as_mut())
+                .await?
+        {
+            self.output.answered_locally(&command);
+            self.on_recovery_command(command);
         }
+        Ok(())
     }
 
     fn on_recovery_command(&mut self, command: WorkerCommand) {
@@ -235,7 +229,7 @@ impl Session {
             WorkerCommand::Submit(_) | WorkerCommand::Replace(_) => {
                 self.output.emit_all(command.rejected(
                     now,
-                    RejectReason::NotSent("Lighter is reconnecting".to_owned()),
+                    RejectReason::Reconnecting("Lighter is reconnecting".to_owned()),
                 ));
             }
         }

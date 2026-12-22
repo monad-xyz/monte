@@ -1,5 +1,6 @@
 "use strict";
 
+const { instrumentFamily } = require("../instrument-family");
 const { canonicalInstrumentId, canonicalVenue, storedVenues } = require("./venue-names");
 
 const crypto = require("crypto");
@@ -130,11 +131,6 @@ async function handleCoverageRequest(req, res) {
   });
 }
 
-function instrumentFamily(rawId) {
-  const base = String(rawId).toUpperCase().replace(/(?:AUSD|USDT|USDC|USD)P?$/, "").replace(/[-/]$/, "");
-  return ({ WETH: "ETH", CBBTC: "BTC", WBTC: "BTC", XAUT0: "XAUT" })[base] || base;
-}
-
 function dailyCoverage(periods, startNs, endNs) {
   const values = [];
   let index = 0;
@@ -165,7 +161,7 @@ function summarizeCoverage(coverage, families = null) {
   };
   const selected = coverage.exchanges.map(exchange => ({ ...exchange,
     instruments: exchange.instruments.filter(instrument =>
-      families === null || families.includes(instrumentFamily(instrument.raw_id))),
+      families === null || families.includes(instrumentFamily(instrument.raw_id, exchange.name))),
   })).filter(exchange => exchange.instruments.length);
   const totals = aggregate(selected.flatMap(exchange => exchange.instruments));
   const exchanges = selected.map(exchange => ({ ...exchange, ...aggregate(exchange.instruments),

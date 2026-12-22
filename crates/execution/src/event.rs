@@ -10,8 +10,49 @@ pub enum FillLiquidity {
     Unknown,
 }
 
+/// A trade on a terminal venue order with ambiguous request attribution.
+/// The adapter must verify that all candidates have the same price and
+/// original quantity in venue units before emitting this event.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupFill {
+    pub candidates: Vec<InternalOrderId>,
+    pub venue_order_id: VenueOrderId,
+    pub fill_id: String,
+    pub liquidity: FillLiquidity,
+    pub side: Side,
+    pub price: f64,
+    pub quantity: f64,
+    pub fee_quote: f64,
+    pub transaction_hash: Option<String>,
+}
+
+impl GroupFill {
+    /// Only for terminal orders whose fills have been reconciled by venue ID.
+    /// The accounting ID cannot be mistaken for an individual request nonce.
+    pub fn into_event(mut self, timestamp: Timestamp) -> OrderEvent {
+        self.candidates.sort_unstable();
+        OrderEvent::GroupFill {
+            timestamp,
+            internal_order_id: self.accounting_id(),
+            fill: Box::new(self),
+        }
+    }
+
+    pub(crate) fn accounting_id(&self) -> InternalOrderId {
+        let first = self.candidates.first().map_or("", |id| id.as_str());
+        let prefix = first.rsplit_once('|').map_or(first, |(prefix, _)| prefix);
+        format!("{prefix}|group-{}", self.venue_order_id).into()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum OrderEvent {
+    /// Input only. The manager returns a Filled event on a closed accounting record.
+    GroupFill {
+        timestamp: Timestamp,
+        internal_order_id: InternalOrderId,
+        fill: Box<GroupFill>,
+    },
     Accepted {
         timestamp: Timestamp,
         internal_order_id: InternalOrderId,
@@ -62,7 +103,10 @@ pub enum OrderEvent {
 impl OrderEvent {
     pub fn internal_order_id(&self) -> &InternalOrderId {
         match self {
-            Self::Accepted {
+            Self::GroupFill {
+                internal_order_id, ..
+            }
+            | Self::Accepted {
                 internal_order_id, ..
             }
             | Self::Rejected {
@@ -85,7 +129,8 @@ impl OrderEvent {
 
     pub fn timestamp(&self) -> Timestamp {
         match self {
-            Self::Accepted { timestamp, .. }
+            Self::GroupFill { timestamp, .. }
+            | Self::Accepted { timestamp, .. }
             | Self::Rejected { timestamp, .. }
             | Self::CancelAccepted { timestamp, .. }
             | Self::CancelRejected { timestamp, .. }
@@ -96,7 +141,8 @@ impl OrderEvent {
 
     pub fn set_timestamp(&mut self, timestamp: Timestamp) {
         match self {
-            Self::Accepted { timestamp: at, .. }
+            Self::GroupFill { timestamp: at, .. }
+            | Self::Accepted { timestamp: at, .. }
             | Self::Rejected { timestamp: at, .. }
             | Self::CancelAccepted { timestamp: at, .. }
             | Self::CancelRejected { timestamp: at, .. }

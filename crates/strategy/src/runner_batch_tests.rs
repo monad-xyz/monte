@@ -13,6 +13,7 @@ use monte_signals::SignalRegistry;
 
 #[derive(Default)]
 struct PartialVenue {
+    queued: Vec<TimedOrderEvent>,
     timings: Vec<TimedActionLifecycle>,
     unhealthy: bool,
     /// Take every batch whole instead of failing its sell side.
@@ -28,6 +29,9 @@ impl ExecutionVenue for PartialVenue {
     }
     fn poll(&mut self) -> Vec<OrderEvent> {
         Vec::new()
+    }
+    fn poll_with_timing(&mut self) -> Vec<TimedOrderEvent> {
+        std::mem::take(&mut self.queued)
     }
     fn defers_action_records_until_timing(&self) -> bool {
         true
@@ -861,4 +865,151 @@ fn post_trade_write_failure_before_send_reverts_unsent_order_requests() {
             .status,
         OrderStatus::Resting
     );
+}
+
+#[test]
+fn pruned_fills_preserve_other_fills_in_the_same_poll_without_sending_orders() {
+    use monte_actors::OrderIntent;
+    use monte_post_trade::CsvPostTradeWriter;
+
+    let dir = std::env::temp_dir().join(format!(
+        "monte-pruned-fills-{}-{}",
+        std::process::id(),
+        wall_timestamp_ns()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let responses = dir.join("responses.csv");
+    let sink = CsvPostTradeWriter::create(&dir.join("actions.csv"), &responses).unwrap();
+    let mut runner = StrategyRunner::new(engine(), PartialVenue::default(), sink);
+    let instrument = InstrumentId::from("KURU1.MONUSDC");
+    let manager = &mut runner.engine.order_manager;
+    let submit = |side| OrderIntent::SubmitLimit {
+        actor_id: "Quoter:runner".into(),
+        instrument: instrument.clone(),
+        side,
+        price: 99.0,
+        quantity: 10.0,
+        post_only: true,
+    };
+    let expired = manager.apply_intents([submit(Side::Buy)], 1).unwrap();
+    let old = expired[0].internal_order_id().clone();
+    manager
+        .apply_order_event(OrderEvent::Expired {
+            timestamp: 2,
+            internal_order_id: old.clone(),
+            transaction_hash: None,
+        })
+        .unwrap();
+    let now = 121_000_000_000;
+    let live = manager
+        .apply_intents([submit(Side::Buy), submit(Side::Sell)], now)
+        .unwrap();
+    assert!(manager.live_order(&old).is_none());
+    let fill = |timestamp, id: &InternalOrderId, fill_id: &str, side, quantity| OrderEvent::Filled {
+        timestamp,
+        internal_order_id: id.clone(),
+        fill_id: fill_id.to_owned(),
+        liquidity: monte_execution::FillLiquidity::Passive,
+        side,
+        price: 99.0,
+        quantity,
+        fee_quote: 0.0,
+        transaction_hash: None,
+        left_book: false,
+    };
+    runner.venue.queued = [
+        fill(now + 1, live[0].internal_order_id(), "first", Side::Buy, 1.0),
+        fill(now + 2, &old, "late-a", Side::Buy, 2.0),
+        fill(now + 3, live[1].internal_order_id(), "last", Side::Sell, 3.0),
+        fill(now + 4, &old, "late-b", Side::Buy, 1.0),
+    ]
+    .into_iter()
+    .map(|event| {
+        let mut timed = TimedOrderEvent::untimed(event);
+        timed.timing.venue_ts = Some(timed.event.timestamp() + 100);
+        timed
+    })
+    .collect();
+
+    // PartialVenue rejects even an empty send_batch, so a send would
+    // replace the reconciliation error with a venue error.
+    let error = runner.poll_venue().unwrap_err();
+    assert_eq!(
+        runner.engine.strategy.position_for_instrument(&instrument),
+        -2.0
+    );
+    assert!(runner.poll_venue().unwrap().is_empty());
+    drop(runner);
+    let rows = std::fs::read_to_string(&responses).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    let fills: Vec<_> = rows.lines().skip(1).collect();
+    assert_eq!(fills.len(), 2);
+    assert!(fills[0].contains(",first,"));
+    assert!(fills[1].contains(",last,"));
+    assert!(fills[1].starts_with(&format!("{},,{},", now + 3, now + 103)));
+    let StrategyRunnerError::Strategy(error) = error else {
+        panic!("expected a reconciliation error");
+    };
+    assert!(error.to_string().contains("late-a"));
+    assert!(error.to_string().contains("late-b"));
+}
+
+#[test]
+fn shutdown_accounts_for_a_fill_after_failure_without_running_actors() {
+    let mut engine = engine();
+    let requests = engine
+        .order_manager
+        .apply_intents(
+            [monte_actors::OrderIntent::SubmitLimit {
+                actor_id: "Quoter:runner".into(),
+                instrument: "KURU1.MONUSDC".into(),
+                side: Side::Buy,
+                price: 1.,
+                quantity: 1000.,
+                post_only: true,
+            }],
+            1,
+        )
+        .unwrap();
+    let id = requests[0].internal_order_id().clone();
+    let venue = PartialVenue {
+        unhealthy: true,
+        queued: vec![
+            OrderEvent::Accepted {
+                timestamp: 2,
+                internal_order_id: id.clone(),
+                venue_order_id: "v1".into(),
+                transaction_hash: None,
+            },
+            OrderEvent::Filled {
+                timestamp: 3,
+                internal_order_id: id.clone(),
+                fill_id: "trade".into(),
+                liquidity: monte_execution::FillLiquidity::Passive,
+                side: Side::Buy,
+                price: 1.,
+                quantity: 500.,
+                fee_quote: 0.,
+                transaction_hash: None,
+                left_book: false,
+            },
+        ].into_iter().map(TimedOrderEvent::untimed).collect(),
+        ..Default::default()
+    };
+    let mut runner = StrategyRunner::new(engine, venue, InMemoryPostTradeSink::new());
+    assert!(runner.poll_venue().is_err());
+    let cycles = runner.drain_for_shutdown().unwrap();
+    assert_eq!(cycles.len(), 2);
+    assert!(cycles.iter().all(|cycle| cycle.order_requests.is_empty()));
+    assert_eq!(
+        runner
+            .engine
+            .order_manager
+            .live_order(&id)
+            .unwrap()
+            .remaining_quantity,
+        500.
+    );
+    assert!(runner.drain_for_shutdown().unwrap().is_empty());
+    assert!(runner.venue.check_health().is_err());
 }

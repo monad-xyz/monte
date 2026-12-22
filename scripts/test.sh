@@ -4,7 +4,7 @@
 #   2. Profiling feature compilation check
 #   3. Deterministic live-bot simulation_test scenarios + fixed seed sweep
 #   4. Pre-build Rust binaries once and run Python tests without target/ lock contention
-#   5. JS tests (apps/live-viewer, data-dashboard) and docs link check
+#   5. JS tests (crates/live_viewer, data-dashboard) and docs link check
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -47,14 +47,16 @@ echo "==> Building binaries for Python tests"
 cargo build --workspace --locked \
     --bin signal_sampling \
     --bin strategy_simulation \
-    --bin perpl_recorder \
+    --bin tardis_prefetch \
+    --bin candle_replay \
     --bin hellotrade_recorder
 
 echo "==> Python lint & tests"
 export PYTHONPATH=src
 export MONTE_SIGNAL_SAMPLING_BINARY="$REPO_ROOT/target/debug/signal_sampling"
 export MONTE_STRATEGY_SIMULATION_BINARY="$REPO_ROOT/target/debug/strategy_simulation"
-export MONTE_PERPL_RECORDER_BINARY="$REPO_ROOT/target/debug/perpl_recorder"
+export MONTE_TARDIS_PREFETCH_BINARY="$REPO_ROOT/target/debug/tardis_prefetch"
+export MONTE_CANDLE_REPLAY_BINARY="$REPO_ROOT/target/debug/candle_replay"
 export MONTE_HELLOTRADE_RECORDER_BINARY="$REPO_ROOT/target/debug/hellotrade_recorder"
 
 PYTHON="${PYTHON:-python3}"
@@ -71,7 +73,8 @@ else
 fi
 
 echo "==> JavaScript tests"
-npm --prefix apps/live-viewer test
+for file in crates/live_viewer/src/ui/*.js; do node --check "$file"; done
+node --test crates/live_viewer/tests/*.test.mjs
 npm --prefix data-dashboard test
 
 echo "==> Repository invariants & docs link check"

@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -38,17 +39,50 @@ pub(crate) fn checking_locks() -> RwLockReadGuard<'static, ()> {
 /// Run `body` with `vars` set (`None` unsets), then restore what they were.
 /// Not reentrant: `body` must not call it again.
 pub(crate) fn with_env(vars: &[(&str, Option<&str>)], body: impl FnOnce()) {
-    let _guard = LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let saved: Vec<_> = vars
-        .iter()
-        .map(|(key, _)| (*key, env::var(key).ok()))
-        .collect();
+    let _env = env_guard(vars);
+    body();
+}
+
+const RECORDER_DEFAULTS: &[(&str, Option<&str>)] = &[
+    ("MARKET_DATA_NATS_URL", None),
+    ("NATS_URL", None),
+    ("NATS_ADDR", None),
+    ("MARKET_DATA_CONFIG_REFRESH_SECONDS", Some("0")),
+    ("CONFIG_REFRESH_SECONDS", None),
+    // A test's venue hangs up to end the run, unless it asks to reconnect.
+    (crate::recorder_websocket::RECONNECT_LIMIT_ENV, Some("0")),
+];
+
+/// For tests that construct a recorder directly. Hold through the run since
+/// startup reads the NATS address, then the run loop reads refresh and
+/// reconnect settings. Another test's NATS server accepts only one client.
+pub(crate) fn recorder_env() -> EnvGuard {
+    env_guard(RECORDER_DEFAULTS)
+}
+
+/// [`with_env`] for a test that awaits: `vars` stay set until the guard drops.
+pub(crate) struct EnvGuard {
+    saved: Vec<(String, Option<String>)>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+pub(crate) fn env_guard(vars: &[(&str, Option<&str>)]) -> EnvGuard {
+    let _lock = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut saved = Vec::new();
     for (key, value) in vars {
+        saved.push((key.to_string(), env::var(key).ok()));
         set(key, *value);
     }
-    body();
-    for (key, value) in saved {
-        set(key, value.as_deref());
+    EnvGuard { saved, _lock }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        self.saved
+            .iter()
+            // A test can override a helper default for the same variable.
+            .rev()
+            .for_each(|(key, value)| set(key, value.as_deref()));
     }
 }
 
@@ -221,6 +255,40 @@ pub(crate) async fn silent_socket() -> VenueSocket {
     serve_socket(0, 0, Vec::new()).await
 }
 
+/// A websocket that holds every connection open and pings it every 200 ms
+/// but never sends data, as a connection whose streams stopped can.
+pub(crate) async fn pinging_socket() -> VenueSocket {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let connections = Arc::new(AtomicUsize::new(0));
+    let accepted = connections.clone();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            accepted.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut ping = tokio::time::interval(std::time::Duration::from_millis(200));
+                loop {
+                    tokio::select! {
+                        _ = ping.tick() => {
+                            if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                                return;
+                            }
+                        }
+                        message = socket.next() => {
+                            if !matches!(message, Some(Ok(_))) {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    VenueSocket { url, connections }
+}
+
 async fn serve_socket(scripted: usize, reads: usize, messages: Vec<JsonValue>) -> VenueSocket {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -248,6 +316,165 @@ async fn serve_socket(scripted: usize, reads: usize, messages: Vec<JsonValue>) -
         }
     });
     VenueSocket { url, connections }
+}
+
+/// How a [`reconnecting_socket`] connection ends: a Close frame `Away` (as
+/// Binance, Bitget and Gate send), or `Normal` "Expired" (as Hyperliquid's),
+/// or a drop with no closing handshake, as a reset is.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Hangup {
+    Away,
+    Expired,
+    Drop,
+}
+
+/// When a [`reconnecting_socket`] connection sends and hangs up: at once,
+/// after [`IDLE`], or hanging up only once notified (or after a second).
+#[derive(Clone)]
+pub(crate) enum Pace {
+    Now,
+    Idle,
+    Hold(Arc<tokio::sync::Notify>),
+}
+
+/// Long enough that a connection with market data would count as healthy,
+/// and well before the recorder gives one up as silent.
+const IDLE: std::time::Duration =
+    crate::recorder_websocket::HEALTHY_AFTER.saturating_add(std::time::Duration::from_millis(300));
+const _: () =
+    assert!(IDLE.as_millis() + 500 < crate::recorder_websocket::DEFAULT_SILENCE_LIMIT.as_millis());
+
+/// `messages` as the text frames a venue sends.
+pub(crate) fn frames(messages: impl IntoIterator<Item = JsonValue>) -> Vec<Message> {
+    let text = |message: JsonValue| Message::Text(message.to_string().into());
+    messages.into_iter().map(text).collect()
+}
+
+/// A websocket whose `n`th connection reads `reads` subscribes, is sent
+/// `scripts[n].0` at `pace`, and hangs up as `scripts[n].1`. It refuses
+/// every connection after the last, as a venue that is down does.
+pub(crate) async fn reconnecting_socket(
+    reads: usize,
+    pace: Pace,
+    scripts: Vec<(Vec<Message>, Hangup)>,
+) -> VenueSocket {
+    use std::time::Duration;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let connections = Arc::new(AtomicUsize::new(0));
+    let accepted = connections.clone();
+    tokio::spawn(async move {
+        for (messages, hangup) in scripts {
+            let (stream, _) = listener.accept().await.unwrap();
+            accepted.fetch_add(1, Ordering::SeqCst);
+            let pace = pace.clone();
+            tokio::spawn(async move {
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                for _ in 0..reads {
+                    socket.next().await;
+                }
+                if let Pace::Idle = pace {
+                    tokio::time::sleep(IDLE).await;
+                }
+                for message in messages {
+                    let _ = socket.send(message).await;
+                }
+                if let Pace::Hold(hold) = pace {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), hold.notified()).await;
+                    // Let the recorder take in what `hold` announced.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let close = match hangup {
+                    Hangup::Away => Some((CloseCode::Away, "".into())),
+                    Hangup::Expired => Some((CloseCode::Normal, "Expired".into())),
+                    Hangup::Drop => None,
+                };
+                if let Some((code, reason)) = close {
+                    let frame = CloseFrame { code, reason };
+                    let _ = socket.send(Message::Close(Some(frame))).await;
+                }
+                // Let the recorder read all of it before a drop ends the stream.
+                let drain = async { while socket.next().await.is_some() {} };
+                let _ = tokio::time::timeout(Duration::from_millis(100), drain).await;
+            });
+        }
+    });
+    VenueSocket { url, connections }
+}
+
+/// Assert that a recorder gave up after `limit` reconnects in a row, as
+/// `lost` says, having connected to `socket` twice.
+pub(crate) fn assert_gave_up(
+    result: anyhow::Result<()>,
+    socket: &VenueSocket,
+    limit: u32,
+    lost: &str,
+) {
+    let error = result.expect_err("gave up");
+    let gave_up = format!("gave up after {limit} reconnects in a row");
+    assert_eq!(error.to_string(), gave_up, "{error:#}");
+    assert!(format!("{error:#}").contains(lost), "{error:#}");
+    assert_eq!(socket.connections.load(Ordering::SeqCst), 2, "{error:#}");
+}
+
+/// For each of `controls`, run `record` (under `WS_RECONNECT_LIMIT=1`) against
+/// a venue whose connections send only those frames after [`IDLE`], then hang
+/// up: it must give up on losing the second, the first counting as unhealthy.
+pub(crate) fn assert_idle_unhealthy(
+    runtime: &tokio::runtime::Runtime,
+    (reads, hangup, lost): (usize, Hangup, &str),
+    controls: Vec<Vec<Message>>,
+    mut record: impl FnMut(&str) -> anyhow::Result<()>,
+) {
+    for control in controls {
+        let scripts = vec![(control, hangup); 3];
+        let socket = runtime.block_on(reconnecting_socket(reads, Pace::Idle, scripts));
+        assert_gave_up(record(&socket.url), &socket, 1, lost);
+    }
+}
+
+/// Read reconnect rows in order across normal UTC rotation boundaries.
+/// A reconnect must never produce two files for the same occupied window.
+pub(crate) fn reconnect_books(dir: &Path) -> Vec<String> {
+    let duration_ns = crate::recorder_common::parse_segment_duration_env()
+        .unwrap()
+        .map(|duration| i64::try_from(duration.as_nanos()).unwrap());
+    let mut previous_end = None;
+    let (mut last, mut rows) = ((i64::MIN, i64::MIN), Vec::new());
+    let price = |level: &JsonValue| level["price"].as_f64();
+    for file in segment_files(dir) {
+        let mut file_end = None;
+        for row in segment_reader(&file) {
+            let row: JsonValue = apache_avro::from_value(&row.unwrap()).unwrap();
+            let number = row["sequenceNumber"].as_i64().unwrap();
+            let received = row["receivedTimestampNs"].as_i64().unwrap();
+            let end = crate::avro_files::live_segment_end_for(received, duration_ns);
+            assert_eq!(*file_end.get_or_insert(end), end, "multiple windows in {file:?}");
+            assert!(number >= last.0 && received >= last.1, "{row}");
+            last = (number, received);
+            let levels = row["payload"]["bids"].as_array().cloned();
+            let bids: Vec<f64> = levels.iter().flatten().filter_map(price).collect();
+            rows.push(format!("{} {bids:?}", row["eventType"].as_str().unwrap()));
+        }
+        assert!(file_end.is_some(), "empty segment: {file:?}");
+        assert_ne!(previous_end, file_end, "split window at {file:?}");
+        previous_end = file_end;
+    }
+    assert!(!rows.is_empty(), "no recorded rows under {dir:?}");
+    rows
+}
+
+/// The bid and ask prices of each whole book in `packets`, in order.
+pub(crate) fn whole_books(packets: &[monte_engine::MarketDataPacket]) -> Vec<(Vec<f64>, Vec<f64>)> {
+    let prices = |levels: &[monte_feed::FeedBookLevel]| -> Vec<f64> {
+        levels.iter().map(|level| level.price).collect()
+    };
+    packets
+        .iter()
+        .flat_map(|packet| packet.updates())
+        .filter_map(|update| update.as_book_snapshot())
+        .map(|book| (prices(&book.bids), prices(&book.asks)))
+        .collect()
 }
 
 /// Write a recorded instruments file listing `entries` under `dir`, and
@@ -345,12 +572,11 @@ pub(crate) fn with_recorder_env<T: serde::Serialize>(
         ("SEGMENT_SECONDS", None),
         ("AVRO_CODEC", Some("null")),
         ("AVRO_ZSTD_LEVEL", None),
-        ("MARKET_DATA_NATS_URL", None),
-        ("NATS_URL", None),
-        ("NATS_ADDR", None),
-        ("MARKET_DATA_CONFIG_REFRESH_SECONDS", Some("0")),
-        ("CONFIG_REFRESH_SECONDS", None),
+        // Scripted frames can wait for the environment lock and earlier
+        // recorder runs. Keep their trades fresh unless a test overrides this.
+        ("INITIAL_LOOKBACK_SECONDS", Some("60")),
     ];
+    all_vars.extend_from_slice(RECORDER_DEFAULTS);
     all_vars.extend_from_slice(vars);
     with_env(&all_vars, || body(&root));
     let _ = std::fs::remove_dir_all(&root);
@@ -370,4 +596,142 @@ where
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("recorder still running after 20s")))
     })
+}
+
+pub(crate) fn captured_envelopes(
+    payloads: &Mutex<Vec<Vec<u8>>>,
+    instrument: &str,
+    expected: usize,
+) -> Vec<crate::live_consume::ParsedEnvelope> {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let envelopes: Vec<_> = payloads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|raw| {
+                crate::live_consume::parse_market_data_envelope(raw).expect("decode live envelope")
+            })
+            .filter(|env| env.meta.instrument.as_str() == instrument)
+            .collect();
+        if envelopes.len() >= expected || Instant::now() >= deadline {
+            assert_eq!(envelopes.len(), expected, "{instrument} live envelopes");
+            return envelopes;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub(crate) fn parity_signals(instrument: &str) -> Vec<monte_config::SignalConfig> {
+    serde_json::from_value(serde_json::json!([
+        {
+            "id": "Microprice:book",
+            "type": "Microprice",
+            "instrument": instrument,
+            "exclude_own_orders": true
+        },
+        {
+            "id": "MarketDataCounter:updates",
+            "type": "MarketDataCounter",
+            "instrument": instrument,
+            "mode": "updates"
+        },
+        {
+            "id": "TradePacketAccumulatorImpulse:flow",
+            "type": "TradePacketAccumulatorImpulse",
+            "instrument": instrument,
+            "attr": "signed_quantity"
+        }
+    ]))
+    .unwrap()
+}
+
+/// Compare a single market's live envelopes with its archived rows.
+/// Flat updates carry venue time once per envelope, on the last row.
+/// Keep the original packets intact for the Engine comparison.
+pub(crate) fn assert_live_replay_equivalence(
+    instrument: monte_core::InstrumentId,
+    live: Vec<crate::live_consume::ParsedEnvelope>,
+    replay: Vec<monte_engine::MarketDataPacket>,
+    signals: &[monte_config::SignalConfig],
+) {
+    use monte_engine::MarketDataEngine;
+    use monte_signals::SignalRegistry;
+
+    assert!(!replay.is_empty());
+    assert_eq!(live.len(), replay.len(), "packet count");
+    let build = || {
+        MarketDataEngine::from_signal_configs(
+            signals,
+            [instrument.clone()],
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap()
+    };
+    let mut live_engine = build();
+    let mut replay_engine = build();
+    for (i, (envelope, archived)) in live.into_iter().zip(replay).enumerate() {
+        let packet = envelope
+            .packet
+            .unwrap_or_else(|| panic!("missing live packet {i}"));
+        assert_eq!(packet.timestamp(), archived.timestamp(), "packet {i}");
+        // Replay omits venue time when the recorder used receive time
+        // for both timestamps (for example, a synthetic unseed marker).
+        let last = &archived.updates().last().unwrap().header;
+        assert_eq!(
+            envelope.meta.event_ts_ns,
+            Some(last.venue_timestamp_ns.unwrap_or(last.timestamp_ns)),
+            "packet {i} venue time"
+        );
+        assert_eq!(
+            packet.updates().len(),
+            archived.updates().len(),
+            "packet {i} update count"
+        );
+        for (j, (actual, expected)) in packet.updates().iter().zip(archived.updates()).enumerate() {
+            let mut header = expected.header.clone();
+            // Binance and EdgeX publish full trade updates with per-trade venue time.
+            // Flat book updates and generic trades only carry the envelope time.
+            if header.source_exchange != monte_engine::SourceExchange::EdgeX
+                && !matches!(
+                    expected.payload,
+                    monte_engine::MarketDataUpdatePayload::PublicTrade(
+                        monte_feed::PublicTradeUpdate::Binance(_)
+                    )
+                )
+            {
+                header.venue_timestamp_ns = None;
+            }
+            assert_eq!(actual.header, header, "packet {i} update {j}");
+            assert_eq!(actual.payload, expected.payload, "packet {i} update {j}");
+        }
+
+        live_engine.on_packet_signal_notifications(packet);
+        replay_engine.on_packet_signal_notifications(archived);
+        live_engine.on_before_end_of_packet();
+        replay_engine.on_before_end_of_packet();
+        let a = live_engine.feeds.get(&instrument).unwrap();
+        let b = replay_engine.feeds.get(&instrument).unwrap();
+        assert_eq!(
+            a.buy_book().levels(),
+            b.buy_book().levels(),
+            "packet {i} bids"
+        );
+        assert_eq!(
+            a.sell_book().levels(),
+            b.sell_book().levels(),
+            "packet {i} asks"
+        );
+        for signal in signals {
+            let id = signal.id.as_ref().unwrap();
+            assert_eq!(
+                live_engine.signal_snapshot(id).unwrap(),
+                replay_engine.signal_snapshot(id).unwrap(),
+                "packet {i} {id}"
+            );
+        }
+        live_engine.on_after_packet();
+        replay_engine.on_after_packet();
+    }
 }

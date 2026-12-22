@@ -73,11 +73,15 @@ pub fn word_address(data: &[u8], index: usize, field: &str) -> Result<[u8; 20], 
     Ok(word[12..].try_into().unwrap())
 }
 
-/// The string an ABI `string` return holds, or a `bytes32` padded with
-/// zeros, as some older tokens return from `symbol()`.
+/// Decode and validate ERC-20 `symbol()`. Only legacy `bytes32` returns
+/// use NUL padding. Dynamic strings have an explicit byte length.
 pub fn decode_string(data: &[u8]) -> Result<String, String> {
     let text = if data.len() == 32 {
-        data
+        let end = data
+            .iter()
+            .rposition(|&byte| byte != 0)
+            .map_or(0, |i| i + 1);
+        &data[..end]
     } else {
         let offset = usize::try_from(word_u128(data, 0, "string offset")?)
             .map_err(|_| "string offset is too large".to_owned())?;
@@ -95,8 +99,12 @@ pub fn decode_string(data: &[u8]) -> Result<String, String> {
         data.get(len_end..str_end)
             .ok_or_else(|| "string is truncated".to_owned())?
     };
-    let text: Vec<u8> = text.iter().copied().take_while(|byte| *byte != 0).collect();
-    String::from_utf8(text).map_err(|_| "string is not UTF-8".to_owned())
+    if text.len() > crate::asset_symbol::MAX_BYTES {
+        return Err("token symbol is too long".to_owned());
+    }
+    let symbol = std::str::from_utf8(text).map_err(|_| "string is not UTF-8".to_owned())?;
+    crate::asset_symbol::validate("ERC-20", symbol)?;
+    Ok(symbol.to_owned())
 }
 
 /// A token as a market names it.
@@ -111,19 +119,35 @@ pub struct Token {
 
 impl Token {
     pub fn native() -> Self {
+        Self::native_for(NATIVE_SYMBOL, NATIVE_DECIMALS)
+    }
+
+    /// Native gas token descriptor for an arbitrary EVM chain.
+    pub fn native_for(symbol: &str, decimals: u32) -> Self {
         Self {
             address: address_hex(&[0; 20]),
-            symbol: NATIVE_SYMBOL.to_owned(),
-            decimals: NATIVE_DECIMALS,
+            symbol: symbol.to_owned(),
+            decimals,
         }
     }
 }
 
 /// The token at `address`: its `symbol()` and `decimals()`, or the native
-/// token for the zero address.
+/// token (`NATIVE_SYMBOL` / `NATIVE_DECIMALS`) for the zero address.
 pub async fn fetch_token(call: &impl ViewCall, address: [u8; 20]) -> Result<Token, String> {
+    fetch_token_with_native(call, address, NATIVE_SYMBOL, NATIVE_DECIMALS).await
+}
+
+/// The token at `address`, using `(native_symbol, native_decimals)` for the
+/// zero address so non-Monad EVM chains resolve their own gas token symbol.
+pub async fn fetch_token_with_native(
+    call: &impl ViewCall,
+    address: [u8; 20],
+    native_symbol: &str,
+    native_decimals: u32,
+) -> Result<Token, String> {
     if address == [0; 20] {
-        return Ok(Token::native());
+        return Ok(Token::native_for(native_symbol, native_decimals));
     }
     let to = address_hex(&address);
     let symbol = decode_string(&view(call, &to, "symbol()", &[]).await?)
@@ -140,16 +164,22 @@ pub async fn fetch_token(call: &impl ViewCall, address: [u8; 20]) -> Result<Toke
 }
 
 /// A name part from a venue's spelling: uppercase ASCII letters and digits
-/// only, so `XAUt0` is `XAUT0` and `cbBTC` is `CBBTC`.
+/// only, normalizing Tether's `"USD₮0"` (`₮` -> `T`) so omnichain USDT0 keeps
+/// its canonical quote name (`USDT0`), while `XAUt0` is `XAUT0` and `cbBTC` is `CBBTC`.
 pub fn symbol_part(venue: &str, value: &str) -> Result<String, String> {
+    crate::asset_symbol::validate(venue, value)?;
     let part: String = value
         .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|ch| ch.to_ascii_uppercase())
+        .filter_map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                Some(ch.to_ascii_uppercase())
+            } else if ch == '₮' {
+                Some('T')
+            } else {
+                None
+            }
+        })
         .collect();
-    if part.is_empty() {
-        return Err(format!("{venue} name {value:?} has no letters or digits"));
-    }
     Ok(part)
 }
 
@@ -296,8 +326,40 @@ mod tests {
     }
 
     #[test]
+    fn token_symbols_are_checked_before_copying_or_normalizing() {
+        fn dynamic(bytes: &[u8]) -> Vec<u8> {
+            let mut data = vec![0; 64];
+            data[31] = 32;
+            data[63] = u8::try_from(bytes.len()).unwrap();
+            data.extend_from_slice(bytes);
+            data.resize(data.len().next_multiple_of(32), 0);
+            data
+        }
+
+        for bytes in [
+            b"".as_slice(),
+            b"A\0B",
+            b"A\0",
+            b"\xff",
+            b"<USDC>",
+            &[b'A'; 65],
+        ] {
+            assert!(decode_string(&dynamic(bytes)).is_err());
+        }
+        let mut padded = [0; 32];
+        padded[..3].copy_from_slice(b"A\0B");
+        assert!(decode_string(&padded).is_err());
+        assert_eq!(
+            decode_string(&dynamic("USD₮0".as_bytes())).unwrap(),
+            "USD₮0"
+        );
+        assert!(symbol_part("TEST", "<USDC>").is_err());
+    }
+
+    #[test]
     fn name_parts_keep_letters_and_digits() {
         assert_eq!(symbol_part("TEST", "XAUt0").unwrap(), "XAUT0");
+        assert_eq!(symbol_part("TEST", "USD₮0").unwrap(), "USDT0");
         assert_eq!(symbol_part("TEST", "SOL_v2").unwrap(), "SOLV2");
         assert_eq!(symbol_part("TEST", "weETH").unwrap(), "WEETH");
         assert_eq!(symbol_part("TEST", "BRK.B").unwrap(), "BRKB");

@@ -11,14 +11,19 @@
 - **Crossing and IOC orders fill at once against visible real liquidity,** at
   the resting real order's price. Liquidity they take stays taken, and an
   IOC's unfilled remainder expires.
-- **The model is deterministic and simplified:** no gas, simulated orders
-  never match each other, and only GTC limit and IOC orders. Fills pay the
-  instrument's maker or taker fee.
+- **The model is deterministic and simplified:** simulated orders never match
+  each other, only [GTC](../../trading-primer.md#7-quant-jargon-cheat-sheet)
+  (Good-Til-Canceled resting limit) and IOC orders are supported, and fills pay
+  the instrument's maker or taker fee (plus gas only where `gas` lists the
+  instrument).
 
 Read [Execution And Simulator Semantics](../execution-and-simulator-semantics.md)
 first for the simulation loop and latency. Level venues:
 [Level Venues](level-venues.md) and
 [Level Venue Measurements](level-venue-measurements.md).
+
+When adding a venue or changing fill rules, use the
+[Simulator Invariants](../../checklists/simulator-invariants.md) checklist.
 
 ## Contents
 
@@ -43,19 +48,21 @@ first for the simulation loop and latency. Level venues:
 
 | Venue kind | Venues | Queue position |
 | --- | --- | --- |
-| Order-by-order | Kuru, KURU2, Perpl, Crystal | Behind the named resting orders ([Queue Model](#queue-model)) |
-| Level | Binance, Bitget, Bybit, Coinbase, Extended, Gate, HelloTrade, Hyperliquid, Kraken, Lighter, OKX | Estimated from the levels ([Level Venues](level-venues.md)) |
+| Order-by-order | Aftermath Perps, Kuru, KURU2, Crystal | Behind the named resting orders ([Queue Model](#queue-model)) |
+| Level | ATLAS, Based, Binance, Bitget, Bybit, CDC, Coinbase, EdgeX, Extended, Gate, HelloTrade, Hyperliquid, Kalshi, Kraken, KuCoin, Lighter, OKX, Ondo, Polymarket, QFEX, Travix, Upbit | Estimated from the levels ([Level Venues](level-venues.md)) |
+| Pendle LOB | PENDLELOB | Estimated by implied-APY bucket ([Level Venues](level-venues.md#pendle-lob-apy-keyed-levels)) |
+| AMM curve | UNIV3, UNIV4 (`Clmm`), PENDLE (`PendleAmm`, IOC swaps only) | No FIFO queue; IOC swaps walk the drawn curve levels (UNIV3/UNIV4 also allow resting range orders with no queue ahead; PENDLE rejects passive orders) |
 
 Strategy simulation rejects a simulator on any other instrument, including
-Databento (no queue model wired in), CDC, KuCoin, Polymarket, and Upbit
-(market-data-only), and UNIV3 and
-UNIV4 pools, which fill against their curve rather than behind a queue.
+Databento (no queue model wired in) and SLIPSTREAM (dynamic fees).
 
 ## Queue Model
 
-The source book is held as real orders keyed by side, price, and source
-order ID. Snapshots rebuild the real queues; incremental updates insert,
-resize, move, or remove individual real orders.
+Orders at each price level fill in FIFO (price-time priority) order: earlier
+resting orders execute before later ones. The source book is held as real
+orders keyed by side, price, and source order ID. Snapshots rebuild the real
+queues; incremental updates insert, resize, move, or remove individual real
+orders.
 
 - **Joining.** An accepted simulated limit order attaches behind the last real
   order at its price, or at the front of the level if there is none. Simulated
@@ -81,7 +88,8 @@ a book message can fill them too; see
 
 ### Trade-throughs
 
-A trade worse than our resting price fills our order:
+A trade at a worse price for the taker than our resting order fills us — the
+taker would have matched our better price first:
 
 - A sell fills when a buy trade prints above its price.
 - A buy fills when a sell trade prints below its price.
@@ -107,8 +115,9 @@ Rules:
 A trade at our price fills our order only when queue position says it reached
 it.
 
-- **Order-identified trades** (such as Kuru and Perpl maker-fill events): the
-  simulator walks a synthetic queue of:
+- **Order-identified trades** (such as Kuru, KURU2, and Crystal maker-fill
+  events, which name the specific resting order that was hit): the simulator
+  walks a synthetic queue of:
   1. simulated front-of-level orders.
   2. each real source order.
   3. simulated orders attached behind each real source order.
@@ -124,7 +133,8 @@ it.
 ### Same-Price Corner Case
 
 The source feed has three sell orders at one price, and we submit two
-simulated sells, `O1 = 2` in front of `A` and `O2 = 2` in front of `B`:
+simulated sells, `O1 = 2` in front of `A` and `O2 = 2` in front of `B`
+(resting before `A` and `B` arrived):
 
 ```text
 source:     A = 3, B = 2, C = 4

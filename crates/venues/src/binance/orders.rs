@@ -22,7 +22,8 @@ mod events;
 mod replies;
 mod settle;
 
-pub(crate) use settle::{RestOrderStatus, RestTrade};
+pub(crate) use settle::RestOrderStatus;
+pub(crate) use crate::binance_compat::{FillInput, RestTrade};
 
 use super::Category;
 use super::signing::BinanceSigner;
@@ -39,10 +40,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CancelState {
     None,
-    /// Early cancel rejected as `-2011` while placement was still in flight;
-    /// re-sent once placement is acknowledged.
+    /// An early cancel got `-2011` or cancel-all raced placement.
+    /// Send a targeted cancel once placement is acknowledged.
     Deferred,
     Sent,
+    /// USD-M REST success does not identify which placements it canceled.
+    DeferredAfterRestCancelAll,
+    RetryAfterRestCancelAll,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +132,8 @@ pub(crate) struct BinanceOrders {
     next_cloid_seq: u64,
     next_ws_req_id: u64,
     pub(crate) orders: HashMap<InternalOrderId, Order>,
+    // Avoid scanning order history on every user stream update.
+    has_deferred_cancels: bool,
     pub(crate) by_cloid: HashMap<String, InternalOrderId>,
     pub(crate) by_oid: HashMap<u64, InternalOrderId>,
     pub(crate) inflight: HashMap<String, InflightRequest>,
@@ -173,6 +179,7 @@ impl BinanceOrders {
             next_cloid_seq: 1,
             next_ws_req_id: 1,
             orders: HashMap::new(),
+            has_deferred_cancels: false,
             by_cloid: HashMap::new(),
             by_oid: HashMap::new(),
             inflight: HashMap::new(),
@@ -630,17 +637,15 @@ impl BinanceOrders {
                 && !order.terminal
             {
                 order.cancel = CancelState::Sent;
+                order.cancel_early = order.placing && !order.accepted;
                 ids.push(request.internal_order_id.clone());
             }
         }
         if ids.is_empty() && !self.has_open_orders() {
             return CancelAllAction::NothingOpen;
         }
-        for order in self.orders.values_mut() {
-            if !order.terminal && order.cancel == CancelState::None {
-                order.cancel = CancelState::Sent;
-            }
-        }
+        // An instrument-wide cancel can also close orders outside the request,
+        // e.g. a parent restored by a failed modify. Keep their own cancel state.
         match self.category {
             Category::Spot => {
                 let mut params = BTreeMap::new();
@@ -663,16 +668,28 @@ impl BinanceOrders {
 
     /// Build any deferred early cancels whose placement was just acknowledged.
     pub(crate) fn drain_deferred_cancels(&mut self, timestamp_ms: u64) -> Vec<OutboundWsRequest> {
-        let ready: Vec<(InternalOrderId, String)> = self
-            .orders
-            .values_mut()
-            .filter(|order| !order.terminal && order.accepted && order.cancel == CancelState::Deferred)
-            .map(|order| {
-                order.cancel = CancelState::Sent;
-                order.cancel_early = false;
-                (order.internal_order_id.clone(), order.client_order_id.clone())
-            })
-            .collect();
+        if !self.has_deferred_cancels {
+            return Vec::new();
+        }
+        self.has_deferred_cancels = false;
+        let mut ready = Vec::new();
+        for order in self.orders.values_mut() {
+            if order.terminal || order.ending.is_some() {
+                continue;
+            }
+            let sent = match order.cancel {
+                CancelState::Deferred => CancelState::Sent,
+                CancelState::DeferredAfterRestCancelAll => CancelState::RetryAfterRestCancelAll,
+                _ => continue,
+            };
+            if !order.accepted {
+                self.has_deferred_cancels = true;
+                continue;
+            }
+            order.cancel = sent;
+            order.cancel_early = false;
+            ready.push((order.internal_order_id.clone(), order.client_order_id.clone()));
+        }
         ready
             .into_iter()
             .map(|(internal_order_id, cloid)| {
@@ -928,20 +945,6 @@ pub(crate) fn classify_reject(code: i64, msg: &str, is_cancel: bool) -> RejectRe
         }
         _ => RejectReason::VenueError(detail),
     }
-}
-
-/// Normalized fill fields shared by stream events and REST recovery trades.
-pub(crate) struct FillInput<'a> {
-    pub(crate) internal_order_id: &'a InternalOrderId,
-    pub(crate) order_id: u64,
-    pub(crate) trade_id: u64,
-    pub(crate) price: f64,
-    pub(crate) qty_str: &'a str,
-    pub(crate) commission: f64,
-    pub(crate) commission_asset: Option<&'a str>,
-    pub(crate) is_maker: bool,
-    pub(crate) reported_filled: bool,
-    pub(crate) stamp: Stamp,
 }
 
 /// Fatal if `err` is unrecoverable; helper to keep reply/event signatures clean.

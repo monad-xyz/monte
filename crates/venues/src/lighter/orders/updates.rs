@@ -179,10 +179,10 @@ impl LighterOrders {
             // Failed before it was applied: no nonce consumed, and every
             // later transaction already sent fails too.
             Some(0) => {
-                let Some(entry) = self.take_tracked_tx(hash) else {
+                let Some((key, entry)) = self.take_tracked_tx(hash) else {
                     return;
                 };
-                self.next_nonce = None;
+                self.keys[key].next_nonce = None;
                 let reason = RejectReason::VenueError(format!(
                     "Lighter dropped the transaction: {}",
                     tx.raw
@@ -190,7 +190,7 @@ impl LighterOrders {
                 self.refuse(entry, reason, now, events);
             }
             Some(2) => {
-                let Some(entry) = self.take_tracked_tx(hash) else {
+                let Some((_, entry)) = self.take_tracked_tx(hash) else {
                     return;
                 };
                 let error = tx
@@ -452,7 +452,13 @@ impl LighterOrders {
         if trade.market_id != Some(self.units.market_index) {
             return Ok(());
         }
-        let account = self.context.account_index;
+        if trade
+            .trade_id
+            .is_some_and(|id| self.seen_trades.contains(&id))
+        {
+            return Ok(());
+        }
+        let account = self.keys[0].context.account_index;
         let bid = trade.bid_account_id == Some(account);
         let ask = trade.ask_account_id == Some(account);
         let side = match (bid, ask) {
@@ -485,9 +491,6 @@ impl LighterOrders {
                 trade.raw
             )));
         };
-        if self.seen_trades.contains(&trade_id) {
-            return Ok(());
-        }
         let (client_id, order_id) = match side {
             Side::Buy => (trade.bid_client_id, trade.bid_id),
             Side::Sell => (trade.ask_client_id, trade.ask_id),

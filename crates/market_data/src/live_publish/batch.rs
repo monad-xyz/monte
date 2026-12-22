@@ -22,6 +22,7 @@ use super::{
 pub(crate) struct LiveBatcher {
     publisher: BestEffortNatsPublisher,
     header: LiveEnvelopeHeader,
+    instrument_id: monte_core::InstrumentId,
     next_sequence: i64,
     pending: Option<PendingEnvelope>,
 }
@@ -36,12 +37,21 @@ struct PendingEnvelope {
 
 impl LiveBatcher {
     pub(crate) fn new(publisher: BestEffortNatsPublisher, header: LiveEnvelopeHeader) -> Self {
+        let instrument_id = monte_core::InstrumentId::from(super::envelope_instrument_id(
+            &header.market.exchange,
+            &header.market.instrument,
+        ));
         Self {
             publisher,
             header,
+            instrument_id,
             next_sequence: 0,
             pending: None,
         }
+    }
+
+    pub(crate) fn instrument_id(&self) -> &monte_core::InstrumentId {
+        &self.instrument_id
     }
 
     /// Adds one event's updates to the envelope of its receive time, first
@@ -109,6 +119,24 @@ impl LiveBatcher {
             .sequence
     }
 
+    /// Flushes the pending envelope if it already holds updates with a
+    /// different `(event_ts_ns, source_sequence)`. Used by sequence-gated
+    /// venues (ATLAS) so book, BBO, and trade frames arriving in one socket
+    /// read keep their individual venue timestamps and source sequences.
+    pub(crate) fn flush_if_metadata_differs(
+        &mut self,
+        event_ts_ns: i64,
+        source_sequence: Option<i64>,
+    ) {
+        if self.pending.as_ref().is_some_and(|pending| {
+            !pending.updates.is_empty()
+                && (pending.event_ts_ns != event_ts_ns
+                    || pending.source_sequence != source_sequence)
+        }) {
+            self.flush();
+        }
+    }
+
     /// Publishes the pending envelope, if any.
     pub(crate) fn flush(&mut self) {
         let Some(pending) = self.pending.take() else {
@@ -137,7 +165,7 @@ impl LiveBatcher {
     }
 
     #[cfg(test)]
-    fn pending_updates(&self) -> Option<&[LiveMarketDataUpdate]> {
+    pub(crate) fn pending_updates(&self) -> Option<&[LiveMarketDataUpdate]> {
         self.pending
             .as_ref()
             .map(|pending| pending.updates.as_slice())

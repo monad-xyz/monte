@@ -9,6 +9,7 @@
 //! [`speculative`] publishes a second live stream channel from proposed
 //! blocks, with the same venue, to a book of its own.
 pub(crate) mod engine;
+pub(crate) mod event_stream;
 pub(crate) mod files;
 pub(crate) mod live;
 pub(crate) mod proposed_logs;
@@ -26,7 +27,6 @@ use anyhow::Result;
 use apache_avro::{Schema, types::Value as AvroValue};
 use serde_json::Value as JsonValue;
 use std::path::Path;
-use window_writer::Persisted;
 
 /// The incremental row field holding when the recorder received the row's
 /// block. Every on-chain venue's incremental schema ends with it.
@@ -187,6 +187,15 @@ impl HeldMarkets {
     }
 }
 
+/// What window-boundary [`OnchainVenue::verify`] changed on the venue's books.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct VerifyOutcome {
+    /// Normalized book updates produced by verification (e.g. dynamic fee repricing).
+    pub updates: Vec<(usize, MarketDataUpdate)>,
+    /// Whether verification changed any market state (fee refresh or chain repair).
+    pub state_changed: bool,
+}
+
 /// The venue-specific half of the pipeline.
 pub(crate) trait OnchainVenue {
     /// Every market's book at a block boundary. Cloned when the proposed
@@ -200,6 +209,27 @@ pub(crate) trait OnchainVenue {
     /// ([`RECEIVED_TIMESTAMP_FIELD`]): the engine sets it on every row, to
     /// when the block was received live, else null.
     fn datasets(&self) -> Datasets;
+    /// Optional archive subdirectory under `datasets().root_dir` (e.g., chain
+    /// ID for multi-chain CLMM recorders: `univ3/<chain_id>/...`). Also scopes
+    /// the archive writer lock via `archive_lock::claim_category`. `None` uses
+    /// `datasets().root_dir` directly and claims the whole venue.
+    fn archive_category(&self) -> Option<String> {
+        None
+    }
+    /// Root directory under `root` holding this venue's `incremental`/`snapshot`
+    /// streams (`<root>/<root_dir>/<category>` when categorized, else `<root>/<root_dir>`).
+    fn archive_root(&self, root: &Path) -> std::path::PathBuf {
+        let venue_root = root.join(self.datasets().root_dir);
+        match self.archive_category() {
+            Some(category) => venue_root.join(category),
+            None => venue_root,
+        }
+    }
+    /// Optional legacy archive root to check alongside `archive_root` when
+    /// resuming or announcing unspooled files after an in-place layout upgrade.
+    fn legacy_archive_root(&self, _root: &Path) -> Option<std::path::PathBuf> {
+        None
+    }
     fn markets(&self) -> &[MarketKey];
     /// `eth_getLogs` filter objects, without the block range.
     fn log_filters(&self) -> Vec<JsonValue>;
@@ -253,6 +283,17 @@ pub(crate) trait OnchainVenue {
         timestamp_ns: i64,
     ) -> Result<Option<AvroValue>>;
 
+    /// Advance time-dependent books before the first block of a snapshot interval.
+    /// Existing subscribers skip recorder snapshots, so publish these changes separately.
+    fn live_boundary(
+        &self,
+        _state: &mut Self::State,
+        _timestamp_ns: i64,
+        _first_block: u64,
+    ) -> Vec<(usize, MarketDataUpdate)> {
+        Vec::new()
+    }
+
     /// Live-feed snapshot of `market`'s book, if the venue publishes one.
     fn live_snapshot(
         &self,
@@ -260,16 +301,6 @@ pub(crate) trait OnchainVenue {
         market: usize,
         timestamp_ns: i64,
     ) -> Option<MarketDataUpdate>;
-
-    /// Whatever a venue cannot rebuild from its archive, taken as of a
-    /// window's end and written after that window's files. Taking it is on
-    /// the recording task, so it should only copy what it needs; the
-    /// returned write may run on the window writer's thread. Most venues
-    /// need nothing: their book comes from the archive, and a row records
-    /// everything a consumer reads.
-    fn persisted(&self, _root: &Path, _state: &Self::State) -> Option<Persisted> {
-        None
-    }
 
     /// Compare the book with the chain after block `at` and repair drift.
     /// Called once per window, but not while any market is held (see
@@ -280,17 +311,8 @@ pub(crate) trait OnchainVenue {
     /// returned `Err` without stopping recording. Implementations must remain
     /// cancel-safe: do not leave `state` partially mutated across `.await`
     /// points.
-    async fn verify(&self, _state: &mut Self::State, _at: &BlockRef) -> Result<()> {
-        Ok(())
-    }
-
-    /// The next block after `after` this venue must act on even when it has
-    /// no logs there, for example an order expiry that records its own row.
-    /// The engine applies that block with an empty log slice, and asks again
-    /// after each block, so applying one may schedule another. `None`, the
-    /// default, means a venue only ever acts on blocks that carry its logs.
-    fn next_scheduled_block(&self, _state: &Self::State, _after: u64) -> Option<u64> {
-        None
+    async fn verify(&self, _state: &mut Self::State, _at: &BlockRef) -> Result<VerifyOutcome> {
+        Ok(VerifyOutcome::default())
     }
 
     /// Pick up a market-list change, for example from a config watcher, and

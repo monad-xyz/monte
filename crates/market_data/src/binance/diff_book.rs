@@ -1,52 +1,75 @@
 //! Recording a Binance diff-depth book.
 //!
-//! Each market's diffs go through [`BookSync`]; what reaches the archive and
-//! the live stream is the book as it is in sync, never a diff applied to a
-//! book known to be wrong:
+//! Each market's canonical diffs (`@depth@100ms` on JSON, `@depth` on Spot SBE)
+//! go through [`BookSync`]; what reaches the archive and the live stream is the
+//! book as it is in sync, never a diff applied to a book known to be wrong:
 //!
 //! - a REST snapshot, as a `Snapshot` record, once it bridges the diffs held
 //!   for it, followed by those diffs as `L2Update` records. They are stamped
 //!   with the time the snapshot was accepted, the moment the book they build
 //!   became known, so they replay in one packet after the snapshot. Their own
 //!   `E` and `T` are kept. Diffs the snapshot already holds are not archived.
-//! - each diff that continues the book, as an `L2Update` record.
-//! - after a lost diff, an empty `Snapshot` record: the book is unknown until
-//!   the next REST snapshot, and a consumer sees no prices rather than wrong
-//!   ones.
-//! - every minute while in sync, the recorder's own book as a `Snapshot`
-//!   record, so a replay starting mid-stream can seed from the newest one
-//!   (`replay::level_archive`). Its `sourceSequence` is the last update id it
-//!   holds.
+//! - each canonical diff that continues the book, as an `L2Update` record.
+//! - on USD-M Futures with `BINANCE_USDM_FAST_DEPTH=true`, contiguous
+//!   `@depth@0ms` fast diffs are arbitrated ahead of `@depth@100ms` by update
+//!   ID (`u`/`pu`); any `@depth@0ms` gap or stall falls back seamlessly to
+//!   `@depth@100ms` without clearing the book or requesting a REST snapshot.
+//! - after a lost canonical diff, an empty `Snapshot` record: the book is
+//!   unknown until the next REST snapshot, and a consumer sees no prices rather
+//!   than wrong ones. A lost connection does the same for every market.
+//! - every minute while in sync, the recorder's own canonical book as a
+//!   `Snapshot` record, so a replay starting mid-stream can seed from the
+//!   newest one (`replay::binance`). Its `sourceSequence` is the last canonical
+//!   update id it holds.
 
-use super::book_sync::{BookSync, DepthDiff, DepthSequencing, DiffOutcome, SnapshotRejection};
-use super::depth_snapshot::{self, DepthSnapshot, FIRST_RETRY_DELAY, MAX_RETRY_DELAY};
-use crate::local_book::LocalBook;
+use super::book_sync::{BookSync, DepthDiff, DepthSequencing, DiffOutcome};
+use crate::binance::depth_snapshot::{SnapshotRequest, SnapshotResult};
 use super::{
     BinanceCategory, BinanceEvent, BinancePayload, BookStream, CategoryApp, VENUE, WsDepth,
     levels_from_ws,
 };
+use crate::background_avro_writer::WriterQueue;
 use crate::level_events::{Level, LevelChange};
 use crate::recorder_common::{next_image_ns, now_timestamp_ns, timestamp_ms_to_ns};
-use monte_core::Side;
 use anyhow::Result;
-use tokio::sync::mpsc::UnboundedSender;
+use monte_core::Side;
 use tokio::time::{Duration, Instant};
 
 /// How often retries and minute images are checked. Its own rather than
 /// `recorder_common::IMAGE_TICK` because retries share it.
 pub(super) const TICK: Duration = Duration::from_millis(100);
 
+/// Tracks USD-M `@depth@0ms` fast-path contiguity relative to canonical
+/// `@depth@100ms`. A `@depth@0ms` gap sets `broken = true` and drops further
+/// fast diffs until the very next canonical `@depth@100ms` frame re-anchors it.
+#[derive(Default)]
+struct FastDepthTracker {
+    fast_u: Option<i64>,
+    broken: bool,
+}
+
+impl FastDepthTracker {
+    fn on_canonical(&mut self, canonical_u: i64) {
+        if self.broken || self.fast_u.is_none_or(|f| canonical_u >= f) {
+            self.fast_u = Some(canonical_u);
+            self.broken = false;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.fast_u = None;
+        self.broken = false;
+    }
+}
+
 /// One market's diff-depth state.
 pub(super) struct DiffBook {
     sync: BookSync<BinanceEvent>,
-    book: LocalBook,
-    fetch_in_flight: bool,
-    /// When to fetch again after a failed or unbridged snapshot.
-    retry_at: Option<Instant>,
-    retry_delay: Duration,
+    fast_depth: FastDepthTracker,
+    request: SnapshotRequest,
     /// When the next minute image is due, once the book is in sync.
     next_image_ns: Option<i64>,
-    /// Receive time of the last venue book message applied to `book`.
+    /// Receive time of the last venue book message applied to the book.
     last_book_received_ns: Option<i64>,
 }
 
@@ -58,65 +81,21 @@ impl DiffBook {
         };
         (stream == BookStream::Diff).then(|| Self {
             sync: BookSync::new(sequencing),
-            book: LocalBook::default(),
-            fetch_in_flight: false,
-            retry_at: None,
-            retry_delay: FIRST_RETRY_DELAY,
+            fast_depth: FastDepthTracker::default(),
+            request: SnapshotRequest::default(),
             next_image_ns: None,
             last_book_received_ns: None,
         })
     }
 
-    fn schedule_retry(&mut self, now: Instant) {
-        self.retry_at = Some(now + self.retry_delay);
-        self.retry_delay = (self.retry_delay * 2).min(MAX_RETRY_DELAY);
-    }
-}
-
-/// A fetched snapshot, or why it could not be fetched.
-pub(super) struct SnapshotResult {
-    symbol: String,
-    snapshot: Result<DepthSnapshot>,
-}
-
-/// Fetches REST snapshots off the websocket loop, sending each back as a
-/// [`SnapshotResult`].
-pub(super) struct SnapshotFetcher {
-    http: reqwest::Client,
-    base_url: String,
-    category: BinanceCategory,
-    limit: u16,
-    results: UnboundedSender<SnapshotResult>,
-}
-
-impl SnapshotFetcher {
-    pub(super) fn new(
-        http: reqwest::Client,
-        base_url: String,
-        category: BinanceCategory,
-        limit: u16,
-        results: UnboundedSender<SnapshotResult>,
-    ) -> Self {
-        Self {
-            http,
-            base_url,
-            category,
-            limit,
-            results,
-        }
-    }
-
-    fn spawn(&self, symbol: String) {
-        let http = self.http.clone();
-        let base_url = self.base_url.clone();
-        let category = self.category;
-        let limit = self.limit;
-        let results = self.results.clone();
-        tokio::spawn(async move {
-            let snapshot = depth_snapshot::fetch(&http, &base_url, category, &symbol, limit).await;
-            // The loop has stopped if nobody receives it.
-            let _ = results.send(SnapshotResult { symbol, snapshot });
-        });
+    /// Start over, as before the first diff. A fetch in flight seeds the book
+    /// only if it bridges the diffs that arrive from here on.
+    fn forget(&mut self) {
+        self.sync.reset();
+        self.fast_depth.reset();
+        self.request.reset_backoff();
+        self.next_image_ns = None;
+        self.last_book_received_ns = None;
     }
 }
 
@@ -127,13 +106,6 @@ impl CategoryApp {
         data: WsDepth<'_>,
         received_timestamp_ns: i64,
     ) -> Result<()> {
-        let category = self.category;
-        let (Some(market), Some(diff_book)) = (
-            self.markets.get_mut(&symbol),
-            self.diff_books.get_mut(&symbol),
-        ) else {
-            return Ok(());
-        };
         let (Some(first_update_id), Some(final_update_id)) = (data.update_id, data.final_update_id)
         else {
             anyhow::bail!("{VENUE} {symbol} diff is missing U or u");
@@ -156,28 +128,123 @@ impl CategoryApp {
             timestamp_ns,
             event_timestamp_ns,
             received_timestamp_ns,
-            category,
+            category: self.category,
             symbol: symbol.clone(),
             source_sequence: Some(final_update_id),
             first_update_id: Some(first_update_id),
             previous_final_update_id: data.previous_final_update_id,
             st: data.st,
+            fast_depth: false,
             payload: BinancePayload::L2Update { changes },
+        };
+        self.handle_canonical_depth_diff_event(
+            symbol,
+            first_update_id,
+            final_update_id,
+            data.previous_final_update_id,
+            event,
+        )
+    }
+
+    /// Arbitrate an unofficial USD-M `@depth@0ms` fast diff alongside canonical
+    /// `@depth@100ms`. Only strictly contiguous frames (`pu == expected_u`,
+    /// `u > expected_u`) are emitted; any gap or stall falls back seamlessly to
+    /// `@depth@100ms` without disturbing `BookSync` or requesting a REST snapshot.
+    pub(super) fn handle_fast_depth_diff(
+        &mut self,
+        symbol: String,
+        data: WsDepth<'_>,
+        received_timestamp_ns: i64,
+    ) -> Result<()> {
+        let (Some(market), Some(diff_book)) = (
+            self.markets.get_mut(&symbol),
+            self.diff_books.get_mut(&symbol),
+        ) else {
+            return Ok(());
+        };
+        let Some(canonical_u) = diff_book.sync.last_update_id() else {
+            return Ok(());
+        };
+        if diff_book.fast_depth.broken {
+            return Ok(());
+        }
+        let (Some(first_update_id), Some(final_update_id)) = (data.update_id, data.final_update_id)
+        else {
+            return Ok(());
+        };
+        let expected_pu = diff_book.fast_depth.fast_u.unwrap_or(canonical_u);
+        if final_update_id <= expected_pu {
+            return Ok(());
+        }
+        if data.previous_final_update_id != Some(expected_pu) {
+            diff_book.fast_depth.broken = true;
+            eprintln!(
+                "{VENUE} {} {symbol} @depth@0ms gap (pu={:?}, expected={expected_pu}); \
+                 falling back to @depth@100ms until next canonical diff",
+                self.category.as_str(),
+                data.previous_final_update_id
+            );
+            return Ok(());
+        }
+        diff_book.fast_depth.fast_u = Some(final_update_id);
+
+        let event_timestamp_ns = data
+            .event_time_ms
+            .map(|value| timestamp_ms_to_ns(VENUE, value))
+            .transpose()?;
+        let timestamp_ns = data
+            .transaction_time_ms
+            .map(|value| timestamp_ms_to_ns(VENUE, value))
+            .transpose()?
+            .or(event_timestamp_ns)
+            .unwrap_or(received_timestamp_ns);
+        let changes = level_changes(
+            levels_from_ws(data.bids, "fast diff bid")?,
+            levels_from_ws(data.asks, "fast diff ask")?,
+        );
+        let event = BinanceEvent {
+            timestamp_ns,
+            event_timestamp_ns,
+            received_timestamp_ns,
+            category: self.category,
+            symbol,
+            source_sequence: Some(final_update_id),
+            first_update_id: Some(first_update_id),
+            previous_final_update_id: data.previous_final_update_id,
+            st: data.st,
+            fast_depth: true,
+            payload: BinancePayload::L2Update { changes },
+        };
+        diff_book.last_book_received_ns = Some(received_timestamp_ns);
+        market.append_fast_l2_event(final_update_id, event)
+    }
+
+    pub(super) fn handle_canonical_depth_diff_event(
+        &mut self,
+        symbol: String,
+        first_update_id: i64,
+        final_update_id: i64,
+        previous_final_update_id: Option<i64>,
+        event: BinanceEvent,
+    ) -> Result<()> {
+        let category = self.category;
+        let received_timestamp_ns = event.received_timestamp_ns;
+        let (Some(market), Some(diff_book)) = (
+            self.markets.get_mut(&symbol),
+            self.diff_books.get_mut(&symbol),
+        ) else {
+            return Ok(());
         };
         let request_snapshot = match diff_book.sync.handle_diff(DepthDiff {
             first_update_id,
             final_update_id,
-            previous_final_update_id: data.previous_final_update_id,
+            previous_final_update_id,
             value: event,
         }) {
             DiffOutcome::Apply(event) => {
-                // Publish before the local book catches up: only the minute
-                // image reads it, and a large diff takes as long to apply as
-                // to publish.
-                let sequence_number = market.publish(&event);
+                diff_book.fast_depth.on_canonical(final_update_id);
                 diff_book.last_book_received_ns = Some(event.received_timestamp_ns);
-                apply_changes(&mut diff_book.book, &event);
-                market.archive(event, sequence_number)?;
+                market.append_event(event)?;
                 false
             }
             DiffOutcome::Skip => false,
@@ -188,7 +255,7 @@ impl CategoryApp {
                      clearing the book until a snapshot bridges it",
                     category.as_str()
                 );
-                diff_book.book.clear();
+                diff_book.fast_depth.reset();
                 diff_book.next_image_ns = None;
                 diff_book.last_book_received_ns = None;
                 market.append_event(snapshot_event(
@@ -203,9 +270,7 @@ impl CategoryApp {
                 request_snapshot
             }
         };
-        if request_snapshot && !diff_book.fetch_in_flight {
-            diff_book.fetch_in_flight = true;
-            diff_book.retry_at = None;
+        if request_snapshot && diff_book.request.start() {
             self.fetcher.spawn(symbol);
         }
         Ok(())
@@ -220,35 +285,16 @@ impl CategoryApp {
         ) else {
             return Ok(());
         };
-        diff_book.fetch_in_flight = false;
-        let snapshot = match snapshot {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                eprintln!("{error:#}; retrying");
-                diff_book.schedule_retry(Instant::now());
-                return Ok(());
-            }
+        let Some((snapshot, replay)) = diff_book.request.accept(
+            &mut diff_book.sync,
+            snapshot,
+            VENUE,
+            category.as_str(),
+            &symbol,
+        ) else {
+            return Ok(());
         };
-        let replay = match diff_book.sync.accept_snapshot(snapshot.last_update_id) {
-            Ok(replay) => replay,
-            Err(SnapshotRejection::NotAwaited) => return Ok(()),
-            Err(SnapshotRejection::DoesNotBridge {
-                last_update_id,
-                diff,
-            }) => {
-                eprintln!(
-                    "{VENUE} {} {symbol} snapshot lastUpdateId={last_update_id} does not \
-                     bridge buffered diff {diff}; fetching another",
-                    category.as_str()
-                );
-                diff_book.schedule_retry(Instant::now());
-                return Ok(());
-            }
-        };
-        diff_book.retry_delay = FIRST_RETRY_DELAY;
-        diff_book.retry_at = None;
         let accepted_ns = now_timestamp_ns()?;
-        diff_book.book.reset(&snapshot.bids, &snapshot.asks);
         let event_timestamp_ns = snapshot
             .event_time_ms
             .map(|value| timestamp_ms_to_ns(VENUE, value))
@@ -272,9 +318,10 @@ impl CategoryApp {
         let replayed = replay.len();
         for mut event in replay {
             event.received_timestamp_ns = accepted_ns;
-            let sequence_number = market.publish(&event);
-            apply_changes(&mut diff_book.book, &event);
-            market.archive(event, sequence_number)?;
+            market.append_event(event)?;
+        }
+        if let Some(last_u) = diff_book.sync.last_update_id() {
+            diff_book.fast_depth.on_canonical(last_u);
         }
         diff_book.last_book_received_ns = Some(accepted_ns);
         diff_book.next_image_ns = Some(next_image_ns(accepted_ns));
@@ -287,18 +334,35 @@ impl CategoryApp {
         Ok(())
     }
 
+    /// Forget the lost connection's books: an empty `Snapshot`, published at
+    /// once, for each market, until the new connection seeds it.
+    pub(super) fn forget_books(&mut self) -> Result<Vec<WriterQueue>> {
+        let received_timestamp_ns = now_timestamp_ns()?;
+        for (symbol, market) in &mut self.markets {
+            if let Some(diff_book) = self.diff_books.get_mut(symbol) {
+                diff_book.forget();
+            }
+            market.append_event(snapshot_event(
+                self.category,
+                symbol,
+                received_timestamp_ns,
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+            ))?;
+        }
+        self.flush_live()?;
+        Ok(self.markets.values().map(|market| market.writer.rotation_queue()).collect())
+    }
+
     /// Retry depth-snapshot fetches whose backoff has elapsed.
     pub(super) fn retry_due_snapshots(&mut self, now: Instant) {
         for (symbol, diff_book) in &mut self.diff_books {
             if !self.markets.contains_key(symbol) {
                 continue;
             }
-            if diff_book.sync.awaiting_snapshot()
-                && !diff_book.fetch_in_flight
-                && diff_book.retry_at.is_some_and(|at| at <= now)
-            {
-                diff_book.fetch_in_flight = true;
-                diff_book.retry_at = None;
+            if diff_book.sync.awaiting_snapshot() && diff_book.request.retry_due(now) {
                 self.fetcher.spawn(symbol.clone());
             }
         }
@@ -321,7 +385,7 @@ impl CategoryApp {
             if now_ns < due_ns {
                 continue;
             }
-            let (bids, asks) = diff_book.book.image();
+            let (bids, asks) = market.book_state.raw_book_image();
             diff_book.next_image_ns = Some(next_image_ns(now_ns));
             market.append_minute_image(
                 snapshot_event(
@@ -360,11 +424,12 @@ fn snapshot_event(
         first_update_id: None,
         previous_final_update_id: None,
         st: None,
+        fast_depth: false,
         payload: BinancePayload::Snapshot { bids, asks },
     }
 }
 
-pub(super) fn level_changes(bids: Vec<Level>, asks: Vec<Level>) -> Vec<LevelChange> {
+pub(crate) fn level_changes(bids: Vec<Level>, asks: Vec<Level>) -> Vec<LevelChange> {
     let change = |side| {
         move |level: Level| LevelChange {
             side,
@@ -378,15 +443,27 @@ pub(super) fn level_changes(bids: Vec<Level>, asks: Vec<Level>) -> Vec<LevelChan
         .collect()
 }
 
-fn apply_changes(book: &mut LocalBook, event: &BinanceEvent) {
-    if let BinancePayload::L2Update { changes } = &event.payload {
-        book.apply(changes);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_depth_tracker_does_not_rewind_when_ahead_of_canonical() {
+        let mut tracker = FastDepthTracker::default();
+        tracker.on_canonical(100);
+        assert_eq!(tracker.fast_u, Some(100));
+        // @depth@0ms advances to 110.
+        tracker.fast_u = Some(110);
+        // Canonical @depth@100ms arrives at 105 (< 110): must NOT rewind fast_u.
+        tracker.on_canonical(105);
+        assert_eq!(tracker.fast_u, Some(110));
+        assert!(!tracker.broken);
+        // After a @depth@0ms gap, canonical @depth@100ms re-anchors even if <= old fast_u.
+        tracker.broken = true;
+        tracker.on_canonical(108);
+        assert_eq!(tracker.fast_u, Some(108));
+        assert!(!tracker.broken);
+    }
 
     #[test]
     fn diff_levels_become_bid_then_ask_changes() {
@@ -421,17 +498,5 @@ mod tests {
     fn only_the_diff_stream_keeps_a_book() {
         assert!(DiffBook::for_stream(BookStream::Diff, BinanceCategory::Spot).is_some());
         assert!(DiffBook::for_stream(BookStream::Partial, BinanceCategory::Usdm).is_none());
-    }
-
-    #[test]
-    fn retries_back_off_to_a_ceiling() {
-        let mut book = DiffBook::for_stream(BookStream::Diff, BinanceCategory::Usdm).unwrap();
-        let now = Instant::now();
-        book.schedule_retry(now);
-        assert_eq!(book.retry_at, Some(now + FIRST_RETRY_DELAY));
-        for _ in 0..20 {
-            book.schedule_retry(now);
-        }
-        assert_eq!(book.retry_at, Some(now + MAX_RETRY_DELAY));
     }
 }

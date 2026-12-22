@@ -26,7 +26,7 @@ flowchart LR
 | Stage | Tool / Module | Output | Canonical Doc |
 | --- | --- | --- | --- |
 | Explore data | `SignalSampling`, Data Dashboard, Segment Index, `market_stats` | Market data tables, coverage, spreads, volume | [Signal Sampling](core-workflow/signal-sampling.md), [Segment Index](architecture/segment-index.md), [Dashboard](operations/dashboard.md), [Market Stats](operations/market-stats.md) |
-| Build Signals | `monte.signals`, `fit_signals` | Signal graph spec | [Signal Library](signals/README.md), [Fit Signals](signals/fit-signals.md) |
+| Build Signals | `monte.signals`, `fit_signals` (fit-ready feature Signals) | Signal graph spec | [Signal Library](signals/README.md), [Fit Signals](signals/fit-signals.md) |
 | Sample & targets | `signal_sampling` (`MONTE_CARGO_PROFILE=release`) | `samples.csv` (features + lookaheads) | [Signal Sampling](core-workflow/signal-sampling.md), [Signal Viewer](core-workflow/signal-viewer.md) |
 | Fit & validate | Python (`pandas`, any modeling library) | Runtime Signal valuation | [Fitting A Model](core-workflow/fitting-a-model.md) |
 | Simulate & sweep | `StrategySimulation`, `StrategySimulationBatch` | `result.json`, `actions.csv`, `responses.csv`, `fills.csv` | [Build A Strategy](core-workflow/build-a-strategy.md), [Fill Model](concepts/simulator-fill-model/README.md) |
@@ -59,9 +59,12 @@ flowchart LR
   [Data Dashboard](operations/dashboard.md) (which summarizes it), and use
   [Market Stats](operations/market-stats.md) for summary metrics.
 - Check venue microstructure and simulator assumptions for the target market:
-  order-by-order vs. aggregate-level fill model
-  ([Simulator Fill Model](concepts/simulator-fill-model/README.md)), and whether
-  trades lead book updates ([Leading Trades](analysis/leading-trades.md)).
+  order-by-order vs. aggregate-level fill model (aggregate books require
+  queue-position estimation in simulation;
+  [Simulator Fill Model](concepts/simulator-fill-model/README.md)), and whether
+  trades lead book updates (where the Engine locally subtracts trade size so
+  Signals do not see stale depth;
+  [Leading Trades](analysis/leading-trades.md)).
 
 ## 2. Have A Signal Idea And Write Signals
 
@@ -144,12 +147,15 @@ flowchart LR
 
 ## 7. Measure, Calibrate, And Iterate
 
-- **Post-trade analysis & markouts:** inspect fills, order-generation edge,
-  reject rates, and hop latencies in
+- **Post-trade analysis & markouts:** inspect fills, order-generation edge
+  (edge vs. valuation at submit time), reject rates, and hop latencies
+  (per-stage receipt-to-reply timings) in
   [Post-Trade Analysis](core-workflow/post-trade-analysis.md). Always compute
   markouts against the instrument's `Microprice` with `exclude_own_orders: true`
   (the canonical markout mark in [Glossary](glossary.md)) so simulation, live,
-  and one-off research numbers stay comparable.
+  and one-off research numbers stay comparable — marking to midpoint falsely
+  reads a fill on the thin side of an imbalanced book as an instant loss before
+  the market moves, and including own resting orders distorts the mark.
 - **Live-to-replay parity:** replay a live window in simulation using observed
   hop latencies and fees to separate model error from latency/adverse selection
   or sim-vs-live divergence.

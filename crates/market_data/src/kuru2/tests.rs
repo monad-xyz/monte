@@ -145,8 +145,8 @@ fn records() -> Vec<DecodedRecord> {
     records
 }
 
-/// Every record kind survives an Avro file and comes back as it was decoded,
-/// so replay sees exactly what recording applied.
+/// Every record kind survives an Avro file and comes back as it was decoded
+/// when read through the full `StoredEvent` representation.
 #[test]
 fn every_record_kind_round_trips_through_an_archive_file() {
     let dir = scratch("records");
@@ -166,6 +166,92 @@ fn every_record_kind_round_trips_through_an_archive_file() {
             .resolve(&INCREMENTAL)
             .unwrap();
     }
+}
+
+/// Replay's compact `ReplayEvent` projection decodes every record kind from an
+/// Avro archive with exact parity against `from_stored_event`, except for the
+/// three intentionally skipped columns (`executor`, `clientOrderId`, `builder`).
+#[test]
+fn replay_event_round_trips_all_record_kinds_with_parity() {
+    let dir = scratch("replay-records");
+    let rows: Vec<_> = records().iter().map(to_stored_event).collect();
+    let path = write_test_file(&dir, "incremental", "0xmarket", &rows, (0, 900_000_000_000));
+
+    let replay_rows: Vec<super::replay::ReplayEvent> = crate::avro_decode::read_all(&path).unwrap();
+    let replay_decoded: Vec<DecodedRecord> = replay_rows
+        .iter()
+        .map(|row| super::replay::from_replay_event(row).unwrap())
+        .collect();
+
+    let expected: Vec<DecodedRecord> = rows
+        .iter()
+        .map(|row| {
+            let mut rec = from_stored_event(row).unwrap();
+            rec.ctx.executor = None;
+            rec.ctx.client_order_id = None;
+            if let Kuru2Event::Trade(_, fees) = &mut rec.event {
+                fees.builder.clear();
+            }
+            rec
+        })
+        .collect();
+    assert_eq!(replay_decoded, expected);
+}
+
+#[test]
+fn replay_event_deserializer_rejects_invalid_numeric_strings() {
+    let base = serde_json::to_value(to_stored_event(&records()[3])).unwrap();
+    let invalid_cases: &[(&str, &str)] = &[
+        ("sizeRaw", "not-a-number"),
+        ("sizeRaw", "-1"),
+        ("sizeRaw", ""),
+        ("sizeRaw", "340282366920938463463374607431768211456"), // u128::MAX + 1
+        ("orderId", "abc"),
+        ("orderId", "-5"),
+        ("orderId", ""),
+        ("orderId", "18446744073709551616"), // u64::MAX + 1
+        ("remainingSizeRaw", "bad-rem"),
+        ("tradeId", "bad-trade"),
+        ("quoteAtLow", "-10"),
+        ("totalShares", "340282366920938463463374607431768211456"),
+    ];
+    for &(field, bad_value) in invalid_cases {
+        let mut val = base.clone();
+        val[field] = serde_json::Value::String(bad_value.to_owned());
+        let err = serde_json::from_value::<super::replay::ReplayEvent>(val)
+            .err()
+            .unwrap_or_else(|| panic!("expected {field}={bad_value:?} to fail deserialization"));
+        let msg = err.to_string();
+        let expected_quoted = format!("{bad_value:?}");
+        assert!(
+            msg.contains(&expected_quoted),
+            "expected error for {field}={bad_value:?} to mention {expected_quoted}, got: {msg}"
+        );
+    }
+}
+
+#[test]
+fn replay_event_defaults_omitted_optional_fields() {
+    let mut val = serde_json::to_value(to_stored_event(&records()[0])).unwrap();
+    let obj = val.as_object_mut().unwrap();
+    for field in [
+        "remainingSizeRaw",
+        "tradeId",
+        "quoteAtLow",
+        "totalShares",
+        "receivedTimestampNs",
+        "executor",
+        "clientOrderId",
+        "builder",
+    ] {
+        obj.remove(field);
+    }
+    let replay_row: super::replay::ReplayEvent = serde_json::from_value(val).unwrap();
+    let decoded = super::replay::from_replay_event(&replay_row).unwrap();
+    let mut expected = records().into_iter().next().unwrap();
+    expected.ctx.executor = None;
+    expected.ctx.client_order_id = None;
+    assert_eq!(decoded, expected);
 }
 
 #[test]

@@ -22,9 +22,9 @@ flags.
 | Variable | Used by | Meaning |
 | --- | --- | --- |
 | `PYTHONPATH=src` | Python scripts/tests | Makes the local `monte` package importable without installing it. |
-| `MONTE_CARGO_PROFILE` | Python wrappers (`signal_sampling`, `strategy_simulation`) | Set to `release` for research runs (5–7× faster, identical output); leave unset (`dev`) for tests. |
+| `MONTE_CARGO_PROFILE` | Python wrappers (`signal_sampling`, `strategy_simulation`, `candle_replay`) | Set to `release` for research runs (5–7× faster, identical output); leave unset (`dev`) for tests. |
 | `MONTE_CARGO_MANIFEST_PATH` | Python wrappers, `build-release.sh` | Path to an extension repo's `Cargo.toml`; see [Extension Repo](../core-workflow/extension-repo.md). |
-| `MONTE_SIGNAL_SAMPLING_BINARY`, `MONTE_STRATEGY_SIMULATION_BINARY` | Python wrappers | Prebuilt binary path overrides for `signal_sampling` / `strategy_simulation`. |
+| `MONTE_SIGNAL_SAMPLING_BINARY`, `MONTE_STRATEGY_SIMULATION_BINARY`, `MONTE_CANDLE_REPLAY_BINARY` | Python wrappers | Prebuilt binary paths for signal sampling, strategy simulation and [candle replay](../core-workflow/candle-replay.md). |
 | `MONTE_SIGNAL_MODULES` | `monte.signals.serde` | Comma-separated Python module names to auto-import for custom Signal deserialization. |
 | `MARKET_DATA_ROOT` | replay, signal sampling, viewer, stats | Local root containing normalized historical market-data files. |
 | `SIGNAL_SAMPLING_ROOT` | `SignalSamplingSpec(name=...)` | Root for named sampling runs when `output_path` is omitted. |
@@ -39,6 +39,7 @@ and call `target/release/<binary>` directly:
 ```sh
 cargo build --release -p monte-signal-sampling --bin signal_sampling
 cargo build --release -p monte-runtime --bin strategy_simulation
+cargo build --release -p monte-runtime --bin candle_replay
 ```
 
 ## Fixture Checks
@@ -66,7 +67,7 @@ One signal sampling test:
 
 ```sh
 PYTHONPATH=src python3 -m unittest \
-  tests.test_signal_sampling.SignalSamplingSpecTests.test_kuru_monusdc_bbo_csv_signal_sampling_uses_rust_engine
+  tests.test_signal_sampling.SignalSamplingSpecTests.test_coinbase_monusd_bbo_csv_signal_sampling_uses_rust_engine
 ```
 
 Regenerate a simulation fixture on purpose. This writes to the output paths in
@@ -187,7 +188,7 @@ Focus around a fill:
 ```sh
 PYTHONPATH=src python3 scripts/signal_sampling/signal_viewer_sim.py \
   kuru2_monusdc_20261204 \
-  --around-fill 44 \
+  --around-fill 203 \
   --before 1s \
   --after 250ms \
   --port 8765
@@ -197,7 +198,15 @@ Useful flags:
 
 - `--refresh-cache`: rebuild the trace after changing market data, strategy
   JSON, or viewer options.
-- `--source-from-cloud`: fetch required partitions before building the trace.
+- `--source-from-cloud --colo fal`: fetch the required partitions of that colo's
+  recordings before building the trace. Selecting a colo overrides the saved
+  market data root and uses `/data/market_data/fal` in this example. To use a
+  custom tree, pass `--market-data-root /custom/fal` with the matching colo.
+  Relative market data paths start at the directory where you run the command.
+  Each colo has its own trace cache. Choosing a different colo from the
+  simulation can change packet arrival times and reconstructed signal values.
+- `--catalog-root` overrides `MARKET_DATA_CATALOG_ROOT` for cached manifests.
+  The viewer appends the selected colo unless the directory already ends in it.
 - `--actions-csv`, `--fills-csv`: override simulation CSV paths.
 - `--print-config`: show inferred inputs without starting the server.
 
@@ -227,7 +236,7 @@ See also [Data Backfill](../operations/data-backfill/README.md).
 
 ### Backfill and recorders
 
-Plan a bounded Databento, Kuru, or Perpl backfill (change `plan` to
+Plan a bounded Databento or Kuru backfill (change `plan` to
 `run` to execute; add `--skip-upload` and `--skip-catalog` for local-only
 work). Kuru is retired and nothing records it now; the example below is kept
 because it reproduces the checked-in Kuru fixtures:
@@ -353,7 +362,7 @@ PYTHONPATH=src python3 scripts/market_data/sync.py fetch-partition \
   --catalog-root /data/monte-catalog/fal \
   --remote hetzner:your-bucket-name \
   --colo fal \
-  --partition kuru/MONUSDC/default/2026-06-20 \
+  --partition KURU/MONUSDC/default/2026-06-20 \
   --execute
 ```
 

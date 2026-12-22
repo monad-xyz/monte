@@ -59,7 +59,12 @@ pub struct StrategyMetrics {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StrategyState {
+    /// Quote from fills: sells add, buys and fees subtract.
     pub quote_pnl: f64,
+    /// Funding settled on perpetual positions, in quote: positive when
+    /// received, negative when paid. Kept apart from `quote_pnl` so fill
+    /// quote still reconciles with the fills; PnL counts both.
+    pub funding_quote: f64,
     pub starting_position_fair_value: f64,
     pub starting_position_value: f64,
     pub launch_fair_value_initialized: bool,
@@ -120,6 +125,7 @@ impl StrategyState {
     ) -> Self {
         Self {
             quote_pnl: 0.0,
+            funding_quote: 0.0,
             starting_position_fair_value: initial_fair_value,
             starting_position_value,
             launch_fair_value_initialized: true,
@@ -136,6 +142,7 @@ impl StrategyState {
     pub fn waiting_for_initial_fair_value(drawdown_params: DrawdownParams) -> Self {
         Self {
             quote_pnl: 0.0,
+            funding_quote: 0.0,
             starting_position_fair_value: 0.0,
             starting_position_value: 0.0,
             launch_fair_value_initialized: false,
@@ -163,7 +170,7 @@ impl StrategyState {
         if !self.launch_fair_value_initialized {
             return 0.0;
         }
-        self.quote_pnl + position_value - self.starting_position_value
+        self.quote_pnl + self.funding_quote + position_value - self.starting_position_value
     }
 
     pub fn mark_to_position_value_at(
@@ -178,7 +185,7 @@ impl StrategyState {
         } else {
             starting_position_value
         };
-        let pnl = self.quote_pnl + position_value - candidate_starting_value;
+        let pnl = self.quote_pnl + self.funding_quote + position_value - candidate_starting_value;
         if !representative_fair_value.is_finite()
             || !position_value.is_finite()
             || !starting_position_value.is_finite()
@@ -285,6 +292,13 @@ impl StrategyState {
                 self.quote_pnl += fill.price * fill.quantity - fill.fee_quote;
             }
         }
+    }
+
+    /// Apply a funding payment settled on a perpetual position, in quote:
+    /// positive when the strategy receives it, negative when it pays it. It
+    /// counts in PnL, and so in the drawdown modes, from the next mark.
+    pub fn apply_funding(&mut self, funding_quote: f64) {
+        self.funding_quote += funding_quote;
     }
 
     pub fn reset_to_normal(&mut self) {

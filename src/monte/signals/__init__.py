@@ -23,11 +23,13 @@ from .component import (
     Now,
     PreviousPacket,
     TimeClock,
+    TimeLag,
     TreeEnsemble,
     VolumeClockedEMA,
     WeightedEMA,
 )
-from .market_update import BlockchainAttr, MarketDataCounter
+from .market_update import BlockchainAttr, CandleField, ExternalScalar, MarketDataCounter
+from .rates import ImpliedApy, TimeToExpiry
 from .serde import (
     SIGNAL_MODULES_ENV,
     deserialize_signal,
@@ -37,7 +39,12 @@ from .serde import (
     unregister_signal_type,
 )
 from .signal import JsonObject, Signal
-from .trade import TradeAttrImpulse, TradePacketAccumulatorImpulse
+from .trade import (
+    AggressorTradeImpulse,
+    TradeAttrImpulse,
+    TradeImpactImpulse,
+    TradePacketAccumulatorImpulse,
+)
 
 __all__ = [
     "Accumulator",
@@ -45,11 +52,14 @@ __all__ = [
     "BlockchainAttr",
     "BollingerBand",
     "BookField",
+    "CandleField",
     "Cond",
     "Constant",
     "EMA",
     "Expression",
+    "ExternalScalar",
     "Hold",
+    "ImpliedApy",
     "Invalid",
     "JsonObject",
     "LinearCombination",
@@ -65,7 +75,11 @@ __all__ = [
     "SIGNAL_MODULES_ENV",
     "Signal",
     "TimeClock",
+    "TimeLag",
+    "TimeToExpiry",
+    "AggressorTradeImpulse",
     "TradeAttrImpulse",
+    "TradeImpactImpulse",
     "TradePacketAccumulatorImpulse",
     "TreeEnsemble",
     "VolumeClockedEMA",

@@ -29,6 +29,11 @@ __pycache__/
 # Rust build output
 target/
 
+# Nix build outputs and direnv cache
+result
+result-*
+.direnv/
+
 # Database files
 *.db
 *.session
@@ -40,7 +45,6 @@ examples/*_sampling*.csv
 .DS_Store
 *.swp
 .vercel
-apps/live-viewer/config.js
 
 # local data files that are not supposed to be committed
 local_*.txt

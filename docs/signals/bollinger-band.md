@@ -3,14 +3,22 @@
 Computes one output (`middle`, `upper`, `lower`, or `percent_b`) of
 exponentially weighted Bollinger bands on an explicit `clock` signal.
 
+Bollinger bands form a rolling volatility envelope around the input's moving
+average: `upper` and `lower` widen during volatile regimes and tighten when the
+market is calm, giving a regime-adaptive sense of how extreme the current value
+is. `percent_b` rescales that position like a z-score—`0.5` sits right at the
+rolling mean, `0` and `1` sit at `±num_std` standard deviations, and values
+below `0` or above `1` indicate moves outside the band.
+
 ```text
 alpha    = 2.0 / (max(length, 2.0) + 1.0)
-diff     = input - previous_mean
-mean     = alpha * input + (1.0 - alpha) * previous_mean
+diff     = (input - previous_input) + previous_residual
+residual = (1.0 - alpha) * diff
+mean     = input - residual
 variance = (1.0 - alpha) * (variance + alpha * diff^2)
 upper    = mean + num_std * sqrt(variance)
 lower    = mean - num_std * sqrt(variance)
-percent_b = (input - lower) / (upper - lower)
+percent_b = 0.5 + residual / (2 * num_std * sqrt(variance))
 ```
 
 - **Dependencies:** `input`, `clock`, `length`, `num_std`
@@ -31,14 +39,15 @@ percent_b = (input - lower) / (upper - lower)
 - Samples `input` on the exact same schedule and with the same `alpha` as
   [`EMA`](ema.md) with the same `input`, `clock`, and `length`, so
   `output="middle"` equals that `EMA`.
-- The first valid sample sets `mean = input` and `variance = 0`, so the band
+- The first valid sample sets `mean = input`, `residual = 0`, and `variance = 0`, so the band
   starts narrow and widens over roughly `length` samples.
 - **`output`:**
   - `middle`: exponentially weighted mean (ignores `num_std`).
   - `upper` / `lower`: `middle ± num_std * sqrt(variance)`.
   - `percent_b`: `(input - lower) / (upper - lower)` for the last sampled input
     (`0` at `lower`, `1` at `upper`). Invalid while the band has zero width
-    (`upper == lower`).
+    (`upper == lower`) or twice the half-width overflows. Using the residual
+    directly avoids subtracting nearly equal prices when the band is narrow.
 - **Invalidation and restart:**
   - A clocked update where `input` or `length` is invalid invalidates the
     output and restarts from the next valid sample.

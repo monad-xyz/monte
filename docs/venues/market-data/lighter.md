@@ -5,18 +5,22 @@ Live-only full-book delta and trade feed for Lighter perpetual and spot markets.
 | | |
 | --- | --- |
 | **Products & IDs** | Perpetuals (`LIGHTER.MONUSDCP`) and spot (`LIGHTER.WEETHUSDC`), addressed by numeric `market_index` |
-| **Book** | One full venue snapshot on subscribe (`subscribed/order_book`), then changed aggregate levels (`update/order_book`); capped at `max_book_depth_bps` (200 bps default) |
+| **Book** | One full venue snapshot on subscribe (`subscribed/order_book`), then changed aggregate levels (`update/order_book`) arbitrated with per-nonce `ticker/{market_index}` BBO updates; capped at `max_book_depth_bps` (200 bps default) |
 | **Trades vs. book** | **Trades lead** (within ~143 ms on BTC) — the Engine applies each trade to the book on arrival |
-| **Clock** | Replay on receive time; venue timestamps and `nonce`/trade ID preserved (`supports_venue_time`: **no**) |
+| **Per-event updates** | **Yes for BBO and trades; no for deeper book** — `ticker` fires per matching-engine `nonce` on every BBO change, `trade` emits one row per fill, and `order_book` batches full-depth deltas every ~50 ms across `[begin_nonce, nonce]`. |
+| **Same-event correlation** | **Yes for trade vs. trade and book vs. book; no for book vs. trade** — trades archive `askOrderId`, `bidOrderId`, `askAccountId`, `bidAccountId`, and `txHash` (linking fills from the same aggressive taker order); `ticker` and `order_book` share `nonce` in `sourceSequence` (with `beginNonce` archived on `order_book`); trades do not carry book `nonce`. |
+| **Venue time ⇒ distinct event** | **No** — 50 ms `order_book` deltas (`last_updated_at`) lag trades (`transaction_time`), both can fall back to message/receive time, and some trades carry timestamps seconds before arrival. |
+| **Clock** | Replay on receive time; venue timestamps and `nonce`/trade ID preserved (`supports_venue_time`: **yes**) |
 | **Seeding & backfill** | No minute book snapshots — late joiners seed after 30 level updates; **live-only** (no backfill) |
 | **Simulation & trading** | `Levels` queue model (level changes, trades first, 0 book lead) · [Lighter Order Entry](../order-entry/lighter.md) *(perps only)* |
 | **Units** | Base units (markets with size `multiplier != 1` are refused; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — editing `MARKET_DATA_RECORDED_INSTRUMENTS` adds new markets without a restart |
+| **Tardis support** | [Yes](tardis.md) |
 
 ::: warning Watch out
 - **No minute book snapshots (late joiners never get a full image):** Lighter sends a snapshot only on subscribe, so a consumer that joins later seeds from 30 level updates and never holds a book it can prove complete (slower and shallower in quiet markets).
-- **Zero-price deleveraging prints:** liquidations arrive in the same trade message as normal trades; deleveraging records at price `0` are archived but dropped by the normalizer so replay and live agree.
-- **Venue timestamps are not usable for venue-time simulation:** some trades' venue time is seconds before arrival rather than match time (`supports_venue_time: false`).
+- **Zero-price deleveraging prints:** liquidations arrive in the same trade message as normal trades; deleveraging records (forced off-book position unwinds against profitable accounts when an insolvent account's losses exceed the insurance fund) arrive at price `0` and are archived but dropped by the normalizer so replay and live agree.
+- **Venue-time simulation:** the first batch can include trades from before the initial book snapshot. Measure steady-state delivery delay separately from that batch.
 - **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
 :::
 
@@ -32,7 +36,7 @@ Live-only full-book delta and trade feed for Lighter perpetual and spot markets.
 
 ### Book
 
-- **One venue snapshot, then level deltas:** subscribed via `order_book/{market_index}`. The channel sends an initial full venue snapshot (`subscribed/order_book`), then changed aggregate levels (`update/order_book`), each giving a level's new absolute quantity (`0` removes the level). The recorder treats `subscribed/order_book` (and untyped book frames) as a venue snapshot, ignores `unsubscribed/order_book` acks, and drops `update/order_book` updates while unsynced. No minute book snapshots are written.
+- **One venue snapshot, then level deltas + per-nonce BBO arbitration:** subscribed via `order_book/{market_index}` (50 ms batched full-depth deltas) and `ticker/{market_index}` (per-nonce BBO updates on every BBO change, which lead `order_book` by ~34–35 ms p50 / ~133–139 ms p99). The recorder treats `subscribed/order_book` (and untyped book frames) as a venue snapshot, ignores `unsubscribed/*` acks, and drops `update/order_book` and `ticker` updates while unsynced. `LighterBookMerger` applies fresher `ticker` BBOs immediately as compact `L2Update`s and reconciles every touched level back to `order_book` truth once `order_book.nonce >= bbo.nonce` with zero drift. No minute book snapshots are written.
 - **Whole-book reach:** the subscribe snapshot is not capped by the subscription. Levels observed on 2026-10-24 (lower bounds, counting only levels that changed): ≥ 385 levels/side reaching ≥ 1,200 bps on BTC, ≥ 290 levels reaching 500 bps on ETH, and ≥ 22 levels reaching 460 bps on MON; see [How far a book reaches](../../architecture/venue-book-messages.md#how-far-a-book-reaches).
 - **Engine depth cap:** the Engine keeps only levels within `max_book_depth_bps` (200 bps by default) of the midpoint, so a MON book is much shallower in memory than the venue sends.
 - **Message rates:** about 15 book messages/s on ETH and 1/s on MON (2026-10-24).
@@ -41,15 +45,14 @@ Live-only full-book delta and trade feed for Lighter perpetual and spot markets.
 ### Trades and book alignment
 
 - **Trades & liquidations:** subscribed via `trade/{market_index}`. Several trades can arrive per message, with liquidations in the same message; the recorder archives both. The aggressor side comes from the maker side (a maker ask means a buy).
-- **Deleveraging records:** arrive at a zero price. They are archived, but the normalizer drops any trade without a positive price and size so replay and the live stream agree; see [Trades](../../architecture/venue-book-messages.md#trades).
+- **Deleveraging records:** forced off-book position unwinds during insolvencies arrive at a zero price. They are archived, but the normalizer drops any trade without a positive price and size so replay and the live stream agree; see [Trades](../../architecture/venue-book-messages.md#trades).
 - **Trades lead the book:** 2,589 of 2,592 matched BTC trades arrived before the book change that showed them (the change within 143 ms). On MON, the change often arrives in the same packet or within a few milliseconds; see [Handling Leading Trades](../../analysis/leading-trades.md).
 - **Engine adjustment:** the Engine applies each trade to the book as it arrives; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades).
-- **Simulation:** uses `QueueModel::Levels` with level changes, trades first, and zero book lead; see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#lighter).
 
 ### Clock and latency
 
 - **Replay clock:** runs on the recorder's receive time. Each row also preserves the venue's timestamp (for the book, `last_updated_at` in microseconds or the message's `timestamp` in milliseconds; for a trade, its `transaction_time`) and a source sequence (the book `nonce`, or the trade ID). See [Timestamps](../../concepts/timestamps.md).
-- **Venue time (`supports_venue_time: false`):** some trades' venue time is seconds before arrival rather than when they matched, so the simulator matches on receive time only.
+- **Venue time (`supports_venue_time: true`):** set `clock: "venue"` to match on venue time while the strategy stays on receive time. The simulator clamps late trades to the last venue time for the instrument. See [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
 
 ## Gaps and Validity
 
@@ -59,14 +62,27 @@ Live-only full-book delta and trade feed for Lighter perpetual and spot markets.
 - **No re-seed for late joiners:** because Lighter sends a snapshot only on subscribe and the recorder publishes no minute image, a consumer that joins later seeds from level updates and never holds a book it can prove complete; see [Feed Validity](../../architecture/feed-validity.md) and [Market Data Feeds](../../architecture/market-data-feeds.md).
 - **Feed validity:** a feed goes stale after 30 s without data.
 
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 0 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model expects trades first and treats
+unexplained book reductions as cancels, estimating how much canceled size was ahead.
+
+A crossing book update alone cannot fill an order with a pending cancel or modify. A
+trade still can. The first batch may include prints older than the initial snapshot.
+See [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#lighter).
+
 ## Recording and Development
 
 Shared recorder runtime settings, supervision, and spool rules: [Live Recording Setup](../../operations/recorder-setup/README.md).
 
 ### Configuration
 
-- **Binary:** `lighter_recorder`, run as `monte-recorder-lighter.service`. Code: `crates/market_data/src/lighter.rs` (tests in `lighter_tests.rs`); naming and market definition in `crates/venues/src/lighter.rs`.
-- **Subscriptions & keepalive:** `order_book/{market_index}` and `trade/{market_index}` per market; pings every 30 s.
+- **Binary:** `lighter_recorder`, run as `monte-recorder-lighter.service`. Code: `crates/market_data/src/lighter.rs` (book merger in `lighter_merger.rs`, tests in `lighter_tests.rs`); naming and market definition in `crates/venues/src/lighter.rs`.
+- **Subscriptions & keepalive:** `order_book/{market_index}`, `ticker/{market_index}` (per-nonce BBO arbitrated on top of the 50 ms batched `order_book` stream with zero-drift nonce reconciliation), and `trade/{market_index}` per market; pings every 20 s.
 - **`production-services.json` recorder entry:**
 
   ```json
@@ -97,6 +113,7 @@ Shared recorder runtime settings, supervision, and spool rules: [Live Recording 
   | Variable | Default | Notes |
   | --- | --- | --- |
   | `LIGHTER_WS_URL` | `wss://mainnet.zklighter.elliot.ai/stream?readonly=true` | Public WebSocket endpoint |
+  | `LIGHTER_WS_AUTH_TOKEN` | *(unset)* | Optional read-only auth token sent via `{"type":"auth","auth":"..."}` on connect to use account-tier WebSocket limits |
   | `LIGHTER_REST_URL` | `https://mainnet.zklighter.elliot.ai` | REST API for `/api/v1/orderBooks` market lookup |
 
 ### Output
@@ -107,7 +124,7 @@ MARKET_DATA_ROOT/lighter/<market_type>/events/<symbol>/YYYY/MM/DD/START_STOP.avr
 
 - `<market_type>` is `perp` or `spot`. `<symbol>` is a perp's base (`MON`) or a spot market's instrument symbol (`WEETHUSDC`).
 - **Schema:** [lighter_market_event.avsc](../../../crates/market_data/schemas/lighter_market_event.avsc) (one event stream per market, no minute book snapshots).
-- **Rows:** `Snapshot` (the subscribe image, or an empty unseed marker on a sequence gap), `L2Update` (changed levels), and `Trade` (trades and liquidation trades). Book rows keep the book `nonce`, `offset`, and `begin_nonce` where the venue sent them; trade rows keep the trade ID.
+- **Rows:** `Snapshot` (the subscribe image, or an empty unseed marker on a sequence gap), `L2Update` (changed levels), and `Trade` (trades and liquidation trades). Book rows keep the book `nonce`, `offset`, and `begin_nonce` where the venue sent them; trade rows keep the trade ID and, when present, the ask/bid account and order IDs (`askAccountId`, `bidAccountId`, `askOrderId`, `bidOrderId`).
 - **Backfill:** none; Lighter is live-only.
 
 ### Venue documentation

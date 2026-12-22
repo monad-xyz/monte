@@ -175,7 +175,7 @@ pub(crate) async fn retry_until<T>(
 }
 
 /// Like [`retry_until`], while rejecting incoming strategy commands as
-/// `NotSent` and returning `None` immediately if the strategy drops the
+/// `Reconnecting` and returning `None` immediately if the strategy drops the
 /// venue (`commands` closes).
 pub(crate) async fn retry_until_or_shutdown<T>(
     deadline: Instant,
@@ -193,6 +193,25 @@ pub(crate) async fn retry_until_or_shutdown<T>(
             }
         } => None,
         result = retry_until(deadline, what, attempt) => Some(result),
+    }
+}
+
+/// Service pings until the next recovery poll or strategy command. Only
+/// sessions that reconcile from history can discard incoming order reports.
+pub(crate) async fn next_recovery_command(
+    socket: &mut Socket,
+    commands: &mut mpsc::Receiver<WorkerCommand>,
+    venue: &str,
+    mut until: std::pin::Pin<&mut tokio::time::Sleep>,
+) -> Result<Option<WorkerCommand>, Interrupt> {
+    loop {
+        tokio::select! {
+            _ = &mut until => return Ok(None),
+            frame = socket.next() => {
+                read_frame(socket, frame, venue).await.map_err(Interrupt::Lost)?;
+            }
+            command = commands.recv() => return command.map(Some).ok_or(Interrupt::Shutdown),
+        }
     }
 }
 
@@ -443,13 +462,13 @@ pub(crate) fn reject_command_during_recovery(
     venue: &str,
 ) {
     let now = now_timestamp_ns();
-    let reason = RejectReason::NotSent(format!("{venue} is recovering its connection"));
+    let reason = RejectReason::Reconnecting(format!("{venue} is recovering its connection"));
     output.emit_all(command.rejected(now, reason));
     output.answered_locally(&command);
 }
 
 /// Drain every command currently queued on `commands`, rejecting each with
-/// `NotSent` and default timing. Returns `true` if the channel closed
+/// `Reconnecting` and default timing. Returns `true` if the channel closed
 /// (the strategy dropped the venue).
 pub(crate) fn drain_commands_during_recovery(
     commands: &mut mpsc::Receiver<WorkerCommand>,

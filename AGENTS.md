@@ -10,6 +10,11 @@
 - Explain both what changed and why when the context is not obvious.
 - Bias toward brevity. Less-important changes should be more brief.
 
+## Changelog
+
+- Before updating `docs/changelog.md`, read and follow the
+  [changelog checklist](docs/checklists/updating-the-changelog.md).
+
 ## Terminology
 
 - Use the terms in `docs/glossary.md` in code, docs, config, and commit
@@ -53,6 +58,11 @@
 - Try to avoid creating long Python or Rust files (>1000 LOC). If a file grows
   this large, consider whether it should be broken up into smaller modules that
   are logically organized.
+- Do not split an existing oversized production file inside a feature PR (especially
+  shared dispatch hubs) just to stay under the 1,000-LOC guideline. Do structural
+  splits in their own standalone refactor PR so concurrent feature PRs do not
+  collide on moved code; apply the guideline when designing new modules or during
+  dedicated refactors.
 - This applies to production code. Test files are expected to be much longer,
   and length alone is not a reason to split one: a long test file is usually
   just thorough coverage plus the fakes it drives, which is what we want. Split
@@ -73,6 +83,14 @@
 
 - When adding a new trading (order-entry) venue, read and follow
   `docs/checklists/new-trading-venue.md` before writing code.
+
+## Exchange Simulator
+
+- When enabling a venue in strategy simulation or changing the exchange
+  simulator's fill rules, read and follow
+  `docs/checklists/simulator-invariants.md` before writing code. Use
+  "Which checks apply?" to scope testing. A venue using an unchanged
+  queue model can rely on shared tests for behavior they already cover.
 
 ## Markouts
 

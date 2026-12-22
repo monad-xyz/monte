@@ -1,14 +1,8 @@
-//! Pure order state machine for Kraken Spot WebSocket v2 order entry (no I/O).
-//!
-//! Each order gets a 128-bit `cl_ord_id` (32 lowercase hex chars, Kraken's
-//! Short UUID format) before it is sent: the run's start time in the high 64
-//! bits and a monotonic sequence in the low 64. Cancels name `cl_ord_id`, so
-//! an order can be cancelled before Kraken acknowledges it.
-//!
-//! Every `add_order` sets `fee_preference: "quote"` so buy and sell fills alike
-//! pay fees in quote currency and move the spot base balance by exact fill
-//! quantity.
+//! Shared Kraken order state. Spot uses short client IDs and quote fees.
+//! Futures uses UUIDv4 client IDs and the execution and reply rules in
+//! `futures`. Both can cancel by client ID before placement acknowledgment.
 
+pub(crate) mod futures;
 use super::rest::{RestOrderInfo, RestTrade};
 use super::units::{OrderUnits, json_number};
 use crate::worker::{Stamp, VenueEvent};
@@ -75,8 +69,23 @@ struct Order {
     ending: Option<Ending>,
 }
 
+impl Order {
+    fn retry_deferred_cancel(&mut self, queued: &mut Vec<String>) {
+        if self.cancel == CancelState::Deferred {
+            self.cancel = CancelState::Queued;
+            queued.push(self.cl_ord_id.clone());
+        }
+    }
+}
+
 #[derive(Debug)]
-enum InFlight {
+struct InFlight {
+    action: RequestAction,
+    deadline: Option<tokio::time::Instant>,
+}
+
+#[derive(Debug)]
+enum RequestAction {
     Place(String),
     Cancel(String),
 }
@@ -97,6 +106,27 @@ pub(crate) enum CancelAction {
     Refused(RejectReason),
 }
 
+/// Common order reply fields on Spot and Unified WebSocket v2.
+pub(crate) struct Reply<'a> {
+    pub(crate) req_id: Option<u64>,
+    pub(crate) time_in: Option<&'a str>,
+    pub(crate) success: bool,
+    pub(crate) order_id: Option<&'a str>,
+    pub(crate) error: Option<&'a str>,
+}
+
+impl<'a> From<&'a Value> for Reply<'a> {
+    fn from(message: &'a Value) -> Self {
+        Self {
+            req_id: message["req_id"].as_u64(),
+            time_in: message["time_in"].as_str(),
+            success: message["success"].as_bool().unwrap_or(false),
+            order_id: message["result"]["order_id"].as_str(),
+            error: message["error"].as_str(),
+        }
+    }
+}
+
 pub(crate) struct KrakenOrders {
     instrument: InstrumentId,
     units: OrderUnits,
@@ -108,10 +138,11 @@ pub(crate) struct KrakenOrders {
     by_order_id: HashMap<String, String>,
     queued_places: Vec<String>,
     queued_cancels: Vec<String>,
-    in_flight: HashMap<u64, InFlight>,
+    in_flight: std::collections::BTreeMap<u64, InFlight>,
     /// `exec_id` values already counted so fills are never double-counted.
     seen_fills: HashSet<String>,
     /// Trade events whose `order_id` is not yet mapped while a placement is in flight.
+    pending_derivatives: std::collections::VecDeque<futures::PendingExecution>,
     parked_fills: Vec<Value>,
     /// Expected spot base balance in lots: startup balance + net fill delta.
     base_balance_lots: i128,
@@ -130,8 +161,9 @@ impl KrakenOrders {
             by_order_id: HashMap::new(),
             queued_places: Vec::new(),
             queued_cancels: Vec::new(),
-            in_flight: HashMap::new(),
+            in_flight: Default::default(),
             seen_fills: HashSet::new(),
+            pending_derivatives: Default::default(),
             parked_fills: Vec::new(),
             base_balance_lots: 0,
         }
@@ -173,7 +205,27 @@ impl KrakenOrders {
         id
     }
 
+    fn track_request(&mut self, req_id: u64, action: RequestAction) {
+        let deadline = self
+            .derivatives()
+            .then(|| tokio::time::Instant::now() + std::time::Duration::from_secs(10));
+        self.in_flight.insert(req_id, InFlight { action, deadline });
+    }
+
+    pub(crate) fn reply_deadline(&self) -> Option<tokio::time::Instant> {
+        self.in_flight
+            .first_key_value()
+            .and_then(|(_, request)| request.deadline)
+    }
+
+    fn derivatives(&self) -> bool {
+        monte_core::is_perp_instrument(self.instrument.as_str())
+    }
+
     fn next_cl_ord_id(&mut self) -> String {
+        if self.derivatives() {
+            return futures::client_id();
+        }
         let seq = self.next_sequence;
         self.next_sequence = self.next_sequence.wrapping_add(1);
         let raw: u128 = (u128::from(self.session) << 64) | u128::from(seq);
@@ -195,7 +247,7 @@ impl KrakenOrders {
         }
         if request.order_type != OrderType::Limit {
             return Err(RejectReason::InvalidOrder(format!(
-                "Kraken spot adapter supports Limit orders only, got {:?}",
+                "Kraken adapter supports limit orders only, got {:?}",
                 request.order_type
             )));
         }
@@ -219,6 +271,11 @@ impl KrakenOrders {
         let price_text = self.units.format_price(request.price)?;
         let quantity = self.units.quantity_to_lots(request.quantity)?;
         self.units.check_minimums(quantity, request.price)?;
+        if self.derivatives() && request.quantity * request.price > 20_000_000.0 {
+            return Err(RejectReason::InvalidSize(
+                "Kraken Futures order exceeds 20 million USD".into(),
+            ));
+        }
 
         let cl_ord_id = self.next_cl_ord_id();
         self.by_internal_id
@@ -285,8 +342,16 @@ impl KrakenOrders {
     /// without a `result` object) and places into serialized WebSocket v2
     /// frames, respecting [`MAX_REQUESTS_IN_FLIGHT`].
     pub(crate) fn next_requests(&mut self, token: &str) -> Vec<WsRequest> {
+        self.request_batch(token, MAX_REQUESTS_IN_FLIGHT)
+    }
+
+    pub(super) fn request_batch(&mut self, token: &str, limit: usize) -> Vec<WsRequest> {
+        let derivatives = self.derivatives();
         let mut out = Vec::new();
-        while !self.queued_cancels.is_empty() && self.in_flight.len() < MAX_REQUESTS_IN_FLIGHT {
+        while out.len() < limit
+            && !self.queued_cancels.is_empty()
+            && self.in_flight.len() < MAX_REQUESTS_IN_FLIGHT
+        {
             let cl_ord_id = self.queued_cancels.remove(0);
             let Some(order) = self.orders.get_mut(&cl_ord_id) else {
                 continue;
@@ -295,28 +360,46 @@ impl KrakenOrders {
             order.cancel_early = order.placing;
             let internal_id = order.internal_order_id.clone();
             let req_id = self.next_req_id();
-            let payload = json!({
-                "method": "cancel_order",
-                "params": {
-                    "cl_ord_id": [&cl_ord_id],
-                    "token": token,
-                },
-                "req_id": req_id,
-            });
-            self.in_flight.insert(req_id, InFlight::Cancel(cl_ord_id));
+            let text = if derivatives {
+                futures::cancel(req_id, std::slice::from_ref(&cl_ord_id), token)
+            } else {
+                json!({
+                    "method": "cancel_order",
+                    "params": {
+                        "cl_ord_id": [&cl_ord_id],
+                        "token": token,
+                    },
+                    "req_id": req_id,
+                })
+                .to_string()
+            };
+            self.track_request(req_id, RequestAction::Cancel(cl_ord_id));
             out.push(WsRequest {
-                text: payload.to_string(),
+                text,
                 requests: vec![internal_id],
             });
         }
 
-        while !self.queued_places.is_empty() && self.in_flight.len() < MAX_REQUESTS_IN_FLIGHT {
+        while out.len() < limit
+            && !self.queued_places.is_empty()
+            && self.in_flight.len() < MAX_REQUESTS_IN_FLIGHT
+        {
             let cl_ord_id = self.queued_places.remove(0);
             let Some(order) = self.orders.get_mut(&cl_ord_id) else {
                 continue;
             };
             order.placement_sent = true;
             let internal_id = order.internal_order_id.clone();
+            if derivatives {
+                let req_id = self.next_req_id();
+                let text = futures::submit(req_id, &self.orders[&cl_ord_id], &self.units, token);
+                self.track_request(req_id, RequestAction::Place(cl_ord_id));
+                out.push(WsRequest {
+                    text,
+                    requests: vec![internal_id],
+                });
+                continue;
+            }
             let side = match order.side {
                 Side::Buy => "buy",
                 Side::Sell => "sell",
@@ -347,7 +430,7 @@ impl KrakenOrders {
                 },
                 "req_id": req_id,
             });
-            self.in_flight.insert(req_id, InFlight::Place(cl_ord_id));
+            self.track_request(req_id, RequestAction::Place(cl_ord_id));
             out.push(WsRequest {
                 text: payload.to_string(),
                 requests: vec![internal_id],
@@ -370,6 +453,9 @@ impl KrakenOrders {
             .chunks(MAX_CANCELS_PER_REQUEST)
             .map(|chunk| {
                 let req_id = self.next_req_id();
+                if self.derivatives() {
+                    return futures::cancel(req_id, chunk, token);
+                }
                 json!({
                     "method": "cancel_order",
                     "params": {
@@ -398,8 +484,8 @@ impl KrakenOrders {
         }
         if let Some(method) = message["method"].as_str() {
             return match method {
-                "add_order" => self.on_add_order_reply(message, now),
-                "cancel_order" => self.on_cancel_order_reply(message, now),
+                "add_order" => self.on_add_order_reply(message.into(), now),
+                "cancel_order" => self.on_cancel_order_reply(message.into(), now),
                 "pong" | "subscribe" | "unsubscribe" => Ok(Vec::new()),
                 _ => Ok(Vec::new()),
             };
@@ -407,35 +493,32 @@ impl KrakenOrders {
         Ok(Vec::new())
     }
 
-    fn on_add_order_reply(
+    pub(crate) fn on_add_order_reply(
         &mut self,
-        message: &Value,
+        message: Reply<'_>,
         now: Timestamp,
     ) -> Result<Vec<VenueEvent>, ExecutionError> {
-        let Some(req_id) = message["req_id"].as_u64() else {
+        let Some(req_id) = message.req_id else {
             return Ok(Vec::new());
         };
-        let Some(InFlight::Place(cl_ord_id)) = self.in_flight.remove(&req_id) else {
+        let Some(RequestAction::Place(cl_ord_id)) =
+            self.in_flight.remove(&req_id).map(|r| r.action)
+        else {
             return Ok(Vec::new());
         };
-        let stamp = parse_stamp(message["time_in"].as_str(), now);
-        let success = message["success"].as_bool().unwrap_or(false);
+        let stamp = parse_stamp(message.time_in, now);
+        let success = message.success;
         if success {
-            let order_id = message["result"]["order_id"]
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| {
-                    ExecutionError::new(format!(
-                        "Kraken add_order reply succeeded without order_id: {message}"
-                    ))
-                })?;
-            let mut events = self.accept_order(&cl_ord_id, &order_id, stamp)?;
+            let order_id = message.order_id.ok_or_else(|| {
+                ExecutionError::new(format!(
+                    "Kraken add_order reply succeeded without order_id for request {req_id}"
+                ))
+            })?;
+            let mut events = self.accept_order(&cl_ord_id, order_id, stamp)?;
             events.extend(self.drain_parked_fills(now)?);
             Ok(events)
         } else {
-            let error = message["error"]
-                .as_str()
-                .unwrap_or("Kraken add_order rejected");
+            let error = message.error.unwrap_or("Kraken add_order rejected");
             let Some(order) = self.remove_order(&cl_ord_id) else {
                 return self.drain_parked_fills(now);
             };
@@ -445,7 +528,11 @@ impl KrakenOrders {
                     order.internal_order_id
                 )));
             }
-            let reason = classify_submit_error(error);
+            let reason = if self.derivatives() {
+                futures::rejection(error)
+            } else {
+                classify_submit_error(error)
+            };
             let mut events = vec![stamp.event(OrderEvent::Rejected {
                 timestamp: stamp.timestamp(),
                 internal_order_id: order.internal_order_id,
@@ -457,28 +544,33 @@ impl KrakenOrders {
         }
     }
 
-    fn on_cancel_order_reply(
+    pub(crate) fn on_cancel_order_reply(
         &mut self,
-        message: &Value,
+        message: Reply<'_>,
         now: Timestamp,
     ) -> Result<Vec<VenueEvent>, ExecutionError> {
-        let Some(req_id) = message["req_id"].as_u64() else {
+        let Some(req_id) = message.req_id else {
             return Ok(Vec::new());
         };
-        let Some(InFlight::Cancel(cl_ord_id)) = self.in_flight.remove(&req_id) else {
+        let Some(RequestAction::Cancel(cl_ord_id)) =
+            self.in_flight.remove(&req_id).map(|r| r.action)
+        else {
             return Ok(Vec::new());
         };
-        if message["success"].as_bool().unwrap_or(false) {
+        if message.success {
             return Ok(Vec::new());
         }
-        let error = message["error"]
-            .as_str()
-            .unwrap_or("Kraken cancel_order rejected");
-        let stamp = parse_stamp(message["time_in"].as_str(), now);
+        let error = message.error.unwrap_or("Kraken cancel_order rejected");
+        let reason = if self.derivatives() {
+            futures::rejection(error)
+        } else {
+            classify_cancel_error(error)
+        };
+        let stamp = parse_stamp(message.time_in, now);
         let Some(order) = self.orders.get_mut(&cl_ord_id) else {
             return Ok(Vec::new());
         };
-        if is_unknown_order_error(error) && order.cancel_early {
+        if matches!(reason, RejectReason::OrderNotLive(_)) && order.cancel_early {
             order.cancel_early = false;
             if order.placing {
                 order.cancel = CancelState::Deferred;
@@ -492,7 +584,6 @@ impl KrakenOrders {
         }
         order.cancel = CancelState::None;
         order.cancel_early = false;
-        let reason = classify_cancel_error(error);
         Ok(vec![stamp.event(OrderEvent::CancelRejected {
             timestamp: stamp.timestamp(),
             internal_order_id: order.internal_order_id.clone(),
@@ -729,6 +820,9 @@ impl KrakenOrders {
             }
             order.filled = next_filled;
             let completed = left_book || order.filled >= order.quantity;
+            if !completed {
+                order.retry_deferred_cancel(&mut self.queued_cancels);
+            }
             let venue_oid = order
                 .order_id
                 .clone()
@@ -785,10 +879,7 @@ impl KrakenOrders {
             return Ok(Vec::new());
         };
         order.placing = false;
-        if order.cancel == CancelState::Deferred {
-            order.cancel = CancelState::Queued;
-            self.queued_cancels.push(cl_ord_id.to_owned());
-        }
+        order.retry_deferred_cancel(&mut self.queued_cancels);
         if order.accepted {
             return Ok(Vec::new());
         }
@@ -928,16 +1019,7 @@ impl KrakenOrders {
         Some(order)
     }
 
-    /// Clear transient wire queues on disconnect and return `(cl_ord_id, order_id)`
-    /// for every order that may have reached Kraken, plus local rejects for
-    /// orders that never left the process.
-    pub(crate) fn begin_recovery(
-        &mut self,
-        now: Timestamp,
-    ) -> (Vec<(String, Option<String>)>, Vec<VenueEvent>) {
-        self.in_flight.clear();
-        self.queued_cancels.clear();
-        self.parked_fills.clear();
+    pub(super) fn reject_unsent(&mut self, now: Timestamp) -> Vec<VenueEvent> {
         let unsent = std::mem::take(&mut self.queued_places);
         let mut events = Vec::new();
         for cl_ord_id in unsent {
@@ -950,6 +1032,20 @@ impl KrakenOrders {
                 }));
             }
         }
+        events
+    }
+
+    /// Clear transient wire queues on disconnect and return `(cl_ord_id, order_id)`
+    /// for every order that may have reached Kraken, plus local rejects for
+    /// orders that never left the process.
+    pub(crate) fn begin_recovery(
+        &mut self,
+        now: Timestamp,
+    ) -> (Vec<(String, Option<String>)>, Vec<VenueEvent>) {
+        self.in_flight.clear();
+        self.queued_cancels.clear();
+        self.parked_fills.clear();
+        let events = self.reject_unsent(now);
         let open: Vec<(String, Option<String>)> = self
             .orders
             .values()
@@ -1145,7 +1241,7 @@ pub(crate) fn classify_cancel_error(error: &str) -> RejectReason {
 
 fn is_post_only_error(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    lower.contains("post only") || lower.contains("post-only")
+    lower.contains("post only") || lower.contains("post-only") || lower.contains("postonly")
 }
 
 fn is_unknown_order_error(text: &str) -> bool {

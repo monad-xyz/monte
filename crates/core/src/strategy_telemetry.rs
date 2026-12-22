@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StrategyFeedSnapshot {
     pub instrument: String,
-    /// Seeded, not stale, not gapped, and not crossed; whether the strategy
-    /// may price against it.
+    /// Whether an unseeded or crossed book holds this strategy.
+    #[serde(default = "requires_book_by_default")]
+    pub requires_book: bool,
+    /// Raw feed validity, independent of the strategy's book requirement.
     pub valid: bool,
     /// Its data is arriving too old. A stale feed is also invalid.
     #[serde(default)]
@@ -20,6 +22,10 @@ pub struct StrategyFeedSnapshot {
     /// feed is also invalid.
     #[serde(default)]
     pub gapped: bool,
+}
+
+fn requires_book_by_default() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -60,6 +66,7 @@ mod tests {
             feed,
             StrategyFeedSnapshot {
                 instrument: "KURU2.MONUSDC".to_owned(),
+                requires_book: true,
                 valid: true,
                 stale: false,
                 crossed: false,
@@ -72,6 +79,7 @@ mod tests {
     fn telemetry_snapshots_round_trip_json() {
         let feed = StrategyFeedSnapshot {
             instrument: "BINANCE.BTCUSDT".to_owned(),
+            requires_book: false,
             valid: false,
             stale: true,
             crossed: false,

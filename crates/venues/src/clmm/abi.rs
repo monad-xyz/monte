@@ -2,13 +2,12 @@
 //! pool `Swap` logs used for auto-burn detection.
 
 use crate::evm::abi::{
-    Word, abi_words, address_word, encode_call, event_topic_hex, function_selector, int_word,
-    uint_word, word_to_u64, word_to_u128,
+    Word, abi_words, address_word, encode_call, event_topic_hex, int_word, uint_word, word_to_u64,
+    word_to_u128,
 };
 use crate::evm::hex::{decode_hex_data, parse_address};
 use crate::evm::transport::ChainLog;
 use crate::univ4::PoolKey;
-use monte_execution::RejectReason;
 
 // -----------------------------------------------------------------------------
 // Executor Function Signatures
@@ -412,29 +411,6 @@ pub fn decode_log(
     None
 }
 
-/// Classify a custom error selector or revert message from `MonteClmmExecutor`.
-pub fn classify_revert(message: &str) -> RejectReason {
-    let lower = message.to_ascii_lowercase();
-    let matches_error = |sig: &str| {
-        let sel = hex::encode(function_selector(sig));
-        lower.contains(&sel)
-            || lower.contains(&sig.split('(').next().unwrap_or("").to_ascii_lowercase())
-    };
-    if matches_error("PostOnlyWouldCross()") {
-        RejectReason::PostOnlyWouldCross(message.to_owned())
-    } else if matches_error("OrderNotLive()") {
-        RejectReason::OrderNotLive(message.to_owned())
-    } else if matches_error("InvalidTickRange()") {
-        RejectReason::InvalidPrice(message.to_owned())
-    } else if matches_error("InvalidLiquidity()") {
-        RejectReason::InvalidSize(message.to_owned())
-    } else if matches_error("DuplicateOrderId()") || matches_error("DuplicateTickRange()") {
-        RejectReason::InvalidOrder(message.to_owned())
-    } else {
-        RejectReason::Reverted(message.to_owned())
-    }
-}
-
 fn topic_u64(topic: &str) -> Option<u64> {
     let bytes = decode_hex_data(topic).ok()?;
     word_to_u64(&bytes)
@@ -460,6 +436,7 @@ fn word_to_i32(word: &[u8]) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evm::abi::function_selector;
 
     #[test]
     fn encode_v3_and_v4_selectors_match_signatures() {
@@ -483,22 +460,5 @@ mod tests {
         let call = encode_cancel_all(&v4);
         assert_eq!(&call[..4], &function_selector(V4_CANCEL_ALL_SIG));
         assert_eq!(call.len(), 4 + 5 * 32);
-    }
-
-    #[test]
-    fn classify_revert_maps_executor_custom_errors() {
-        let sel = hex::encode(function_selector("PostOnlyWouldCross()"));
-        assert!(matches!(
-            classify_revert(&format!("execution reverted: 0x{sel}")),
-            RejectReason::PostOnlyWouldCross(_)
-        ));
-        assert!(matches!(
-            classify_revert("execution reverted: OrderNotLive"),
-            RejectReason::OrderNotLive(_)
-        ));
-        assert!(matches!(
-            classify_revert("execution reverted: unknown"),
-            RejectReason::Reverted(_)
-        ));
     }
 }

@@ -1,6 +1,6 @@
 //! On-disk format for Uniswap v3 pools.
 //!
-//! Two typed Avro datasets under `{root}/univ3/`:
+//! Two typed Avro datasets under `{root}/univ3/{chain_id}/`:
 //! - `incremental/{pool_address}/{YYYY}/{MM}/{DD}/{first}_{last}.avro`: one
 //!   row per pool event, in chain order, as logged.
 //! - `snapshot/{pool_address}/{YYYY}/{MM}/{DD}/{ts}_{ts}.avro`: the pool's
@@ -253,6 +253,8 @@ pub(crate) fn from_stored_snapshot(snapshot: &StoredSnapshot) -> Result<PoolStat
             .parse()
             .context("invalid stored liquidity")?,
         protocol_fee: 0,
+        dynamic_fee_pips: None,
+        unstaked_fee_pips: None,
         net,
     })
 }
@@ -319,6 +321,8 @@ mod tests {
             tick: -323_660,
             liquidity: 3_749_703_481_471_636_580,
             protocol_fee: 0,
+            dynamic_fee_pips: None,
+            unstaked_fee_pips: None,
             net: BTreeMap::from([(-324_540, 5), (-323_640, -5)]),
         };
         let row = to_stored_snapshot(&pool, 9, 126_600_889, "0xabc").unwrap();

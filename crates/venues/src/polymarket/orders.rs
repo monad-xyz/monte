@@ -1,0 +1,2222 @@
+//! Order state tracker and event decoder for Polymarket CLOB live order entry.
+//!
+//! Tracks active orders (`InternalOrderId <-> venue_order_id`), deduplicates
+//! fills across Polymarket NEX's User WebSocket `trade` lifecycle (`MATCHED` ->
+//! `CONFIRMED` / `FAILED`, where `FAILED` is non-terminal and can retry to
+//! `CONFIRMED`) and REST `GET /data/trades` reconciliation, and converts
+//! `POST /order`, `DELETE /order`, `DELETE /cancel-market-orders`, and User
+//! WebSocket `order`/`trade` messages into [`VenueEvent`]s.
+
+use super::rest::{
+    CancelOrdersResponse, MakerOrderRecord, OpenOrderRecord, PostOrderResponse, TradeRecord,
+    classify_cancel_reject, classify_submit_reject, deserialize_null_default,
+};
+use crate::worker::{VenueEvent, now_timestamp_ns};
+use monte_core::{InternalOrderId, OrderType, Side, TimeInForce, Timestamp, VenueOrderId};
+use monte_execution::{
+    ExecutionError, FillLiquidity, OrderEvent, RejectReason, SubmitOrderRequest,
+};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+const QTY_EPS: f64 = 1e-6;
+
+/// Parsed User WebSocket `order` event (`event_type == "order"`).
+#[derive(Clone, Debug, Deserialize)]
+pub struct WsOrderMessage {
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub market: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub asset_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub side: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub price: String,
+    #[serde(rename = "type", default, deserialize_with = "deserialize_null_default")]
+    pub msg_type: String,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub original_size: Option<String>,
+    #[serde(default)]
+    pub size_matched: Option<String>,
+    #[serde(default)]
+    pub timestamp: Option<Value>,
+}
+
+/// Parsed User WebSocket `trade` event (`event_type == "trade"`).
+#[derive(Clone, Debug, Deserialize)]
+pub struct WsTradeMessage {
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub market: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub asset_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub side: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub size: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub price: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub status: String,
+    #[serde(default)]
+    pub taker_order_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub maker_orders: Vec<MakerOrderRecord>,
+    #[serde(default)]
+    pub fee_rate_bps: Option<String>,
+    #[serde(default)]
+    pub trader_side: Option<String>,
+    #[serde(default)]
+    pub transaction_hash: Option<String>,
+    #[serde(default)]
+    pub match_time_micro: Option<String>,
+    #[serde(default, alias = "match_time")]
+    pub matchtime: Option<Value>,
+    #[serde(default)]
+    pub timestamp: Option<Value>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeferredClose {
+    LeftBook,
+    CancelAccepted {
+        timestamp: Timestamp,
+        venue_ts: Option<Timestamp>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct TrackedOrder {
+    internal_order_id: InternalOrderId,
+    venue_order_id: String,
+    side: Side,
+    close_on_last_trade_id: bool,
+    quantity: f64,
+    filled_quantity: f64,
+    expected_trade_ids: HashSet<String>,
+    /// Highest cumulative matched size reported by REST or the user stream.
+    matched_quantity: f64,
+    /// Capture the outcome when the venue confirms closure. Later cancel
+    /// attempts can change cancel_requested while fills are still in flight.
+    deferred_close: Option<DeferredClose>,
+    cancel_requested: bool,
+    terminal: bool,
+}
+
+impl TrackedOrder {
+    fn observe_matched(&mut self, size: Option<&str>) -> bool {
+        if let Some(value) = size.and_then(|s| s.trim().parse::<f64>().ok())
+            && value.is_finite()
+            && value > 0.0
+        {
+            self.matched_quantity = self.matched_quantity.max(value);
+            return true;
+        }
+        false
+    }
+
+    fn awaiting_fills(&self) -> bool {
+        self.matched_quantity > self.filled_quantity + QTY_EPS
+            || !self.expected_trade_ids.is_empty()
+    }
+
+    fn defer_close(&mut self, timestamp: Timestamp, venue_ts: Option<Timestamp>) -> bool {
+        if !self.awaiting_fills() {
+            return false;
+        }
+        self.deferred_close.get_or_insert(if self.cancel_requested {
+            DeferredClose::CancelAccepted {
+                timestamp,
+                venue_ts,
+            }
+        } else {
+            DeferredClose::LeftBook
+        });
+        true
+    }
+
+    /// REST and the user stream can report closure before the final trades.
+    fn close_or_defer(
+        &mut self,
+        timestamp: Timestamp,
+        venue_ts: Option<Timestamp>,
+    ) -> Vec<VenueEvent> {
+        if self.defer_close(timestamp, venue_ts) {
+            return Vec::new();
+        }
+        self.terminal = true;
+        let internal_order_id = self.internal_order_id.clone();
+        let event = if self.cancel_requested {
+            OrderEvent::CancelAccepted {
+                timestamp,
+                internal_order_id,
+                transaction_hash: None,
+            }
+        } else {
+            OrderEvent::Expired {
+                timestamp,
+                internal_order_id,
+                transaction_hash: None,
+            }
+        };
+        vec![wrap_event(event, venue_ts)]
+    }
+}
+
+/// Polymarket CTF Exchange taker fee in quote (USDC) and share units.
+///
+/// Polymarket's `CTFExchange` fee schedule is symmetric in price:
+/// `fee_quote = (fee_rate_bps / 10_000) * min(price, 1 - price) * qty`.
+/// For BUY taker fills, Polymarket deducts the fee in outcome shares
+/// (`fee_shares = fee_quote / price`), whereas for SELL taker fills the fee is
+/// deducted from USDC proceeds (`fee_shares = 0`).
+pub(crate) fn polymarket_taker_fee(side: Side, price: f64, qty: f64, fee_rate_bps: f64) -> (f64, f64) {
+    if !fee_rate_bps.is_finite() || fee_rate_bps <= 0.0 || !price.is_finite() || price <= 0.0 || price >= 1.0 {
+        return (0.0, 0.0);
+    }
+    let fee_quote = (fee_rate_bps / 10_000.0) * price.min(1.0 - price) * qty;
+    let fee_shares = match side {
+        Side::Buy => fee_quote / price,
+        Side::Sell => 0.0,
+    };
+    (fee_quote, fee_shares)
+}
+
+/// Tracks every order placed in this session and decodes Polymarket REST & WS
+/// events into `VenueEvent`s.
+pub struct PolymarketOrderTracker {
+    token_id: String,
+    condition_id: String,
+    owner: Option<String>,
+    by_venue_id: HashMap<String, TrackedOrder>,
+    venue_id_by_internal: HashMap<InternalOrderId, String>,
+    /// Deduplication keys `(trade_id, venue_order_id)` for already-emitted fills.
+    seen_fills: HashSet<(String, String)>,
+    /// Trade IDs seen before startup or already accounted for.
+    ignored_trade_ids: HashSet<String>,
+    /// Our trade IDs that reported non-terminal `FAILED` and have not yet
+    /// transitioned to `CONFIRMED`, mapped to first-seen time.
+    failed_trades: HashMap<String, Instant>,
+    confirmed_trades: HashSet<String>,
+    /// Net position change from our own fills in this session (in outcome shares,
+    /// net of BUY share-denominated taker fees, for balance reconciliation).
+    session_net_fill_qty: f64,
+}
+
+impl PolymarketOrderTracker {
+    pub fn new(token_id: String, condition_id: String) -> Self {
+        Self {
+            token_id,
+            condition_id,
+            owner: None,
+            by_venue_id: HashMap::new(),
+            venue_id_by_internal: HashMap::new(),
+            seen_fills: HashSet::new(),
+            ignored_trade_ids: HashSet::new(),
+            failed_trades: HashMap::new(),
+            confirmed_trades: HashSet::new(),
+            session_net_fill_qty: 0.0,
+        }
+    }
+
+    /// Maker legs identify their owner by the API key used to submit the order.
+    pub(super) fn with_owner(mut self, owner: String) -> Self {
+        self.owner = Some(owner);
+        self
+    }
+
+    /// Return trade IDs that reported `FAILED` and have remained unconfirmed
+    /// for at least `grace`.
+    pub fn expired_failed_trades(&self, now: Instant, grace: Duration) -> Vec<String> {
+        let mut expired: Vec<String> = self
+            .failed_trades
+            .iter()
+            .filter(|(_, first_seen)| now.saturating_duration_since(**first_seen) >= grace)
+            .map(|(id, _)| id.clone())
+            .collect();
+        expired.sort();
+        expired
+    }
+
+    pub fn oldest_failed_trade(&self) -> Option<Instant> {
+        self.failed_trades.values().copied().min()
+    }
+
+    /// A late FAILED can still arrive for a MATCHED fill. Keep its original
+    /// match time in the next REST query even if opposing fills net to zero.
+    pub(super) fn all_fills_confirmed(&self) -> bool {
+        self.seen_fills
+            .iter()
+            .all(|(id, _)| self.confirmed_trades.contains(id))
+    }
+
+    /// Record trade IDs that already existed before this session started so
+    /// reconnect reconciliation never mistakes historical fills for unknown fills.
+    pub fn seed_existing_trades(&mut self, trades: &[TradeRecord]) {
+        for trade in trades {
+            self.ignored_trade_ids.insert(trade.id.clone());
+        }
+    }
+
+    pub fn venue_order_id(&self, internal_id: &InternalOrderId) -> Option<&str> {
+        self.venue_id_by_internal.get(internal_id).map(String::as_str)
+    }
+
+    pub fn has_open_orders(&self) -> bool {
+        self.by_venue_id.values().any(|o| !o.terminal)
+    }
+
+    pub fn open_venue_order_ids(&self) -> Vec<String> {
+        self.by_venue_id
+            .values()
+            .filter(|o| !o.terminal)
+            .map(|o| o.venue_order_id.clone())
+            .collect()
+    }
+
+    pub fn session_net_fill_qty(&self) -> f64 {
+        self.session_net_fill_qty
+    }
+
+    /// Mark an order as having a cancel in flight so its cancellation emits
+    /// `CancelAccepted` rather than an unsolicited `Expired`.
+    pub fn mark_cancel_requested(&mut self, internal_id: &InternalOrderId) -> Option<String> {
+        let venue_id = self.venue_id_by_internal.get(internal_id)?.clone();
+        if let Some(order) = self.by_venue_id.get_mut(&venue_id) {
+            order.cancel_requested = true;
+        }
+        Some(venue_id)
+    }
+
+    /// Clear `cancel_requested` after a definitive HTTP cancel failure so a
+    /// subsequent unsolicited exchange cancellation emits `Expired`.
+    pub fn clear_cancel_requested(&mut self, internal_id: &InternalOrderId) {
+        if let Some(venue_id) = self.venue_id_by_internal.get(internal_id)
+            && let Some(order) = self.by_venue_id.get_mut(venue_id)
+        {
+            order.cancel_requested = false;
+        }
+    }
+
+    /// Mark all listed internal orders as having a cancel requested (for `CancelAll`).
+    pub fn mark_cancel_all_requested(&mut self, internal_ids: &[InternalOrderId]) {
+        for id in internal_ids {
+            let _ = self.mark_cancel_requested(id);
+        }
+    }
+
+    /// Process a failed `DELETE /cancel-market-orders` call for `WorkerCommand::CancelAll`.
+    pub fn on_cancel_all_error(
+        &mut self,
+        requested: &[InternalOrderId],
+        reason: RejectReason,
+        timestamp: Timestamp,
+    ) -> Vec<VenueEvent> {
+        let mut events = Vec::new();
+        for internal_id in requested {
+            if let Some(venue_id) = self.venue_id_by_internal.get(internal_id)
+                && let Some(order) = self.by_venue_id.get(venue_id)
+                && (order.terminal || order.deferred_close.is_some())
+            {
+                continue;
+            }
+            self.clear_cancel_requested(internal_id);
+            events.push(VenueEvent::local(OrderEvent::CancelRejected {
+                timestamp,
+                internal_order_id: internal_id.clone(),
+                reason: reason.clone(),
+                transaction_hash: None,
+            }));
+        }
+        events
+    }
+
+    /// Process the synchronous `POST /order` response.
+    pub fn on_post_order_response(
+        &mut self,
+        request: &SubmitOrderRequest,
+        resp: PostOrderResponse,
+    ) -> Vec<VenueEvent> {
+        let now = now_timestamp_ns();
+        if !resp.success || resp.order_id.trim().is_empty() {
+            let msg = resp
+                .error_msg
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("order rejected (status={})", resp.status));
+            let reason = classify_submit_reject(None, &msg);
+            return vec![VenueEvent::local(OrderEvent::Rejected {
+                timestamp: now,
+                internal_order_id: request.internal_order_id.clone(),
+                reason,
+                transaction_hash: None,
+            })];
+        }
+
+        let venue_id = resp.order_id.trim().to_owned();
+        let status_lower = resp.status.to_ascii_lowercase();
+        let is_ioc = matches!(request.order_type, OrderType::Ioc)
+            || matches!(request.time_in_force, TimeInForce::Ioc);
+        let expected_trade_ids: HashSet<String> = resp
+            .trade_ids
+            .into_iter()
+            .filter(|id| !id.trim().is_empty())
+            .collect();
+        let tracked = TrackedOrder {
+            internal_order_id: request.internal_order_id.clone(),
+            venue_order_id: venue_id.clone(),
+            side: request.side,
+            close_on_last_trade_id: is_ioc && !expected_trade_ids.is_empty(),
+            quantity: request.quantity,
+            filled_quantity: 0.0,
+            expected_trade_ids,
+            matched_quantity: 0.0,
+            deferred_close: None,
+            cancel_requested: false,
+            terminal: false,
+        };
+        self.venue_id_by_internal
+            .insert(request.internal_order_id.clone(), venue_id.clone());
+        self.by_venue_id.insert(venue_id.clone(), tracked);
+
+        let mut events = vec![VenueEvent::local(OrderEvent::Accepted {
+            timestamp: now,
+            internal_order_id: request.internal_order_id.clone(),
+            venue_order_id: VenueOrderId::from(venue_id.clone()),
+            transaction_hash: resp.transaction_hashes.first().cloned(),
+        })];
+
+        // If an IOC/FAK order matched nothing (`unmatched` or immediate `canceled`),
+        // it leaves the book immediately.
+        if status_lower == "unmatched" || (is_ioc && status_lower == "canceled") {
+            if let Some(order) = self.by_venue_id.get_mut(&venue_id) {
+                order.terminal = true;
+            }
+            events.push(VenueEvent::local(OrderEvent::Expired {
+                timestamp: now,
+                internal_order_id: request.internal_order_id.clone(),
+                transaction_hash: None,
+            }));
+        }
+
+        events
+    }
+
+    /// Process a `DELETE /order` response.
+    pub fn on_cancel_order_response(
+        &mut self,
+        internal_id: &InternalOrderId,
+        venue_id: &str,
+        resp: CancelOrdersResponse,
+    ) -> Vec<VenueEvent> {
+        let now = now_timestamp_ns();
+        if resp.canceled.iter().any(|id| id == venue_id) {
+            if let Some(order) = self.by_venue_id.get_mut(venue_id) {
+                if order.terminal || order.defer_close(now, None) {
+                    return Vec::new();
+                }
+                order.terminal = true;
+            }
+            return vec![VenueEvent::local(OrderEvent::CancelAccepted {
+                timestamp: now,
+                internal_order_id: internal_id.clone(),
+                transaction_hash: None,
+            })];
+        }
+        if let Some(reason_msg) = resp.not_canceled.get(venue_id) {
+            if let Some(order) = self.by_venue_id.get_mut(venue_id) {
+                order.cancel_requested = false;
+            }
+            let reason = classify_cancel_reject(None, reason_msg);
+            return vec![VenueEvent::local(OrderEvent::CancelRejected {
+                timestamp: now,
+                internal_order_id: internal_id.clone(),
+                reason,
+                transaction_hash: None,
+            })];
+        }
+        // Empty canceled + empty not_canceled can happen if the order already left the book.
+        if let Some(order) = self.by_venue_id.get_mut(venue_id) {
+            if order.terminal {
+                return Vec::new();
+            }
+            order.cancel_requested = false;
+        }
+        vec![VenueEvent::local(OrderEvent::CancelRejected {
+            timestamp: now,
+            internal_order_id: internal_id.clone(),
+            reason: RejectReason::OrderNotLive("order not returned in cancel response".to_owned()),
+            transaction_hash: None,
+        })]
+    }
+
+    /// Process a `DELETE /cancel-market-orders` response for `WorkerCommand::CancelAll`.
+    pub fn on_cancel_all_response(
+        &mut self,
+        requested: &[InternalOrderId],
+        resp: CancelOrdersResponse,
+    ) -> Vec<VenueEvent> {
+        let now = now_timestamp_ns();
+        let canceled_set: HashSet<&str> = resp.canceled.iter().map(String::as_str).collect();
+        let mut events = Vec::new();
+        for venue_id in &resp.canceled {
+            if let Some(order) = self.by_venue_id.get_mut(venue_id)
+                && !order.terminal
+            {
+                // A placement can finish after shutdown selected its cancels.
+                // The market-wide request removes that order too.
+                events.extend(order.close_or_defer(now, None));
+            }
+        }
+
+        for internal_id in requested {
+            let Some(venue_id) = self.venue_id_by_internal.get(internal_id).cloned() else {
+                events.push(VenueEvent::local(OrderEvent::CancelRejected {
+                    timestamp: now,
+                    internal_order_id: internal_id.clone(),
+                    reason: RejectReason::OrderNotLive("unknown venue order ID".to_owned()),
+                    transaction_hash: None,
+                }));
+                continue;
+            };
+            if canceled_set.contains(venue_id.as_str()) {
+                continue;
+            }
+            if let Some(order) = self.by_venue_id.get(&venue_id)
+                && (order.terminal || order.deferred_close.is_some())
+            {
+                continue;
+            }
+            self.clear_cancel_requested(internal_id);
+            let reason = resp
+                .not_canceled
+                .get(&venue_id)
+                .map(|msg| classify_cancel_reject(None, msg))
+                .unwrap_or_else(|| {
+                    RejectReason::OrderNotLive(
+                        "order not canceled by cancel-market-orders".to_owned(),
+                    )
+                });
+            events.push(VenueEvent::local(OrderEvent::CancelRejected {
+                timestamp: now,
+                internal_order_id: internal_id.clone(),
+                reason,
+                transaction_hash: None,
+            }));
+        }
+
+        events
+    }
+
+    /// Process a User WebSocket `order` event.
+    pub fn on_ws_order(&mut self, msg: &WsOrderMessage) -> Result<Vec<VenueEvent>, ExecutionError> {
+        if !msg.asset_id.is_empty() && msg.asset_id != self.token_id {
+            return Ok(Vec::new());
+        }
+        let Some(order) = self.by_venue_id.get_mut(&msg.id) else {
+            // Order from before startup or another strategy is ignored on placement/cancel
+            // if we never placed it, except an active placement in our market that we
+            // did not place is fatal.
+            if msg.msg_type.eq_ignore_ascii_case("PLACEMENT") {
+                return Err(ExecutionError::new(format!(
+                    "Polymarket reported order placement {} in {} that this strategy did not place",
+                    msg.id, self.token_id
+                )));
+            }
+            return Ok(Vec::new());
+        };
+        if order.terminal {
+            return Ok(Vec::new());
+        }
+        let venue_ts = parse_ws_timestamp_ns(msg.timestamp.as_ref());
+        let event_ts = venue_ts.unwrap_or_else(now_timestamp_ns);
+        let msg_type = msg.msg_type.to_ascii_uppercase();
+        let status = msg
+            .status
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+
+        order.observe_matched(msg.size_matched.as_deref());
+        if msg_type == "CANCELLATION"
+            || status == "CANCELED"
+            || status == "CANCELLED"
+            || status == "INVALID"
+        {
+            // A partial IOC or dust cancellation can have status MATCHED.
+            return Ok(order.close_or_defer(event_ts, venue_ts));
+        }
+
+        Ok(Vec::new())
+    }
+
+    /// Process a User WebSocket `trade` event.
+    pub fn on_ws_trade(&mut self, msg: &WsTradeMessage) -> Result<Vec<VenueEvent>, ExecutionError> {
+        if !msg.market.is_empty()
+            && !msg.market.eq_ignore_ascii_case(&self.condition_id)
+            && !msg.asset_id.is_empty()
+            && msg.asset_id != self.token_id
+        {
+            return Ok(Vec::new());
+        }
+        let venue_ts = parse_trade_timestamp_ns(
+            msg.match_time_micro.as_deref(),
+            msg.matchtime.as_ref(),
+            msg.timestamp.as_ref(),
+        );
+        self.apply_trade(
+            &msg.id,
+            &msg.status,
+            &msg.asset_id,
+            &msg.side,
+            &msg.price,
+            &msg.size,
+            msg.taker_order_id.as_deref(),
+            &msg.maker_orders,
+            msg.fee_rate_bps.as_deref(),
+            msg.trader_side.as_deref(),
+            msg.transaction_hash.as_deref(),
+            venue_ts,
+        )
+    }
+
+    /// Reconcile a REST `TradeRecord` after a WebSocket disconnect.
+    pub fn reconcile_trade(
+        &mut self,
+        trade: &TradeRecord,
+    ) -> Result<Vec<VenueEvent>, ExecutionError> {
+        if self.ignored_trade_ids.contains(&trade.id) {
+            return Ok(Vec::new());
+        }
+        let venue_ts = parse_trade_timestamp_ns(
+            trade.match_time_micro.as_deref(),
+            trade.match_time.as_ref(),
+            trade.last_update.as_ref(),
+        );
+        self.apply_trade(
+            &trade.id,
+            &trade.status,
+            &trade.asset_id,
+            &trade.side,
+            &trade.price,
+            &trade.size,
+            Some(&trade.taker_order_id),
+            &trade.maker_orders,
+            trade.fee_rate_bps.as_deref(),
+            trade.trader_side.as_deref(),
+            trade.transaction_hash.as_deref(),
+            venue_ts,
+        )
+    }
+
+    /// Reconcile one tracked open order against `GET /data/order/{id}` after a disconnect.
+    pub fn reconcile_order_status(
+        &mut self,
+        venue_id: &str,
+        record: Option<&OpenOrderRecord>,
+    ) -> Vec<VenueEvent> {
+        let Some(order) = self.by_venue_id.get_mut(venue_id) else {
+            return Vec::new();
+        };
+        if order.terminal {
+            return Vec::new();
+        }
+        let now = now_timestamp_ns();
+        let status = record
+            .map(|r| r.status.to_ascii_uppercase())
+            .unwrap_or_else(|| "CANCELED".to_owned());
+        let has_size = order.observe_matched(record.map(|r| r.size_matched.as_str()));
+        if matches!(status.as_str(), "LIVE" | "OPEN" | "DELAYED") {
+            return Vec::new();
+        }
+        // Without any matched size, MATCHED may still represent a full fill.
+        if status == "MATCHED" && !has_size {
+            return Vec::new();
+        }
+        order.close_or_defer(now, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_trade(
+        &mut self,
+        trade_id: &str,
+        status: &str,
+        asset_id: &str,
+        _side_str: &str,
+        price_str: &str,
+        size_str: &str,
+        taker_order_id: Option<&str>,
+        maker_orders: &[MakerOrderRecord],
+        fee_rate_bps_str: Option<&str>,
+        trader_side: Option<&str>,
+        tx_hash: Option<&str>,
+        venue_ts: Option<Timestamp>,
+    ) -> Result<Vec<VenueEvent>, ExecutionError> {
+        let status = status.to_ascii_uppercase();
+        // Mint/Merge trades can name the complementary token at the top
+        // level. Check every owned leg, even when another leg is tracked.
+        if matches!(
+            status.as_str(),
+            "FAILED" | "MATCHED" | "MINED" | "CONFIRMED"
+        ) && !self.ignored_trade_ids.contains(trade_id)
+            && let Some(owner) = &self.owner
+            && maker_orders.iter().any(|leg| {
+                leg.asset_id == self.token_id
+                    && leg.owner.as_ref() == Some(owner)
+                    && !self.by_venue_id.contains_key(&leg.order_id)
+            })
+        {
+            return Err(ExecutionError::new(format!(
+                "Polymarket reported trade {trade_id} for an unknown maker order on token {}",
+                self.token_id
+            )));
+        }
+        match status.as_str() {
+            "FAILED" => {
+                // FAILED can precede MATCHED. Track known legs even before
+                // their first fill, and never regress a confirmed trade.
+                if self.confirmed_trades.contains(trade_id)
+                    || self.ignored_trade_ids.contains(trade_id)
+                {
+                    return Ok(Vec::new());
+                }
+                let mut ours = false;
+                for id in taker_order_id
+                    .into_iter()
+                    .chain(maker_orders.iter().map(|m| m.order_id.as_str()))
+                {
+                    if let Some(order) = self.by_venue_id.get_mut(id) {
+                        ours = true;
+                        if !self
+                            .seen_fills
+                            .contains(&(trade_id.to_owned(), id.to_owned()))
+                        {
+                            order.expected_trade_ids.insert(trade_id.to_owned());
+                        }
+                    }
+                }
+                if ours || self.seen_fills.iter().any(|(id, _)| id == trade_id) {
+                    self.failed_trades.entry(trade_id.to_owned()).or_insert_with(|| {
+                        eprintln!("Polymarket: trade {trade_id} reported FAILED, awaiting confirmation");
+                        Instant::now()
+                    });
+                } else {
+                    self.check_unknown_fill(trade_id, asset_id, trader_side, maker_orders)?;
+                }
+                return Ok(Vec::new());
+            }
+            "CONFIRMED" => {
+                self.failed_trades.remove(trade_id);
+                self.confirmed_trades.insert(trade_id.to_owned());
+            }
+            "MATCHED" | "MINED" if !self.failed_trades.contains_key(trade_id) => {}
+            _ => return Ok(Vec::new()),
+        }
+        let event_ts = venue_ts.unwrap_or_else(now_timestamp_ns);
+        let tx = tx_hash
+            .filter(|h| !h.trim().is_empty() && !h.chars().all(|c| c == '0' || c == 'x'))
+            .map(str::to_owned);
+        let fee_rate_bps: f64 = fee_rate_bps_str
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        let mut events = Vec::new();
+        let mut matched_any = false;
+
+        // 1. Check if we are the taker on this trade.
+        if let Some(taker_id) = taker_order_id
+            && !taker_id.is_empty()
+            && let Some(taker_side) = self.by_venue_id.get(taker_id).map(|o| o.side)
+        {
+            matched_any = true;
+            let key = (trade_id.to_owned(), taker_id.to_owned());
+            if !self.seen_fills.contains(&key) {
+                let price: f64 = price_str.parse().unwrap_or(0.0);
+                let qty: f64 = size_str.parse().unwrap_or(0.0);
+                if price.is_finite() && price > 0.0 && qty.is_finite() && qty > 0.0 {
+                    self.seen_fills.insert(key);
+                    let (fee_quote, fee_shares) =
+                        polymarket_taker_fee(taker_side, price, qty, fee_rate_bps);
+                    events.extend(self.record_fill(
+                        taker_id,
+                        trade_id,
+                        format!("{trade_id}:taker"),
+                        FillLiquidity::Aggressive,
+                        price,
+                        qty,
+                        fee_quote,
+                        fee_shares,
+                        tx.clone(),
+                        event_ts,
+                        venue_ts,
+                    ));
+                }
+            }
+        }
+
+        // 2. Check if any of our maker orders were filled in this trade.
+        for (idx, maker) in maker_orders.iter().enumerate() {
+            if !maker.asset_id.is_empty() && maker.asset_id != self.token_id {
+                continue;
+            }
+            if self.by_venue_id.contains_key(&maker.order_id) {
+                matched_any = true;
+                let key = (trade_id.to_owned(), maker.order_id.clone());
+                if !self.seen_fills.contains(&key) {
+                    let price_src = if maker.price.trim().is_empty() {
+                        price_str
+                    } else {
+                        &maker.price
+                    };
+                    let price: f64 = price_src.parse().unwrap_or(0.0);
+                    let qty: f64 = maker.matched_amount.parse().unwrap_or(0.0);
+                    if price.is_finite() && price > 0.0 && qty.is_finite() && qty > 0.0 {
+                        self.seen_fills.insert(key);
+                        // Polymarket makers pay 0 execution fee (rebates are paid out-of-band).
+                        events.extend(self.record_fill(
+                            &maker.order_id,
+                            trade_id,
+                            format!("{trade_id}:maker:{idx}"),
+                            FillLiquidity::Passive,
+                            price,
+                            qty,
+                            0.0,
+                            0.0,
+                            tx.clone(),
+                            event_ts,
+                            venue_ts,
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 3. A fill on our token_id that does not match any order this strategy placed is fatal!
+        if !matched_any {
+            self.check_unknown_fill(trade_id, asset_id, trader_side, maker_orders)?;
+        }
+        Ok(events)
+    }
+
+    fn check_unknown_fill(
+        &self,
+        trade_id: &str,
+        asset_id: &str,
+        trader_side: Option<&str>,
+        maker_orders: &[MakerOrderRecord],
+    ) -> Result<(), ExecutionError> {
+        // For a Mint/Merge, the top-level asset belongs to the taker.
+        // Only override that fallback when every identified leg of ours
+        // explicitly belongs to another outcome.
+        if trader_side.is_some_and(|side| side.eq_ignore_ascii_case("MAKER"))
+            && let Some(owner) = &self.owner
+        {
+            let owns_leg = maker_orders
+                .iter()
+                .any(|leg| leg.owner.as_ref() == Some(owner));
+            let could_be_ours = maker_orders.iter().any(|leg| {
+                (leg.asset_id.is_empty() || leg.asset_id == self.token_id)
+                    && leg
+                        .owner
+                        .as_ref()
+                        .is_none_or(|id| id.is_empty() || id == owner)
+            });
+            if owns_leg && !could_be_ours {
+                return Ok(());
+            }
+        }
+        if asset_id == self.token_id
+            && !self.ignored_trade_ids.contains(trade_id)
+            && !matches!(trader_side, Some(s) if s.is_empty())
+        {
+            return Err(ExecutionError::new(format!(
+                "Polymarket reported fill {trade_id} on token {} for an order this strategy did not place",
+                self.token_id
+            )));
+        }
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_fill(
+        &mut self,
+        venue_id: &str,
+        trade_id: &str,
+        fill_id: String,
+        liquidity: FillLiquidity,
+        price: f64,
+        quantity: f64,
+        fee_quote: f64,
+        fee_shares: f64,
+        transaction_hash: Option<String>,
+        event_ts: Timestamp,
+        venue_ts: Option<Timestamp>,
+    ) -> Vec<VenueEvent> {
+        let Some(order) = self.by_venue_id.get_mut(venue_id) else {
+            return Vec::new();
+        };
+        order.filled_quantity += quantity;
+        let expected_fill = order.expected_trade_ids.remove(trade_id);
+        let signed = match order.side {
+            Side::Buy => quantity - fee_shares,
+            Side::Sell => -quantity,
+        };
+        self.session_net_fill_qty += signed;
+        let full_fill = order.filled_quantity + QTY_EPS >= order.quantity;
+        // No IDs in the submit response means the fill count is unknown.
+        let caught_up = !order.awaiting_fills();
+        let close = if full_fill || caught_up {
+            order.deferred_close.take()
+        } else {
+            None
+        };
+        let ioc_done =
+            order.close_on_last_trade_id && expected_fill && caught_up && close.is_none();
+        // A partial user cancel stays PendingCancel through the fill and
+        // transitions to Canceled on the original acknowledgement below.
+        let left_book = full_fill || ioc_done || close == Some(DeferredClose::LeftBook);
+        if left_book || close.is_some() {
+            order.terminal = true;
+        }
+        let internal_order_id = order.internal_order_id.clone();
+        let mut out = vec![wrap_event(
+            OrderEvent::Filled {
+                timestamp: event_ts,
+                internal_order_id: internal_order_id.clone(),
+                fill_id,
+                liquidity,
+                side: order.side,
+                price,
+                quantity,
+                fee_quote,
+                transaction_hash,
+                left_book,
+            },
+            venue_ts,
+        )];
+        if let Some(DeferredClose::CancelAccepted {
+            timestamp,
+            venue_ts,
+        }) = close
+            && !full_fill
+        {
+            out.push(wrap_event(
+                OrderEvent::CancelAccepted {
+                    timestamp,
+                    internal_order_id,
+                    transaction_hash: None,
+                },
+                venue_ts,
+            ));
+        }
+        out
+    }
+}
+
+fn wrap_event(event: OrderEvent, venue_ts: Option<Timestamp>) -> VenueEvent {
+    match venue_ts {
+        Some(_) => VenueEvent::venue(event),
+        None => VenueEvent::local(event),
+    }
+}
+
+fn parse_numeric_value(val: &Value) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        Some(u)
+    } else if let Some(s) = val.as_str() {
+        s.trim().parse::<u64>().ok()
+    } else {
+        None
+    }
+}
+
+/// Parse Polymarket timestamp (seconds, milliseconds, or microseconds) to nanoseconds.
+pub fn parse_ws_timestamp_ns(val: Option<&Value>) -> Option<Timestamp> {
+    let raw = parse_numeric_value(val?)?;
+    if raw == 0 {
+        return None;
+    }
+    if raw < 100_000_000_000 {
+        raw.checked_mul(1_000_000_000)
+    } else if raw < 100_000_000_000_000 {
+        raw.checked_mul(1_000_000)
+    } else if raw < 100_000_000_000_000_000 {
+        raw.checked_mul(1_000)
+    } else {
+        Some(raw)
+    }
+}
+
+/// Prefer `match_time_micro` (Unix microseconds), falling back to `matchtime` / `timestamp`.
+pub fn parse_trade_timestamp_ns(
+    match_time_micro: Option<&str>,
+    matchtime: Option<&Value>,
+    timestamp: Option<&Value>,
+) -> Option<Timestamp> {
+    if let Some(micro_str) = match_time_micro
+        && let Ok(us) = micro_str.trim().parse::<u64>()
+        && us > 0
+    {
+        return us.checked_mul(1_000);
+    }
+    parse_ws_timestamp_ns(matchtime).or_else(|| parse_ws_timestamp_ns(timestamp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monte_core::{ActorId, InstrumentId};
+
+    const TOK: &str = "123456";
+    const COND: &str = "0xcond";
+
+    fn submit_req(
+        id: &str,
+        side: Side,
+        order_type: OrderType,
+        tif: TimeInForce,
+        qty: f64,
+    ) -> SubmitOrderRequest {
+        SubmitOrderRequest {
+            internal_order_id: InternalOrderId::new(id),
+            actor_id: ActorId::new("a1"),
+            instrument: InstrumentId::new("POLYMARKET.TEST_YES_00000000"),
+            side,
+            price: 0.80,
+            quantity: qty,
+            order_type,
+            time_in_force: tif,
+            post_only: false,
+            timestamp: 1_000,
+            reference_price: None,
+        }
+    }
+
+    #[test]
+    fn taker_fee_uses_symmetric_curve_and_buy_deducts_fee_shares() {
+        let mut tracker = PolymarketOrderTracker::new(TOK.to_owned(), COND.to_owned());
+        let buy_req = submit_req("b1", Side::Buy, OrderType::Ioc, TimeInForce::Ioc, 10.0);
+        tracker.on_post_order_response(
+            &buy_req,
+            PostOrderResponse {
+                success: true,
+                error_msg: None,
+                order_id: "0xbuy".to_owned(),
+                status: "matched".to_owned(),
+                making_amount: "8".to_owned(),
+                taking_amount: "10".to_owned(),
+                transaction_hashes: vec![],
+                trade_ids: vec!["t-buy".to_owned()],
+            },
+        );
+        // At price 0.80, min(p, 1-p) = 0.20; 1000 bps -> fee_quote = 0.10 * 0.20 * 10 = 0.20 USDC;
+        // BUY fee_shares = 0.20 / 0.80 = 0.25 shares -> net share delta = 9.75.
+        let evs = tracker
+            .on_ws_trade(&WsTradeMessage {
+                id: "t-buy".to_owned(),
+                market: COND.to_owned(),
+                asset_id: TOK.to_owned(),
+                side: "BUY".to_owned(),
+                size: "10".to_owned(),
+                price: "0.80".to_owned(),
+                status: "MATCHED".to_owned(),
+                taker_order_id: Some("0xbuy".to_owned()),
+                maker_orders: vec![],
+                fee_rate_bps: Some("1000".to_owned()),
+                trader_side: Some("TAKER".to_owned()),
+                transaction_hash: None,
+                match_time_micro: None,
+                matchtime: None,
+                timestamp: None,
+            })
+            .unwrap();
+        assert_eq!(evs.len(), 1);
+        match &evs[0].event {
+            OrderEvent::Filled {
+                liquidity,
+                fee_quote,
+                left_book,
+                ..
+            } => {
+                assert_eq!(*liquidity, FillLiquidity::Aggressive);
+                assert!((*fee_quote - 0.20).abs() < 1e-9);
+                assert!(*left_book);
+            }
+            other => panic!("expected Filled, got {other:?}"),
+        }
+        assert!((tracker.session_net_fill_qty() - 9.75).abs() < 1e-9);
+
+        // SELL taker at 0.80 pays fee in USDC (fee_shares = 0) -> net share delta -= 10.0.
+        let sell_req = submit_req("s1", Side::Sell, OrderType::Ioc, TimeInForce::Ioc, 10.0);
+        tracker.on_post_order_response(
+            &sell_req,
+            PostOrderResponse {
+                success: true,
+                error_msg: None,
+                order_id: "0xsell".to_owned(),
+                status: "matched".to_owned(),
+                making_amount: "10".to_owned(),
+                taking_amount: "8".to_owned(),
+                transaction_hashes: vec![],
+                trade_ids: vec!["t-sell".to_owned()],
+            },
+        );
+        let evs2 = tracker
+            .on_ws_trade(&WsTradeMessage {
+                id: "t-sell".to_owned(),
+                market: COND.to_owned(),
+                asset_id: TOK.to_owned(),
+                side: "SELL".to_owned(),
+                size: "10".to_owned(),
+                price: "0.80".to_owned(),
+                status: "MATCHED".to_owned(),
+                taker_order_id: Some("0xsell".to_owned()),
+                maker_orders: vec![],
+                fee_rate_bps: Some("1000".to_owned()),
+                trader_side: Some("TAKER".to_owned()),
+                transaction_hash: None,
+                match_time_micro: None,
+                matchtime: None,
+                timestamp: None,
+            })
+            .unwrap();
+        assert_eq!(evs2.len(), 1);
+        assert!((tracker.session_net_fill_qty() - (-0.25)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn limit_ioc_and_multi_trade_fak_sweep_handle_left_book_and_unmatched() {
+        let mut tracker = PolymarketOrderTracker::new(TOK.to_owned(), COND.to_owned());
+        // (Limit, Ioc) returning status "canceled" emits Accepted + Expired.
+        let req1 = submit_req("ioc-1", Side::Buy, OrderType::Limit, TimeInForce::Ioc, 10.0);
+        let evs1 = tracker.on_post_order_response(
+            &req1,
+            PostOrderResponse {
+                success: true,
+                error_msg: None,
+                order_id: "0x1".to_owned(),
+                status: "canceled".to_owned(),
+                making_amount: String::new(),
+                taking_amount: String::new(),
+                transaction_hashes: vec![],
+                trade_ids: vec![],
+            },
+        );
+        assert_eq!(evs1.len(), 2);
+        assert!(matches!(evs1[0].event, OrderEvent::Accepted { .. }));
+        assert!(matches!(evs1[1].event, OrderEvent::Expired { .. }));
+        assert!(!tracker.has_open_orders());
+
+        // Multi-trade FAK sweep keeps left_book = false until the last expected trade arrives.
+        let req2 = submit_req("fak-2", Side::Buy, OrderType::Ioc, TimeInForce::Ioc, 10.0);
+        tracker.on_post_order_response(
+            &req2,
+            PostOrderResponse {
+                success: true,
+                error_msg: None,
+                order_id: "0x2".to_owned(),
+                status: "matched".to_owned(),
+                making_amount: String::new(),
+                taking_amount: String::new(),
+                transaction_hashes: vec![],
+                trade_ids: vec!["t1".to_owned(), "t2".to_owned()],
+            },
+        );
+        let f1 = tracker
+            .on_ws_trade(&WsTradeMessage {
+                id: "t1".to_owned(),
+                market: COND.to_owned(),
+                asset_id: TOK.to_owned(),
+                side: "BUY".to_owned(),
+                size: "4".to_owned(),
+                price: "0.50".to_owned(),
+                status: "MATCHED".to_owned(),
+                taker_order_id: Some("0x2".to_owned()),
+                maker_orders: vec![],
+                fee_rate_bps: None,
+                trader_side: Some("TAKER".to_owned()),
+                transaction_hash: None,
+                match_time_micro: None,
+                matchtime: None,
+                timestamp: None,
+            })
+            .unwrap();
+        assert!(matches!(f1[0].event, OrderEvent::Filled { left_book: false, .. }));
+        assert!(tracker.has_open_orders());
+
+        let f2 = tracker
+            .on_ws_trade(&WsTradeMessage {
+                id: "t2".to_owned(),
+                market: COND.to_owned(),
+                asset_id: TOK.to_owned(),
+                side: "BUY".to_owned(),
+                size: "4".to_owned(),
+                price: "0.51".to_owned(),
+                status: "MATCHED".to_owned(),
+                taker_order_id: Some("0x2".to_owned()),
+                maker_orders: vec![],
+                fee_rate_bps: None,
+                trader_side: Some("TAKER".to_owned()),
+                transaction_hash: None,
+                match_time_micro: None,
+                matchtime: None,
+                timestamp: None,
+            })
+            .unwrap();
+        assert!(matches!(f2[0].event, OrderEvent::Filled { left_book: true, .. }));
+        assert!(!tracker.has_open_orders());
+    }
+
+    #[test]
+    fn failed_settlement_unknown_placement_and_unknown_fill_are_fatal() {
+        let mut tracker = PolymarketOrderTracker::new(TOK.to_owned(), COND.to_owned());
+        // Unknown PLACEMENT in our token is fatal.
+        let err = tracker
+            .on_ws_order(&WsOrderMessage {
+                id: "0xstranger".to_owned(),
+                market: COND.to_owned(),
+                asset_id: TOK.to_owned(),
+                side: "BUY".to_owned(),
+                price: "0.50".to_owned(),
+                msg_type: "PLACEMENT".to_owned(),
+                status: Some("LIVE".to_owned()),
+                original_size: None,
+                size_matched: None,
+                timestamp: None,
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("did not place"));
+
+        // Unknown fill in our token is fatal.
+        let err2 = tracker
+            .on_ws_trade(&WsTradeMessage {
+                id: "t-unknown".to_owned(),
+                market: COND.to_owned(),
+                asset_id: TOK.to_owned(),
+                side: "BUY".to_owned(),
+                size: "5".to_owned(),
+                price: "0.50".to_owned(),
+                status: "MATCHED".to_owned(),
+                taker_order_id: Some("0xstranger".to_owned()),
+                maker_orders: vec![],
+                fee_rate_bps: None,
+                trader_side: Some("TAKER".to_owned()),
+                transaction_hash: None,
+                match_time_micro: None,
+                matchtime: None,
+                timestamp: None,
+            })
+            .unwrap_err();
+        assert!(err2.to_string().contains("did not place"));
+
+        // On Polymarket NEX, FAILED settlement after MATCHED is non-terminal:
+        // it must not kill the strategy, and a subsequent CONFIRMED (even with
+        // a new tx hash) is deduplicated cleanly.
+        let req = submit_req("g1", Side::Buy, OrderType::Limit, TimeInForce::Gtc, 5.0);
+        tracker.on_post_order_response(
+            &req,
+            PostOrderResponse {
+                success: true,
+                error_msg: None,
+                order_id: "0xg1".to_owned(),
+                status: "live".to_owned(),
+                making_amount: String::new(),
+                taking_amount: String::new(),
+                transaction_hashes: vec![],
+                trade_ids: vec![],
+            },
+        );
+        let filled = tracker
+            .on_ws_trade(&WsTradeMessage {
+                id: "t-fail".to_owned(),
+                market: COND.to_owned(),
+                asset_id: TOK.to_owned(),
+                side: "BUY".to_owned(),
+                size: "5".to_owned(),
+                price: "0.50".to_owned(),
+                status: "MATCHED".to_owned(),
+                taker_order_id: Some("0xg1".to_owned()),
+                maker_orders: vec![],
+                fee_rate_bps: None,
+                trader_side: Some("TAKER".to_owned()),
+                transaction_hash: None,
+                match_time_micro: None,
+                matchtime: None,
+                timestamp: None,
+            })
+            .unwrap();
+        assert_eq!(filled.len(), 1);
+        let failed = tracker
+            .on_ws_trade(&WsTradeMessage {
+                id: "t-fail".to_owned(),
+                market: COND.to_owned(),
+                asset_id: TOK.to_owned(),
+                side: "BUY".to_owned(),
+                size: "5".to_owned(),
+                price: "0.50".to_owned(),
+                status: "FAILED".to_owned(),
+                taker_order_id: Some("0xg1".to_owned()),
+                maker_orders: vec![],
+                fee_rate_bps: None,
+                trader_side: Some("TAKER".to_owned()),
+                transaction_hash: None,
+                match_time_micro: None,
+                matchtime: None,
+                timestamp: None,
+            })
+            .unwrap();
+        assert!(failed.is_empty());
+        let confirmed = tracker
+            .on_ws_trade(&WsTradeMessage {
+                id: "t-fail".to_owned(),
+                market: COND.to_owned(),
+                asset_id: TOK.to_owned(),
+                side: "BUY".to_owned(),
+                size: "5".to_owned(),
+                price: "0.50".to_owned(),
+                status: "CONFIRMED".to_owned(),
+                taker_order_id: Some("0xg1".to_owned()),
+                maker_orders: vec![],
+                fee_rate_bps: None,
+                trader_side: Some("TAKER".to_owned()),
+                transaction_hash: Some("0xnewtxhash".to_owned()),
+                match_time_micro: None,
+                matchtime: None,
+                timestamp: None,
+            })
+            .unwrap();
+        assert!(confirmed.is_empty());
+    }
+
+    #[test]
+    fn nex_invalid_status_and_cancellation_before_trade_fills() {
+        let mut tracker = PolymarketOrderTracker::new(TOK.to_owned(), COND.to_owned());
+
+        // 1. Exchange-removed order with status INVALID transitions to terminal Expired.
+        let req1 = submit_req("inv-1", Side::Buy, OrderType::Limit, TimeInForce::Gtc, 5.0);
+        tracker.on_post_order_response(
+            &req1,
+            PostOrderResponse {
+                success: true,
+                error_msg: None,
+                order_id: "0xinv1".to_owned(),
+                status: "live".to_owned(),
+                making_amount: String::new(),
+                taking_amount: String::new(),
+                transaction_hashes: vec![],
+                trade_ids: vec![],
+            },
+        );
+        let evs = tracker
+            .on_ws_order(&WsOrderMessage {
+                id: "0xinv1".to_owned(),
+                market: COND.to_owned(),
+                asset_id: TOK.to_owned(),
+                side: "BUY".to_owned(),
+                price: "0.50".to_owned(),
+                msg_type: "UPDATE".to_owned(),
+                status: Some("INVALID".to_owned()),
+                original_size: Some("5".to_owned()),
+                size_matched: Some("0".to_owned()),
+                timestamp: None,
+            })
+            .unwrap();
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(evs[0].event, OrderEvent::Expired { .. }));
+        assert!(!tracker.has_open_orders());
+
+        // 2. CANCELLATION (status MATCHED, size_matched 4.0) arriving BEFORE the
+        // trade fill defers closing the order until the fill arrives, then marks
+        // left_book = true on the fill without emitting Expired before Filled.
+        let req2 = submit_req("stp-1", Side::Buy, OrderType::Limit, TimeInForce::Gtc, 10.0);
+        tracker.on_post_order_response(
+            &req2,
+            PostOrderResponse {
+                success: true,
+                error_msg: None,
+                order_id: "0xstp1".to_owned(),
+                status: "live".to_owned(),
+                making_amount: String::new(),
+                taking_amount: String::new(),
+                transaction_hashes: vec![],
+                trade_ids: vec![],
+            },
+        );
+        let deferred = tracker
+            .on_ws_order(&WsOrderMessage {
+                id: "0xstp1".to_owned(),
+                market: COND.to_owned(),
+                asset_id: TOK.to_owned(),
+                side: "BUY".to_owned(),
+                price: "0.50".to_owned(),
+                msg_type: "CANCELLATION".to_owned(),
+                status: Some("MATCHED".to_owned()),
+                original_size: Some("10".to_owned()),
+                size_matched: Some("4".to_owned()),
+                timestamp: None,
+            })
+            .unwrap();
+        assert!(deferred.is_empty());
+        assert!(tracker.has_open_orders());
+
+        let fill = tracker
+            .on_ws_trade(&WsTradeMessage {
+                id: "t-stp-1".to_owned(),
+                market: COND.to_owned(),
+                asset_id: TOK.to_owned(),
+                side: "BUY".to_owned(),
+                size: "4".to_owned(),
+                price: "0.50".to_owned(),
+                status: "MATCHED".to_owned(),
+                taker_order_id: Some("0xstp1".to_owned()),
+                maker_orders: vec![],
+                fee_rate_bps: None,
+                trader_side: Some("TAKER".to_owned()),
+                transaction_hash: None,
+                match_time_micro: None,
+                matchtime: None,
+                timestamp: None,
+            })
+            .unwrap();
+        assert_eq!(fill.len(), 1);
+        assert!(matches!(
+            fill[0].event,
+            OrderEvent::Filled {
+                left_book: true,
+                quantity,
+                ..
+            } if (quantity - 4.0).abs() < 1e-9
+        ));
+        assert!(!tracker.has_open_orders());
+    }
+
+    fn track_order(tracker: &mut PolymarketOrderTracker, id: &str, side: Side, tif: TimeInForce) {
+        let request = submit_req(id, side, OrderType::Limit, tif, 10.0);
+        accept_order(tracker, request, id, "matched");
+    }
+
+    fn accept_order(
+        tracker: &mut PolymarketOrderTracker,
+        request: SubmitOrderRequest,
+        venue_id: &str,
+        status: &str,
+    ) {
+        let response = serde_json::from_value(serde_json::json!({
+            "success": true, "orderID": venue_id, "status": status
+        }))
+        .unwrap();
+        tracker.on_post_order_response(&request, response);
+    }
+
+    fn trade(id: &str, order: &str, status: &str) -> Value {
+        serde_json::json!({
+            "id": id, "market": COND, "asset_id": TOK, "status": status,
+            "size": "3", "price": "0.50", "taker_order_id": order
+        })
+    }
+
+    #[test]
+    fn ioc_without_trade_ids_waits_for_terminal_status_across_ws_and_rest() {
+        let mut tracker = PolymarketOrderTracker::new(TOK.to_owned(), COND.to_owned());
+        track_order(&mut tracker, "ioc", Side::Buy, TimeInForce::Ioc);
+        let first = serde_json::from_value(trade("a", "ioc", "MATCHED")).unwrap();
+        let second = serde_json::from_value(trade("b", "ioc", "CONFIRMED")).unwrap();
+        for events in [
+            tracker.on_ws_trade(&first).unwrap(),
+            tracker.reconcile_trade(&second).unwrap(),
+        ] {
+            assert!(matches!(
+                events[0].event,
+                OrderEvent::Filled {
+                    left_book: false,
+                    ..
+                }
+            ));
+        }
+        let closed = tracker.reconcile_order_status("ioc", None);
+        assert!(matches!(closed[0].event, OrderEvent::Expired { .. }));
+        assert!(!tracker.has_open_orders());
+    }
+
+    #[test]
+    fn stale_rest_and_delete_responses_cannot_erase_a_pending_match() {
+        for cancel_all in [false, true] {
+            let mut tracker = PolymarketOrderTracker::new(TOK.to_owned(), COND.to_owned());
+            track_order(&mut tracker, "order", Side::Buy, TimeInForce::Gtc);
+            let internal = InternalOrderId::new("order");
+            tracker.mark_cancel_requested(&internal);
+            let cancel = serde_json::from_value(serde_json::json!({
+                "id": "order", "market": COND, "asset_id": TOK, "type": "CANCELLATION",
+                "status": "MATCHED", "size_matched": "6"
+            }))
+            .unwrap();
+            assert!(tracker.on_ws_order(&cancel).unwrap().is_empty());
+            let first = serde_json::from_value(trade("a", "order", "MATCHED")).unwrap();
+            assert_eq!(tracker.on_ws_trade(&first).unwrap().len(), 1);
+            let stale = serde_json::from_value(serde_json::json!({
+                "id": "order", "status": "MATCHED", "size_matched": "3"
+            }))
+            .unwrap();
+            assert!(
+                tracker
+                    .reconcile_order_status("order", Some(&stale))
+                    .is_empty()
+            );
+            assert!(tracker.reconcile_order_status("order", None).is_empty());
+            let response = CancelOrdersResponse {
+                canceled: vec!["order".to_owned()],
+                not_canceled: HashMap::new(),
+            };
+            let events = if cancel_all {
+                tracker.on_cancel_all_response(&[internal], response)
+            } else {
+                tracker.on_cancel_order_response(&internal, "order", response)
+            };
+            assert!(events.is_empty());
+            let last = serde_json::from_value(trade("b", "order", "MATCHED")).unwrap();
+            let close = tracker.on_ws_trade(&last).unwrap();
+            assert_eq!(close.len(), 2);
+            assert!(matches!(close[1].event, OrderEvent::CancelAccepted { .. }));
+        }
+    }
+
+    #[test]
+    fn unrelated_cancel_all_cannot_erase_an_acknowledged_cancel() {
+        for http_error in [false, true] {
+            let mut tracker = PolymarketOrderTracker::new(TOK.to_owned(), COND.to_owned());
+            track_order(&mut tracker, "a", Side::Buy, TimeInForce::Gtc);
+            track_order(&mut tracker, "b", Side::Buy, TimeInForce::Gtc);
+            let update = serde_json::from_value(serde_json::json!({
+                "id": "a", "type": "UPDATE", "size_matched": "3", "asset_id": TOK
+            }))
+            .unwrap();
+            tracker.on_ws_order(&update).unwrap();
+            let a = InternalOrderId::new("a");
+            tracker.mark_cancel_requested(&a);
+            let success = |id: &str| CancelOrdersResponse {
+                canceled: vec![id.to_owned()],
+                not_canceled: HashMap::new(),
+            };
+            assert!(
+                tracker
+                    .on_cancel_order_response(&a, "a", success("a"))
+                    .is_empty()
+            );
+            let others = [InternalOrderId::new("b")];
+            tracker.mark_cancel_all_requested(&others);
+            if http_error {
+                tracker.on_cancel_all_error(
+                    &others,
+                    RejectReason::NotSent("http error".to_owned()),
+                    1,
+                );
+            } else {
+                tracker.on_cancel_all_response(&others, success("b"));
+            }
+            let mut msg = trade("trade-a", "a", "MATCHED");
+            msg["timestamp"] = serde_json::json!(1700000000);
+            let fill = serde_json::from_value(msg).unwrap();
+            let events = tracker.on_ws_trade(&fill).unwrap();
+            assert_eq!(events.len(), 2);
+            assert!(events[0].venue_ts.is_some());
+            assert_eq!(events[1].venue_ts, None);
+            assert!(matches!(
+                events[0].event,
+                OrderEvent::Filled {
+                    left_book: false,
+                    ..
+                }
+            ));
+            assert!(matches!(events[1].event, OrderEvent::CancelAccepted { .. }));
+        }
+    }
+
+    #[test]
+    fn unknown_maker_guard_only_applies_to_owned_legs_on_our_token() {
+        let mut tracker = PolymarketOrderTracker::new(TOK.to_owned(), COND.to_owned())
+            .with_owner("ours".to_owned());
+        for (owner, token, fatal) in [
+            ("other", TOK, false),
+            ("ours", "other", false),
+            ("ours", TOK, true),
+        ] {
+            let record = serde_json::from_value(serde_json::json!({
+                "id": "mint", "asset_id": "other", "status": "FAILED",
+                "trader_side": "MAKER", "maker_orders": [
+                    {"asset_id": token, "owner": owner, "order_id": "unknown"}
+                ]
+            }))
+            .unwrap();
+            assert_eq!(tracker.reconcile_trade(&record).is_err(), fatal);
+        }
+    }
+
+    #[test]
+    fn complementary_maker_does_not_inherit_the_takers_token() {
+        let mut tracker = PolymarketOrderTracker::new(TOK.to_owned(), COND.to_owned())
+            .with_owner("ours".to_owned());
+        for status in ["FAILED", "MATCHED", "CONFIRMED"] {
+            let mut msg = serde_json::json!({
+                "id": format!("mint-{status}"), "asset_id": TOK, "market": COND,
+                "status": status, "trader_side": "MAKER", "taker_order_id": "external",
+                "maker_orders": [
+                    {"asset_id": TOK, "owner": "other", "order_id": "counterparty"},
+                    {"asset_id": "complement", "owner": "ours", "order_id": "external-maker"}
+                ]
+            });
+            let record = serde_json::from_value(msg.clone()).unwrap();
+            assert!(tracker.reconcile_trade(&record).unwrap().is_empty());
+            let ws = serde_json::from_value(msg.clone()).unwrap();
+            assert!(tracker.on_ws_trade(&ws).unwrap().is_empty());
+            assert!(tracker.oldest_failed_trade().is_none());
+
+            // Missing ownership or outcome information is ambiguous.
+            msg["maker_orders"][0]["owner"] = Value::Null;
+            let ambiguous = serde_json::from_value(msg.clone()).unwrap();
+            assert!(tracker.reconcile_trade(&ambiguous).is_err());
+            msg["maker_orders"][0]["owner"] = Value::from("other");
+            msg["maker_orders"][1]["asset_id"] = Value::Null;
+            let ambiguous = serde_json::from_value(msg).unwrap();
+            assert!(tracker.reconcile_trade(&ambiguous).is_err());
+        }
+    }
+
+    #[test]
+    fn failed_settlement_is_monotonic_across_ws_and_rest_even_when_fills_net_to_zero() {
+        let mut tracker = PolymarketOrderTracker::new(TOK.to_owned(), COND.to_owned());
+        for (id, side) in [("a", Side::Buy), ("b", Side::Sell)] {
+            track_order(&mut tracker, id, side, TimeInForce::Gtc);
+            let matched = serde_json::from_value(trade(id, id, "MATCHED")).unwrap();
+            let failed = serde_json::from_value(trade(id, id, "FAILED")).unwrap();
+            assert_eq!(tracker.on_ws_trade(&matched).unwrap().len(), 1);
+            assert!(!tracker.all_fills_confirmed());
+            assert!(tracker.reconcile_trade(&failed).unwrap().is_empty());
+            let first_seen = tracker.failed_trades[id];
+            tracker.reconcile_trade(&failed).unwrap();
+            assert_eq!(tracker.failed_trades[id], first_seen);
+        }
+        assert_eq!(tracker.session_net_fill_qty(), 0.0);
+        assert!(tracker.oldest_failed_trade().is_some());
+        for id in ["a", "b"] {
+            let confirmed = serde_json::from_value(trade(id, id, "CONFIRMED")).unwrap();
+            assert!(tracker.reconcile_trade(&confirmed).unwrap().is_empty());
+            let stale = serde_json::from_value(trade(id, id, "FAILED")).unwrap();
+            tracker.on_ws_trade(&stale).unwrap();
+            assert_eq!(tracker.oldest_failed_trade().is_some(), id == "a");
+            assert_eq!(tracker.all_fills_confirmed(), id == "b");
+        }
+
+        let early = serde_json::from_value(trade("c", "a", "FAILED")).unwrap();
+        tracker.on_ws_trade(&early).unwrap();
+        assert!(tracker.reconcile_order_status("a", None).is_empty());
+        let late = serde_json::from_value(trade("c", "a", "MATCHED")).unwrap();
+        assert!(tracker.reconcile_trade(&late).unwrap().is_empty());
+        assert_eq!(tracker.session_net_fill_qty(), 0.0);
+        let confirmed = serde_json::from_value(trade("c", "a", "CONFIRMED")).unwrap();
+        let events = tracker.reconcile_trade(&confirmed).unwrap();
+        assert!(matches!(
+            events[0].event,
+            OrderEvent::Filled {
+                left_book: true,
+                ..
+            }
+        ));
+        assert!(tracker.reconcile_trade(&confirmed).unwrap().is_empty());
+        assert_eq!(tracker.session_net_fill_qty(), 3.0);
+        assert!(tracker.oldest_failed_trade().is_none());
+    }
+
+    #[test]
+    fn failed_trade_on_unknown_order_prevents_false_not_sent() {
+        let mut tracker = PolymarketOrderTracker::new(TOK.to_owned(), COND.to_owned());
+        let failed = serde_json::from_value(trade("a", "unknown", "FAILED")).unwrap();
+        assert!(tracker.reconcile_trade(&failed).is_err());
+        tracker.seed_existing_trades(std::slice::from_ref(&failed));
+        assert!(tracker.reconcile_trade(&failed).unwrap().is_empty());
+    }
+
+    #[test]
+    fn matched_without_a_size_cannot_reuse_an_earlier_partial_update() {
+        let mut tracker = PolymarketOrderTracker::new(TOK.to_owned(), COND.to_owned());
+        track_order(&mut tracker, "order", Side::Buy, TimeInForce::Gtc);
+        let first = serde_json::from_value(trade("a", "order", "MATCHED")).unwrap();
+        tracker.on_ws_trade(&first).unwrap();
+        for (status, size) in [("LIVE", Some("3")), ("MATCHED", None)] {
+            let record = serde_json::from_value(serde_json::json!({
+                "id": "order", "status": status, "size_matched": size
+            }))
+            .unwrap();
+            assert!(
+                tracker
+                    .reconcile_order_status("order", Some(&record))
+                    .is_empty()
+            );
+        }
+        assert!(tracker.has_open_orders());
+    }
+
+    fn cancellation(order: &str, matched: Option<&str>) -> WsOrderMessage {
+        serde_json::from_value(serde_json::json!({
+            "id": order, "market": COND, "asset_id": TOK, "side": "BUY", "price": "0.50",
+            "type": "CANCELLATION", "status": "MATCHED", "original_size": "10",
+            "size_matched": matched
+        }))
+        .unwrap()
+    }
+
+    fn ws_fill(id: &str, order: &str, size: &str, status: &str) -> WsTradeMessage {
+        let mut msg = trade(id, order, status);
+        msg["size"] = Value::from(size);
+        msg["trader_side"] = Value::from("TAKER");
+        serde_json::from_value(msg).unwrap()
+    }
+
+    #[test]
+    fn partial_rest_match_waits_for_the_fill_even_after_a_missing_order_read() {
+        let mut tracker = PolymarketOrderTracker::new(TOK.to_owned(), COND.to_owned());
+        let request = submit_req("pm-1", Side::Buy, OrderType::Limit, TimeInForce::Gtc, 10.0);
+        accept_order(&mut tracker, request, "pm", "live");
+        let record = serde_json::from_value(serde_json::json!({
+            "id": "pm", "status": "MATCHED", "market": COND, "asset_id": TOK,
+            "side": "BUY", "original_size": "10", "size_matched": "4", "price": "0.50"
+        }))
+        .unwrap();
+        assert!(
+            tracker
+                .reconcile_order_status("pm", Some(&record))
+                .is_empty()
+        );
+        assert!(tracker.has_open_orders());
+        assert!(tracker.reconcile_order_status("pm", None).is_empty());
+
+        let mut fill = ws_fill("t-pm", "pm", "4", "CONFIRMED");
+        fill.transaction_hash = Some("0xtx1".to_owned());
+        let events = tracker.on_ws_trade(&fill).unwrap();
+        assert!(matches!(
+            events[0].event,
+            OrderEvent::Filled {
+                left_book: true,
+                ..
+            }
+        ));
+        assert!(
+            tracker
+                .reconcile_order_status("pm", Some(&record))
+                .is_empty()
+        );
+        assert!(!tracker.has_open_orders());
+    }
+
+    #[test]
+    fn duplicate_cancellation_without_size_preserves_the_multi_fill_ioc_target() {
+        let mut tracker = PolymarketOrderTracker::new(TOK.to_owned(), COND.to_owned());
+        let request = submit_req("ioc-mf", Side::Buy, OrderType::Ioc, TimeInForce::Ioc, 10.0);
+        accept_order(&mut tracker, request, "ioc", "matched");
+        for size in [Some("6"), None] {
+            assert!(
+                tracker
+                    .on_ws_order(&cancellation("ioc", size))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let first = tracker
+            .on_ws_trade(&ws_fill("a", "ioc", "4", "MATCHED"))
+            .unwrap();
+        assert!(matches!(
+            first[0].event,
+            OrderEvent::Filled {
+                left_book: false,
+                ..
+            }
+        ));
+        assert!(tracker.has_open_orders());
+        let last = tracker
+            .on_ws_trade(&ws_fill("b", "ioc", "2", "MATCHED"))
+            .unwrap();
+        assert!(matches!(
+            last[0].event,
+            OrderEvent::Filled {
+                left_book: true,
+                ..
+            }
+        ));
+        assert!(!tracker.has_open_orders());
+    }
+
+    #[test]
+    fn deferred_cancel_preserves_timestamps_and_tracks_settlement_after_close() {
+        let mut tracker = PolymarketOrderTracker::new(TOK.to_owned(), COND.to_owned());
+        let request = submit_req("uc-1", Side::Buy, OrderType::Limit, TimeInForce::Gtc, 10.0);
+        accept_order(&mut tracker, request, "uc", "live");
+        tracker.mark_cancel_requested(&InternalOrderId::new("uc-1"));
+        let mut cancel = cancellation("uc", Some("3"));
+        cancel.timestamp = Some(Value::from(1700000002));
+        assert!(tracker.on_ws_order(&cancel).unwrap().is_empty());
+
+        let mut fill = ws_fill("t-uc", "uc", "3", "MATCHED");
+        fill.match_time_micro = Some("1700000001000000".to_owned());
+        let events = tracker.on_ws_trade(&fill).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].venue_ts, Some(1_700_000_001_000_000_000));
+        assert_eq!(events[1].venue_ts, Some(1_700_000_002_000_000_000));
+        assert!(matches!(
+            events[0].event,
+            OrderEvent::Filled {
+                left_book: false,
+                ..
+            }
+        ));
+        assert!(matches!(events[1].event, OrderEvent::CancelAccepted { .. }));
+        assert!(!tracker.has_open_orders());
+
+        let failed = ws_fill("t-uc", "uc", "3", "FAILED");
+        assert!(tracker.on_ws_trade(&failed).unwrap().is_empty());
+        let grace = Duration::from_secs(90);
+        let now = Instant::now();
+        assert!(tracker.expired_failed_trades(now, grace).is_empty());
+        assert_eq!(
+            tracker.expired_failed_trades(now + grace, grace),
+            vec!["t-uc"]
+        );
+        let mut confirmed = ws_fill("t-uc", "uc", "3", "CONFIRMED");
+        confirmed.transaction_hash = Some("0xconfirmed".to_owned());
+        assert!(tracker.on_ws_trade(&confirmed).unwrap().is_empty());
+        assert!(tracker.expired_failed_trades(now + grace, grace).is_empty());
+    }
+
+    #[test]
+    fn seen_fills_not_poisoned_by_empty_fill_and_cancel_all_resets_cancel_requested() {
+        let mut tracker = PolymarketOrderTracker::new(TOK.to_owned(), COND.to_owned());
+        let req = submit_req("o1", Side::Buy, OrderType::Limit, TimeInForce::Gtc, 5.0);
+        tracker.on_post_order_response(
+            &req,
+            PostOrderResponse {
+                success: true,
+                error_msg: None,
+                order_id: "0xo1".to_owned(),
+                status: "live".to_owned(),
+                making_amount: String::new(),
+                taking_amount: String::new(),
+                transaction_hashes: vec![],
+                trade_ids: vec![],
+            },
+        );
+        // Malformed/zero-size trade does not poison seen_fills.
+        let empty = tracker
+            .on_ws_trade(&WsTradeMessage {
+                id: "t-retry".to_owned(),
+                market: COND.to_owned(),
+                asset_id: TOK.to_owned(),
+                side: "BUY".to_owned(),
+                size: "".to_owned(),
+                price: "0.50".to_owned(),
+                status: "MATCHED".to_owned(),
+                taker_order_id: Some("0xo1".to_owned()),
+                maker_orders: vec![],
+                fee_rate_bps: None,
+                trader_side: Some("TAKER".to_owned()),
+                transaction_hash: None,
+                match_time_micro: None,
+                matchtime: None,
+                timestamp: None,
+            })
+            .unwrap();
+        assert!(empty.is_empty());
+
+        // Reconcile status MATCHED before fill arrives leaves order open.
+        let rec = OpenOrderRecord {
+            id: "0xo1".to_owned(),
+            status: "MATCHED".to_owned(),
+            market: COND.to_owned(),
+            asset_id: TOK.to_owned(),
+            side: "BUY".to_owned(),
+            original_size: "5".to_owned(),
+            size_matched: "5".to_owned(),
+            price: "0.50".to_owned(),
+            created_at: None,
+        };
+        assert!(tracker.reconcile_order_status("0xo1", Some(&rec)).is_empty());
+        assert!(tracker.has_open_orders());
+
+        // Subsequent valid trade still applies.
+        let applied = tracker
+            .on_ws_trade(&WsTradeMessage {
+                id: "t-retry".to_owned(),
+                market: COND.to_owned(),
+                asset_id: TOK.to_owned(),
+                side: "BUY".to_owned(),
+                size: "5".to_owned(),
+                price: "0.50".to_owned(),
+                status: "MATCHED".to_owned(),
+                taker_order_id: Some("0xo1".to_owned()),
+                maker_orders: vec![],
+                fee_rate_bps: None,
+                trader_side: Some("TAKER".to_owned()),
+                transaction_hash: None,
+                match_time_micro: None,
+                matchtime: None,
+                timestamp: None,
+            })
+            .unwrap();
+        assert_eq!(applied.len(), 1);
+        assert!(!tracker.has_open_orders());
+
+        // Partial cancel-all resets cancel_requested so later unsolicited cancel emits Expired.
+        let req2 = submit_req("o2", Side::Buy, OrderType::Limit, TimeInForce::Gtc, 5.0);
+        tracker.on_post_order_response(
+            &req2,
+            PostOrderResponse {
+                success: true,
+                error_msg: None,
+                order_id: "0xo2".to_owned(),
+                status: "live".to_owned(),
+                making_amount: String::new(),
+                taking_amount: String::new(),
+                transaction_hashes: vec![],
+                trade_ids: vec![],
+            },
+        );
+        tracker.mark_cancel_all_requested(&[InternalOrderId::new("o2")]);
+        let mut not_canceled = HashMap::new();
+        not_canceled.insert("0xo2".to_owned(), "temporary error".to_owned());
+        let rej = tracker.on_cancel_all_response(
+            &[InternalOrderId::new("o2")],
+            CancelOrdersResponse {
+                canceled: vec![],
+                not_canceled,
+            },
+        );
+        assert!(matches!(rej[0].event, OrderEvent::CancelRejected { .. }));
+        let exp = tracker
+            .on_ws_order(&WsOrderMessage {
+                id: "0xo2".to_owned(),
+                market: COND.to_owned(),
+                asset_id: TOK.to_owned(),
+                side: "BUY".to_owned(),
+                price: "0.50".to_owned(),
+                msg_type: "CANCELLATION".to_owned(),
+                status: Some("CANCELED".to_owned()),
+                original_size: None,
+                size_matched: None,
+                timestamp: None,
+            })
+            .unwrap();
+        assert!(matches!(exp[0].event, OrderEvent::Expired { .. }));
+    }
+
+    #[test]
+    fn cancel_all_expires_a_placement_accepted_after_shutdown_selected_its_orders() {
+        let mut tracker = PolymarketOrderTracker::new(TOK.to_owned(), COND.to_owned());
+        for id in ["a", "b", "c"] {
+            let req = submit_req(id, Side::Buy, OrderType::Limit, TimeInForce::Gtc, 5.0);
+            let events = tracker.on_post_order_response(
+                &req,
+                PostOrderResponse {
+                    success: true,
+                    error_msg: None,
+                    order_id: format!("0x{id}"),
+                    status: "live".into(),
+                    making_amount: String::new(),
+                    taking_amount: String::new(),
+                    transaction_hashes: vec![],
+                    trade_ids: vec![],
+                },
+            );
+            assert!(matches!(events[0].event, OrderEvent::Accepted { .. }));
+        }
+        // A separate cancel was already outstanding when the worker
+        // accepted B and processed the shutdown request for A.
+        tracker.mark_cancel_requested(&InternalOrderId::new("c"));
+        let ids = [InternalOrderId::new("a")];
+        tracker.mark_cancel_all_requested(&ids);
+        let closed = tracker.on_cancel_all_response(
+            &ids,
+            CancelOrdersResponse {
+                canceled: vec!["0xa".into(), "0xb".into()],
+                not_canceled: HashMap::new(),
+            },
+        );
+        assert_eq!(closed.len(), 2);
+        assert!(matches!(&closed[0].event, OrderEvent::CancelAccepted { internal_order_id, .. }
+            if internal_order_id.as_str() == "a"));
+        assert!(matches!(&closed[1].event, OrderEvent::Expired { internal_order_id, .. }
+            if internal_order_id.as_str() == "b"));
+        let individual = tracker.on_ws_order(&WsOrderMessage {
+            id: "0xc".to_owned(),
+            market: COND.to_owned(),
+            asset_id: TOK.to_owned(),
+            side: "BUY".to_owned(),
+            price: "0.50".to_owned(),
+            msg_type: "CANCELLATION".to_owned(),
+            status: Some("CANCELED".to_owned()),
+            original_size: None,
+            size_matched: None,
+            timestamp: None,
+        }).unwrap();
+        assert!(matches!(&individual[0].event, OrderEvent::CancelAccepted { internal_order_id, .. }
+            if internal_order_id.as_str() == "c"));
+        assert!(!tracker.has_open_orders());
+    }
+
+    #[test]
+    fn cancel_all_error_skips_terminal_orders_and_preserves_unrelated_cancel_requests() {
+        let mut tracker = PolymarketOrderTracker::new(TOK.to_owned(), COND.to_owned());
+        for (id, oid) in [("a", "0xa"), ("b", "0xb"), ("c", "0xc")] {
+            let req = submit_req(id, Side::Buy, OrderType::Limit, TimeInForce::Gtc, 10.0);
+            tracker.on_post_order_response(
+                &req,
+                PostOrderResponse {
+                    success: true,
+                    error_msg: None,
+                    order_id: oid.to_owned(),
+                    status: "live".to_owned(),
+                    making_amount: String::new(),
+                    taking_amount: String::new(),
+                    transaction_hashes: vec![],
+                    trade_ids: vec![],
+                },
+            );
+        }
+        // Targeted cancel is already in flight for `c`; batch cancel-all covers `a` and `b`.
+        let _ = tracker.mark_cancel_requested(&InternalOrderId::from("c"));
+        let requested = vec![InternalOrderId::from("a"), InternalOrderId::from("b")];
+        tracker.mark_cancel_all_requested(&requested);
+
+        // `a` closes on WS before the REST cancel-all error returns.
+        let closed_a = tracker
+            .on_ws_order(&WsOrderMessage {
+                id: "0xa".to_owned(),
+                market: COND.to_owned(),
+                asset_id: TOK.to_owned(),
+                side: "BUY".to_owned(),
+                price: "0.50".to_owned(),
+                msg_type: "CANCELLATION".to_owned(),
+                status: Some("CANCELED".to_owned()),
+                original_size: None,
+                size_matched: None,
+                timestamp: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            &closed_a[0].event,
+            OrderEvent::CancelAccepted { internal_order_id, .. } if internal_order_id.as_str() == "a"
+        ));
+
+        let rejected = tracker.on_cancel_all_error(
+            &requested,
+            RejectReason::NotSent("timeout".to_owned()),
+            123,
+        );
+        assert_eq!(rejected.len(), 1);
+        assert!(matches!(
+            &rejected[0].event,
+            OrderEvent::CancelRejected { internal_order_id, .. } if internal_order_id.as_str() == "b"
+        ));
+
+        // `c`'s independent targeted cancel must still emit CancelAccepted on WS.
+        let closed_c = tracker
+            .on_ws_order(&WsOrderMessage {
+                id: "0xc".to_owned(),
+                market: COND.to_owned(),
+                asset_id: TOK.to_owned(),
+                side: "BUY".to_owned(),
+                price: "0.50".to_owned(),
+                msg_type: "CANCELLATION".to_owned(),
+                status: Some("CANCELED".to_owned()),
+                original_size: None,
+                size_matched: None,
+                timestamp: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            &closed_c[0].event,
+            OrderEvent::CancelAccepted { internal_order_id, .. } if internal_order_id.as_str() == "c"
+        ));
+    }
+
+    #[test]
+    fn cancel_all_not_canceled_and_error_skip_deferred_close_until_trailing_fill() {
+        use monte_actors::OrderIntent;
+        use monte_execution::{OrderManager, OrderRequest, OrderStatus};
+
+        let mut tracker = PolymarketOrderTracker::new(TOK.to_owned(), COND.to_owned());
+        let mut manager = OrderManager::new("s");
+        let instrument = InstrumentId::from("POLYMARKET.TEST");
+
+        let mut submit_and_cancel = |venue_oid: &str, ts: u64| -> InternalOrderId {
+            let OrderRequest::Submit(req) = manager
+                .apply_intents(
+                    [OrderIntent::SubmitLimit {
+                        actor_id: "quoter".into(),
+                        instrument: instrument.clone(),
+                        side: Side::Buy,
+                        price: 0.50,
+                        quantity: 10.0,
+                        post_only: true,
+                    }],
+                    ts,
+                )
+                .unwrap()
+                .remove(0)
+            else {
+                panic!("expected submit")
+            };
+            let id = req.internal_order_id.clone();
+            let accepted = tracker.on_post_order_response(
+                &req,
+                PostOrderResponse {
+                    success: true,
+                    error_msg: None,
+                    order_id: venue_oid.to_owned(),
+                    status: "live".to_owned(),
+                    making_amount: String::new(),
+                    taking_amount: String::new(),
+                    transaction_hashes: vec![],
+                    trade_ids: vec![],
+                },
+            );
+            for ev in accepted {
+                manager.apply_order_event(ev.event).unwrap();
+            }
+            let OrderRequest::Cancel(_) = manager
+                .apply_intents(
+                    [OrderIntent::CancelOrder {
+                        actor_id: "quoter".into(),
+                        instrument: instrument.clone(),
+                        internal_order_id: id.clone(),
+                    }],
+                    ts + 1,
+                )
+                .unwrap()
+                .remove(0)
+            else {
+                panic!("expected cancel")
+            };
+            id
+        };
+
+        let a = submit_and_cancel("0xda", 10);
+        let b = submit_and_cancel("0xdb", 20);
+        tracker.mark_cancel_all_requested(&[a.clone(), b.clone()]);
+
+        // Both orders receive WS CANCELLATION with partial size_matched before
+        // their trades arrive, holding closure in `deferred_close`.
+        assert!(tracker.on_ws_order(&cancellation("0xda", Some("4"))).unwrap().is_empty());
+        assert!(tracker.on_ws_order(&cancellation("0xdb", Some("3"))).unwrap().is_empty());
+
+        // `not_canceled` reply for `a` and HTTP error for `b` must not emit
+        // CancelRejected while `deferred_close` is pending.
+        let mut not_canceled = HashMap::new();
+        not_canceled.insert("0xda".to_owned(), "order already canceled".to_owned());
+        let resp_events = tracker.on_cancel_all_response(
+            std::slice::from_ref(&a),
+            CancelOrdersResponse {
+                canceled: vec![],
+                not_canceled,
+            },
+        );
+        assert!(resp_events.is_empty(), "expected no events, got {resp_events:?}");
+
+        let err_events = tracker.on_cancel_all_error(
+            std::slice::from_ref(&b),
+            RejectReason::NotSent("timeout".to_owned()),
+            30,
+        );
+        assert!(err_events.is_empty(), "expected no events, got {err_events:?}");
+
+        // Trailing fills flush DeferredClose::CancelAccepted cleanly into OrderManager.
+        for (fill_id, oid, size, internal_id, expected_qty) in [
+            ("t-da", "0xda", "4", &a, 4.0),
+            ("t-db", "0xdb", "3", &b, 3.0),
+        ] {
+            let mut fill = ws_fill(fill_id, oid, size, "CONFIRMED");
+            fill.transaction_hash = Some(format!("0xtx-{fill_id}"));
+            let evs = tracker.on_ws_trade(&fill).unwrap();
+            assert_eq!(evs.len(), 2);
+            assert!(matches!(
+                evs[0].event,
+                OrderEvent::Filled {
+                    left_book: false,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                &evs[1].event,
+                OrderEvent::CancelAccepted { internal_order_id, .. } if internal_order_id == internal_id
+            ));
+            for ev in evs {
+                manager.apply_order_event(ev.event).unwrap();
+            }
+            let order = manager.live_order(internal_id).unwrap();
+            assert_eq!(order.status, OrderStatus::Canceled);
+            assert!((order.filled_quantity - expected_qty).abs() < 1e-12);
+        }
+        assert!(!tracker.has_open_orders());
+    }
+
+    #[test]
+    fn mint_merge_maker_fill_on_complementary_taker_token_reconciles() {
+        let mut tracker = PolymarketOrderTracker::new(TOK.to_owned(), COND.to_owned());
+        let req = submit_req("mm-1", Side::Buy, OrderType::Limit, TimeInForce::Gtc, 5.0);
+        tracker.on_post_order_response(
+            &req,
+            PostOrderResponse {
+                success: true,
+                error_msg: None,
+                order_id: "0xmm1".to_owned(),
+                status: "live".to_owned(),
+                making_amount: String::new(),
+                taking_amount: String::new(),
+                transaction_hashes: vec![],
+                trade_ids: vec![],
+            },
+        );
+        // Mint/Merge trade: taker was on complementary outcome token ("999999"),
+        // while our resting maker order on TOK ("123456") was filled.
+        let trade = TradeRecord {
+            id: "t-mint-merge".to_owned(),
+            taker_order_id: "0xother".to_owned(),
+            market: COND.to_owned(),
+            asset_id: "999999".to_owned(),
+            side: "BUY".to_owned(),
+            size: "5".to_owned(),
+            price: "0.20".to_owned(),
+            fee_rate_bps: None,
+            status: "CONFIRMED".to_owned(),
+            match_time: None,
+            match_time_micro: None,
+            last_update: None,
+            trader_side: Some("MAKER".to_owned()),
+            transaction_hash: None,
+            maker_orders: vec![MakerOrderRecord {
+                order_id: "0xmm1".to_owned(),
+                asset_id: TOK.to_owned(),
+                matched_amount: "5".to_owned(),
+                price: "0.80".to_owned(),
+                fee_rate_bps: None,
+                side: Some("BUY".to_owned()),
+                owner: None,
+            }],
+        };
+        let evs = tracker.reconcile_trade(&trade).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(
+            evs[0].event,
+            OrderEvent::Filled {
+                liquidity: FillLiquidity::Passive,
+                price,
+                quantity,
+                left_book: true,
+                ..
+            } if (price - 0.80).abs() < 1e-9 && (quantity - 5.0).abs() < 1e-9
+        ));
+        assert!(!tracker.has_open_orders());
+        assert!((tracker.session_net_fill_qty() - 5.0).abs() < 1e-9);
+    }
+}

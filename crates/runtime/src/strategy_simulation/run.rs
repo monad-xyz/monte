@@ -1,3 +1,4 @@
+use super::venue_stream::VenueTimeCursor;
 use super::gas::{Gas, add_gas_to_summary, check_gas_marks};
 #[cfg(feature = "profiling")]
 use super::output::SimulationOutputCounts;
@@ -9,6 +10,7 @@ use super::{
     handler::{MultiSimulationReplayHandler, SimulationReplayHandler, SimulationStrategyCase},
     lookahead::{
         LookaheadReplayHandler, SimulatorLookaheadCursor, run_replay_with_simulator_lookahead,
+        run_streaming_replay_with_venue_time,
     },
     output::SimulationPostTradeSink,
     spec::{SimulationSpec, SimulationStrategyCaseSpec},
@@ -16,19 +18,22 @@ use super::{
         SimulationRunSummary, SimulationSummary, final_pnl_marks, final_pnl_marks_from_snapshots,
     },
 };
-use monte_config::SignalConfig;
+use monte_config::{ArchiveSource, FeedSettings, SignalConfig};
 use monte_core::{InstrumentId, SignalId, Timestamp};
 use monte_engine::{
-    EventLoopClockConfig, MarketDataEngine, MarketDataPacket, VenueEventLoop,
+    EventLoopClockConfig, FeedPolicyOverride, MarketDataEngine, MarketDataPacket,
+    ResolvedFeedPolicy, VenueEventLoop, feed_policy_overrides_from_settings,
     max_book_depth_bps_from_settings,
 };
+use monte_feed::DEFAULT_MAX_BOOK_DEPTH_BPS;
 use monte_market_data::replay::{
-    CONTINUOUS_REPLAY_WINDOW_NS, HistoricalMarketDataReader, HistoricalReplayRun,
+    CONTINUOUS_REPLAY_WINDOW_NS, HistoricalArchiveSource, HistoricalFeedSource,
+    HistoricalMarketDataReader, HistoricalReplayRun,
 };
 use monte_signals::SignalRegistry;
 use monte_simulator::{
-    DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT, MultiInstrumentOrderBookExchangeSimulator,
-    OrderBookExchangeSimulatorConfig, SimulatorTimeline, venue_time_packets,
+    MultiInstrumentOrderBookExchangeSimulator, OrderBookExchangeSimulatorConfig, SimulatorTimeline,
+    venue_time_packets,
 };
 use monte_strategy::{
     RuntimeBuildOptions, StrategyEngine, StrategyRunner, cancel_identifier_for_instrument,
@@ -105,8 +110,16 @@ fn run_single_simulation(
     simulator.set_log_retention(false);
     let post_trade_sink = SimulationPostTradeSink::create(&case.output, &engine)
         .with_context(|| "failed to open simulation post-trade CSV logs")?;
+    // The engine has no feed for an instrument the strategy does not read.
+    let instruments: Vec<_> = spec
+        .instruments
+        .iter()
+        .filter(|&instrument| engine.market_data.feeds.contains_key(instrument))
+        .cloned()
+        .collect();
     let runner = StrategyRunner::new(engine, simulator, post_trade_sink);
-    let replay = replay_from_spec(spec, init_ns, replay_end_ns(spec, &timelines))?;
+    let replay =
+        replay_for_instruments(spec, &instruments, init_ns, replay_end_ns(spec, &timelines))?;
     #[cfg(feature = "profiling")]
     let replay = {
         let mut replay = replay;
@@ -119,6 +132,7 @@ fn run_single_simulation(
         EventLoopClockConfig::from_signal_configs(&case.strategy.signals)?,
     )?;
     let mut handler = SimulationReplayHandler::new(runner, spec.start_ns, profile_enabled);
+    handler.funding = spec.funding.clone().unwrap_or_default();
     let run_summary = if timelines.only_receive_time_without_lookahead() {
         #[cfg(feature = "profiling")]
         let replay_load_start = profile_start(profile.enabled());
@@ -143,6 +157,40 @@ fn run_single_simulation(
         let final_poll_start = profile_start(profile.enabled());
         handler.runner.venue.advance_to(spec.end_ns);
         handler.poll_venue_and_record("at end", spec.end_ns)?;
+        #[cfg(feature = "profiling")]
+        record_profile_counter(&mut profile.final_venue_poll, final_poll_start);
+        run_summary
+    } else if timelines.only_venue_time() {
+        #[cfg(feature = "profiling")]
+        let replay_load_start = profile_start(profile.enabled());
+        // Check all feeds for end coverage before matching scans any untimed prefix.
+        let mut packet_stream =
+            replay.load_continuous_packet_stream(CONTINUOUS_REPLAY_WINDOW_NS)?;
+        let mut cursor = timelines.streaming_venue_cursor(spec, init_ns)?;
+        #[cfg(feature = "profiling")]
+        record_profile_counter(&mut profile.replay_load_total, replay_load_start);
+        #[cfg(feature = "profiling")]
+        let event_loop_start = profile_start(profile.enabled());
+        let run_summary = run_streaming_replay_with_venue_time(
+            &mut event_loop,
+            &mut packet_stream,
+            &mut cursor,
+            &mut handler,
+        )?;
+        packet_stream.take_error()?;
+        #[cfg(feature = "profiling")]
+        {
+            profile.packets_loaded = packet_stream.packet_count() as u64;
+            profile.updates_loaded = packet_stream.update_count() as u64;
+            profile.packets_seen = run_summary.packets_seen as u64;
+            profile.packets_in_window = run_summary.packets_in_window as u64;
+            record_profile_counter(&mut profile.event_loop, event_loop_start);
+        }
+
+        #[cfg(feature = "profiling")]
+        let final_poll_start = profile_start(profile.enabled());
+        cursor.finish(spec.end_ns, &mut handler)?;
+        handler.poll_simulator_until("at end", spec.end_ns)?;
         #[cfg(feature = "profiling")]
         record_profile_counter(&mut profile.final_venue_poll, final_poll_start);
         run_summary
@@ -185,6 +233,7 @@ fn run_single_simulation(
         record_profile_counter(&mut profile.final_venue_poll, final_poll_start);
         run_summary
     };
+    replay.write_provenance_if_configured()?;
 
     if run_summary.packets_seen == 0 {
         bail!("historical replay loaded no packets");
@@ -195,9 +244,9 @@ fn run_single_simulation(
     ensure_feeds_seeded("the strategy", handler.runner.engine.unseeded_feeds())?;
 
     #[cfg(feature = "profiling")]
-    let summary = summarize_single_case(&mut handler, &case.output, &spec.gas, &mut profile)?;
+    let mut summary = summarize_single_case(&mut handler, &case.output, &spec.gas, &mut profile)?;
     #[cfg(not(feature = "profiling"))]
-    let summary = summarize_single_case(&mut handler, &case.output, &spec.gas)?;
+    let mut summary = summarize_single_case(&mut handler, &case.output, &spec.gas)?;
 
     #[cfg(feature = "profiling")]
     if profile.enabled() {
@@ -210,6 +259,10 @@ fn run_single_simulation(
         eprint!("{summary_text}");
     }
 
+    summary.funding_quote = spec
+        .funding
+        .as_ref()
+        .map(|_| handler.runner.engine.strategy.state.funding_quote);
     Ok(summary)
 }
 
@@ -231,6 +284,8 @@ fn run_multi_simulation(
 
     let init_ns = init_ns(spec);
     let signal_configs = combined_signal_configs(&spec.strategy_cases)?;
+    let feed_policy_overrides =
+        combined_feed_policy_overrides(&spec.strategy_cases, &spec.instruments)?;
     let mut market_data = MarketDataEngine::from_signal_configs(
         &signal_configs,
         spec.instruments.clone(),
@@ -238,19 +293,22 @@ fn run_multi_simulation(
     )?;
     // The shared engine holds the books every case reads, so it has to keep
     // what the cases' feed configs ask it to keep.
-    market_data.set_max_book_depth_bps(combined_max_book_depth_bps(&spec.strategy_cases));
+    market_data.set_max_book_depth_bps(combined_max_book_depth_bps(
+        &spec.strategy_cases,
+        &spec.instruments,
+    ));
+    market_data.set_feed_policy_overrides(feed_policy_overrides);
     #[cfg(feature = "profiling")]
-    let market_data = {
-        let mut market_data = market_data;
-        market_data.set_profiling_enabled(profile.enabled());
-        market_data
-    };
+    market_data.set_profiling_enabled(profile.enabled());
 
     let mut cases = Vec::with_capacity(spec.strategy_cases.len());
     for case in &spec.strategy_cases {
         let options = runtime_options(spec, case);
         let engine = StrategyEngine::from_config(&case.strategy, &options, registry)
             .with_context(|| format!("failed to build strategy case {}", case.name))?;
+        for instrument in engine.strategy.traded_instruments() {
+            market_data.set_feed_seed_on_scalar(&instrument, false);
+        }
         #[cfg(feature = "profiling")]
         let engine = {
             let mut engine = engine;
@@ -278,8 +336,14 @@ fn run_multi_simulation(
         spec.end_ns,
         EventLoopClockConfig::from_signal_configs(&signal_configs)?,
     )?;
-    let mut handler =
-        MultiSimulationReplayHandler::new(market_data, cases, spec.start_ns, profile_enabled);
+    let mut handler = MultiSimulationReplayHandler::new(
+        market_data,
+        cases,
+        spec.start_ns,
+        profile_enabled,
+        timelines.only_venue_time() || timelines.only_receive_time_without_lookahead(),
+    );
+    handler.funding = spec.funding.clone().unwrap_or_default();
     let run_summary = if timelines.only_receive_time_without_lookahead() {
         #[cfg(feature = "profiling")]
         let replay_load_start = profile_start(profile.enabled());
@@ -320,6 +384,40 @@ fn run_multi_simulation(
         #[cfg(feature = "profiling")]
         record_profile_counter(&mut profile.final_venue_poll, final_poll_start);
         run_summary
+    } else if timelines.only_venue_time() {
+        #[cfg(feature = "profiling")]
+        let replay_load_start = profile_start(profile.enabled());
+        // Check all feeds for end coverage before matching scans any untimed prefix.
+        let mut packet_stream =
+            replay.load_continuous_packet_stream(CONTINUOUS_REPLAY_WINDOW_NS)?;
+        let mut cursor = timelines.streaming_venue_cursor(spec, init_ns)?;
+        #[cfg(feature = "profiling")]
+        record_profile_counter(&mut profile.replay_load_total, replay_load_start);
+        #[cfg(feature = "profiling")]
+        let event_loop_start = profile_start(profile.enabled());
+        let run_summary = run_streaming_replay_with_venue_time(
+            &mut event_loop,
+            &mut packet_stream,
+            &mut cursor,
+            &mut handler,
+        )?;
+        packet_stream.take_error()?;
+        #[cfg(feature = "profiling")]
+        {
+            profile.packets_loaded = packet_stream.packet_count() as u64;
+            profile.updates_loaded = packet_stream.update_count() as u64;
+            profile.packets_seen = run_summary.packets_seen as u64;
+            profile.packets_in_window = run_summary.packets_in_window as u64;
+            record_profile_counter(&mut profile.event_loop, event_loop_start);
+        }
+
+        #[cfg(feature = "profiling")]
+        let final_poll_start = profile_start(profile.enabled());
+        cursor.finish(spec.end_ns, &mut handler)?;
+        handler.poll_simulator_until("at end", spec.end_ns)?;
+        #[cfg(feature = "profiling")]
+        record_profile_counter(&mut profile.final_venue_poll, final_poll_start);
+        run_summary
     } else {
         #[cfg(feature = "profiling")]
         let replay_load_start = profile_start(profile.enabled());
@@ -359,6 +457,7 @@ fn run_multi_simulation(
         record_profile_counter(&mut profile.final_venue_poll, final_poll_start);
         run_summary
     };
+    replay.write_provenance_if_configured()?;
 
     if run_summary.packets_seen == 0 {
         bail!("historical replay loaded no packets");
@@ -380,6 +479,11 @@ fn run_multi_simulation(
             summarize_multi_case(case, case_spec, &final_fair_values, &spec.gas, &mut profile)?;
         #[cfg(not(feature = "profiling"))]
         let summary = summarize_multi_case(case, case_spec, &final_fair_values, &spec.gas)?;
+        let mut summary = summary;
+        summary.funding_quote = spec
+            .funding
+            .as_ref()
+            .map(|_| case.runner.engine.strategy.state.funding_quote);
         summaries.insert(case.name.clone(), summary);
     }
 
@@ -581,7 +685,7 @@ fn runtime_options(
     spec: &SimulationSpec,
     case: &SimulationStrategyCaseSpec,
 ) -> RuntimeBuildOptions {
-    let mut options = RuntimeBuildOptions::new(spec.default_tick_size);
+    let mut options = RuntimeBuildOptions::new(spec.default_tick_size).with_simulated_execution();
     options.starting_positions = case.starting_positions.clone();
     for (instrument, tick_size) in &spec.tick_sizes {
         options = options.with_tick_size(instrument.clone(), *tick_size);
@@ -592,7 +696,7 @@ fn runtime_options(
         options = options.with_order_rules(instrument.clone(), *rules);
     }
     // Cancel each simulated instrument the way its live venue does: Kuru,
-    // KURU2 and Perpl only by the venue order ID an ack carries.
+    // KURU2 and Coinbase only by the venue order ID an ack carries.
     for simulator in &spec.simulators {
         options = options.with_cancel_identifier_for_instrument(
             simulator.instrument.clone(),
@@ -620,28 +724,13 @@ fn simulator_configs(
     spec: &SimulationSpec,
 ) -> impl Iterator<Item = (InstrumentId, OrderBookExchangeSimulatorConfig)> + '_ {
     spec.simulators.iter().map(|simulator| {
-        let config = OrderBookExchangeSimulatorConfig::new(
-            simulator.submit_latency_to_md_ms,
-            simulator.cancel_latency_to_md_ms,
-        )
-        .with_modify_latency_to_md_ms(
-            simulator
-                .modify_latency_to_md_ms
-                .unwrap_or(simulator.cancel_latency_to_md_ms),
-        )
-        .with_fill_delta_vs_md_ms(simulator.fill_delta_vs_md_ms)
-        .with_fees(spec.fees[&simulator.instrument])
-        .with_level_cancel_ahead_exponent(
-            simulator
-                .level_cancel_ahead_exponent
-                .unwrap_or(DEFAULT_LEVEL_CANCEL_AHEAD_EXPONENT),
-        );
-        // `new` refuses a response latency on receive time, with its reason.
         let config = OrderBookExchangeSimulatorConfig {
-            clock: simulator.clock.into(),
-            response_latency_ms: simulator.response_latency_ms,
+            fees: spec.fees[&simulator.instrument],
+            split_maker_taker: simulator.order_entry_mode
+                == super::spec::OrderEntryMode::SplitMakerTaker,
             lighter_account_type: simulator.account_type.map(Into::into),
-            ..config
+            kraken_futures: spec.kraken_futures.get(&simulator.instrument).copied(),
+            ..simulator.timing
         };
         (simulator.instrument.clone(), config)
     })
@@ -652,9 +741,20 @@ fn replay_from_spec(
     init_ns: Timestamp,
     end_ns: Timestamp,
 ) -> Result<HistoricalReplayRun> {
+    replay_for_instruments(spec, &spec.instruments, init_ns, end_ns)
+}
+
+fn replay_for_instruments(
+    spec: &SimulationSpec,
+    instruments: &[InstrumentId],
+    init_ns: Timestamp,
+    end_ns: Timestamp,
+) -> Result<HistoricalReplayRun> {
+    let feed_sources = combined_feed_sources(&spec.strategy_cases, instruments)?;
     Ok(HistoricalReplayRun::new(
-        HistoricalMarketDataReader::new(Some(spec.market_data_root.clone()))?,
-        spec.instruments.clone(),
+        HistoricalMarketDataReader::new(Some(spec.market_data_root.clone()))?
+            .with_feed_sources(feed_sources),
+        instruments.to_vec(),
         init_ns,
         end_ns,
     )?
@@ -691,6 +791,16 @@ impl SimulatorTimelines {
             .all(|timeline| *timeline == SimulatorTimeline::Receive { lookahead_ns: 0 })
     }
 
+    /// Whether matching and strategy replay can stream independently on
+    /// venue time and receive time respectively.
+    fn only_venue_time(&self) -> bool {
+        !self.venue_time_instruments.is_empty()
+            && self
+                .timelines
+                .iter()
+                .all(|timeline| *timeline == SimulatorTimeline::Venue)
+    }
+
     fn max_receive_lookahead_ns(&self) -> Timestamp {
         self.timelines
             .iter()
@@ -712,6 +822,30 @@ impl SimulatorTimelines {
         };
         SimulatorLookaheadCursor::new(self.timelines.clone(), venue_time)
     }
+
+    fn venue_feeds(&self, instruments: &[InstrumentId]) -> Vec<InstrumentId> {
+        // Replay breaks timestamp ties in configured feed order.
+        instruments
+            .iter()
+            .filter(|instrument| self.venue_time_instruments.contains(*instrument))
+            .cloned()
+            .collect()
+    }
+
+    fn streaming_venue_cursor(
+        &self,
+        spec: &SimulationSpec,
+        init_ns: Timestamp,
+    ) -> Result<VenueTimeCursor> {
+        let feeds = self.venue_feeds(&spec.instruments);
+        let replays = feeds
+            .iter()
+            .map(|instrument| {
+                replay_for_instruments(spec, std::slice::from_ref(instrument), init_ns, spec.end_ns)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        VenueTimeCursor::new(replays)
+    }
 }
 
 fn replay_end_ns(spec: &SimulationSpec, timelines: &SimulatorTimelines) -> Timestamp {
@@ -719,15 +853,20 @@ fn replay_end_ns(spec: &SimulationSpec, timelines: &SimulatorTimelines) -> Times
         .saturating_add(timelines.max_receive_lookahead_ns())
 }
 
-/// Each instrument's `max_book_depth_bps` across the cases. Cases that
-/// disagree are not merged: the tighter cap wins, so no case is handed a book
-/// shallower than it asked for.
+/// Each instrument's `max_book_depth_bps` across the cases that read it. The
+/// widest wins, so no case is handed a book shallower than it asked for.
 fn combined_max_book_depth_bps(
     cases: &[SimulationStrategyCaseSpec],
+    spec_instruments: &[InstrumentId],
 ) -> BTreeMap<InstrumentId, Option<f64>> {
     let mut combined: BTreeMap<InstrumentId, Option<f64>> = BTreeMap::new();
     for case in cases {
-        for (instrument, limit) in max_book_depth_bps_from_settings(&case.strategy.feed_settings) {
+        let configured = max_book_depth_bps_from_settings(&case.strategy.feed_settings);
+        for instrument in case_instruments(case, spec_instruments) {
+            let limit = configured
+                .get(&instrument)
+                .copied()
+                .unwrap_or(Some(DEFAULT_MAX_BOOK_DEPTH_BPS));
             match combined.entry(instrument) {
                 Entry::Vacant(entry) => {
                     entry.insert(limit);
@@ -743,6 +882,42 @@ fn combined_max_book_depth_bps(
         }
     }
     combined
+}
+
+fn case_instruments(
+    case: &SimulationStrategyCaseSpec,
+    spec_instruments: &[InstrumentId],
+) -> BTreeSet<InstrumentId> {
+    let mut case_instruments: BTreeSet<InstrumentId> = case
+        .strategy
+        .feeds
+        .iter()
+        .filter_map(|feed| {
+            feed.params
+                .get("instrument")
+                .and_then(serde_json::Value::as_str)
+                .map(InstrumentId::from)
+        })
+        .collect();
+    if case_instruments.is_empty() {
+        case_instruments.extend(spec_instruments.iter().cloned());
+    } else {
+        case_instruments.extend(
+            case.strategy
+                .actors
+                .iter()
+                .map(|actor| actor.instrument().clone()),
+        );
+        case_instruments.extend(case.strategy.signals.iter().filter_map(|signal| {
+            signal
+                .params
+                .get("instrument")
+                .and_then(serde_json::Value::as_str)
+                .map(InstrumentId::from)
+        }));
+        case_instruments.extend(case.strategy.feed_settings.keys().cloned());
+    }
+    case_instruments
 }
 
 fn combined_signal_configs(cases: &[SimulationStrategyCaseSpec]) -> Result<Vec<SignalConfig>> {
@@ -771,4 +946,381 @@ fn combined_signal_configs(cases: &[SimulationStrategyCaseSpec]) -> Result<Vec<S
     let mut signals = keyed.into_values().collect::<Vec<_>>();
     signals.extend(unkeyed);
     Ok(signals)
+}
+
+/// Each instrument's feed policy overrides across multi-case simulations.
+/// All cases subscribing to the same instrument must resolve to the same
+/// effective `seeding_mode`, `trades_lead_the_book`, and `caps_book_depth`
+/// because they share one `MarketDataEngine`.
+fn combined_feed_policy_overrides(
+    cases: &[SimulationStrategyCaseSpec],
+    spec_instruments: &[InstrumentId],
+) -> Result<BTreeMap<InstrumentId, FeedPolicyOverride>> {
+    let mut seen: BTreeMap<InstrumentId, (&str, ResolvedFeedPolicy, FeedPolicyOverride)> =
+        BTreeMap::new();
+    for case in cases {
+        let overrides = feed_policy_overrides_from_settings(&case.strategy.feed_settings);
+        for instrument in case_instruments(case, spec_instruments) {
+            let policy = overrides.get(&instrument).copied().unwrap_or_default();
+            let resolved = policy.resolve_for(&instrument);
+            match seen.entry(instrument.clone()) {
+                Entry::Vacant(entry) => {
+                    entry.insert((case.name.as_str(), resolved, policy));
+                }
+                Entry::Occupied(entry) => {
+                    let (first_name, first_resolved, _) = entry.get();
+                    if *first_resolved != resolved {
+                        bail!(
+                            "strategy case {} configures feed_settings policy for {instrument} \
+                             differently from strategy case {first_name}",
+                            case.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(seen
+        .into_iter()
+        .filter_map(|(instrument, (_, _, policy))| {
+            (!policy.is_empty()).then_some((instrument, policy))
+        })
+        .collect())
+}
+
+fn historical_feed_source_from_settings(settings: &FeedSettings) -> Option<HistoricalFeedSource> {
+    match settings.archive_source {
+        Some(ArchiveSource::Native) => Some(HistoricalFeedSource {
+            source: HistoricalArchiveSource::Native,
+            channel: settings.archive_channel.clone(),
+        }),
+        Some(ArchiveSource::External) => {
+            Some(HistoricalFeedSource::external(settings.archive_channel.clone()))
+        }
+        None => settings
+            .archive_channel
+            .clone()
+            .map(|channel| HistoricalFeedSource::external(Some(channel))),
+    }
+}
+
+fn combined_feed_sources(
+    cases: &[SimulationStrategyCaseSpec],
+    instruments: &[InstrumentId],
+) -> Result<BTreeMap<InstrumentId, HistoricalFeedSource>> {
+    let mut configured: BTreeMap<InstrumentId, Option<HistoricalFeedSource>> = BTreeMap::new();
+    for case in cases {
+        let mut case_instruments: BTreeSet<InstrumentId> = case
+            .strategy
+            .feeds
+            .iter()
+            .filter_map(|feed| feed.params.get("instrument").and_then(|v| v.as_str()))
+            .map(InstrumentId::from)
+            .collect();
+        if case_instruments.is_empty() {
+            case_instruments.extend(instruments.iter().cloned());
+        }
+        case_instruments.extend(case.strategy.actors.iter().map(|actor| actor.instrument().clone()));
+        case_instruments.extend(case.strategy.signals.iter().filter_map(|signal| {
+            signal.params.get("instrument").and_then(serde_json::Value::as_str).map(InstrumentId::from)
+        }));
+        case_instruments.extend(case.strategy.feed_settings.keys().cloned());
+        for instrument in case_instruments {
+            let source = case
+                .strategy
+                .feed_settings
+                .get(&instrument)
+                .and_then(historical_feed_source_from_settings);
+            match configured.entry(instrument.clone()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(source);
+                }
+                Entry::Occupied(entry) if *entry.get() == source => {}
+                Entry::Occupied(_) => {
+                    bail!(
+                        "strategy case {} configures archive source for {instrument} differently from another case",
+                        case.name
+                    );
+                }
+            }
+        }
+    }
+    Ok(configured
+        .into_iter()
+        .filter_map(|(instrument, source)| source.map(|source| (instrument, source)))
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::strategy_simulation::spec::OutputSpec;
+    use monte_config::{FeedSeedingMode, StrategyConfig};
+    use monte_core::Side;
+    use monte_engine::BookSnapshot;
+    use monte_feed::{BookUpdate, FeedBookLevel, TradeUpdate};
+    use serde_json::json;
+
+    fn make_case(name: &str, feeds: &[&str], feed_settings: serde_json::Value) -> SimulationStrategyCaseSpec {
+        let mut signals = vec![json!({
+            "id": "Midpoint:kuru",
+            "type": "Midpoint",
+            "instrument": "KURU2.MONUSDC"
+        })];
+        for instr in feeds {
+            if *instr != "KURU2.MONUSDC" {
+                signals.push(json!({
+                    "id": format!("Midpoint:{}", instr.replace('.', "_")),
+                    "type": "Midpoint",
+                    "instrument": instr
+                }));
+            }
+        }
+        let strategy = StrategyConfig::from_json(
+            &json!({
+                "actors": [{
+                    "id": "Quoter:q1",
+                    "type": "Quoter",
+                    "instrument": "KURU2.MONUSDC",
+                    "valuation": "Midpoint:kuru",
+                    "baseline_edge_bps": 10.0,
+                    "quantity": 1.0,
+                    "iterations_max": 5,
+                    "iterations_widen": 3,
+                    "prop_skew_entry": 0.5,
+                    "prop_skew_exit": 0.25,
+                    "prop_skew_entry_widen": 0.0,
+                    "prop_maintain": 0.3
+                }],
+                "signals": signals,
+                "feeds": feeds.iter().map(|i| json!({"instrument": i})).collect::<Vec<_>>(),
+                "feed_settings": feed_settings,
+                "pnl_mark_signal": "Midpoint:kuru",
+                "pnl_monitor_params": {
+                    "drawdown_reduce": 100.0,
+                    "drawdown_shutdown": 200.0
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        SimulationStrategyCaseSpec {
+            name: name.to_owned(),
+            strategy,
+            output: OutputSpec::default(),
+            starting_positions: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn venue_stream_keeps_only_requested_feeds_in_replay_order() {
+        let bybit = InstrumentId::from("BYBIT.BTCUSDTP");
+        let binance = InstrumentId::from("BINANCE.BTCUSDTP");
+        let reference = InstrumentId::from("COINBASE.BTCUSD");
+        let timelines = SimulatorTimelines {
+            timelines: vec![SimulatorTimeline::Venue],
+            venue_time_instruments: BTreeSet::from([
+                binance.clone(),
+                bybit.clone(),
+                InstrumentId::from("OKX.BTCUSDTP"),
+            ]),
+        };
+        assert!(timelines.venue_feeds(std::slice::from_ref(&reference)).is_empty());
+        assert_eq!(
+            timelines.venue_feeds(&[bybit.clone(), reference, binance.clone()]),
+            [bybit, binance]
+        );
+    }
+
+    #[test]
+    fn single_case_strategy_engine_applies_feed_settings_policies() {
+        let case = make_case(
+            "single",
+            &["KURU2.MONUSDC", "BINANCE.BTCUSDT"],
+            json!({
+                "BINANCE.BTCUSDT": {
+                    "seeding_mode": "immediate",
+                    "trades_lead_the_book": false,
+                    "caps_book_depth": false
+                }
+            }),
+        );
+        let options = RuntimeBuildOptions::new(0.01);
+        let mut engine =
+            StrategyEngine::from_config(&case.strategy, &options, &SignalRegistry::with_builtins())
+                .unwrap();
+
+        let btc = InstrumentId::from("BINANCE.BTCUSDT");
+        engine.market_data.on_book_update(
+            btc.clone(),
+            BookUpdate::new(100, Side::Buy, 100.0, 0.0, 5.0),
+        );
+        assert!(engine.market_data.feed_is_valid(&btc));
+
+        let bids: Vec<FeedBookLevel> = (0..30)
+            .map(|i| FeedBookLevel::aggregate(99.9 - i as f64 * 0.5, 10.0))
+            .collect();
+        let asks: Vec<FeedBookLevel> = (0..30)
+            .map(|i| FeedBookLevel::aggregate(100.1 + i as f64 * 0.5, 10.0))
+            .collect();
+        engine
+            .market_data
+            .on_book_snapshot(BookSnapshot::new(200, "BINANCE.BTCUSDT", bids, asks));
+        assert_eq!(engine.market_data.feeds[&btc].buy_book().levels().len(), 30);
+
+        engine.market_data.on_trade_update(
+            btc.clone(),
+            TradeUpdate::new(300, Side::Buy, 100.1, 4.0),
+        );
+        assert_eq!(
+            engine.market_data.feeds[&btc].best_ask().unwrap().quantity,
+            10.0
+        );
+    }
+
+    #[test]
+    fn combined_max_book_depth_is_the_widest_any_case_reading_the_feed_asked_for() {
+        let btc = InstrumentId::from("COINBASE.BTCUSD");
+        let instruments = [InstrumentId::from("KURU2.MONUSDC"), btc.clone()];
+        let reads_btc =
+            |name, settings| make_case(name, &["KURU2.MONUSDC", "COINBASE.BTCUSD"], settings);
+        let capped_at = |name, bps: f64| {
+            reads_btc(
+                name,
+                json!({"COINBASE.BTCUSD": {"max_book_depth_bps": bps}}),
+            )
+        };
+        let depth = |cases: &[SimulationStrategyCaseSpec]| {
+            combined_max_book_depth_bps(cases, &instruments)[&btc]
+        };
+
+        assert_eq!(
+            depth(&[capped_at("5", 5.0), capped_at("50", 50.0)]),
+            Some(50.0)
+        );
+        assert_eq!(depth(&[capped_at("5", 5.0), capped_at("all", 0.0)]), None);
+
+        let unset = reads_btc("unset", json!({}));
+        assert_eq!(
+            depth(&[capped_at("5", 5.0), unset.clone()]),
+            Some(DEFAULT_MAX_BOOK_DEPTH_BPS)
+        );
+        assert_eq!(depth(&[unset, capped_at("500", 500.0)]), Some(500.0));
+
+        let kuru_only = make_case("kuru_only", &["KURU2.MONUSDC"], json!({}));
+        assert_eq!(depth(&[capped_at("5", 5.0), kuru_only]), Some(5.0));
+    }
+
+    #[test]
+    fn combined_feed_policy_overrides_merges_consistent_cases_and_rejects_conflicts() {
+        let instruments = vec![
+            InstrumentId::from("KURU2.MONUSDC"),
+            InstrumentId::from("BINANCE.BTCUSDT"),
+        ];
+
+        // Consistent overrides across cases succeed.
+        let c1 = make_case(
+            "case_a",
+            &["KURU2.MONUSDC", "BINANCE.BTCUSDT"],
+            json!({
+                "BINANCE.BTCUSDT": {
+                    "seeding_mode": "immediate",
+                    "trades_lead_the_book": false,
+                    "caps_book_depth": false
+                }
+            }),
+        );
+        let c2 = make_case(
+            "case_b",
+            &["KURU2.MONUSDC", "BINANCE.BTCUSDT"],
+            json!({
+                "BINANCE.BTCUSDT": {
+                    "seeding_mode": "immediate",
+                    "trades_lead_the_book": false,
+                    "caps_book_depth": false
+                }
+            }),
+        );
+        let combined = combined_feed_policy_overrides(&[c1.clone(), c2], &instruments).unwrap();
+        assert_eq!(
+            combined[&InstrumentId::from("BINANCE.BTCUSDT")],
+            FeedPolicyOverride {
+                seeding_mode: Some(FeedSeedingMode::Immediate),
+                trades_lead_the_book: Some(false),
+                caps_book_depth: Some(false),
+            }
+        );
+
+        // Explicit venue default matches omitted policy cleanly.
+        let default_explicit = make_case(
+            "explicit_default",
+            &["KURU2.MONUSDC", "BINANCE.BTCUSDT"],
+            json!({
+                "BINANCE.BTCUSDT": {
+                    "seeding_mode": "wait_for_snapshot",
+                    "trades_lead_the_book": true,
+                    "caps_book_depth": true
+                }
+            }),
+        );
+        let default_omitted = make_case(
+            "omitted",
+            &["KURU2.MONUSDC", "BINANCE.BTCUSDT"],
+            json!({}),
+        );
+        assert!(
+            combined_feed_policy_overrides(&[default_explicit, default_omitted.clone()], &instruments)
+                .is_ok()
+        );
+
+        // A case that does not subscribe to BINANCE.BTCUSDT does not conflict with one that overrides it.
+        let disjoint = make_case("kuru_only", &["KURU2.MONUSDC"], json!({}));
+        let merged_disjoint =
+            combined_feed_policy_overrides(&[disjoint, c1.clone()], &instruments).unwrap();
+        assert_eq!(
+            merged_disjoint[&InstrumentId::from("BINANCE.BTCUSDT")].seeding_mode,
+            Some(FeedSeedingMode::Immediate)
+        );
+
+        // Conflicting policies on a shared instrument are rejected clearly.
+        let err = combined_feed_policy_overrides(&[c1.clone(), default_omitted], &instruments)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("BINANCE.BTCUSDT"), "{err}");
+        assert!(err.contains("case_a"), "{err}");
+        assert!(err.contains("omitted"), "{err}");
+
+        // A case referencing BINANCE.BTCUSDT only through strategy.signals also conflicts.
+        let mut signal_only = make_case("signal_only", &["KURU2.MONUSDC"], json!({}));
+        signal_only.strategy.signals.push(monte_config::SignalConfig {
+            id: Some("Midpoint:btc_mid".into()),
+            signal_type: Some("Midpoint".to_owned()),
+            params: serde_json::from_value(json!({"instrument": "BINANCE.BTCUSDT"})).unwrap(),
+        });
+        let err = combined_feed_policy_overrides(&[c1, signal_only], &instruments)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("BINANCE.BTCUSDT"), "{err}");
+        assert!(err.contains("case_a"), "{err}");
+        assert!(err.contains("signal_only"), "{err}");
+    }
+
+    #[test]
+    fn implicit_feeds_cannot_inherit_another_cases_archive() {
+        let instruments = [InstrumentId::from("BINANCE.BTCUSDT")];
+        for omitted in [true, false] {
+            let external = make_case("external", &["BINANCE.BTCUSDT"], json!({
+                "BINANCE.BTCUSDT": {"archive_source": "external"}
+            }));
+            let mut native = make_case("native", &["KURU2.MONUSDC", "BINANCE.BTCUSDT"], json!({}));
+            if omitted {
+                native.strategy.feeds.clear();
+                native.strategy.signals.truncate(1);
+            } else {
+                native.strategy.feeds.truncate(1);
+            }
+            let err = combined_feed_sources(&[external, native], &instruments).unwrap_err();
+            assert!(err.to_string().contains("BINANCE.BTCUSDT"));
+        }
+    }
 }

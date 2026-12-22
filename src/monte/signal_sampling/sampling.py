@@ -11,7 +11,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from monte.market_data.venue_names import canonicalize_payload
+from monte._config import serialize_feed_settings, validate_feed_settings
+from monte.market_data.venue_names import canonical_instrument_id, canonicalize_payload
 from monte.signal_sampling._spec import (
     JsonObject,
     json_value as _json_value,
@@ -57,7 +58,7 @@ def _sampler_json(sampler: Any) -> Any:
     if isinstance(sampler, Sampler):
         return sampler.to_json()
 
-    value = _json_value(sampler, signal_refs=True)
+    value = canonicalize_payload(_json_value(sampler, signal_refs=True))
     if not isinstance(value, Mapping):
         return value
 
@@ -77,7 +78,7 @@ def _lookahead_json(lookahead: Any) -> Any:
     if isinstance(lookahead, Lookahead):
         return lookahead.to_json()
 
-    value = _json_value(lookahead, signal_refs=True)
+    value = canonicalize_payload(_json_value(lookahead, signal_refs=True))
     if not isinstance(value, Mapping):
         return value
 
@@ -123,8 +124,10 @@ class SignalSamplingSpec:
     output_format: str | None = None
     name: str | None = None
     #: What each feed does with its market data, keyed by instrument, e.g.
-    #: ``{"COINBASE.ETHUSD": {"max_book_depth_bps": 200}}``, so a sample is
-    #: taken against the same book a strategy would price against.
+    #: ``{"BINANCE.BTCUSDT": {"max_book_depth_bps": 200, "seeding_mode":
+    #: "immediate", "trades_lead_the_book": False, "caps_book_depth": False}}``,
+    #: so a sample runs with the same book depth and feed policies as
+    #: simulation and live.
     feed_settings: Mapping[str, Mapping[str, Any]] | None = None
 
     def __init__(
@@ -161,6 +164,8 @@ class SignalSamplingSpec:
     def __post_init__(self) -> None:
         if self.name is not None:
             _validate_sampling_name(self.name, "SignalSamplingSpec.name")
+        if self.feed_settings is not None:
+            validate_feed_settings(self.feed_settings)
 
     @property
     def output_path(self) -> str | None:
@@ -190,10 +195,7 @@ class SignalSamplingSpec:
             ),
         }
         if self.feed_settings:
-            spec["feed_settings"] = {
-                instrument: dict(settings)
-                for instrument, settings in self.feed_settings.items()
-            }
+            spec["feed_settings"] = serialize_feed_settings(self.feed_settings)
         if lookaheads:
             spec["lookaheads"] = lookaheads
         if self.init_ts is not None:
@@ -226,7 +228,9 @@ class SignalSamplingSpec:
             instruments.update(_required_instruments(sampler, "sampler"))
         for lookahead in lookaheads:
             instruments.update(_required_instruments(lookahead, "lookahead"))
-        return [{"instrument": instrument} for instrument in sorted(instruments)]
+        # Custom inputs may still declare instruments under a venue's old name.
+        canonical = {canonical_instrument_id(instrument) for instrument in instruments}
+        return [{"instrument": instrument} for instrument in sorted(canonical)]
 
     @staticmethod
     def _signal_closure(values: Sequence[Any]) -> list[Signal]:

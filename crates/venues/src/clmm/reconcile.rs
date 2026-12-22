@@ -144,7 +144,7 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
                     });
                 }
             }
-            PendingAction::CancelAll(ids) => {
+            PendingAction::CancelAll { ids, .. } => {
                 for id in ids {
                     out.push(OrderEvent::CancelRejected {
                         timestamp: ts,
@@ -308,7 +308,12 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
                         "confirmed cancel receipt {tx_hash} missing LimitCanceled for cloid {cloid}"
                     )));
                 };
-                self.emit_burn_settlement(&id, burn_ev, auto_burn, ts, &tx_hash, out);
+                let kind = if auto_burn {
+                    BurnKind::AutoBurn
+                } else {
+                    BurnKind::RequestedCancel
+                };
+                self.emit_burn_settlement(&id, burn_ev, kind, ts, &tx_hash, out);
             }
             PendingAction::ReplaceLimit { parent, child } => {
                 let Some(parent_cloid) = self.orders.get(&parent).map(|o| o.cloid) else {
@@ -365,7 +370,14 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
                         "confirmed replace receipt {tx_hash} missing LimitReplaced for cloids {parent_cloid}->{child_cloid}"
                     )));
                 };
-                self.emit_burn_settlement(&parent, old_burn, false, ts, &tx_hash, out);
+                self.emit_burn_settlement(
+                    &parent,
+                    old_burn,
+                    BurnKind::RequestedCancel,
+                    ts,
+                    &tx_hash,
+                    out,
+                );
                 if let Some(child_order) = self.orders.get_mut(&child) {
                     child_order.deposited0 = new_dep.0;
                     child_order.deposited1 = new_dep.1;
@@ -379,8 +391,8 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
                     transaction_hash: Some(tx_hash),
                 });
             }
-            PendingAction::CancelAll(ids) => {
-                let mut settled = HashSet::new();
+            PendingAction::CancelAll { ids, .. } => {
+                let mut remaining: HashSet<_> = ids.into_iter().collect();
                 for ev in decoded {
                     if let ExecutorEvent::LimitCanceled {
                         cloid,
@@ -395,21 +407,24 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
                                 "cancelAll receipt {tx_hash} burned unknown cloid {cloid}"
                             ))
                         })?;
+                        // A failed replace can restore a parent while cancelAll
+                        // is in flight. Its burn ends it without a cancel request.
+                        let kind = if remaining.remove(&id) {
+                            BurnKind::RequestedCancel
+                        } else {
+                            BurnKind::UnsolicitedCancel
+                        };
                         self.emit_burn_settlement(
                             &id,
                             (*amount0, *amount1, *fee0, *fee1),
-                            false,
+                            kind,
                             ts,
                             &tx_hash,
                             out,
                         );
-                        settled.insert(id);
                     }
                 }
-                for id in ids {
-                    if settled.contains(&id) {
-                        continue;
-                    }
+                for id in remaining {
                     if self.orders.get(&id).is_some_and(|o| o.live) {
                         return Err(ExecutionError::new(format!(
                             "cancelAll receipt {tx_hash} left live order {id} unburned"
@@ -425,7 +440,7 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
         &mut self,
         id: &InternalOrderId,
         burn: (u128, u128, u128, u128),
-        auto_burn: bool,
+        kind: BurnKind,
         ts: monte_core::Timestamp,
         tx_hash: &str,
         out: &mut Vec<OrderEvent>,
@@ -479,6 +494,7 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
         let fee_quote = -rebate;
 
         let fully_filled = reported_qty >= order_qty - QTY_EPSILON;
+        let fill_closes_order = matches!(kind, BurnKind::AutoBurn) || fully_filled;
         if reported_qty > QTY_EPSILON {
             let fill_id = self.next_fill_id(tx_hash);
             out.push(OrderEvent::Filled {
@@ -491,27 +507,33 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
                 quantity: reported_qty,
                 fee_quote,
                 transaction_hash: Some(tx_hash.to_owned()),
-                left_book: auto_burn || fully_filled,
+                left_book: fill_closes_order,
             });
-            if auto_burn || fully_filled {
+            if fill_closes_order {
                 return;
             }
         }
 
-        if auto_burn {
-            out.push(OrderEvent::Expired {
+        match kind {
+            BurnKind::RequestedCancel => out.push(OrderEvent::CancelAccepted {
                 timestamp: ts,
                 internal_order_id: id.clone(),
                 transaction_hash: Some(tx_hash.to_owned()),
-            });
-        } else {
-            out.push(OrderEvent::CancelAccepted {
+            }),
+            BurnKind::AutoBurn | BurnKind::UnsolicitedCancel => out.push(OrderEvent::Expired {
                 timestamp: ts,
                 internal_order_id: id.clone(),
                 transaction_hash: Some(tx_hash.to_owned()),
-            });
+            }),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BurnKind {
+    RequestedCancel,
+    AutoBurn,
+    UnsolicitedCancel,
 }
 
 fn find_limit_rejected(decoded: &[ExecutorEvent], cloid: u64) -> Option<u8> {

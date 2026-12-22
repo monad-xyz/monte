@@ -20,10 +20,9 @@ pub(crate) trait LogSource {
     /// Warm the header cache for `[from, to]`, which the engine is about to
     /// walk.
     ///
-    /// Blocks carrying logs already arrive with their timestamp, but a venue
-    /// with scheduled work -- a Perpl order expiry -- also needs headers for
-    /// blocks that have none, and so does the window-boundary search. Fetched
-    /// one at a time those dominate a backfill. This is only ever an
+    /// Blocks carrying logs already arrive with their timestamp, but the
+    /// window-boundary search also needs headers for blocks that have none.
+    /// Fetched one at a time those dominate a backfill. This is only ever an
     /// optimisation: whatever it does not cache, [`Self::block`] still fetches.
     async fn prefetch_blocks(&self, _from: u64, _to: u64) -> Result<()> {
         Ok(())
@@ -33,6 +32,11 @@ pub(crate) trait LogSource {
     /// head from `monadNewHeads`, so following the chain does not fetch it
     /// again before the logs.
     fn remember_block(&self, _block: BlockRef) {}
+
+    /// Return a block header already cached in memory, without I/O.
+    fn cached_block(&self, _number: u64) -> Option<BlockRef> {
+        None
+    }
 
     /// A proposed block's logs matching any of `filters`, in chain order.
     /// `None` when they could not be had in time, or this source cannot read
@@ -235,6 +239,10 @@ impl LogSource for RpcLogSource {
         }
     }
 
+    fn cached_block(&self, number: u64) -> Option<BlockRef> {
+        self.blocks.borrow().get(&number).cloned()
+    }
+
     async fn proposed_logs(
         &self,
         filters: &[JsonValue],
@@ -375,6 +383,14 @@ impl LogSource for ClickHouseLogSource {
             self.load_headers(from, to).await?;
         }
         Ok(())
+    }
+
+    fn cached_block(&self, number: u64) -> Option<BlockRef> {
+        self.headers
+            .borrow()
+            .get(&number)
+            .cloned()
+            .or_else(|| self.blocks.cached_block(number))
     }
 }
 

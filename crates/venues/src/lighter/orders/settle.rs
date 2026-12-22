@@ -18,20 +18,23 @@ impl LighterOrders {
     pub(crate) fn lose_connection(&mut self, now: Timestamp) -> Vec<OrderEvent> {
         self.in_flight.clear();
         self.executing.clear();
-        self.next_nonce = None;
-        for index in std::mem::take(&mut self.queued_cancels) {
-            if let Some(order) = self.orders.get_mut(&index) {
-                order.cancel = CancelState::Sent;
-            }
+        for key in &mut self.keys {
+            key.next_nonce = None;
         }
+        self.cover_queued_cancels();
         let mut events = Vec::new();
-        for index in std::mem::take(&mut self.queued_places) {
+        let queued: Vec<_> = self
+            .keys
+            .iter_mut()
+            .flat_map(|key| key.queued_places.drain(..))
+            .collect();
+        for index in queued {
             if self.orders.contains_key(&index) {
                 let order = self.remove(index);
                 events.push(OrderEvent::Rejected {
                     timestamp: now,
                     internal_order_id: order.internal_order_id,
-                    reason: RejectReason::NotSent(
+                    reason: RejectReason::Reconnecting(
                         "Lighter connection lost before the order was sent".to_owned(),
                     ),
                     transaction_hash: None,
@@ -45,8 +48,18 @@ impl LighterOrders {
     /// covers them. Orders the strategy did not ask to cancel still end as
     /// expired.
     pub(crate) fn cover_queued_cancels(&mut self) {
-        for index in std::mem::take(&mut self.queued_cancels) {
+        self.queued_cancel_all = false;
+        for index in self
+            .keys
+            .iter_mut()
+            .flat_map(|key| key.queued_cancels.drain(..))
+        {
             if let Some(order) = self.orders.get_mut(&index) {
+                order.cancel = CancelState::Sent;
+            }
+        }
+        for order in self.orders.values_mut() {
+            if order.in_cancel_all && order.cancel == CancelState::Queued {
                 order.cancel = CancelState::Sent;
             }
         }
@@ -80,6 +93,19 @@ impl LighterOrders {
             }
         }
         Ok(events)
+    }
+
+    /// Seed `seen_trades` with trade IDs from before this session so reconnect
+    /// recovery never mistakes a prior run's trade (within `TRADE_LOOKBACK_MS`
+    /// of startup) for an unknown live fill.
+    pub(crate) fn seed_seen_trades(&mut self, trades: &[Value]) {
+        for trade in trades {
+            if trade["market_id"].as_i64() == Some(self.units.market_index)
+                && let Some(trade_id) = trade["trade_id"].as_i64()
+            {
+                self.seen_trades.insert(trade_id);
+            }
+        }
     }
 
     /// Count trades from the trade history. Ones already counted are skipped.

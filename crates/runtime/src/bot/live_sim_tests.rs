@@ -156,7 +156,13 @@ fn submit_and_cancel_latencies_are_enforced() {
     let clock = SimulatedClock::install(BASE_NS);
     let mut runtime = build_sim_runtime(
         lighter_runtime_config_json(),
-        Some(r#"{ "default_submit_latency_to_md_ms": 50, "default_cancel_latency_to_md_ms": 40 }"#),
+        Some(
+            r#"{
+                "default_submit_latency_ms": 50,
+                "default_cancel_latency_ms": 0,
+                "simulators": [{"instrument": "LIGHTER.ETHUSDCP", "cancel_latency_ms": 40}]
+            }"#,
+        ),
     );
     let comms = strategy_control::StrategyComms::offline("Strategy:lat_test");
     let mut stats = ShadowLiveStats::default();
@@ -515,6 +521,16 @@ fn isolate_live_sim_config_separates_identity_subjects_and_output_dir() {
 
 #[test]
 fn sim_config_validation_and_cli_parsing() {
+    let missing_config = CliArgs::parse([
+        "--config".to_owned(),
+        "runtime.json".to_owned(),
+        "--strategy".to_owned(),
+        "strategy.json".to_owned(),
+        "--live-sim".to_owned(),
+    ])
+    .unwrap_err();
+    assert!(missing_config.to_string().contains("--sim-config"));
+
     // Valid --live-sim with --sim-config
     let parsed = CliArgs::parse([
         "--config".to_owned(),
@@ -554,6 +570,11 @@ fn sim_config_validation_and_cli_parsing() {
         lighter_runtime_config_json(),
         Some(
             r#"{
+                "simulators": [{
+                    "instrument": "LIGHTER.ETHUSDCP",
+                    "submit_latency_to_md_ms": 0,
+                    "cancel_latency_to_md_ms": 0
+                }],
                 "starting_positions": { "LIGHTER.ETHUSDCP": 1.25 },
                 "fees_bps": { "LIGHTER.ETHUSDCP": { "maker": 0.0, "taker": 2.0 } }
             }"#,
@@ -585,6 +606,32 @@ fn sim_config_validation_and_cli_parsing() {
     // duplicate simulator, and unknown instrument are rejected.
     let config = RuntimeConfig::from_json(lighter_runtime_config_json()).unwrap();
     for (label, body, expected_fragment) in [
+        (
+            "missing_both",
+            "{}",
+            "set either submit_latency_ms alone",
+        ),
+        (
+            "mixed_defaults",
+            r#"{"default_submit_latency_ms":10,"default_alo_submit_latency_ms":10}"#,
+            "default_non_alo_submit_latency_ms",
+        ),
+        (
+            "partial_override",
+            r#"{"default_submit_latency_ms":10,"default_cancel_latency_ms":10,
+                "simulators":[{"instrument":"LIGHTER.ETHUSDCP","non_alo_submit_latency_ms":150}]}"#,
+            "set either submit_latency_ms alone",
+        ),
+        (
+            "missing_submit",
+            r#"{"default_cancel_latency_to_md_ms":0}"#,
+            "set either submit_latency_ms alone",
+        ),
+        (
+            "missing_cancel",
+            r#"{"default_submit_latency_ms":0}"#,
+            "missing cancel_latency_ms",
+        ),
         (
             "unknown_field",
             r#"{ "simulators": [{ "instrument": "LIGHTER.ETHUSDCP", "unknown_latency_ms": 5 }] }"#,
@@ -775,7 +822,10 @@ fn overdue_timer_preempts_busy_feed_without_triggering_feed_silence() {
     use crate::bot::live::{OVERDUE_TIMER_PREEMPT_NS, overdue_timer_preempts_feed};
 
     let clock = SimulatedClock::install(BASE_NS);
-    let mut runtime = build_sim_runtime(lighter_runtime_config_json(), None);
+    let mut runtime = build_sim_runtime(
+        lighter_runtime_config_json(),
+        Some(r#"{ "default_submit_latency_to_md_ms": 50, "default_cancel_latency_to_md_ms": 50 }"#),
+    );
     assert!(runtime.runner.venue.prioritizes_overdue_timers());
 
     assert!(!overdue_timer_preempts_feed(
@@ -864,6 +914,7 @@ fn backlog_recovery_snapshot_venue_gates_cancels_silence_empty_and_quiet_snapsho
         exchange: "HYPERLIQUID".to_owned(),
         instrument: instrument.clone(),
         channel: "l2".to_owned(),
+        market_type: None,
         publisher_sequence: Some(seq),
         publisher_session_id: Some("sess-1".to_owned()),
         event_ts_ns: published_ns,
@@ -1048,6 +1099,7 @@ fn backlog_recovery_incremental_venue_resumes_without_snapshot_and_handles_bound
         exchange: "LIGHTER".to_owned(),
         instrument: instrument.clone(),
         channel: "book".to_owned(),
+        market_type: None,
         publisher_sequence: Some(seq),
         publisher_session_id: Some("sess-1".to_owned()),
         event_ts_ns: Some(published_ns),
@@ -1160,4 +1212,316 @@ fn backlog_recovery_incremental_venue_resumes_without_snapshot_and_handles_bound
     assert!(!runtime.runner.engine.feeds_valid());
 }
 
+#[test]
+fn backlog_recovery_honors_feed_overrides_seeding_watermark_and_stale_age() {
+    let clock = SimulatedClock::install(BASE_NS);
+    let config_json = r#"{
+        "strategy_id": "Strategy:backlog_overrides_test",
+        "venue": {
+            "type": "Lighter",
+            "instrument": "LIGHTER.ETHUSDCP",
+            "tick_size": 0.01,
+            "market_index": 0,
+            "account_index": 1,
+            "api_key_index": 4
+        },
+        "feed_overrides": {
+            "BINANCE.BTCUSDT": {
+                "seeding_mode": "immediate"
+            },
+            "BINANCE.ETHUSDT": {
+                "stale_age_seconds": 300.0
+            }
+        },
+        "strategy": {
+            "feeds": [
+                { "instrument": "LIGHTER.ETHUSDCP" },
+                { "instrument": "BINANCE.BTCUSDT" },
+                { "instrument": "BINANCE.ETHUSDT" }
+            ],
+            "signals": [
+                {
+                    "id": "Microprice:mid",
+                    "type": "Microprice",
+                    "instrument": "LIGHTER.ETHUSDCP",
+                    "exclude_own_orders": true
+                },
+                {
+                    "id": "Microprice:btc_mid",
+                    "type": "Microprice",
+                    "instrument": "BINANCE.BTCUSDT",
+                    "exclude_own_orders": true
+                },
+                {
+                    "id": "Microprice:eth_mid",
+                    "type": "Microprice",
+                    "instrument": "BINANCE.ETHUSDT",
+                    "exclude_own_orders": true
+                }
+            ],
+            "actors": [
+                {
+                    "id": "Quoter:q",
+                    "type": "Quoter",
+                    "instrument": "LIGHTER.ETHUSDCP",
+                    "valuation": "Microprice:mid",
+                    "quantity": 0.5,
+                    "iterations_max": 2,
+                    "iterations_widen": 1,
+                    "baseline_edge_bps": 2.5,
+                    "prop_skew_entry": 0.5,
+                    "prop_skew_exit": 0.5,
+                    "prop_maintain": 0.5,
+                    "prop_improve": 0.5,
+                    "post_only": true
+                }
+            ],
+            "pnl_mark_signal": "Microprice:mid",
+            "pnl_monitor_params": {
+                "drawdown_reduce": 100.0,
+                "drawdown_shutdown": 200.0
+            }
+        }
+    }"#;
+    let mut runtime = build_sim_runtime(
+        config_json,
+        Some(
+            r#"{
+                "default_submit_latency_to_md_ms": 10,
+                "default_cancel_latency_to_md_ms": 10,
+                "max_feed_age_seconds": 2.0
+            }"#,
+        ),
+    );
+    let comms = strategy_control::StrategyComms::offline("Strategy:backlog_overrides_test");
+    let mut stats = ShadowLiveStats::default();
+    let btc = InstrumentId::from("BINANCE.BTCUSDT");
+    let eth = InstrumentId::from("BINANCE.ETHUSDT");
+    let make_meta = |inst: &InstrumentId, published_ns: u64, seq: u64| EnvelopeMeta {
+        feed_id: format!("binance-{}", inst.as_str()),
+        exchange: "BINANCE".to_owned(),
+        instrument: inst.clone(),
+        channel: "bbo".to_owned(),
+        market_type: None,
+        publisher_sequence: Some(seq),
+        publisher_session_id: Some("sess-1".to_owned()),
+        event_ts_ns: Some(published_ns),
+        received_ts_ns: Some(published_ns),
+        normalized_ts_ns: Some(published_ns),
+        published_ts_ns: Some(published_ns),
+    };
 
+    // Seed both feeds.
+    let btc_init = ParsedEnvelope {
+        meta: make_meta(&btc, BASE_NS, 1),
+        packet: Some(MarketDataPacket::single(MarketDataUpdate::book_snapshot(
+            BookSnapshot::new(
+                BASE_NS,
+                "BINANCE.BTCUSDT",
+                vec![FeedBookLevel::aggregate(50_000.0, 1.0)],
+                vec![FeedBookLevel::aggregate(50_001.0, 1.0)],
+            ),
+        ))),
+    };
+    let eth_init = ParsedEnvelope {
+        meta: make_meta(&eth, BASE_NS, 1),
+        packet: Some(MarketDataPacket::single(MarketDataUpdate::book_snapshot(
+            BookSnapshot::new(
+                BASE_NS,
+                "BINANCE.ETHUSDT",
+                vec![FeedBookLevel::aggregate(3_000.0, 1.0)],
+                vec![FeedBookLevel::aggregate(3_001.0, 1.0)],
+            ),
+        ))),
+    };
+    let lighter = InstrumentId::from("LIGHTER.ETHUSDCP");
+    let lighter_init = ParsedEnvelope {
+        meta: EnvelopeMeta {
+            feed_id: "lighter".to_owned(),
+            exchange: "LIGHTER".to_owned(),
+            instrument: lighter.clone(),
+            channel: "book".to_owned(),
+            market_type: None,
+            publisher_sequence: Some(1),
+            publisher_session_id: Some("sess-1".to_owned()),
+            event_ts_ns: Some(BASE_NS),
+            received_ts_ns: Some(BASE_NS),
+            normalized_ts_ns: Some(BASE_NS),
+            published_ts_ns: Some(BASE_NS),
+        },
+        packet: Some(MarketDataPacket::single(MarketDataUpdate::book_snapshot(
+            BookSnapshot::new(
+                BASE_NS,
+                "LIGHTER.ETHUSDCP",
+                vec![FeedBookLevel::aggregate(2_000.0, 5.0)],
+                vec![FeedBookLevel::aggregate(2_001.0, 5.0)],
+            ),
+        ))),
+    };
+    assert!(runtime.backlog_delivery_gate(&lighter_init, BASE_NS).unwrap().is_none());
+    runtime.on_envelope(lighter_init, BASE_NS).unwrap();
+    assert!(runtime.backlog_delivery_gate(&btc_init, BASE_NS).unwrap().is_none());
+    runtime.on_envelope(btc_init, BASE_NS).unwrap();
+    assert!(runtime.backlog_delivery_gate(&eth_init, BASE_NS).unwrap().is_none());
+    runtime.on_envelope(eth_init, BASE_NS).unwrap();
+    assert!(runtime.runner.engine.feeds_valid());
+
+    // Trigger backlog recovery with a stale envelope.
+    // LIGHTER.ETHUSDCP is incremental, BINANCE.BTCUSDT has seeding_mode=immediate (not waiting);
+    // only BINANCE.ETHUSDT waits for a snapshot.
+    let stale_recv = BASE_NS + 3_500 * MS;
+    clock.advance_to(stale_recv);
+    let stale_env = ParsedEnvelope {
+        meta: make_meta(&btc, BASE_NS + 100 * MS, 2),
+        packet: Some(MarketDataPacket::single(MarketDataUpdate::trade_update(
+            "BINANCE.BTCUSDT",
+            TradeUpdate::new(BASE_NS + 100 * MS, Side::Buy, 50_000.5, 0.1),
+        ))),
+    };
+    assert!(runtime.backlog_delivery_gate(&stale_env, stale_recv).unwrap().is_some());
+    assert_eq!(runtime.backlog_recovery.gapped_count(), 3);
+    assert_eq!(runtime.backlog_recovery.waiting_count(), 1);
+
+    // During quiet window, a discarded BTCUSDT packet advances its watermark.
+    let drain_ts = stale_recv + 500 * MS;
+    clock.advance_to(drain_ts);
+    let discarded_btc = ParsedEnvelope {
+        meta: make_meta(&btc, drain_ts, 3),
+        packet: Some(MarketDataPacket::single(MarketDataUpdate::book_snapshot(
+            BookSnapshot::new(
+                drain_ts,
+                "BINANCE.BTCUSDT",
+                vec![FeedBookLevel::aggregate(50_010.0, 1.0)],
+                vec![FeedBookLevel::aggregate(50_011.0, 1.0)],
+            ),
+        ))),
+    };
+    assert!(runtime.backlog_delivery_gate(&discarded_btc, drain_ts).unwrap().is_some());
+
+    // Drain cancels and advance past quiet window.
+    let resume_ts = stale_recv + 2_500 * MS;
+    clock.advance_to(resume_ts);
+    between_messages(&mut runtime, &comms, &mut stats).unwrap();
+
+    // Post-drain BTCUSDT BBO snapshot carries an event timestamp older than the
+    // discarded drain packet; watermark reset on incremental_ready release must admit it.
+    let post_drain_btc = ParsedEnvelope {
+        meta: make_meta(&btc, resume_ts, 4),
+        packet: Some(MarketDataPacket::single(MarketDataUpdate::book_snapshot(
+            BookSnapshot::new(
+                drain_ts - 100 * MS,
+                "BINANCE.BTCUSDT",
+                vec![FeedBookLevel::aggregate(50_020.0, 1.0)],
+                vec![FeedBookLevel::aggregate(50_021.0, 1.0)],
+            ),
+        ))),
+    };
+    assert!(runtime.backlog_delivery_gate(&post_drain_btc, resume_ts).unwrap().is_none());
+    runtime.on_envelope(post_drain_btc, resume_ts).unwrap();
+    assert_eq!(
+        runtime.runner.engine.market_data.feeds.get(&btc).unwrap().best_bid().map(|l| l.price),
+        Some(50_020.0),
+        "BTCUSDT post-drain BBO snapshot must not be dropped as out-of-order"
+    );
+
+    // ETHUSDT waits for snapshot and honors overridden stale_age_seconds=300s
+    // (accepts a quiet-book snapshot 120s old, which exceeds the 60s default).
+    let eth_resync_ts = BASE_NS + 200_000 * MS;
+    clock.advance_to(eth_resync_ts);
+    let eth_quiet_snap = ParsedEnvelope {
+        meta: make_meta(&eth, eth_resync_ts, 2),
+        packet: Some(MarketDataPacket::single(MarketDataUpdate::book_snapshot(
+            BookSnapshot::new(
+                eth_resync_ts - 120_000 * MS,
+                "BINANCE.ETHUSDT",
+                vec![FeedBookLevel::aggregate(3_050.0, 2.0)],
+                vec![FeedBookLevel::aggregate(3_051.0, 2.0)],
+            ),
+        ))),
+    };
+    assert!(runtime.backlog_delivery_gate(&eth_quiet_snap, eth_resync_ts).unwrap().is_none());
+    assert_eq!(runtime.backlog_recovery.waiting_count(), 0);
+    assert_eq!(runtime.backlog_recovery.gapped_count(), 0);
+    runtime.on_envelope(eth_quiet_snap, eth_resync_ts).unwrap();
+    assert_eq!(
+        runtime.runner.engine.market_data.feeds.get(&eth).unwrap().best_bid().map(|l| l.price),
+        Some(3_050.0)
+    );
+}
+
+#[test]
+fn kalshi_live_sim_parent_fill_before_amend_ack_leaves_no_phantom_order() {
+    use monte_actors::OrderIntent;
+    use monte_core::ActorId;
+
+    let clock = SimulatedClock::install(BASE_NS);
+    let instrument = "KALSHI.TEST";
+    let mut config: serde_json::Value = serde_json::from_str(
+        &lighter_runtime_config_json().replace("LIGHTER.ETHUSDCP", instrument),
+    )
+    .unwrap();
+    config["venue"] = serde_json::json!({
+        "type": "Kalshi", "instrument": instrument, "ticker": "TEST",
+        "tick_size": 0.01, "target_base_quantity": 0.0
+    });
+    let mut runtime = build_sim_runtime(
+        &config.to_string(),
+        Some(
+            r#"{
+            "default_submit_latency_ms": 0, "default_cancel_latency_ms": 10,
+            "fees_bps": {"KALSHI.TEST": {"maker": 0.0, "taker": 0.0}}
+        }"#,
+        ),
+    );
+    let manager = &mut runtime.runner.engine.order_manager;
+    let venue = &mut runtime.runner.venue;
+    venue
+        .simulator
+        .on_market_data_packet(&MarketDataPacket::single(MarketDataUpdate::book_snapshot(
+            BookSnapshot::new(
+                BASE_NS,
+                instrument,
+                vec![FeedBookLevel::aggregate(0.4, 10.)],
+                vec![FeedBookLevel::aggregate(0.6, 10.)],
+            ),
+        )));
+    let submit = OrderIntent::SubmitLimit {
+        actor_id: ActorId::from("Quoter:q"),
+        instrument: instrument.into(),
+        side: Side::Buy,
+        price: 0.50,
+        quantity: 10.,
+        post_only: true,
+    };
+    let requests = manager.apply_intents([submit], BASE_NS).unwrap();
+    venue.send_batch(&requests).unwrap();
+    for event in venue.poll() {
+        manager.apply_order_event(event).unwrap();
+    }
+    let amend = OrderIntent::ModifyLimit {
+        actor_id: ActorId::from("Quoter:q"),
+        instrument: instrument.into(),
+        side: Side::Buy,
+        price: 0.51,
+        quantity: 5.,
+    };
+    let requests = manager.apply_intents([amend], BASE_NS).unwrap();
+    let child = requests[0].internal_order_id();
+    venue.send_batch(&requests).unwrap();
+    for (ms, price, quantity) in [(5, 0.50, 3.), (15, 0.51, 2.)] {
+        let ts = BASE_NS + ms * MS;
+        clock.advance_to(ts);
+        venue
+            .simulator
+            .on_market_data_packet(&MarketDataPacket::single(MarketDataUpdate::trade_update(
+                instrument,
+                TradeUpdate::new(ts, Side::Sell, price, quantity),
+            )));
+        for event in venue.poll() {
+            manager.apply_order_event(event).unwrap();
+        }
+    }
+    let order = manager.live_order(child).unwrap();
+    assert_eq!(order.filled_quantity, 2.);
+    assert!(!order.is_open());
+}

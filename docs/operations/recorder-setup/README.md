@@ -9,6 +9,10 @@
 Related docs:
 - [Recording](../../architecture/recording.md) — why the recording contract is
   shaped this way.
+- [On-chain Venue Recording](onchain.md) — shared setup for KURU2, Crystal,
+  SLIPSTREAM, UNIV3, and UNIV4 recorders.
+- [Chain Event Stream Integration](chain-event-stream.md) — connecting a
+  custom block-and-log listener via `ONCHAIN_EVENT_STREAM_URL`.
 - [Finalizer And Repair](repair.md) — recovering files left open by a crash.
 - [Data Backfill](../data-backfill/README.md) — backfilling on-chain venues,
   Databento, and Pyth Pro.
@@ -32,8 +36,8 @@ Related docs:
 
 | Venues | Missed data |
 | --- | --- |
-| Binance, Bitget, Bybit, CDC, Coinbase, Gate, HelloTrade, Hyperliquid, Kraken, KuCoin, Lighter, OKX, Polymarket, Upbit *(live-only)* | Any downtime leaves a permanent gap unless an independent recording covers it. Treat every restart as a data-gap event. |
-| Crystal, KURU2, Perpl, UNIV3, UNIV4 *(on-chain)* | Backfillable from chain RPC; see [market data spec](../../reference/market-data-spec/README.md). |
+| ATLAS, Based, Binance, Bitget, Bybit, CDC, Coinbase, EdgeX, Extended, Gate, HelloTrade, Hyperliquid, Kraken, KuCoin, Lighter, OKX, PENDLELOB, Polymarket, QFEX, Travix, Upbit *(live-only)* | Any downtime leaves a permanent gap unless an independent recording covers it. Treat every restart as a data-gap event. |
+| Aftermath Perps, Crystal, KURU2, PENDLE, SLIPSTREAM, UNIV3, UNIV4 *(on-chain)* | Backfillable from chain RPC (blocks on EVM; checkpoints on Sui for Aftermath Perps); see [market data spec](../../reference/market-data-spec/README.md). |
 | Databento | Backfillable from Databento's historical API. |
 | Pyth Pro | Backfillable from Pyth Pro's REST history (`price/range`). |
 
@@ -54,20 +58,44 @@ Related docs:
 | `RUN_SECONDS` | No | *(forever)* | Bounds a smoke test; omit for persistent recording. |
 | `INITIAL_LOOKBACK_SECONDS` | No | `5` | Initial lookback window on startup where supported. |
 | `MARKET_DATA_CONFIG_REFRESH_SECONDS` | No | `60` | Poll interval for hot-reloading `MARKET_DATA_RECORDED_INSTRUMENTS` (`0` disables). |
+| `WS_RECONNECT_LIMIT` | No | `10` | Reconnects in a row, none to a healthy connection, before a recorder that [reconnects in process](#reconnects) exits (`0` exits on the first lost connection). |
 
 ### Config refresh
 
-Recorders with hot-reload support (Hyperliquid, Binance, Bitget, Bybit, CDC,
-Gate, KuCoin, OKX, Coinbase, Kraken, Polymarket, Upbit, and Lighter) poll the mtime of
-`MARKET_DATA_RECORDED_INSTRUMENTS` every
-60 seconds (`MARKET_DATA_CONFIG_REFRESH_SECONDS` or `CONFIG_REFRESH_SECONDS`;
-`0` disables):
+The 17 recorders with hot-reload support (Based, Binance, Bitget, Bybit, CDC,
+Coinbase, EdgeX, Gate, Hyperliquid, Kraken, KuCoin, Lighter, OKX, Polymarket, QFEX,
+Travix, and Upbit — also marked *Hot-reloads* in
+[Exact entry shape by venue](../deployment.md#exact-entry-shape-by-venue)) poll
+the mtime of `MARKET_DATA_RECORDED_INSTRUMENTS` every 60 seconds
+(`MARKET_DATA_CONFIG_REFRESH_SECONDS` or `CONFIG_REFRESH_SECONDS`; `0`
+disables):
 
 - **Adding an instrument** needs no restart: refresh subscribes the new market
   and opens its writer automatically.
 - **Restart is still required** to remove markets, point
   `MARKET_DATA_RECORDED_INSTRUMENTS` at a different path, or change websocket /
   depth settings.
+
+### Reconnects
+
+Binance, Bitget, Gate, Hyperliquid, and KuCoin recover a lost connection
+(closed, reset, or silent past the recorder's limit) in process:
+
+- **No stale book:** each market gets an empty book record at the loss; only
+  the new connection's own snapshots (on Binance diff depth, a new REST
+  snapshot) seed it again. It subscribes every market, hot-added ones included.
+- **Whole segments:** a reconnect keeps the current 15-minute segment open.
+  Rotation and writer error checks continue during backoff and connection attempts.
+- **Backoff:** 250 ms, 500 ms, 1 s, 2 s, 5 s, then 10 s between reconnects in a
+  row, starting over after a connection that carried market data (books, book
+  changes, tops of book or trades) for 30 s; pings, acknowledgements and empty
+  batches do not count.
+- **Giving up:** after `WS_RECONNECT_LIMIT` reconnects in a row, on any other
+  error, on a handshake refused with a 4xx other than `408` or `429`, or when
+  the first connection fails, the recorder exits as before. A shutdown signal
+  or `RUN_SECONDS` stops it at once, mid-connect or mid-backoff included.
+  Even the final loss clears the books when reconnects are enabled.
+  `WS_RECONNECT_LIMIT=0` preserves the original exit without a book marker.
 
 ### Compression level
 
@@ -97,29 +125,41 @@ segments fall back to `legacy-market.json`; see
 
 | Venue | Binary | Native ID fields |
 | --- | --- | --- |
+| [KURU2](../../venues/market-data/kuru2.md) | `kuru2_recorder` | `market_address` |
+| [HelloTrade](../../venues/market-data/hellotrade.md) | `hellotrade_recorder` | `native_id` |
+| [Crystal](../../venues/market-data/crystal.md) | `crystal_recorder` | `market_address` |
+| [Aero Slipstream](../../venues/market-data/slipstream.md) | `slipstream_recorder` | `chain_id`, `pool_address` |
+| [Aftermath Perps](../../venues/market-data/aftermath-perps.md) | `aftermath_perps_recorder` | `clearing_house_id` |
+| [ATLAS](../../venues/market-data/atlas.md) | `atlas_recorder` | `market_id` |
+| [Based (Atlas)](../../venues/market-data/based.md) | `based_recorder` | `category`, `symbol` |
 | [Binance](../../venues/market-data/binance.md) | `binance_recorder` | `category`, `symbol` |
 | [Bitget](../../venues/market-data/bitget.md) | `bitget_recorder` | `category`, `symbol` |
 | [Bybit](../../venues/market-data/bybit.md) | `bybit_recorder` | `category`, `symbol` |
-| [Crypto.com (CDC)](../../venues/market-data/cdc.md) | `cdc_recorder` | `instrument_name` |
-| [Gate](../../venues/market-data/gate.md) | `gate_recorder` | `category`, `symbol` |
 | [Coinbase](../../venues/market-data/coinbase.md) | `coinbase_recorder` | `product_id` |
-| [Crystal](../../venues/market-data/crystal.md) | `crystal_recorder` | `market_address` |
-| [Databento](../../venues/market-data/databento.md) / [NASDAQ](../../venues/market-data/nasdaq.md) / [NYSE](../../venues/market-data/nyse.md) / [NYSE Arca](../../venues/market-data/arca.md) / [Cboe BZX (BATS)](../../venues/market-data/bats.md) / [Cboe EDGX](../../venues/market-data/edgx.md) / [IEX](../../venues/market-data/iex.md) | `databento_recorder` | `raw_symbol` |
-| [HelloTrade](../../venues/market-data/hellotrade.md) | `hellotrade_recorder` | `native_id` |
-| [Pyth Pro](../../venues/market-data/pyth.md) | `pyth_recorder` | `pyth_lazer_id` |
+| [Crypto.com (CDC)](../../venues/market-data/cdc.md) | `cdc_recorder` | `instrument_name` |
+| [EdgeX](../../venues/market-data/edgex.md) | `edgex_recorder` | `contract_id` |
+| [Extended](../../venues/market-data/extended.md) | `extended_recorder` | `market` |
+| [Gate](../../venues/market-data/gate.md) | `gate_recorder` | `category`, `symbol` |
 | [Hyperliquid](../../venues/market-data/hyperliquid.md) | `hyperliquid_recorder` | `coin` |
 | [Kraken](../../venues/market-data/kraken.md) | `kraken_recorder` | `pair` |
 | [KuCoin](../../venues/market-data/kucoin.md) | `kucoin_recorder` | `category`, `symbol` |
-| [KURU2](../../venues/market-data/kuru2.md) | `kuru2_recorder` | `market_address` |
 | [Lighter](../../venues/market-data/lighter.md) | `lighter_recorder` | `market_index` |
-| [Extended](../../venues/market-data/extended.md) | `extended_recorder` | `market` |
-| [Travix](../../venues/market-data/travix.md) | `travix_recorder` | `symbol` |
 | [OKX](../../venues/market-data/okx.md) | `okx_recorder` | `inst_id` |
-| [Perpl](../../venues/market-data/perpl.md) | `perpl_recorder` | `market_id` |
+| [Pendle V2 AMM (PENDLE)](../../venues/market-data/pendle.md) | `pendle_recorder` | `chain_id`, `market_address` |
+| [Pendle LOB](../../venues/market-data/pendle-lob.md) | `pendle_lob_recorder` | `chain_id`, `market_address` |
 | [Polymarket](../../venues/market-data/polymarket.md) | `polymarket_recorder` | `token_id` |
+| [QFEX](../../venues/market-data/qfex.md) | `qfex_recorder` | `symbol` |
+| [Kalshi](../../venues/market-data/kalshi.md) | `kalshi_recorder` | `category`, `ticker` |
+| [Travix](../../venues/market-data/travix.md) | `travix_recorder` | `symbol` |
 | [UNIV3](../../venues/market-data/univ3.md) | `univ3_recorder` | `chain_id`, `pool_address` |
 | [UNIV4](../../venues/market-data/univ4.md) | `univ4_recorder` | `chain_id`, `pool_id`, pool key |
 | [Upbit](../../venues/market-data/upbit.md) | `upbit_recorder` | `market` |
+| [Databento](../../venues/market-data/databento.md) / [NASDAQ](../../venues/market-data/nasdaq.md) / [NYSE](../../venues/market-data/nyse.md) / [NYSE Arca](../../venues/market-data/arca.md) / [Cboe BZX (BATS)](../../venues/market-data/bats.md) / [Cboe EDGX](../../venues/market-data/edgx.md) / [IEX](../../venues/market-data/iex.md) | `databento_recorder` | `raw_symbol` |
+| [Pyth Pro](../../venues/market-data/pyth.md) | `pyth_recorder` | `pyth_lazer_id` |
+
+Shared settings for on-chain venues (Crystal, KURU2, SLIPSTREAM, UNIV3, UNIV4) live
+in [On-chain Venue Recording](onchain.md) and
+[Chain Event Stream Integration](chain-event-stream.md).
 
 ## Build And Smoke Test
 
@@ -168,11 +208,12 @@ HelloTrade uses its own writer and currently requires the
   unknown venue IDs, or cross-category entries on single-category units.
 - **Directory locking (`.writer.lock`):** exclusive lock on
   `MARKET_DATA_ROOT/<venue>` prevents concurrent writers. Single-category
-  recorders (`BINANCE_CATEGORY`, `BITGET_CATEGORY`, `BYBIT_CATEGORY`,
-  `GATE_CATEGORY`, `KUCOIN_CATEGORY`, `OKX_CATEGORY`; Databento
-  `DATABENTO_DATASET` + `DATABENTO_SCHEMA`) lock the venue shared and
-  `<venue>/<category>` exclusively (`usdm` / `linear` / `perp` / `swap`, or
-  Databento's namespace dir), so subscriptions run side by side.
+  recorders (`BASED_CATEGORY`, `BINANCE_CATEGORY`, `BITGET_CATEGORY`,
+  `BYBIT_CATEGORY`, `GATE_CATEGORY`, `KUCOIN_CATEGORY`, `OKX_CATEGORY`;
+  Databento `DATABENTO_DATASET` + `DATABENTO_SCHEMA`) lock the venue shared and
+  `<venue>/<category>` exclusively (`usdm` / `linear` / `perp` / `swap` —
+  perpetual-futures categories — or Databento's namespace dir), so
+  subscriptions run side by side.
 - **Fail-fast disconnects:** exits with an error when the venue closes the
   websocket so systemd restarts it.
 - **Async writers:** rows and rotations queue on bounded writer threads before
@@ -189,7 +230,7 @@ currently open for writing.
 
 ## Busy Polling And CPU Pinning
 
-Off by default. Websocket recorders (Binance, Bitget, Bybit, CDC, Coinbase,
+Off by default. Websocket recorders (Based, Binance, Bitget, Bybit, CDC, Coinbase,
 Gate, HelloTrade, Hyperliquid, Kraken, KuCoin, Lighter, OKX, Polymarket, Upbit) accept two
 env vars that trade a dedicated core for lower latency:
 

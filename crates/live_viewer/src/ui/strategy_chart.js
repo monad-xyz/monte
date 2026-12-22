@@ -90,9 +90,15 @@ function formatChartValue(value) {
   return value.toFixed(digits);
 }
 
-/// Enough decimals that neighbouring ticks never print the same.
+/// Enough decimals to print each tick exactly; every tick is a multiple of the step.
 function formatChartTick(value, step) {
-  const digits = Math.min(6, Math.max(0, -Math.floor(Math.log10(step) + 1e-9)));
+  let digits = 0;
+  while (digits < 6) {
+    const scaled = step * 10 ** digits;
+    const rounded = Math.round(scaled);
+    if (rounded !== 0 && Math.abs(scaled - rounded) < 1e-6) break;
+    digits += 1;
+  }
   return (Math.abs(value) < step / 2 ? 0 : value).toFixed(digits);
 }
 
@@ -468,7 +474,7 @@ function marketPriceTicks(yMin, yMax, tickSize, plotH) {
 }
 
 function drawMarketCanvas(canvas, tooltipEl, opts) {
-  const { entry, stratId, windowMs, nowMs, compact, hover, formatPrice, domMapper, showOrders = true } = opts;
+  const { entry, stratId, windowMs, nowMs, compact, hover, formatPrice, formatQuantity, domMapper, showOrders = true } = opts;
   if (!canvas || !entry) return;
   const rect = canvas.getBoundingClientRect();
   if (rect.width < 10 || rect.height < 10) return;
@@ -777,7 +783,7 @@ function drawMarketCanvas(canvas, tooltipEl, opts) {
         const tolMs = Math.max(1000, windowMs * 0.015);
         const nearFills = fillStore.events.filter(f => Math.abs(f.t - hoverT) <= tolMs);
         if (nearFills.length > 0) {
-          lines.push(`Fills: ${nearFills.map(f => `${f.side === "buy" ? "▲" : "▼"}${f.qty}@${formatPrice(f.price)}`).join(", ")}`);
+          lines.push(`Fills: ${nearFills.map(f => `${f.side === "buy" ? "▲" : "▼"}${formatQuantity(f.qty)}@${formatPrice(f.price)}`).join(", ")}`);
         }
       }
       tooltipEl.textContent = lines.join("\n");

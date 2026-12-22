@@ -3,6 +3,13 @@
 Exponentially weighted moving average updated whenever an explicit `clock`
 signal is valid and nonzero.
 
+Order-book messages arrive in uneven bursts, so updating an EMA on every book
+update would warp its decay speed—forgetting history quickly during noisy
+bursts and freezing during quiet periods. Requiring an explicit `clock` pins
+decay to wall-clock time (via [`TimeClock`](time-clock.md)) or a specific event
+count, whereas [`VolumeClockedEMA`](volume-clocked-ema.md) pins decay to traded
+volume.
+
 ```text
 alpha = 2.0 / (max(length, 2.0) + 1.0)
 ema   = alpha * input + (1.0 - alpha) * previous
@@ -29,6 +36,12 @@ ema   = alpha * input + (1.0 - alpha) * previous
   `alpha = 2.0 / (effective_length + 1.0)`.
 - The first valid clocked sample initializes the EMA to `input`. Later updates
   emit `alpha * input + (1.0 - alpha) * previous`.
+- Internally, the EMA tracks the residual between the sampled input and the
+  mean. With a constant input, the residual shrinks by a factor of
+  `1 - alpha` per sample even after the published mean rounds to the input.
+  When the residual exceeds half the input magnitude, the update uses the
+  weighted sum above to preserve small means after large jumps.
+  [BollingerBand](bollinger-band.md) shares this calculation.
 
 ## Python Usage
 

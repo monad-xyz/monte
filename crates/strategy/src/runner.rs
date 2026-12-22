@@ -154,14 +154,14 @@ where
         Ok(cycle)
     }
 
-    pub fn on_shared_market_data_cycle(
+    pub fn on_shared_market_data_cycle<'a>(
         &mut self,
         timestamp: Timestamp,
         start_ns: Timestamp,
         signal_notifications: &[SignalNotification],
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
-        shared_market_data: &MarketDataEngine,
+        shared_market_data: impl Into<crate::SharedFeeds<'a>>,
     ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
         let cycle = self.engine.on_shared_market_data_cycle(
             timestamp,
@@ -240,14 +240,14 @@ where
         Ok(cycle)
     }
 
-    pub fn on_shared_time_clock_cycle(
+    pub fn on_shared_time_clock_cycle<'a>(
         &mut self,
         timestamp: Timestamp,
         start_ns: Timestamp,
         signal_notifications: &[SignalNotification],
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
-        shared_market_data: &MarketDataEngine,
+        shared_market_data: impl Into<crate::SharedFeeds<'a>>,
     ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
         let cycle = self.engine.on_shared_time_clock_cycle(
             timestamp,
@@ -380,12 +380,19 @@ where
                     )
                 })
                 .unzip();
-            let group_cycles = match context {
-                Some((fair_values, books)) => {
-                    self.engine
-                        .on_order_events_with_context(events, fair_values, books)?
+            let group_cycles = match self.engine.process_order_group(events, context) {
+                Ok(cycles) => cycles,
+                Err(failure) => {
+                    // Preserve the other fills in a drained poll without sending orders.
+                    for (cycle, (timing, follows)) in failure.cycles.iter().zip(timings) {
+                        self.write_order_event_cycle_post_trade_records(
+                            cycle,
+                            self.complete_response_timing(timing),
+                            follows,
+                        )?;
+                    }
+                    return Err(failure.error.into());
                 }
-                None => self.engine.on_order_events(events)?,
             };
             for (index, (cycle, (timing, venue_ts_follows))) in
                 group_cycles.iter().zip(timings).enumerate()
@@ -466,6 +473,35 @@ where
         }
         self.venue.check_health()?;
         Ok(cycles)
+    }
+
+    /// Account for all delivered events, even after a worker latches failure.
+    /// Shutdown may send explicit cancels but must never run Actors on a fill.
+    pub fn drain_for_shutdown(
+        &mut self,
+    ) -> Result<Vec<StrategyEngineOrderEventCycle>, StrategyRunnerError<S::Error>> {
+        let events = self.venue.poll_with_timing();
+        // A broken sink or a bad event must not suppress later fills.
+        let mut result = self.write_ready_deferred_action_records();
+        result = result.and(self.write_venue_timed_responses());
+        let mut cycles = Vec::with_capacity(events.len());
+        for event in events {
+            let cycle = match self.engine.account_shutdown_event(event.event) {
+                Ok(cycle) => cycle,
+                Err(error) => {
+                    result = result.and(Err(error.into()));
+                    continue;
+                }
+            };
+            let timing = self.complete_response_timing(event.timing);
+            result = result.and(self.write_order_event_cycle_post_trade_records(
+                &cycle,
+                timing,
+                event.venue_ts_follows,
+            ));
+            cycles.push(cycle);
+        }
+        result.map(|()| cycles)
     }
 
     fn handle_market_data_cycle_outputs(

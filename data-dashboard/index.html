@@ -537,6 +537,7 @@
     <div class="status page-status" id="status" role="status">idle</div>
   </main>
 
+  <script src="/instrument-family.js"></script>
   <script>
     const els = {
       form: document.getElementById("rangeForm"),
@@ -563,11 +564,6 @@
     const filterState = { exchange: null, family: null };
     const filterNames = { exchange: "exchanges", family: "families" };
 
-    function instrumentFamily(rawId) {
-      const base = String(rawId).toUpperCase().replace(/(?:AUSD|USDT|USDC|USD)P?$/, "").replace(/[-/]$/, "");
-      return ({ WETH: "ETH", CBBTC: "BTC", WBTC: "BTC", XAUT0: "XAUT" })[base] || base;
-    }
-
     function readFilters() {
       const params = new URLSearchParams(window.location.search);
       for (const key of Object.keys(filterState)) {
@@ -580,7 +576,7 @@
       }
       // Keep existing shared product links useful after the filter rename.
       if (!params.has("family") && params.has("product")) {
-        filterState.family = new Set(params.getAll("product").filter(Boolean).map(instrumentFamily));
+        filterState.family = new Set(params.getAll("product").filter(Boolean).map(product => instrumentFamily(product)));
       }
     }
 
@@ -591,9 +587,9 @@
     function filterOptions(key) {
       // Keep supported venues selectable even when the date range has no data.
       const supportedExchanges = [
-        "AFPERPS", "ARCX", "BATS", "BINANCE", "BITGET", "BYBIT", "CDC", "COINBASE", "CRYSTAL", "DB", "EDGX",
-        "EXTENDED", "GATE", "HELLOTRADE", "HYPERLIQUID", "IEXG", "KRAKEN", "KUCOIN", "KURU1", "LIGHTER", "OKX",
-        "PERPL", "POLYMARKET", "PYTH", "TRAVIX", "XNAS", "XNYS",
+        "AFPERPS", "ARCX", "ATLAS", "BASED", "BATS", "BINANCE", "BITGET", "BYBIT", "CDC", "COINBASE", "CRYSTAL", "DB", "EDGX",
+        "EDGEX", "EXTENDED", "GATE", "HELLOTRADE", "HYPERLIQUID", "IEXG", "KALSHI", "KRAKEN", "KUCOIN", "KURU1", "LIGHTER", "OKX", "ONDO",
+        "PENDLE", "PENDLELOB", "POLYMARKET", "PYTH", "QFEX", "SLIPSTREAM", "TRAVIX", "UNIV3", "UNIV4", "XNAS", "XNYS",
       ];
       const counts = new Map(key === "exchange" ? supportedExchanges.map(name => [name, 0]) : []);
       const optionExchanges = new Map();
@@ -603,7 +599,7 @@
       }
       for (const exchange of optionExchanges.size ? optionExchanges.values() : coverageData?.exchanges || []) {
         for (const instrument of exchange.instruments || []) {
-          const family = instrumentFamily(instrument.raw_id);
+          const family = instrumentFamily(instrument.raw_id, exchange.name);
           const value = key === "exchange" ? exchange.name : family;
           if (!counts.has(value)) counts.set(value, 0);
           if (key === "exchange" ? matchesFilter("family", family) : matchesFilter("exchange", exchange.name)) {

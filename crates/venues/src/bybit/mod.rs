@@ -21,7 +21,7 @@ mod order_entry_tests;
 
 pub use live::{BybitLiveConfig, connect_bybit_live_venue};
 
-use crate::market_rest::{get_json, is_symbol};
+use crate::market_rest::{get_json, validate_symbol};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -129,12 +129,7 @@ impl MarketDefinition {
 
 /// The instrument ID the naming rule gives a market.
 pub fn instrument_id(market: &MarketId) -> Result<String, String> {
-    if !is_symbol(&market.symbol) {
-        return Err(format!(
-            "Bybit symbol {:?} is not uppercase ASCII letters and digits",
-            market.symbol
-        ));
-    }
+    validate_symbol("Bybit symbol", &market.symbol)?;
     Ok(match market.category {
         Category::Spot => format!("{VENUE}.{}", market.symbol),
         Category::Linear => format!("{VENUE}.{}P", market.symbol),
@@ -237,6 +232,8 @@ pub fn resolve(
                         market.symbol
                     )
                 })?;
+            crate::asset_symbol::validate(VENUE, &info.base_coin)?;
+            crate::asset_symbol::validate(VENUE, &info.quote_coin)?;
             let (qty_step, min_notional) = match market.category {
                 Category::Spot => (
                     info.lot_size_filter.base_precision.clone(),
@@ -251,8 +248,8 @@ pub fn resolve(
                     }
                     if info.settle_coin.as_deref() != Some(info.quote_coin.as_str()) {
                         return Err(format!(
-                            "Bybit linear {} settles in {:?}, not its quote {}",
-                            market.symbol, info.settle_coin, info.quote_coin
+                            "Bybit linear {} settlement coin differs from its quote",
+                            market.symbol
                         ));
                     }
                     (

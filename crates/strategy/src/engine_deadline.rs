@@ -102,6 +102,8 @@ impl StrategyEngine {
         let force_actor_evaluation = !self.strategy.state.launch_fair_value_initialized;
         self.index_feeds_in(shared_market_data);
         let feeds_valid = self.feeds_valid_with(shared_market_data);
+        let with_empty = self.with_empty_books(books);
+        let books = &*with_empty;
         self.collect_cycle_from(
             CycleNotifications::Omit(signal_notifications),
             timestamp,
@@ -110,7 +112,7 @@ impl StrategyEngine {
             fair_values,
             CycleBooks::Shared {
                 books,
-                market_data: shared_market_data,
+                feeds: shared_market_data.into(),
             },
             feeds_valid,
         )

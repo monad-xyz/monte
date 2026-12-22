@@ -440,7 +440,10 @@ fn shutdown_cancels_go_as_one_cancel_all() {
         ],
         NOW,
     );
-    let message = parse_json(&message.expect("cancelAll sent"));
+    let batch = message.expect("cancelAll sent");
+    assert_eq!(batch.covered.len(), 1);
+    assert_eq!(batch.covered[0].as_str(), "o1");
+    let message = parse_json(&batch.message);
     assert_eq!(message["type"], "cancelAll");
     assert_eq!(message["targetScope"], "Instrument");
     assert_eq!(message["instrument"], "BTC");
@@ -574,13 +577,19 @@ fn a_failed_cancel_is_rejected_unless_the_order_already_left() {
     let mut orders = orders();
     let id = placed(&mut orders, "o1");
     events(&mut orders, report("Add", id, json!({})));
-    orders.cancel(&cancel("o1", Side::Buy), NOW);
-    let rate_limited = json!({"type": "error", "code": 4029, "message": "Rate limit exceeded", "traderOrderId": id});
-    assert!(matches!(
-        events(&mut orders, rate_limited).as_slice(),
-        [OrderEvent::CancelRejected { reason: RejectReason::RateLimited(text), .. }]
-            if text == "HelloTrade error 4029: Rate limit exceeded"
-    ));
+    for (code, message) in [
+        (4029, "Rate limit exceeded"),
+        (4035, "Sustained request rate exceeded"),
+    ] {
+        orders.cancel(&cancel("o1", Side::Buy), NOW);
+        let rate_limited =
+            json!({"type": "error", "code": code, "message": message, "traderOrderId": id});
+        assert!(matches!(
+            events(&mut orders, rate_limited).as_slice(),
+            [OrderEvent::CancelRejected { reason: RejectReason::RateLimited(text), .. }]
+                if *text == format!("HelloTrade error {code}: {message}")
+        ));
+    }
 
     orders.cancel(&cancel("o1", Side::Buy), NOW);
     let gone =
@@ -1215,7 +1224,7 @@ fn commands_queued_during_recovery_are_timed() {
             event,
             OrderEvent::Rejected { internal_order_id, reason, .. }
                 if internal_order_id.as_str() == "o2"
-                    && matches!(reason, RejectReason::NotSent(text) if text.contains("reconnecting"))
+                    && matches!(reason, RejectReason::Reconnecting(text) if text.contains("reconnecting"))
         )),
         "{settled:?}"
     );

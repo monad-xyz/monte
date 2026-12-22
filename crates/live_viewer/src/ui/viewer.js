@@ -112,14 +112,12 @@ const els = {
   chartTitle: document.getElementById("chart-title"),
   chartBody: document.getElementById("chart-body"),
   chartClose: document.getElementById("chart-close"),
-  available: document.getElementById("available"),
   ladders: document.getElementById("ladders"),
   statusText: document.getElementById("status-text"),
   statusDot: document.getElementById("status-dot"),
   themeToggle: document.getElementById("theme-toggle"),
 };
 
-const marketFilters = els.available ? new window.MarketFilters(els.available) : null;
 const strategyFilters = new window.StrategyFilters(document.getElementById("strategy-filters"),
   () => renderStrategyPanel({ force: true }));
 
@@ -266,7 +264,6 @@ function updateInstrumentShortcutVisibility() {
 }
 
 function openInstrumentMenu() {
-  if (marketFilters) marketFilters.close();
   if (marketChartHover.size > 0) {
     marketChartHover.clear();
     drawVisibleMarketCharts();
@@ -359,16 +356,6 @@ els.instrumentPicker.addEventListener("focusout", event => {
 });
 window.addEventListener("resize", positionInstrumentMenu);
 
-if (els.available) {
-  els.available.addEventListener("click", event => {
-    const button = event.target.closest("button[data-feed]");
-    if (!button) return;
-    ladders.add(button.dataset.feed);
-    syncUrlParams();
-    renderLadders();
-  });
-}
-
 els.strategyPanel.addEventListener("input", event => {
   const control = event.target.closest("[data-strategy-control]");
   if (!control) return;
@@ -432,11 +419,12 @@ els.strategyPanel.addEventListener("click", event => {
   markStrategyPanelInteraction();
   const draft = draftForStrategy(strategyId);
   if (action === "set-drawdown") {
-    sendStrategyControl(strategyId, {
-      command: "set_drawdown_params",
-      drawdown_reduce: Number(draft.drawdown_reduce),
-      drawdown_shutdown: Number(draft.drawdown_shutdown),
-    });
+    const params = drawdownParamsFromDraft(draft);
+    if (!params) {
+      window.alert("Enter a number in both drawdown fields; 0 turns a limit off.");
+      return;
+    }
+    sendStrategyControl(strategyId, { command: "set_drawdown_params", ...params });
   } else if (action === "reset-hwm") {
     sendStrategyControl(strategyId, { command: "reset_high_water_mark" });
   }
@@ -778,7 +766,7 @@ function render() {
   if (els.strategiesPanel.open) {
     renderStrategyPanel();
   }
-  renderAvailable();
+  renderInstrumentOptions();
   renderLadders();
 }
 
@@ -937,13 +925,13 @@ function renderStrategyRow(strategy) {
   const fairValue = strategy.pnl_mark_valid
     ? escapeHtml(formatMaybeNumber(strategy.fair_value))
     : `<span class="muted" title="PnL mark invalid">invalid</span>`;
-  // A strategy holds every Actor while any of its feeds is invalid: not yet
-  // seeded, stale (its data arriving too old), crossed (best bid above best
-  // ask), or gapped (messages lost on the way here). Name the feeds holding it.
-  const crossedFeeds = (strategy.feeds || []).filter(feed => feed.crossed === true).map(feed => feed.instrument);
+  // Staleness and gaps always hold the strategy. Only required books
+  // can hold it while crossed or unseeded. Older publishers require all books.
+  const requiredBooks = (strategy.feeds || []).filter(feed => feed.requires_book !== false);
+  const crossedFeeds = requiredBooks.filter(feed => feed.crossed === true).map(feed => feed.instrument);
   const staleFeeds = (strategy.feeds || []).filter(feed => feed.stale === true).map(feed => feed.instrument);
   const gappedFeeds = (strategy.feeds || []).filter(feed => feed.gapped === true).map(feed => feed.instrument);
-  const unseededFeeds = (strategy.feeds || [])
+  const unseededFeeds = requiredBooks
     .filter(feed => feed.valid === false && feed.stale !== true && feed.crossed !== true && feed.gapped !== true)
     .map(feed => feed.instrument);
   const feedsBadge = strategy.feeds_valid === false
@@ -1586,6 +1574,13 @@ function settableMode(mode) {
   return "Normal";
 }
 
+/// null when a field is blank or not a number, since Number("") is 0 and 0 turns a limit off.
+function drawdownParamsFromDraft(draft) {
+  const values = [draft.drawdown_reduce, draft.drawdown_shutdown].map(value => String(value ?? "").trim());
+  if (values.some(value => value === "" || !Number.isFinite(Number(value)))) return null;
+  return { drawdown_reduce: Number(values[0]), drawdown_shutdown: Number(values[1]) };
+}
+
 async function sendStrategyControl(strategyId, payload) {
   if (strategyControlBusy.has(strategyId)) return;
   strategyControlBusy.add(strategyId);
@@ -1655,13 +1650,6 @@ function renderStatus() {
   const label = latestStatus.connection || "unknown";
   els.statusText.textContent = `${label}: ${latestStatus.message || ""}`;
   els.statusDot.classList.toggle("connected", label === "connected");
-}
-
-function renderAvailable() {
-  const instruments = Array.from(feeds.keys()).sort();
-  renderInstrumentOptions();
-
-  if (marketFilters) marketFilters.update(instruments);
 }
 
 const ladderMotion = new window.LadderMotion();
@@ -1789,6 +1777,7 @@ function drawVisibleMarketCharts() {
       compact,
       hover: marketChartHover.get(inst) || null,
       formatPrice,
+      formatQuantity,
       domMapper,
       showOrders: marketShowOrders,
     });

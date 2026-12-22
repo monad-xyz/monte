@@ -4,37 +4,52 @@
 //! Signal sampling and historical strategy simulations should use this shared path
 //! so exchange parsing and book reconstruction stay consistent.
 
+mod atlas;
+mod avro_layout;
+pub(crate) mod based;
 mod binance;
+pub(crate) mod binance_book;
 mod bitget;
 mod bybit;
+pub mod candles;
 mod cdc;
 mod coinbase;
 pub(crate) mod continuation;
 mod databento;
 mod extended;
-mod gate;
+pub mod fallback;
+pub(crate) mod generic;
 pub(crate) mod hellotrade;
 pub(crate) mod hyperliquid;
+mod kalshi;
 mod kraken;
-mod kucoin;
 mod kuru;
 pub(crate) mod level_archive;
+mod level_avro_fast;
 mod lighter;
 mod okx;
 pub(crate) mod onchain;
+mod pendle_lob;
 mod polymarket;
 #[cfg(feature = "profiling")]
 mod profile;
 mod pyth;
+mod qfex;
+mod sequenced;
 mod receive_time;
 pub(crate) mod recorded_markets;
 pub(crate) mod segments;
 mod size_rules;
+mod tardis;
+mod tardis_prefetch;
 mod travix;
 mod upbit;
 
 #[cfg(feature = "profiling")]
 pub(crate) use profile::{HistoricalReplayProfile, record_replay_avro_read, replay_profile_start};
+
+#[cfg(test)]
+pub(crate) use databento::{check_databento_events, check_databento_snapshots};
 
 /// For the Binance recorder's replay-seeding test.
 #[cfg(test)]
@@ -49,17 +64,24 @@ pub(crate) use bybit::load_test_packets as load_bybit_test_packets;
 #[cfg(test)]
 pub(crate) use kraken::load_test_packets as load_kraken_test_packets;
 
-pub use size_rules::{RecordedSizeRules, recorded_base_asset, recorded_size_rules, units_per_step};
+pub use tardis_prefetch::tardis_prefetch_coverage;
+pub use generic::{HistoricalArchiveSource, HistoricalFeedSource};
+pub use size_rules::{
+    RecordedSizeRules, recorded_base_asset, recorded_kraken_futures_definition,
+    recorded_size_rules, units_per_step,
+};
 
 use crate::aftermath_perps::replay::AftermathPerpsHistoricalSource;
 use crate::crystal::replay::CrystalHistoricalSource;
 use crate::kuru2::replay::Kuru2HistoricalSource;
-use crate::perpl::replay::PerplHistoricalSource;
+use crate::pendle::replay::PendleHistoricalSource;
 use crate::recorder_common::env_var_any;
 use monte_core::{InstrumentId, Side, Timestamp};
 use monte_engine::{MarketDataPacket, MarketDataUpdate, SourceExchange};
 use monte_feed::BlockchainAttrs;
 use anyhow::{Result, anyhow, bail};
+use atlas::AtlasHistoricalSource;
+use based::BasedHistoricalSource;
 use binance::BinanceHistoricalSource;
 use bitget::BitgetHistoricalSource;
 use bybit::BybitHistoricalSource;
@@ -68,21 +90,32 @@ use coinbase::CoinbaseHistoricalSource;
 use continuation::ReplayContinuation;
 use databento::DatabentoHistoricalSource;
 use extended::ExtendedHistoricalSource;
-use gate::GateHistoricalSource;
+use generic::GenericHistoricalSource;
 use hellotrade::HelloTradeHistoricalSource;
 use hyperliquid::HyperliquidHistoricalSource;
+use kalshi::KalshiHistoricalSource;
 use kraken::KrakenHistoricalSource;
-use kucoin::KucoinHistoricalSource;
 use kuru::KuruHistoricalSource;
 use lighter::LighterHistoricalSource;
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 use okx::OkxHistoricalSource;
+use pendle_lob::PendleLobHistoricalSource;
 use polymarket::PolymarketHistoricalSource;
 use pyth::PythHistoricalSource;
+use qfex::QfexHistoricalSource;
+use sequenced::SequencedSource;
 use receive_time::ReceiveClock;
+use tardis::TardisHistoricalSource;
 use travix::TravixHistoricalSource;
 use upbit::UpbitHistoricalSource;
+pub use fallback::{
+    KNOWN_COLOS, ReplaySourceKind, ReplaySourceSpan, TOKYO_TARDIS_FALLBACK_VENUES,
+    allows_tardis_fallback, get_latency_between_ms, get_latency_between_ns,
+    get_tardis_colo_for_exchange, shift_packet_timestamps, tardis_shift_ns_for_instrument,
+};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 #[cfg(feature = "profiling")]
 use std::cell::RefCell;
 #[cfg(feature = "profiling")]
@@ -118,6 +151,10 @@ pub const CONTINUOUS_REPLAY_WINDOW_NS: Timestamp = 60 * 1_000_000_000;
 #[derive(Clone)]
 pub struct HistoricalMarketDataReader {
     market_data_root: PathBuf,
+    feed_sources: BTreeMap<InstrumentId, HistoricalFeedSource>,
+    fallback_market_data_root: Option<PathBuf>,
+    target_colo: Option<String>,
+    provenance: Arc<Mutex<BTreeMap<InstrumentId, Vec<ReplaySourceSpan>>>>,
 }
 
 struct InstrumentReplayLoad {
@@ -217,6 +254,27 @@ impl Iterator for HistoricalReplayPacketStream {
 /// to keep loading off the consumer's path while it works on the current
 /// window, so memory stays a few windows per feed.
 const WINDOWS_READ_AHEAD: usize = 2;
+
+// A backwards step cannot overtake the packet ahead of it in file order.
+// Once that packet wins the head-to-head merge, every following packet at
+// or below its timestamp wins too. Include even packets filtered out after
+// the merge. The caller compares window indices before these keys.
+fn feed_merge_keys(
+    packets: Vec<MarketDataPacket>,
+    first: bool,
+    start: Timestamp,
+    end: Timestamp,
+) -> Vec<(Timestamp, MarketDataPacket)> {
+    let mut latest = Timestamp::MIN;
+    packets
+        .into_iter()
+        .filter_map(|packet| {
+            let timestamp = packet.timestamp();
+            latest = latest.max(timestamp);
+            ((first || timestamp >= start) && timestamp < end).then_some((latest, packet))
+        })
+        .collect()
+}
 
 /// The windows a continuous replay reads, in order: `chunk_ns` long from
 /// `init_ns`, the last one cut at `end_ns`.
@@ -444,7 +502,76 @@ impl HistoricalMarketDataReader {
         let market_data_root = market_data_root
             .or_else(|| env_var_any(&["MARKET_DATA_ROOT", "DATA_DIR"]).map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("data"));
-        Ok(Self { market_data_root })
+        let fallback_market_data_root = env_var_any(&["MARKET_DATA_FALLBACK_ROOT"])
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from);
+        let target_colo = env_var_any(&["MARKET_DATA_COLO"]).filter(|v| !v.trim().is_empty());
+        Ok(Self {
+            market_data_root,
+            feed_sources: BTreeMap::new(),
+            fallback_market_data_root,
+            target_colo,
+            provenance: Arc::new(Mutex::new(BTreeMap::new())),
+        })
+    }
+
+    /// Configure an optional fallback archive root (typically `trds`) for
+    /// Tier B per-segment gap filling.
+    pub fn with_fallback_market_data_root(mut self, root: Option<PathBuf>) -> Self {
+        self.fallback_market_data_root = root;
+        self
+    }
+
+    /// Configure the target colo whose local recording clock this replay
+    /// simulates (e.g. `"tok"` or `"fal"`). When set alongside a fallback root,
+    /// cross-region Tardis archives are shifted by
+    /// `get_latency_between_ns(tardis_colo, target_colo)`.
+    pub fn with_target_colo(mut self, colo: Option<String>) -> Self {
+        self.target_colo = colo;
+        self
+    }
+
+    /// Clone this reader with a detached provenance map so dry-run probes
+    /// (such as upfront end-coverage checks) never pollute the real run's
+    /// provenance manifest.
+    pub(crate) fn without_provenance(&self) -> Self {
+        Self {
+            market_data_root: self.market_data_root.clone(),
+            feed_sources: self.feed_sources.clone(),
+            fallback_market_data_root: self.fallback_market_data_root.clone(),
+            target_colo: self.target_colo.clone(),
+            provenance: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    /// Snapshot the coalesced per-instrument source spans loaded by this reader.
+    pub fn provenance(&self) -> BTreeMap<InstrumentId, Vec<ReplaySourceSpan>> {
+        self.provenance
+            .lock()
+            .expect("provenance lock")
+            .clone()
+    }
+
+    fn record_provenance(&self, instrument: &InstrumentId, span: ReplaySourceSpan) {
+        let mut map = self.provenance.lock().expect("provenance lock");
+        fallback::record_span(map.entry(instrument.clone()).or_default(), span);
+    }
+
+    pub fn with_feed_sources(
+        mut self,
+        feed_sources: impl IntoIterator<Item = (InstrumentId, HistoricalFeedSource)>,
+    ) -> Self {
+        self.feed_sources.extend(feed_sources);
+        self
+    }
+
+    pub fn with_feed_source(
+        mut self,
+        instrument: impl Into<InstrumentId>,
+        source: HistoricalFeedSource,
+    ) -> Self {
+        self.feed_sources.insert(instrument.into(), source);
+        self
     }
 
     /// Load packets for one instrument in the order persisted in the underlying Avro files.
@@ -468,20 +595,186 @@ impl HistoricalMarketDataReader {
         )
     }
 
+    fn is_external(&self, instrument: &InstrumentId) -> bool {
+        matches!(self.feed_sources.get(instrument), Some(HistoricalFeedSource { source: HistoricalArchiveSource::External, .. }))
+    }
+
+    fn fallback_shift_ns(&self, instrument: &InstrumentId) -> Option<i64> {
+        self.fallback_market_data_root.as_deref()?;
+        match self.target_colo.as_deref() {
+            Some(target_colo) => fallback::tardis_shift_ns_for_instrument(instrument, target_colo),
+            // When target_colo is unset, allow only zero-shift Tokyo venues.
+            None => fallback::allows_tardis_fallback(instrument).then_some(0),
+        }
+    }
+
     fn load_packets_with_profile(
         &self,
         instrument: &InstrumentId,
         start_ns: Timestamp,
         end_ns: Timestamp,
         require_end_coverage: bool,
-        continuation: Option<&mut ReplayContinuation>,
+        mut continuation: Option<&mut ReplayContinuation>,
+        #[cfg(feature = "profiling")] mut profile: Option<&mut HistoricalReplayProfile>,
+    ) -> Result<Vec<MarketDataPacket>> {
+        let packets = if let (Some(fallback_root), Some(shift_ns)) = (
+            self.fallback_market_data_root.as_deref(),
+            self.fallback_shift_ns(instrument).filter(|_| !self.is_external(instrument)),
+        ) {
+            let (spans, tardis_dir) = fallback::plan_replay_spans(
+                &self.market_data_root,
+                fallback_root,
+                instrument,
+                start_ns,
+                end_ns,
+                shift_ns,
+                self.target_colo.as_deref(),
+                require_end_coverage,
+            )?;
+            let mut combined = Vec::new();
+            let mut local_active: Option<ReplaySourceKind> = None;
+            let span_count = spans.len();
+            for (idx, span) in spans.into_iter().enumerate() {
+                let is_last = idx + 1 == span_count;
+                let prev_source = match continuation.as_deref() {
+                    Some(cont) => cont.active_source,
+                    None => local_active,
+                };
+                let transitioning = prev_source.is_some_and(|prev| prev != span.source);
+                if transitioning
+                    && let Some(cont) = continuation.as_deref_mut()
+                {
+                    match span.source {
+                        ReplaySourceKind::Primary => cont.reset_primary(),
+                        ReplaySourceKind::TardisFallback => cont.reset_fallback(),
+                    }
+                }
+                let span_packets = match span.source {
+                    ReplaySourceKind::Primary => {
+                        let pkts = self.load_primary_packets_raw(
+                            instrument,
+                            span.start_ns,
+                            span.end_ns,
+                            require_end_coverage && is_last,
+                            continuation.as_deref_mut(),
+                            #[cfg(feature = "profiling")]
+                            profile.as_deref_mut(),
+                        )?;
+                        if let Some(cont) = continuation.as_deref_mut() {
+                            cont.initialized = true;
+                        }
+                        pkts
+                    }
+                    ReplaySourceKind::TardisFallback => {
+                        let dir = tardis_dir.as_deref().ok_or_else(|| {
+                            anyhow!("internal error: missing tardis_dir for fallback span")
+                        })?;
+                        let tardis_start =
+                            (span.start_ns as i128 - span.shift_ns as i128).max(0) as Timestamp;
+                        let tardis_end =
+                            (span.end_ns as i128 - span.shift_ns as i128).max(0) as Timestamp;
+                        let raw = TardisHistoricalSource.load_packets(
+                            dir,
+                            instrument,
+                            tardis_start,
+                            tardis_end,
+                            require_end_coverage && is_last,
+                            continuation.as_deref_mut().map(ReplayContinuation::fallback_mut),
+                            #[cfg(feature = "profiling")]
+                            profile.as_deref_mut(),
+                        )?;
+                        if let Some(cont) = continuation.as_deref_mut() {
+                            cont.fallback_mut().initialized = true;
+                        }
+                        if span.shift_ns == 0 {
+                            raw
+                        } else {
+                            raw.into_iter()
+                                .map(|pkt| fallback::shift_packet_timestamps(pkt, span.shift_ns))
+                                .collect()
+                        }
+                    }
+                };
+                let span_packets = if transitioning {
+                    fallback::fold_boundary_transition(instrument, span.start_ns, span_packets)
+                } else {
+                    span_packets
+                };
+                combined.extend(span_packets);
+                if let Some(cont) = continuation.as_deref_mut() {
+                    cont.active_source = Some(span.source);
+                } else {
+                    local_active = Some(span.source);
+                }
+                self.record_provenance(instrument, span);
+            }
+            combined
+        } else {
+            let packets = self.load_primary_packets_raw(
+                instrument,
+                start_ns,
+                end_ns,
+                require_end_coverage,
+                continuation.as_deref_mut(),
+                #[cfg(feature = "profiling")]
+                profile.as_deref_mut(),
+            )?;
+            let primary_colo = self.target_colo.clone();
+            let recording_colo = if primary_colo.as_deref() == Some("trds") {
+                instrument
+                    .as_str()
+                    .split_once('.')
+                    .and_then(|(venue, _)| fallback::get_tardis_colo_for_exchange(venue))
+                    .map(str::to_owned)
+            } else {
+                primary_colo.clone()
+            };
+            self.record_provenance(
+                instrument,
+                ReplaySourceSpan {
+                    source: ReplaySourceKind::Primary,
+                    colo: primary_colo,
+                    recording_colo,
+                    start_ns,
+                    end_ns,
+                    shift_ns: 0,
+                },
+            );
+            packets
+        };
+        // Archives hold decoded venue quantities; convert once per instrument load.
+        // Read only from the catalog, as live consumers do: a segment's
+        // definition is not consulted, so replay and live scale alike.
+        let multiplier = crate::instrument_metadata::InstrumentMetadataCatalog::configured()?
+            .quantity_multiplier(instrument.as_str())?;
+        let packets = packets
+            .into_iter()
+            .map(|packet| crate::quantity_scaling::scale_packet(packet, multiplier))
+            .collect();
+        if self.is_external(instrument) || !SourceExchange::from_instrument(instrument).is_onchain() {
+            return Ok(packets);
+        }
+        let mut local = ReceiveClock::default();
+        let (clock, defer) = match continuation {
+            Some(carried) => (&mut carried.receive_clock, true),
+            None => (&mut local, false),
+        };
+        Ok(receive_time::restamp(packets, clock, end_ns, defer))
+    }
+
+    fn load_primary_packets_raw(
+        &self,
+        instrument: &InstrumentId,
+        start_ns: Timestamp,
+        end_ns: Timestamp,
+        require_end_coverage: bool,
+        mut continuation: Option<&mut ReplayContinuation>,
         #[cfg(feature = "profiling")] mut profile: Option<&mut HistoricalReplayProfile>,
     ) -> Result<Vec<MarketDataPacket>> {
         let (exchange, _) = instrument
             .as_str()
             .split_once('.')
             .ok_or_else(|| anyhow!("instrument must have exchange prefix: {instrument}"))?;
-        let mut continuation = continuation;
         macro_rules! load {
             ($source:expr) => {
                 $source.load_packets(
@@ -496,11 +789,67 @@ impl HistoricalMarketDataReader {
                 )
             };
         }
-        let packets = match exchange {
-            "KURU1" => load!(KuruHistoricalSource),
+        let (allow_external_fallback, explicit_external) = match self.feed_sources.get(instrument) {
+            Some(HistoricalFeedSource {
+                source: HistoricalArchiveSource::External,
+                channel,
+            }) => (
+                false,
+                Some(GenericHistoricalSource.load_packets(
+                    &self.market_data_root,
+                    instrument,
+                    channel.as_deref(),
+                    start_ns,
+                    end_ns,
+                    require_end_coverage,
+                    continuation.as_deref_mut(),
+                    #[cfg(feature = "profiling")]
+                    profile.as_deref_mut(),
+                )),
+            ),
+            Some(HistoricalFeedSource {
+                source: HistoricalArchiveSource::Native,
+                channel,
+            }) => {
+                if let Some(ch) = channel {
+                    bail!(
+                        "native archive source for {instrument} does not support channel {ch:?}"
+                    );
+                }
+                (false, None)
+            }
+            None => (true, None),
+        };
+        if let Some(result) = explicit_external {
+            return result;
+        }
+        if let Some(partition_root) =
+            tardis::find_tardis_market_dir(&self.market_data_root, instrument)?
+        {
+            TardisHistoricalSource.load_packets(
+                &partition_root,
+                instrument,
+                start_ns,
+                end_ns,
+                require_end_coverage,
+                continuation.as_deref_mut(),
+                #[cfg(feature = "profiling")]
+                profile.as_deref_mut(),
+            )
+        } else {
+            match exchange {
+                "KURU1" => load!(KuruHistoricalSource),
+                "EDGEX" => load!(SequencedSource::perps("edgex", exchange)),
+                "ONDO" => load!(SequencedSource::perps("ondo", exchange)),
+                "GATE" => load!(SequencedSource::both("gate", exchange)),
+                "KUCOIN" => load!(SequencedSource::both("kucoin", exchange)),
             "EXTENDED" => load!(ExtendedHistoricalSource),
+            "ATLAS" => load!(AtlasHistoricalSource),
             "LIGHTER" => load!(LighterHistoricalSource),
             "HELLOTRADE" => load!(HelloTradeHistoricalSource),
+            "PENDLELOB" => load!(PendleLobHistoricalSource),
+            "QFEX" => load!(QfexHistoricalSource),
+            "KALSHI" => load!(KalshiHistoricalSource),
             "TRAVIX" => TravixHistoricalSource.load_packets(
                 &self.market_data_root,
                 instrument,
@@ -562,6 +911,16 @@ impl HistoricalMarketDataReader {
                 #[cfg(feature = "profiling")]
                 profile.as_deref_mut(),
             ),
+            "BASED" => BasedHistoricalSource.load_packets(
+                &self.market_data_root,
+                instrument,
+                start_ns,
+                end_ns,
+                require_end_coverage,
+                continuation.as_deref_mut(),
+                #[cfg(feature = "profiling")]
+                profile.as_deref_mut(),
+            ),
             "BINANCE" => BinanceHistoricalSource.load_packets(
                 &self.market_data_root,
                 instrument,
@@ -592,27 +951,7 @@ impl HistoricalMarketDataReader {
                 #[cfg(feature = "profiling")]
                 profile.as_deref_mut(),
             ),
-            "GATE" => GateHistoricalSource.load_packets(
-                &self.market_data_root,
-                instrument,
-                start_ns,
-                end_ns,
-                require_end_coverage,
-                continuation.as_deref_mut(),
-                #[cfg(feature = "profiling")]
-                profile.as_deref_mut(),
-            ),
             "KRAKEN" => KrakenHistoricalSource.load_packets(
-                &self.market_data_root,
-                instrument,
-                start_ns,
-                end_ns,
-                require_end_coverage,
-                continuation.as_deref_mut(),
-                #[cfg(feature = "profiling")]
-                profile.as_deref_mut(),
-            ),
-            "KUCOIN" => KucoinHistoricalSource.load_packets(
                 &self.market_data_root,
                 instrument,
                 start_ns,
@@ -643,16 +982,6 @@ impl HistoricalMarketDataReader {
                 profile.as_deref_mut(),
             ),
             "UPBIT" => UpbitHistoricalSource.load_packets(
-                &self.market_data_root,
-                instrument,
-                start_ns,
-                end_ns,
-                require_end_coverage,
-                continuation.as_deref_mut(),
-                #[cfg(feature = "profiling")]
-                profile.as_deref_mut(),
-            ),
-            "PERPL" => PerplHistoricalSource.load_packets(
                 &self.market_data_root,
                 instrument,
                 start_ns,
@@ -694,6 +1023,8 @@ impl HistoricalMarketDataReader {
                     end_ns,
                     require_end_coverage,
                     continuation.as_deref_mut(),
+                    #[cfg(feature = "profiling")]
+                    profile.as_deref_mut(),
                 )
             }
             monte_venues::univ4::definition::VENUE => {
@@ -704,28 +1035,46 @@ impl HistoricalMarketDataReader {
                     end_ns,
                     require_end_coverage,
                     continuation.as_deref_mut(),
+                    #[cfg(feature = "profiling")]
+                    profile.as_deref_mut(),
+                )
+            }
+            monte_venues::pendle::definition::VENUE => load!(PendleHistoricalSource),
+            monte_venues::slipstream::definition::VENUE => {
+                crate::clmm::replay::load_pool_packets::<crate::slipstream::Slipstream>(
+                    &self.market_data_root,
+                    instrument,
+                    start_ns,
+                    end_ns,
+                    require_end_coverage,
+                    continuation,
+                    #[cfg(feature = "profiling")]
+                    profile.as_deref_mut(),
+                )
+            }
+            other
+                if allow_external_fallback
+                    && (crate::instrument_metadata::is_external_venue(other)
+                        || GenericHistoricalSource::has_archive(
+                            &self.market_data_root,
+                            instrument,
+                        )) =>
+            {
+                GenericHistoricalSource.load_packets(
+                    &self.market_data_root,
+                    instrument,
+                    None,
+                    start_ns,
+                    end_ns,
+                    require_end_coverage,
+                    continuation,
+                    #[cfg(feature = "profiling")]
+                    profile.as_deref_mut(),
                 )
             }
             other => bail!("unsupported historical market data exchange {other}"),
-        }?;
-        // Archives hold decoded venue quantities; convert once per instrument load.
-        // Read only from the catalog, as live consumers do: a segment's
-        // definition is not consulted, so replay and live scale alike.
-        let multiplier = crate::instrument_metadata::InstrumentMetadataCatalog::configured()?
-            .quantity_multiplier(instrument.as_str())?;
-        let packets = packets
-            .into_iter()
-            .map(|packet| crate::quantity_scaling::scale_packet(packet, multiplier))
-            .collect();
-        if !SourceExchange::from_instrument(instrument).is_onchain() {
-            return Ok(packets);
+            }
         }
-        let mut local = ReceiveClock::default();
-        let (clock, defer) = match continuation {
-            Some(carried) => (&mut carried.receive_clock, true),
-            None => (&mut local, false),
-        };
-        Ok(receive_time::restamp(packets, clock, end_ns, defer))
     }
 }
 
@@ -783,6 +1132,35 @@ impl HistoricalReplayRun {
         self
     }
 
+    /// Snapshot the coalesced per-instrument source spans loaded by this run.
+    pub fn provenance(&self) -> BTreeMap<InstrumentId, Vec<ReplaySourceSpan>> {
+        self.reader.provenance()
+    }
+
+    /// If `MARKET_DATA_PROVENANCE_PATH` is set, write the per-instrument source
+    /// manifest JSON to that path so mixed primary/fallback runs are auditable.
+    pub fn write_provenance_if_configured(&self) -> Result<()> {
+        let Some(path) = env_var_any(&["MARKET_DATA_PROVENANCE_PATH"])
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+        else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let provenance: BTreeMap<String, Vec<ReplaySourceSpan>> = self
+            .provenance()
+            .into_iter()
+            .map(|(k, v)| (k.as_str().to_owned(), v))
+            .collect();
+        let body = serde_json::to_string_pretty(&provenance)?;
+        std::fs::write(&path, format!("{body}\n"))?;
+        Ok(())
+    }
+
     #[cfg(feature = "profiling")]
     pub fn set_profiling_enabled(&mut self, enabled: bool) {
         self.profile.get_mut().set_enabled(enabled);
@@ -798,9 +1176,28 @@ impl HistoricalReplayRun {
             self.init_ns,
             self.end_ns,
             self.require_end_coverage,
+            true,
             #[cfg(feature = "profiling")]
             true,
         )
+    }
+
+    /// Stream one feed independently, retaining each packet's position in
+    /// the receive-time merge. For equal keys the configured feed order wins.
+    /// End coverage is checked by the reader on the final window.
+    pub fn load_continuous_feed_windows(
+        &self,
+        chunk_ns: Timestamp,
+    ) -> Result<impl Iterator<Item = Result<Vec<(Timestamp, MarketDataPacket)>>> + use<>> {
+        if self.instruments.len() != 1 || chunk_ns == 0 {
+            bail!("feed windows require one instrument and a positive chunk_ns");
+        }
+        let readers = WindowReaders::spawn(self, chunk_ns)?;
+        let windows = replay_windows(self.init_ns, self.end_ns, chunk_ns);
+        Ok(windows.enumerate().map(move |(index, (start, end))| {
+            let load = readers.next_window()?.pop().expect("one feed");
+            Ok(feed_merge_keys(load.packets, index == 0, start, end))
+        }))
     }
 
     /// Read bounded windows while preserving each feed's parser and book state,
@@ -813,14 +1210,14 @@ impl HistoricalReplayRun {
             // Only the last window checks that every feed's data reaches the
             // end, which would surface a short archive after the whole run.
             // Read that window once up front, the way a single-window replay
-            // checks before it starts, and drop what it loads. Its profile is
-            // dropped too: the run replays that window again, and counting
-            // both would report it twice.
+            // checks before it starts, and drop what it loads. Its profile and
+            // provenance are dropped too so they are not recorded before chunk 0.
             let last_window_start_ns = self.end_ns.saturating_sub(chunk_ns).max(self.init_ns);
             self.load_packet_stream_for_range(
                 last_window_start_ns,
                 self.end_ns,
                 true,
+                false,
                 #[cfg(feature = "profiling")]
                 false,
             )?;
@@ -838,15 +1235,21 @@ impl HistoricalReplayRun {
         init_ns: Timestamp,
         end_ns: Timestamp,
         require_end_coverage: bool,
+        record_provenance: bool,
         #[cfg(feature = "profiling")] record_profile: bool,
     ) -> Result<HistoricalReplayPacketStream> {
         #[cfg(feature = "profiling")]
         let profiling_enabled = record_profile && self.profile.borrow().enabled();
+        let reader_for_range = if record_provenance {
+            self.reader.clone()
+        } else {
+            self.reader.without_provenance()
+        };
 
         let streams = thread::scope(|scope| {
             let mut handles = Vec::with_capacity(self.instruments.len());
             for instrument in &self.instruments {
-                let reader = self.reader.clone();
+                let reader = reader_for_range.clone();
                 let instrument = instrument.clone();
                 handles.push(scope.spawn(move || {
                     load_instrument_replay_stream(
@@ -975,6 +1378,44 @@ pub(crate) fn mark_venue_time(updates: &mut [MarketDataUpdate], venue_timestamp_
     };
     for update in updates {
         update.header.venue_timestamp_ns = Some(venue);
+    }
+}
+
+pub(crate) fn parse_uuid_u128(raw: &str) -> Option<u128> {
+    let mut value = 0u128;
+    let mut digits = 0usize;
+    for b in raw.bytes() {
+        if b == b'-' {
+            continue;
+        }
+        let nibble = hex_nibble(b)?;
+        value = (value << 4) | u128::from(nibble);
+        digits += 1;
+    }
+    (digits == 32).then_some(value)
+}
+
+pub(crate) fn parse_hex_bytes<const N: usize>(raw: &str) -> Option<[u8; N]> {
+    let hex = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")).unwrap_or(raw);
+    let bytes = hex.as_bytes();
+    if bytes.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (slot, chunk) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -1224,6 +1665,40 @@ mod tests {
     }
 
     #[test]
+    fn independent_feed_keys_reproduce_the_filtered_packet_merge() {
+        let feed = |instrument: &str, times: &[Timestamp]| {
+            times
+                .iter()
+                .map(|&time| {
+                    MarketDataPacket::trade_update(
+                        InstrumentId::from(instrument),
+                        TradeUpdate::new(time, Side::Buy, 100.0, 1.0),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let feeds = vec![
+            feed("EX.A", &[30, 20, 40, 80, 25]),
+            feed("EX.B", &[20, 30, 15, 45]),
+            feed("EX.C", &[10, 40, 35]),
+        ];
+        let expected: Vec<_> = HistoricalReplayPacketStream::new(feeds.clone())
+            .filter(|p| (15..50).contains(&p.timestamp()))
+            .collect();
+        let mut keyed = Vec::new();
+        for (i, packets) in feeds.into_iter().enumerate() {
+            for (key, packet) in feed_merge_keys(packets, false, 15, 50) {
+                keyed.push(((key, i), packet));
+            }
+        }
+        keyed.sort_by_key(|(key, _)| *key);
+        assert_eq!(
+            keyed.into_iter().map(|(_, p)| p).collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
     fn packet_stream_orders_heads_without_reordering_a_stream() {
         let packet_stream = HistoricalReplayPacketStream::new(vec![
             vec![
@@ -1264,5 +1739,42 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![10, 10, 30, 5]
         );
+    }
+
+    #[test]
+    fn parse_uuid_u128_handles_hyphenated_compact_and_invalid_inputs() {
+        let expected = 0x550e_8400_e29b_41d4_a716_4466_5544_0000u128;
+        assert_eq!(
+            parse_uuid_u128("550e8400-e29b-41d4-a716-446655440000"),
+            Some(expected)
+        );
+        assert_eq!(
+            parse_uuid_u128("550E8400E29B41D4A716446655440000"),
+            Some(expected)
+        );
+        assert_eq!(parse_uuid_u128("550e8400-e29b-41d4-a716-44665544000"), None);
+        assert_eq!(parse_uuid_u128("550e8400-e29b-41d4-a716-4466554400000"), None);
+        assert_eq!(parse_uuid_u128("550e8400-e29b-41d4-a716-44665544000z"), None);
+    }
+
+    #[test]
+    fn parse_hex_bytes_handles_32_and_40_byte_hashes() {
+        let hex32 = format!("{}{}", "ab", "00".repeat(31));
+        let mut expected32 = [0u8; 32];
+        expected32[0] = 0xab;
+        assert_eq!(parse_hex_bytes::<32>(&hex32), Some(expected32));
+        assert_eq!(parse_hex_bytes::<32>(&format!("0x{hex32}")), Some(expected32));
+        assert_eq!(parse_hex_bytes::<32>(&format!("0X{hex32}")), Some(expected32));
+        assert_eq!(parse_hex_bytes::<32>(&hex32[..62]), None);
+        assert_eq!(parse_hex_bytes::<32>(&format!("{hex32}00")), None);
+        assert_eq!(parse_hex_bytes::<32>(&format!("zz{}", "00".repeat(31))), None);
+
+        let hex40 = format!("de{}ad", "00".repeat(38));
+        let mut expected40 = [0u8; 40];
+        expected40[0] = 0xde;
+        expected40[39] = 0xad;
+        assert_eq!(parse_hex_bytes::<40>(&hex40), Some(expected40));
+        assert_eq!(parse_hex_bytes::<40>(&format!("0x{hex40}")), Some(expected40));
+        assert_eq!(parse_hex_bytes::<40>(&hex32), None);
     }
 }

@@ -43,7 +43,11 @@ impl SignalSamplingProcess {
             let row_start = self.profile.enabled().then(Instant::now);
             row.write_csv_line_to(writer)?;
             // Only release a row after the writer accepted all its bytes.
-            self.rows.pop_front();
+            let mut row = self.rows.pop_front().expect("front row was written");
+            if !finished && self.spare_rows.len() < 32 {
+                row.lookahead_values.fill(0..0);
+                self.spare_rows.push(row);
+            }
             self.first_row_index += 1;
             #[cfg(feature = "profiling")]
             if let Some(row_start) = row_start {
@@ -74,16 +78,11 @@ mod tests;
 
 impl SampleRow {
     fn write_csv_line_to<W: Write + ?Sized>(&self, writer: &mut W) -> io::Result<()> {
-        write!(writer, "{}", self.timestamp_ns)?;
-        for fired in &self.sampler_fired {
-            writer.write_all(b",")?;
-            writer.write_all(if *fired { b"1" } else { b"0" })?;
-        }
-        writer.write_all(self.signal_cells.as_bytes())?;
+        writer.write_all(&self.csv_buffer.as_bytes()[..self.prefix_len])?;
         for value in &self.lookahead_values {
             writer.write_all(b",")?;
-            if let Some(value) = value {
-                writer.write_all(value.as_bytes())?;
+            if !value.is_empty() {
+                writer.write_all(&self.csv_buffer.as_bytes()[value.clone()])?;
             }
         }
         writer.write_all(b"\n")

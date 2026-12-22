@@ -28,8 +28,8 @@ pub(crate) struct LevelChange {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ArchivedTradeSide {
     Aggressor,
-    /// Coinbase `market_trades.side`: the resting order's side, which replay
-    /// and the live stream invert.
+    /// Coinbase `matches.side` (and historical `market_trades.side`): the
+    /// resting order's side, which replay and the live stream invert.
     Maker,
 }
 
@@ -99,6 +99,15 @@ pub(crate) trait TradeExtra {
     /// trades which are not order-book trades overrides this.
     fn is_book_trade(&self) -> bool {
         true
+    }
+
+    /// Optional venue-specific [`monte_feed::PublicTradeUpdate`] for live
+    /// publishing so live consumers receive the exact same payload as replay.
+    fn live_public_trade(
+        &self,
+        _trade: monte_feed::TradeUpdate,
+    ) -> Option<monte_feed::PublicTradeUpdate> {
+        None
     }
 }
 
@@ -189,6 +198,50 @@ impl<T: TradeExtra> LevelPayload<T> {
                 trade_id: Some(trade_id.clone()),
             }],
         }
+    }
+
+    /// Like [`Self::live_updates`], but when `TradeExtra::live_public_trade`
+    /// returns a venue-specific `PublicTradeUpdate`, emits a full
+    /// `LiveMarketDataUpdate::Update` matching replay.
+    pub(crate) fn live_updates_for(
+        &self,
+        trade_side: ArchivedTradeSide,
+        instrument: &monte_core::InstrumentId,
+        received_timestamp_ns: i64,
+        venue_timestamp_ns: Option<i64>,
+    ) -> Vec<LiveMarketDataUpdate> {
+        if let Self::Trade {
+            side,
+            price,
+            size,
+            extra,
+            ..
+        } = self
+        {
+            if !is_print(*price, *size) || !extra.is_book_trade() {
+                return Vec::new();
+            }
+            if let Ok(ts) = monte_core::Timestamp::try_from(received_timestamp_ns) {
+                let trade = monte_feed::TradeUpdate::new(
+                    ts,
+                    trade_side.aggressor_side(*side),
+                    *price,
+                    *size,
+                );
+                if let Some(public_trade) = extra.live_public_trade(trade) {
+                    let mut updates = vec![monte_engine::MarketDataUpdate::public_trade_update(
+                        instrument.clone(),
+                        public_trade,
+                    )];
+                    crate::replay::mark_venue_time(&mut updates, venue_timestamp_ns);
+                    return updates
+                        .into_iter()
+                        .map(|u| LiveMarketDataUpdate::Update(Box::new(u)))
+                        .collect();
+                }
+            }
+        }
+        self.live_updates(trade_side)
     }
 }
 

@@ -1,10 +1,12 @@
 //! End-to-end Gate recorder tests against a fake REST API and scripted WebSocket.
 
 use super::*;
+use crate::recorder_websocket::RECONNECT_LIMIT_ENV;
 use crate::replay::HistoricalMarketDataReader;
 use crate::test_env::{
-    run_until_done, scripted_socket, segment_definition, segment_files, serve_json,
-    with_recorder_env,
+    Hangup, Pace, assert_gave_up, assert_idle_unhealthy, frames, reconnect_books,
+    reconnecting_socket, run_until_done, scripted_socket, segment_definition, segment_files,
+    serve_json, with_recorder_env,
 };
 use monte_core::{InstrumentId, Side};
 use monte_engine::{MarketDataUpdatePayload, PublicTradeUpdate, SnapshotUpdate};
@@ -91,6 +93,9 @@ fn with_gate(
             ("GATE_PERP_WS_URL", None),
             ("GATE_OBU_DEPTH", None),
             ("GATE_CATEGORY", category),
+            // Frames are timestamped before taking the shared recorder env
+            // lock. Cover the same minute of history as the replay assertions.
+            ("INITIAL_LOOKBACK_SECONDS", Some("60")),
         ],
         body,
     );
@@ -114,6 +119,71 @@ fn a_close_frame_ends_the_recorder() {
             );
         },
     );
+}
+
+/// A closed, then a reset connection are recovered without splitting a window, each loss
+/// unseeding the book until a new snapshot; then the recorder gives up on a venue that is down.
+/// Acknowledgements, pongs, pings and empty trade batches do not make a connection healthy.
+#[test]
+fn lost_connections_reconnect_in_process() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let rest_url = runtime.block_on(serve_json(|target, _| rest_response(target)));
+    let markets = [json!({"category": "spot", "symbol": "BTC_USDT"})];
+    // Record spot `BTC_USDT` from `ws_url`, check the root, and tell how it ended.
+    let record = |ws_url: &str, limit: &str, check: &mut dyn FnMut(&std::path::Path)| {
+        let vars = [
+            ("GATE_REST_URL", Some(rest_url.as_str())),
+            ("GATE_WS_URL", Some(ws_url)),
+            ("GATE_SPOT_WS_URL", None),
+            ("GATE_PERP_WS_URL", None),
+            ("GATE_OBU_DEPTH", None),
+            ("GATE_CATEGORY", Some("spot")),
+            (RECONNECT_LIMIT_ENV, Some(limit)),
+        ];
+        let mut ended = None;
+        with_recorder_env("gate_reconnect", &markets, &vars, |root| {
+            ended = Some(run_until_done(&runtime, run_from_env));
+            check(root);
+        });
+        ended.unwrap()
+    };
+    let now_us = chrono::Utc::now().timestamp_micros();
+    // A full snapshot (no `first`) or an update, its bid at 45700 + `last`.
+    let obu = |first: Option<i64>, last: i64| {
+        let mut result = json!({
+            "t": (now_us + last) / 1_000, "t_us": now_us + last, "s": "ob.BTC_USDT.50",
+            "u": last, "b": [[(45_700 + last).to_string(), "1"]], "a": [["47000", "1"]]
+        });
+        match first {
+            Some(first) => result["U"] = json!(first),
+            None => result["full"] = json!(true),
+        }
+        json!({"channel": "spot.obu", "event": "update", "result": result})
+    };
+    let first = frames([obu(None, 100), obu(Some(101), 102)]);
+    let second = frames([obu(Some(103), 104), obu(None, 200), obu(Some(201), 202)]);
+    let scripts = vec![(first, Hangup::Away), (second, Hangup::Drop)];
+    let socket = runtime.block_on(reconnecting_socket(2, Pace::Now, scripts));
+    let result = record(&socket.url, "3", &mut |root| {
+        let rows = reconnect_books(&root.join("market_data/gate/spot/events/BTC_USDT"));
+        let first = ["Snapshot [45800.0]", "L2Update []", "Snapshot []"];
+        let second = ["Snapshot [45900.0]", "L2Update []", "Snapshot []"];
+        assert_eq!(rows, [first, second].concat());
+    });
+    assert_gave_up(result, &socket, 3, "failed to connect");
+
+    let subscribed = json!({"status": "success"});
+    let mut control = frames([
+        json!({"time": 1, "channel": "spot.obu", "event": "subscribe", "result": subscribed}),
+        json!({"time": 1, "channel": "spot.pong", "event": "", "result": null}),
+    ]);
+    control.push(Message::Ping(Vec::new().into()));
+    let trades = json!({"time": 1, "channel": "futures.trades", "event": "update", "result": []});
+    let idle = (2, Hangup::Away, "closed by the venue");
+    let controls = vec![vec![], control, frames([trades])];
+    assert_idle_unhealthy(&runtime, idle, controls, |url| {
+        record(url, "1", &mut |_| {})
+    });
 }
 
 #[test]
@@ -567,4 +637,354 @@ fn sequence_gap_invalidates_book_and_resubscribes() {
             );
         },
     );
+}
+
+async fn scripted_frames(expect_requests: usize, frames: Vec<Message>) -> String {
+    use tokio::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        for _ in 0..expect_requests {
+            let _ = ws.next().await;
+        }
+        for frame in frames {
+            ws.send(frame).await.unwrap();
+        }
+        let _ = ws.send(Message::Close(None)).await;
+    });
+    url
+}
+
+#[test]
+fn records_and_replays_sbe_spot_and_perp() {
+    use crate::gate::sbe::test_encode::{encode_futures_trades, encode_obu, encode_spot_trade};
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    // Simulate a wait longer than the production lookback without sleeping.
+    let now_us = (chrono::Utc::now() - chrono::Duration::seconds(10)).timestamp_micros();
+    let t1_us = now_us + 100;
+    let t1_pub_us = t1_us + 300;
+    let t2_us = now_us + 200;
+    let t2_pub_us = t2_us + 450;
+    let t3_us = now_us + 300;
+    let t3_pub_us = t3_us + 600;
+
+    let spot_frames = vec![
+        Message::Text(
+            json!({
+                "time": now_us / 1_000_000,
+                "channel": "spot.obu",
+                "event": "subscribe",
+                "result": {"status": "success"}
+            })
+            .to_string()
+            .into(),
+        ),
+        Message::Binary(
+            encode_obu(
+                1,
+                1,
+                t1_pub_us,
+                2, // Update
+                t1_us,
+                true,
+                0,
+                100,
+                -3,
+                -8,
+                &[(45_800_000, 150_000_000)],
+                &[(45_801_000, 200_000_000)],
+                "spot.obu",
+                "ob.BTC_USDT.50",
+            )
+            .into(),
+        ),
+        Message::Binary(
+            encode_obu(
+                1,
+                1,
+                t2_pub_us,
+                2,
+                t2_us,
+                false,
+                101,
+                102,
+                -3,
+                -8,
+                &[(45_800_500, 75_000_000)],
+                &[],
+                "spot.obu",
+                "ob.BTC_USDT.50",
+            )
+            .into(),
+        ),
+        Message::Binary(
+            encode_spot_trade(
+                1,
+                1,
+                t3_pub_us,
+                2,
+                -3,
+                -8,
+                777,
+                t3_us,
+                t3_us,
+                1, // BUY
+                45_801_000,
+                25_000_000,
+                None,
+                "spot.trades",
+                "BTC_USDT",
+            )
+            .into(),
+        ),
+    ];
+    let spot_url = runtime.block_on(scripted_frames(2, spot_frames));
+
+    with_gate(
+        &runtime,
+        "gate_sbe_spot_roundtrip",
+        &[json!({"category": "spot", "symbol": "BTC_USDT"})],
+        &spot_url,
+        Some("spot"),
+        |root| {
+            let market_data = root.join("market_data");
+            let before_ns =
+                (chrono::Utc::now().timestamp_nanos_opt().unwrap() - 60_000_000_000) as u64;
+            let _ = run_until_done(&runtime, run_from_env);
+            let after_ns =
+                (chrono::Utc::now().timestamp_nanos_opt().unwrap() + 60_000_000_000) as u64;
+            let files = segment_files(&market_data.join("gate/spot/events/BTC_USDT"));
+            assert_eq!(files.len(), 1, "expected 1 spot SBE segment");
+
+            let event_ts = read_event_timestamps(&files[0]);
+            assert_eq!(
+                event_ts,
+                vec![
+                    Some(t1_pub_us * 1_000),
+                    Some(t2_pub_us * 1_000),
+                    Some(t3_pub_us * 1_000),
+                ]
+            );
+
+            let replay = HistoricalMarketDataReader::new(Some(market_data)).unwrap();
+            let packets = replay
+                .load_packets(&InstrumentId::from("GATE.BTCUSDT"), before_ns, after_ns)
+                .unwrap();
+            let updates: Vec<_> = packets.iter().flat_map(|p| p.updates()).collect();
+            assert!(
+                updates.len() >= 3,
+                "expected snapshot, incremental update, and trade"
+            );
+            assert_eq!(
+                updates[0].header.venue_timestamp_ns,
+                Some((t1_us * 1_000) as u64)
+            );
+            let spot_inc = updates
+                .iter()
+                .find_map(|u| match &u.payload {
+                    MarketDataUpdatePayload::Level(
+                        monte_engine::LevelUpdate::BookUpdate(change),
+                    ) => Some((u.header.venue_timestamp_ns, change.price, change.qty_after)),
+                    MarketDataUpdatePayload::Level(
+                        monte_engine::LevelUpdate::MultiLevelBookUpdate(batch),
+                    ) => Some((
+                        u.header.venue_timestamp_ns,
+                        batch.updates[0].price,
+                        batch.updates[0].qty_after,
+                    )),
+                    _ => None,
+                })
+                .expect("spot SBE incremental update");
+            assert_eq!(spot_inc.0, Some((t2_us * 1_000) as u64));
+            assert!((spot_inc.1 - 45800.5).abs() < 1e-12);
+            assert!((spot_inc.2 - 0.75).abs() < 1e-12);
+
+            let trade = updates
+                .iter()
+                .find_map(|u| match &u.payload {
+                    MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(t)) => {
+                        Some((u.header.venue_timestamp_ns, t))
+                    }
+                    _ => None,
+                })
+                .expect("spot SBE trade update");
+            assert_eq!(trade.0, Some((t3_us * 1_000) as u64));
+            assert_eq!(trade.1.side, Side::Buy);
+            assert_eq!(trade.1.price, 45801.0);
+            assert!((trade.1.size - 0.25).abs() < 1e-12);
+        },
+    );
+
+    let perp_frames = vec![
+        Message::Binary(
+            encode_obu(
+                1,
+                1,
+                t1_pub_us,
+                3, // All (futures initial full snapshot)
+                t1_us,
+                true,
+                0,
+                500,
+                -3,
+                -2,
+                &[(45_800_000, 100_000)],
+                &[(45_800_500, 200_000)],
+                "futures.obu",
+                "ob.BTC_USDT.50",
+            )
+            .into(),
+        ),
+        Message::Binary(
+            encode_obu(
+                1,
+                1,
+                t2_pub_us,
+                2, // Update
+                t2_us,
+                false,
+                501,
+                502,
+                -3,
+                -2,
+                &[(45_800_200, 25_000)], // 250 contracts * 0.0001 = 0.025 BTC
+                &[],
+                "futures.obu",
+                "ob.BTC_USDT.50",
+            )
+            .into(),
+        ),
+        Message::Binary(
+            encode_futures_trades(
+                1,
+                1,
+                t3_pub_us,
+                2, // Update
+                -3,
+                -2,
+                &[(t3_us, 999, -5_000, 45_800_000)],
+                "futures.trades",
+                "BTC_USDT",
+            )
+            .into(),
+        ),
+    ];
+    let perp_url = runtime.block_on(scripted_frames(2, perp_frames));
+
+    with_gate(
+        &runtime,
+        "gate_sbe_perp_roundtrip",
+        &[json!({"category": "perp", "symbol": "BTC_USDT"})],
+        &perp_url,
+        Some("perp"),
+        |root| {
+            let market_data = root.join("market_data");
+            let before_ns =
+                (chrono::Utc::now().timestamp_nanos_opt().unwrap() - 60_000_000_000) as u64;
+            let _ = run_until_done(&runtime, run_from_env);
+            let after_ns =
+                (chrono::Utc::now().timestamp_nanos_opt().unwrap() + 60_000_000_000) as u64;
+            let files = segment_files(&market_data.join("gate/perp/events/BTC_USDT"));
+            assert_eq!(files.len(), 1, "expected 1 perp SBE segment");
+
+            assert_eq!(
+                read_event_timestamps(&files[0]),
+                vec![
+                    Some(t1_pub_us * 1_000),
+                    Some(t2_pub_us * 1_000),
+                    Some(t3_pub_us * 1_000),
+                ]
+            );
+
+            let replay = HistoricalMarketDataReader::new(Some(market_data)).unwrap();
+            let packets = replay
+                .load_packets(&InstrumentId::from("GATE.BTCUSDTP"), before_ns, after_ns)
+                .unwrap();
+            let updates: Vec<_> = packets.iter().flat_map(|p| p.updates()).collect();
+            let (snap_ts, snapshot) = updates
+                .iter()
+                .find_map(|u| match &u.payload {
+                    MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(s)) => {
+                        Some((u.header.venue_timestamp_ns, s))
+                    }
+                    _ => None,
+                })
+                .expect("perp SBE snapshot update");
+            assert_eq!(snap_ts, Some((t1_us * 1_000) as u64));
+            // 1000 contracts * 0.0001 = 0.1 BTC
+            assert!((snapshot.bids[0].quantity() - 0.1).abs() < 1e-12);
+            assert!((snapshot.asks[0].quantity() - 0.2).abs() < 1e-12);
+
+            let perp_inc = updates
+                .iter()
+                .find_map(|u| match &u.payload {
+                    MarketDataUpdatePayload::Level(
+                        monte_engine::LevelUpdate::BookUpdate(change),
+                    ) => Some((u.header.venue_timestamp_ns, change.price, change.qty_after)),
+                    MarketDataUpdatePayload::Level(
+                        monte_engine::LevelUpdate::MultiLevelBookUpdate(batch),
+                    ) => Some((
+                        u.header.venue_timestamp_ns,
+                        batch.updates[0].price,
+                        batch.updates[0].qty_after,
+                    )),
+                    _ => None,
+                })
+                .expect("perp SBE incremental update");
+            assert_eq!(perp_inc.0, Some((t2_us * 1_000) as u64));
+            assert!((perp_inc.1 - 45800.2).abs() < 1e-12);
+            // 250 contracts * 0.0001 = 0.025 BTC
+            assert!((perp_inc.2 - 0.025).abs() < 1e-12);
+
+            let trade = updates
+                .iter()
+                .find_map(|u| match &u.payload {
+                    MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(t)) => {
+                        Some((u.header.venue_timestamp_ns, t))
+                    }
+                    _ => None,
+                })
+                .expect("perp SBE trade update");
+            assert_eq!(trade.0, Some((t3_us * 1_000) as u64));
+            assert_eq!(trade.1.side, Side::Sell);
+            // 50 contracts * 0.0001 = 0.005 BTC
+            assert!((trade.1.size - 0.005).abs() < 1e-12);
+        },
+    );
+}
+
+fn read_event_timestamps(path: &std::path::Path) -> Vec<Option<i64>> {
+    let reader = apache_avro::Reader::new(std::fs::File::open(path).unwrap()).unwrap();
+    reader
+        .map(|row| {
+            let apache_avro::types::Value::Record(fields) = row.unwrap() else {
+                panic!("expected Avro record");
+            };
+            match &fields
+                .iter()
+                .find(|(k, _)| k == "eventTimestampNs")
+                .unwrap()
+                .1
+            {
+                apache_avro::types::Value::Union(0, _) => None,
+                apache_avro::types::Value::Union(1, inner) => match **inner {
+                    apache_avro::types::Value::Long(v) => Some(v),
+                    ref other => panic!("unexpected union value: {other:?}"),
+                },
+                other => panic!("unexpected value: {other:?}"),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn parse_binary_delegates_utf8_json_frames() {
+    let err_json = br#"{"channel":"spot.obu","event":"subscribe","error":{"code":2,"message":"bad pair"}}"#;
+    assert!(matches!(
+        GateVenue::parse_binary("spot", err_json).unwrap(),
+        ParsedMessage::Error(_)
+    ));
 }

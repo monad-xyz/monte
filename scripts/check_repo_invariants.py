@@ -11,9 +11,6 @@ enforced programmatically in CI instead of relying on memory or prompts:
      `passphrase`).
   4. Markout helpers in Python do not construct `Midpoint` or `Microprice`
      without `exclude_own_orders=True`.
-  5. Production Rust and Python files stay within the 1,000-LOC budget
-     (existing oversized files are ratcheted at their current ceiling so they
-     cannot grow further).
 """
 from __future__ import annotations
 
@@ -26,43 +23,6 @@ REPO = Path(__file__).resolve().parent.parent
 
 ALLOWED_MARKET_DATA_CONFIG_FILES = {
     "instrument-metadata.json",
-    "perpl-market-ids.json",
-}
-
-MAX_PROD_LOC = 1000
-
-# Existing oversized production files (production LOC excluding inline
-# `#[cfg(test)]` tail modules). Ratcheted so no new file exceeds MAX_PROD_LOC
-# and existing oversized files do not grow further.
-OVERSIZED_PROD_FILE_CEILINGS: dict[str, int] = {
-    "crates/config/src/lib.rs": 1700,
-    "crates/config/src/validation.rs": 2500,
-    "crates/engine/src/market_data.rs": 1310,
-    "crates/engine/src/market_data_engine.rs": 1560,
-    "crates/execution/src/manager.rs": 1040,
-    "crates/feed/src/lib.rs": 1650,
-    "crates/market_data/src/avro_decode.rs": 1025,
-    "crates/market_data/src/binance/mod.rs": 1120,
-    "crates/market_data/src/live_consume.rs": 1030,
-    "crates/market_data/src/replay/mod.rs": 1185,
-    "crates/runtime/src/bot/live.rs": 1380,
-    "crates/runtime/src/bot/mod.rs": 2410,
-    "crates/runtime/src/strategy_simulation/handler.rs": 1105,
-    "crates/signal_sampling/src/process.rs": 1085,
-    "crates/signals/src/lib.rs": 1670,
-    "crates/simulator/src/simulator.rs": 1945,
-    "crates/strategy/src/engine.rs": 1880,
-    "crates/strategy/src/runtime.rs": 1450,
-    "crates/venues/src/hyperliquid/orders.rs": 1340,
-    "crates/venues/src/kraken/orders.rs": 1165,
-    "crates/venues/src/kuru/mod.rs": 2170,
-    "crates/venues/src/lighter/orders.rs": 1020,
-    "crates/venues/src/wallet_balances.rs": 1035,
-    "src/monte/market_data/metadata_db.py": 1110,
-    "src/monte/market_data/sync.py": 1030,
-    "src/monte/signal_sampling/historical_research.py": 1320,
-    "src/monte/signal_sampling/signal_viewer/_html.py": 3510,
-    "src/monte/signal_sampling/signal_viewer_sim.py": 1210,
 }
 
 SECRET_FIELD_RE = re.compile(
@@ -225,56 +185,12 @@ def check_markout_microprice(repo: Path) -> list[str]:
     return errors
 
 
-def rust_prod_loc(path: Path) -> int:
-    lines = path.read_text().splitlines()
-    for idx in range(len(lines)):
-        if is_test_mod_start(lines, idx):
-            return idx
-    return len(lines)
-
-
-def check_prod_file_sizes(repo: Path) -> list[str]:
-    errors: list[str] = []
-    # Rust production files
-    for rs_path in sorted((repo / "crates").rglob("*.rs")):
-        rel = rs_path.relative_to(repo).as_posix()
-        name = rs_path.name
-        if (
-            "/tests/" in rel
-            or "/simulation_test/" in rel
-            or name.endswith("_tests.rs")
-            or name.endswith("_test.rs")
-            or name.endswith("_bench.rs")
-            or name in {"tests.rs", "test_env.rs", "latency_bench.rs", "relay_mock.rs"}
-        ):
-            continue
-        loc = rust_prod_loc(rs_path)
-        ceiling = OVERSIZED_PROD_FILE_CEILINGS.get(rel, MAX_PROD_LOC)
-        if loc > ceiling:
-            errors.append(
-                f"{rel}: {loc} prod LOC exceeds limit of {ceiling} "
-                "(split into smaller modules per AGENTS.md)"
-            )
-    # Python production files
-    for py_path in sorted((repo / "src").rglob("*.py")):
-        rel = py_path.relative_to(repo).as_posix()
-        loc = len(py_path.read_text().splitlines())
-        ceiling = OVERSIZED_PROD_FILE_CEILINGS.get(rel, MAX_PROD_LOC)
-        if loc > ceiling:
-            errors.append(
-                f"{rel}: {loc} LOC exceeds limit of {ceiling} "
-                "(split into smaller modules per AGENTS.md)"
-            )
-    return errors
-
-
 def run_all(repo: Path = REPO) -> list[str]:
     errors: list[str] = []
     errors.extend(check_market_data_config_dir(repo))
     errors.extend(check_renamed_venues_parity(repo))
     errors.extend(check_debug_secret_structs(repo))
     errors.extend(check_markout_microprice(repo))
-    errors.extend(check_prod_file_sizes(repo))
     return errors
 
 

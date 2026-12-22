@@ -53,7 +53,7 @@ impl Quoter {
             let matching = live.iter().enumerate().position(|(index, order)| {
                 !kept[index]
                     && nearly_equal(order.price, level.price)
-                    && order.quantity <= level.quantity + 1e-9
+                    && order.remaining_quantity <= level.quantity + 1e-9
             });
             match matching {
                 Some(index) => kept[index] = true,

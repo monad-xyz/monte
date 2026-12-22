@@ -20,11 +20,11 @@ mod live;
 mod order_entry_tests;
 mod orders;
 pub(crate) mod signing;
-mod units;
+pub(crate) mod units;
 
 pub use live::{BinanceLiveConfig, connect_binance_live_venue};
 
-use crate::market_rest::{get_json, is_symbol};
+use crate::market_rest::{get_json, validate_symbol};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -161,12 +161,7 @@ impl MarketDefinition {
 
 /// The instrument ID the naming rule gives a market.
 pub fn instrument_id(market: &MarketId) -> Result<String, String> {
-    if !is_symbol(&market.symbol) {
-        return Err(format!(
-            "Binance symbol {:?} is not uppercase ASCII letters and digits",
-            market.symbol
-        ));
-    }
+    validate_symbol("Binance symbol", &market.symbol)?;
     Ok(match market.category {
         Category::Spot => format!("{VENUE}.{}", market.symbol),
         Category::Perp => format!("{VENUE}.{}P", market.symbol),
@@ -187,7 +182,9 @@ pub struct SymbolInfo {
     pub status: Option<String>,
     pub base_asset: String,
     pub quote_asset: String,
-    /// USD-M only: `PERPETUAL`, or a delivery contract's quarter.
+    /// USD-M only: `PERPETUAL` (`TRADIFI_PERPETUAL` for a perpetual on a
+    /// traditional asset such as a US equity), or a delivery contract's
+    /// quarter.
     #[serde(default)]
     pub contract_type: Option<String>,
     /// USD-M only.
@@ -195,32 +192,6 @@ pub struct SymbolInfo {
     pub margin_asset: Option<String>,
     #[serde(default)]
     pub filters: Vec<serde_json::Value>,
-}
-
-impl SymbolInfo {
-    fn filter(&self, filter_type: &str, field: &str) -> Result<String, String> {
-        self.optional_filter(filter_type, field)
-            .ok_or_else(|| format!("Binance {} has no {filter_type} {field}", self.symbol))
-    }
-
-    fn optional_filter(&self, filter_type: &str, field: &str) -> Option<String> {
-        self.filters
-            .iter()
-            .find(|filter| filter["filterType"] == filter_type)
-            .and_then(|filter| filter[field].as_str())
-            .map(str::to_owned)
-    }
-
-    fn min_notional(&self, category: Category) -> Option<String> {
-        match category {
-            Category::Spot => self
-                .optional_filter("NOTIONAL", "minNotional")
-                .or_else(|| self.optional_filter("MIN_NOTIONAL", "minNotional")),
-            Category::Perp => self
-                .optional_filter("MIN_NOTIONAL", "notional")
-                .or_else(|| self.optional_filter("MIN_NOTIONAL", "minNotional")),
-        }
-    }
 }
 
 /// The definitions of `markets`, in order, from the spot and USD-M
@@ -251,8 +222,16 @@ pub fn resolve(
                         market.symbol
                     )
                 })?;
+            crate::asset_symbol::validate(VENUE, &info.base_asset)?;
+            crate::asset_symbol::validate(VENUE, &info.quote_asset)?;
             if market.category == Category::Perp {
-                if info.contract_type.as_deref() != Some("PERPETUAL") {
+                // A perpetual on a traditional asset, such as a US equity, is
+                // listed as `TRADIFI_PERPETUAL`. It margins, settles, and
+                // streams like any other USD-M perpetual.
+                if !matches!(
+                    info.contract_type.as_deref(),
+                    Some("PERPETUAL" | "TRADIFI_PERPETUAL")
+                ) {
                     return Err(format!(
                         "Binance USD-M {} is a {:?} contract, not a perpetual",
                         market.symbol, info.contract_type
@@ -260,12 +239,18 @@ pub fn resolve(
                 }
                 if info.margin_asset.as_deref() != Some(info.quote_asset.as_str()) {
                     return Err(format!(
-                        "Binance USD-M {} margins in {:?}, not its quote {}",
-                        market.symbol, info.margin_asset, info.quote_asset
+                        "Binance USD-M {} margin asset differs from its quote",
+                        market.symbol
                     ));
                 }
             }
             names.insert(&instrument, format!("{market:?}"))?;
+            use crate::binance_compat::{Listing, trading_filters};
+            let listing = match market.category {
+                Category::Spot => Listing::Spot,
+                Category::Perp => Listing::Perp,
+            };
+            let filters = trading_filters("Binance", &info.symbol, &info.filters, listing)?;
             Ok(MarketDefinition {
                 schema_version: DEFINITION_SCHEMA_VERSION,
                 instrument,
@@ -273,10 +258,10 @@ pub fn resolve(
                 symbol: market.symbol.clone(),
                 base: info.base_asset.clone(),
                 quote: info.quote_asset.clone(),
-                tick_size: info.filter("PRICE_FILTER", "tickSize")?,
-                step_size: info.filter("LOT_SIZE", "stepSize")?,
-                min_qty: info.optional_filter("LOT_SIZE", "minQty"),
-                min_notional: info.min_notional(market.category),
+                tick_size: filters.tick_size,
+                step_size: filters.step_size,
+                min_qty: filters.min_qty,
+                min_notional: filters.min_notional,
             })
         })
         .collect()
@@ -526,6 +511,21 @@ mod tests {
     }
 
     #[test]
+    fn a_valid_market_symbol_does_not_exempt_its_assets_from_validation() {
+        let mut listing = perp();
+        let market = market(Category::Perp, "MONUSDT");
+        let row = listing
+            .symbols
+            .iter_mut()
+            .find(|s| s.symbol == market.symbol)
+            .unwrap();
+        row.base_asset = "<MON>".into();
+        let error = resolve(&[market], &spot(), &listing).unwrap_err();
+        assert!(error.contains("BINANCE symbol"));
+        assert!(!error.contains("<MON>"));
+    }
+
+    #[test]
     fn a_definition_records_what_reading_the_market_needs() {
         let markets = [market(Category::Perp, "MONUSDT")];
         let definition = resolve(&markets, &spot(), &perp()).unwrap().remove(0);
@@ -611,6 +611,45 @@ mod tests {
         quarterly.symbols[0].contract_type = Some("CURRENT_QUARTER".to_owned());
         let error = resolve(&[market(Category::Perp, "BTCUSDT")], &spot(), &quarterly).unwrap_err();
         assert!(error.contains("not a perpetual"), "{error}");
+    }
+
+    /// USD-M lists a perpetual on a traditional asset, such as a US equity,
+    /// as `TRADIFI_PERPETUAL`. It resolves like any other perpetual, while a
+    /// delivery contract is still refused.
+    #[test]
+    fn a_tradfi_perpetual_resolves_like_any_other_perpetual() {
+        let mut perp_info: ExchangeInfo = serde_json::from_value(json!({
+            "symbols": [{
+                "symbol": "AAPLUSDT",
+                "status": "TRADING",
+                "contractType": "TRADIFI_PERPETUAL",
+                "baseAsset": "AAPL",
+                "quoteAsset": "USDT",
+                "marginAsset": "USDT",
+                "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                    {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
+                    {"filterType": "MIN_NOTIONAL", "notional": "5"}
+                ]
+            }]
+        }))
+        .unwrap();
+        let definition = resolve(&[market(Category::Perp, "AAPLUSDT")], &spot(), &perp_info)
+            .unwrap()
+            .remove(0);
+        assert_eq!(definition.instrument, "BINANCE.AAPLUSDTP");
+        assert_eq!(definition.category, Category::Perp);
+        assert_eq!(definition.base, "AAPL");
+        assert_eq!(definition.quote, "USDT");
+        assert_eq!(definition.tick_size, "0.01");
+        assert_eq!(definition.min_notional.as_deref(), Some("5"));
+
+        for delivery in ["CURRENT_QUARTER", "NEXT_QUARTER"] {
+            perp_info.symbols[0].contract_type = Some(delivery.to_owned());
+            let error =
+                resolve(&[market(Category::Perp, "AAPLUSDT")], &spot(), &perp_info).unwrap_err();
+            assert!(error.contains("not a perpetual"), "{delivery}: {error}");
+        }
     }
 
     #[test]

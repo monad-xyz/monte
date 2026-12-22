@@ -30,14 +30,15 @@ pub struct RecordedSizeRules {
 /// no recording:
 ///
 /// - KURU2: its size grid, and its minimum order value;
-/// - Perpl: its lot size;
 /// - Kuru: its size grid, and its minimum order size;
 /// - Crystal: its minimum order value;
 /// - HelloTrade: its quantity step (else `10^-quantity_precision`) and
 ///   minimum quantity;
 /// - Hyperliquid: its size decimals;
+/// - ATLAS: its lot size, minimum order size, and minimum order notional;
 /// - Lighter: its size decimals, and, from definition schema 2, its minimum
-///   quantity and minimum order value.
+///   quantity and minimum order value;
+/// - QFEX: its `quantity_step` and `min_quantity`.
 ///
 /// A limit a venue's older segments were recorded without is absent.
 pub fn recorded_size_rules(
@@ -54,6 +55,48 @@ pub fn recorded_size_rules(
     read(market)
         .with_context(|| format!("{instrument}'s market in {stream}/{dir}"))
         .map(Some)
+}
+
+/// Native trading rules carried in a Kraken Futures segment header.
+/// Older recordings predate Maker Protection metadata.
+pub fn recorded_kraken_futures_definition(
+    market_data_root: &Path,
+    instrument: &str,
+    start: u64,
+    end: u64,
+) -> Result<Option<(monte_venues::kraken::MarketDefinition, RecordedSizeRules)>> {
+    use super::recorded_markets::{MARKET_DEFINITION_KEY, market_dir_name};
+    use crate::avro_files::{discover_avro_files, parse_avro_file_name};
+    let root = market_data_root.join("kraken/events");
+    let Some(dir) = market_dir_name(&root, instrument)? else {
+        return Ok(None);
+    };
+    let (start, end) = (i64::try_from(start)?, i64::try_from(end)?);
+    let mut selected = None;
+    for path in discover_avro_files(&root.join(dir), start, end)? {
+        let window = parse_avro_file_name(&path).context("invalid Kraken segment name")?;
+        if window.start_ns > end || window.stop_ns.is_some_and(|stop| stop <= start) {
+            continue;
+        }
+        let raw = crate::avro_decode::read_header_metadata(&path, MARKET_DEFINITION_KEY)?
+            .context("missing Kraken Futures market definition")?;
+        let value: Value = serde_json::from_slice(&raw)?;
+        let sizes = kraken_rules(&value)?;
+        let definition: monte_venues::kraken::MarketDefinition = serde_json::from_value(value)?;
+        anyhow::ensure!(
+            definition.instrument == instrument,
+            "wrong instrument in {}",
+            path.display()
+        );
+        let rules = (definition, sizes);
+        anyhow::ensure!(
+            selected.as_ref().is_none_or(|prior| prior == &rules),
+            "{instrument} market definition changed during replay at {}",
+            path.display()
+        );
+        selected = Some(rules);
+    }
+    Ok(selected)
 }
 
 /// The base asset `instrument`'s recorded definition names, such as `MON`.
@@ -91,16 +134,19 @@ fn recorded(market_data_root: &Path, instrument: &str) -> Result<Option<Recorded
     let (stream, read): (&str, ReadRules) = match venue {
         "AFPERPS" => ("afperps/order_events", afperps_rules),
         "KURU2" => ("kuru2/incremental", kuru2_rules),
-        "PERPL" => ("perpl/order_events", perpl_rules),
         "KURU1" | "KURU" => ("kuru/incremental", kuru_rules),
         "CRYSTAL" => ("crystal/incremental", crystal_rules),
         "HELLOTRADE" => ("hellotrade/events", hellotrade_rules),
         "HYPERLIQUID" => ("hyperliquid/events", hyperliquid_rules),
+        "ATLAS" if monte_core::is_perp_symbol(symbol) => ("atlas/perp/events", atlas_rules),
+        "ATLAS" => ("atlas/spot/events", atlas_rules),
         "LIGHTER" if monte_core::is_perp_symbol(symbol) => ("lighter/perp/events", lighter_rules),
         "LIGHTER" => ("lighter/spot/events", lighter_rules),
         "KRAKEN" => ("kraken/events", kraken_rules),
         "OKX" if monte_core::is_perp_symbol(symbol) => ("okx/swap/events", okx_rules),
         "OKX" => ("okx/spot/events", okx_rules),
+        "BASED" if monte_core::is_perp_symbol(symbol) => ("based/perp/events", based_rules),
+        "BASED" => ("based/spot/events", based_rules),
         "BINANCE" if monte_core::is_perp_symbol(symbol) => ("binance/usdm/events", binance_rules),
         "BINANCE" => ("binance/spot/events", binance_rules),
         "BITGET" if monte_core::is_perp_symbol(symbol) => ("bitget/perp/events", bitget_rules),
@@ -108,11 +154,17 @@ fn recorded(market_data_root: &Path, instrument: &str) -> Result<Option<Recorded
         "BYBIT" if monte_core::is_perp_symbol(symbol) => ("bybit/linear/events", bybit_rules),
         "BYBIT" => ("bybit/spot/events", bybit_rules),
         "COINBASE" => ("coinbase/events", coinbase_rules),
-        "TRAVIX" => ("travix/events", travix_rules),
+        "ONDO" => ("ondo/perp/events", quantity_step_rules),
+        "QFEX" => ("qfex/events", quantity_step_rules),
+        "TRAVIX" => ("travix/events", quantity_step_rules),
+        "EDGEX" => ("edgex/perp/events", step_and_minimum_rules),
         "EXTENDED" if monte_core::is_perp_symbol(symbol) => {
-            ("extended/perp/events", extended_rules)
+            ("extended/perp/events", step_and_minimum_rules)
         }
-        "EXTENDED" => ("extended/spot/events", extended_rules),
+        "EXTENDED" => ("extended/spot/events", step_and_minimum_rules),
+        "POLYMARKET" => ("polymarket/events", polymarket_rules),
+        "KALSHI" if symbol.starts_with("PERP.") => ("kalshi/perp/events", kalshi_rules),
+        "KALSHI" => ("kalshi/event/events", kalshi_rules),
         _ => return Ok(None),
     };
     // Recordings name a market as its venue's archive does: `KURU1` is `KURU`.
@@ -157,18 +209,6 @@ fn afperps_rules(definition: &Value) -> Result<RecordedSizeRules> {
         size_units: units_per_step(step),
         min_notional: None,
         min_quantity: Some(step),
-    })
-}
-
-/// Whole lots of `10^-size_decimals`.
-fn perpl_rules(market: &Value) -> Result<RecordedSizeRules> {
-    let decimals = market["size_decimals"]
-        .as_u64()
-        .context("has no size_decimals")?;
-    Ok(RecordedSizeRules {
-        size_units: Some(10f64.powi(i32::try_from(decimals)?)),
-        min_notional: None,
-        min_quantity: None,
     })
 }
 
@@ -224,8 +264,8 @@ fn hellotrade_rules(definition: &Value) -> Result<RecordedSizeRules> {
 }
 
 /// Whole steps of `quantity_step`, `min_notional`, and `min_quantity`, all
-/// decimal text in Travix's `MarketDefinition`.
-fn travix_rules(definition: &Value) -> Result<RecordedSizeRules> {
+/// decimal text in Ondo, QFEX and Travix's `MarketDefinition`.
+fn quantity_step_rules(definition: &Value) -> Result<RecordedSizeRules> {
     step_and_min_rules(definition, "quantity_step", "min_quantity", "min_notional")
 }
 
@@ -243,9 +283,8 @@ fn hyperliquid_rules(definition: &Value) -> Result<RecordedSizeRules> {
     })
 }
 
-/// Whole steps of `size_step` (`minOrderSizeChange`) and minimum quantity
-/// `min_order_size` (`minOrderSize`) from Extended's recorded market definition.
-fn extended_rules(definition: &Value) -> Result<RecordedSizeRules> {
+/// The quantity step and minimum recorded by EdgeX and Extended.
+fn step_and_minimum_rules(definition: &Value) -> Result<RecordedSizeRules> {
     let size_units = decimal_field(definition, "size_step")?
         .map(|step| {
             (step.is_finite() && step > 0.0)
@@ -257,6 +296,115 @@ fn extended_rules(definition: &Value) -> Result<RecordedSizeRules> {
         .map(|min| {
             (min.is_finite() && min > 0.0)
                 .then_some(min)
+                .with_context(|| format!("min_order_size {min} is not a positive number"))
+        })
+        .transpose()?;
+    Ok(RecordedSizeRules {
+        size_units,
+        min_notional: None,
+        min_quantity,
+    })
+}
+
+/// Whole lots of `lot_size`, `min_order_size`, and `min_order_notional`,
+/// each decimal text. A lot larger than one unit (e.g. PUMP's 100) uses
+/// fractional `size_units = 1.0 / lot`.
+fn atlas_rules(definition: &Value) -> Result<RecordedSizeRules> {
+    let lot = decimal_field(definition, "lot_size")?.context("has no lot_size")?;
+    anyhow::ensure!(
+        lot.is_finite() && lot > 0.0,
+        "lot_size {lot} is not a positive finite number"
+    );
+    let min_notional = decimal_field(definition, "min_order_notional")?
+        .map(|min| {
+            (min.is_finite() && min >= 0.0)
+                .then_some(min)
+                .with_context(|| format!("min_order_notional {min} is invalid"))
+        })
+        .transpose()?;
+    let min_quantity = decimal_field(definition, "min_order_size")?
+        .map(|min| {
+            (min.is_finite() && min >= 0.0)
+                .then_some(min)
+                .with_context(|| format!("min_order_size {min} is invalid"))
+        })
+        .transpose()?;
+    Ok(RecordedSizeRules {
+        size_units: Some(units_per_step(lot).unwrap_or(1.0 / lot)),
+        min_notional,
+        min_quantity,
+    })
+}
+
+/// Based (Atlas): whole steps of `step_size`, `min_qty`, and `min_notional`.
+/// Supports Atlas markets whose `step_size > 1` (e.g. `100`) via fractional
+/// `size_units = 1.0 / step`.
+fn based_rules(definition: &Value) -> Result<RecordedSizeRules> {
+    let step = decimal_field(definition, "step_size")?.context("has no step_size")?;
+    anyhow::ensure!(
+        step.is_finite() && step > 0.0,
+        "step_size {step} is not a positive finite number"
+    );
+    let min_notional = decimal_field(definition, "min_notional")?
+        .map(|min| {
+            (min.is_finite() && min >= 0.0)
+                .then_some(min)
+                .with_context(|| format!("min_notional {min} is invalid"))
+        })
+        .transpose()?;
+    let min_quantity = decimal_field(definition, "min_qty")?
+        .map(|min| {
+            (min.is_finite() && min >= 0.0)
+                .then_some(min)
+                .with_context(|| format!("min_qty {min} is invalid"))
+        })
+        .transpose()?;
+    Ok(RecordedSizeRules {
+        size_units: Some(units_per_step(step).unwrap_or(1.0 / step)),
+        min_notional,
+        min_quantity,
+    })
+}
+
+/// Polymarket outcome shares size in 0.01-share lots (2 decimal places across
+/// every tick size in `ROUNDING_CONFIG`) and enforce `min_order_size` from the
+/// recorded market definition.
+fn polymarket_rules(definition: &Value) -> Result<RecordedSizeRules> {
+    let min_quantity = decimal_field(definition, "min_order_size")?
+        .map(|min| {
+            (min.is_finite() && min > 0.0)
+                .then_some(min)
+                .with_context(|| format!("min_order_size {min} is not a positive number"))
+        })
+        .transpose()?;
+    Ok(RecordedSizeRules {
+        size_units: Some(100.0),
+        min_notional: None,
+        min_quantity,
+    })
+}
+
+/// Kalshi event and perp contracts size in `(0.01 or 1.0) * contract_size`
+/// base units, with `min_order_size * contract_size` from the recorded market
+/// definition.
+fn kalshi_rules(definition: &Value) -> Result<RecordedSizeRules> {
+    let contract_size = decimal_field(definition, "contract_size")?.unwrap_or(1.0);
+    anyhow::ensure!(
+        contract_size.is_finite() && contract_size > 0.0,
+        "Kalshi contract_size {contract_size} is not positive"
+    );
+    let fractional = definition["fractional_trading_enabled"]
+        .as_bool()
+        .unwrap_or(false);
+    let wire_step = if fractional { 0.01 } else { 1.0 };
+    let step = wire_step * contract_size;
+    let size_units = (step.is_finite() && step > 0.0)
+        .then(|| units_per_step(step).unwrap_or(1.0 / step));
+    let min_quantity = decimal_field(definition, "min_order_size")?
+        .map(|min| {
+            let scaled = min * contract_size;
+            (scaled.is_finite() && scaled > 0.0)
+                .then_some(scaled)
                 .with_context(|| format!("min_order_size {min} is not a positive number"))
         })
         .transpose()?;
@@ -410,6 +558,26 @@ mod tests {
     }
 
     #[test]
+    fn kraken_futures_rules_follow_the_replay_interval() {
+        let root = scratch("kraken_futures_intervals");
+        let dir = root.join("kraken/events/PF_XBTUSD/1970/01/01");
+        let name = "KRAKEN.BTCUSDP";
+        let mut definition = json!({
+            "schema_version":1, "instrument":name, "pair":"PF_XBTUSD", "kind":"perp",
+            "base":"BTC", "quote":"USD", "price_precision":1, "qty_precision":4,
+            "tick_size":"0.1"
+        });
+        write_segment(&dir.join("1_100.avro"), &definition);
+        definition["maker_protection_millis"] = json!(20);
+        write_segment(&dir.join("100_200.avro"), &definition);
+        let lookup = |start, end| recorded_kraken_futures_definition(&root, name, start, end);
+        assert_eq!(lookup(2, 99).unwrap().unwrap().0.maker_protection_millis, None);
+        assert_eq!(lookup(100, 180).unwrap().unwrap().0.maker_protection_millis, Some(20));
+        assert!(lookup(2, 180).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_kuru2_definition_gives_its_size_grid_and_minimum() {
         let definition = json!({
             "size_precision": "100000000",
@@ -438,7 +606,7 @@ mod tests {
     }
 
     /// The checked-in recordings: a KURU2 segment's header with its minimum
-    /// notional, and a Perpl sidecar.
+    /// notional.
     #[test]
     fn checked_in_recordings_give_their_markets_rules() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/market_data");
@@ -451,11 +619,11 @@ mod tests {
             })
         );
         assert_eq!(
-            recorded_size_rules(&root, "PERPL.MONAUSDP").unwrap(),
+            recorded_size_rules(&root, "QFEX.AAPLUSDP").unwrap(),
             Some(RecordedSizeRules {
-                size_units: Some(1.0),
+                size_units: Some(1_000.0),
                 min_notional: None,
-                min_quantity: None,
+                min_quantity: Some(0.01),
             })
         );
     }
@@ -468,17 +636,15 @@ mod tests {
             base_asset(&RecordedMarket::Definition(definition)).as_deref(),
             Some("MON")
         );
-        // The checked-in KURU2 and PERPL.MONAUSDP headers name their base asset;
-        // PERPL.BTCAUSDP is a legacy sidecar with no header definition.
+        // The checked-in KURU2 and QFEX.AAPLUSDP headers name their base asset.
         assert_eq!(
             recorded_base_asset(&root, "KURU2.MONUSDC").unwrap().as_deref(),
             Some("MON")
         );
         assert_eq!(
-            recorded_base_asset(&root, "PERPL.MONAUSDP").unwrap().as_deref(),
-            Some("MON")
+            recorded_base_asset(&root, "QFEX.AAPLUSDP").unwrap().as_deref(),
+            Some("AAPL")
         );
-        assert_eq!(recorded_base_asset(&root, "PERPL.BTCAUSDP").unwrap(), None);
         assert_eq!(recorded_base_asset(&root, "KURU2.NONEUSDC").unwrap(), None);
     }
 
@@ -588,6 +754,48 @@ mod tests {
             Some(RecordedSizeRules::default())
         );
         let _ = fs::remove_dir_all(&root);
+        // A HIP-4 outcome definition sizes in whole shares (`sz_decimals: 0`).
+        let root = scratch("hyperliquid_outcome_size_rules");
+        write_segment(
+            &root.join("hyperliquid/events/#713380/2026/12/14/1_2.avro"),
+            &json!({
+                "schema_version": 1,
+                "instrument": "HYPERLIQUID.OUTCOME.71338_YES",
+                "coin": "#713380",
+                "kind": "outcome",
+                "dex": null,
+                "base": "YES",
+                "quote": "USDC",
+                "sz_decimals": 0,
+                "max_price_decimals": 5,
+                "outcome_id": 71338,
+                "outcome_side": 0,
+            }),
+        );
+        assert_eq!(
+            recorded_size_rules(&root, "HYPERLIQUID.OUTCOME.71338_YES").unwrap(),
+            Some(RecordedSizeRules {
+                size_units: Some(1.0),
+                min_notional: None,
+                min_quantity: None,
+            })
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_atlas_definition_gives_its_lot_and_minimums() {
+        assert_eq!(
+            atlas_rules(&json!({"lot_size": "0.00001", "min_order_size": "0.00001",
+                                "min_order_notional": "10"}))
+            .unwrap(),
+            RecordedSizeRules {
+                size_units: Some(100_000.0),
+                min_notional: Some(10.0),
+                min_quantity: Some(0.00001),
+            }
+        );
+        assert!(atlas_rules(&json!({})).is_err());
     }
 
     #[test]
@@ -637,39 +845,6 @@ mod tests {
             eprintln!("{instrument}: {rules:?}");
             assert!(rules.is_some(), "{instrument} has no recording");
         }
-    }
-
-    #[test]
-    fn a_perpl_sidecar_gives_its_lot_size() {
-        let root = scratch("perpl_size_rules");
-        let stream = root.join("perpl/order_events");
-        write_legacy_market(
-            &stream.join("10"),
-            "perpl",
-            "PERPL.MONAUSDP",
-            json!({"id": 10, "price_decimals": 6, "size_decimals": 0, "symbol": "MONAUSDP"}),
-            json!({}),
-        );
-        write_legacy_market(
-            &stream.join("1"),
-            "perpl",
-            "PERPL.BTCAUSDP",
-            json!({"id": 1, "price_decimals": 1, "size_decimals": 5, "symbol": "BTCAUSDP"}),
-            json!({}),
-        );
-        let rules = |instrument| recorded_size_rules(&root, instrument).unwrap();
-        assert_eq!(
-            rules("PERPL.MONAUSDP"),
-            Some(RecordedSizeRules {
-                size_units: Some(1.0),
-                min_notional: None,
-                min_quantity: None,
-            })
-        );
-        assert_eq!(rules("PERPL.BTCAUSDP").unwrap().size_units, Some(1e5));
-        // No recording, or a venue whose recordings carry no rules.
-        assert_eq!(rules("PERPL.SOLAUSDP"), None);
-        assert_eq!(rules("KRAKEN.BTCUSD"), None);
     }
 
     #[test]
@@ -807,9 +982,9 @@ mod tests {
     }
 
     #[test]
-    fn extended_rules_read_size_step_and_min_order_size() {
+    fn step_and_minimum_rules_read_size_step_and_min_order_size() {
         assert_eq!(
-            extended_rules(&json!({
+            step_and_minimum_rules(&json!({
                 "size_step": "0.00001",
                 "min_order_size": "0.0001"
             }))
@@ -821,7 +996,7 @@ mod tests {
             }
         );
         assert_eq!(
-            extended_rules(&json!({
+            step_and_minimum_rules(&json!({
                 "size_step": "10",
                 "min_order_size": "10"
             }))
@@ -830,6 +1005,58 @@ mod tests {
                 size_units: Some(0.1),
                 min_notional: None,
                 min_quantity: Some(10.0),
+            }
+        );
+    }
+
+    #[test]
+    fn polymarket_rules_read_fixed_size_step_and_min_order_size() {
+        assert_eq!(
+            polymarket_rules(&json!({ "min_order_size": "5" })).unwrap(),
+            RecordedSizeRules {
+                size_units: Some(100.0),
+                min_notional: None,
+                min_quantity: Some(5.0),
+            }
+        );
+        assert_eq!(
+            polymarket_rules(&json!({})).unwrap(),
+            RecordedSizeRules {
+                size_units: Some(100.0),
+                min_notional: None,
+                min_quantity: None,
+            }
+        );
+        assert!(polymarket_rules(&json!({ "min_order_size": "0" })).is_err());
+        assert!(polymarket_rules(&json!({ "min_order_size": "-1" })).is_err());
+    }
+
+    #[test]
+    fn based_rules_handle_fractional_and_large_lot_steps() {
+        assert_eq!(
+            based_rules(&json!({
+                "step_size": "0.00001",
+                "min_qty": "0.00001",
+                "min_notional": "10"
+            }))
+            .unwrap(),
+            RecordedSizeRules {
+                size_units: Some(100_000.0),
+                min_notional: Some(10.0),
+                min_quantity: Some(0.00001),
+            }
+        );
+        assert_eq!(
+            based_rules(&json!({
+                "step_size": "100",
+                "min_qty": "100",
+                "min_notional": "10"
+            }))
+            .unwrap(),
+            RecordedSizeRules {
+                size_units: Some(0.01),
+                min_notional: Some(10.0),
+                min_quantity: Some(100.0),
             }
         );
     }

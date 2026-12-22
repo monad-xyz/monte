@@ -20,12 +20,13 @@ Recording, backfill, and replay for `CRYSTAL.<symbol>` markets. Read
   into every segment's header.
 - **MON/USDC** (`0x39fAE95717cfD4bdA22317F1c124660A166b6BEc`) has 18 base
   decimals, 6 quote decimals, and scale factor `1000000000000000000000`.
-- **`CRYSTAL_DISTANCE`** limits the ticks searched on each side;
-  **`CRYSTAL_MAX_LEVELS`** limits book depth. Buckets use `interval=1` to
-  preserve individual prices.
+- **`CRYSTAL_DISTANCE`** limits the **ticks** (discrete integer steps on the
+  market's price grid) searched on each side; **`CRYSTAL_MAX_LEVELS`** limits
+  book depth. Buckets use `interval=1` to preserve individual prices.
 - **Keep distance below the current bid tick index.** The current contract
-  subtracts distance from the bid tick without an overflow check. The decoder
-  rejects a nonzero best bid with no bid levels.
+  computes `bid_tick - CRYSTAL_DISTANCE` on unsigned integers without an
+  underflow check, so a distance larger than the current bid tick wraps around.
+  The decoder rejects a nonzero best bid with no bid levels.
 
 ## Recording
 
@@ -87,11 +88,15 @@ and `crystal/snapshot/<market_address>/YYYY/MM/DD/`; see the
   archived `OrdersUpdated` and `Fill` events after that snapshot's block in
   chain order (`block_number`, then `log_index`). Each log is read from only
   the first file that contains it.
-- **Units:** stored bid sizes are quote units; replay converts them to base
-  units.
-- **Fills:** each `Fill` is one maker fill and replays as a trade against that
-  order. The aggregate `Trade` log is dropped, so volume is not counted twice.
-- **CLOB only:** AMM depth is absent.
+- **Units:** stored bid sizes are in quote units rather than base units; replay
+  divides by price to convert them to base units (for example, on `MON/USDC`, a
+  bid storing `100 USDC` at `$0.50` becomes `200 MON`).
+- **Fills:** each `Fill` is one **maker fill** (a resting limit order on the
+  book being filled) and replays as a trade against that order. The aggregate
+  `Trade` log is dropped, so volume is not counted twice.
+- **CLOB only:** Crystal is a hybrid DEX combining a **CLOB** (Central Limit
+  Order Book) with an **AMM** (Automated Market Maker liquidity pool); Monte
+  only replays the order book, so AMM depth is absent.
 
 ## Implementation and validation
 

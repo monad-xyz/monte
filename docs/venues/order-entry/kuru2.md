@@ -81,7 +81,7 @@ Shutdown:
 | **Rate limits (Relay)** | Account limit | Login with `account_id` as `uid` grants 250 req/s (vs. 1 req/s per wallet) |
 | **Out of gas (`direct`)** | Reject | Reverts and pays full gas limit; orders report `transaction reverted: out of gas in a nested call` (see [Gas](#gas)) |
 | **`StaleAuthorizationEpoch`** | Fatal | Root grant/revocation occurred; restart to read new epoch |
-| **In-run reconciliation divergence (`kuru2-reconcile`)** | Fatal | Mismatch in 62 slots (`getOrderId`) or AccountCore base balance persisting across 5 confirmation reads (20 s), 3 consecutive `RECONCILE_RPC_URL` failures, or thread exit triggers graceful shutdown (opt out via `--disable-kuru2-reconcile`) |
+| **In-run reconciliation divergence (`kuru2-reconcile`)** | Fatal | Mismatch in 62 slots (`getOrderId`) or AccountCore base balance persisting across 5 confirmation reads (20 s), 3 consecutive `RECONCILE_RPC_URL` failures, or thread exit triggers graceful shutdown (opt out via `--disable-kuru2-reconcile`). Each read keeps its Multicall3 block height: a persistent-mismatch fatal reason says how many distinct heights the confirmation reads covered and how many reads this run repeated or went below the highest height |
 
 ## Configuration
 

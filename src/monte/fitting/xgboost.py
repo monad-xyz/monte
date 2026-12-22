@@ -225,6 +225,7 @@ def xgboost_to_signal(
     prune_unused_features: bool = True,
     output_margin: bool = False,
     iteration_range: tuple[int, int] | None = None,
+    clock: Signal | None = None,
 ) -> TreeEnsemble:
     """Convert a fitted XGBoost model into a runtime `TreeEnsemble` Signal.
 
@@ -324,7 +325,7 @@ def xgboost_to_signal(
                 f"tree {tree_idx} uses categorical splits, which are not supported"
             )
         tree_param = raw_tree.get("tree_param") or {}
-        if int(tree_param.get("size_leaf_vector", 0)) > 0 or raw_tree.get("leaf_vector"):
+        if int(tree_param.get("size_leaf_vector", 0)) > 1 or raw_tree.get("leaf_vector"):
             raise ValueError(
                 f"tree {tree_idx} uses vector leaves, which are not supported"
             )
@@ -397,4 +398,5 @@ def xgboost_to_signal(
         base_margin=base_margin,
         link=link,
         allow_missing=allow_missing,
+        clock=clock,
     )

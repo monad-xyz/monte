@@ -4,7 +4,9 @@ use crate::level_events::{ArchivedTradeSide, Level, LevelChange, LevelPayload, T
 use crate::live_publish::{
     BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
 };
+use crate::okx_book_merger::{IncrementalBookSeq, MergeOutcome, OkxBookMerger, SeqCheck};
 use crate::recorded_instruments::{RECORDED_INSTRUMENTS_ENV, load_recorded};
+use crate::recorder_output;
 use crate::recorder_common::{
     AvroCodecChoice, ShutdownSignal, WsLevel, env_var_any, initial_lookback_env,
     market_data_root_env, now_timestamp_ns, optional_long_value, parse_decimal_f64,
@@ -12,7 +14,8 @@ use crate::recorder_common::{
     timestamp_ms_to_ns,
 };
 use crate::recorder_websocket::{
-    DEFAULT_SILENCE_LIMIT, connect_websocket, drain_ready_frames, skip_interval,
+    DEFAULT_SILENCE_LIMIT, ReadyFrames, ReceiveClock, RecorderWebSocket, connect_websocket,
+    skip_interval,
 };
 use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
 use monte_core::Side;
@@ -20,18 +23,48 @@ use monte_venues::okx;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use apache_avro::{Codec, Schema, types::Value};
 use dotenvy::dotenv;
-use futures_util::{Sink, SinkExt, StreamExt, future::try_join_all};
+use futures_util::{Sink, SinkExt, Stream, StreamExt, future::try_join_all};
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json, value::RawValue};
 use std::{collections::HashMap, path::PathBuf};
-use tokio::time::{Duration, Instant, interval, sleep_until};
+use tokio::time::{Duration, Instant, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 /// The venue as error messages name it.
 const VENUE: &str = "OKX";
 const OKX_DATA_DIR_NAME: &str = "okx";
-const DEFAULT_WS_URL: &str = "wss://ws.okx.com:8443/ws/v5/public";
+const DEFAULT_WS_URL: &str = "wss://ws.okx.com/ws/v5/public";
 const DEFAULT_BOOK_CHANNEL: &str = "books";
+const BBO_CHANNEL: &str = "bbo-tbt";
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum consecutive fast-lane reads before giving the deep lane a turn
+/// when both sockets are continuously ready.
+const MAX_FAST_STREAK: u8 = 4;
+/// Exit after this many consecutive book sequence gaps on a single market
+/// without an intervening contiguous update, so systemd forces a clean reconnect.
+const MAX_CONSECUTIVE_GAPS: u32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WsLane {
+    Fast,
+    Deep,
+}
+
+impl WsLane {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Deep => "deep",
+        }
+    }
+}
+
+struct WsConn {
+    ws: RecorderWebSocket,
+    receive_clock: ReceiveClock,
+    last_message: Instant,
+    lane: WsLane,
+}
 
 pub async fn run_from_env() -> Result<()> {
     dotenv().ok();
@@ -58,15 +91,52 @@ struct CategoryApp {
     category: OkxCategory,
     ws_url: String,
     book_channel: String,
+    credentials: Option<okx::OkxCredentials>,
     run_seconds: Option<Duration>,
     schema: &'static Schema,
     markets: HashMap<String, MarketRuntime>,
     min_event_timestamp_ns: i64,
     publisher: BestEffortNatsPublisher,
     publisher_session_id: String,
+    /// Monotonic floor across dual `ReceiveClock`s so interleaving fast and
+    /// deep socket reads cannot regress `received_timestamp_ns`.
+    last_received_ns: i64,
+    /// `instId`s whose `books` channel saw a `prevSeqId` gap and must be
+    /// unsubscribed + resubscribed for a fresh snapshot.
+    resubscribe_books: Vec<String>,
 }
 
 impl CategoryApp {
+    /// True when recording the default 400-level `books` channel alongside
+    /// 10 ms `bbo-tbt`: `bbo-tbt` + `trades` run on a dedicated fast socket so
+    /// 400-level `books` snapshots and gap-resubscribe bursts cannot cause TCP
+    /// head-of-line blocking on touch/trade updates.
+    fn has_deep_lane(&self) -> bool {
+        self.book_channel == DEFAULT_BOOK_CHANNEL
+    }
+
+    fn fast_subscription_args(&self, inst_id: &str) -> Vec<JsonValue> {
+        if self.has_deep_lane() {
+            vec![
+                json!({"channel": BBO_CHANNEL, "instId": inst_id}),
+                json!({"channel": "trades", "instId": inst_id}),
+            ]
+        } else {
+            vec![
+                json!({"channel": self.book_channel, "instId": inst_id}),
+                json!({"channel": "trades", "instId": inst_id}),
+            ]
+        }
+    }
+
+    fn deep_subscription_args(&self, inst_id: &str) -> Vec<JsonValue> {
+        if self.has_deep_lane() {
+            vec![json!({"channel": self.book_channel, "instId": inst_id})]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn from_config(config: Config, schema: &'static Schema) -> Result<Vec<Self>> {
         let lookback_ns = config.initial_lookback.as_nanos().min(i64::MAX as u128) as i64;
         let recording_start_ns = now_timestamp_ns()?;
@@ -101,6 +171,8 @@ impl CategoryApp {
                                 recording_start_ns,
                                 config.segment_duration,
                             )?,
+                            book_state: BookState::for_channel(&config.book_channel),
+                            consecutive_gaps: 0,
                         },
                     ))
                 })
@@ -112,12 +184,15 @@ impl CategoryApp {
                 category,
                 ws_url: config.ws_url.clone(),
                 book_channel: config.book_channel.clone(),
+                credentials: config.credentials.clone(),
                 run_seconds: config.run_seconds,
                 schema,
                 markets,
                 min_event_timestamp_ns,
                 publisher: publisher.clone(),
                 publisher_session_id: publisher_session_id.clone(),
+                last_received_ns: 0,
+                resubscribe_books: Vec::new(),
             });
         }
         if apps.is_empty() {
@@ -133,22 +208,18 @@ impl CategoryApp {
         result.and(flush_result).and(close_result)
     }
 
-    async fn run_loop(&mut self) -> Result<()> {
-        let mut shutdown = ShutdownSignal::new()?;
+    async fn connect_lane(&self, lane: WsLane, args: &[JsonValue]) -> Result<WsConn> {
         let (mut ws, receive_clock) = connect_websocket(&self.ws_url)
             .await
             .with_context(|| format!("failed to connect {}", self.ws_url))?;
+        let lane_label = format!("OKX {} ({})", self.category.as_str(), lane.label());
 
-        let args = self
-            .markets
-            .values()
-            .flat_map(|market| {
-                [
-                    json!({"channel": self.book_channel, "instId": market.config.inst_id}),
-                    json!({"channel": "trades", "instId": market.config.inst_id}),
-                ]
-            })
-            .collect::<Vec<_>>();
+        if lane == WsLane::Fast
+            && let Some(ref credentials) = self.credentials
+        {
+            authenticate_websocket(&mut ws, credentials, &lane_label).await?;
+        }
+
         ws.send(Message::Text(
             json!({
                 "op": "subscribe",
@@ -158,32 +229,54 @@ impl CategoryApp {
             .into(),
         ))
         .await
-        .with_context(|| format!("failed to subscribe OKX {}", self.category.as_str()))?;
+        .with_context(|| format!("failed to subscribe {lane_label}"))?;
+
+        Ok(WsConn {
+            ws,
+            receive_clock,
+            last_message: Instant::now(),
+            lane,
+        })
+    }
+
+    async fn run_loop(&mut self) -> Result<()> {
+        let mut shutdown = ShutdownSignal::new()?;
+        let fast_args = self
+            .markets
+            .values()
+            .flat_map(|market| self.fast_subscription_args(&market.config.inst_id))
+            .collect::<Vec<_>>();
+        let (mut fast_conn, mut deep_conn) = if self.has_deep_lane() {
+            let deep_args = self
+                .markets
+                .values()
+                .flat_map(|market| self.deep_subscription_args(&market.config.inst_id))
+                .collect::<Vec<_>>();
+            let (fast, deep) = tokio::try_join!(
+                self.connect_lane(WsLane::Fast, &fast_args),
+                self.connect_lane(WsLane::Deep, &deep_args),
+            )?;
+            (fast, Some(deep))
+        } else {
+            let fast = self.connect_lane(WsLane::Fast, &fast_args).await?;
+            (fast, None)
+        };
+        let connected_at = Instant::now();
+        fast_conn.last_message = connected_at;
+        if let Some(conn) = deep_conn.as_mut() {
+            conn.last_message = connected_at;
+        }
 
         let stop_at = self.run_seconds.map(|duration| Instant::now() + duration);
         let mut heartbeat = skip_interval(Duration::from_secs(20));
-        let mut rotate_tick = interval(Duration::from_secs(1));
-        rotate_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut last_message = Instant::now();
+        let mut rotate_tick = skip_interval(Duration::from_secs(1));
         // Editing the recorded instruments file adds its new instruments.
         let mut config_refresh =
             spawn_config_watcher(&[RECORDED_INSTRUMENTS_ENV], Config::from_env)?;
-        let venue_label = format!("OKX {}", self.category.as_str());
+        let mut fast_streak: u8 = 0;
         loop {
             tokio::select! {
-                _ = rotate_tick.tick() => {
-                    if last_message.elapsed() > DEFAULT_SILENCE_LIMIT {
-                        bail!("{venue_label} websocket silent for {}s", DEFAULT_SILENCE_LIMIT.as_secs());
-                    }
-                    self.close_expired_writers(now_timestamp_ns()?)?;
-                }
-                refresh = recv_refresh(&mut config_refresh) => {
-                    if let Some(new_config) = refresh {
-                        self.refresh_config(&mut ws, new_config).await?;
-                    } else {
-                        config_refresh = None;
-                    }
-                }
+                biased;
                 _ = shutdown.recv() => break,
                 _ = async {
                     if let Some(stop_at) = stop_at {
@@ -193,30 +286,190 @@ impl CategoryApp {
                     }
                 } => break,
                 _ = heartbeat.tick() => {
-                    ws.send(Message::Text("ping".to_string().into()))
-                        .await
-                        .context("failed to send OKX ping")?;
+                    self.send_ping(&mut fast_conn).await?;
+                    if let Some(conn) = deep_conn.as_mut() {
+                        self.send_ping(conn).await?;
+                    }
                 }
-                message = ws.next() => {
-                    last_message = Instant::now();
-                    drain_ready_frames(
-                        &mut ws,
-                        &receive_clock,
-                        message,
-                        &venue_label,
-                        |text, received_timestamp_ns| self.handle_text(text, received_timestamp_ns),
-                    )
-                    .await?;
+                _ = rotate_tick.tick() => {
+                    self.check_silence(&fast_conn)?;
+                    if let Some(conn) = deep_conn.as_ref() {
+                        self.check_silence(conn)?;
+                    }
+                    self.close_expired_writers(now_timestamp_ns()?)?;
+                }
+                refresh = recv_refresh(&mut config_refresh) => {
+                    if let Some(new_config) = refresh {
+                        self.refresh_config(
+                            &mut fast_conn.ws,
+                            deep_conn.as_mut().map(|conn| &mut conn.ws),
+                            new_config,
+                        )
+                        .await?;
+                    } else {
+                        config_refresh = None;
+                    }
+                }
+                (is_fast, message) = next_socket_frame(
+                    &mut fast_conn,
+                    deep_conn.as_mut(),
+                    fast_streak < MAX_FAST_STREAK,
+                ) => {
+                    if is_fast {
+                        fast_streak = if fast_streak < MAX_FAST_STREAK {
+                            fast_streak + 1
+                        } else {
+                            0
+                        };
+                        self.drain_socket(&mut fast_conn, message).await?;
+                    } else {
+                        fast_streak = 0;
+                        let conn = deep_conn.as_mut().expect("deep connection active");
+                        self.drain_socket(conn, message).await?;
+                    }
                 }
             }
-            // Publish what the frames, timers and snapshots just handled gathered.
+            // Publish what the frames, timers and snapshots just handled gathered
+            // before sending any outbound gap-recovery resubscribes.
             self.flush_live()?;
+            let book_conn = deep_conn.as_mut().unwrap_or(&mut fast_conn);
+            self.resubscribe_lost_books(&mut book_conn.ws, book_conn.lane)
+                .await?;
         }
 
         Ok(())
     }
 
-    async fn refresh_config<S>(&mut self, ws: &mut S, new_config: Config) -> Result<()>
+    /// Take every frame ready on `conn` before publishing, so the frames of
+    /// one socket read go out as one envelope per market.
+    async fn drain_socket(
+        &mut self,
+        conn: &mut WsConn,
+        first_message: Option<Result<Message, WsError>>,
+    ) -> Result<()> {
+        let mut ready = ReadyFrames::new();
+        let mut frame = (first_message, conn.receive_clock.last_read_ns());
+        loop {
+            let (message, raw_received_ns) = frame;
+            let Some(message) = message else {
+                bail!(
+                    "OKX {} websocket closed ({})",
+                    self.category.as_str(),
+                    conn.lane.label()
+                );
+            };
+            let received_timestamp_ns = raw_received_ns.max(self.last_received_ns);
+            self.last_received_ns = received_timestamp_ns;
+            conn.last_message = Instant::now();
+            match message.with_context(|| {
+                format!(
+                    "OKX {} websocket error ({})",
+                    self.category.as_str(),
+                    conn.lane.label()
+                )
+            })? {
+                Message::Text(text) => self.handle_text(&text, received_timestamp_ns)?,
+                Message::Binary(bytes) => {
+                    let text = std::str::from_utf8(&bytes).with_context(|| {
+                        format!(
+                            "OKX {} websocket binary message is not UTF-8 ({})",
+                            self.category.as_str(),
+                            conn.lane.label()
+                        )
+                    })?;
+                    self.handle_text(text, received_timestamp_ns)?;
+                }
+                Message::Ping(payload) => {
+                    conn.ws
+                        .send(Message::Pong(payload))
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "failed to send OKX {} pong ({})",
+                                self.category.as_str(),
+                                conn.lane.label()
+                            )
+                        })?;
+                }
+                Message::Close(frame) => bail!(
+                    "OKX {} websocket closed by the venue ({}): {frame:?}",
+                    self.category.as_str(),
+                    conn.lane.label()
+                ),
+                Message::Pong(_) | Message::Frame(_) => {}
+            }
+            let Some(next) = ready.next(&mut conn.ws, &conn.receive_clock) else {
+                break;
+            };
+            frame = (next.message, next.received_ns);
+        }
+        Ok(())
+    }
+
+    async fn send_ping(&self, conn: &mut WsConn) -> Result<()> {
+        conn.ws
+            .send(Message::Text("ping".to_string().into()))
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to send OKX {} ping ({})",
+                    self.category.as_str(),
+                    conn.lane.label()
+                )
+            })
+    }
+
+    fn check_silence(&self, conn: &WsConn) -> Result<()> {
+        if conn.last_message.elapsed() > DEFAULT_SILENCE_LIMIT {
+            bail!(
+                "OKX {} websocket silent for {}s ({})",
+                self.category.as_str(),
+                DEFAULT_SILENCE_LIMIT.as_secs(),
+                conn.lane.label()
+            );
+        }
+        Ok(())
+    }
+
+    async fn resubscribe_lost_books<S>(&mut self, ws: &mut S, lane: WsLane) -> Result<()>
+    where
+        S: Sink<Message, Error = WsError> + Unpin,
+    {
+        if self.resubscribe_books.is_empty() {
+            return Ok(());
+        }
+        let inst_ids = std::mem::take(&mut self.resubscribe_books);
+        let args: Vec<JsonValue> = inst_ids
+            .iter()
+            .map(|inst_id| json!({"channel": self.book_channel, "instId": inst_id}))
+            .collect();
+        for op in ["unsubscribe", "subscribe"] {
+            ws.send(Message::Text(
+                json!({
+                    "op": op,
+                    "args": args,
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to {op} OKX {} ({}) after book gap",
+                    self.category.as_str(),
+                    lane.label()
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    async fn refresh_config<S>(
+        &mut self,
+        fast_ws: &mut S,
+        mut deep_ws: Option<&mut S>,
+        new_config: Config,
+    ) -> Result<()>
     where
         S: Sink<Message, Error = WsError> + Unpin,
     {
@@ -238,7 +491,8 @@ impl CategoryApp {
             .cloned()
             .collect::<Vec<_>>();
         for market in new_markets {
-            self.subscribe_market(ws, &market).await?;
+            self.subscribe_market(fast_ws, deep_ws.as_deref_mut(), &market)
+                .await?;
             self.add_market(&new_config, market.clone())?;
             eprintln!(
                 "hot-added OKX {} market {}",
@@ -249,28 +503,45 @@ impl CategoryApp {
         Ok(())
     }
 
-    async fn subscribe_market<S>(&self, ws: &mut S, market: &MarketConfig) -> Result<()>
+    async fn subscribe_market<S>(
+        &self,
+        fast_ws: &mut S,
+        deep_ws: Option<&mut S>,
+        market: &MarketConfig,
+    ) -> Result<()>
     where
         S: Sink<Message, Error = WsError> + Unpin,
     {
-        ws.send(Message::Text(
-            json!({
-                "op": "subscribe",
-                "args": [
-                    {"channel": self.book_channel, "instId": market.inst_id},
-                    {"channel": "trades", "instId": market.inst_id},
-                ],
-            })
-            .to_string()
-            .into(),
-        ))
-        .await
-        .with_context(|| format!("failed to subscribe OKX {}", market.inst_id))?;
+        fast_ws
+            .send(Message::Text(
+                json!({
+                    "op": "subscribe",
+                    "args": self.fast_subscription_args(&market.inst_id),
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .with_context(|| format!("failed to subscribe OKX {} (fast)", market.inst_id))?;
+        if let Some(deep_ws) = deep_ws {
+            deep_ws
+                .send(Message::Text(
+                    json!({
+                        "op": "subscribe",
+                        "args": self.deep_subscription_args(&market.inst_id),
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .with_context(|| format!("failed to subscribe OKX {} (deep)", market.inst_id))?;
+        }
         Ok(())
     }
 
     fn add_market(&mut self, config: &Config, market: MarketConfig) -> Result<()> {
         let recording_start_ns = now_timestamp_ns()?;
+        let book_state = BookState::for_channel(&self.book_channel);
         self.markets.insert(
             market.inst_id.clone(),
             MarketRuntime {
@@ -292,35 +563,25 @@ impl CategoryApp {
                     recording_start_ns,
                     config.segment_duration,
                 )?,
+                book_state,
+                consecutive_gaps: 0,
             },
         );
         Ok(())
     }
 
     fn close_expired_writers(&mut self, now_ns: i64) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close_expired(now_ns)?;
-        }
-        Ok(())
+        recorder_output::close_expired(self.markets.values_mut().map(|m| &mut m.writer), now_ns)
     }
 
     /// Publishes every market's gathered live envelope, then queues the
     /// archive rows held for it.
     fn flush_live(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.live.flush();
-        }
-        for market in self.markets.values_mut() {
-            market.writer.release()?;
-        }
-        Ok(())
+        recorder_output::flush_all(&mut self.markets, |m| (&mut m.live, &mut m.writer))
     }
 
     fn close_writers(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close()?;
-        }
-        Ok(())
+        recorder_output::close(self.markets.values_mut().map(|m| &mut m.writer))
     }
 
     fn handle_text(&mut self, text: &str, received_timestamp_ns: i64) -> Result<()> {
@@ -374,23 +635,141 @@ impl CategoryApp {
     fn handle_books(&mut self, text: &str, received_timestamp_ns: i64) -> Result<()> {
         let message: WsBooksMessage =
             serde_json::from_str(text).context("failed to decode OKX books message")?;
+        let channel = message.arg.channel.as_str();
         for book in message.data {
             let inst_id = normalize_inst_id(&message.arg.inst_id);
             let Some(market) = self.markets.get_mut(&inst_id) else {
                 continue;
             };
-            let timestamp_ns = timestamp_ms_str_to_ns(&book.timestamp_ms)?;
+            let ts_ms = parse_i64_str(&book.timestamp_ms)?;
+            let timestamp_ns = timestamp_ms_to_ns(VENUE, ts_ms)?;
+            let source_sequence = json_i64(book.sequence_id.as_ref());
             // Unlike trades, book snapshots and updates are not dropped as
             // older than the lookback: a consumer applies each update to the
             // book the records before it built.
+            let (payload, event_source_sequence) = match market.book_state {
+                BookState::Merged(ref mut merger) => {
+                    let outcome = if channel == BBO_CHANNEL {
+                        let best_bid = first_level_from_ws(book.bids, "book bid")?;
+                        let best_ask = first_level_from_ws(book.asks, "book ask")?;
+                        merger.apply_bbo_tbt(source_sequence, ts_ms, best_bid, best_ask)
+                    } else {
+                        let bids = levels_from_ws(book.bids, "book bid")?;
+                        let asks = levels_from_ws(book.asks, "book ask")?;
+                        let prev_sequence = json_i64(book.prev_sequence_id.as_ref());
+                        match message.action.as_deref().unwrap_or("snapshot") {
+                            "snapshot" => {
+                                self.resubscribe_books.retain(|id| id != &inst_id);
+                                merger.apply_books_snapshot(source_sequence, ts_ms, &bids, &asks)
+                            }
+                            "update" => {
+                                let res = merger.apply_books_update(
+                                    source_sequence,
+                                    prev_sequence,
+                                    ts_ms,
+                                    &bids,
+                                    &asks,
+                                );
+                                if merger.is_seeded() {
+                                    market.consecutive_gaps = 0;
+                                }
+                                res
+                            }
+                            other => bail!("unsupported OKX book action {other}"),
+                        }
+                    };
+                    match outcome {
+                        MergeOutcome::None => continue,
+                        MergeOutcome::Snapshot { bids, asks } => {
+                            (OkxPayload::Snapshot { bids, asks }, source_sequence)
+                        }
+                        MergeOutcome::L2Update { changes } => {
+                            (OkxPayload::L2Update { changes }, source_sequence)
+                        }
+                        MergeOutcome::SequenceGap { expected, got } => {
+                            market.consecutive_gaps += 1;
+                            if market.consecutive_gaps >= MAX_CONSECUTIVE_GAPS {
+                                bail!(
+                                    "OKX {} {inst_id} {channel} hit {MAX_CONSECUTIVE_GAPS} consecutive sequence gaps (expected prevSeqId={expected}, got {got})",
+                                    self.category.as_str()
+                                );
+                            }
+                            eprintln!(
+                                "OKX {} {inst_id} {channel} sequence gap ({}/{MAX_CONSECUTIVE_GAPS}): expected prevSeqId={expected}, got {got}; unseeding and resubscribing",
+                                self.category.as_str(),
+                                market.consecutive_gaps
+                            );
+                            if !self.resubscribe_books.contains(&inst_id) {
+                                self.resubscribe_books.push(inst_id.clone());
+                            }
+                            (
+                                OkxPayload::Snapshot {
+                                    bids: Vec::new(),
+                                    asks: Vec::new(),
+                                },
+                                None,
+                            )
+                        }
+                    }
+                }
+                BookState::Incremental(ref mut seq) => {
+                    let prev_sequence = json_i64(book.prev_sequence_id.as_ref());
+                    match message.action.as_deref().unwrap_or("snapshot") {
+                        "snapshot" => {
+                            self.resubscribe_books.retain(|id| id != &inst_id);
+                            seq.on_snapshot(source_sequence);
+                            (payload_from_ws_book(book, Some("snapshot"))?, source_sequence)
+                        }
+                        "update" => match seq.on_update(source_sequence, prev_sequence) {
+                            SeqCheck::Ok => {
+                                market.consecutive_gaps = 0;
+                                if book.bids.is_empty() && book.asks.is_empty() {
+                                    continue;
+                                }
+                                (payload_from_ws_book(book, Some("update"))?, source_sequence)
+                            }
+                            SeqCheck::DropUnseeded => continue,
+                            SeqCheck::Gap { expected, got } => {
+                                market.consecutive_gaps += 1;
+                                if market.consecutive_gaps >= MAX_CONSECUTIVE_GAPS {
+                                    bail!(
+                                        "OKX {} {inst_id} {channel} hit {MAX_CONSECUTIVE_GAPS} consecutive sequence gaps (expected prevSeqId={expected}, got {got})",
+                                        self.category.as_str()
+                                    );
+                                }
+                                eprintln!(
+                                    "OKX {} {inst_id} {channel} sequence gap ({}/{MAX_CONSECUTIVE_GAPS}): expected prevSeqId={expected}, got {got}; unseeding and resubscribing",
+                                    self.category.as_str(),
+                                    market.consecutive_gaps
+                                );
+                                if !self.resubscribe_books.contains(&inst_id) {
+                                    self.resubscribe_books.push(inst_id.clone());
+                                }
+                                (
+                                    OkxPayload::Snapshot {
+                                        bids: Vec::new(),
+                                        asks: Vec::new(),
+                                    },
+                                    None,
+                                )
+                            }
+                        },
+                        other => bail!("unsupported OKX book action {other}"),
+                    }
+                }
+                BookState::PassThrough => (
+                    payload_from_ws_book(book, message.action.as_deref())?,
+                    source_sequence,
+                ),
+            };
             market.append_event(OkxEvent {
                 timestamp_ns,
                 received_timestamp_ns,
                 category: self.category,
                 inst_id,
                 symbol: market.config.symbol.clone(),
-                source_sequence: json_i64(book.sequence_id.as_ref()),
-                payload: payload_from_ws_book(book, message.action.as_deref())?,
+                source_sequence: event_source_sequence,
+                payload,
             })?;
         }
         Ok(())
@@ -430,11 +809,139 @@ impl CategoryApp {
     }
 }
 
+async fn next_socket_frame(
+    fast: &mut WsConn,
+    mut deep: Option<&mut WsConn>,
+    prefer_fast: bool,
+) -> (bool, Option<Result<Message, WsError>>) {
+    std::future::poll_fn(|cx| {
+        if prefer_fast {
+            if let std::task::Poll::Ready(msg) = fast.ws.poll_next_unpin(cx) {
+                return std::task::Poll::Ready((true, msg));
+            }
+            if let Some(conn) = deep.as_deref_mut()
+                && let std::task::Poll::Ready(msg) = conn.ws.poll_next_unpin(cx)
+            {
+                return std::task::Poll::Ready((false, msg));
+            }
+            std::task::Poll::Pending
+        } else {
+            if let Some(conn) = deep.as_deref_mut()
+                && let std::task::Poll::Ready(msg) = conn.ws.poll_next_unpin(cx)
+            {
+                return std::task::Poll::Ready((false, msg));
+            }
+            if let std::task::Poll::Ready(msg) = fast.ws.poll_next_unpin(cx) {
+                return std::task::Poll::Ready((true, msg));
+            }
+            std::task::Poll::Pending
+        }
+    })
+    .await
+}
+
+/// Authenticate an OKX WebSocket connection before subscribing to VIP book
+/// channels (`books50-l2-tbt`, `books-l2-tbt`).
+async fn authenticate_websocket<S>(
+    ws: &mut S,
+    credentials: &okx::OkxCredentials,
+    venue_label: &str,
+) -> Result<()>
+where
+    S: Sink<Message, Error = WsError> + Stream<Item = Result<Message, WsError>> + Unpin,
+{
+    let login = credentials.ws_login_message(&okx::ws_timestamp_now());
+    timeout(LOGIN_TIMEOUT, async {
+        ws.send(Message::Text(login.to_string().into()))
+            .await
+            .with_context(|| format!("failed to send {venue_label} login"))?;
+        while let Some(frame) = ws.next().await {
+            match frame.with_context(|| format!("{venue_label} websocket error during login"))? {
+                Message::Text(text) => {
+                    if let Some(result) = parse_login_reply(&text, venue_label)? {
+                        return result;
+                    }
+                }
+                Message::Binary(bytes) => {
+                    let text = std::str::from_utf8(&bytes)
+                        .with_context(|| format!("{venue_label} login reply is not UTF-8"))?;
+                    if let Some(result) = parse_login_reply(text, venue_label)? {
+                        return result;
+                    }
+                }
+                Message::Ping(payload) => {
+                    ws.send(Message::Pong(payload))
+                        .await
+                        .with_context(|| format!("failed to send {venue_label} pong during login"))?;
+                }
+                Message::Close(frame) => {
+                    bail!("{venue_label} websocket closed before login completed: {frame:?}");
+                }
+                Message::Pong(_) | Message::Frame(_) => {}
+            }
+        }
+        bail!("{venue_label} websocket closed before login completed");
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "{venue_label} websocket login timed out after {}s",
+            LOGIN_TIMEOUT.as_secs()
+        )
+    })?
+}
+
+/// Parse one text frame received while awaiting OKX's `login` reply.
+/// Returns `Ok(None)` for benign frames (`"pong"`, `event: "notice"`) to keep waiting.
+fn parse_login_reply(text: &str, venue_label: &str) -> Result<Option<Result<()>>> {
+    if text == "pong" {
+        return Ok(None);
+    }
+    let reply: JsonValue = serde_json::from_str(text)
+        .with_context(|| format!("bad {venue_label} login reply: {text}"))?;
+    match reply["event"].as_str() {
+        Some("notice") => Ok(None),
+        Some("login") => {
+            if reply["code"].as_str() == Some("0") {
+                Ok(Some(Ok(())))
+            } else {
+                Ok(Some(Err(anyhow!("{venue_label} websocket login failed: {text}"))))
+            }
+        }
+        Some("error") => Ok(Some(Err(anyhow!("{venue_label} websocket login failed: {text}")))),
+        _ => Ok(Some(Err(anyhow!(
+            "unexpected {venue_label} message during login: {text}"
+        )))),
+    }
+}
+
+enum BookState {
+    /// `books`: arbitrates 10 ms `bbo-tbt` over 100 ms `books` and checks `prevSeqId`.
+    Merged(OkxBookMerger),
+    /// `books50-l2-tbt` / `books-l2-tbt`: 10 ms incremental depth with `prevSeqId` gap detection.
+    Incremental(IncrementalBookSeq),
+    /// `books5` / standalone `bbo-tbt`: snapshot-only channels, pass-through.
+    PassThrough,
+}
+
+impl BookState {
+    fn for_channel(book_channel: &str) -> Self {
+        match book_channel {
+            DEFAULT_BOOK_CHANNEL => Self::Merged(OkxBookMerger::new()),
+            "books50-l2-tbt" | "books-l2-tbt" => Self::Incremental(IncrementalBookSeq::default()),
+            _ => Self::PassThrough,
+        }
+    }
+}
+
 struct MarketRuntime {
     config: MarketConfig,
     /// The live envelope the events of the current socket read gather in.
     live: LiveBatcher,
     writer: BackgroundAvroWriter,
+    book_state: BookState,
+    /// Consecutive `prevSeqId` gaps without an intervening contiguous update.
+    consecutive_gaps: u32,
 }
 
 impl MarketRuntime {
@@ -455,7 +962,13 @@ impl MarketRuntime {
     /// Adds `event` to the live envelope of its socket read and returns the
     /// envelope's sequence number, which its archive row records.
     fn publish_live_event(&mut self, event: &OkxEvent) -> i64 {
-        let updates = event.payload.live_updates(ArchivedTradeSide::Aggressor);
+        let venue_ts = crate::replay::venue_time(event.timestamp_ns, event.received_timestamp_ns);
+        let updates = event.payload.live_updates_for(
+            ArchivedTradeSide::Aggressor,
+            self.live.instrument_id(),
+            event.received_timestamp_ns,
+            venue_ts,
+        );
         self.live.add(
             event.timestamp_ns,
             event.received_timestamp_ns,
@@ -474,6 +987,9 @@ struct Config {
     initial_lookback: Duration,
     avro_codec: AvroCodecChoice,
     book_channel: String,
+    /// Credentials for WebSocket `login` when `book_channel` requires VIP auth
+    /// (`books50-l2-tbt` or `books-l2-tbt`).
+    credentials: Option<okx::OkxCredentials>,
     /// The one category this process records (`OKX_CATEGORY`), or every
     /// category when unset. Production runs one process per category, so a
     /// connection lost in one cannot hide behind the other keeping the process
@@ -506,6 +1022,11 @@ impl Config {
             .map(|value| parse_book_channel(&value))
             .transpose()?
             .unwrap_or_else(|| DEFAULT_BOOK_CHANNEL.to_string());
+        let credentials = if channel_requires_login(&book_channel) {
+            Some(load_ws_credentials(&book_channel)?)
+        } else {
+            None
+        };
         let http = rest_client("the OKX REST client")?;
         let definitions = okx::fetch_definitions(&http, &rest_url, &recorded)
             .await
@@ -527,10 +1048,34 @@ impl Config {
             initial_lookback,
             avro_codec,
             book_channel,
+            credentials,
             category,
             markets,
         })
     }
+}
+
+fn channel_requires_login(channel: &str) -> bool {
+    matches!(channel, "books50-l2-tbt" | "books-l2-tbt")
+}
+
+fn load_ws_credentials(book_channel: &str) -> Result<okx::OkxCredentials> {
+    let required = |var: &str| {
+        env_var_any(&[var])
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                anyhow!(
+                    "OKX_BOOK_CHANNEL={book_channel} requires OKX_API_KEY, OKX_API_SECRET, and OKX_API_PASSPHRASE (missing {var})"
+                )
+            })
+    };
+    Ok(okx::OkxCredentials {
+        api_key: required("OKX_API_KEY")?,
+        secret_key: required("OKX_API_SECRET")?,
+        passphrase: required("OKX_API_PASSPHRASE")?,
+        simulated: false,
+    })
 }
 
 /// Refuse a swap whose contract value `instrument-metadata.json` lacks or
@@ -704,6 +1249,18 @@ impl TradeExtra for OkxTradeExtra {
     fn avro_fields(self) -> Vec<(String, Value)> {
         vec![("count".to_string(), optional_long_value(self.count))]
     }
+
+    fn live_public_trade(
+        &self,
+        trade: monte_feed::TradeUpdate,
+    ) -> Option<monte_feed::PublicTradeUpdate> {
+        Some(monte_feed::PublicTradeUpdate::Okx(
+            monte_feed::OkxTradeUpdate {
+                trade_update: trade,
+                count: self.count.and_then(|c| u32::try_from(c).ok()),
+            },
+        ))
+    }
 }
 
 #[derive(Deserialize)]
@@ -744,6 +1301,8 @@ struct WsBook<'a> {
     timestamp_ms: String,
     #[serde(rename = "seqId", default)]
     sequence_id: Option<JsonValue>,
+    #[serde(rename = "prevSeqId", default)]
+    prev_sequence_id: Option<JsonValue>,
     #[serde(default, borrow)]
     bids: Vec<WsLevel<'a>>,
     #[serde(default, borrow)]
@@ -814,21 +1373,31 @@ fn new_background(
     )
 }
 
+fn parse_ws_level(level: WsLevel<'_>, field: &str) -> Result<Level> {
+    let price = level
+        .price
+        .ok_or_else(|| anyhow!("OKX {field} missing price"))?;
+    let size = level
+        .size
+        .ok_or_else(|| anyhow!("OKX {field} missing size"))?;
+    Ok(Level {
+        price: parse_decimal_f64(VENUE, &price, field)?,
+        size: parse_decimal_f64(VENUE, &size, field)?,
+    })
+}
+
+fn first_level_from_ws(values: Vec<WsLevel<'_>>, field: &str) -> Result<Option<Level>> {
+    values
+        .into_iter()
+        .next()
+        .map(|level| parse_ws_level(level, field))
+        .transpose()
+}
+
 fn levels_from_ws(values: Vec<WsLevel<'_>>, field: &str) -> Result<Vec<Level>> {
     values
         .into_iter()
-        .map(|level| {
-            let price = level
-                .price
-                .ok_or_else(|| anyhow!("OKX {field} missing price"))?;
-            let size = level
-                .size
-                .ok_or_else(|| anyhow!("OKX {field} missing size"))?;
-            Ok(Level {
-                price: parse_decimal_f64(VENUE, &price, field)?,
-                size: parse_decimal_f64(VENUE, &size, field)?,
-            })
-        })
+        .map(|level| parse_ws_level(level, field))
         .collect()
 }
 
@@ -913,9 +1482,16 @@ mod tests {
         WsBook {
             timestamp_ms: "1782694863000".to_string(),
             sequence_id: Some(json!(12345)),
+            prev_sequence_id: None,
             bids: bids.into_iter().map(level).collect(),
             asks: asks.into_iter().map(level).collect(),
         }
+    }
+
+    #[test]
+    fn default_ws_url_uses_port_443_without_deprecated_8443() {
+        assert_eq!(DEFAULT_WS_URL, "wss://ws.okx.com/ws/v5/public");
+        assert!(!DEFAULT_WS_URL.contains(":8443"));
     }
 
     #[test]
@@ -931,6 +1507,11 @@ mod tests {
             assert!(is_book_channel(channel));
         }
         assert!(parse_book_channel("trades").is_err());
+        assert!(channel_requires_login("books50-l2-tbt"));
+        assert!(channel_requires_login("books-l2-tbt"));
+        assert!(!channel_requires_login("books"));
+        assert!(!channel_requires_login("books5"));
+        assert!(!channel_requires_login("bbo-tbt"));
     }
 
     #[test]
@@ -1111,6 +1692,47 @@ mod tests {
             let value = event.to_avro(sequence_number as i64);
             assert!(value.validate(&schema), "{value:?}");
         }
+    }
+
+    #[test]
+    fn parse_login_reply_handles_all_frame_types() {
+        assert!(parse_login_reply("pong", "OKX spot").unwrap().is_none());
+        assert!(
+            parse_login_reply(r#"{"event":"notice","code":"64008","msg":"upgrade"}"#, "OKX spot")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_login_reply(r#"{"event":"login","code":"0","msg":""}"#, "OKX spot")
+                .unwrap()
+                .unwrap()
+                .is_ok()
+        );
+        assert!(
+            parse_login_reply(
+                r#"{"event":"login","code":"60009","msg":"Login failed"}"#,
+                "OKX spot"
+            )
+            .unwrap()
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            parse_login_reply(
+                r#"{"event":"error","code":"60009","msg":"Login failed"}"#,
+                "OKX spot"
+            )
+            .unwrap()
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            parse_login_reply(r#"{"event":"subscribe","arg":{}}"#, "OKX spot")
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        assert!(parse_login_reply("{not json", "OKX spot").is_err());
     }
 }
 

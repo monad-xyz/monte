@@ -8,9 +8,12 @@ Retired on-chain order-by-order spot feed for Kuru's first protocol on Monad (`K
 | **Chain & finality** | Monad mainnet (chain 143) · **retired** (no live recording; historical backfills still possible) |
 | **Book** | Full **order-by-order** book; two streams (`incremental` events + 1-minute `snapshot`s) built from the same in-memory book |
 | **Trades vs. book** | **Atomic** — `Trade` carries `remainingSizeRaw` for the maker order; payload `side` is the **taker's** side |
+| **Per-event updates** | Yes — every `OrderCreated` / `FlipOrderCreated` / `FlippedOrderCreated`, `OrderCanceled`, and `Trade` log maps 1:1 to an archived row and normalized update. |
+| **Same-event correlation** | Yes — `(blockNumber, transactionIndex)` / `transactionHash` and `logIndex` identify the same transaction/log in both Avro and normalized `BlockchainAttrs`. |
+| **Venue time ⇒ distinct event** | Yes on archived block `timestampNs` (different whole-second block times ⇒ different blocks and transactions; `venue_timestamp_ns` is `None` downstream). |
 | **Clock** | Replays on `receivedTimestampNs` when set, else block time (`timestampNs`); snapshots on `snapshotTimestampNs`; `supports_venue_time`: **no** |
 | **Seeding & backfill** | Seeds from archive snapshots only; missed historical ranges can still be backfilled with `kuru_recorder` |
-| **Simulation & trading** | **Refused for trading** (runtime configs reject `Kuru1` and `Kuru`); archived data replays for research/backtesting |
+| **Simulation & trading** | Order-by-order queue model (no book lead) · **Refused for live trading** (runtime configs reject `Kuru1` and `Kuru`); archived data replays for research/backtesting |
 | **Units** | Base units (no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — `kuru_recorder` re-reads market views whenever `MARKET_DATA_RECORDED_INSTRUMENTS` changes |
 
@@ -36,13 +39,13 @@ Shared on-chain recording behavior (windows, snapshots, OCF metadata): [On-chain
 
 Incremental files contain three row types in chain order (`block_number`, `transaction_index`, `log_index`), which governs both the book and the feed:
 
-- **`OrderCreated`:** insert or replace the order keyed by `(market_address, order_id)`, then update its level. Flip orders (`FlipOrderCreated`, `FlippedOrderCreated`) are normalized into `OrderCreated` rows: the resting order is stored in `orderId`, `owner`, `size`, `price`, and `isBuy`, while the paired flip is kept in `flippedId`, `flippedPriceRaw`, and `flippedPrice`, and `sourceEventType` preserves the original contract event name.
+- **`OrderCreated`:** insert or replace the order keyed by `(market_address, order_id)`, then update its level. Flip orders (`FlipOrderCreated`, `FlippedOrderCreated`) — resting limit orders that automatically post a paired order on the opposite side at `flippedPrice` once filled — are normalized into `OrderCreated` rows: the resting order is stored in `orderId`, `owner`, `size`, `price`, and `isBuy`, while the paired flip is kept in `flippedId`, `flippedPriceRaw`, and `flippedPrice`, and `sourceEventType` preserves the original contract event name.
 - **`OrderCanceled`:** remove the order and update or remove its level. Batch cancels (`OrdersCanceled`) are not archived because they duplicate the per-order `OrderCanceled` events.
 - **`Trade`:** update the maker order's remaining size or remove it when zero.
 
 Book-maintenance and consumer rules:
 
-- **Stale-order cleanup:** before applying a trade or order creation, remove resting orders that conflict with its price using strict comparisons; see [Removal of stale orders and levels](../../architecture/market-update-types.md#removal-of-stale-orders-and-levels).
+- **Stale-order cleanup:** before applying a trade or order creation, remove resting orders that conflict with its price (`bids >= ask`, `asks <= bid`) using strict comparisons; see [Removal of stale orders and levels](../../architecture/market-update-types.md#removal-of-stale-orders-and-levels).
 - **Unknown orders:** a trade or cancel naming an order not on the book was still archived, with the recorder logging it as an anomaly.
 - **Consumer contract:** rebuild the book by applying `incremental` rows in chain order (`OrderCreated` → insert/replace, `Trade` → maker size update/removal, `OrderCanceled` → removal), or start faster from the latest snapshot at or before the target time and apply incremental rows after that snapshot's last event position. Both streams come from the same in-memory book, so they agree at every snapshot boundary.
 
@@ -63,6 +66,20 @@ Book-maintenance and consumer rules:
 ### Seeding
 
 - **Archive only:** `kuru_recorder` seeds from archived snapshots only; see [Resume](../../reference/market-data-spec/onchain-engine.md#resume).
+
+## Simulation
+
+The simulator matches on receive time only. Block time serves as a replay clock for
+backfills. Matching on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time) is
+unavailable.
+
+The [`OrderByOrder` queue model](../../concepts/simulator-fill-model/README.md#queue-model) needs no book
+lead. A resting order joins behind the last named order at its price. Book updates
+maintain that FIFO queue. A maker fill walks the queue up to the named order,
+filling simulated orders it reaches along the way.
+
+Historical `Trade` logs supply the maker’s remaining size. Archived data can still
+drive simulated fills even though live trading is retired.
 
 ## Recording and Development
 

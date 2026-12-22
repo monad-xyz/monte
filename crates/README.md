@@ -81,9 +81,9 @@ small and dependency-light.
 
 JSON-facing configuration types and validation. Runtime configuration is exposed
 as `RuntimeConfig`; venue settings are typed as `VenueConfig` variants:
-`Kuru2` (`KuruVenueConfig`), `Crystal` (`CrystalVenueConfig`), `Perpl`
-(`PerplVenueConfig`), `HelloTrade` (`HelloTradeVenueConfig`), `Hyperliquid`
-(`HyperliquidVenueConfig`), and `Lighter` (`LighterVenueConfig`).
+`Kuru2` (`KuruVenueConfig`), `Crystal` (`CrystalVenueConfig`), `HelloTrade`
+(`HelloTradeVenueConfig`), `Hyperliquid` (`HyperliquidVenueConfig`), and
+`Lighter` (`LighterVenueConfig`).
 
 ### `feed`
 
@@ -155,11 +155,12 @@ coupling fills across cases.
 ### `runtime`
 
 Live/runtime assembly. It turns `RuntimeConfig` into a configured strategy
-runner, venue adapter, feed, and post-trade sink. Its binaries are
-`monte_bot` (the strategy process), `strategy_simulation`, and
-`kuru2_onboard`. Runtime should wire venue adapters,
-strategy runners, post-trade sinks, and `engine::VenueEventLoop`; it should not
-own packet ordering rules itself.
+runner, venue adapter, feed, and post-trade sink, and turns
+`SignalRunnerConfig` into the headless signal streaming service. Its binaries
+are `monte_bot` (the strategy process), `monte_signal_runner` (the headless
+signal-streaming service), `strategy_simulation`, `candle_replay`, and `kuru2_onboard`. Runtime
+should wire venue adapters, strategy runners, post-trade sinks, and
+`engine::VenueEventLoop`; it should not own packet ordering rules itself.
 
 ## Integration Crates
 
@@ -170,11 +171,10 @@ the workspace's normalized execution/feed traits and types. Kuru lives at
 `venues::kuru`, and KURU2 order entry at `venues::kuru::v2`, which reuses Kuru's
 transport. `venues::kuru2::packed` is the KURU2 packed-event codec, shared with
 the KURU2 venue parser in `market_data::kuru2`. Crystal lives at
-`venues::crystal`, Perpl at `venues::perpl`, HelloTrade at
-`venues::hellotrade`, Hyperliquid at `venues::hyperliquid`, and Lighter at
-`venues::lighter`. Crystal and Perpl share the on-chain transport
-(`venues::evm::transport`) and the worker that runs it off the strategy thread
-(`venues::evm::live`).
+`venues::crystal`, HelloTrade at `venues::hellotrade`, Hyperliquid at
+`venues::hyperliquid`, and Lighter at `venues::lighter`. Crystal uses the
+on-chain transport (`venues::evm::transport`) and the worker that runs it off
+the strategy thread (`venues::evm::live`).
 A runtime config selects them by `type`: one under `venue`, or several under
 `venues`.
 Other live adapters should use modules in this crate.
@@ -189,8 +189,8 @@ for operator-facing archive/backfill binaries.
 ### `market_data_recorder`
 
 Recorder entrypoints. This crate owns the `<venue>_recorder` binaries, such as
-`coinbase_recorder`, `hyperliquid_recorder`, `kuru_recorder`, and
-`perpl_recorder`, that run continuously and persist raw venue data through
+`coinbase_recorder`, `hyperliquid_recorder`, `kuru_recorder`, `kuru2_recorder`,
+and `crystal_recorder`, that run continuously and persist raw venue data through
 `market_data`. On-chain recorders also backfill: run them with `END_BLOCK`.
 
 ### `market_data_backfill`

@@ -189,6 +189,7 @@ fn feed_snapshots(engine: &StrategyEngine) -> Vec<StrategyFeedSnapshot> {
         .keys()
         .map(|instrument| StrategyFeedSnapshot {
             instrument: instrument.to_string(),
+            requires_book: engine.feed_requires_book(instrument),
             valid: engine.market_data.feed_is_valid(instrument),
             stale: engine.market_data.feed_is_stale(instrument),
             crossed: engine.market_data.feed_is_crossed(instrument),

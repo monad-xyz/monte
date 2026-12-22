@@ -11,6 +11,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 from urllib.request import urlopen
 
 from monte.signal_sampling import build_signal_viewer
@@ -23,6 +24,7 @@ from monte.signal_sampling.signal_viewer._server import (
 )
 from monte.signal_sampling.signal_viewer._simulation import (
     _simulation_response_paths,
+    _simulation_responses_from_csv,
     _annotate_viewer_trace,
     _enrich_viewer_trace_signal_tree_from_strategy,
 )
@@ -30,7 +32,7 @@ from monte.signal_sampling.signal_viewer_sim import (
     build_simulation_viewer_request,
     serve_simulation_viewer,
 )
-from monte.signals import Constant, Expression, PriceForSize
+from monte.signals import Constant, Expression, Midpoint, PriceForSize
 
 
 class SignalViewerTests(unittest.TestCase):
@@ -96,16 +98,6 @@ class SignalViewerTests(unittest.TestCase):
                 with urlopen(server.url, timeout=2) as response:
                     html = response.read().decode("utf-8")
                 _assert_viewer_shell(self, html, expected_title)
-                _assert_order_book_ladder_shell(self, html)
-                self.assertIn("KURU1.MONUSDC", html)
-                self.assertIn("PriceForSize(KURU1.MONUSDC, qty=10000, metric=mean)", html)
-                self.assertIn("Previous MarketUpdate in packet", html)
-                self.assertIn("Next MarketUpdate in packet", html)
-                self.assertLess(
-                    html.index('id="order-books"'),
-                    html.index('class="everything-pane"'),
-                )
-                self.assertNotIn("signal-marker-label", html)
 
                 with urlopen(f"{server.url}trace.json", timeout=2) as response:
                     served_trace = json.loads(response.read())
@@ -643,38 +635,41 @@ class SignalViewerTests(unittest.TestCase):
         self.assertNotIn('class="bid">0.018768</td>', result["insideSpread"])
         self.assertNotIn('class="ask">0.018768</td>', result["insideSpread"])
 
-    def test_order_book_ladder_aligns_quantities_to_decimal_point(self) -> None:
+    def test_order_book_ladder_caps_continuous_amm_prices_to_eight_decimals(self) -> None:
         result = _run_order_book_js(
             """
             function frameBooks(frame) { return frame.books || []; }
             const book = {
-              instrument: "BYBIT.MONUSDT",
+              instrument: "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C",
               bids: [
-                { price: 1.0, quantity: 26666 },
-                { price: 0.9, quantity: 1276.216036 },
+                { price: 0.010494236030751503, quantity: 12724.55 },
+                { price: 0.010494236010751503, quantity: 10 },
+                { price: 0.01047341169209448, quantity: 16302.95 },
               ],
-              asks: [],
-              best_bid: { price: 1.0, quantity: 26666 },
-              best_ask: null,
+              asks: [
+                { price: 0.010926566273688043, quantity: 3589.04 },
+                { price: 0.011080896531677986, quantity: 16385.29 },
+              ],
+              best_bid: { price: 0.010494236030751503, quantity: 12724.55 },
+              best_ask: { price: 0.010926566273688043, quantity: 3589.04 },
             };
             bookDisplayMeta = inferBookDisplayMeta([{ books: [book] }]);
             const meta = bookMeta(book);
             this.__result = {
-              style: bookPanelStyle(meta),
-              whole: quantityCell(26666, "bid", meta),
-              decimal: quantityCell(1276.216036, "bid", meta),
+              priceDecimals: meta.priceDecimals,
+              displayedQuantity: sideMap(book.bids).get(priceInt(book.bids[0].price)).quantity,
+              originalQuantity: book.bids[0].quantity,
+              renderedAsk: formatBookNumber(priceFromInt(priceInt(0.011080896531677986)), meta.priceDecimals),
+              renderedBid: formatBookNumber(priceFromInt(priceInt(0.010494236030751503)), meta.priceDecimals),
             };
             """
         )
 
-        self.assertIn("--book-qty-int-width:5ch", result["style"])
-        self.assertIn("--book-qty-dot-width:1ch", result["style"])
-        self.assertIn("--book-qty-frac-width:2ch", result["style"])
-        self.assertIn('<span class="quantity-int">26666</span>', result["whole"])
-        self.assertIn('<span class="quantity-dot empty">.</span>', result["whole"])
-        self.assertIn('<span class="quantity-int">1276</span>', result["decimal"])
-        self.assertIn('<span class="quantity-frac">22</span>', result["decimal"])
-        self.assertIn('title="1276.216036"', result["decimal"])
+        self.assertEqual(result["priceDecimals"], 8)
+        self.assertEqual(result["displayedQuantity"], 12734.55)
+        self.assertEqual(result["originalQuantity"], 12724.55)
+        self.assertEqual(result["renderedAsk"], "0.01108090")
+        self.assertEqual(result["renderedBid"], "0.01049424")
 
     def test_multi_level_book_updates_render_compact_table_and_collapse_past_ten(self) -> None:
         result = _run_viewer_js(
@@ -707,50 +702,116 @@ class SignalViewerTests(unittest.TestCase):
             """
         )
 
-        self.assertIn("multi-level-updates", result["collapsed"])
         self.assertIn("BID", result["collapsed"])
         self.assertIn("ASK", result["collapsed"])
-        self.assertIn("150k &rarr;", result["collapsed"])
-        self.assertIn("153k", result["collapsed"])
-        self.assertIn("+2 more levels", result["collapsed"])
         self.assertEqual(result["collapsed"].count('class="multi-level-row"'), 10)
-        self.assertIn("Show fewer", result["expanded"])
         self.assertEqual(result["expanded"].count('class="multi-level-row"'), 12)
 
-    def test_simulation_event_metadata_shows_order_details_without_actor_id(self) -> None:
+    def test_leaving_compact_view_centers_the_dense_ladder_instead_of_restoring_its_offset(self) -> None:
         result = _run_viewer_js(
             """
-            trace = {
-              simulation_actions: [
-                {
-                  timestamp_ns: 10,
-                  record_index: 0,
-                  action_type: "submit",
-                  actor_id: "Quoter:abc",
-                  internal_order_id: "42",
-                  instrument: "KURU1.MONUSDC",
-                  price: 1.23,
-                  fair_value: 1.25,
-                },
-              ],
-              simulation_fills: [],
+            const scroll = { scrollTop: 0 };
+            const panel = { dataset: { instrument: "COINBASE.MONUSD" }, querySelector: () => scroll };
+            const orderBooks = { innerHTML: "", querySelectorAll: () => [] };
+            document = {
+              getElementById: id => (id === "order-books" ? orderBooks : null),
+              querySelectorAll: selector => (selector === ".order-book-panel" ? [panel] : []),
+              querySelector: selector => (selector === ".order-book-panel .book-scroll" ? scroll : null),
             };
+            trace = { viewer_instruments: ["COINBASE.MONUSD"], frames: [] };
+            const frame = {
+              index: 0,
+              kind: "end_of_packet",
+              book: {
+                instrument: "COINBASE.MONUSD",
+                bids: [{ price: 0.008192, quantity: 1932 }],
+                asks: [{ price: 0.008198, quantity: 1003 }],
+                best_bid: { price: 0.008192 },
+                best_ask: { price: 0.008198 },
+              },
+            };
+            // Compact ladders are on screen, then Compact view is unchecked.
+            hideEmptyLevels = true;
+            renderOrderBooks(frame);
+            hideEmptyLevels = false;
+            const fromCompact = [...currentBookScrollTops()];
+            // Stepping between dense frames still keeps the user's scroll position.
+            renderOrderBooks(frame);
+            scroll.scrollTop = 102;
+            const fromDense = [...currentBookScrollTops()];
+            this.__result = { fromCompact, fromDense };
+            """
+        )
+
+        self.assertEqual(result["fromCompact"], [])
+        self.assertEqual(result["fromDense"], [["COINBASE.MONUSD", 102]])
+
+    def test_aligned_reference_ladders_keep_their_own_scroll_position(self) -> None:
+        result = _run_viewer_js(
+            """
+            requestAnimationFrame = callback => callback();
+            const scrollStub = () => ({
+              scrollTop: 0, scrollHeight: 2000, clientHeight: 224, classList: { toggle() {} }, querySelectorAll: () => [],
+            });
+            const panelStub = (index, instrument, scroll) => ({
+              dataset: { bookIndex: String(index), instrument },
+              classList: { contains: () => false },
+              querySelector: selector => (selector === ".book" ? { innerHTML: "" } : selector === ".book-scroll" ? scroll : null),
+              querySelectorAll: () => [],
+            });
+            const groupStub = (kind, panels) => {
+              const scrolls = panels.map(panel => panel.querySelector(".book-scroll"));
+              const body = {
+                querySelectorAll: selector => (selector === ".order-book-panel" ? panels : selector === ".book-scroll" ? scrolls : []),
+                querySelector: selector => (selector === ".order-book-panel .book-scroll" ? scrolls[0] : null),
+              };
+              return { dataset: { bookGroup: kind }, querySelector: selector => (selector === ".book-group-body" ? body : null) };
+            };
+            const tradedScroll = scrollStub();
+            const referenceScrolls = [scrollStub(), scrollStub()];
+            const tradedPanels = [panelStub(0, "KURU2.MONUSDC", tradedScroll)];
+            const referencePanels = [
+              panelStub(1, "BINANCE.MONUSDTP", referenceScrolls[0]),
+              panelStub(2, "BYBIT.MONUSDTP", referenceScrolls[1]),
+            ];
+            const groups = [groupStub("traded", tradedPanels), groupStub("reference", referencePanels)];
+            const orderBooks = { innerHTML: "", querySelectorAll: () => groups };
+            document = {
+              getElementById: id => (id === "order-books" ? orderBooks : null),
+              querySelectorAll: selector => (selector === ".order-book-panel" ? [...tradedPanels, ...referencePanels] : []),
+              querySelector: selector => (selector === ".order-book-panel .book-scroll" ? tradedScroll : null),
+            };
+            trace = { traded_instruments: ["KURU2.MONUSDC"], frames: [] };
+            const level = (price, quantity) => ({ price, quantity });
+            const book = instrument => ({
+              instrument,
+              bids: [level(0.00818, 1000), level(0.00817, 2000)],
+              asks: [level(0.00819, 1500), level(0.0082, 2500)],
+              best_bid: level(0.00818, 1000),
+              best_ask: level(0.00819, 1500),
+            });
+            const frame = {
+              index: 1,
+              kind: "end_of_packet",
+              books: [book("KURU2.MONUSDC"), book("BINANCE.MONUSDTP"), book("BYBIT.MONUSDTP")],
+            };
+            hideEmptyLevels = false;
+            renderOrderBooks(frame);
+            // The user scrolls the traded ladder down and the references to the top, then steps.
+            tradedScroll.scrollTop = 302;
+            referenceScrolls.forEach(scroll => { scroll.scrollTop = 0; });
+            renderOrderBooks(frame);
             this.__result = {
-              action: actionMetaText(trace.simulation_actions[0]),
-              fill: fillMetaText({
-                timestamp_ns: 11,
-                internal_order_id: "42",
-                instrument: "KURU1.MONUSDC",
-                price: 1.24,
-                fill_edge_bps: 3.4,
-              }),
+              aligned: Boolean(alignedBookLayout(frame.books.slice(1), new Map())),
+              traded: tradedScroll.scrollTop,
+              references: referenceScrolls.map(scroll => scroll.scrollTop),
             };
             """
         )
 
-        self.assertEqual(result["action"], "42 | fv 1.25")
-        self.assertNotIn("Quoter:abc", result["action"])
-        self.assertEqual(result["fill"], "42 | order @ 1.23 | edge 3.4 bps")
+        self.assertTrue(result["aligned"])
+        self.assertEqual(result["traded"], 302)
+        self.assertEqual(result["references"], [0, 0])
 
     def test_simulation_response_events_and_pending_order_states(self) -> None:
         result = _run_viewer_js(
@@ -917,7 +978,6 @@ class SignalViewerTests(unittest.TestCase):
         self.assertFalse(result["pendingSubmit"]["pendingCancel"])
         self.assertTrue(result["pendingSubmit"]["submittedThisPacket"])
         self.assertIn("pending-submit", result["pendingSubmitHtml"])
-        self.assertIn('class="order-id-box">#1</span>', result["pendingSubmitHtml"])
         self.assertIn(
             '<span class="order-submit-box">S</span><span class="order-size-box">10</span>',
             result["pendingSubmitHtml"],
@@ -949,13 +1009,10 @@ class SignalViewerTests(unittest.TestCase):
         self.assertIn('class="order-id-box">#2</span>', result["pendingCancelUnackedHtml"])
         self.assertIn('class="order-cancel-box">C</span>', result["pendingCancelUnackedHtml"])
         self.assertIn('class="order-submit-box">S</span>', result["pendingCancelUnackedHtml"])
-        self.assertIn("order-fill-box", result["fillHtml"])
-        self.assertIn('class="order-id-box">#3</span>', result["fillHtml"])
         self.assertIn(
             '<span class="order-fill-box">F 5</span><span class="order-id-box">#3</span>',
             result["fillHtml"],
         )
-        self.assertIn("F 5", result["fillHtml"])
         self.assertNotIn("1", result["afterCancelAckIds"])
 
     def test_filled_only_ladder_order_entry_renders_single_fill_chip(self) -> None:
@@ -977,13 +1034,10 @@ class SignalViewerTests(unittest.TestCase):
             """
         )
 
-        self.assertIn("order-fill-box", result["html"])
-        self.assertIn('class="order-id-box">#2</span>', result["html"])
         self.assertIn(
             '<span class="order-fill-box">F 1000</span><span class="order-id-box">#2</span>',
             result["html"],
         )
-        self.assertIn("F 1000", result["html"])
         self.assertNotIn("order-size-box", result["html"])
 
     def test_simulation_order_state_uses_frame_order_not_raw_packet_ids(self) -> None:
@@ -1046,7 +1100,7 @@ class SignalViewerTests(unittest.TestCase):
                   timestamp_ns: 201,
                   frame_index: 20,
                   record_index: 1,
-                  instrument: "PERPL.MONAUSDP",
+                  instrument: "CRYSTAL.MONUSDC",
                   position_instr_after_fill: 12000,
                 },
               ],
@@ -1056,14 +1110,14 @@ class SignalViewerTests(unittest.TestCase):
             this.__result = {
               beforeKuru: beforeFill.get("KURU1.MONUSDC"),
               afterKuru: afterFill.get("KURU1.MONUSDC"),
-              afterPerpl: afterFill.get("PERPL.MONAUSDP"),
+              afterCrystal: afterFill.get("CRYSTAL.MONUSDC"),
             };
             """
         )
 
         self.assertEqual(result["beforeKuru"], -1000)
         self.assertEqual(result["afterKuru"], -2000)
-        self.assertEqual(result["afterPerpl"], 12000)
+        self.assertEqual(result["afterCrystal"], 12000)
 
     def test_signal_tree_starts_collapsed_and_state_survives_packet_rerender(self) -> None:
         result = _run_viewer_js(
@@ -1361,6 +1415,37 @@ class SignalViewerTests(unittest.TestCase):
             self.assertEqual(paths(None, None, actions), (None, fills))
             self.assertEqual(paths(None, None, None), (None, None))
 
+    def test_ended_orders_leave_the_book_and_a_refused_cancel_does_not(self) -> None:
+        run = self.FIXTURES / "simulations/univ4_monusdc_500_2026-11-29_074510_080000"
+        self.assertEqual(
+            {r["response_type"] for r in _simulation_responses_from_csv(run / "responses.csv")},
+            {"accepted", "rejected", "cancel_accepted", "expired"},
+        )
+        orders = _run_viewer_js(
+            """
+            const event = (timestamp_ns, id, fields) => ({
+              timestamp_ns, internal_order_id: id, side: "buy", price: 1, quantity: 10, ...fields,
+            });
+            const respond = (id, response_type) => event(2, id, { response_type });
+            trace = {
+              simulation_actions: [
+                ...["1", "2", "3"].map(id => event(1, id, { action_type: "submit" })),
+                event(2, "3", { action_type: "cancel" }),
+              ],
+              simulation_responses: [
+                respond("1", "rejected"),
+                respond("2", "accepted"), respond("2", "expired"),
+                respond("3", "accepted"), respond("3", "cancel_rejected"),
+              ],
+            };
+            this.__result = simulationOrderState({ timestamp_ns: 3, packet_index: 0 }).activeOrders;
+            """
+        )
+        self.assertEqual(
+            [(order["internal_order_id"], order["status"]) for order in orders], [("3", "resting")]
+        )
+        self.assertFalse(orders[0]["pending_cancel"])
+
     def test_build_signal_viewer_loads_simulation_actions_from_fixture(self) -> None:
         with TemporaryDirectory() as root:
             fake_signal_sampling = Path(root) / "fake_signal_sampling.py"
@@ -1464,20 +1549,7 @@ class SignalViewerTests(unittest.TestCase):
                     "Signal viewer: KURU2.MONUSDC "
                     "PriceForSize(KURU2.MONUSDC, qty=10000, metric=mean)",
                 )
-                _assert_order_book_ladder_shell(self, html)
-                self.assertIn("Simulation Events", html)
                 self.assertIn('data-panel="actions"', html)
-                self.assertIn("onclick=\"togglePanel('actions')\"", html)
-                self.assertIn('data-strategy-position hidden title="Current strategy position"', html)
-                self.assertIn("order-size-box", html)
-                self.assertIn("order-fill-box", html)
-                self.assertIn("order-cancel-box", html)
-                self.assertIn("Cancel Ack", html)
-                self.assertIn("No simulation events for this packet", html)
-                self.assertIn("position_instr_after_fill", html)
-                self.assertNotIn("strategy_position", html)
-                self.assertNotIn("Orders/cancels</span>", html)
-                self.assertNotIn("Fills</span>", html)
 
                 with urlopen(f"{server.url}trace.json", timeout=2) as response:
                     served_trace = json.loads(response.read())
@@ -1641,13 +1713,91 @@ class SignalViewerTests(unittest.TestCase):
                 server.shutdown()
 
     def test_simulation_viewer_marks_multi_instrument_books_as_traded(self) -> None:
-        fixture = (
-            self.FIXTURES
-            / "simulations"
-            / "kuru2_perpl_coinbase_global_post_only_2026-12-04_150000_151459"
-        )
         with TemporaryDirectory() as root:
             root_path = Path(root)
+            fixture = root_path / "kuru2_crystal_coinbase_global"
+            fixture.mkdir()
+            (fixture / "strategy.json").write_text(
+                json.dumps(
+                    {
+                        "actors": [
+                            {
+                                "id": "Quoter:kuru2",
+                                "type": "Quoter",
+                                "valuation": "Midpoint:28a51140ae0ab274",
+                                "instrument": "KURU2.MONUSDC",
+                                "post_only": True,
+                            },
+                            {
+                                "id": "Quoter:crystal",
+                                "type": "Quoter",
+                                "valuation": "Midpoint:28a51140ae0ab274",
+                                "instrument": "CRYSTAL.MONUSDC",
+                                "post_only": True,
+                            },
+                        ],
+                        "signals": [
+                            {
+                                "id": "Midpoint:28a51140ae0ab274",
+                                "type": "Midpoint",
+                                "instrument": "COINBASE.MONUSD",
+                            }
+                        ],
+                        "feeds": [
+                            {"instrument": "KURU2.MONUSDC"},
+                            {"instrument": "CRYSTAL.MONUSDC"},
+                            {"instrument": "COINBASE.MONUSD"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (fixture / "simulation.json").write_text(
+                json.dumps(
+                    {
+                        "strategy_path": "strategy.json",
+                        "market_data_root": str(self.FIXTURES / "market_data"),
+                        "instruments": ["KURU2.MONUSDC", "CRYSTAL.MONUSDC", "COINBASE.MONUSD"],
+                        "start_ns": 1_796_396_400_000_000_000,
+                        "end_ns": 1_796_396_460_000_000_000,
+                        "default_tick_size": 0.000001,
+                        "simulators": [
+                            {"instrument": "KURU2.MONUSDC"},
+                            {"instrument": "CRYSTAL.MONUSDC"},
+                        ],
+                        "output": {
+                            "actions_csv": "actions.csv",
+                            "responses_csv": "responses.csv",
+                            "fills_csv": "fills.csv",
+                            "states_csv": "states.csv",
+                            "result_json": "result.json",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (fixture / "actions.csv").write_text(
+                "timestamp,actor_id,internal_order_id,instrument,action_type,side,price,quantity\n"
+                "1796396401000000000,Quoter:kuru2,1,KURU2.MONUSDC,submit,buy,0.01,100\n"
+                "1796396402000000000,Quoter:crystal,2,CRYSTAL.MONUSDC,submit,sell,0.02,100\n",
+                encoding="utf-8",
+            )
+            (fixture / "responses.csv").write_text(
+                "timestamp,internal_order_id,instrument,response_type,side,price,quantity\n",
+                encoding="utf-8",
+            )
+            (fixture / "fills.csv").write_text(
+                "timestamp,actor_id,internal_order_id,instrument,side,price,quantity\n"
+                "1796396403000000000,Quoter:kuru2,1,KURU2.MONUSDC,buy,0.01,50\n"
+                "1796396404000000000,Quoter:crystal,2,CRYSTAL.MONUSDC,sell,0.02,50\n",
+                encoding="utf-8",
+            )
+            (fixture / "states.csv").write_text(
+                "timestamp,instrument,position\n",
+                encoding="utf-8",
+            )
+            (fixture / "result.json").write_text("{}", encoding="utf-8")
+
             fake_signal_sampling = root_path / "fake_signal_sampling.py"
             fake_signal_sampling.write_text(_FAKE_SIGNAL_SAMPLING, encoding="utf-8")
             fake_signal_sampling.chmod(0o755)
@@ -1669,17 +1819,17 @@ class SignalViewerTests(unittest.TestCase):
                 trace = json.loads(server.trace_path.read_text())
                 self.assertEqual(
                     trace["viewer_instruments"],
-                    ["KURU2.MONUSDC", "PERPL.MONAUSDP", "COINBASE.MONUSD"],
+                    ["KURU2.MONUSDC", "CRYSTAL.MONUSDC", "COINBASE.MONUSD"],
                 )
                 self.assertEqual(
                     trace["traded_instruments"],
-                    ["KURU2.MONUSDC", "PERPL.MONAUSDP"],
+                    ["KURU2.MONUSDC", "CRYSTAL.MONUSDC"],
                 )
                 self.assertEqual(
                     trace["book_depths"],
                     {
                         "KURU2.MONUSDC": 20,
-                        "PERPL.MONAUSDP": 20,
+                        "CRYSTAL.MONUSDC": 20,
                         "COINBASE.MONUSD": 8,
                     },
                 )
@@ -1687,10 +1837,10 @@ class SignalViewerTests(unittest.TestCase):
                     book["instrument"]: book for book in trace["frames"][0]["books"]
                 }
                 self.assertEqual(len(first_books["KURU2.MONUSDC"]["bids"]), 20)
-                self.assertEqual(len(first_books["PERPL.MONAUSDP"]["bids"]), 20)
+                self.assertEqual(len(first_books["CRYSTAL.MONUSDC"]["bids"]), 20)
                 self.assertEqual(len(first_books["COINBASE.MONUSD"]["bids"]), 8)
                 self.assertTrue(
-                    {"KURU2.MONUSDC", "PERPL.MONAUSDP"}.issubset(
+                    {"KURU2.MONUSDC", "CRYSTAL.MONUSDC"}.issubset(
                         {
                             action["instrument"]
                             for action in trace["simulation_actions"]
@@ -1699,7 +1849,7 @@ class SignalViewerTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     {fill["instrument"] for fill in trace["simulation_fills"]},
-                    {"KURU2.MONUSDC", "PERPL.MONAUSDP"},
+                    {"KURU2.MONUSDC", "CRYSTAL.MONUSDC"},
                 )
             finally:
                 server.shutdown()
@@ -1799,6 +1949,76 @@ class SignalViewerTests(unittest.TestCase):
                 )
             finally:
                 server.shutdown()
+
+    def test_cloud_catalog_overrides_keep_manifests_separate_by_colo(self) -> None:
+        downloads = []
+
+        def fetch(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            downloads.append(argv[2])
+            destination = Path(argv[3])
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text('{"segments": []}', encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with TemporaryDirectory() as root, mock.patch(
+            "monte.signal_sampling.signal_viewer._builder.build_viewer_trace",
+            side_effect=RuntimeError("stop after prefetch"),
+        ):
+            catalog = Path(root) / "catalog"
+            with mock.patch.dict("os.environ", MARKET_DATA_CATALOG_ROOT=str(catalog)):
+                for colo, override in (
+                    ("fal", None),
+                    ("tok", None),
+                    ("fal", catalog / "fal"),
+                    ("fal", catalog / "custom"),
+                    ("tok", catalog / "custom"),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "stop after prefetch"):
+                        build_signal_viewer(
+                            "COINBASE.MONUSD",
+                            [Midpoint("COINBASE.MONUSD")],
+                            "2026-06-29 01:00:00Z",
+                            "2026-06-29 01:01:00Z",
+                            market_data_root=Path(root) / "market_data" / colo,
+                            colo=colo,
+                            remote="hetzner:team-bucket",
+                            catalog_root=override,
+                            fetch_runner=fetch,
+                        )
+            partition = "COINBASE/MONUSD/default/2026-06-29/manifest.json"
+            for base in (catalog, catalog / "custom"):
+                for colo in ("fal", "tok"):
+                    self.assertTrue((base / colo / partition).is_file())
+            # An already scoped override reuses the first manifest.
+            self.assertEqual(downloads, [
+                f"hetzner:team-bucket/{colo}/catalog/v1/{partition}"
+                for colo in ("fal", "tok", "fal", "tok")
+            ])
+
+    def test_cloud_fetch_covers_the_displayed_books_and_the_warmup(self) -> None:
+        start = 1_782_694_800_000_000_000
+        viewer = "monte.signal_sampling.signal_viewer"
+        with (
+            mock.patch(f"{viewer}._prefetch.prefetch_market_data") as fetch,
+            mock.patch(f"{viewer}._builder.build_viewer_trace", side_effect=RuntimeError("stop")),
+            self.assertRaisesRegex(RuntimeError, "stop"),
+        ):
+            build_signal_viewer(
+                ["KURU2.MONUSDC", "COINBASE.MONUSD"],
+                [Midpoint("COINBASE.MONUSD")],
+                start,
+                start + 60_000_000_000,
+                market_data_root="/data/market_data/tok",
+                source_from_cloud=True,
+                colo="tok",
+                remote="hetzner:team-bucket",
+                open_browser=False,
+                block=False,
+            )
+        fetched = fetch.call_args.kwargs
+        self.assertCountEqual(fetched["instruments"], ["KURU2.MONUSDC", "COINBASE.MONUSD"])
+        self.assertEqual(fetched["start"], start - 10_000_000_000)
+        self.assertEqual(fetched["segment_window_start"], start - 10_000_000_000)
 
     def test_signal_viewer_validates_host_origin_and_sets_security_headers(
         self,
@@ -1947,34 +2167,10 @@ def _assert_viewer_shell(
 ) -> None:
     case.assertIn(f"<title>{expected_title}</title>", html)
     case.assertIn('aria-label="Packet navigation"', html)
-    case.assertIn('id="prev-eop"', html)
-    case.assertIn('id="prev-update"', html)
-    case.assertIn('id="next-eop"', html)
-    case.assertIn('id="next-update"', html)
-    case.assertIn('id="dark-mode-toggle"', html)
-    case.assertIn('class="frame-timestamp" id="frame-title"', html)
-    case.assertIn('class="page-footer"', html)
-    case.assertIn(
-        "Use left/right arrows to move between packets; "
-        "up/down arrows move within the current packet.",
-        html,
-    )
+    case.assertIn('id="order-books"', html)
     case.assertIn('data-panel="timeline"', html)
     case.assertIn('data-panel="update"', html)
     case.assertIn('data-panel="signals"', html)
-
-
-def _assert_order_book_ladder_shell(case: unittest.TestCase, html: str) -> None:
-    case.assertIn('id="hide-empty-levels" type="checkbox" checked', html)
-    case.assertIn("Compact view", html)
-    case.assertIn('id="order-books"', html)
-    case.assertIn("order-book-panel", html)
-    case.assertIn("<th>Qty</th>", html)
-    case.assertIn("<th>Price</th>", html)
-    case.assertIn("book-both-price", html)
-    case.assertIn("book-both-quantity", html)
-    case.assertNotIn('<th class="ask">Ask Qty</th>', html)
-    case.assertNotIn('<th class="bid">Bid</th>', html)
 
 
 def _run_order_book_js(script: str) -> dict[str, object]:

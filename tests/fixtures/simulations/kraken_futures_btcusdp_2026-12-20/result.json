@@ -1,0 +1,22 @@
+{
+  "closed_usd": -46.777545799999984,
+  "instr_stats": {
+    "KRAKEN.BTCUSDP": {
+      "aggr_volume": 0.0,
+      "ending_mark_price": 46612.5,
+      "ending_position": 0.001,
+      "max_position": 0.001,
+      "min_position": -0.004,
+      "num_cancel_attempts": 36,
+      "num_cancel_rejects": 0,
+      "num_cancel_successes": 18,
+      "num_fills": 18,
+      "num_submit_attempts": 47,
+      "num_submit_rejects": 12,
+      "num_submit_successes": 35,
+      "pass_volume": 0.017000000000000008,
+      "volume": 0.017000000000000008
+    }
+  },
+  "pnl": -0.16504579999998015
+}

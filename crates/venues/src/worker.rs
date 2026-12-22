@@ -26,7 +26,7 @@ use monte_execution::{
 };
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Requests queued ahead of the worker; a full queue is an error, never a block.
 pub(crate) const COMMAND_CAPACITY: usize = 1024;
@@ -264,6 +264,14 @@ impl WorkerOutput {
         live_wake::wake();
     }
 
+    /// Report a batch whose events may have been observed on different reads.
+    pub(crate) fn emit_observed(&self, events: impl IntoIterator<Item = (VenueEvent, Timestamp)>) {
+        for (event, observed) in events {
+            self.send_event(event, observed);
+        }
+        live_wake::wake();
+    }
+
     fn send_event(&self, event: VenueEvent, observed: Timestamp) {
         let timing = ResponseLifecycleTimestamps {
             answer_observed_ts: Some(observed),
@@ -323,6 +331,15 @@ impl WorkerOutput {
             self.stopped = true;
             let _ = self.fatal.send(fatal);
             live_wake::wake();
+        }
+    }
+
+    // Cleanup can fail independently after the session has already stopped.
+    pub(crate) fn cleanup_failed(&mut self, error: ExecutionError) {
+        if self.stopped {
+            let _ = self.fatal.send(error);
+        } else {
+            self.stop(error);
         }
     }
 
@@ -418,16 +435,24 @@ impl UntimedRequests {
     }
 }
 
+pub(crate) type SweepResult = Result<Option<usize>, ExecutionError>;
+
 /// A venue whose client runs on its own thread. See the module docs.
 pub struct WorkerVenue {
     name: &'static str,
-    /// `None` only while dropping, so the worker sees the queue close.
+    /// Closed on drop or when requesting the final sweep.
     commands: Option<Box<dyn CommandQueue>>,
+    /// Post-shutdown sweep hook, run once if shutdown leaves orders unresolved.
+    shutdown_sweep: Option<Sender<Sender<SweepResult>>>,
+    // Local refusals share the worker's queues so both poll methods see them in order.
+    local_events: Sender<TimedOrderEvent>,
+    local_timings: Sender<TimedActionLifecycle>,
     events: Receiver<TimedOrderEvent>,
     timings: Receiver<TimedActionLifecycle>,
     venue_times: Receiver<VenueTime>,
     fatal: Receiver<ExecutionError>,
     health: Option<ExecutionError>,
+    verify_shutdown: bool,
     /// What the worker's sends have spent on gas; zero on a venue without gas.
     gas_spent: GasSpent,
     worker: Option<JoinHandle<()>>,
@@ -447,8 +472,8 @@ impl WorkerVenue {
         let (venue_time_tx, venue_times) = mpsc::channel();
         let (fatal_tx, fatal) = mpsc::channel();
         let output = WorkerOutput {
-            events: event_tx,
-            timings: timing_tx,
+            events: event_tx.clone(),
+            timings: timing_tx.clone(),
             venue_times: venue_time_tx,
             fatal: fatal_tx,
             stopped: false,
@@ -460,20 +485,83 @@ impl WorkerVenue {
         Ok(Self {
             name,
             commands: Some(Box::new(commands)),
+            shutdown_sweep: None,
+            local_events: event_tx,
+            local_timings: timing_tx,
             events,
             timings,
             venue_times,
             fatal,
             health: None,
+            verify_shutdown: false,
             gas_spent: GasSpent::default(),
             worker: Some(worker),
         })
+    }
+
+    pub(crate) fn with_verified_shutdown(mut self) -> Self {
+        self.verify_shutdown = true;
+        self
+    }
+
+    /// Stop accepting commands and wait for the session's final account sweep.
+    pub fn verify_shutdown(&mut self) -> Result<(), ExecutionError> {
+        if !self.verify_shutdown {
+            return Ok(());
+        }
+        self.commands = None;
+        if let Some(worker) = self.worker.take() {
+            worker
+                .join()
+                .map_err(|_| ExecutionError::new("venue worker panicked during shutdown"))?;
+        }
+        // The session fault may already have been observed by check_health.
+        // Joining guarantees any subsequent sweep failure is available too.
+        for error in self.fatal.try_iter() {
+            self.health = Some(match self.health.take() {
+                Some(initial) => ExecutionError::new(format!("{initial}; {error}")),
+                None => error,
+            });
+        }
+        self.check_health()
     }
 
     /// Report `gas_spent`, which the worker's sends add to.
     pub(crate) fn with_gas_spent(mut self, gas_spent: GasSpent) -> Self {
         self.gas_spent = gas_spent;
         self
+    }
+
+    pub(crate) fn with_shutdown_sweep(mut self, sweep: Sender<Sender<SweepResult>>) -> Self {
+        self.shutdown_sweep = Some(sweep);
+        self
+    }
+
+    /// Request the final sweep once. Bound the wait before other venues get
+    /// their turn. Drop still joins the worker while it may be signing.
+    pub fn sweep_after_shutdown(&mut self) -> SweepResult {
+        self.request_sweep(Duration::from_secs(60))
+    }
+
+    fn request_sweep(&mut self, timeout: Duration) -> SweepResult {
+        let Some(sweep) = self.shutdown_sweep.take() else {
+            return Ok(None);
+        };
+        // Publish the request separately before closing the command queue.
+        // Even a full queue can then drain in order before the worker sweeps.
+        let (reply, result) = mpsc::channel();
+        sweep
+            .send(reply)
+            .map_err(|_| self.error("worker stopped before shutdown sweep"))?;
+        self.commands = None;
+        result.recv_timeout(timeout).map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => self.error(&format!(
+                "worker shutdown sweep timed out after {timeout:?}"
+            )),
+            mpsc::RecvTimeoutError::Disconnected => {
+                self.error("worker exited during shutdown sweep")
+            }
+        })?
     }
 
     /// What the worker's sends have spent on gas so far.
@@ -491,6 +579,34 @@ impl WorkerVenue {
         let Some(commands) = &self.commands else {
             return Err(self.error("venue thread has stopped"));
         };
+        let submit = match &command {
+            WorkerCommand::Submit(request) => Some(request),
+            WorkerCommand::Replace(request) => Some(&request.submit),
+            WorkerCommand::Cancel(_) | WorkerCommand::CancelAll(_) => None,
+        };
+        if let Some(request) = submit
+            && let Err(error) = request.validate_post_only()
+        {
+            // Report a local refusal just like the worker, including the unsent
+            // action timing and the parent's rollback for a replacement.
+            let now = now_timestamp_ns();
+            let _ = self.local_timings.send(TimedActionLifecycle::new(
+                request.internal_order_id.clone(),
+                ActionLifecycleTimestamps::default(),
+            ));
+            let reason = RejectReason::InvalidOrder(error.message().to_owned());
+            for event in command.rejected(now, reason) {
+                let _ = self.local_events.send(TimedOrderEvent::new(
+                    event,
+                    ResponseLifecycleTimestamps {
+                        answer_observed_ts: Some(now),
+                        ..ResponseLifecycleTimestamps::default()
+                    },
+                ));
+            }
+            live_wake::wake();
+            return Ok(());
+        }
         commands.try_push(command).map_err(|error| match error {
             QueueError::Full => self.error("request queue is full"),
             QueueError::Disconnected => self.error("venue thread has stopped"),
@@ -624,6 +740,96 @@ mod tests {
             post_only: true,
             reference_price: None,
         }
+    }
+
+    #[test]
+    fn post_only_ioc_is_refused_without_forwarding_submit_or_replace() {
+        let (commands, rx) = mpsc::sync_channel(4);
+        let mut venue = WorkerVenue::spawn("Test", "test-local-reject", commands, |_| {}).unwrap();
+
+        let mut invalid = submit("ioc");
+        invalid.time_in_force = TimeInForce::Ioc;
+        venue.submit(invalid.clone()).unwrap();
+        let events = venue.poll_with_timing();
+        assert!(matches!(
+            &events[0].event,
+            OrderEvent::Rejected { internal_order_id, reason: RejectReason::InvalidOrder(_), .. }
+                if internal_order_id.as_str() == "ioc"
+        ));
+        assert!(events[0].timing.answer_observed_ts.is_some());
+        assert_eq!(events[0].timing.venue_ts, None);
+
+        let parent = submit("parent");
+        venue.submit(parent.clone()).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(WorkerCommand::Submit(order)) if order == parent));
+        venue
+            .replace(ReplaceOrderRequest {
+                cancel: CancelOrderRequest {
+                    timestamp: parent.timestamp,
+                    internal_order_id: parent.internal_order_id,
+                    venue_order_id: Some("resting".into()),
+                    actor_id: parent.actor_id,
+                    instrument: parent.instrument,
+                    side: parent.side,
+                },
+                submit: SubmitOrderRequest {
+                    internal_order_id: InternalOrderId::from("child"),
+                    order_type: OrderType::Ioc,
+                    ..invalid
+                },
+            })
+            .unwrap();
+        assert!(matches!(
+            venue.poll().as_slice(),
+            [
+                OrderEvent::CancelRejected { internal_order_id: parent, reason: RejectReason::BatchRolledBack, .. },
+                OrderEvent::Rejected { internal_order_id: child, reason: RejectReason::InvalidOrder(_), .. }
+            ] if parent.as_str() == "parent" && child.as_str() == "child"
+        ));
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(
+            wait_for_timings(&mut venue, 2),
+            [("ioc".to_owned(), false), ("child".to_owned(), false)]
+        );
+        venue.check_health().unwrap();
+    }
+
+    #[test]
+    fn verified_shutdown_preserves_both_session_and_cleanup_errors() {
+        let (commands, _rx) = mpsc::sync_channel(1);
+        let mut venue = WorkerVenue::spawn("Test", "test-cleanup", commands, |mut output| {
+            output.stop(ExecutionError::new("session lost"));
+            output.cleanup_failed(ExecutionError::new("sweep failed"));
+        })
+        .unwrap()
+        .with_verified_shutdown();
+        let error = venue.verify_shutdown().unwrap_err();
+        assert!(error.message().contains("session lost"), "{error}");
+        assert!(error.message().contains("sweep failed"), "{error}");
+    }
+
+    #[test]
+    fn full_command_queue_does_not_block_the_shutdown_sweep_deadline() {
+        let (commands, command_rx) = mpsc::sync_channel(1);
+        let (sweep, requests) = mpsc::channel::<Sender<SweepResult>>();
+        let (release, blocked) = mpsc::channel();
+        let (done, completed) = mpsc::channel();
+        let mut venue = WorkerVenue::spawn("Test", "test-full-queue", commands, move |_| {
+            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(command_rx.recv().is_ok());
+            assert!(command_rx.recv().is_err());
+            let reply = requests.try_recv().unwrap();
+            assert!(reply.send(Ok(Some(1))).is_err());
+            done.send(()).unwrap();
+        })
+        .unwrap()
+        .with_shutdown_sweep(sweep);
+        venue.submit(submit("a")).unwrap();
+        assert!(venue.submit(submit("b")).is_err());
+        let error = venue.request_sweep(Duration::ZERO).unwrap_err();
+        assert!(error.message().contains("timed out"), "{error}");
+        release.send(()).unwrap();
+        completed.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
     /// The worker times each request it handles; the strategy side reports

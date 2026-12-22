@@ -93,6 +93,9 @@ impl Session {
         })?;
 
         self.settle_orders_and_position().await?;
+        // Refuse anything queued during the final position/balance read so
+        // stale pre-recovery orders never enter `trade()`.
+        self.reject_pending_commands()?;
         // Refresh silence timers so a long REST settlement does not trigger
         // an immediate silence disconnect on the first heartbeat back in trade().
         self.last_private_frame = Instant::now();

@@ -12,7 +12,7 @@ mod transitions;
 mod venue;
 
 pub use error::{BatchSendError, ExecutionError, OrderManagerError};
-pub use event::{FillLiquidity, OrderEvent};
+pub use event::{FillLiquidity, GroupFill, OrderEvent};
 pub use fees::FeeBps;
 pub use limits::{ExecutionLimits, GuardedExecutionVenue};
 pub use manager::{OrderManager, PRUNED_ORDER_RETENTION_NS, actor_order_status};

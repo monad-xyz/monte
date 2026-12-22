@@ -43,6 +43,9 @@ use std::collections::BTreeMap;
 /// a backlog while finalized blocks stop arriving.
 const PENDING_HEIGHTS: usize = 64;
 
+/// Maximum distinct competing proposals retained at a single block height.
+const MAX_PENDING_PER_HEIGHT: usize = 16;
+
 /// One packet the finalized path published for a block, kept for the
 /// proposed channel to check its own against, or to forward if it never
 /// applied that block.
@@ -163,6 +166,8 @@ pub(crate) struct Speculator<V: OnchainVenue, S: LiveSink> {
     /// Bumped whenever the book is taken from the engine, so logs fetched
     /// before, with the filters of the time, are not applied after.
     generation: u64,
+    /// Last finalized `engine.verify_generation()` observed on take/resync.
+    last_verify_generation: u64,
     resyncs: u64,
 }
 
@@ -176,6 +181,7 @@ impl<V: OnchainVenue, S: LiveSink> Speculator<V, S> {
             snapshot_ns,
             last_received_ns: 0,
             generation: 0,
+            last_verify_generation: 0,
             resyncs: 0,
         }
     }
@@ -212,11 +218,17 @@ impl<V: OnchainVenue, S: LiveSink> Speculator<V, S> {
             return;
         }
         let competing = self.pending.entry(block.number).or_default();
-        if !competing.iter().any(|seen| seen.hash == block.hash) {
+        if !competing
+            .iter()
+            .any(|seen| seen.hash.eq_ignore_ascii_case(&block.hash))
+        {
+            if competing.len() >= MAX_PENDING_PER_HEIGHT {
+                competing.remove(0);
+            }
             competing.push(block);
         }
         while self.pending.len() > PENDING_HEIGHTS {
-            self.pending.pop_first();
+            self.pending.pop_last();
         }
     }
 
@@ -239,7 +251,32 @@ impl<V: OnchainVenue, S: LiveSink> Speculator<V, S> {
     /// Its receipts never arrived in time: the finalized path supplies it.
     pub(crate) fn give_up(&mut self, block: &ProposedBlock) {
         if let Some(competing) = self.pending.get_mut(&block.number) {
-            competing.retain(|seen| seen.hash != block.hash);
+            competing.retain(|seen| !seen.hash.eq_ignore_ascii_case(&block.hash));
+            if competing.is_empty() {
+                self.pending.remove(&block.number);
+            }
+        }
+    }
+
+    /// Handle an explicit notice that a proposed block was abandoned before
+    /// finalization. Drops it if still pending; if it was already applied to
+    /// the proposed channel's book, resyncs immediately from the engine's
+    /// finalized book on a new publisher session.
+    pub(crate) fn on_abandoned(&mut self, engine: &Engine<V>, number: u64, hash: &str) {
+        if let Some(competing) = self.pending.get_mut(&number) {
+            competing.retain(|seen| !seen.hash.eq_ignore_ascii_case(hash));
+            if competing.is_empty() {
+                self.pending.remove(&number);
+            }
+        }
+        let applied = self.book.as_ref().is_some_and(|book| {
+            book.chain
+                .iter()
+                .any(|entry| entry.number == number && entry.hash.eq_ignore_ascii_case(hash))
+        });
+        if applied {
+            let reason = format!("proposed block {number} ({hash}) was abandoned");
+            self.resync(engine, &reason);
         }
     }
 
@@ -271,13 +308,26 @@ impl<V: OnchainVenue, S: LiveSink> Speculator<V, S> {
             hash: block.hash.clone(),
             timestamp_ns: block.timestamp_ns,
         };
-        // As the engine does: a block with none of the venue's logs matters
-        // only if the venue scheduled work there, such as an order expiry.
-        let scheduled = venue
-            .next_scheduled_block(&book.state, block.number - 1)
-            .is_some_and(|due| due <= block.number);
         let mut published = Vec::new();
-        if !logs.is_empty() || scheduled {
+        // Match the finalized path's aligned boundaries before processing logs.
+        // snapshot_if_due advances next_snapshot_ns after this block.
+        let mut boundary = book.next_snapshot_ns;
+        while boundary <= block.timestamp_ns {
+            for (index, update) in venue.live_boundary(&mut book.state, boundary, block.number) {
+                let market = &venue.markets()[index];
+                published.push((market.dir.clone(), vec![update.clone()]));
+                self.sink.publish(
+                    venue.exchange(),
+                    venue.market_type(),
+                    market,
+                    boundary,
+                    receive_now(&mut self.last_received_ns),
+                    vec![update],
+                );
+            }
+            boundary += self.snapshot_ns;
+        }
+        if !logs.is_empty() {
             let live = venue.apply_block_live(&mut book.state, &header, logs)?;
             let mut by_market: BTreeMap<usize, Vec<MarketDataUpdate>> = BTreeMap::new();
             for (index, update) in live {
@@ -322,6 +372,11 @@ impl<V: OnchainVenue, S: LiveSink> Speculator<V, S> {
         let finalized = engine.last_block().clone();
         if market_dirs(engine.venue()) != book.markets {
             self.resync(engine, "the market list changed");
+            return Ok(());
+        }
+        if engine.verify_generation() != self.last_verify_generation {
+            self.last_verify_generation = engine.verify_generation();
+            self.resync(engine, "finalized book updated during boundary verification");
             return Ok(());
         }
         let mut by_block: BTreeMap<u64, Vec<Forwarded>> = BTreeMap::new();
@@ -407,6 +462,7 @@ impl<V: OnchainVenue, S: LiveSink> Speculator<V, S> {
     fn take_engine_book(&mut self, engine: &Engine<V>) {
         let base = engine.last_block().clone();
         self.generation += 1;
+        self.last_verify_generation = engine.verify_generation();
         self.pending = self.pending.split_off(&(base.number + 1));
         self.book = Some(Book {
             state: engine.state().clone(),

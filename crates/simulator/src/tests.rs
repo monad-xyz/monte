@@ -4,7 +4,7 @@ use monte_core::{
     ActorId, InstrumentId, InternalOrderId, OrderId, OrderType, Side, TimeInForce, Timestamp,
     VenueOrderId,
 };
-use monte_engine::{BookSnapshot, KuruTradeOrderUpdate, MarketDataUpdate, PerplSourceEventType};
+use monte_engine::{BookSnapshot, CrystalSourceEventType, KuruTradeOrderUpdate, MarketDataUpdate};
 use monte_execution::{
     CancelOrderRequest, ExecutionVenue, FillLiquidity, Gateway, GenericCancel, GenericOrder,
     GenericReplace, ORDER_ALREADY_FILLED_REASON, OrderEvent, OrderRequest,
@@ -23,7 +23,7 @@ fn multi_instrument_simulator_routes_requests_by_instrument() {
             OrderBookExchangeSimulatorConfig::new(1, 0),
         ),
         (
-            InstrumentId::from("PERPL.MONAUSDP"),
+            InstrumentId::from("CRYSTAL.MONUSDC"),
             OrderBookExchangeSimulatorConfig::new(0, 0),
         ),
     ])
@@ -33,7 +33,7 @@ fn multi_instrument_simulator_routes_requests_by_instrument() {
         .submit(submit_request("kuru-1", "KURU1.MONUSDC", Side::Buy))
         .unwrap();
     simulator
-        .submit(submit_request("perpl-1", "PERPL.MONAUSDP", Side::Sell))
+        .submit(submit_request("crystal-1", "CRYSTAL.MONUSDC", Side::Sell))
         .unwrap();
     simulator.advance_to(1_000_001);
 
@@ -53,7 +53,7 @@ fn multi_instrument_simulator_routes_requests_by_instrument() {
         OrderEvent::Accepted {
             internal_order_id,
             ..
-        } if internal_order_id == &InternalOrderId::from("perpl-1")
+        } if internal_order_id == &InternalOrderId::from("crystal-1")
     )));
     assert_eq!(
         simulator
@@ -382,7 +382,7 @@ fn negative_fill_delta_requires_request_latencies_at_least_lookahead() {
             .validate()
             .unwrap_err()
             .to_string()
-            .contains("submit_latency_to_md_ms")
+            .contains("submit_latency_ms")
     );
     assert!(
         OrderBookExchangeSimulatorConfig::new(5, 4)
@@ -390,16 +390,7 @@ fn negative_fill_delta_requires_request_latencies_at_least_lookahead() {
             .validate()
             .unwrap_err()
             .to_string()
-            .contains("cancel_latency_to_md_ms")
-    );
-    assert!(
-        OrderBookExchangeSimulatorConfig::new(5, 5)
-            .with_modify_latency_to_md_ms(4)
-            .with_fill_delta_vs_md_ms(-5)
-            .validate()
-            .unwrap_err()
-            .to_string()
-            .contains("modify_latency_to_md_ms")
+            .contains("cancel_latency_ms")
     );
     assert!(
         OrderBookExchangeSimulatorConfig::new(5, 5)
@@ -407,6 +398,40 @@ fn negative_fill_delta_requires_request_latencies_at_least_lookahead() {
             .validate()
             .is_ok()
     );
+}
+
+#[test]
+fn batch_poll_checks_every_instrument_and_preserves_future_responses() {
+    let mut venue = MultiInstrumentOrderBookExchangeSimulator::new([
+        (
+            InstrumentId::from("BYBIT.ETHUSDTP"),
+            OrderBookExchangeSimulatorConfig::new(0, 0).on_venue_time(3),
+        ),
+        (
+            InstrumentId::from("BYBIT.BTCUSDTP"),
+            OrderBookExchangeSimulatorConfig::new(0, 0).on_venue_time(5),
+        ),
+    ])
+    .unwrap();
+    assert!(!venue.has_pollable_events(None));
+    for instrument in ["BYBIT.ETHUSDTP", "BYBIT.BTCUSDTP"] {
+        venue
+            .submit(submit_request(instrument, instrument, Side::Buy))
+            .unwrap();
+    }
+    assert_eq!(venue.next_work_timestamp(), Some(1));
+    venue.advance_to(1);
+    assert_eq!(venue.next_work_timestamp(), Some(3_000_001));
+    assert!(venue.has_pollable_events(None));
+    assert!(!venue.has_pollable_events(Some(3_000_000)));
+    assert!(venue.has_pollable_events(Some(3_000_001)));
+    assert_eq!(venue.poll_until(3_000_001).len(), 1);
+    assert_eq!(venue.next_work_timestamp(), Some(5_000_001));
+    assert!(!venue.has_pollable_events(Some(5_000_000)));
+    assert!(venue.has_pollable_events(Some(5_000_001)));
+    assert_eq!(venue.poll().len(), 1);
+    assert_eq!(venue.next_work_timestamp(), None);
+    assert!(!venue.has_pollable_events(None));
 }
 
 #[test]
@@ -442,6 +467,8 @@ fn on_venue_time_every_response_reaches_the_strategy_after_the_response_latency(
     );
     assert!(simulator.live_order(&local_order_id).is_none());
     assert_eq!(simulator.fill_log()[0].timestamp, 10);
+    assert!(!simulator.has_events_until(3_000_009));
+    assert!(simulator.has_events_until(3_000_010));
     assert!(simulator.poll_events_until(3_000_009).is_empty());
     let events = simulator.poll_events_until(3_000_010);
     assert_eq!(events.len(), 1);
@@ -484,7 +511,7 @@ fn a_metered_instrument_pays_gas_for_its_own_requests_in_each_batch() {
     let mut simulator = MultiInstrumentOrderBookExchangeSimulator::new(vec![
         (kuru.clone(), OrderBookExchangeSimulatorConfig::new(0, 0)),
         (
-            InstrumentId::from("PERPL.MONAUSDP"),
+            InstrumentId::from("CRYSTAL.MONUSDC"),
             OrderBookExchangeSimulatorConfig::new(0, 0),
         ),
     ])
@@ -499,12 +526,12 @@ fn a_metered_instrument_pays_gas_for_its_own_requests_in_each_batch() {
     simulator
         .send_batch(&[
             OrderRequest::Submit(submit_request("kuru-1", "KURU1.MONUSDC", Side::Buy)),
-            OrderRequest::Submit(submit_request("perpl-1", "PERPL.MONAUSDP", Side::Sell)),
+            OrderRequest::Submit(submit_request("crystal-1", "CRYSTAL.MONUSDC", Side::Sell)),
             OrderRequest::Submit(submit_request("kuru-2", "KURU1.MONUSDC", Side::Sell)),
         ])
         .unwrap();
 
-    // The Perpl request is neither metered nor counted toward Kuru's batch.
+    // The Crystal request is neither metered nor counted toward Kuru's batch.
     assert_eq!(simulator.gas()[&kuru], SimulatedGas { calls: 2, gas: 400 });
     assert_eq!(simulator.gas().len(), 1);
     assert_eq!(simulator.submitted_order_count(), 3);
@@ -525,7 +552,7 @@ fn a_metered_instrument_pays_gas_for_its_own_requests_in_each_batch() {
             OrderBookExchangeSimulatorConfig::new(0, 0)
         )])
         .unwrap()
-        .with_gas_limits(InstrumentId::from("PERPL.MONAUSDP"), Box::new(|_| vec![]))
+        .with_gas_limits(InstrumentId::from("CRYSTAL.MONUSDC"), Box::new(|_| vec![]))
         .is_err()
     );
 }
@@ -539,7 +566,10 @@ fn only_a_supported_instrument_simulates_on_venue_time() {
         )])
     };
     assert!(on_venue_time("HYPERLIQUID.BTCUSDCP").is_ok());
-    for instrument in ["BINANCE.BTCUSDT", "PERPL.MONAUSDP", "KURU2.MONUSDC"] {
+    assert!(on_venue_time("LIGHTER.BTCUSDCP").is_ok());
+    assert!(on_venue_time("BINANCE.BTCUSDT").is_ok());
+    assert!(on_venue_time("COINBASE.BTCUSD").is_ok());
+    for instrument in ["HELLOTRADE.BTCUSDCP", "CRYSTAL.MONUSDC", "KURU2.MONUSDC"] {
         assert!(
             on_venue_time(instrument)
                 .err()
@@ -831,10 +861,10 @@ fn trade_removes_stale_real_orders_so_post_only_bids_rest() {
     // at 50 under a market trading near 100. The strategy's feed drops it at
     // the first trade, so the simulator must too, or every post-only bid above
     // 50 is rejected for crossing it.
-    let mut simulator = perpl_simulator();
+    let mut simulator = crystal_simulator();
     simulator.on_book_snapshot(&BookSnapshot::new(
         0,
-        PERPL,
+        CRYSTAL,
         vec![FeedBookLevel::new(99.0, vec![BookOrder::new("bid", 1.0)])],
         vec![
             FeedBookLevel::new(50.0, vec![BookOrder::new("stale-ask", 1.0)]),
@@ -856,7 +886,7 @@ fn trade_removes_stale_real_orders_so_post_only_bids_rest() {
     );
 
     simulator.on_market_data_update(&MarketDataUpdate::trade_update(
-        PERPL,
+        CRYSTAL,
         TradeUpdate::new(2, Side::Buy, 101.0, 0.5),
     ));
     assert!(simulator.real_queue(Side::Sell, 50.0).is_empty());
@@ -886,19 +916,19 @@ fn trade_removes_stale_real_orders_so_post_only_bids_rest() {
 
 #[test]
 fn resting_order_removes_stale_real_orders_on_the_other_side() {
-    let mut simulator = perpl_simulator();
+    let mut simulator = crystal_simulator();
     simulator.on_book_snapshot(&BookSnapshot::new(
         0,
-        PERPL,
+        CRYSTAL,
         vec![
             FeedBookLevel::new(150.0, vec![BookOrder::new("stale-bid", 1.0)]),
             FeedBookLevel::new(99.0, vec![BookOrder::new("bid", 1.0)]),
         ],
         vec![FeedBookLevel::new(101.0, vec![BookOrder::new("ask", 1.0)])],
     ));
-    simulator.on_market_data_update(&MarketDataUpdate::perpl_order_update(
-        PERPL,
-        PerplSourceEventType::OrderPlaced,
+    simulator.on_market_data_update(&MarketDataUpdate::crystal_order_update(
+        CRYSTAL,
+        CrystalSourceEventType::OrderPlaced,
         OrderBookUpdate::new(
             BookUpdate::new(2, Side::Sell, 102.0, 0.0, 2.0),
             "new-ask",
@@ -923,11 +953,11 @@ fn resting_order_removes_stale_real_orders_on_the_other_side() {
 /// below positive ones, and nothing crosses a NaN.
 #[test]
 fn crossed_order_lookup_matches_a_full_scan() {
-    let mut simulator = perpl_simulator();
+    let mut simulator = crystal_simulator();
     let level = |price: f64, id: &str| FeedBookLevel::new(price, vec![BookOrder::new(id, 1.0)]);
     simulator.on_book_snapshot(&BookSnapshot::new(
         0,
-        PERPL,
+        CRYSTAL,
         vec![
             level(150.0, "b150"),
             level(100.0, "b100"),
@@ -1049,6 +1079,20 @@ fn post_only_submit_reports_crossing_simulated_only_liquidity() {
             transaction_hash: None,
         }]
     );
+}
+
+#[test]
+fn post_only_ioc_is_rejected_before_scheduling() {
+    let mut simulator = simulator(0, 0);
+    let request = SubmitOrderRequest {
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        post_only: true,
+        ..submit_request("ioc", "KURU1.MONUSDC", Side::Buy)
+    };
+    let error = simulator.submit(request).unwrap_err();
+    assert!(error.message().contains("cannot be post_only"));
+    assert_eq!(simulator.submitted_order_count(), 0);
 }
 
 #[test]
@@ -1384,7 +1428,7 @@ fn post_only_replace_that_would_cross_leaves_the_parent_resting() {
 fn cancel_of_the_new_order_before_its_replace_arrives_cancels_both() {
     let mut simulator = OrderBookExchangeSimulator::new(
         "KURU1.MONUSDC",
-        OrderBookExchangeSimulatorConfig::new(0, 1).with_modify_latency_to_md_ms(5),
+        explicit_latencies(5, 0, 1),
     );
     simulator
         .submit_order(
@@ -1394,7 +1438,7 @@ fn cancel_of_the_new_order_before_its_replace_arrives_cancels_both() {
         .unwrap();
     simulator.advance_to(1);
     simulator.poll_order_events();
-    simulator.replace(replace_request(10, 99.5, false)).unwrap();
+    simulator.replace(replace_request(10, 99.5, true)).unwrap();
     simulator
         .cancel_order(
             20,
@@ -1431,10 +1475,10 @@ fn cancel_of_the_new_order_before_its_replace_arrives_cancels_both() {
     );
 }
 
-const PERPL: &str = "PERPL.BTCAUSDP";
+const CRYSTAL: &str = "CRYSTAL.WBTCUSDC";
 
-fn perpl_simulator() -> OrderBookExchangeSimulator {
-    OrderBookExchangeSimulator::new(PERPL, OrderBookExchangeSimulatorConfig::new(0, 0))
+fn crystal_simulator() -> OrderBookExchangeSimulator {
+    OrderBookExchangeSimulator::new(CRYSTAL, OrderBookExchangeSimulatorConfig::new(0, 0))
 }
 
 fn post_only_bid(internal_order_id: &str, timestamp: Timestamp, price: f64) -> SubmitOrderRequest {
@@ -1442,7 +1486,7 @@ fn post_only_bid(internal_order_id: &str, timestamp: Timestamp, price: f64) -> S
         timestamp,
         post_only: true,
         price,
-        ..submit_request(internal_order_id, PERPL, Side::Buy)
+        ..submit_request(internal_order_id, CRYSTAL, Side::Buy)
     }
 }
 
@@ -1632,7 +1676,7 @@ fn filled_quantities(events: &[OrderEvent]) -> Vec<(String, f64)> {
 fn ahead(simulator: &OrderBookExchangeSimulator, local_order_id: &str) -> Option<f64> {
     simulator
         .live_order(&InternalOrderId::from(local_order_id))
-        .and_then(|order| order.level_queue)
+        .and_then(|order| order.level_queue.as_ref())
         .and_then(crate::simulator::LevelQueuePosition::ahead)
 }
 
@@ -1970,11 +2014,398 @@ fn bid_behind_five(instrument: &str) -> OrderBookExchangeSimulator {
     simulator
 }
 
+#[test]
+fn level_deltas_count_each_trade_once_in_either_arrival_order() {
+    for instrument in ["ATLAS.BTCUSDTP", "ATLAS.ZROUSDT", "KUCOIN.BTCUSDTP"] {
+        let mut simulator = bid_behind_five(instrument);
+        // BBO shows two gone before the print.
+        level_changes(&mut simulator, 3 * MS, &[(Side::Buy, 100.0, 3.0)]);
+        level_trade(&mut simulator, 9 * MS, Side::Sell, 100.0, 2.0);
+        assert_eq!(ahead(&simulator, "bid"), Some(3.0));
+
+        // The next print precedes the depth change. An intervening ask
+        // update leaves the bid intact.
+        level_trade(&mut simulator, 20 * MS, Side::Sell, 100.0, 2.0);
+        level_changes(&mut simulator, 25 * MS, &[(Side::Sell, 101.0, 2.0)]);
+        level_changes(&mut simulator, 40 * MS, &[(Side::Buy, 100.0, 1.0)]);
+        assert_eq!(ahead(&simulator, "bid"), Some(1.0));
+        assert!(filled_quantities(&simulator.poll_events()).is_empty());
+
+        level_trade(&mut simulator, 41 * MS, Side::Sell, 100.0, 2.0);
+        let fills = filled_quantities(&simulator.poll_events());
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].1, 1.0);
+    }
+}
+
+#[test]
+fn atlas_book_lead_includes_the_last_nanosecond() {
+    for instrument in ["ATLAS.BTCUSDTP", "ATLAS.ZROUSDT"] {
+        for (lead, expected) in [(15 * MS, 3.0), (15 * MS + 1, 1.0)] {
+            let mut simulator = bid_behind_five(instrument);
+            level_changes(&mut simulator, 3 * MS, &[(Side::Buy, 100.0, 3.0)]);
+            level_trade(&mut simulator, 3 * MS + lead, Side::Sell, 100.0, 2.0);
+            assert_eq!(ahead(&simulator, "bid"), Some(expected));
+        }
+    }
+}
+
+fn seed_kalshi(s: &mut OrderBookExchangeSimulator, side: Side, price: f64, quantity: f64) {
+    let level = vec![FeedBookLevel::aggregate(price, quantity)];
+    let (bids, asks) = match side {
+        Side::Buy => (level, vec![]),
+        Side::Sell => (vec![], level),
+    };
+    s.on_book_snapshot(&BookSnapshot::new(MS, s.instrument().clone(), bids, asks));
+}
+
+#[test]
+fn kalshi_waits_for_first_snapshot_before_matching() {
+    for recorder in [false, true] {
+        let mut s = level_simulator("KALSHI.TEST");
+        level_changes(&mut s, MS, &[(Side::Buy, 0.51, 100.)]);
+        s.submit_order(2 * MS, GenericOrder::new("bid", Side::Buy, 0.50, 2.))
+            .unwrap();
+        level_trade(&mut s, 3 * MS, Side::Sell, 0.50, 1.);
+        level_changes(&mut s, 4 * MS, &[(Side::Sell, 0.49, 5.)]);
+        assert!(filled_quantities(&s.poll_events()).is_empty());
+        assert_eq!(ahead(&s, "bid"), None);
+
+        let book = BookSnapshot::new(
+            5 * MS,
+            "KALSHI.TEST",
+            vec![FeedBookLevel::aggregate(0.50, 3.)],
+            Vec::<FeedBookLevel>::new(),
+        );
+        s.on_market_data_update(&if recorder {
+            MarketDataUpdate::recorder_book_snapshot(book)
+        } else {
+            MarketDataUpdate::book_snapshot(book)
+        });
+        assert_eq!(ahead(&s, "bid"), Some(3.));
+        level_trade(&mut s, 6 * MS, Side::Sell, 0.50, 4.);
+        assert_eq!(
+            filled_quantities(&s.poll_events()),
+            vec![("bid".into(), 1.)]
+        );
+    }
+}
+
+#[test]
+fn kalshi_small_amend_deducts_fractional_fills_without_subtracting_large_balances() {
+    for trade_ms in [6, 12] {
+        let config = OrderBookExchangeSimulatorConfig::new(0, 10).with_fill_delta_vs_md_ms(20);
+        let mut s = OrderBookExchangeSimulator::new("KALSHI.TEST", config);
+        seed_kalshi(&mut s, Side::Buy, 0.40, 1.);
+        s.submit_generic(2 * MS, GenericOrder::new("parent", Side::Buy, 0.50, 5000.))
+            .unwrap();
+        if trade_ms < 10 {
+            level_trade(&mut s, trade_ms * MS, Side::Sell, 0.50, 0.03);
+        }
+        s.advance_to(10 * MS);
+        s.replace_generic(
+            10 * MS,
+            GenericReplace::new(
+                GenericCancel::new("parent", None),
+                GenericOrder::new("child", Side::Buy, 0.51, 0.04),
+            ),
+            true,
+        )
+        .unwrap();
+        if trade_ms > 10 {
+            level_trade(&mut s, trade_ms * MS, Side::Sell, 0.50, 0.03);
+        }
+        level_trade(&mut s, 35 * MS, Side::Sell, 0.51, 0.01);
+        s.advance_to(60 * MS);
+        assert_eq!(
+            filled_quantities(&s.poll_events()),
+            vec![("parent".into(), 0.03), ("child".into(), 0.04 - 0.03)]
+        );
+    }
+}
+
+fn kalshi_amend_with_parent_fill(
+    config: OrderBookExchangeSimulatorConfig,
+    trade_ms: u64,
+    requested: f64,
+) -> OrderBookExchangeSimulator {
+    let mut s = OrderBookExchangeSimulator::new("KALSHI.TEST", config);
+    s.on_book_snapshot(&BookSnapshot::new(
+        MS,
+        "KALSHI.TEST",
+        vec![FeedBookLevel::aggregate(0.40, 15.)],
+        vec![FeedBookLevel::aggregate(0.60, 3.)],
+    ));
+    s.submit_generic(2 * MS, GenericOrder::new("parent", Side::Buy, 0.50, 10.))
+        .unwrap();
+    s.advance_to(3 * MS);
+    if trade_ms < 10 {
+        level_trade(&mut s, trade_ms * MS, Side::Sell, 0.50, 3.);
+    }
+    s.poll_events_until(10 * MS);
+    s.replace_generic(
+        10 * MS,
+        GenericReplace::new(
+            GenericCancel::new("parent", None),
+            GenericOrder::new("child", Side::Buy, 0.51, requested),
+        ),
+        true,
+    )
+    .unwrap();
+    if trade_ms >= 10 {
+        level_trade(&mut s, trade_ms * MS, Side::Sell, 0.50, 3.);
+    }
+    s.advance_to(20 * MS);
+    s
+}
+
+#[test]
+fn kalshi_amend_only_deducts_parent_fills_unknown_at_send() {
+    let config = OrderBookExchangeSimulatorConfig::new(0, 10);
+    for (config, trade_ms, expected) in [
+        (config, 6, 5.),
+        (config, 12, 2.),
+        (config.with_fill_delta_vs_md_ms(20), 6, 2.),
+        (config.with_fill_delta_vs_md_ms(20), 12, 2.),
+        (config.on_venue_time(5), 6, 2.),
+        (config.on_venue_time(5), 4, 5.),
+    ] {
+        let mut s = kalshi_amend_with_parent_fill(config, trade_ms, 5.);
+        assert_eq!(
+            s.live_order(&"child".into()).unwrap().remaining_size,
+            expected
+        );
+        s.advance_to(35 * MS);
+        s.poll_events_until(35 * MS);
+        level_trade(&mut s, 40 * MS, Side::Sell, 0.51, 10.);
+        s.advance_to(65 * MS);
+        assert_eq!(
+            filled_quantities(&s.poll_events()),
+            vec![("child".into(), expected)]
+        );
+        assert!(s.live_order(&"child".into()).is_none());
+    }
+}
+
+#[test]
+fn kalshi_unreported_fill_follows_amends_until_receipt() {
+    let config = OrderBookExchangeSimulatorConfig::new(0, 10).with_fill_delta_vs_md_ms(30);
+    let mut s = kalshi_amend_with_parent_fill(config, 12, 5.);
+    // The parent fill reaches the sender at 42 ms.
+    for (at, parent, child, expected) in [(21, "child", "second", 3.), (43, "second", "third", 6.)]
+    {
+        s.advance_to(at * MS);
+        s.poll_events_until(at * MS);
+        s.replace_generic(
+            at * MS,
+            GenericReplace::new(
+                GenericCancel::new(parent, None),
+                GenericOrder::new(child, Side::Buy, 0.51, 6.),
+            ),
+            true,
+        )
+        .unwrap();
+        s.advance_to((at + 10) * MS);
+        assert_eq!(
+            s.live_order(&child.into()).unwrap().remaining_size,
+            expected
+        );
+    }
+}
+
+#[test]
+fn kalshi_amend_at_or_below_filled_count_never_rests_a_child() {
+    let config = OrderBookExchangeSimulatorConfig::new(0, 10);
+    let mut exact = kalshi_amend_with_parent_fill(config, 12, 3.);
+    assert!(exact.live_order(&"parent".into()).is_none());
+    assert!(exact.live_order(&"child".into()).is_none());
+    assert!(matches!(
+        exact.poll_events().last(),
+        Some(OrderEvent::Expired { .. })
+    ));
+
+    let mut below = kalshi_amend_with_parent_fill(config, 12, 2.);
+    assert_eq!(
+        below.live_order(&"parent".into()).unwrap().remaining_size,
+        7.
+    );
+    assert!(below.live_order(&"child".into()).is_none());
+    assert!(matches!(
+        below.poll_events().last(),
+        Some(OrderEvent::Rejected {
+            reason: monte_execution::RejectReason::InvalidSize(_),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn kalshi_perp_wire_rounding_cannot_bypass_queue_priority() {
+    let mut s = level_simulator("KALSHI.PERP.BTCUSDP");
+    let wire = 4.4948 / 0.0001;
+    assert!(wire < 44_948.0);
+    s.on_book_snapshot(&BookSnapshot::new(
+        MS,
+        s.instrument().clone(),
+        vec![FeedBookLevel::aggregate(wire, 5.)],
+        Vec::<FeedBookLevel>::new(),
+    ));
+    s.submit_order(2 * MS, GenericOrder::new("bid", Side::Buy, 44_948., 2.))
+        .unwrap();
+    level_trade(&mut s, 3 * MS, Side::Sell, wire, 1.);
+    level_changes(&mut s, 4 * MS, &[(Side::Buy, wire, 4.)]);
+    assert_eq!(ahead(&s, "bid"), Some(4.));
+    assert!(filled_quantities(&s.poll_events()).is_empty());
+    // A genuinely lower tick still trades through.
+    level_trade(&mut s, 5 * MS, Side::Sell, 44_947., 1.);
+    assert_eq!(
+        filled_quantities(&s.poll_events()),
+        vec![("bid".into(), 1.)]
+    );
+}
+
+#[test]
+fn kalshi_empty_levels_beyond_the_last_bid_have_zero_ahead() {
+    let mut s = level_simulator("KALSHI.TEST");
+    seed_kalshi(&mut s, Side::Buy, 0.50, 1.);
+    s.submit_order(2 * MS, GenericOrder::new("bid", Side::Buy, 0.49, 2.))
+        .unwrap();
+    level_changes(&mut s, 3 * MS, &[(Side::Buy, 0.49, 5.)]);
+    assert_eq!(ahead(&s, "bid"), Some(0.));
+    level_changes(&mut s, 4 * MS, &[(Side::Buy, 0.50, 0.)]);
+    level_trade(&mut s, 5 * MS, Side::Sell, 0.49, 1.);
+    assert_eq!(
+        filled_quantities(&s.poll_events()),
+        vec![("bid".into(), 1.)]
+    );
+}
+
+#[test]
+fn kalshi_empty_seed_resumes_deltas_after_a_gap() {
+    let mut s = level_simulator("KALSHI.TEST");
+    let empty = |ts| {
+        MarketDataUpdate::book_snapshot(BookSnapshot::new(
+            ts,
+            "KALSHI.TEST",
+            Vec::<FeedBookLevel>::new(),
+            Vec::<FeedBookLevel>::new(),
+        ))
+    };
+    s.on_market_data_update(&empty(MS));
+    s.submit_order(2 * MS, GenericOrder::new("bid", Side::Buy, 0.50, 2.))
+        .unwrap();
+    level_changes(&mut s, 3 * MS, &[(Side::Sell, 0.50, 1.)]);
+    assert!(filled_quantities(&s.poll_events()).is_empty());
+    let mut seed = empty(4 * MS);
+    seed.header.source_event_type =
+        monte_feed::SourceEventType::Generic(monte_feed::GenericSourceEventType::EmptyBookSeed);
+    s.on_market_data_update(&seed);
+    level_changes(&mut s, 5 * MS, &[(Side::Sell, 0.50, 1.)]);
+    assert_eq!(
+        filled_quantities(&s.poll_events()),
+        vec![("bid".into(), 1.)]
+    );
+}
+
+#[test]
+fn kalshi_minute_image_does_not_restore_spent_depth_but_a_venue_seed_does() {
+    for recorder in [true, false] {
+        let mut s = level_simulator("KALSHI.TEST");
+        seed_kalshi(&mut s, Side::Sell, 0.51, 5.);
+        level_trade(&mut s, 2 * MS, Side::Buy, 0.51, 5.);
+        let book = BookSnapshot::new(
+            3 * MS,
+            "KALSHI.TEST",
+            Vec::<FeedBookLevel>::new(),
+            vec![FeedBookLevel::aggregate(0.51, 5.)],
+        );
+        s.on_market_data_update(&if recorder {
+            MarketDataUpdate::recorder_book_snapshot(book)
+        } else {
+            MarketDataUpdate::book_snapshot(book)
+        });
+        s.submit(SubmitOrderRequest {
+            timestamp: 4 * MS,
+            price: 0.51,
+            time_in_force: TimeInForce::Ioc,
+            order_type: OrderType::Ioc,
+            ..submit_request("ioc", "KALSHI.TEST", Side::Buy)
+        })
+        .unwrap();
+        s.advance_to(4 * MS);
+        assert_eq!(filled_quantities(&s.poll_events()).is_empty(), recorder);
+    }
+}
+
+#[test]
+fn kalshi_book_lead_includes_five_milliseconds() {
+    for (lead, expected) in [(5 * MS, 3.), (5 * MS + 1, 1.)] {
+        let mut s = level_simulator("KALSHI.PERP.XRPUSDP");
+        seed_kalshi(&mut s, Side::Buy, 100., 5.);
+        s.submit_order(2 * MS, GenericOrder::new("bid", Side::Buy, 100., 2.))
+            .unwrap();
+        level_changes(&mut s, 3 * MS, &[(Side::Buy, 100., 3.)]);
+        level_trade(&mut s, 3 * MS + lead, Side::Sell, 100., 2.);
+        assert_eq!(ahead(&s, "bid"), Some(expected));
+    }
+}
+
+#[test]
+fn kalshi_only_book_trades_consume_the_queue_in_either_message_order() {
+    for instrument in ["KALSHI.KXBTC-26DEC31-T100000", "KALSHI.PERP.XRPUSDP"] {
+        for book_first in [true, false] {
+            let mut simulator = level_simulator(instrument);
+            seed_kalshi(&mut simulator, Side::Buy, 0.5, 5.0);
+            simulator
+                .submit_order(2 * MS, GenericOrder::new("bid", Side::Buy, 0.5, 2.0))
+                .unwrap();
+            simulator.on_market_data_update(&MarketDataUpdate::public_trade_update(
+                instrument,
+                monte_feed::PublicTradeUpdate::KalshiBlock(TradeUpdate::new(
+                    3 * MS,
+                    Side::Sell,
+                    0.5,
+                    10.0,
+                )),
+            ));
+            assert_eq!(ahead(&simulator, "bid"), Some(5.0));
+
+            // One match removes three contracts, reported on both channels.
+            if book_first {
+                level_changes(&mut simulator, 4 * MS, &[(Side::Buy, 0.5, 2.0)]);
+            }
+            level_trade(&mut simulator, 5 * MS, Side::Sell, 0.5, 3.0);
+            if !book_first {
+                level_changes(&mut simulator, 6 * MS, &[(Side::Buy, 0.5, 2.0)]);
+            }
+            assert_eq!(ahead(&simulator, "bid"), Some(2.0));
+            assert!(filled_quantities(&simulator.poll_events()).is_empty());
+            level_trade(&mut simulator, 7 * MS, Side::Sell, 0.5, 3.0);
+            let fills = filled_quantities(&simulator.poll_events());
+            assert_eq!(fills.len(), 1);
+            assert_eq!(fills[0].1, 1.0);
+        }
+    }
+}
+
 /// A venue that sends changes moves an order's queue only by the changes to
 /// its own level, and a change that follows a trade is not a cancel.
 #[test]
 fn level_changes_move_the_queue_of_their_own_level() {
-    let mut simulator = bid_behind_five(BYBIT);
+    for instrument in [
+        BYBIT,
+        "BASED.BTCUSDTP",
+        "CDC.BTCUSD",
+        "CDC.BTCUSDP",
+        "KUCOIN.BTCUSDT",
+        "TRAVIX.BTCUSDCP",
+    ] {
+        check_level_changes(instrument);
+    }
+}
+
+fn check_level_changes(instrument: &str) {
+    let mut simulator = bid_behind_five(instrument);
     level_changes(&mut simulator, 3 * MS, &[(Side::Sell, 101.0, 2.0)]);
     assert_eq!(ahead(&simulator, "bid"), Some(5.0));
 
@@ -2095,14 +2526,636 @@ fn a_shown_trade_from_before_an_order_joined_does_not_move_it() {
     assert!((ahead(&simulator, "bid").unwrap() - (ahead_after_cancel - 1.0)).abs() < 1e-9);
 }
 
-/// Hyperliquid's images lead its trades the same way.
+fn kraken_bid_level(
+    s: &mut OrderBookExchangeSimulator,
+    received: Timestamp,
+    at: Timestamp,
+    qty: f64,
+) {
+    let mut m = MarketDataUpdate::multi_level_book_update(
+        s.instrument().clone(),
+        MultiLevelBookUpdate::new(
+            received * MS,
+            vec![BookUpdate::new(received * MS, Side::Buy, 100., 0., qty)],
+        ),
+    );
+    m.header.venue_timestamp_ns = Some(at * MS);
+    s.on_market_data_update(&m);
+}
+
+fn kraken_sell(s: &mut OrderBookExchangeSimulator, received: Timestamp, at: Timestamp, qty: f64) {
+    let mut t = MarketDataUpdate::trade_update(
+        s.instrument().clone(),
+        TradeUpdate::new(received * MS, Side::Sell, 100., qty),
+    );
+    t.header.venue_timestamp_ns = Some(at * MS);
+    s.on_market_data_update(&t);
+}
+
+fn kraken_bid_with_five_ahead() -> OrderBookExchangeSimulator {
+    let mut s = level_simulator("KRAKEN.BTCUSDP");
+    level_changes(
+        &mut s,
+        MS,
+        &[
+            (Side::Buy, 99., 1.),
+            (Side::Buy, 100., 5.),
+            (Side::Sell, 105., 3.),
+        ],
+    );
+    s.submit_order(2 * MS, GenericOrder::new("bid", Side::Buy, 100., 3.))
+        .unwrap();
+    kraken_bid_level(&mut s, 3, 3, 8.);
+    assert_eq!(ahead(&s, "bid"), Some(5.));
+    s.poll_events();
+    s
+}
+
 #[test]
-fn a_hyperliquid_trade_its_image_already_showed_takes_the_front_of_the_queue() {
-    let mut simulator = level_simulator("HYPERLIQUID.BTCUSDCP");
+fn kraken_futures_later_cancel_cannot_expose_a_bid_to_an_earlier_sell() {
+    let mut s = kraken_bid_with_five_ahead();
+    kraken_bid_level(&mut s, 4, 4, 5.);
+    kraken_bid_level(&mut s, 5, 5, 0.);
+    kraken_sell(&mut s, 26, 4, 3.);
+    assert_eq!(filled_quantities(&s.poll_events()), vec![]);
+    kraken_sell(&mut s, 27, 5, 5.);
+    assert_eq!(
+        filled_quantities(&s.poll_events()),
+        vec![("bid".into(), 3.)]
+    );
+}
+
+#[test]
+fn kraken_futures_delayed_prints_consume_queue_depth_in_order() {
+    let mut s = kraken_bid_with_five_ahead();
+    kraken_bid_level(&mut s, 4, 4, 5.);
+    kraken_bid_level(&mut s, 4, 4, 0.);
+    kraken_sell(&mut s, 26, 4, 3.);
+    assert_eq!(filled_quantities(&s.poll_events()), vec![]);
+    kraken_sell(&mut s, 26, 4, 5.);
+    assert_eq!(
+        filled_quantities(&s.poll_events()),
+        vec![("bid".into(), 3.)]
+    );
+}
+
+#[test]
+fn kraken_futures_equal_timestamp_join_after_reduction_cannot_fill() {
+    let mut s = level_simulator("KRAKEN.BTCUSDP");
+    level_changes(
+        &mut s,
+        MS,
+        &[
+            (Side::Buy, 99., 1.),
+            (Side::Buy, 100., 5.),
+            (Side::Sell, 105., 3.),
+        ],
+    );
+    kraken_bid_level(&mut s, 4, 4, 2.);
+    s.submit_order(4 * MS, GenericOrder::new("late", Side::Buy, 101., 3.))
+        .unwrap();
+    kraken_sell(&mut s, 26, 4, 3.);
+    assert_eq!(filled_quantities(&s.poll_events()), vec![]);
+}
+
+#[test]
+fn kraken_futures_delayed_prints_respect_better_orders() {
+    let mut s = kraken_bid_with_five_ahead();
+    s.submit_order(3 * MS, GenericOrder::new("better", Side::Buy, 101., 3.))
+        .unwrap();
+    kraken_bid_level(&mut s, 4, 4, 5.);
+    kraken_bid_level(&mut s, 4, 4, 0.);
+    kraken_sell(&mut s, 26, 4, 3.);
+    kraken_sell(&mut s, 26, 4, 5.);
+    assert_eq!(
+        filled_quantities(&s.poll_events()),
+        vec![("better".into(), 3.), ("bid".into(), 3.)]
+    );
+}
+
+/// Two Kraken Futures buys arrived together 52.314412 ms after the
+/// matching ask reductions in the BTC recording on 2026-12-20. An ask
+/// joining in between should see those quantities leave only once.
+#[test]
+fn kraken_futures_late_print_does_not_trade_through_a_new_order() {
+    let mut sim = level_simulator("KRAKEN.BTCUSDP");
+    level_changes(
+        &mut sim,
+        MS,
+        &[(Side::Buy, 46662., 1.), (Side::Sell, 46666., 0.0883)],
+    );
+    level_changes(&mut sim, 2 * MS, &[(Side::Sell, 46666., 0.0878)]);
+    level_changes(&mut sim, 2 * MS, &[(Side::Sell, 46666., 0.051)]);
+    sim.submit_order(3 * MS, GenericOrder::new("late", Side::Sell, 46665., 0.001))
+        .unwrap();
+    sim.advance_to(3 * MS);
+    assert_eq!(ahead(&sim, "late"), Some(0.));
+    sim.poll_events();
+    for size in [0.0005, 0.0368] {
+        level_trade(&mut sim, 2 * MS + 52_314_412, Side::Buy, 46666., size);
+    }
+    assert_eq!(filled_quantities(&sim.poll_events()), vec![]);
+}
+
+#[test]
+fn kraken_futures_unrelated_reduction_does_not_leave_phantom_liquidity() {
+    let mut sim = level_simulator("KRAKEN.BTCUSDP");
+    level_changes(
+        &mut sim,
+        MS,
+        &[(Side::Buy, 46631., 0.7174), (Side::Sell, 46635., 1.)],
+    );
+    let mut reduction = MarketDataUpdate::multi_level_book_update(
+        sim.instrument().clone(),
+        MultiLevelBookUpdate::new(
+            2 * MS,
+            vec![BookUpdate::new(2 * MS, Side::Buy, 46631., 0.7174, 0.696)],
+        ),
+    );
+    reduction.header.venue_timestamp_ns = Some(1_797_734_857_206_493_301);
+    sim.on_market_data_update(&reduction);
+    for size in [0.0001, 0.6959] {
+        let mut trade = MarketDataUpdate::trade_update(
+            sim.instrument().clone(),
+            TradeUpdate::new(2 * MS + 20_635_896, Side::Sell, 46631., size),
+        );
+        trade.header.venue_timestamp_ns = Some(1_797_734_857_208_666_294);
+        sim.on_market_data_update(&trade);
+    }
+    sim.submit_order(24 * MS, GenericOrder::new("bid", Side::Buy, 46631., 0.001))
+        .unwrap();
+    sim.advance_to(24 * MS);
+    assert_eq!(ahead(&sim, "bid"), Some(0.));
+}
+
+#[test]
+fn kraken_futures_retains_overlapping_reductions_by_venue_time() {
+    let mut sim = level_simulator("KRAKEN.BTCUSDP");
+    level_changes(
+        &mut sim,
+        MS,
+        &[(Side::Buy, 100., 6.), (Side::Sell, 103., 1.)],
+    );
+    sim.submit_order(2 * MS, GenericOrder::new("early", Side::Buy, 101., 1.))
+        .unwrap();
+    for (at, before, after) in [(3, 6., 5.), (5, 5., 2.)] {
+        let mut reduction = MarketDataUpdate::multi_level_book_update(
+            sim.instrument().clone(),
+            MultiLevelBookUpdate::new(
+                at * MS,
+                vec![BookUpdate::new(at * MS, Side::Buy, 100., before, after)],
+            ),
+        );
+        reduction.header.venue_timestamp_ns = Some(at * MS);
+        sim.on_market_data_update(&reduction);
+        if at == 3 {
+            sim.submit_order(4 * MS, GenericOrder::new("late", Side::Buy, 102., 1.))
+                .unwrap();
+        }
+    }
+    for (at, qty, id) in [(3, 1., "early"), (5, 3., "late")] {
+        let mut trade = MarketDataUpdate::trade_update(
+            sim.instrument().clone(),
+            TradeUpdate::new((at + 20) * MS, Side::Sell, 100., qty),
+        );
+        trade.header.venue_timestamp_ns = Some(at * MS);
+        sim.on_market_data_update(&trade);
+        assert_eq!(
+            filled_quantities(&sim.poll_events()),
+            vec![(id.to_string(), 1.)]
+        );
+    }
+    sim.submit_order(26 * MS, GenericOrder::new("bid", Side::Buy, 100., 1.))
+        .unwrap();
+    sim.advance_to(26 * MS);
+    assert_eq!(ahead(&sim, "bid"), Some(2.));
+}
+
+#[test]
+fn kraken_futures_delayed_trades_preserve_the_queue_of_a_later_join() {
+    let mut simulator = level_simulator("KRAKEN.BTCUSDP");
+    let price = 46_666.0;
+    level_changes(
+        &mut simulator,
+        MS,
+        &[(Side::Buy, 46_665.0, 1.0), (Side::Sell, price, 0.0883)],
+    );
+    level_changes(&mut simulator, 2 * MS, &[(Side::Sell, price, 0.0878)]);
+    level_changes(&mut simulator, 2 * MS, &[(Side::Sell, price, 0.051)]);
+    simulator
+        .submit_order(3 * MS, GenericOrder::new("ask", Side::Sell, price, 0.001))
+        .unwrap();
+    simulator.advance_to(3 * MS);
+    for size in [0.0005, 0.0368] {
+        level_trade(&mut simulator, 2 * MS + 52_314_412, Side::Buy, price, size);
+    }
+    assert_eq!(ahead(&simulator, "ask"), Some(0.051));
+    // A later, unrelated trade still takes the front of the queue.
+    level_trade(&mut simulator, 100 * MS, Side::Buy, price, 0.01);
+    assert!((ahead(&simulator, "ask").unwrap() - 0.041).abs() < 1e-9);
+}
+
+#[test]
+fn kraken_futures_repeated_level() {
+    let mut s = kraken_bid_with_five_ahead();
+    let mut m = MarketDataUpdate::multi_level_book_update(
+        s.instrument().clone(),
+        MultiLevelBookUpdate::new(
+            4 * MS,
+            vec![
+                BookUpdate::new(4 * MS, Side::Buy, 100., 8., 0.),
+                BookUpdate::new(4 * MS, Side::Buy, 100., 0., 8.),
+            ],
+        ),
+    );
+    m.header.venue_timestamp_ns = Some(4 * MS);
+    s.on_market_data_update(&m);
+    kraken_sell(&mut s, 5, 4, 8.);
+    assert_eq!(
+        filled_quantities(&s.poll_events()),
+        vec![("bid".into(), 3.)]
+    );
+}
+
+#[test]
+fn kraken_futures_trade_first_stale_level() {
+    let mut s = kraken_bid_with_five_ahead();
+    kraken_sell(&mut s, 4, 4, 3.);
+    kraken_sell(&mut s, 4, 4, 5.);
+    kraken_bid_level(&mut s, 4, 4, 5.);
+    s.submit_order(5 * MS, GenericOrder::new("late", Side::Buy, 100., 1.))
+        .unwrap();
+    s.advance_to(5 * MS);
+    assert_eq!(ahead(&s, "late"), Some(0.));
+}
+
+#[test]
+fn delayed_image_trade_cannot_fill_a_new_better_bid() {
+    let mut sim = level_simulator("UPBIT.BTCKRW");
+    for (t, size) in [(1, 5.), (2, 3.)] {
+        sim.on_book_snapshot(&BookSnapshot::new(
+            t * MS,
+            sim.instrument().clone(),
+            vec![FeedBookLevel::aggregate(100., size)],
+            vec![FeedBookLevel::aggregate(102., 5.)],
+        ));
+    }
+    sim.submit_order(3 * MS, GenericOrder::new("late", Side::Buy, 101., 2.))
+        .unwrap();
+    sim.advance_to(3 * MS);
+    sim.poll_events();
+    level_trade(&mut sim, 32 * MS, Side::Sell, 100., 2.);
+    assert!(filled_quantities(&sim.poll_events()).is_empty());
+    level_trade(&mut sim, 33 * MS, Side::Sell, 100., 1.);
+    assert_eq!(
+        filled_quantities(&sim.poll_events()),
+        vec![("late".into(), 1.)]
+    );
+}
+
+fn bids_at_and_above_print() -> OrderBookExchangeSimulator {
+    let mut sim = level_simulator(COINBASE);
+    level_changes(
+        &mut sim,
+        MS,
+        &[
+            (Side::Buy, 99., 5.),
+            (Side::Buy, 100., 1.),
+            (Side::Sell, 102., 5.),
+        ],
+    );
+    sim.submit_order(2 * MS, GenericOrder::new("at", Side::Buy, 100., 2.))
+        .unwrap();
+    sim.submit_order(2 * MS, GenericOrder::new("better", Side::Buy, 101., 1.))
+        .unwrap();
+    sim.advance_to(2 * MS);
+    sim.poll_events();
+    assert_eq!(ahead(&sim, "at"), Some(1.));
+    sim
+}
+
+#[test]
+fn split_print_shares_volume_between_better_and_at_price_orders() {
+    for size in [2., 3.] {
+        let mut sim = bids_at_and_above_print();
+        level_changes(&mut sim, 3 * MS, &[(Side::Buy, 100., 0.)]);
+        level_trade(&mut sim, 4 * MS, Side::Sell, 100., size);
+        // One unit goes to our better bid and one to the real bid ahead.
+        let mut expected = vec![("better".into(), 1.)];
+        if size == 3. {
+            expected.push(("at".into(), 1.));
+        }
+        assert_eq!(filled_quantities(&sim.poll_events()), expected);
+        assert_eq!(ahead(&sim, "at"), Some(0.));
+    }
+}
+
+#[test]
+fn split_print_is_independent_of_an_unrelated_ask_between_drops() {
+    for extra_ask in [false, true] {
+        let mut sim = bids_at_and_above_print();
+        level_changes(&mut sim, 3 * MS, &[(Side::Buy, 100., 2.)]);
+        level_changes(&mut sim, 4 * MS, &[(Side::Buy, 100., 1.)]);
+        if extra_ask {
+            sim.submit_order(5 * MS, GenericOrder::new("ask", Side::Sell, 103., 1.))
+                .unwrap();
+        }
+        level_changes(&mut sim, 6 * MS, &[(Side::Buy, 100., 0.)]);
+        level_trade(&mut sim, 7 * MS, Side::Sell, 100., 2.);
+        assert_eq!(
+            filled_quantities(&sim.poll_events()),
+            vec![("better".into(), 1.)],
+            "extra_ask={extra_ask}"
+        );
+    }
+}
+
+#[test]
+fn split_print_excludes_volume_from_before_an_order_joined() {
+    let mut sim = level_simulator(COINBASE);
+    level_changes(
+        &mut sim,
+        MS,
+        &[
+            (Side::Buy, 99., 5.),
+            (Side::Buy, 100., 1.),
+            (Side::Sell, 102., 5.),
+        ],
+    );
+    sim.submit_order(2 * MS, GenericOrder::new("better", Side::Buy, 101., 1.))
+        .unwrap();
+    level_changes(&mut sim, 3 * MS, &[(Side::Buy, 100., 0.)]);
+    sim.submit_order(4 * MS, GenericOrder::new("late", Side::Buy, 100., 1.))
+        .unwrap();
+    // The better bid fills from the drop. The later bid can take all
+    // the remaining volume because it joined an empty level.
+    level_trade(&mut sim, 5 * MS, Side::Sell, 100., 2.);
+    assert_eq!(
+        filled_quantities(&sim.poll_events()),
+        vec![("better".into(), 1.), ("late".into(), 1.)]
+    );
+}
+
+#[test]
+fn delayed_drops_keep_their_own_order_cutoffs() {
+    for instrument in [COINBASE, "ATLAS.BTCUSDTP", "KUCOIN.BTCUSDTP"] {
+        let mut sim = level_simulator(instrument);
+        level_changes(
+            &mut sim,
+            MS,
+            &[(Side::Buy, 100., 6.), (Side::Sell, 103., 1.)],
+        );
+        level_changes(&mut sim, 2 * MS, &[(Side::Buy, 100., 4.)]);
+        sim.submit_order(3 * MS, GenericOrder::new("first", Side::Buy, 101., 5.))
+            .unwrap();
+        level_changes(&mut sim, 4 * MS, &[(Side::Buy, 100., 3.)]);
+        sim.submit_order(5 * MS, GenericOrder::new("second", Side::Buy, 102., 5.))
+            .unwrap();
+        sim.advance_to(5 * MS);
+        sim.poll_events();
+        // The first two units predate both orders, the third only the second.
+        // Only the unexplained fourth unit can reach the newer, better bid.
+        level_trade(&mut sim, 6 * MS, Side::Sell, 100., 4.);
+        assert_eq!(
+            filled_quantities(&sim.poll_events()),
+            vec![("first".into(), 1.), ("second".into(), 1.)],
+            "{instrument}"
+        );
+    }
+}
+
+#[test]
+fn a_later_drop_does_not_extend_an_earlier_order_cutoff() {
+    let mut sim = level_simulator("ATLAS.BTCUSDTP");
+    level_changes(
+        &mut sim,
+        MS,
+        &[(Side::Buy, 100., 6.), (Side::Sell, 103., 1.)],
+    );
+    level_changes(&mut sim, 2 * MS, &[(Side::Buy, 100., 4.)]);
+    sim.submit_order(3 * MS, GenericOrder::new("bid", Side::Buy, 101., 2.))
+        .unwrap();
+    level_changes(&mut sim, 12 * MS, &[(Side::Buy, 100., 3.)]);
+    level_trade(&mut sim, 18 * MS, Side::Sell, 100., 1.);
+    assert_eq!(
+        filled_quantities(&sim.poll_events()),
+        vec![("bid".into(), 1.)]
+    );
+}
+
+fn invalidate_level_book(sim: &mut OrderBookExchangeSimulator) {
+    sim.on_book_snapshot(&BookSnapshot::new(
+        3 * MS,
+        sim.instrument().clone(),
+        Vec::<FeedBookLevel>::new(),
+        Vec::<FeedBookLevel>::new(),
+    ));
+}
+
+#[test]
+fn level_gap_suspends_matching_until_a_fresh_image() {
+    for instrument in [
+        "CDC.BTCUSD",
+        "BASED.BTCUSDTP",
+        "TRAVIX.BTCUSDCP",
+        "KUCOIN.BTCUSDTP",
+        "BINANCE.BTCUSDT",
+        "UPBIT.BTCKRW",
+    ] {
+        let mut sim = bid_behind_five(instrument);
+        invalidate_level_book(&mut sim);
+        level_changes(&mut sim, 4 * MS, &[(Side::Sell, 99., 3.)]);
+        level_trade(&mut sim, 5 * MS, Side::Sell, 99., 1.);
+        assert!(
+            filled_quantities(&sim.poll_events()).is_empty(),
+            "{instrument}"
+        );
+        assert_eq!(ahead(&sim, "bid"), None);
+        sim.on_book_snapshot(&BookSnapshot::new(
+            6 * MS,
+            sim.instrument().clone(),
+            vec![FeedBookLevel::aggregate(100., 5.)],
+            vec![FeedBookLevel::aggregate(101., 1.)],
+        ));
+        level_trade(&mut sim, 7 * MS, Side::Sell, 100., 1.);
+        assert_eq!(ahead(&sim, "bid"), Some(4.), "{instrument}");
+        assert!(filled_quantities(&sim.poll_events()).is_empty());
+    }
+}
+
+#[test]
+fn level_gap_can_recover_from_deltas_without_a_periodic_image() {
+    for instrument in ["ATLAS.BTCUSDTP", COINBASE, BYBIT] {
+        let mut sim = bid_behind_five(instrument);
+        invalidate_level_book(&mut sim);
+        level_changes(&mut sim, 4 * MS, &[(Side::Buy, 100., 0.)]);
+        level_trade(&mut sim, 5 * MS, Side::Sell, 99., 1.);
+        assert!(
+            filled_quantities(&sim.poll_events()).is_empty(),
+            "{instrument}"
+        );
+        level_changes(&mut sim, 6 * MS, &[(Side::Sell, 101., 1.)]);
+        level_trade(&mut sim, 7 * MS, Side::Sell, 99., 1.);
+        assert_eq!(ahead(&sim, "bid"), None);
+        level_changes(&mut sim, 8 * MS, &[(Side::Buy, 100., 5.)]);
+        level_trade(&mut sim, 9 * MS, Side::Sell, 100., 1.);
+        assert_eq!(ahead(&sim, "bid"), Some(4.), "{instrument}");
+        assert!(filled_quantities(&sim.poll_events()).is_empty());
+    }
+}
+
+#[test]
+fn an_older_print_does_not_consume_a_later_same_price_reduction() {
+    let mut sim = level_simulator(COINBASE);
+    level_changes(
+        &mut sim,
+        MS,
+        &[(Side::Buy, 100., 6.), (Side::Sell, 101., 1.)],
+    );
+    level_changes(&mut sim, 2 * MS, &[(Side::Buy, 100., 3.)]);
+    sim.submit_order(3 * MS, GenericOrder::new("bid", Side::Buy, 100., 2.))
+        .unwrap();
+    level_changes(&mut sim, 4 * MS, &[(Side::Buy, 100., 6.)]);
+    level_changes(&mut sim, 5 * MS, &[(Side::Buy, 100., 3.)]);
+    // The provisional cancel removes the three units that joined behind us.
+    assert_eq!(ahead(&sim, "bid"), Some(3.));
+    level_trade(&mut sim, 6 * MS, Side::Sell, 100., 3.);
+    assert_eq!(ahead(&sim, "bid"), Some(3.));
+    level_trade(&mut sim, 7 * MS, Side::Sell, 100., 3.);
+    assert_eq!(ahead(&sim, "bid"), Some(0.));
+    assert!(filled_quantities(&sim.poll_events()).is_empty());
+}
+
+#[test]
+fn kraken_futures_reseed() {
+    let mut s = kraken_bid_with_five_ahead();
+    s.on_book_snapshot(&BookSnapshot::new(
+        4 * MS,
+        s.instrument().clone(),
+        Vec::<FeedBookLevel>::new(),
+        Vec::<FeedBookLevel>::new(),
+    ));
+    s.on_book_snapshot(&BookSnapshot::new(
+        5 * MS,
+        s.instrument().clone(),
+        vec![FeedBookLevel::aggregate(100., 8.)],
+        vec![FeedBookLevel::aggregate(105., 3.)],
+    ));
+    kraken_sell(&mut s, 6, 6, 1.);
+    assert_eq!(filled_quantities(&s.poll_events()), vec![]);
+}
+
+#[test]
+fn kraken_futures_trade_first_ioc() {
+    let mut s = level_simulator("KRAKEN.BTCUSDP");
+    level_changes(
+        &mut s,
+        MS,
+        &[
+            (Side::Buy, 99., 1.),
+            (Side::Buy, 100., 8.),
+            (Side::Sell, 105., 3.),
+        ],
+    );
+    kraken_sell(&mut s, 4, 3, 3.);
+    kraken_sell(&mut s, 4, 3, 5.);
+    kraken_bid_level(&mut s, 4, 3, 5.);
+    s.submit(SubmitOrderRequest {
+        timestamp: 5 * MS,
+        internal_order_id: InternalOrderId::from("ioc"),
+        actor_id: ActorId::from("Aggressor:a"),
+        instrument: s.instrument().clone(),
+        side: Side::Sell,
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        price: 100.,
+        quantity: 5.,
+        post_only: false,
+        reference_price: None,
+    })
+    .unwrap();
+    kraken_bid_level(&mut s, 6, 3, 0.);
+    assert_eq!(filled_quantities(&s.poll_events()), vec![]);
+}
+#[test]
+fn kraken_futures_holds_aggression_and_matches_at_release() {
+    for cancel in [false, true] {
+        let mut config = OrderBookExchangeSimulatorConfig::new(0, 0);
+        config.kraken_futures = Some(KrakenFuturesRules {
+            tick_size: 1.,
+            price_precision: 0,
+            maker_protection_millis: 20,
+        });
+        let mut s = OrderBookExchangeSimulator::new("KRAKEN.MONUSDP", config);
+        level_changes(&mut s, MS, &[(Side::Buy, 99., 1.), (Side::Sell, 100., 2.)]);
+        s.submit_order(2 * MS, GenericOrder::new("cross", Side::Buy, 100., 2.))
+            .unwrap();
+        s.advance_to(2 * MS);
+        level_changes(
+            &mut s,
+            7 * MS,
+            &[(Side::Sell, 100., if cancel { 1. } else { 0. })],
+        );
+        if cancel {
+            s.cancel_order(8 * MS, GenericCancel::new("cross", None))
+                .unwrap();
+        }
+        s.advance_to(21 * MS);
+        assert!(s.poll_events().is_empty());
+        s.advance_to(22 * MS);
+        let events = s.poll_events();
+        if cancel {
+            assert_eq!(filled_quantities(&events), vec![("cross".into(), 1.)]);
+            assert!(matches!(
+                events.last(),
+                Some(OrderEvent::CancelAccepted { .. })
+            ));
+        } else {
+            assert!(filled_quantities(&events).is_empty());
+            assert!(s.live_order(&"cross".into()).is_some());
+        }
+    }
+}
+
+#[test]
+fn kraken_futures_quotes_compare_at_exchange_precision() {
+    let mut config = OrderBookExchangeSimulatorConfig::new(0, 0);
+    config.kraken_futures = Some(KrakenFuturesRules {
+        tick_size: 0.00001,
+        price_precision: 5,
+        maker_protection_millis: 20,
+    });
+    let mut s = OrderBookExchangeSimulator::new("KRAKEN.MONUSDP", config);
+    level_changes(
+        &mut s,
+        MS,
+        &[(Side::Buy, 0.00849, 81732.), (Side::Sell, 0.00850, 100.)],
+    );
+    s.submit_order(
+        2 * MS,
+        GenericOrder::new("bid", Side::Buy, 283. * 0.00003, 100.),
+    )
+    .unwrap();
+    s.advance_to(2 * MS);
+    assert_eq!(ahead(&s, "bid"), Some(81732.));
+    level_trade(&mut s, 3 * MS, Side::Sell, 0.00849, 100.);
+    assert!(filled_quantities(&s.poll_events()).is_empty());
+}
+
+#[test]
+fn a_trade_already_shown_in_an_image_takes_the_front_of_the_queue() {
+    check_image_lead("HYPERLIQUID.BTCUSDCP", 100_000, 1.0);
+    check_image_lead("UPBIT.BTCKRW", 60 * MS, 1.0);
+    // After expiry the earlier drop stays a cancel and the print fills both units.
+    check_image_lead("UPBIT.BTCKRW", 60 * MS + 1, 2.0);
+}
+
+fn check_image_lead(instrument: &str, lead: Timestamp, expected_fill: f64) {
+    let mut simulator = level_simulator(instrument);
     let image = |simulator: &mut OrderBookExchangeSimulator, timestamp, bid: f64| {
         simulator.on_market_data_update(&MarketDataUpdate::book_snapshot(BookSnapshot::new(
             timestamp,
-            "HYPERLIQUID.BTCUSDCP",
+            instrument,
             vec![FeedBookLevel::aggregate(100.0, bid)],
             vec![FeedBookLevel::aggregate(101.0, 1.0)],
         )));
@@ -2115,10 +3168,10 @@ fn a_hyperliquid_trade_its_image_already_showed_takes_the_front_of_the_queue() {
     simulator.poll_events();
     image(&mut simulator, 3 * MS, 12.0);
     image(&mut simulator, 4 * MS, 6.0);
-    level_trade(&mut simulator, 4 * MS + 100_000, Side::Sell, 100.0, 6.0);
+    level_trade(&mut simulator, 4 * MS + lead, Side::Sell, 100.0, 6.0);
     let fills = filled_quantities(&simulator.poll_events());
     assert_eq!(fills.len(), 1);
-    assert!((fills[0].1 - 1.0).abs() < 1e-9, "{fills:?}");
+    assert!((fills[0].1 - expected_fill).abs() < 1e-9, "{fills:?}");
 }
 
 /// An image showing the asks at or through a bid of ours fills it at its
@@ -2295,11 +3348,10 @@ fn a_book_crossing_itself_fills_nothing() {
 
 /// A simulator for `instrument` with a resting bid `local-1` for 10 at 99,
 /// on a book of a bid at 100 and an ask at 101 where it is a level venue.
-fn resting_bid_on(instrument: &str, modify_latency_to_md_ms: u64) -> OrderBookExchangeSimulator {
+fn resting_bid_on(instrument: &str, alo_ms: u64) -> OrderBookExchangeSimulator {
     let mut simulator = OrderBookExchangeSimulator::new(
         instrument,
-        OrderBookExchangeSimulatorConfig::new(0, 1)
-            .with_modify_latency_to_md_ms(modify_latency_to_md_ms),
+        explicit_latencies(alo_ms, 0, alo_ms.min(1)),
     );
     simulator.on_market_data_update(&MarketDataUpdate::book_snapshot(BookSnapshot::new(
         MS,
@@ -2515,7 +3567,7 @@ fn a_cancel_of_a_pending_replace_chain_cancels_every_order_in_it() {
 fn accepted_replace_drops_pending_cancel_for_parent() {
     let mut simulator = OrderBookExchangeSimulator::new(
         "KURU1.MONUSDC",
-        OrderBookExchangeSimulatorConfig::new(0, 5).with_modify_latency_to_md_ms(1),
+        OrderBookExchangeSimulatorConfig::new(0, 1),
     );
     let parent = InternalOrderId::from("local-1");
     let child = InternalOrderId::from("local-2");
@@ -2525,7 +3577,7 @@ fn accepted_replace_drops_pending_cancel_for_parent() {
     simulator.advance_to(1);
     simulator.poll_order_events();
 
-    // Replace activates at 1ms + 10; cancel on parent would be due at 5ms + 20.
+    // Replace activates at 1ms + 10; cancel on parent would be due at 1ms + 20.
     simulator.replace(replace_request(10, 99.5, false)).unwrap();
     simulator
         .cancel_order(20, GenericCancel::new(parent.clone(), None))
@@ -2557,7 +3609,7 @@ fn rejected_post_only_replace_dropping_parent_clears_pending_cancels_for_both() 
     let instrument = "KURU2.MONUSDC";
     let mut simulator = OrderBookExchangeSimulator::new(
         instrument,
-        OrderBookExchangeSimulatorConfig::new(0, 5).with_modify_latency_to_md_ms(1),
+        OrderBookExchangeSimulatorConfig::new(0, 1),
     );
     let parent = InternalOrderId::from("local-1");
     let child = InternalOrderId::from("local-2");
@@ -2611,7 +3663,7 @@ fn rejected_post_only_replace_dropping_parent_clears_pending_cancels_for_both() 
 fn rejected_post_only_replace_keeping_parent_clears_pending_cancel_for_child() {
     let mut simulator = OrderBookExchangeSimulator::new(
         "KURU1.MONUSDC",
-        OrderBookExchangeSimulatorConfig::new(0, 5).with_modify_latency_to_md_ms(1),
+        OrderBookExchangeSimulatorConfig::new(0, 1),
     );
     let parent = InternalOrderId::from("local-1");
     let child = InternalOrderId::from("local-2");
@@ -2661,7 +3713,7 @@ fn rejected_post_only_replace_keeping_parent_clears_pending_cancel_for_child() {
 fn rejected_replace_with_gone_parent_clears_pending_cancel_for_child() {
     let mut simulator = OrderBookExchangeSimulator::new(
         "KURU1.MONUSDC",
-        OrderBookExchangeSimulatorConfig::new(0, 5).with_modify_latency_to_md_ms(2),
+        OrderBookExchangeSimulatorConfig::new(0, 2),
     );
     let parent = InternalOrderId::from("local-1");
     let child = InternalOrderId::from("local-2");
@@ -2703,7 +3755,7 @@ fn rejected_replace_with_gone_parent_clears_pending_cancel_for_child() {
 fn replaced_order_uses_unified_order_sequence_for_same_price_queue_priority() {
     let mut simulator = OrderBookExchangeSimulator::new(
         "KURU1.MONUSDC",
-        OrderBookExchangeSimulatorConfig::new(5, 1).with_modify_latency_to_md_ms(1),
+        OrderBookExchangeSimulatorConfig::new(5, 1),
     );
     let parent = InternalOrderId::from("parent");
     let replaced = InternalOrderId::from("replaced");
@@ -2729,7 +3781,7 @@ fn replaced_order_uses_unified_order_sequence_for_same_price_queue_priority() {
         simulator.poll_order_events();
     }
 
-    // Replace parent into 100.0 (activates at 51ms), then submit `later` at 100.0 (activates at 55ms).
+    // Both reach 100.0 at 55 ms. The earlier replace must have priority.
     simulator
         .replace_order(
             50 * MS,
@@ -2904,12 +3956,1979 @@ fn clmm_ioc_degrosses_fee_and_resting_limit_fills_without_queue_ahead() {
 }
 
 #[test]
+fn pendle_amm_ioc_walks_fee_inclusive_levels_and_rejects_passive_orders() {
+    let instrument = "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C";
+    assert!(OrderBookExchangeSimulator::simulates(&InstrumentId::from(
+        instrument
+    )));
+    assert!(OrderBookExchangeSimulator::simulates(&InstrumentId::from(
+        "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C"
+    )));
+
+    let mut simulator = OrderBookExchangeSimulator::new(
+        instrument,
+        OrderBookExchangeSimulatorConfig::new(0, 0)
+            .with_fees(monte_execution::FeeBps::new(0.0, 0.0).unwrap()),
+    );
+    simulator.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(instrument),
+        timestamp: 1,
+        bids: vec![
+            monte_core::BookLevel::new(0.9942, 150.0).into(),
+            monte_core::BookLevel::new(0.9939, 300.0).into(),
+        ],
+        asks: vec![
+            monte_core::BookLevel::new(0.9945, 100.0).into(),
+            monte_core::BookLevel::new(0.9948, 200.0).into(),
+        ],
+        curves: None,
+    });
+
+    // IOC buy walks multiple fee-inclusive marginal levels without de-grossing
+    // and without double-charging fees; remainder beyond limit_price expires.
+    let ioc_buy = InternalOrderId::from("pendle-ioc-buy");
+    simulator
+        .submit(SubmitOrderRequest {
+            timestamp: 2,
+            internal_order_id: ioc_buy.clone(),
+            actor_id: ActorId::from("Aggressor:a1"),
+            instrument: InstrumentId::from(instrument),
+            side: Side::Buy,
+            order_type: OrderType::Ioc,
+            time_in_force: TimeInForce::Ioc,
+            price: 0.9948,
+            quantity: 350.0,
+            post_only: false,
+            reference_price: None,
+        })
+        .unwrap();
+    simulator.advance_to(2);
+    let buy_events = simulator.poll_order_events();
+    let fills: Vec<(f64, f64, f64)> = buy_events
+        .iter()
+        .filter_map(|e| match e {
+            OrderEvent::Filled {
+                price,
+                quantity,
+                fee_quote,
+                ..
+            } => Some((*price, *quantity, *fee_quote)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills.len(), 2, "{buy_events:?}");
+    assert!((fills[0].0 - 0.9945).abs() < 1e-12);
+    assert!((fills[0].1 - 100.0).abs() < 1e-9);
+    assert_eq!(fills[0].2, 0.0);
+    assert!((fills[1].0 - 0.9948).abs() < 1e-12);
+    assert!((fills[1].1 - 200.0).abs() < 1e-9);
+    assert_eq!(fills[1].2, 0.0);
+    assert!(
+        buy_events
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Expired { internal_order_id, .. } if *internal_order_id == ioc_buy)),
+        "unfilled IOC remainder must expire: {buy_events:?}"
+    );
+
+    // A second IOC at the same pool state cannot re-consume the exhausted ask levels.
+    let ioc_repeat = InternalOrderId::from("pendle-ioc-repeat");
+    simulator
+        .submit(SubmitOrderRequest {
+            timestamp: 2,
+            internal_order_id: ioc_repeat.clone(),
+            actor_id: ActorId::from("Aggressor:a1"),
+            instrument: InstrumentId::from(instrument),
+            side: Side::Buy,
+            order_type: OrderType::Ioc,
+            time_in_force: TimeInForce::Ioc,
+            price: 0.9948,
+            quantity: 50.0,
+            post_only: false,
+            reference_price: None,
+        })
+        .unwrap();
+    simulator.advance_to(2);
+    let repeat_events = simulator.poll_order_events();
+    assert!(
+        !repeat_events
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { .. })),
+        "exhausted AMM levels must not double-fill before pool redraw: {repeat_events:?}"
+    );
+    assert!(
+        repeat_events.iter().any(|e| matches!(
+            e,
+            OrderEvent::Expired { internal_order_id, .. } if *internal_order_id == ioc_repeat
+        )),
+        "{repeat_events:?}"
+    );
+
+    // Passive GTC and PostOnly orders must be rejected on Pendle AMM.
+    for (id_str, post_only) in [("pendle-gtc", false), ("pendle-post-only", true)] {
+        let id = InternalOrderId::from(id_str);
+        simulator
+            .submit(SubmitOrderRequest {
+                timestamp: 3,
+                internal_order_id: id.clone(),
+                actor_id: ActorId::from("Quoter:q1"),
+                instrument: InstrumentId::from(instrument),
+                side: Side::Buy,
+                order_type: OrderType::Limit,
+                time_in_force: TimeInForce::Gtc,
+                price: 0.9940,
+                quantity: 10.0,
+                post_only,
+                reference_price: None,
+            })
+            .unwrap();
+        simulator.advance_to(3);
+        let events = simulator.poll_order_events();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [OrderEvent::Rejected {
+                    internal_order_id,
+                    reason: monte_execution::RejectReason::InvalidOrder(reason),
+                    ..
+                }] if *internal_order_id == id && reason == "passive_order_unsupported"
+            ),
+            "{events:?}"
+        );
+    }
+
+    // Public trades on Pendle AMM are a no-op; IOC sell still walks bid levels.
+    simulator.on_trade_update(
+        &InstrumentId::from(instrument),
+        &TradeUpdate::new(4, Side::Sell, 0.9942, 50.0),
+    );
+    assert!(simulator.poll_order_events().is_empty());
+
+    let ioc_sell = InternalOrderId::from("pendle-ioc-sell");
+    simulator
+        .submit(SubmitOrderRequest {
+            timestamp: 5,
+            internal_order_id: ioc_sell.clone(),
+            actor_id: ActorId::from("Aggressor:a1"),
+            instrument: InstrumentId::from(instrument),
+            side: Side::Sell,
+            order_type: OrderType::Ioc,
+            time_in_force: TimeInForce::Ioc,
+            price: 0.9942,
+            quantity: 50.0,
+            post_only: false,
+            reference_price: None,
+        })
+        .unwrap();
+    simulator.advance_to(5);
+    let sell_events = simulator.poll_order_events();
+    assert!(
+        sell_events.iter().any(|e| matches!(
+            e,
+            OrderEvent::Filled {
+                internal_order_id,
+                price,
+                quantity,
+                fee_quote,
+                ..
+            } if *internal_order_id == ioc_sell
+                && (*price - 0.9942).abs() < 1e-12
+                && (*quantity - 50.0).abs() < 1e-9
+                && *fee_quote == 0.0
+        )),
+        "{sell_events:?}"
+    );
+
+    // Next-block MultiLevelBookUpdate redraw replenishes liquidity at new prices.
+    simulator.on_market_data_update(&MarketDataUpdate::multi_level_book_update(
+        instrument,
+        MultiLevelBookUpdate::new(
+            6,
+            vec![
+                BookUpdate::new(6, Side::Sell, 0.9945, 100.0, 0.0),
+                BookUpdate::new(6, Side::Sell, 0.9948, 200.0, 0.0),
+                BookUpdate::new(6, Side::Sell, 0.9946, 0.0, 120.0),
+            ],
+        ),
+    ));
+    let ioc_redraw = InternalOrderId::from("pendle-ioc-redraw");
+    simulator
+        .submit(SubmitOrderRequest {
+            timestamp: 7,
+            internal_order_id: ioc_redraw.clone(),
+            actor_id: ActorId::from("Aggressor:a1"),
+            instrument: InstrumentId::from(instrument),
+            side: Side::Buy,
+            order_type: OrderType::Ioc,
+            time_in_force: TimeInForce::Ioc,
+            price: 0.9946,
+            quantity: 60.0,
+            post_only: false,
+            reference_price: None,
+        })
+        .unwrap();
+    simulator.advance_to(7);
+    let redraw_events = simulator.poll_order_events();
+    assert!(
+        redraw_events.iter().any(|e| matches!(
+            e,
+            OrderEvent::Filled {
+                internal_order_id,
+                price,
+                quantity,
+                fee_quote,
+                ..
+            } if *internal_order_id == ioc_redraw
+                && (*price - 0.9946).abs() < 1e-12
+                && (*quantity - 60.0).abs() < 1e-9
+                && *fee_quote == 0.0
+        )),
+        "{redraw_events:?}"
+    );
+
+    // At maturity, an empty BookSnapshot clears the book so IOC swaps expire with 0 fills.
+    simulator.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(instrument),
+        timestamp: 8,
+        bids: vec![],
+        asks: vec![],
+        curves: None,
+    });
+    let ioc_expired = InternalOrderId::from("pendle-ioc-expired");
+    simulator
+        .submit(SubmitOrderRequest {
+            timestamp: 9,
+            internal_order_id: ioc_expired.clone(),
+            actor_id: ActorId::from("Aggressor:a1"),
+            instrument: InstrumentId::from(instrument),
+            side: Side::Buy,
+            order_type: OrderType::Ioc,
+            time_in_force: TimeInForce::Ioc,
+            price: 0.9999,
+            quantity: 10.0,
+            post_only: false,
+            reference_price: None,
+        })
+        .unwrap();
+    simulator.advance_to(9);
+    let expired_events = simulator.poll_order_events();
+    assert!(
+        !expired_events
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { .. })),
+        "expired market must not fill: {expired_events:?}"
+    );
+
+    // Explicit non-zero taker fee override applies cleanly on top of level prices.
+    let mut fee_sim = OrderBookExchangeSimulator::new(
+        instrument,
+        OrderBookExchangeSimulatorConfig::new(0, 0)
+            .with_fees(monte_execution::FeeBps::new(0.0, 2.0).unwrap()),
+    );
+    fee_sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(instrument),
+        timestamp: 1,
+        bids: vec![],
+        asks: vec![monte_core::BookLevel::new(0.995, 100.0).into()],
+        curves: None,
+    });
+    let ioc_fee = InternalOrderId::from("pendle-ioc-fee");
+    fee_sim
+        .submit(SubmitOrderRequest {
+            timestamp: 2,
+            internal_order_id: ioc_fee.clone(),
+            actor_id: ActorId::from("Aggressor:a1"),
+            instrument: InstrumentId::from(instrument),
+            side: Side::Buy,
+            order_type: OrderType::Ioc,
+            time_in_force: TimeInForce::Ioc,
+            price: 0.995,
+            quantity: 100.0,
+            post_only: false,
+            reference_price: None,
+        })
+        .unwrap();
+    fee_sim.advance_to(2);
+    let fee_events = fee_sim.poll_order_events();
+    assert!(
+        fee_events.iter().any(|e| matches!(
+            e,
+            OrderEvent::Filled {
+                internal_order_id,
+                price,
+                quantity,
+                fee_quote,
+                ..
+            } if *internal_order_id == ioc_fee
+                && (*price - 0.995).abs() < 1e-12
+                && (*quantity - 100.0).abs() < 1e-9
+                && (*fee_quote - 0.995 * 100.0 * 0.0002).abs() < 1e-9
+        )),
+        "{fee_events:?}"
+    );
+}
+
+#[test]
+fn pendle_amm_rejects_malformed_instrument_id() {
+    assert!(OrderBookExchangeSimulator::simulates(&InstrumentId::from(
+        "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C"
+    )));
+    assert!(OrderBookExchangeSimulator::simulates(&InstrumentId::from(
+        "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C"
+    )));
+    assert!(!OrderBookExchangeSimulator::simulates(&InstrumentId::from(
+        "PENDLE.143.INVALID"
+    )));
+}
+
+#[test]
+fn pendle_amm_carries_consumed_depth_across_time_decay_and_py_index_without_blocking_swaps_or_mints()
+{
+    let pt_inst = "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C";
+    let t0: Timestamp = 1_793_308_500_000_000_000;
+    let t1: Timestamp = t0 + 60_000_000_000;
+    let t2: Timestamp = t1 + 12_000_000_000;
+    let t3: Timestamp = t2 + 12_000_000_000;
+    let t4: Timestamp = t3 + 12_000_000_000;
+
+    // Real Monad sUSDe quiet-minute time-decay progression for top PT ask.
+    let ask_t0 = 0.989_238_274_143_622;
+    let ask_t1 = 0.989_238_356_628_191;
+    let ask_t2 = 0.989_238_373_125_105; // +12s NewInterestIndex redraw (same implied rate)
+    let ask_t3 = 0.989_238_389_622_019; // +12s Mint (+50% depth at same implied rate)
+    let ask_t4 = 0.989_100_000_000_000; // +12s genuine opposite Swap (distinct price)
+
+    let mut sim =
+        OrderBookExchangeSimulator::new(pt_inst, OrderBookExchangeSimulatorConfig::new(0, 0));
+    sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(pt_inst),
+        timestamp: t0,
+        bids: vec![monte_core::BookLevel::new(0.988_5, 100.0).into()],
+        asks: vec![monte_core::BookLevel::new(ask_t0, 100.0).into()],
+        curves: None,
+    });
+
+    // Exhaust the top ask at t0.
+    let submit_buy = |sim: &mut OrderBookExchangeSimulator, ts: Timestamp, id: &str, qty: f64| {
+        sim.submit(SubmitOrderRequest {
+            timestamp: ts,
+            internal_order_id: InternalOrderId::from(id),
+            actor_id: ActorId::from("Aggressor:a1"),
+            instrument: InstrumentId::from(pt_inst),
+            side: Side::Buy,
+            order_type: OrderType::Ioc,
+            time_in_force: TimeInForce::Ioc,
+            price: 0.995,
+            quantity: qty,
+            post_only: false,
+            reference_price: None,
+        })
+        .unwrap();
+        sim.advance_to(ts);
+        sim.poll_order_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                OrderEvent::Filled { quantity, .. } => Some(quantity),
+                _ => None,
+            })
+            .sum::<f64>()
+    };
+
+    assert!((submit_buy(&mut sim, t0 + 1, "b0", 100.0) - 100.0).abs() < 1e-9);
+
+    // Pure 60s time-decay redraw must NOT replenish already-consumed depth.
+    sim.on_market_data_update(&MarketDataUpdate::multi_level_book_update(
+        pt_inst,
+        MultiLevelBookUpdate::new(
+            t1,
+            vec![
+                BookUpdate::new(t1, Side::Sell, ask_t0, 100.0, 0.0),
+                BookUpdate::new(t1, Side::Sell, ask_t1, 0.0, 100.0),
+            ],
+        ),
+    ));
+    assert_eq!(
+        submit_buy(&mut sim, t1 + 1, "b1", 100.0),
+        0.0,
+        "pure time-decay redraw must carry consumed depth"
+    );
+
+    // NewInterestIndex redraw with unchanged implied rate must also carry consumed depth.
+    sim.on_market_data_update(&MarketDataUpdate::multi_level_book_update(
+        pt_inst,
+        MultiLevelBookUpdate::new(
+            t2,
+            vec![
+                BookUpdate::new(t2, Side::Sell, ask_t1, 100.0, 0.0),
+                BookUpdate::new(t2, Side::Sell, ask_t2, 0.0, 100.0),
+            ],
+        ),
+    ));
+    assert_eq!(
+        submit_buy(&mut sim, t2 + 1, "b2", 100.0),
+        0.0,
+        "NewInterestIndex redraw must carry consumed depth"
+    );
+
+    // Mint adds 50 fresh PT at the time-decayed price: only the +50 increment is fillable.
+    sim.on_market_data_update(&MarketDataUpdate::multi_level_book_update(
+        pt_inst,
+        MultiLevelBookUpdate::new(
+            t3,
+            vec![
+                BookUpdate::new(t3, Side::Sell, ask_t2, 100.0, 0.0),
+                BookUpdate::new(t3, Side::Sell, ask_t3, 0.0, 150.0),
+            ],
+        ),
+    ));
+    assert!(
+        (submit_buy(&mut sim, t3 + 1, "b3", 100.0) - 50.0).abs() < 1e-9,
+        "Mint must expose only the newly added liquidity"
+    );
+
+    // A genuine swap moves the ask beyond constant-rate drift: full liquidity is available.
+    sim.on_market_data_update(&MarketDataUpdate::multi_level_book_update(
+        pt_inst,
+        MultiLevelBookUpdate::new(
+            t4,
+            vec![
+                BookUpdate::new(t4, Side::Sell, ask_t3, 150.0, 0.0),
+                BookUpdate::new(t4, Side::Sell, ask_t4, 0.0, 120.0),
+            ],
+        ),
+    ));
+    assert!(
+        (submit_buy(&mut sim, t4 + 1, "b4", 100.0) - 100.0).abs() < 1e-9,
+        "real swap price move must not inherit stale consumption"
+    );
+
+    // YT mirror: pure 60s time-decay on bids (1 - ask_pt) also carries consumed depth.
+    let yt_inst = "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C";
+    let mut yt_sim =
+        OrderBookExchangeSimulator::new(yt_inst, OrderBookExchangeSimulatorConfig::new(0, 0));
+    let yt_bid_t0 = 1.0 - ask_t0;
+    let yt_bid_t1 = 1.0 - ask_t1;
+    yt_sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(yt_inst),
+        timestamp: t0,
+        bids: vec![monte_core::BookLevel::new(yt_bid_t0, 100.0).into()],
+        asks: vec![monte_core::BookLevel::new(1.0 - 0.988_5, 100.0).into()],
+        curves: None,
+    });
+    yt_sim
+        .submit(SubmitOrderRequest {
+            timestamp: t0 + 1,
+            internal_order_id: InternalOrderId::from("yt-s0"),
+            actor_id: ActorId::from("Aggressor:a1"),
+            instrument: InstrumentId::from(yt_inst),
+            side: Side::Sell,
+            order_type: OrderType::Ioc,
+            time_in_force: TimeInForce::Ioc,
+            price: 0.005,
+            quantity: 100.0,
+            post_only: false,
+            reference_price: None,
+        })
+        .unwrap();
+    yt_sim.advance_to(t0 + 1);
+    assert!(
+        yt_sim
+            .poll_order_events()
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { quantity, .. } if (*quantity - 100.0).abs() < 1e-9))
+    );
+    yt_sim.on_market_data_update(&MarketDataUpdate::multi_level_book_update(
+        yt_inst,
+        MultiLevelBookUpdate::new(
+            t1,
+            vec![
+                BookUpdate::new(t1, Side::Buy, yt_bid_t0, 100.0, 0.0),
+                BookUpdate::new(t1, Side::Buy, yt_bid_t1, 0.0, 100.0),
+            ],
+        ),
+    ));
+    yt_sim
+        .submit(SubmitOrderRequest {
+            timestamp: t1 + 1,
+            internal_order_id: InternalOrderId::from("yt-s1"),
+            actor_id: ActorId::from("Aggressor:a1"),
+            instrument: InstrumentId::from(yt_inst),
+            side: Side::Sell,
+            order_type: OrderType::Ioc,
+            time_in_force: TimeInForce::Ioc,
+            price: 0.005,
+            quantity: 100.0,
+            post_only: false,
+            reference_price: None,
+        })
+        .unwrap();
+    yt_sim.advance_to(t1 + 1);
+    assert!(
+        !yt_sim
+            .poll_order_events()
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { .. })),
+        "YT pure time-decay redraw must carry consumed depth"
+    );
+}
+
+#[test]
+fn pendle_amm_invalidates_at_maturity_without_new_snapshot() {
+    let instrument = "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C";
+    let expiry_ns: Timestamp = 1_801_094_400_000_000_000;
+    let pre_expiry: Timestamp = expiry_ns - 60_000_000_000;
+
+    let mut sim =
+        OrderBookExchangeSimulator::new(instrument, OrderBookExchangeSimulatorConfig::new(0, 0));
+    sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(instrument),
+        timestamp: pre_expiry,
+        bids: vec![monte_core::BookLevel::new(0.9990, 100.0).into()],
+        asks: vec![monte_core::BookLevel::new(0.9995, 100.0).into()],
+        curves: None,
+    });
+
+    // No snapshot arrives at maturity; advancing past expiry must clear the book.
+    let post_expiry = expiry_ns + 10_000_000_000;
+    sim.advance_to(post_expiry);
+    sim.submit(SubmitOrderRequest {
+        timestamp: post_expiry,
+        internal_order_id: InternalOrderId::from("post-expiry-ioc"),
+        actor_id: ActorId::from("Aggressor:a1"),
+        instrument: InstrumentId::from(instrument),
+        side: Side::Buy,
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        price: 0.9999,
+        quantity: 50.0,
+        post_only: false,
+        reference_price: None,
+    })
+    .unwrap();
+    sim.advance_to(post_expiry);
+    let events = sim.poll_order_events();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { .. })),
+        "stale pre-expiry book must not fill after maturity: {events:?}"
+    );
+}
+
+#[test]
+fn pendle_amm_lost_book_blocks_partial_diffs_while_empty_recorder_seed_accepts_first_mint() {
+    let instrument = "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C";
+    let t0: Timestamp = 1_793_308_500_000_000_000;
+
+    // 1. Generic empty BookSnapshot signals a lost book: partial diffs must be
+    // ignored until a fresh non-empty snapshot reseeds the book.
+    let mut sim =
+        OrderBookExchangeSimulator::new(instrument, OrderBookExchangeSimulatorConfig::new(0, 0));
+    sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(instrument),
+        timestamp: t0,
+        bids: vec![monte_core::BookLevel::new(0.9900, 100.0).into()],
+        asks: vec![monte_core::BookLevel::new(0.9910, 100.0).into()],
+        curves: None,
+    });
+    sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(instrument),
+        timestamp: t0 + 1_000_000_000,
+        bids: vec![],
+        asks: vec![],
+        curves: None,
+    });
+    sim.on_market_data_update(&MarketDataUpdate::multi_level_book_update(
+        instrument,
+        MultiLevelBookUpdate::new(
+            t0 + 2_000_000_000,
+            vec![BookUpdate::new(
+                t0 + 2_000_000_000,
+                Side::Sell,
+                0.9910,
+                0.0,
+                100.0,
+            )],
+        ),
+    ));
+    sim.submit(SubmitOrderRequest {
+        timestamp: t0 + 3_000_000_000,
+        internal_order_id: InternalOrderId::from("ioc-during-lost-book"),
+        actor_id: ActorId::from("Aggressor:a1"),
+        instrument: InstrumentId::from(instrument),
+        side: Side::Buy,
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        price: 0.9950,
+        quantity: 50.0,
+        post_only: false,
+        reference_price: None,
+    })
+    .unwrap();
+    sim.advance_to(t0 + 3_000_000_000);
+    let lost_events = sim.poll_order_events();
+    assert!(
+        !lost_events
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { .. })),
+        "partial diff during lost book must not allow fills: {lost_events:?}"
+    );
+
+    // Reseeding with a non-empty snapshot restores execution.
+    sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(instrument),
+        timestamp: t0 + 4_000_000_000,
+        bids: vec![monte_core::BookLevel::new(0.9900, 100.0).into()],
+        asks: vec![monte_core::BookLevel::new(0.9910, 100.0).into()],
+        curves: None,
+    });
+    sim.submit(SubmitOrderRequest {
+        timestamp: t0 + 5_000_000_000,
+        internal_order_id: InternalOrderId::from("ioc-after-reseed"),
+        actor_id: ActorId::from("Aggressor:a1"),
+        instrument: InstrumentId::from(instrument),
+        side: Side::Buy,
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        price: 0.9950,
+        quantity: 50.0,
+        post_only: false,
+        reference_price: None,
+    })
+    .unwrap();
+    sim.advance_to(t0 + 5_000_000_000);
+    assert!(
+        sim.poll_order_events()
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { quantity, .. } if (*quantity - 50.0).abs() < 1e-9)),
+        "non-empty snapshot must restore execution"
+    );
+
+    // 2. Empty RecorderBookSnapshot represents a seeded pool awaiting its first
+    // Mint: subsequent MultiLevelBookUpdate diffs must activate liquidity.
+    let mut fresh =
+        OrderBookExchangeSimulator::new(instrument, OrderBookExchangeSimulatorConfig::new(0, 0));
+    fresh.on_market_data_update(&MarketDataUpdate::recorder_book_snapshot(BookSnapshot {
+        instrument: InstrumentId::from(instrument),
+        timestamp: t0,
+        bids: vec![],
+        asks: vec![],
+        curves: None,
+    }));
+    fresh.on_market_data_update(&MarketDataUpdate::multi_level_book_update(
+        instrument,
+        MultiLevelBookUpdate::new(
+            t0 + 1_000_000_000,
+            vec![BookUpdate::new(
+                t0 + 1_000_000_000,
+                Side::Sell,
+                0.9910,
+                0.0,
+                100.0,
+            )],
+        ),
+    ));
+    fresh
+        .submit(SubmitOrderRequest {
+            timestamp: t0 + 2_000_000_000,
+            internal_order_id: InternalOrderId::from("ioc-after-first-mint"),
+            actor_id: ActorId::from("Aggressor:a1"),
+            instrument: InstrumentId::from(instrument),
+            side: Side::Buy,
+            order_type: OrderType::Ioc,
+            time_in_force: TimeInForce::Ioc,
+            price: 0.9950,
+            quantity: 50.0,
+            post_only: false,
+            reference_price: None,
+        })
+        .unwrap();
+    fresh.advance_to(t0 + 2_000_000_000);
+    assert!(
+        fresh
+            .poll_order_events()
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { quantity, .. } if (*quantity - 50.0).abs() < 1e-9)),
+        "empty recorder seed must accept first Mint liquidity"
+    );
+}
+
+#[test]
+fn pendle_lob_apy_queue_survives_time_decay_matches_trades_and_handles_ioc_and_expiry() {
+    let pt_inst = "PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C";
+    let yt_inst = "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C";
+    assert!(OrderBookExchangeSimulator::simulates(&InstrumentId::from(
+        pt_inst
+    )));
+    assert!(OrderBookExchangeSimulator::simulates(&InstrumentId::from(
+        yt_inst
+    )));
+    assert!(!OrderBookExchangeSimulator::simulates(&InstrumentId::from(
+        "PENDLELOB.143.INVALID"
+    )));
+
+    // Real timestamps and prices from the Monad sUSDe PENDLELOB fixture
+    // across Pendle's ~3-minute backend clock refresh (+138.9 s).
+    let t1: Timestamp = 1_797_428_032_000_000_000;
+    let t_mid: Timestamp = 1_797_428_120_000_000_000;
+    let t2: Timestamp = 1_797_428_170_920_000_000;
+    let expiry_ns: Timestamp = 1_801_094_400_000_000_000;
+
+    let bid_t1 = 0.994_179_737_792_323; // 5.149% APY at t1
+    let ask_t1 = 0.994_597_191_936_952; // 4.770% APY at t1
+    let bid_t2 = 0.994_180_022_700_931; // same 5.149% APY at t2 (+2.85e-7)
+    let ask_t2 = 0.994_597_456_466_263; // same 4.770% APY at t2 (+2.65e-7)
+    let deep_ask_t1 = 0.994_900_000_000_000;
+
+    let mut sim = OrderBookExchangeSimulator::new(
+        pt_inst,
+        OrderBookExchangeSimulatorConfig::new(0, 0)
+            .with_fees(monte_execution::FeeBps::new(0.0, 5.0).unwrap()),
+    );
+    sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(pt_inst),
+        timestamp: t1,
+        bids: vec![monte_core::BookLevel::new(bid_t1, 1_000.0).into()],
+        asks: vec![
+            monte_core::BookLevel::new(ask_t1, 1_000.0).into(),
+            monte_core::BookLevel::new(deep_ask_t1, 500.0).into(),
+        ],
+        curves: None,
+    });
+
+    // 1. Passive post_only Quoter joins behind 1,000 PT on the 4.770% APY ask.
+    let q_ask = InternalOrderId::from("lob-q-ask");
+    sim.submit(SubmitOrderRequest {
+        timestamp: t1 + 1,
+        internal_order_id: q_ask.clone(),
+        actor_id: ActorId::from("Quoter:q1"),
+        instrument: InstrumentId::from(pt_inst),
+        side: Side::Sell,
+        order_type: OrderType::Limit,
+        time_in_force: TimeInForce::Gtc,
+        price: ask_t1,
+        quantity: 200.0,
+        post_only: true,
+        reference_price: None,
+    })
+    .unwrap();
+    sim.advance_to(t1 + 1);
+    let _ = sim.poll_order_events();
+
+    // Post-only order crossing real ask is rejected.
+    let bad_po = InternalOrderId::from("lob-bad-po");
+    sim.submit(SubmitOrderRequest {
+        timestamp: t1 + 2,
+        internal_order_id: bad_po.clone(),
+        actor_id: ActorId::from("Quoter:q1"),
+        instrument: InstrumentId::from(pt_inst),
+        side: Side::Buy,
+        order_type: OrderType::Limit,
+        time_in_force: TimeInForce::Gtc,
+        price: ask_t1,
+        quantity: 10.0,
+        post_only: true,
+        reference_price: None,
+    })
+    .unwrap();
+    sim.advance_to(t1 + 2);
+    assert!(sim.poll_order_events().iter().any(|e| matches!(
+        e,
+        OrderEvent::Rejected { internal_order_id, .. } if *internal_order_id == bad_po
+    )));
+
+    // 2. Pendle backend clock refresh shifts prices by ~3e-7 at unchanged sizes.
+    // Must NOT treat the 1,000 PT ahead as canceled.
+    sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(pt_inst),
+        timestamp: t2,
+        bids: vec![monte_core::BookLevel::new(bid_t2, 1_000.0).into()],
+        asks: vec![
+            monte_core::BookLevel::new(ask_t2, 1_000.0).into(),
+            monte_core::BookLevel::new(deep_ask_t1 + 0.000_000_25, 500.0).into(),
+        ],
+        curves: None,
+    });
+    assert!(sim.poll_order_events().is_empty());
+
+    // 3. Small 100 PT buy print at 4.770% APY at t2+1s (higher raw f64 price
+    // than ask_t1 purely from time decay) must NOT false trade-through the 1,000 PT queue.
+    sim.on_trade_update(
+        &InstrumentId::from(pt_inst),
+        &TradeUpdate::new(t2 + 1_000_000_000, Side::Buy, ask_t2, 100.0),
+    );
+    assert!(
+        sim.poll_order_events().is_empty(),
+        "100 PT print at same APY bucket must not bypass 1,000 PT queue ahead"
+    );
+
+    // 4. Larger 1,050 PT buy print at the same 4.770% APY clears the remaining
+    // 900 PT ahead and fills 150 PT of our resting ask at its exact resting price (0 maker fee).
+    sim.on_trade_update(
+        &InstrumentId::from(pt_inst),
+        &TradeUpdate::new(t2 + 2_000_000_000, Side::Buy, ask_t2, 1_050.0),
+    );
+    let fill_events = sim.poll_order_events();
+    assert!(
+        matches!(
+            fill_events.as_slice(),
+            [OrderEvent::Filled {
+                internal_order_id,
+                price,
+                quantity,
+                fee_quote,
+                ..
+            }] if *internal_order_id == q_ask
+                && (*price - ask_t1).abs() < 1e-12
+                && (*quantity - 150.0).abs() < 1e-9
+                && *fee_quote == 0.0
+        ),
+        "{fill_events:?}"
+    );
+
+    // 5. Trade-through at a strictly lower APY (higher PT price) fills the remaining 50 PT.
+    sim.on_trade_update(
+        &InstrumentId::from(pt_inst),
+        &TradeUpdate::new(t2 + 3_000_000_000, Side::Buy, deep_ask_t1, 100.0),
+    );
+    let through_events = sim.poll_order_events();
+    assert!(
+        matches!(
+            through_events.as_slice(),
+            [OrderEvent::Filled {
+                internal_order_id,
+                price,
+                quantity,
+                ..
+            }] if *internal_order_id == q_ask
+                && (*price - ask_t1).abs() < 1e-12
+                && (*quantity - 50.0).abs() < 1e-9
+        ),
+        "{through_events:?}"
+    );
+
+    // 6. Aggressive IOC buy walks fresh snapshot at exact real accountingAsset
+    // price, charges explicit taker fee (5 bps), and does not double-fill after
+    // a subsequent clock-refresh snapshot at the same APY bucket.
+    let t3 = t2 + 10_000_000_000;
+    sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(pt_inst),
+        timestamp: t3,
+        bids: vec![monte_core::BookLevel::new(bid_t2, 500.0).into()],
+        asks: vec![monte_core::BookLevel::new(ask_t2, 300.0).into()],
+        curves: None,
+    });
+    let ioc = InternalOrderId::from("lob-ioc-buy");
+    sim.submit(SubmitOrderRequest {
+        timestamp: t3 + 1,
+        internal_order_id: ioc.clone(),
+        actor_id: ActorId::from("Aggressor:a1"),
+        instrument: InstrumentId::from(pt_inst),
+        side: Side::Buy,
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        price: ask_t2,
+        quantity: 300.0,
+        post_only: false,
+        reference_price: None,
+    })
+    .unwrap();
+    sim.advance_to(t3 + 1);
+    let ioc_events = sim.poll_order_events();
+    assert!(
+        ioc_events.iter().any(|e| matches!(
+            e,
+            OrderEvent::Filled {
+                internal_order_id,
+                price,
+                quantity,
+                fee_quote,
+                ..
+            } if *internal_order_id == ioc
+                && (*price - ask_t2).abs() < 1e-12
+                && (*quantity - 300.0).abs() < 1e-9
+                && (*fee_quote - ask_t2 * 300.0 * 0.0005).abs() < 1e-9
+        )),
+        "{ioc_events:?}"
+    );
+
+    // Repeating snapshot at same APY bucket must keep aggressed liquidity deducted.
+    sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(pt_inst),
+        timestamp: t3 + 60_000_000_000,
+        bids: vec![monte_core::BookLevel::new(bid_t2 + 1e-7, 500.0).into()],
+        asks: vec![monte_core::BookLevel::new(ask_t2 + 1e-7, 300.0).into()],
+        curves: None,
+    });
+    let ioc_repeat = InternalOrderId::from("lob-ioc-repeat");
+    sim.submit(SubmitOrderRequest {
+        timestamp: t3 + 60_000_000_001,
+        internal_order_id: ioc_repeat.clone(),
+        actor_id: ActorId::from("Aggressor:a1"),
+        instrument: InstrumentId::from(pt_inst),
+        side: Side::Buy,
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        price: ask_t2 + 2e-7,
+        quantity: 100.0,
+        post_only: false,
+        reference_price: None,
+    })
+    .unwrap();
+    sim.advance_to(t3 + 60_000_000_001);
+    assert!(
+        !sim.poll_order_events()
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { .. })),
+        "exhausted APY bucket must not double-fill across clock refresh"
+    );
+
+    // 7. At expiry, snapshot clears book and IOC expires with 0 fills.
+    sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(pt_inst),
+        timestamp: expiry_ns,
+        bids: vec![monte_core::BookLevel::new(0.9999, 100.0).into()],
+        asks: vec![monte_core::BookLevel::new(0.99995, 100.0).into()],
+        curves: None,
+    });
+    let ioc_exp = InternalOrderId::from("lob-ioc-expired");
+    sim.submit(SubmitOrderRequest {
+        timestamp: expiry_ns + 1,
+        internal_order_id: ioc_exp,
+        actor_id: ActorId::from("Aggressor:a1"),
+        instrument: InstrumentId::from(pt_inst),
+        side: Side::Buy,
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        price: 0.99999,
+        quantity: 10.0,
+        post_only: false,
+        reference_price: None,
+    })
+    .unwrap();
+    sim.advance_to(expiry_ns + 1);
+    assert!(
+        !sim.poll_order_events()
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { .. })),
+        "matured PENDLELOB market must not fill"
+    );
+
+    // 8. YT duality: resting YT bid survives time decay and fills on YT sell trade.
+    let mut yt_sim = OrderBookExchangeSimulator::new(
+        yt_inst,
+        OrderBookExchangeSimulatorConfig::new(0, 0)
+            .with_fees(monte_execution::FeeBps::new(0.0, 20.0).unwrap()),
+    );
+    let yt_bid_t1 = 1.0 - ask_t1;
+    let yt_bid_t2 = 1.0 - ask_t2;
+    yt_sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(yt_inst),
+        timestamp: t1,
+        bids: vec![monte_core::BookLevel::new(yt_bid_t1, 100.0).into()],
+        asks: vec![monte_core::BookLevel::new(1.0 - bid_t1, 100.0).into()],
+        curves: None,
+    });
+    let yt_q = InternalOrderId::from("lob-yt-bid");
+    yt_sim
+        .submit(SubmitOrderRequest {
+            timestamp: t_mid,
+            internal_order_id: yt_q.clone(),
+            actor_id: ActorId::from("Quoter:q1"),
+            instrument: InstrumentId::from(yt_inst),
+            side: Side::Buy,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Gtc,
+            price: yt_bid_t1,
+            quantity: 50.0,
+            post_only: true,
+            reference_price: None,
+        })
+        .unwrap();
+    yt_sim.advance_to(t_mid);
+    let _ = yt_sim.poll_order_events();
+    // YT sell print of 125 at yt_bid_t2 (same 4.770% APY) clears 100 ahead and fills 25 YT.
+    yt_sim.on_trade_update(
+        &InstrumentId::from(yt_inst),
+        &TradeUpdate::new(t2, Side::Sell, yt_bid_t2, 125.0),
+    );
+    let yt_events = yt_sim.poll_order_events();
+    assert!(
+        matches!(
+            yt_events.as_slice(),
+            [OrderEvent::Filled {
+                internal_order_id,
+                price,
+                quantity,
+                fee_quote,
+                ..
+            }] if *internal_order_id == yt_q
+                && (*price - yt_bid_t1).abs() < 1e-12
+                && (*quantity - 25.0).abs() < 1e-9
+                && *fee_quote == 0.0
+        ),
+        "{yt_events:?}"
+    );
+}
+
+#[test]
+fn pendle_lob_ioc_preserves_exact_price_depth_within_apy_bucket() {
+    let inst = "PENDLELOB.143.PT_USDAT_14JAN2027_88C5D8";
+    let mut sim = OrderBookExchangeSimulator::new(
+        inst,
+        OrderBookExchangeSimulatorConfig::new(0, 0)
+            .with_fees(monte_execution::FeeBps::new(0.0, 5.0).unwrap()),
+    );
+    let t = 1_797_428_124_904_301_372;
+    let best_bid = 0.994_670_457_507_056_8;
+    let second_bid = 0.994_669_792_428_207_7;
+    sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(inst),
+        timestamp: t,
+        bids: vec![
+            monte_core::BookLevel::new(best_bid, 4_641.410_221).into(),
+            monte_core::BookLevel::new(second_bid, 13_704.485_804).into(),
+        ],
+        asks: vec![monte_core::BookLevel::new(0.994_734_227_537_310_7, 500.0).into()],
+        curves: None,
+    });
+
+    // IOC sell limited to best_bid fills only best_bid's slice; worse bid in the
+    // same APY bucket is not eligible and the remainder expires.
+    sim.submit(SubmitOrderRequest {
+        timestamp: t + 1,
+        internal_order_id: InternalOrderId::from("sell-best-only"),
+        actor_id: ActorId::from("Aggressor:a"),
+        instrument: InstrumentId::from(inst),
+        side: Side::Sell,
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        price: best_bid,
+        quantity: 10_000.0,
+        post_only: false,
+        reference_price: None,
+    })
+    .unwrap();
+    sim.advance_to(t + 1);
+    let events = sim.poll_order_events();
+    let filled: f64 = events
+        .iter()
+        .map(|e| match e {
+            OrderEvent::Filled {
+                price, quantity, ..
+            } => {
+                assert!((*price - best_bid).abs() < 1e-12, "{events:?}");
+                *quantity
+            }
+            _ => 0.0,
+        })
+        .sum();
+    assert!((filled - 4_641.410_221).abs() < 1e-7, "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Expired { .. })),
+        "{events:?}"
+    );
+
+    // A second IOC sell limited to second_bid fills at second_bid's exact price,
+    // not best_bid's.
+    sim.submit(SubmitOrderRequest {
+        timestamp: t + 2,
+        internal_order_id: InternalOrderId::from("sell-second"),
+        actor_id: ActorId::from("Aggressor:a"),
+        instrument: InstrumentId::from(inst),
+        side: Side::Sell,
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        price: second_bid,
+        quantity: 1_000.0,
+        post_only: false,
+        reference_price: None,
+    })
+    .unwrap();
+    sim.advance_to(t + 2);
+    let second_events = sim.poll_order_events();
+    assert!(
+        second_events.iter().any(|e| matches!(
+            e,
+            OrderEvent::Filled {
+                price,
+                quantity,
+                ..
+            } if (*price - second_bid).abs() < 1e-12 && (*quantity - 1_000.0).abs() < 1e-9
+        )),
+        "{second_events:?}"
+    );
+}
+
+#[test]
+fn pendle_lob_cached_snapshot_does_not_replenish_consumed_liquidity() {
+    let inst = "PENDLELOB.143.PT_USDAT_14JAN2027_88C5D8";
+    let mut sim = OrderBookExchangeSimulator::new(
+        inst,
+        OrderBookExchangeSimulatorConfig::new(0, 0)
+            .with_fees(monte_execution::FeeBps::new(0.0, 5.0).unwrap()),
+    );
+    let t0 = 1_797_428_029_942_380_504;
+    let t_cached = 1_797_428_124_904_301_400; // ~95 s later, same cached price
+    let t_refreshed = 1_797_428_170_942_380_504; // ~141 s later, refreshed clock
+    let bid_cached = 0.994_670_457_507_056_8;
+    let bid_refreshed = 0.994_670_866_434_497;
+    let ask_cached = 0.994_734_227_537_310_7;
+    let ask_refreshed = 0.994_734_632;
+
+    let image = |timestamp, bid, ask| BookSnapshot {
+        instrument: InstrumentId::from(inst),
+        timestamp,
+        bids: vec![monte_core::BookLevel::new(bid, 4_641.410_221).into()],
+        asks: vec![monte_core::BookLevel::new(ask, 500.0).into()],
+        curves: None,
+    };
+
+    sim.on_book_snapshot(&image(t0, bid_cached, ask_cached));
+    sim.submit(SubmitOrderRequest {
+        timestamp: t0 + 1,
+        internal_order_id: InternalOrderId::from("first"),
+        actor_id: ActorId::from("Aggressor:a1"),
+        instrument: InstrumentId::from(inst),
+        side: Side::Sell,
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        price: bid_cached,
+        quantity: 4_641.410_221,
+        post_only: false,
+        reference_price: None,
+    })
+    .unwrap();
+    sim.advance_to(t0 + 1);
+    let first = sim.poll_order_events();
+    assert!(
+        first
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { quantity, .. } if (*quantity - 4_641.410_221).abs() < 1e-7)),
+        "{first:?}"
+    );
+
+    // Repeating the identical cached image ~95 s later must not shift the bucket
+    // or replenish the already-consumed bid.
+    sim.on_book_snapshot(&image(t_cached, bid_cached, ask_cached));
+    sim.submit(SubmitOrderRequest {
+        timestamp: t_cached + 1,
+        internal_order_id: InternalOrderId::from("again-cached"),
+        actor_id: ActorId::from("Aggressor:a1"),
+        instrument: InstrumentId::from(inst),
+        side: Side::Sell,
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        price: bid_cached,
+        quantity: 4_641.410_221,
+        post_only: false,
+        reference_price: None,
+    })
+    .unwrap();
+    sim.advance_to(t_cached + 1);
+    let second = sim.poll_order_events();
+    assert!(
+        !second
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { .. })),
+        "cached snapshot must not replenish consumed bid: {second:?}"
+    );
+
+    // Once Pendle refreshes its pricing clock ~141 s later, the refreshed bid
+    // remains in the same APY bucket (7100) and still carries over consumed qty.
+    sim.on_book_snapshot(&image(t_refreshed, bid_refreshed, ask_refreshed));
+    sim.submit(SubmitOrderRequest {
+        timestamp: t_refreshed + 1,
+        internal_order_id: InternalOrderId::from("again-refreshed"),
+        actor_id: ActorId::from("Aggressor:a1"),
+        instrument: InstrumentId::from(inst),
+        side: Side::Sell,
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        price: bid_cached,
+        quantity: 4_641.410_221,
+        post_only: false,
+        reference_price: None,
+    })
+    .unwrap();
+    sim.advance_to(t_refreshed + 1);
+    let third = sim.poll_order_events();
+    assert!(
+        !third
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { .. })),
+        "clock-refreshed snapshot must not replenish consumed bid: {third:?}"
+    );
+}
+
+#[test]
+fn pendle_lob_post_only_same_bucket_does_not_fill_on_unchanged_ask() {
+    let inst = "PENDLELOB.143.PT_USDAT_14JAN2027_88C5D8";
+    let mut sim = OrderBookExchangeSimulator::new(
+        inst,
+        OrderBookExchangeSimulatorConfig::new(0, 0)
+            .with_fees(monte_execution::FeeBps::new(0.0, 5.0).unwrap()),
+    );
+    let t = 1_797_428_029_942_380_504;
+    let bid = 0.994_670_457_507_056_8;
+    let ask = 0.994_734_227_537_310_7;
+    let image = |timestamp, ask_px| BookSnapshot {
+        instrument: InstrumentId::from(inst),
+        timestamp,
+        bids: vec![monte_core::BookLevel::new(bid, 4_641.410_221).into()],
+        asks: vec![monte_core::BookLevel::new(ask_px, 500.0).into()],
+        curves: None,
+    };
+
+    sim.on_book_snapshot(&image(t, ask));
+    let quote_price = ask - 1e-9;
+    sim.submit(SubmitOrderRequest {
+        timestamp: t + 1,
+        internal_order_id: InternalOrderId::from("po-buy"),
+        actor_id: ActorId::from("Quoter:q1"),
+        instrument: InstrumentId::from(inst),
+        side: Side::Buy,
+        order_type: OrderType::Limit,
+        time_in_force: TimeInForce::Gtc,
+        price: quote_price,
+        quantity: 1.0,
+        post_only: true,
+        reference_price: None,
+    })
+    .unwrap();
+    sim.advance_to(t + 1);
+    let accepted = sim.poll_order_events();
+    assert!(
+        accepted
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Accepted { .. }))
+            && !accepted
+                .iter()
+                .any(|e| matches!(e, OrderEvent::Filled { .. })),
+        "{accepted:?}"
+    );
+
+    // Repeating the identical snapshot 1 s later must not passively fill a
+    // resting bid strictly below the unchanged ask, even in the same APY bucket.
+    sim.on_book_snapshot(&image(t + 1_000_000_000, ask));
+    let unchanged = sim.poll_order_events();
+    assert!(
+        !unchanged
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { .. })),
+        "unchanged ask strictly above bid must not fill: {unchanged:?}"
+    );
+
+    // When a later snapshot genuinely moves the ask to or below our resting bid
+    // (still inside the same APY bucket), the resting bid fills passively.
+    sim.on_book_snapshot(&image(t + 2_000_000_000, quote_price - 1e-9));
+    let crossed = sim.poll_order_events();
+    assert!(
+        crossed.iter().any(|e| matches!(
+            e,
+            OrderEvent::Filled {
+                price,
+                quantity,
+                ..
+            } if (*price - quote_price).abs() < 1e-12 && (*quantity - 1.0).abs() < 1e-9
+        )),
+        "ask moving strictly through resting bid should fill passively: {crossed:?}"
+    );
+}
+
+#[test]
+fn pendle_lob_invalidates_at_maturity_without_new_snapshot() {
+    let inst = "PENDLELOB.143.PT_USDAT_14JAN2027_88C5D8";
+    let expiry = 1_799_884_800_000_000_000;
+    let t = expiry - 1_000_000_000;
+    let bid = 0.994_670_457_507_056_8;
+    let ask = 0.999_999_999;
+
+    // 1. IOC submitted at expiry with no new snapshot expires unfilled.
+    let mut sim = OrderBookExchangeSimulator::new(
+        inst,
+        OrderBookExchangeSimulatorConfig::new(0, 0)
+            .with_fees(monte_execution::FeeBps::new(0.0, 5.0).unwrap()),
+    );
+    sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(inst),
+        timestamp: t,
+        bids: vec![monte_core::BookLevel::new(bid, 4_641.410_221).into()],
+        asks: vec![monte_core::BookLevel::new(ask, 500.0).into()],
+        curves: None,
+    });
+    sim.submit(SubmitOrderRequest {
+        timestamp: expiry,
+        internal_order_id: InternalOrderId::from("expired-ioc"),
+        actor_id: ActorId::from("Aggressor:a1"),
+        instrument: InstrumentId::from(inst),
+        side: Side::Buy,
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        price: ask,
+        quantity: 1.0,
+        post_only: false,
+        reference_price: None,
+    })
+    .unwrap();
+    sim.advance_to(expiry);
+    let events = sim.poll_order_events();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { .. })),
+        "IOC at maturity must not fill against pre-expiry snapshot: {events:?}"
+    );
+
+    // 2. Pending replace activating at expiry with no new snapshot must not fill.
+    let mut rep_sim = OrderBookExchangeSimulator::new(
+        inst,
+        OrderBookExchangeSimulatorConfig::new(500, 0)
+            .with_fees(monte_execution::FeeBps::new(0.0, 5.0).unwrap()),
+    );
+    rep_sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(inst),
+        timestamp: t,
+        bids: vec![monte_core::BookLevel::new(bid, 4_641.410_221).into()],
+        asks: vec![monte_core::BookLevel::new(ask, 500.0).into()],
+        curves: None,
+    });
+    let parent_id = InternalOrderId::from("parent-bid");
+    rep_sim
+        .submit(SubmitOrderRequest {
+            timestamp: t + 1,
+            internal_order_id: parent_id.clone(),
+            actor_id: ActorId::from("Quoter:q1"),
+            instrument: InstrumentId::from(inst),
+            side: Side::Buy,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Gtc,
+            price: bid,
+            quantity: 1.0,
+            post_only: true,
+            reference_price: None,
+        })
+        .unwrap();
+    rep_sim.advance_to(t + 600_000_000);
+    let _ = rep_sim.poll_order_events();
+    // Submit crossing replace 100 ms before expiry with 500 ms latency -> activates at expiry + 400 ms.
+    rep_sim
+        .replace(ReplaceOrderRequest {
+            cancel: CancelOrderRequest {
+                timestamp: expiry - 100_000_000,
+                internal_order_id: parent_id,
+                venue_order_id: None,
+                actor_id: ActorId::from("Quoter:q1"),
+                instrument: InstrumentId::from(inst),
+                side: Side::Buy,
+            },
+            submit: SubmitOrderRequest {
+                timestamp: expiry - 100_000_000,
+                internal_order_id: InternalOrderId::from("child-crossing"),
+                actor_id: ActorId::from("Quoter:q1"),
+                instrument: InstrumentId::from(inst),
+                side: Side::Buy,
+                order_type: OrderType::Limit,
+                time_in_force: TimeInForce::Gtc,
+                price: ask,
+                quantity: 1.0,
+                post_only: false,
+                reference_price: None,
+            },
+        })
+        .unwrap();
+    rep_sim.advance_to(expiry + 500_000_000);
+    let rep_events = rep_sim.poll_order_events();
+    assert!(
+        !rep_events
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { .. })),
+        "replace activating past maturity must not fill: {rep_events:?}"
+    );
+}
+
+#[test]
+fn pendle_lob_extreme_near_expiry_prices_preserve_monotonic_order_and_never_invert_trade_through() {
+    let pt_inst = "PENDLELOB.143.PT_USDAT_14JAN2027_88C5D8";
+    let yt_inst = "PENDLELOB.143.YT_USDAT_14JAN2027_88C5D8";
+    let expiry: Timestamp = 1_799_884_800_000_000_000;
+    let one_day_ns: Timestamp = 86_400 * 1_000_000_000;
+    let t = expiry - one_day_ns;
+
+    // 1. PT: deep OTM bid at 0.14 (expm1(ln_rate) overflows f64 at T = 1 day)
+    // must NOT be traded through when the market trades at 0.99.
+    let mut pt_sim = OrderBookExchangeSimulator::new(
+        pt_inst,
+        OrderBookExchangeSimulatorConfig::new(0, 0)
+            .with_fees(monte_execution::FeeBps::new(0.0, 5.0).unwrap()),
+    );
+    pt_sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(pt_inst),
+        timestamp: t,
+        bids: vec![monte_core::BookLevel::new(0.985, 100.0).into()],
+        asks: vec![monte_core::BookLevel::new(0.995, 100.0).into()],
+        curves: None,
+    });
+    pt_sim
+        .submit(SubmitOrderRequest {
+            timestamp: t + 1,
+            internal_order_id: InternalOrderId::from("deep-pt-bid"),
+            actor_id: ActorId::from("Quoter:q1"),
+            instrument: InstrumentId::from(pt_inst),
+            side: Side::Buy,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Gtc,
+            price: 0.14,
+            quantity: 10.0,
+            post_only: true,
+            reference_price: None,
+        })
+        .unwrap();
+    pt_sim
+        .submit(SubmitOrderRequest {
+            timestamp: t + 2,
+            internal_order_id: InternalOrderId::from("above-par-ask"),
+            actor_id: ActorId::from("Quoter:q1"),
+            instrument: InstrumentId::from(pt_inst),
+            side: Side::Sell,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Gtc,
+            price: 1.05,
+            quantity: 10.0,
+            post_only: true,
+            reference_price: None,
+        })
+        .unwrap();
+    pt_sim.advance_to(t + 2);
+    let _ = pt_sim.poll_order_events();
+    pt_sim.on_trade_update(
+        &InstrumentId::from(pt_inst),
+        &TradeUpdate::new(t + 3, Side::Sell, 0.99, 50.0),
+    );
+    pt_sim.on_trade_update(
+        &InstrumentId::from(pt_inst),
+        &TradeUpdate::new(t + 4, Side::Buy, 0.99, 50.0),
+    );
+    let pt_events = pt_sim.poll_order_events();
+    assert!(
+        !pt_events
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { .. })),
+        "deep PT bid or above-par ask must not falsely trade through: {pt_events:?}"
+    );
+
+    // 2. YT: deep OTM ask at 0.86 (expm1 overflows f64 at T = 1 day) must NOT
+    // be traded through when the market trades at 0.01.
+    let mut yt_sim = OrderBookExchangeSimulator::new(
+        yt_inst,
+        OrderBookExchangeSimulatorConfig::new(0, 0)
+            .with_fees(monte_execution::FeeBps::new(0.0, 20.0).unwrap()),
+    );
+    yt_sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(yt_inst),
+        timestamp: t,
+        bids: vec![monte_core::BookLevel::new(0.005, 100.0).into()],
+        asks: vec![monte_core::BookLevel::new(0.015, 100.0).into()],
+        curves: None,
+    });
+    yt_sim
+        .submit(SubmitOrderRequest {
+            timestamp: t + 1,
+            internal_order_id: InternalOrderId::from("deep-yt-ask"),
+            actor_id: ActorId::from("Quoter:q1"),
+            instrument: InstrumentId::from(yt_inst),
+            side: Side::Sell,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Gtc,
+            price: 0.86,
+            quantity: 10.0,
+            post_only: true,
+            reference_price: None,
+        })
+        .unwrap();
+    yt_sim.advance_to(t + 1);
+    let _ = yt_sim.poll_order_events();
+    yt_sim.on_trade_update(
+        &InstrumentId::from(yt_inst),
+        &TradeUpdate::new(t + 2, Side::Buy, 0.01, 50.0),
+    );
+    let yt_events = yt_sim.poll_order_events();
+    assert!(
+        !yt_events
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { .. })),
+        "deep YT ask at 0.86 must not falsely trade through at 0.01: {yt_events:?}"
+    );
+}
+
+#[test]
+fn pendle_lob_tight_spread_does_not_phantom_fill_across_clock_refresh_time_decay() {
+    let pt_inst = "PENDLELOB.143.PT_USDAT_14JAN2027_88C5D8";
+    let yt_inst = "PENDLELOB.143.YT_USDAT_14JAN2027_88C5D8";
+    let expiry: Timestamp = 1_799_884_800_000_000_000;
+    let t0: Timestamp = 1_797_428_029_000_000_000;
+    let t1: Timestamp = t0 + 141 * 1_000_000_000;
+    let ratio = (expiry - t1) as f64 / (expiry - t0) as f64;
+
+    // Tight 1.2e-7 spread on PT; 141 s of time decay shifts both prices up by ~3e-7
+    // so refreshed bid_t1 > original ask_t0 while remaining strictly below ask_t1.
+    let bid_t0 = 0.994_734_100_0;
+    let ask_t0 = 0.994_734_220_0;
+    let bid_t1 = libm::exp(libm::log(bid_t0) * ratio);
+    let ask_t1 = libm::exp(libm::log(ask_t0) * ratio);
+    assert!(bid_t1 > ask_t0 && bid_t1 < ask_t1);
+
+    let mut pt_sim = OrderBookExchangeSimulator::new(
+        pt_inst,
+        OrderBookExchangeSimulatorConfig::new(0, 0)
+            .with_fees(monte_execution::FeeBps::new(0.0, 5.0).unwrap()),
+    );
+    pt_sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(pt_inst),
+        timestamp: t0,
+        bids: vec![monte_core::BookLevel::new(bid_t0, 100.0).into()],
+        asks: vec![monte_core::BookLevel::new(ask_t0, 100.0).into()],
+        curves: None,
+    });
+    pt_sim
+        .submit(SubmitOrderRequest {
+            timestamp: t0 + 1,
+            internal_order_id: InternalOrderId::from("tight-pt-sell"),
+            actor_id: ActorId::from("Quoter:q1"),
+            instrument: InstrumentId::from(pt_inst),
+            side: Side::Sell,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Gtc,
+            price: ask_t0,
+            quantity: 10.0,
+            post_only: true,
+            reference_price: None,
+        })
+        .unwrap();
+    pt_sim.advance_to(t0 + 1);
+    let _ = pt_sim.poll_order_events();
+
+    // Pure clock refresh with unchanged maker APYs must NOT fill our resting PT sell.
+    pt_sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(pt_inst),
+        timestamp: t1,
+        bids: vec![monte_core::BookLevel::new(bid_t1, 100.0).into()],
+        asks: vec![monte_core::BookLevel::new(ask_t1, 100.0).into()],
+        curves: None,
+    });
+    let refreshed = pt_sim.poll_order_events();
+    assert!(
+        !refreshed
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { .. })),
+        "pure time decay across clock refresh must not phantom-fill resting PT sell: {refreshed:?}"
+    );
+
+    // Mirror on YT: resting YT buy at yt_bid_t0 must NOT fill when yt_ask drifts
+    // downward on clock refresh while staying strictly above yt_bid_t1.
+    let yt_bid_t0 = 1.0 - ask_t0;
+    let yt_ask_t0 = 1.0 - bid_t0;
+    let yt_bid_t1 = 1.0 - ask_t1;
+    let yt_ask_t1 = 1.0 - bid_t1;
+    assert!(yt_ask_t1 < yt_bid_t0 && yt_ask_t1 > yt_bid_t1);
+
+    let mut yt_sim = OrderBookExchangeSimulator::new(
+        yt_inst,
+        OrderBookExchangeSimulatorConfig::new(0, 0)
+            .with_fees(monte_execution::FeeBps::new(0.0, 20.0).unwrap()),
+    );
+    yt_sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(yt_inst),
+        timestamp: t0,
+        bids: vec![monte_core::BookLevel::new(yt_bid_t0, 100.0).into()],
+        asks: vec![monte_core::BookLevel::new(yt_ask_t0, 100.0).into()],
+        curves: None,
+    });
+    yt_sim
+        .submit(SubmitOrderRequest {
+            timestamp: t0 + 1,
+            internal_order_id: InternalOrderId::from("tight-yt-buy"),
+            actor_id: ActorId::from("Quoter:q1"),
+            instrument: InstrumentId::from(yt_inst),
+            side: Side::Buy,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Gtc,
+            price: yt_bid_t0,
+            quantity: 10.0,
+            post_only: true,
+            reference_price: None,
+        })
+        .unwrap();
+    yt_sim.advance_to(t0 + 1);
+    let _ = yt_sim.poll_order_events();
+    yt_sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(yt_inst),
+        timestamp: t1,
+        bids: vec![monte_core::BookLevel::new(yt_bid_t1, 100.0).into()],
+        asks: vec![monte_core::BookLevel::new(yt_ask_t1, 100.0).into()],
+        curves: None,
+    });
+    let yt_refreshed = yt_sim.poll_order_events();
+    assert!(
+        !yt_refreshed
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { .. })),
+        "pure time decay across clock refresh must not phantom-fill resting YT buy: {yt_refreshed:?}"
+    );
+}
+
+#[test]
+fn pendle_lob_cached_bid_retains_consumed_depth_when_large_opposite_side_changes() {
+    let inst = "PENDLELOB.143.PT_USDAT_14JAN2027_88C5D8";
+    let mut sim = OrderBookExchangeSimulator::new(
+        inst,
+        OrderBookExchangeSimulatorConfig::new(0, 0)
+            .with_fees(monte_execution::FeeBps::new(0.0, 5.0).unwrap()),
+    );
+    let t0 = 1_797_428_029_942_380_504;
+    let t_cached = 1_797_428_124_904_301_400; // ~95 s later, cached clock
+    let bid = 0.994_670_457_507_056_8;
+
+    sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(inst),
+        timestamp: t0,
+        bids: vec![monte_core::BookLevel::new(bid, 4_641.410_221).into()],
+        asks: vec![monte_core::BookLevel::new(0.994_734_227_537_310_7, 10_000.0).into()],
+        curves: None,
+    });
+    sim.submit(SubmitOrderRequest {
+        timestamp: t0 + 1,
+        internal_order_id: InternalOrderId::from("sell-1"),
+        actor_id: ActorId::from("Aggressor:a1"),
+        instrument: InstrumentId::from(inst),
+        side: Side::Sell,
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        price: bid,
+        quantity: 4_641.410_221,
+        post_only: false,
+        reference_price: None,
+    })
+    .unwrap();
+    sim.advance_to(t0 + 1);
+    assert!(
+        sim.poll_order_events()
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { .. }))
+    );
+
+    // Opposite side replaces its 10,000 PT ask (> 50% of book quantity), while
+    // the already-consumed bid stays bit-identical at t + 95 s.
+    sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(inst),
+        timestamp: t_cached,
+        bids: vec![monte_core::BookLevel::new(bid, 4_641.410_221).into()],
+        asks: vec![monte_core::BookLevel::new(0.994_900_0, 10_000.0).into()],
+        curves: None,
+    });
+    sim.submit(SubmitOrderRequest {
+        timestamp: t_cached + 1,
+        internal_order_id: InternalOrderId::from("sell-2"),
+        actor_id: ActorId::from("Aggressor:a1"),
+        instrument: InstrumentId::from(inst),
+        side: Side::Sell,
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        price: bid,
+        quantity: 4_641.410_221,
+        post_only: false,
+        reference_price: None,
+    })
+    .unwrap();
+    sim.advance_to(t_cached + 1);
+    let second = sim.poll_order_events();
+    assert!(
+        !second
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { .. })),
+        "unchanged cached bid must not double-fill when opposite side moves: {second:?}"
+    );
+}
+
+#[test]
+fn pendle_lob_same_bucket_orders_fill_better_exact_price_first() {
+    let inst = "PENDLELOB.143.PT_USDAT_14JAN2027_88C5D8";
+    let mut sim = OrderBookExchangeSimulator::new(
+        inst,
+        OrderBookExchangeSimulatorConfig::new(0, 0)
+            .with_fees(monte_execution::FeeBps::new(0.0, 5.0).unwrap()),
+    );
+    let t = 1_797_428_124_904_301_372;
+    let worse_bid = 0.994_669_792_428_207_7;
+    let better_bid = 0.994_670_457_507_056_8;
+    sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(inst),
+        timestamp: t,
+        bids: vec![monte_core::BookLevel::new(0.994_600_0, 100.0).into()],
+        asks: vec![monte_core::BookLevel::new(0.994_734_227_537_310_7, 500.0).into()],
+        curves: None,
+    });
+
+    // Submit worse bid FIRST, better bid SECOND (both map to APY bucket 7101).
+    let worse_id = InternalOrderId::from("buy-worse");
+    let better_id = InternalOrderId::from("buy-better");
+    sim.submit(SubmitOrderRequest {
+        timestamp: t + 1,
+        internal_order_id: worse_id,
+        actor_id: ActorId::from("Quoter:q1"),
+        instrument: InstrumentId::from(inst),
+        side: Side::Buy,
+        order_type: OrderType::Limit,
+        time_in_force: TimeInForce::Gtc,
+        price: worse_bid,
+        quantity: 50.0,
+        post_only: true,
+        reference_price: None,
+    })
+    .unwrap();
+    sim.submit(SubmitOrderRequest {
+        timestamp: t + 2,
+        internal_order_id: better_id.clone(),
+        actor_id: ActorId::from("Quoter:q1"),
+        instrument: InstrumentId::from(inst),
+        side: Side::Buy,
+        order_type: OrderType::Limit,
+        time_in_force: TimeInForce::Gtc,
+        price: better_bid,
+        quantity: 50.0,
+        post_only: true,
+        reference_price: None,
+    })
+    .unwrap();
+    sim.advance_to(t + 2);
+    let _ = sim.poll_order_events();
+
+    // Ask arrives crossing both orders with only 50 PT: better_bid must fill first.
+    sim.on_book_snapshot(&BookSnapshot {
+        instrument: InstrumentId::from(inst),
+        timestamp: t + 1_000_000_000,
+        bids: vec![monte_core::BookLevel::new(0.994_600_0, 100.0).into()],
+        asks: vec![monte_core::BookLevel::new(0.994_669_0, 50.0).into()],
+        curves: None,
+    });
+    let fills: Vec<_> = sim
+        .poll_order_events()
+        .into_iter()
+        .filter(|e| matches!(e, OrderEvent::Filled { .. }))
+        .collect();
+    assert!(
+        matches!(
+            fills.as_slice(),
+            [OrderEvent::Filled {
+                internal_order_id,
+                price,
+                quantity,
+                ..
+            }] if *internal_order_id == better_id
+                && (*price - better_bid).abs() < 1e-12
+                && (*quantity - 50.0).abs() < 1e-9
+        ),
+        "higher exact price within same APY bucket must fill first: {fills:?}"
+    );
+}
+
+#[test]
+fn only_shared_latency_adds_lighter_speed_bumps() {
+    let premium = Some(LighterAccountType::Premium);
+    let base = OrderBookExchangeSimulatorConfig::new(12, 12);
+    assert_eq!(base.submit_latency_ns(true, premium), 12 * MS);
+    assert_eq!(base.submit_latency_ns(false, premium), 152 * MS);
+    assert_eq!(base.cancel_latency_ns(premium), 12 * MS);
+    assert_eq!(base.submit_latency_ns(false, None), 12 * MS);
+    let explicit = explicit_latencies(12, 312, 12);
+    for tier in [LighterAccountType::Standard, LighterAccountType::Plus] {
+        assert_eq!(base.cancel_latency_ns(Some(tier)), 312 * MS);
+        assert_eq!(explicit.cancel_latency_ns(Some(tier)), 12 * MS);
+        assert_eq!(explicit.submit_latency_ns(false, Some(tier)), 312 * MS);
+    }
+}
+
+fn explicit_latencies(alo_ms: u64, non_alo_ms: u64, cancel_ms: u64) -> OrderBookExchangeSimulatorConfig {
+    OrderBookExchangeSimulatorConfig::with_latencies(
+        SubmitLatency::Explicit { alo_ms, non_alo_ms }, cancel_ms,
+    )
+}
+
+#[test]
+fn request_totals_distinguish_alo_non_alo_and_cancel_on_both_clocks() {
+    let instrument = "QFEX.AAPLUSDP";
+    let config = explicit_latencies(5, 505, 3);
+    for config in [config, config.on_venue_time(0)] {
+        let mut sim = OrderBookExchangeSimulator::new(instrument, config);
+        sim.on_book_snapshot(&BookSnapshot::new(
+            0,
+            instrument,
+            vec![FeedBookLevel::aggregate(99.0, 1.0)],
+            vec![FeedBookLevel::aggregate(101.0, 1.0)],
+        ));
+        for (id, post_only) in [("regular", false), ("alo", true)] {
+            sim.submit(SubmitOrderRequest {
+                timestamp: MS,
+                post_only,
+                ..submit_request(id, instrument, Side::Buy)
+            })
+            .unwrap();
+        }
+        sim.advance_to(6 * MS);
+        assert!(matches!(sim.poll_order_events().as_slice(),
+            [OrderEvent::Accepted { internal_order_id, timestamp, .. }]
+                if *internal_order_id == InternalOrderId::from("alo") && *timestamp == 6 * MS));
+        let cancel = sim
+            .cancel_generic(7 * MS, GenericCancel::new("alo", None))
+            .unwrap();
+        assert_eq!(cancel.visible_timestamp, 10 * MS);
+        sim.advance_to(505 * MS);
+        assert_eq!(sim.poll_order_events(), vec![canceled("alo", 10 * MS)]);
+        sim.advance_to(506 * MS);
+        assert!(sim.live_order(&InternalOrderId::from("regular")).is_some());
+    }
+}
+
+#[test]
+fn a_faster_alo_modify_waits_for_its_non_alo_parent() {
+    let instrument = "HYPERLIQUID.MONUSDCP";
+    let config = explicit_latencies(1, 5, 2);
+    let mut sim = OrderBookExchangeSimulator::new(instrument, config);
+    sim.on_book_snapshot(&BookSnapshot::new(
+        0,
+        instrument,
+        vec![FeedBookLevel::aggregate(99.0, 1.0)],
+        vec![FeedBookLevel::aggregate(101.0, 1.0)],
+    ));
+    sim.submit_order(0, GenericOrder::new("one", Side::Buy, 99.0, 10.0))
+        .unwrap();
+    sim.advance_to(5 * MS);
+    sim.poll_order_events();
+    let mut first = replace_on(instrument, 10 * MS, "one", "two", 99.5);
+    first.submit.post_only = false;
+    sim.replace(first).unwrap();
+    sim.replace(replace_on(instrument, 11 * MS, "two", "three", 99.4))
+        .unwrap();
+    sim.advance_to(14 * MS);
+    assert!(sim.poll_order_events().is_empty());
+    sim.advance_to(15 * MS);
+    assert!(sim.live_order(&InternalOrderId::from("three")).is_some());
+}
+
+#[test]
+fn modify_uses_the_slower_effective_submit_or_cancel_delay() {
+    let explicit = explicit_latencies(3, 50, 10);
+    for tier in [None, Some(LighterAccountType::Standard)] {
+        assert_eq!(explicit.modify_latency_ns(true, tier), 10 * MS);
+        assert_eq!(explicit.modify_latency_ns(false, tier), 50 * MS);
+    }
+
+    let shared = OrderBookExchangeSimulatorConfig::new(12, 5);
+    let premium = Some(LighterAccountType::Premium);
+    let standard = Some(LighterAccountType::Standard);
+    assert_eq!(shared.modify_latency_ns(true, None), 12 * MS);
+    assert_eq!(shared.modify_latency_ns(false, None), 12 * MS);
+    assert_eq!(shared.modify_latency_ns(true, premium), 12 * MS);
+    assert_eq!(shared.modify_latency_ns(false, premium), 152 * MS);
+    assert_eq!(shared.modify_latency_ns(true, standard), 305 * MS);
+    assert_eq!(shared.modify_latency_ns(false, standard), 312 * MS);
+    // Apply the speed bump before comparing the two delays.
+    let slow_cancel = OrderBookExchangeSimulatorConfig::new(12, 200);
+    assert_eq!(slow_cancel.modify_latency_ns(false, premium), 200 * MS);
+}
+
+#[test]
+fn request_totals_validate_lookahead() {
+    for (alo, non_alo, field) in [
+        (3, 4, "alo_submit_latency_ms"),
+        (4, 3, "non_alo_submit_latency_ms"),
+    ] {
+        let config = explicit_latencies(alo, non_alo, 4)
+            .with_fill_delta_vs_md_ms(-4);
+        assert!(config.validate().unwrap_err().to_string().contains(field));
+    }
+}
+
+#[test]
 fn lighter_premium_defaults_apply_140ms_taker_speed_bump_and_fifo_blocking() {
+    check_lighter_cancel_timing(false);
+}
+
+#[test]
+fn lighter_split_keys_cancel_while_ioc_waits_for_speed_bump() {
+    check_lighter_cancel_timing(true);
+}
+
+#[test]
+fn lighter_split_keys_pending_taker_gtc_cancel_waits_for_placement() {
     const MS: u64 = 1_000_000;
     let instrument = InstrumentId::from("LIGHTER.BTCUSDCP");
     let mut simulator = OrderBookExchangeSimulator::new(
         instrument.clone(),
+        OrderBookExchangeSimulatorConfig {
+            split_maker_taker: true,
+            ..OrderBookExchangeSimulatorConfig::new(50, 50)
+        },
+    );
+    simulator.on_book_snapshot(&BookSnapshot {
+        instrument: instrument.clone(),
+        timestamp: 0,
+        bids: vec![monte_core::BookLevel::new(99.0, 10.0).into()],
+        asks: vec![monte_core::BookLevel::new(101.0, 10.0).into()],
+        curves: None,
+    });
+
+    let id = InternalOrderId::from("lighter-taker-gtc");
+    simulator
+        .submit(SubmitOrderRequest {
+            timestamp: 0,
+            internal_order_id: id.clone(),
+            actor_id: ActorId::from("Quoter:q1"),
+            instrument: instrument.clone(),
+            side: Side::Buy,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Gtc,
+            price: 99.0,
+            quantity: 1.0,
+            post_only: false,
+            reference_price: None,
+        })
+        .unwrap();
+    // The raw cancel time is 60 ms. It must wait for the original
+    // non-post-only placement on the taker key at 50 + 140 ms.
+    simulator
+        .cancel_order(10 * MS, GenericCancel::new(id.clone(), None))
+        .unwrap();
+    simulator.advance_to(189 * MS);
+    assert!(simulator.poll_order_events().is_empty());
+    simulator.advance_to(190 * MS);
+    assert!(matches!(
+        simulator.poll_order_events().as_slice(),
+        [OrderEvent::Accepted { .. }, OrderEvent::CancelAccepted { internal_order_id, timestamp, .. }]
+            if *internal_order_id == id && *timestamp == 190 * MS
+    ));
+    assert!(simulator.live_order(&id).is_none());
+}
+
+fn check_lighter_cancel_timing(split_maker_taker: bool) {
+    for config in [
         OrderBookExchangeSimulatorConfig::new(50, 50),
+        explicit_latencies(50, 190, 50),
+    ] {
+        check_lighter_config_timing(split_maker_taker, config);
+    }
+}
+
+fn check_lighter_config_timing(split_maker_taker: bool, config: OrderBookExchangeSimulatorConfig) {
+    const MS: u64 = 1_000_000;
+    let instrument = InstrumentId::from("LIGHTER.BTCUSDCP");
+    let mut simulator = OrderBookExchangeSimulator::new(
+        instrument.clone(),
+        OrderBookExchangeSimulatorConfig {
+            split_maker_taker,
+            ..config
+        },
     );
     simulator.on_book_snapshot(&BookSnapshot {
         instrument: instrument.clone(),
@@ -2976,6 +5995,21 @@ fn lighter_premium_defaults_apply_140ms_taker_speed_bump_and_fifo_blocking() {
         })
         .unwrap();
 
+    if split_maker_taker {
+        simulator.advance_to(159 * MS);
+        assert!(simulator.poll_order_events().is_empty());
+        simulator.advance_to(160 * MS);
+        assert!(
+            matches!(simulator.poll_order_events().as_slice(),[OrderEvent::CancelAccepted{internal_order_id,timestamp,..}] if *internal_order_id==po && *timestamp==160*MS)
+        );
+        simulator.advance_to(289 * MS);
+        assert!(simulator.poll_order_events().is_empty());
+        simulator.advance_to(290 * MS);
+        assert!(
+            matches!(simulator.poll_order_events().as_slice(),[OrderEvent::Accepted{..},OrderEvent::Filled{internal_order_id,..}] if *internal_order_id==ioc)
+        );
+        return;
+    }
     simulator.advance_to(289 * MS);
     assert!(simulator.poll_order_events().is_empty());
 
@@ -3240,4 +6274,431 @@ fn non_lighter_venue_does_not_fifo_clamp_faster_cancel_behind_slower_submit() {
         [OrderEvent::CancelAccepted { internal_order_id, timestamp, .. }]
             if *internal_order_id == slow_submit && *timestamp == 60 * MS
     ));
+}
+
+#[test]
+fn kraken_futures_print_survives_an_older_add_and_minute_image() {
+    for image in [false, true] {
+        let mut s = level_simulator("KRAKEN.BTCUSDP");
+        level_changes(&mut s, MS, &[(Side::Buy, 99., 1.), (Side::Sell, 105., 3.)]);
+        kraken_sell(&mut s, 4, 3, 8.);
+        kraken_bid_level(&mut s, 5, 1, 0.);
+        kraken_bid_level(&mut s, 6, 2, 8.);
+        if image {
+            s.on_book_snapshot(&BookSnapshot::new(
+                7 * MS,
+                s.instrument().clone(),
+                vec![FeedBookLevel::aggregate(100., 8.)],
+                vec![FeedBookLevel::aggregate(105., 3.)],
+            ));
+        }
+        s.submit_order(8 * MS, GenericOrder::new("sell", Side::Sell, 100., 1.))
+            .unwrap();
+        s.advance_to(9 * MS);
+        assert!(filled_quantities(&s.poll_events()).is_empty());
+    }
+}
+
+#[test]
+fn kraken_futures_delayed_through_trade_preserves_later_at_price_trade() {
+    let mut s = level_simulator("KRAKEN.BTCUSDP");
+    level_changes(&mut s, MS, &[(Side::Buy, 99., 2.), (Side::Sell, 105., 3.)]);
+    s.submit_order(2 * MS, GenericOrder::new("bid", Side::Buy, 100., 3.))
+        .unwrap();
+    let mut drop = MarketDataUpdate::multi_level_book_update(
+        s.instrument().clone(),
+        MultiLevelBookUpdate::new(
+            3 * MS,
+            vec![BookUpdate::new(3 * MS, Side::Buy, 99., 2., 1.)],
+        ),
+    );
+    drop.header.venue_timestamp_ns = Some(3 * MS);
+    s.on_market_data_update(&drop);
+    kraken_bid_level(&mut s, 4, 4, 2.);
+    kraken_bid_level(&mut s, 5, 5, 0.);
+    let mut through = MarketDataUpdate::trade_update(
+        s.instrument().clone(),
+        TradeUpdate::new(6 * MS, Side::Sell, 99., 1.),
+    );
+    through.header.venue_timestamp_ns = Some(3 * MS);
+    s.on_market_data_update(&through);
+    kraken_sell(&mut s, 7, 5, 2.);
+    assert_eq!(
+        filled_quantities(&s.poll_events()),
+        vec![("bid".into(), 1.), ("bid".into(), 2.)]
+    );
+}
+
+#[test]
+fn kraken_futures_release_cancels_own_maker_and_spent_depth_does_not_hold() {
+    let mut config = OrderBookExchangeSimulatorConfig::new(0, 0);
+    config.kraken_futures = Some(KrakenFuturesRules {
+        tick_size: 1.,
+        price_precision: 0,
+        maker_protection_millis: 20,
+    });
+    let mut s = OrderBookExchangeSimulator::new("KRAKEN.MONUSDP", config);
+    level_changes(&mut s, MS, &[(Side::Buy, 98., 1.), (Side::Sell, 100., 2.)]);
+    s.submit_order(2 * MS, GenericOrder::new("buy", Side::Buy, 100., 2.))
+        .unwrap();
+    s.advance_to(2 * MS);
+    s.submit_order(3 * MS, GenericOrder::new("maker", Side::Sell, 99., 1.))
+        .unwrap();
+    s.advance_to(22 * MS);
+    assert!(s.live_order(&"maker".into()).is_none());
+    assert_eq!(
+        filled_quantities(&s.poll_events()),
+        vec![("buy".into(), 2.)]
+    );
+    s.submit_order(23 * MS, GenericOrder::new("next", Side::Buy, 100., 1.))
+        .unwrap();
+    s.advance_to(23 * MS);
+    assert!(s.live_order(&"next".into()).is_some());
+}
+
+mod pendle_lob_priority {
+    use super::*;
+
+    const PT: &str = "PENDLELOB.143.PT_USDAT_14JAN2027_88C5D8";
+    const EXPIRY: Timestamp = 1_799_884_800_000_000_000;
+    const T: Timestamp = 1_797_428_124_904_301_372;
+    const SEC: Timestamp = 1_000_000_000;
+
+    fn simulator() -> OrderBookExchangeSimulator {
+        OrderBookExchangeSimulator::new(
+            PT,
+            OrderBookExchangeSimulatorConfig::new(0, 0)
+                .with_fees(monte_execution::FeeBps::new(0.0, 5.0).unwrap()),
+        )
+    }
+
+    fn image(sim: &mut OrderBookExchangeSimulator, timestamp: Timestamp, bid: f64, ask: f64) {
+        sim.on_book_snapshot(&BookSnapshot {
+            instrument: InstrumentId::from(PT),
+            timestamp,
+            bids: vec![monte_core::BookLevel::new(bid, 1000.0).into()],
+            asks: vec![monte_core::BookLevel::new(ask, 50.0).into()],
+            curves: None,
+        });
+    }
+
+    fn join(sim: &mut OrderBookExchangeSimulator, timestamp: Timestamp, id: &str, price: f64) {
+        sim.submit(SubmitOrderRequest {
+            timestamp,
+            internal_order_id: InternalOrderId::from(id),
+            actor_id: ActorId::from("Quoter:q1"),
+            instrument: InstrumentId::from(PT),
+            side: Side::Buy,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Gtc,
+            price,
+            quantity: 50.0,
+            post_only: true,
+            reference_price: None,
+        })
+        .unwrap();
+        sim.advance_to(timestamp);
+        let events = sim.poll_order_events();
+        assert!(
+            matches!(events.as_slice(), [OrderEvent::Accepted {internal_order_id, ..}]
+            if *internal_order_id == InternalOrderId::from(id)),
+            "{events:?}"
+        );
+    }
+
+    fn sell(sim: &mut OrderBookExchangeSimulator, timestamp: Timestamp, price: f64) {
+        sim.on_trade_update(
+            &InstrumentId::from(PT),
+            &TradeUpdate::new(timestamp, Side::Sell, price, 50.0),
+        );
+    }
+
+    fn fills(sim: &mut OrderBookExchangeSimulator) -> Vec<(InternalOrderId, f64)> {
+        sim.poll_order_events()
+            .into_iter()
+            .map(|event| match event {
+                OrderEvent::Filled {
+                    internal_order_id,
+                    quantity,
+                    ..
+                } => (internal_order_id, quantity),
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect()
+    }
+
+    fn check_delay(delay: Timestamp) {
+        let mut sim = simulator();
+        let block = EXPIRY - 86400 * SEC;
+        // Snapshot one second before the block. Both prices represent exactly 5% APY.
+        let bid = libm::pow(1.05, -86401.0 / 31536000.0);
+        image(&mut sim, block - SEC, bid, 0.99999);
+        join(&mut sim, block - SEC + 1, "behind-1000", bid);
+        let print = |size| {
+            let mut update = MarketDataUpdate::trade_update(
+                InstrumentId::from(PT),
+                TradeUpdate::new(
+                    block + delay,
+                    Side::Sell,
+                    libm::pow(1.05, -1.0 / 365.0),
+                    size,
+                ),
+            );
+            update.header.venue_timestamp_ns = Some(block);
+            update
+        };
+        sim.on_market_data_update(&print(50.0));
+        assert!(
+            fills(&mut sim).is_empty(),
+            "50 PT cannot exhaust 1000 PT ahead"
+        );
+        // The first print must consume depth, not just get discarded.
+        sim.on_market_data_update(&print(975.0));
+        assert_eq!(
+            fills(&mut sim),
+            vec![(InternalOrderId::from("behind-1000"), 25.0)]
+        );
+    }
+
+    #[test]
+    fn control_prompt_print() {
+        check_delay(0);
+    }
+    #[test]
+    fn delayed_print_preserves_queue() {
+        check_delay(10 * SEC);
+    }
+
+    fn check_print(worse_first: bool) {
+        let mut sim = simulator();
+        image(&mut sim, T, 0.9946000, 0.9947342275373107);
+        // Same pair as pendle_lob_same_bucket_orders_fill_better_exact_price_first.
+        let mut bids = [
+            ("worse", 0.9946697924282077),
+            ("better", 0.9946704575070568),
+        ];
+        if !worse_first {
+            bids.reverse();
+        }
+        join(&mut sim, T + 1, bids[0].0, bids[0].1);
+        join(&mut sim, T + 2, bids[1].0, bids[1].1);
+        sell(&mut sim, T + SEC, 0.9946701);
+        assert_eq!(
+            fills(&mut sim),
+            vec![(InternalOrderId::from("better"), 50.0)]
+        );
+    }
+
+    #[test]
+    fn control_better_first() {
+        check_print(false);
+    }
+    #[test]
+    fn same_bucket_print_respects_exact_limits() {
+        check_print(true);
+    }
+
+    #[test]
+    fn print_above_bid_does_not_fill_it_even_with_volume_left() {
+        let mut sim = simulator();
+        image(&mut sim, T, 0.9946000, 0.9947342275373107);
+        join(&mut sim, T + 1, "worse", 0.9946697924282077);
+        sell(&mut sim, T + SEC, 0.9946701);
+        assert!(fills(&mut sim).is_empty());
+    }
+
+    #[test]
+    fn print_reaching_both_bids_fills_best_first() {
+        let mut sim = simulator();
+        image(&mut sim, T, 0.9946000, 0.9947342275373107);
+        join(&mut sim, T + 1, "worse", 0.9946697924282077);
+        join(&mut sim, T + 2, "better", 0.9946704575070568);
+        sell(&mut sim, T + SEC, 0.99466979);
+        assert_eq!(
+            fills(&mut sim),
+            vec![(InternalOrderId::from("better"), 50.0)]
+        );
+    }
+
+    fn check_refresh(elapsed: Timestamp) {
+        let mut sim = simulator();
+        let project = |p: f64| libm::pow(p, (EXPIRY - T - elapsed) as f64 / (EXPIRY - T) as f64);
+        image(&mut sim, T, 0.9946, 0.99475);
+        join(&mut sim, T + 1, "old", 0.9946701);
+        let refresh = T + elapsed;
+        image(&mut sim, refresh, project(0.9946), project(0.99475));
+        join(&mut sim, refresh + 1, "new", 0.9946702);
+        // Both bids cross this 50 PT ask. The unchanged bid anchors the refreshed clock.
+        image(&mut sim, refresh + SEC, project(0.9946), 0.9946690);
+        let best = if project(0.9946701) > 0.9946702 {
+            "old"
+        } else {
+            "new"
+        };
+        assert_eq!(fills(&mut sim), vec![(InternalOrderId::from(best), 50.0)]);
+    }
+
+    #[test]
+    fn control_before_priority_changes() {
+        check_refresh(10 * SEC);
+    }
+    #[test]
+    fn crossing_compares_bids_at_same_time() {
+        check_refresh(140 * SEC);
+    }
+
+    #[test]
+    fn better_bid_does_not_wait_behind_worse_real_depth() {
+        let mut sim = simulator();
+        let worse = 0.9946697924282077;
+        image(&mut sim, T, worse, 0.9947342275373107);
+        join(&mut sim, T + 1, "better", 0.9946704575070568);
+        // The historical sell reaches the worse bid one second later.
+        let print = libm::pow(worse, (EXPIRY - T - SEC) as f64 / (EXPIRY - T) as f64);
+        sell(&mut sim, T + SEC, print);
+        assert_eq!(
+            fills(&mut sim),
+            vec![(InternalOrderId::from("better"), 50.0)]
+        );
+    }
+
+    #[test]
+    fn nonmarketable_print_does_not_advance_queue() {
+        let mut sim = simulator();
+        let worse = 0.9946697924282077;
+        image(&mut sim, T, worse, 0.99475);
+        join(&mut sim, T + 1, "maker", worse);
+        sell(&mut sim, T + SEC, 0.9946701);
+        let print = libm::pow(worse, (EXPIRY - T - 2 * SEC) as f64 / (EXPIRY - T) as f64);
+        sim.on_trade_update(
+            &InstrumentId::from(PT),
+            &TradeUpdate::new(T + 2 * SEC, Side::Sell, print, 1000.0),
+        );
+        assert!(fills(&mut sim).is_empty());
+    }
+
+    #[test]
+    fn trade_through_clears_only_better_depth_and_printed_size() {
+        let mut sim = simulator();
+        let worse = 0.9946697924282077;
+        let better = 0.9946704575070568;
+        sim.on_book_snapshot(&BookSnapshot {
+            instrument: InstrumentId::from(PT),
+            timestamp: T,
+            bids: vec![
+                monte_core::BookLevel::new(better, 100.).into(),
+                monte_core::BookLevel::new(worse, 100.).into(),
+            ],
+            asks: vec![monte_core::BookLevel::new(0.99475, 50.).into()],
+            curves: None,
+        });
+        join(&mut sim, T + 1, "maker", better);
+        let print = libm::pow(worse, (EXPIRY - T - SEC) as f64 / (EXPIRY - T) as f64);
+        sim.on_trade_update(
+            &InstrumentId::from(PT),
+            &TradeUpdate::new(T + SEC, Side::Sell, print, 10.0),
+        );
+        assert_eq!(fills(&mut sim), vec![(InternalOrderId::from("maker"), 10.)]);
+        sim.cancel_order(T + SEC + 1, GenericCancel::new("maker", None)).unwrap();
+        sim.advance_to(T + SEC + 1);
+        let _ = sim.poll_order_events();
+        let mut req = submit_request("ioc", PT, Side::Sell);
+        req.price = 0.9946701;
+        req.quantity = 50.;
+        req.timestamp = T + SEC + 1;
+        req.post_only = false;
+        req.order_type = OrderType::Ioc;
+        req.time_in_force = TimeInForce::Ioc;
+        sim.submit(req.clone()).unwrap();
+        sim.advance_to(T + SEC + 1);
+        let events = sim.poll_order_events();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, OrderEvent::Filled { .. })),
+            "{events:?}"
+        );
+        req.internal_order_id = "sweep".into();
+        req.price = worse;
+        req.quantity = 100.;
+        req.timestamp += 1;
+        sim.submit(req).unwrap();
+        sim.advance_to(T + SEC + 2);
+        assert_eq!(
+            filled_quantities(&sim.poll_events()),
+            vec![("sweep".into(), 90.)]
+        );
+    }
+    #[test]
+    fn full_image_removes_vanished_deepest_bid() {
+        let mut sim = simulator();
+        let low = 0.9945;
+        sim.on_book_snapshot(&BookSnapshot {
+            instrument: InstrumentId::from(PT),
+            timestamp: T,
+            bids: vec![
+                monte_core::BookLevel::new(0.9946, 1000.).into(),
+                monte_core::BookLevel::new(low, 1000.).into(),
+            ],
+            asks: vec![monte_core::BookLevel::new(0.99475, 50.).into()],
+            curves: None,
+        });
+        image(&mut sim, T + SEC, 0.9946, 0.99475);
+        join(&mut sim, T + SEC + 1, "deep", low);
+        let print = libm::pow(low, (EXPIRY - T - 2 * SEC) as f64 / (EXPIRY - T) as f64);
+        sell(&mut sim, T + 2 * SEC, print);
+        assert_eq!(fills(&mut sim), vec![(InternalOrderId::from("deep"), 50.)]);
+    }
+    fn check_consumption(refresh: bool) {
+        let mut sim = simulator();
+        image(&mut sim, T, 0.9946, 0.99475);
+        join(&mut sim, T + 1, "maker", 0.994671);
+        let best: f64 = 0.9946697924282077;
+        let worse: f64 = 0.9946704575070568;
+        let book = |elapsed: u64| {
+            let project =
+                |p: f64| libm::pow(p, (EXPIRY - T - elapsed) as f64 / (EXPIRY - T) as f64);
+            BookSnapshot {
+                instrument: InstrumentId::from(PT),
+                timestamp: T + elapsed,
+                bids: vec![monte_core::BookLevel::new(project(0.9946), 1000.).into()],
+                asks: vec![
+                    monte_core::BookLevel::new(project(best), 50.).into(),
+                    monte_core::BookLevel::new(project(worse), 50.).into(),
+                ],
+                curves: None,
+            }
+        };
+        sim.on_book_snapshot(&book(SEC));
+        assert_eq!(fills(&mut sim), vec![(InternalOrderId::from("maker"), 50.)]);
+        if refresh {
+            sim.on_book_snapshot(&book(140 * SEC));
+        }
+        let mut req = submit_request("ioc", PT, Side::Buy);
+        req.price = 0.9946704;
+        req.quantity = 50.;
+        req.timestamp = T + 140 * SEC + 1;
+        req.post_only = false;
+        req.order_type = OrderType::Ioc;
+        req.time_in_force = TimeInForce::Ioc;
+        sim.submit(req).unwrap();
+        sim.advance_to(T + 140 * SEC + 1);
+        let events = sim.poll_order_events();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, OrderEvent::Filled { .. })),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn refresh_preserves_consumption_on_the_worse_slice() {
+        check_consumption(true);
+    }
+
+    #[test]
+    fn crossing_consumes_the_worse_slice_first() {
+        check_consumption(false);
+    }
 }

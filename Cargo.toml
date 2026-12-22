@@ -62,6 +62,7 @@ hex = "0.4"
 libc = "0.2"
 libm = "0.2"
 num-bigint = "0.4"
+num-rational = "0.4"
 num-traits = "0.2"
 poseidon-hash = "=0.1.4"
 proptest = "1"
@@ -83,6 +84,7 @@ ed25519-dalek = "=2.2.0"
 tikv-jemallocator = "0.6"
 tokio = { version = "1", features = ["net"] }
 tokio-tungstenite = { version = "0.27", features = ["rustls-tls-webpki-roots"] }
+url = "2"
 zeroize = "1"
 zstd = "0.13"
 
@@ -117,6 +119,12 @@ opt-level = 1
 [profile.dev.package.monte-signal-sampling]
 opt-level = 1
 
+# Enable cross-crate inlining across the hot-loop workspace crates (feed,
+# signals, engine, simulator, strategy, runtime) while keeping release link
+# times modest.
+[profile.release]
+lto = "thin"
+
 # Release code, rebuilt incrementally, with debug assertions and integer
 # overflow checks left on, for running the live-bot simulation_test over many
 # seeds (`--profile dst`). `release` strips `debug_assert!`s and recompiles each
@@ -125,6 +133,7 @@ opt-level = 1
 # `release`, not this.
 [profile.dst]
 inherits = "release"
+lto = false
 incremental = true
 codegen-units = 256
 debug-assertions = true

@@ -40,7 +40,8 @@ jobs:
           node-version: "22"
       - name: JavaScript tests
         run: |
-          npm --prefix apps/live-viewer test
+          for file in crates/live_viewer/src/ui/*.js; do node --check "$file"; done
+          node --test crates/live_viewer/tests/*.test.mjs
           npm --prefix data-dashboard test
       - name: Repository invariants & docs link check
         run: |
@@ -53,6 +54,7 @@ jobs:
     timeout-minutes: 30
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.95.0
@@ -61,6 +63,13 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: mold,sccache
+      # Restore the cache before configuring sccache: rust-cache hashes
+      # RUSTC_WRAPPER into its key, and fork PRs (no secrets, no sccache)
+      # must compute the same key as main to restore its cache.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-checks
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Configure shared sccache
         if: ${{ env.HAS_SCCACHE_CREDS == 'true' }}
         env:
@@ -68,15 +77,11 @@ jobs:
         run: |
           {
             echo "RUSTC_WRAPPER=sccache"
-            echo "CARGO_INCREMENTAL=0"
             echo "SCCACHE_BUCKET=monte-artifacts"
             echo "SCCACHE_ENDPOINT=https://nbg1.your-objectstorage.com"
             echo "SCCACHE_REGION=nbg1"
             echo "SCCACHE_S3_KEY_PREFIX=monte-x86_64-linux"
           } >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: rust-checks
       - name: Rust clippy
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -93,18 +98,23 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
         run: cargo test --workspace --doc --locked
 
-  test:
-    name: Rust and Python tests
+  rust-tests:
+    name: Rust tests
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest,mold,sccache
+      # Before sccache is configured, so fork PRs share main's cache key.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Configure shared sccache
         if: ${{ env.HAS_SCCACHE_CREDS == 'true' }}
         env:
@@ -112,30 +122,11 @@ jobs:
         run: |
           {
             echo "RUSTC_WRAPPER=sccache"
-            echo "CARGO_INCREMENTAL=0"
             echo "SCCACHE_BUCKET=monte-artifacts"
             echo "SCCACHE_ENDPOINT=https://nbg1.your-objectstorage.com"
             echo "SCCACHE_REGION=nbg1"
             echo "SCCACHE_S3_KEY_PREFIX=monte-x86_64-linux"
           } >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@v2
-      - id: setup-python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - id: venv-cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.venv-ci
-          key: venv-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('requirements-ci.txt') }}
-      # The suite needs only the standard library; pandas un-skips the one
-      # regression test that builds a DataFrame, and pytest-xdist runs the
-      # unittest suite across all runner cores.
-      - name: Create Python test venv
-        if: steps.venv-cache.outputs.cache-hit != 'true'
-        run: |
-          python -m venv ~/.venv-ci
-          ~/.venv-ci/bin/python -m pip install --quiet -r requirements-ci.txt
       - name: Rust tests
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -157,6 +148,56 @@ jobs:
           SEEDS=1..21 CHECK_DETERMINISM=1 \
             cargo nextest run --workspace --locked --run-ignored ignored-only \
               -E 'package(monte-runtime) and test(simulation_test)'
+
+  # Its own job, in parallel with the Rust tests: `cargo build --bin` resolves
+  # features without dev-dependencies, so after nextest it rebuilds several
+  # workspace crates; on its own runner that is off the critical path.
+  python-tests:
+    name: Python tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: mold,sccache
+      # Before sccache is configured, so fork PRs share main's cache key.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Configure shared sccache
+        if: ${{ env.HAS_SCCACHE_CREDS == 'true' }}
+        env:
+          HAS_SCCACHE_CREDS: ${{ secrets.AWS_ACCESS_KEY_ID != '' && secrets.AWS_SECRET_ACCESS_KEY != '' }}
+        run: |
+          {
+            echo "RUSTC_WRAPPER=sccache"
+            echo "SCCACHE_BUCKET=monte-artifacts"
+            echo "SCCACHE_ENDPOINT=https://nbg1.your-objectstorage.com"
+            echo "SCCACHE_REGION=nbg1"
+            echo "SCCACHE_S3_KEY_PREFIX=monte-x86_64-linux"
+          } >> "$GITHUB_ENV"
+      - id: setup-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - id: venv-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.venv-ci
+          key: venv-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('requirements-ci.txt') }}
+      # The suite needs only the standard library; pandas un-skips the one
+      # regression test that builds a DataFrame, and pytest-xdist runs the
+      # unittest suite across all runner cores.
+      - name: Create Python test venv
+        if: steps.venv-cache.outputs.cache-hit != 'true'
+        run: |
+          python -m venv ~/.venv-ci
+          ~/.venv-ci/bin/python -m pip install --quiet -r requirements-ci.txt
       # Signal replay and simulation tests invoke these binaries; pre-building
       # them once and exporting their paths avoids every test spawning `cargo`
       # and contending on Cargo's build-directory lock across pytest workers.
@@ -168,7 +209,8 @@ jobs:
           cargo build --workspace --locked \
             --bin signal_sampling \
             --bin strategy_simulation \
-            --bin perpl_recorder \
+            --bin tardis_prefetch \
+            --bin candle_replay \
             --bin hellotrade_recorder
       - name: Python tests
         run: ~/.venv-ci/bin/python -m pytest -n auto --dist worksteal tests
@@ -176,5 +218,6 @@ jobs:
           PYTHONPATH: src
           MONTE_SIGNAL_SAMPLING_BINARY: ${{ github.workspace }}/target/debug/signal_sampling
           MONTE_STRATEGY_SIMULATION_BINARY: ${{ github.workspace }}/target/debug/strategy_simulation
-          MONTE_PERPL_RECORDER_BINARY: ${{ github.workspace }}/target/debug/perpl_recorder
+          MONTE_TARDIS_PREFETCH_BINARY: ${{ github.workspace }}/target/debug/tardis_prefetch
+          MONTE_CANDLE_REPLAY_BINARY: ${{ github.workspace }}/target/debug/candle_replay
           MONTE_HELLOTRADE_RECORDER_BINARY: ${{ github.workspace }}/target/debug/hellotrade_recorder

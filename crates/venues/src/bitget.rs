@@ -17,16 +17,78 @@
 //! Both Bitget spot and USDT-settled linear perpetuals state all order book and
 //! trade quantities directly in base asset units (not contracts), so Bitget is
 //! a base-unit venue (`BASE_UNIT_VENUES`).
+//!
+//! Order entry ([`connect_bitget_live_venue`]) trades USDT-settled
+//! perpetuals of a unified trading account over the v3 private websocket.
+
+mod live;
+#[cfg(test)]
+pub(crate) mod live_tests;
+#[cfg(test)]
+mod order_tests;
+mod orders;
+mod signing;
+mod units;
+
+pub(crate) use live::rest::BitgetRest;
+pub use live::{
+    BitgetLiveConfig, DEFAULT_BATCH_CANCEL_PER_SEC, connect_bitget_live_venue,
+    fetch_bitget_account_uid,
+};
+pub(crate) use orders::scalar;
+pub use signing::{BitgetCredentials, api_key_fingerprint};
 
 use crate::market_rest::{
-    DistinctNames, get_json, is_symbol, normalize_optional_positive, parse_positive_decimal,
+    DistinctNames, get_json, normalize_optional_positive, parse_positive_decimal, validate_symbol,
 };
+use monte_core::endpoint_url::{EndpointTransport, check_endpoint_url};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The instrument ID prefix.
 pub const VENUE: &str = "BITGET";
 pub const DEFAULT_REST_URL: &str = "https://api.bitget.com";
+/// The v3 (unified trading account) private websocket.
+pub const DEFAULT_WS_PRIVATE_URL: &str = "wss://ws.bitget.com/v3/ws/private";
+
+/// Where order entry reaches Bitget.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitgetNetwork {
+    pub rest_url: String,
+    pub ws_url: String,
+}
+
+impl BitgetNetwork {
+    /// Mainnet, or the endpoints given (such as a dedicated host), which must
+    /// be ones credentials may be sent to.
+    pub fn new(rest_url: Option<&str>, ws_url: Option<&str>) -> Result<Self, String> {
+        let endpoint = |url: &str, transport| {
+            check_endpoint_url(url, transport).map_err(|error| format!("Bitget URL {error}"))?;
+            Ok::<_, String>(url.trim().trim_end_matches('/').to_owned())
+        };
+        let (http, websocket) = (EndpointTransport::Http, EndpointTransport::WebSocket);
+        let rest_url = endpoint(rest_url.unwrap_or(DEFAULT_REST_URL), http)?;
+        let ws_url = endpoint(ws_url.unwrap_or(DEFAULT_WS_PRIVATE_URL), websocket)?;
+        Ok(Self { rest_url, ws_url })
+    }
+}
+
+impl MarketId {
+    fn perp(symbol: &str) -> Self {
+        let (category, symbol) = (Category::Perp, symbol.to_owned());
+        Self { category, symbol }
+    }
+}
+
+/// Run `future` for a caller outside any async runtime.
+pub(crate) fn block_on<T>(future: impl Future<Output = T>) -> Result<T, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("Bitget runtime init failed: {error}"))?;
+    Ok(runtime.block_on(future))
+}
+
 /// Bumped when [`MarketDefinition`] changes shape.
 pub const DEFINITION_SCHEMA_VERSION: u32 = 1;
 
@@ -110,11 +172,7 @@ impl MarketDefinition {
 
 /// The instrument ID the naming rule gives a market.
 pub fn instrument_id(category: Category, symbol: &str) -> Result<String, String> {
-    if !is_symbol(symbol) {
-        return Err(format!(
-            "Bitget symbol {symbol:?} must be uppercase ASCII letters and digits"
-        ));
-    }
+    validate_symbol("Bitget symbol", symbol)?;
     Ok(match category {
         Category::Spot => format!("{VENUE}.{symbol}"),
         Category::Perp => format!("{VENUE}.{symbol}P"),
@@ -202,12 +260,7 @@ pub fn resolve_category(
                 market.category, market.symbol
             ));
         }
-        if !is_symbol(&market.symbol) {
-            return Err(format!(
-                "Bitget symbol {:?} must be uppercase ASCII letters and digits",
-                market.symbol
-            ));
-        }
+        let instrument = instrument_id(category, &market.symbol)?;
         let Some(info) = by_symbol.get(market.symbol.as_str()) else {
             return Err(format!("{label} does not list {}", market.symbol));
         };
@@ -217,12 +270,8 @@ pub fn resolve_category(
                 market.symbol, info.category
             ));
         }
-        if !is_symbol(&info.base_coin) || !is_symbol(&info.quote_coin) {
-            return Err(format!(
-                "{label} {} has invalid base/quote {:?}/{:?}",
-                market.symbol, info.base_coin, info.quote_coin
-            ));
-        }
+        validate_symbol("Bitget base", &info.base_coin)?;
+        validate_symbol("Bitget quote", &info.quote_coin)?;
         if category == Category::Perp {
             if info.quote_coin != "USDT" {
                 return Err(format!(
@@ -250,7 +299,6 @@ pub fn resolve_category(
             info.quantity_multiplier.as_deref(),
             &info.quantity_precision,
         )?;
-        let instrument = instrument_id(category, &info.symbol)?;
         names.insert(&instrument, &market.symbol)?;
         definitions.push(MarketDefinition {
             schema_version: DEFINITION_SCHEMA_VERSION,
@@ -469,6 +517,27 @@ mod tests {
     }
 
     #[test]
+    fn malformed_symbols_are_refused_without_echoing_them() {
+        let refusal = |symbol: &str, base: &str, quote: &str| {
+            let mut listed: InstrumentsResponse = serde_json::from_str(PERP_FIXTURE).unwrap();
+            listed.data[0].base_coin = base.to_string();
+            listed.data[0].quote_coin = quote.to_string();
+            resolve_category(Category::Perp, &[MarketId::perp(symbol)], &listed.data).unwrap_err()
+        };
+        let long = "A".repeat(65);
+        assert!(instrument_id(Category::Perp, &long[1..]).is_ok());
+        for symbol in ["", "btcusdt", "<BTC>USDT", &long] {
+            let error = refusal(symbol, "BTC", "USDT");
+            assert!(error.starts_with("Bitget symbol "), "{error}");
+            assert!(symbol.is_empty() || !error.contains(symbol));
+        }
+        let base = refusal("BTCUSDT", "<BTC>", "USDT");
+        assert!(base.starts_with("Bitget base ") && !base.contains('<'));
+        let quote = refusal("BTCUSDT", "BTC", "<USDT>");
+        assert!(quote.starts_with("Bitget quote ") && !quote.contains('<'));
+    }
+
+    #[test]
     fn resolves_spot_definitions_from_real_response() {
         let resp: InstrumentsResponse = serde_json::from_str(SPOT_FIXTURE).unwrap();
         let defs = resolve_category(
@@ -633,5 +702,16 @@ mod tests {
 
         let with_unknown = json.replacen('}', r#","extra":1}"#, 1);
         assert!(serde_json::from_str::<MarketDefinition>(&with_unknown).is_err());
+    }
+
+    #[test]
+    fn network_overrides_must_be_endpoints_credentials_may_reach() {
+        let mainnet = BitgetNetwork::new(None, None).unwrap();
+        assert_eq!(mainnet.rest_url, DEFAULT_REST_URL);
+        assert_eq!(mainnet.ws_url, DEFAULT_WS_PRIVATE_URL);
+        let custom = BitgetNetwork::new(Some("http://localhost:1/"), Some("ws://[::1]:1"));
+        assert_eq!(custom.unwrap().rest_url, "http://localhost:1");
+        assert!(BitgetNetwork::new(Some("http://rest.example.com"), None).is_err());
+        assert!(BitgetNetwork::new(None, Some(DEFAULT_REST_URL)).is_err());
     }
 }

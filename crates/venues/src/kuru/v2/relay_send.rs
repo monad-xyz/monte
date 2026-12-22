@@ -184,6 +184,15 @@ impl Kuru2Relay {
         intent: &WalletIntent,
         client_order_id: [u8; 32],
     ) -> Result<Submitted, RelayError> {
+        self.submit_with_fees(intent, client_order_id, Default::default())
+    }
+
+    fn submit_with_fees(
+        &mut self,
+        intent: &WalletIntent,
+        client_order_id: [u8; 32],
+        fees: crate::kuru::KuruRelayFees,
+    ) -> Result<Submitted, RelayError> {
         self.signed = None;
         self.superseded.clear();
         let mut renewed = false;
@@ -205,7 +214,10 @@ impl Kuru2Relay {
             }
             let payload = intent.signed_payload(self.client.signer(), self.chain_id, &header)?;
             self.signed = Some(header);
-            match self.client.submit(intent.relay_method(), &payload) {
+            match self
+                .client
+                .submit_with_fees(intent.relay_method(), &payload, fees)
+            {
                 Ok(submitted) => return Ok(submitted),
                 Err(error) => {
                     if let Some(submitted) = error.unknown_broadcast() {
@@ -734,7 +746,7 @@ fn run_worker(
             continue;
         };
         let send_start_ts = now_timestamp_ns();
-        let result = relay.submit(intent, *client_order_id);
+        let result = relay.submit_with_fees(intent, *client_order_id, request.relay_fees);
         let sent_intent = relay.sent_intent();
         for superseded in relay.take_superseded_intents() {
             if verify_tx
@@ -1028,12 +1040,20 @@ mod tests {
         let (url, server) = mock_relay(script);
         let mut relay = Kuru2Relay::for_test(url, 3, 0);
 
-        let submitted = relay.submit(&intent(), [0xab; 32]).unwrap();
+        let fees = crate::kuru::KuruRelayFees {
+            prio_fee_wei: std::num::NonZeroU128::new(45_000_000_000),
+            fastlane_bid_wei: std::num::NonZeroU128::new(50_000_000_000_000_000),
+        };
+        let submitted = relay.submit_with_fees(&intent(), [0xab; 32], fees).unwrap();
 
         assert_eq!(submitted.tx_hash(), hash("aa"));
         let received = server.join().unwrap();
         let (first, second) = (&received[2].body, &received[3].body);
         assert_ne!(first["id"], second["id"]);
+        for body in [first, second] {
+            assert_eq!(body["prioFeeWei"], "45000000000");
+            assert_eq!(body["fastlaneBidWei"], "50000000000000000");
+        }
         // Relay refuses a nonce on a socket that is not above the last.
         let nonce = |body: &serde_json::Value| -> u64 {
             body["payload"]["header"]["nonce"]

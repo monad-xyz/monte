@@ -1,6 +1,6 @@
 # Crystal Market Data
 
-On-chain order-by-order CLOB spot feed for Crystal on Monad mainnet (chain 143), rebuilt from router event logs and verified against on-chain FIFO order queues.
+On-chain order-by-order central limit order book (CLOB) spot feed for Crystal on Monad mainnet (chain 143), rebuilt from router event logs and verified against on-chain FIFO order queues.
 
 | | |
 | --- | --- |
@@ -8,15 +8,18 @@ On-chain order-by-order CLOB spot feed for Crystal on Monad mainnet (chain 143),
 | **Chain & finality** | Monad mainnet (chain 143) · `default` records **finalized** blocks (~2 s lag); `proposed` publishes ~0.55 s sooner |
 | **Book** | **Order-by-order** CLOB book (no AMM depth); two streams (`incremental` events + 1-minute `snapshot`s); seed walk bounded to 100 ticks / 100 levels per side |
 | **Trades vs. book** | **Atomic** — each `Fill` arrives as a combined `TradeOrderUpdate::Crystal` with its depth reduction |
+| **Per-event updates** | Yes for CLOB events — each entry in `OrdersUpdated` and each `Fill` log becomes an archived row and normalized update (Crystal AMM activity is not tracked). |
+| **Same-event correlation** | Yes — `(blockNumber, transactionIndex)` / `transactionHash` group a transaction and `(blockNumber, logIndex)` groups entries unpacked from one `OrdersUpdated` log in both Avro and normalized `BlockchainAttrs` (unheld-order fills emit bare `TradeUpdate`s). |
+| **Venue time ⇒ distinct event** | Yes on archived block `timestampNs` (different whole-second block times ⇒ different blocks and transactions; `venue_timestamp_ns` is `None` downstream). |
 | **Clock** | Following runs on `receivedTimestampNs`; backfills run on whole-second block time (`timestampNs`); `supports_venue_time`: **no** |
 | **Seeding & backfill** | Seeds by walking on-chain FIFO queues (auto-repairs at window boundaries); **backfillable** with an archive RPC endpoint |
-| **Simulation & trading** | Order-by-order queue model · [Crystal Order Entry](../order-entry/crystal.md) (polls its own logs for fills) |
+| **Simulation & trading** | Order-by-order queue model (no book lead) · [Crystal Order Entry](../order-entry/crystal.md) (polls its own logs for fills) |
 | **Units** | Raw archive stores bids in **quote** units and asks in **base** units; replay converts both to base units (no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | No — restart `monte-recorder-crystal` after editing `instruments` |
 
 ::: warning Watch out
-- **CLOB only — no AMM depth:** only resting CLOB orders are tracked; any Crystal AMM liquidity is not represented in the book.
-- **Asymmetric raw units in archive:** archived bid sizes are quote-denominated while ask sizes are base-denominated; replay converts both to base units using the market decimals, so direct Avro readers must convert bids themselves.
+- **CLOB only — no AMM depth:** only resting central limit order book (CLOB) orders are tracked; Crystal's automated market maker (AMM) pool liquidity is omitted, so takers routing through Crystal can see tighter effective prices or deeper liquidity than this book shows.
+- **Asymmetric raw units in archive:** archived bid sizes are quote-denominated while ask sizes are base-denominated (e.g. on `CRYSTAL.MONUSDC`, raw bids are in USDC and raw asks are in MON); replay converts both to base units (MON) using the market decimals, so direct Avro readers must convert bids themselves.
 - **Seed and repair walks are bounded:** by default the on-chain queue walk reads 100 ticks from the best price and 100 levels per side (`CRYSTAL_DISTANCE`, `CRYSTAL_MAX_LEVELS`), capped at 1,000 orders during window-boundary verification (100,000-order cycle guard on initial seed).
 :::
 
@@ -41,7 +44,7 @@ The recorder fetches logs for the router address, filtered to each market, and d
 Other rules and what replay and live consumers receive (`SourceExchange::Crystal`):
 
 - **Aggregate `Trade` log is dropped:** per-`Fill` trades carry the same volume order by order.
-- **Order IDs:** the on-chain order pointer. Cloid orders encode `(cloid << 41) | userId`, matching the `id` field in the events.
+- **Order IDs:** the on-chain order pointer. Orders placed with a `cloid` (a user-supplied client order ID) encode `(cloid << 41) | userId`, matching the `id` field in the events.
 - **Order updates:** `OrdersUpdated` entries become generic `OrderBookUpdate` adds, cancels, and decreases. Only CLOB orders are tracked; AMM depth is not represented.
 - **Live stream subjects:** publishes on `md.crystal.<symbol>.default` (e.g. `md.crystal.monusdc.default`) and `.proposed`.
 
@@ -75,6 +78,21 @@ Other rules and what replay and live consumers receive (`SourceExchange::Crystal
 - At each window boundary (for recent blocks), the walked range of the book is compared with a fresh walk under a 10 s engine deadline and a 1,000-order cap.
 - On a discrepancy, the difference is logged and the fresh walk **replaces the book** before the window is published, so the next window's first snapshot carries the repair.
 - Old blocks are skipped, and RPC errors or timeouts are logged without stopping recording.
+
+## Simulation
+
+The simulator matches on receive time only. Block time serves as a replay clock for
+backfills. Matching on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time) is
+unavailable.
+
+The [`OrderByOrder` queue model](../../concepts/simulator-fill-model/README.md#queue-model) needs no book
+lead. A resting order joins behind the last named order at its price. Book updates
+maintain that FIFO queue. A maker fill walks the queue up to the named order,
+filling simulated orders it reaches along the way.
+
+A `Fill` updates the maker and its remaining depth together. At the same price, a
+trade without a tracked maker can fill only orders at the front. The feed omits AMM
+activity.
 
 ## Recording and Development
 

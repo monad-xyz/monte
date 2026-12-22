@@ -5,6 +5,7 @@
 
 mod cli;
 mod csv;
+mod funding;
 mod gas;
 mod handler;
 mod lookahead;
@@ -14,6 +15,7 @@ mod records;
 mod run;
 mod spec;
 mod summary;
+mod venue_stream;
 
 pub(crate) use spec::{
     FeeBpsSpec, build_order_rules, resolve_fees_for_instruments, validate_order_size_inputs,

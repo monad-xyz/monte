@@ -5,35 +5,28 @@
 //! factory on the chain.
 use super::Univ3Market;
 use super::chain::read_pool as read_pool_state;
-use super::events::{PoolEvent, burn_topic, decode, mint_topic, swap_topic};
+use super::events::{PoolEvent, decode};
 use super::store::{
     INCREMENTAL, SNAPSHOT, StoredEvent, StoredSnapshot, from_stored_event, from_stored_snapshot,
     to_stored_event, to_stored_snapshot,
 };
 use crate::clmm::pool::PoolState;
-use crate::clmm::venue::{ClmmPool, ClmmProtocol};
+use crate::clmm::venue::{ClmmPool, ClmmProtocol, check_expected_instrument};
 use crate::clmm::{ClmmMarket, EventContext, PoolChange};
 use crate::evm_rpc::{EvmRpcClient, RpcLog};
-use crate::onchain::resolve::{ResolveAt, listed_once};
+use crate::onchain::resolve::ResolveAt;
 use monte_venues::univ3::definition::{self, MarketDefinition};
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use apache_avro::Schema;
-use serde::Deserialize;
-use serde_json::{Value as JsonValue, json};
+use crate::clmm::address_pool::{self, RecordedPool};
+use serde_json::Value as JsonValue;
 
 pub(crate) struct Univ3;
 
-/// One entry of the recorded instruments file: a chain and a pool address on
-/// it. The instrument ID comes from the naming rule in
-/// `monte_venues::univ3::definition`, never from the host.
-#[derive(Debug, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RecordedPool {
-    chain_id: u64,
-    pool_address: String,
-}
-
 impl ClmmPool for Univ3Market {
+    fn chain_id(&self) -> u64 {
+        self.chain_id
+    }
     fn dir(&self) -> &str {
         &self.pool_address
     }
@@ -74,32 +67,34 @@ impl ClmmProtocol for Univ3 {
         entry.chain_id
     }
 
-    /// Each pool is checked against Uniswap's factory on the chain and
-    /// resolved from its own views.
+    /// Each pool is checked against its factory (or the chain's default Uniswap
+    /// v3 factory) and resolved from its own views.
     async fn resolve(
         rpc: &EvmRpcClient,
         at: ResolveAt,
         chain_id: u64,
         entries: Vec<RecordedPool>,
     ) -> Result<Vec<MarketDefinition>> {
-        let factory = monte_venues::univ3::factory(chain_id).map_err(|error| anyhow!(error))?;
-        let addresses = listed_once(
-            "UNIV3 pool address",
-            entries
-                .into_iter()
-                .map(|entry| entry.pool_address.to_ascii_lowercase())
-                .collect(),
-        )?;
+        let default_factory = monte_venues::univ3::factory(chain_id);
+        let addresses = RecordedPool::addresses(Self::VENUE, &entries)?;
         let mut definitions = Vec::with_capacity(addresses.len());
-        for address in &addresses {
+        for (entry, address) in entries.iter().zip(&addresses) {
+            let factory = entry.factory(Self::VENUE, address, &default_factory)?;
             let address = address.as_str();
+            let factory_ref = factory.as_str();
             let what = format!("UNIV3 pool {address}");
-            definitions.push(
-                at.resolve(rpc, &what, move |views| async move {
-                    definition::fetch_definition(&views, chain_id, factory, address).await
+            let def = at
+                .resolve(rpc, &what, move |views| async move {
+                    definition::fetch_definition(&views, chain_id, factory_ref, address).await
                 })
-                .await?,
-            );
+                .await?;
+            check_expected_instrument(
+                "UNIV3",
+                address,
+                &def.instrument,
+                entry.expected_instrument.as_deref(),
+            )?;
+            definitions.push(def);
         }
         Ok(definitions)
     }
@@ -117,22 +112,11 @@ impl ClmmProtocol for Univ3 {
 
     /// One filter for every listed pool's events.
     fn log_filters(pools: &[Univ3Market]) -> Vec<JsonValue> {
-        let addresses: Vec<&str> = pools
-            .iter()
-            .map(|pool| pool.pool_address.as_str())
-            .collect();
-        vec![json!({
-            "address": addresses,
-            "topics": [[swap_topic(), mint_topic(), burn_topic()]],
-        })]
+        address_pool::log_filters(pools.iter().map(|pool| pool.pool_address.as_str()))
     }
 
-    /// By the contract that logged it.
     fn pool_of(pools: &[Univ3Market], log: &RpcLog) -> Option<usize> {
-        let address = log.address.as_ref()?;
-        pools
-            .iter()
-            .position(|pool| pool.pool_address.eq_ignore_ascii_case(address))
+        address_pool::pool_of(pools.iter().map(|pool| pool.pool_address.as_str()), log)
     }
 
     fn decode(log: &RpcLog) -> Result<Option<PoolEvent>> {

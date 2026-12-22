@@ -39,6 +39,10 @@ pub enum RejectReason {
     /// its own. Also a new order refused only because another order in its
     /// atomic batch was, which carries the batch's real reason.
     BatchRolledBack,
+    /// A pipelined modify ran last and its order is still resting.
+    ModifyOvertaken,
+    /// A canceled version of a shared client order ID still owes fills.
+    ModifyFillPending,
     /// No free order slot or client order ID right now, while earlier
     /// orders are still leaving the book.
     NoFreeSlot(String),
@@ -59,6 +63,9 @@ pub enum RejectReason {
     /// The request was not sent, or not known to have run: a lost
     /// connection, a reconnect, an intent that expired unsent.
     NotSent(String),
+    /// Refused locally while recovering the connection. The worker knows
+    /// this request never went out. Keep retry cooldowns without stopping.
+    Reconnecting(String),
 }
 
 /// How much of a reject the strategy tolerates.
@@ -88,12 +95,14 @@ impl RejectReason {
             | Self::OrderAlreadyFilled
             | Self::OrderNotLive(_)
             | Self::ReplacedOrderGone
+            | Self::ModifyOvertaken
+            | Self::ModifyFillPending
             | Self::BatchRolledBack
             | Self::NoFreeSlot(_) => RejectKind::Expected,
             Self::Reverted(_) | Self::RateLimited(_) | Self::VenueError(_) => {
                 RejectKind::Unexpected
             }
-            Self::NotSent(_) => RejectKind::UnknownOutcome,
+            Self::Reconnecting(_) | Self::NotSent(_) => RejectKind::UnknownOutcome,
         }
     }
 
@@ -109,12 +118,15 @@ impl RejectReason {
             Self::OrderAlreadyFilled => "order_already_filled",
             Self::OrderNotLive(_) => "order_not_live",
             Self::ReplacedOrderGone => "replaced_order_gone",
+            Self::ModifyOvertaken => "modify_overtaken",
+            Self::ModifyFillPending => "modify_fill_pending",
             Self::BatchRolledBack => "batch_rolled_back",
             Self::NoFreeSlot(_) => "no_free_slot",
             Self::Reverted(_) => "reverted",
             Self::RateLimited(_) => "rate_limited",
             Self::VenueError(_) => "venue_error",
             Self::NotSent(_) => "not_sent",
+            Self::Reconnecting(_) => "reconnecting",
         }
     }
 
@@ -123,6 +135,8 @@ impl RejectReason {
         match self {
             Self::OrderAlreadyFilled => ORDER_ALREADY_FILLED_REASON,
             Self::ReplacedOrderGone => REPLACED_ORDER_GONE_REASON,
+            Self::ModifyFillPending => "canceled modify version awaiting fills",
+            Self::ModifyOvertaken => "pipelined modify executed out of order",
             Self::BatchRolledBack => CANCEL_BATCH_ROLLBACK_REASON,
             Self::InvalidPrice(message)
             | Self::InvalidSize(message)
@@ -134,6 +148,7 @@ impl RejectReason {
             | Self::RateLimited(message)
             | Self::Reverted(message)
             | Self::VenueError(message)
+            | Self::Reconnecting(message)
             | Self::NotSent(message) => message,
         }
     }
@@ -218,6 +233,10 @@ mod tests {
             (RejectReason::RateLimited(text()), RejectKind::Unexpected),
             (RejectReason::VenueError(text()), RejectKind::Unexpected),
             (RejectReason::NotSent(text()), RejectKind::UnknownOutcome),
+            (
+                RejectReason::Reconnecting(text()),
+                RejectKind::UnknownOutcome,
+            ),
         ] {
             assert_eq!(reason.kind(), kind, "{reason:?}");
         }
@@ -242,6 +261,7 @@ mod tests {
             RejectReason::RateLimited(text()),
             RejectReason::VenueError(text()),
             RejectReason::NotSent(text()),
+            RejectReason::Reconnecting(text()),
         ]
         .iter()
         .map(RejectReason::code)
@@ -263,6 +283,7 @@ mod tests {
                 "rate_limited",
                 "venue_error",
                 "not_sent",
+                "reconnecting",
             ]
         );
     }

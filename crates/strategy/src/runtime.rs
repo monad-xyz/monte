@@ -3,7 +3,7 @@ use crate::{
     SubmitRejectPolicyConfig,
 };
 use monte_actors::{
-    Actor, ActorContext, ActorOrderEvent, ActorOrderEventKind, InFlightIoc, OrderIntent,
+    Actor, ActorContext, ActorOrderEvent, ActorOrderEventKind, InFlightIoc, ModifyGroup, OrderIntent,
     OrderSizeRules, QuoterPriceChangeMode, RestingOrder, StrategyMode, preferred_resting_order,
 };
 use monte_config::{
@@ -187,6 +187,7 @@ impl GlobalPositionProjector {
 pub struct StrategyRuntime {
     pub state: StrategyState,
     actors: Vec<ActorSlot>,
+    quote_hold: Option<(f64, std::ops::RangeInclusive<f64>)>,
     positions_by_instrument: BTreeMap<InstrumentId, f64>,
     starting_positions_by_instrument: BTreeMap<InstrumentId, f64>,
     global_position_projectors: BTreeMap<String, GlobalPositionProjector>,
@@ -222,6 +223,8 @@ pub struct RuntimeBuildOptions {
     /// books a simulation replays never show its orders. When set, signals
     /// that exclude our orders are handed them before each cycle.
     pub feeds_show_own_orders: bool,
+    /// The exchange simulator prepares Kalshi amends synchronously.
+    pub kalshi_count_fixed_at_intent: bool,
 }
 
 impl RuntimeBuildOptions {
@@ -237,7 +240,16 @@ impl RuntimeBuildOptions {
             submit_reject_policy: Some(SubmitRejectPolicyConfig::minimal_live()),
             starting_positions: BTreeMap::new(),
             feeds_show_own_orders: false,
+            kalshi_count_fixed_at_intent: false,
         }
+    }
+
+    /// Both replay and live simulation use public books and prepare
+    /// Kalshi amendments synchronously when the strategy sends them.
+    pub fn with_simulated_execution(mut self) -> Self {
+        self.feeds_show_own_orders = false;
+        self.kalshi_count_fixed_at_intent = true;
+        self
     }
 
     pub fn with_feeds_show_own_orders(mut self, feeds_show_own_orders: bool) -> Self {
@@ -333,6 +345,7 @@ impl StrategyRuntime {
         Self {
             state,
             actors: Vec::new(),
+            quote_hold: None,
             positions_by_instrument: BTreeMap::new(),
             starting_positions_by_instrument: BTreeMap::new(),
             global_position_projectors: BTreeMap::new(),
@@ -384,6 +397,7 @@ impl StrategyRuntime {
     }
 
     pub fn add_actor(&mut self, actor: ActorSlot) {
+        self.quote_hold = None;
         self.actors.push(actor);
     }
 
@@ -392,6 +406,7 @@ impl StrategyRuntime {
     }
 
     pub(crate) fn actors_mut(&mut self) -> &mut [ActorSlot] {
+        self.quote_hold = None;
         &mut self.actors
     }
 
@@ -468,7 +483,57 @@ impl StrategyRuntime {
             .find(|slot| slot.actor.id() == actor_id && &slot.instrument == instrument)
     }
 
+    pub(crate) fn cached_hold_range(&self) -> Option<&std::ops::RangeInclusive<f64>> {
+        let (position, range) = self.quote_hold.as_ref()?;
+        let [slot] = self.actors.as_slice() else {
+            return None;
+        };
+        (*position == self.position_for_instrument(&slot.instrument)).then_some(range)
+    }
+
+    pub(crate) fn holds_quotes(
+        &mut self,
+        fair_values: &BTreeMap<SignalId, SignalSnapshot>,
+    ) -> bool {
+        let [slot] = self.actors.as_slice() else {
+            return false;
+        };
+        if self.state.mode != StrategyMode::Normal
+            || slot.bid_valuation.is_some()
+            || slot.ask_valuation.is_some()
+            || slot.global_position_projector.is_some()
+        {
+            return false;
+        }
+        let Some(fair) = fair_values
+            .get(&slot.valuation)
+            .filter(|snapshot| snapshot.is_valid)
+            .and_then(|snapshot| snapshot.value.as_f64())
+        else {
+            return false;
+        };
+        let position = self.position_for_instrument(&slot.instrument);
+        if let Some((prior, range)) = &self.quote_hold
+            && position == *prior
+            && range.contains(&fair)
+        {
+            return true;
+        }
+        self.quote_hold = slot
+            .actor
+            .hold_range(
+                fair,
+                position,
+                slot.tick_size,
+                slot.order_rules,
+                &slot.resting_orders,
+            )
+            .map(|range| (position, range));
+        self.quote_hold.is_some()
+    }
+
     pub fn sync_resting_orders(&mut self, order_manager: &OrderManager) {
+        self.quote_hold = None;
         for slot in &mut self.actors {
             slot.resting_orders =
                 order_manager.resting_orders_for(slot.actor.id(), &slot.instrument);
@@ -509,12 +574,27 @@ impl StrategyRuntime {
         signal_notifications: &[SignalNotification],
         force_all: bool,
     ) -> Vec<OrderIntent> {
-        let mut projected_sell_quantities = self.working_sell_quantities();
+        self.collect_actor_intents_from_updates_and_books(
+            fair_values,
+            books,
+            signal_notifications,
+            force_all,
+            &[],
+        )
+    }
+
+    pub(crate) fn collect_actor_intents_from_updates_and_books(
+        &self,
+        fair_values: &BTreeMap<SignalId, SignalSnapshot>,
+        books: &BTreeMap<InstrumentId, BookEvent>,
+        signal_notifications: &[SignalNotification],
+        force_all: bool,
+        first_books: &[InstrumentId],
+    ) -> Vec<OrderIntent> {
         let mut intents = Vec::new();
 
         self.collect_actor_intents_phase(
             books,
-            &mut projected_sell_quantities,
             &mut intents,
             |signal_id| fair_values.get(signal_id).cloned(),
             |slot, ctx| {
@@ -522,6 +602,7 @@ impl StrategyRuntime {
                 let validity_changed =
                     signal_validity_changed_for(signal_notifications, &slot.valuation);
                 let value_or_side_changed = force_all
+                    || first_books.contains(&slot.instrument)
                     || signal_value_dirty_for(signal_notifications, &slot.valuation)
                     || slot
                         .side_valuations()
@@ -569,12 +650,10 @@ impl StrategyRuntime {
             return Vec::new();
         }
 
-        let mut projected_sell_quantities = self.working_sell_quantities();
         let mut intents = Vec::new();
 
         self.collect_actor_intents_phase(
             books,
-            &mut projected_sell_quantities,
             &mut intents,
             |signal_id| fair_values.get(signal_id).cloned(),
             |slot, ctx| {
@@ -612,7 +691,6 @@ impl StrategyRuntime {
         events: &[ActorOrderEvent],
         mode_changed: bool,
     ) -> Vec<OrderIntent> {
-        let mut projected_sell_quantities = self.working_sell_quantities();
         let mut intents = Vec::new();
         let evaluate_all = mode_changed
             || events
@@ -622,7 +700,6 @@ impl StrategyRuntime {
 
         self.collect_actor_intents_phase(
             books,
-            &mut projected_sell_quantities,
             &mut intents,
             |signal_id| fair_values.get(signal_id).cloned(),
             |slot, ctx| {
@@ -636,11 +713,20 @@ impl StrategyRuntime {
                 if !owned.is_empty() {
                     intents = slot.actor.on_order_events(ctx, &owned);
                 }
+                // A delayed modify left an older quote resting. Recheck it
+                // against the current signal even if no new tick arrives.
                 let reevaluate = evaluate_all
-                    || (allows_only_cancels
-                        && owned.iter().any(|event| {
-                            matches!(event.event, ActorOrderEventKind::CancelRejected { .. })
-                        }));
+                    || owned
+                        .iter()
+                        .any(|event| event.event == ActorOrderEventKind::ModifyOvertaken)
+                    || owned.iter().any(|event| {
+                        // A retry is a standalone cancel. Its refusal can
+                        // still leave a risk-increasing quote on the book.
+                        matches!(event.event, ActorOrderEventKind::CancelRejected { .. })
+                            && (allows_only_cancels
+                                || (ctx.mode == StrategyMode::ReducePosition
+                                    && !side_reduces_position(event.side, ctx.instrument_position)))
+                    });
                 if reevaluate {
                     let earlier = intents.len();
                     for intent in slot.actor.on_signal_update(ctx) {
@@ -662,16 +748,9 @@ impl StrategyRuntime {
         snapshot_for: impl Fn(&SignalId) -> Option<SignalSnapshot>,
         actor_intents: impl FnMut(&ActorSlot, &ActorContext) -> Vec<OrderIntent>,
     ) -> Vec<OrderIntent> {
-        let mut projected_sell_quantities = self.working_sell_quantities();
         let mut intents = Vec::new();
 
-        self.collect_actor_intents_phase(
-            books,
-            &mut projected_sell_quantities,
-            &mut intents,
-            snapshot_for,
-            actor_intents,
-        );
+        self.collect_actor_intents_phase(books, &mut intents, snapshot_for, actor_intents);
 
         intents
     }
@@ -679,11 +758,11 @@ impl StrategyRuntime {
     fn collect_actor_intents_phase(
         &self,
         books: &BTreeMap<InstrumentId, BookEvent>,
-        projected_sell_quantities: &mut BTreeMap<InstrumentId, f64>,
         intents: &mut Vec<OrderIntent>,
         snapshot_for: impl Fn(&SignalId) -> Option<SignalSnapshot>,
         mut actor_intents: impl FnMut(&ActorSlot, &ActorContext) -> Vec<OrderIntent>,
     ) {
+        let mut projected_sell_quantities = None;
         // In cancel-only modes, still evaluate Actors when the book is empty or
         // the valuation has no snapshot, so Quoters can cancel resting orders
         // (for example, orders accepted before public book depth arrives).
@@ -733,11 +812,14 @@ impl StrategyRuntime {
                 submits_muted: self
                     .submit_muted_venues
                     .contains(crate::rate_limit_backoff::venue_of(&slot.instrument)),
-                side_submits_muted: self
-                    .submit_muted_sides
-                    .get(&(slot.actor.id().clone(), slot.instrument.clone()))
-                    .copied()
-                    .unwrap_or([false, false]),
+                side_submits_muted: if self.submit_muted_sides.is_empty() {
+                    [false, false]
+                } else {
+                    self.submit_muted_sides
+                        .get(&(slot.actor.id().clone(), slot.instrument.clone()))
+                        .copied()
+                        .unwrap_or([false, false])
+                },
             };
 
             for intent in actor_intents(slot, &ctx) {
@@ -745,7 +827,7 @@ impl StrategyRuntime {
                     continue;
                 };
                 if let Some(intent) =
-                    self.gate_short_capacity(intent, slot, projected_sell_quantities)
+                    self.gate_short_capacity(intent, slot, &mut projected_sell_quantities)
                 {
                     intents.push(intent);
                 }
@@ -823,7 +905,7 @@ impl StrategyRuntime {
         &self,
         intent: OrderIntent,
         slot: &ActorSlot,
-        projected_sell_quantities: &mut BTreeMap<InstrumentId, f64>,
+        projected_sell_quantities: &mut Option<BTreeMap<InstrumentId, f64>>,
     ) -> Option<OrderIntent> {
         let Some(max_short_position) = self.state.max_short_position else {
             return Some(intent);
@@ -851,7 +933,10 @@ impl StrategyRuntime {
             _ => return Some(intent),
         };
 
+        // Only the first capacity-checked sell needs the working-order scan.
+        // Later Actors must see earlier reservations from this same phase.
         let projected_sell_quantity = projected_sell_quantities
+            .get_or_insert_with(|| self.working_sell_quantities())
             .entry(slot.instrument.clone())
             .or_insert(0.0);
         let next_projected_sell_quantity = *projected_sell_quantity + sell_quantity;
@@ -891,12 +976,31 @@ impl StrategyRuntime {
 /// at most one of them ends up resting, so the pair counts as the larger.
 fn working_sell_quantity_of(orders: &[RestingOrder]) -> f64 {
     let sells = || orders.iter().filter(|order| order.side == Side::Sell);
-    let total: f64 = sells().map(|order| order.quantity).sum();
+    if sells().any(|order| order.modify_group.is_some()) {
+        // Several versions can be open locally even after their common
+        // parent has left. Independent quotes must still count separately.
+        let mut groups = BTreeMap::new();
+        let mut pending = 0.0;
+        for order in sells() {
+            let id = match &order.modify_group {
+                Some(ModifyGroup::Shared(root)) => root,
+                Some(ModifyGroup::AwaitingFill) => {
+                    pending += order.remaining_quantity;
+                    continue;
+                }
+                None => &order.internal_order_id,
+            };
+            let largest = groups.entry(id).or_insert(0.0_f64);
+            *largest = largest.max(order.remaining_quantity);
+        }
+        return pending + groups.values().sum::<f64>();
+    }
+    let total: f64 = sells().map(|order| order.remaining_quantity).sum();
     let overlap: f64 = sells()
         .filter_map(|child| {
             let parent_id = child.parent_internal_order_id.as_ref()?;
             let parent = sells().find(|order| &order.internal_order_id == parent_id)?;
-            Some(parent.quantity.min(child.quantity))
+            Some(parent.remaining_quantity.min(child.remaining_quantity))
         })
         .sum();
     total - overlap
@@ -907,7 +1011,21 @@ fn short_exposure(position: f64, working_sell_quantity: f64) -> f64 {
 }
 
 fn preferred_resting_quantity(slot: &ActorSlot, side: Side) -> Option<f64> {
-    preferred_resting_order(&slot.resting_orders, side).map(|order| order.quantity)
+    let order = preferred_resting_order(&slot.resting_orders, side)?;
+    let Some(ModifyGroup::Shared(root)) = &order.modify_group else {
+        return Some(order.remaining_quantity);
+    };
+    // The existing exposure already includes the largest version.
+    Some(
+        slot.resting_orders
+            .iter()
+            .filter(|other| {
+                other.modify_group == order.modify_group
+                    || (other.modify_group.is_none() && &other.internal_order_id == root)
+            })
+            .map(|other| other.remaining_quantity)
+            .fold(order.remaining_quantity, f64::max),
+    )
 }
 
 fn drawdown_params_from_config(config: &PnlMonitorParams) -> DrawdownParams {

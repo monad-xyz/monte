@@ -227,14 +227,6 @@ impl OrderTracker {
         }
     }
 
-    pub(crate) fn mark_all_cancel_requested(&mut self) {
-        for order in self.orders.values_mut() {
-            if !order.terminal {
-                order.cancel_requested = true;
-            }
-        }
-    }
-
     pub(crate) fn record_venue_id(&mut self, id: &InternalOrderId, venue_id: u64) {
         if let Some(order) = self.orders.get_mut(id) {
             order.venue_id = Some(venue_id);

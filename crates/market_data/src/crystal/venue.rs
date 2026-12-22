@@ -326,9 +326,9 @@ impl OnchainVenue for CrystalVenue {
     /// Compare each market's walked price range with the chain. Old blocks are
     /// skipped, checks run concurrently across markets, and a failed check is
     /// logged rather than stopping recording.
-    async fn verify(&self, state: &mut CrystalState, at: &BlockRef) -> Result<()> {
+    async fn verify(&self, state: &mut CrystalState, at: &BlockRef) -> Result<super::super::onchain::VerifyOutcome> {
         if !block_is_recent_for_verify(at) {
-            return Ok(());
+            return Ok(Default::default());
         }
         let checks = self
             .config
@@ -361,7 +361,7 @@ impl OnchainVenue for CrystalVenue {
                 ),
             }
         }
-        Ok(())
+        Ok(Default::default())
     }
 }
 

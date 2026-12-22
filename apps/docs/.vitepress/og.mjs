@@ -43,6 +43,7 @@ export function getOgImageRelPath(relativePath) {
 export function getCategoryLabel(relativePath) {
   const normalized = relativePath.replace(/\\/g, "/");
   if (normalized === "index.md") return "DOCUMENTATION";
+  if (normalized === "changelog.md") return "CHANGELOG";
   if (normalized.startsWith("signals/")) return "SIGNAL LIBRARY";
   if (normalized.startsWith("concepts/")) return "CONCEPTS";
   if (normalized.startsWith("architecture/")) return "ARCHITECTURE";

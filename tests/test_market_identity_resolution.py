@@ -18,7 +18,6 @@ CASES = [
     ('kuru/incremental/0xabc', 'KURU.MONUSDC'),
     ('kuru2/snapshot/0xabc', 'KURU2.MONUSDC'),
     ('crystal/incremental/0xabc', 'CRYSTAL.MONUSDC'),
-    ('perpl/order_events/10', 'PERPL.MONAUSDP'),
     ('hyperliquid/events/@107', 'HYPERLIQUID.HYPEUSDC'),
     ('coinbase/events/MON-USD', 'COINBASE.MONUSD'),
     ('kraken/events/BTC-USD', 'KRAKEN.BTCUSD'),
@@ -26,8 +25,12 @@ CASES = [
     ('hellotrade/events/BTC', 'HELLOTRADE.BTCUSDCP'),
     ('okx/swap/events/MON-USDT-SWAP', 'OKX.MONUSDTP'),
     ('lighter/perp/events/MON', 'LIGHTER.MONUSDCP'),
+    ('edgex/perp/events/30000001', 'EDGEX.BTCUSDCP'),
     ('extended/perp/events/BTCUSDCP', 'EXTENDED.BTCUSDCP'),
     ('extended/spot/events/BTCUSDC', 'EXTENDED.BTCUSDC'),
+    ('qfex/events/AAPLUSDP', 'QFEX.AAPLUSDP'),
+    ('kalshi/event/events/KXBTC-26DEC31-T100000', 'KALSHI.KXBTC-26DEC31-T100000'),
+    ('kalshi/perp/events/XRPUSDP', 'KALSHI.PERP.XRPUSDP'),
     ('binance/usdm/events/MONUSDT', 'BINANCE.MONUSDTP'),
     ('bybit/spot/events/MONUSDT', 'BYBIT.MONUSDT'),
 ]
@@ -54,12 +57,12 @@ class MarketIdentityResolutionTests(unittest.TestCase):
     def test_a_sidecar_naming_another_venue_is_refused(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            segment = root / 'perpl/order_events/10/2026/09/20/100_200.avro'
+            segment = root / 'crystal/incremental/0xabc/2026/09/20/100_200.avro'
             segment.parent.mkdir(parents=True)
             segment.write_bytes(b'closed')
-            write_sidecar(root / 'perpl/order_events/10', 'KURU2.MONUSDC')
-            with self.assertRaisesRegex(UnresolvedMarketError, 'not a PERPL instrument'):
-                classify_partition(('perpl', 'order_events', '10'), segment_path=segment)
+            write_sidecar(root / 'crystal/incremental/0xabc', 'KURU2.MONUSDC')
+            with self.assertRaisesRegex(UnresolvedMarketError, 'not a CRYSTAL instrument'):
+                classify_partition(('crystal', 'incremental', '0xabc'), segment_path=segment)
 
     def test_unresolved_entries_stay_queued_and_recover_once_sidecars_exist(self):
         import csv

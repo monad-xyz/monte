@@ -10,7 +10,9 @@ use crate::clmm::pool::PoolState;
 use crate::evm_rpc::EvmRpcClient;
 use monte_venues::evm::abi::Word;
 use monte_venues::evm::hex::{decode_hex_data, hex_data};
-use monte_venues::univ3::{LIQUIDITY_SLOT, SLOT0_SLOT, Slot0, slot, tick_bitmap_slot, tick_slot};
+use monte_venues::univ3::{
+    PoolStorageLayout, Slot0, UNIV3_STORAGE, slot, tick_bitmap_slot_at, tick_slot_at,
+};
 use monte_venues::univ4::{MAX_TICK, MIN_TICK};
 use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
@@ -49,21 +51,21 @@ async fn storage(
     Ok(words)
 }
 
-/// `market`'s state after `block`: every initialized tick when `half_width` is
-/// `None` (for seeding and drift repair), or only ticks within
-/// `slot0.tick ± half_width` when `Some` (for bounded verification).
-pub(crate) async fn read_pool(
+/// Read a v3-style pool's state from storage using `layout`.
+pub(crate) async fn read_pool_storage(
     rpc: &EvmRpcClient,
-    market: &Univ3Market,
+    venue: &str,
+    pool: &str,
+    layout: PoolStorageLayout,
+    tick_spacing: i32,
     block: &JsonValue,
     half_width: Option<i32>,
 ) -> Result<PoolState> {
-    let pool = market.pool_address.as_str();
-    let head = storage(rpc, pool, &[slot(SLOT0_SLOT), slot(LIQUIDITY_SLOT)], block).await?;
+    let head = storage(rpc, pool, &[slot(layout.slot0), slot(layout.liquidity)], block).await?;
     let slot0 = Slot0::decode(&head[0]);
     ensure!(
         slot0.is_initialized(),
-        "UNIV3 pool {pool} has no price at block {block}"
+        "{venue} pool {pool} has no price at block {block}"
     );
     let liquidity = u128::from_be_bytes(head[1][16..].try_into().expect("16 bytes"));
 
@@ -75,10 +77,10 @@ pub(crate) async fn read_pool(
         None => (MIN_TICK, MAX_TICK),
     };
     let net = initialized_ticks(
-        market.tick_spacing,
+        tick_spacing,
         tick_range,
-        tick_bitmap_slot,
-        tick_slot,
+        |word| tick_bitmap_slot_at(layout.tick_bitmap, word),
+        |tick| tick_slot_at(layout.ticks, tick),
         |slots| async move { storage(rpc, pool, &slots, block).await },
     )
     .await?;
@@ -87,6 +89,29 @@ pub(crate) async fn read_pool(
         tick: slot0.tick,
         liquidity,
         protocol_fee: 0,
+        dynamic_fee_pips: None,
+        unstaked_fee_pips: None,
         net,
     })
+}
+
+/// `market`'s state after `block`: every initialized tick when `half_width` is
+/// `None` (for seeding and drift repair), or only ticks within
+/// `slot0.tick ± half_width` when `Some` (for bounded verification).
+pub(crate) async fn read_pool(
+    rpc: &EvmRpcClient,
+    market: &Univ3Market,
+    block: &JsonValue,
+    half_width: Option<i32>,
+) -> Result<PoolState> {
+    read_pool_storage(
+        rpc,
+        "UNIV3",
+        &market.pool_address,
+        UNIV3_STORAGE,
+        market.tick_spacing,
+        block,
+        half_width,
+    )
+    .await
 }

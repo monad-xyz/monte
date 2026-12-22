@@ -260,11 +260,47 @@ impl Connection {
 /// Report a closed connection as an error rather than a `SIGPIPE`.
 #[cfg(target_os = "linux")]
 const SEND_NO_SIGNAL: libc::c_int = libc::MSG_NOSIGNAL;
+
+/// Configure `socket` for non-blocking `send_nonblocking` writes without
+/// `SIGPIPE` on platforms where `send(2)` ignores `MSG_DONTWAIT`.
+#[cfg(target_os = "linux")]
+fn configure_nonblocking_writer(_socket: &TcpStream) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Configure `socket` for non-blocking `send_nonblocking` writes without
+/// `SIGPIPE` on platforms where `send(2)` ignores `MSG_DONTWAIT`.
 #[cfg(not(target_os = "linux"))]
-const SEND_NO_SIGNAL: libc::c_int = 0;
+fn configure_nonblocking_writer(socket: &TcpStream) -> std::io::Result<()> {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        let yes: libc::c_int = 1;
+        // SAFETY: `socket` owns a valid open fd and `yes` is an initialized `c_int`.
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&raw const yes).cast(),
+                std::mem::size_of_val(&yes) as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    socket.set_nonblocking(true)
+}
 
 /// Send what the socket takes of `bytes` without blocking, leaving the
-/// socket itself blocking for the connection thread's reads.
+/// socket itself blocking for the connection thread's reads on Linux.
+#[cfg(target_os = "linux")]
 fn send_nonblocking(socket: &TcpStream, bytes: &[u8]) -> std::io::Result<usize> {
     let mut sent = 0;
     while sent < bytes.len() {
@@ -288,6 +324,29 @@ fn send_nonblocking(socket: &TcpStream, bytes: &[u8]) -> std::io::Result<usize> 
             ErrorKind::WouldBlock => break,
             ErrorKind::Interrupted => {}
             _ => return Err(error),
+        }
+    }
+    Ok(sent)
+}
+
+/// Send what the non-blocking socket takes of `bytes` without blocking.
+#[cfg(not(target_os = "linux"))]
+fn send_nonblocking(mut socket: &TcpStream, bytes: &[u8]) -> std::io::Result<usize> {
+    let mut sent = 0;
+    while sent < bytes.len() {
+        match socket.write(&bytes[sent..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "failed to write to NATS socket",
+                ));
+            }
+            Ok(written) => sent += written,
+            Err(error) => match error.kind() {
+                ErrorKind::WouldBlock => break,
+                ErrorKind::Interrupted => {}
+                _ => return Err(error),
+            },
         }
     }
     Ok(sent)
@@ -454,6 +513,7 @@ fn connect_nats(
     // connection thread backs off and logs why. Once per connection.
     nats_auth::await_connect_accepted(&mut reader, &mut writer).map_err(std::io::Error::other)?;
     reader.get_ref().set_read_timeout(None)?;
+    configure_nonblocking_writer(&writer)?;
     Ok((reader, writer))
 }
 
@@ -698,25 +758,27 @@ mod tests {
     #[test]
     fn a_stalled_server_costs_dropped_envelopes_not_a_blocked_publisher() {
         let (publisher, _listener, mut reader, _writer) = connected(256 << 10);
-        let started = Instant::now();
-        let mut slowest = Duration::ZERO;
+        // Keep the server stalled until every publish returns. A watchdog
+        // catches a blocked write even if it never returns, without treating
+        // a scheduling pause during serialization as a socket stall.
         let count = 1_000;
+        let (progress, completed) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            for sequence in 0..count {
+                publish(&publisher, sequence, 32 << 10);
+                progress.send(()).unwrap();
+            }
+            publisher
+        });
         for sequence in 0..count {
-            let at = Instant::now();
-            publish(&publisher, sequence, 32 << 10);
-            slowest = slowest.max(at.elapsed());
+            completed
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|error| panic!("publish {sequence} failed to finish: {error}"));
         }
-        assert!(
-            slowest < Duration::from_millis(50),
-            "a publish blocked for {slowest:?}"
-        );
+        let publisher = worker.join().unwrap();
         let inner = publisher.inner.as_ref().unwrap();
         let dropped = inner.dropped_messages.load(Ordering::Relaxed);
         assert!(dropped > 0, "32 MB went out without a backlog");
-        eprintln!(
-            "published {count} in {:?}, dropped {dropped}",
-            started.elapsed()
-        );
 
         // The server reads again: the connection thread sends the backlog.
         let mut sequences = Vec::new();

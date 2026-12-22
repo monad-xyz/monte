@@ -2,7 +2,7 @@
 use crate::profile::SignalSamplingProfile;
 use crate::{
     formatting::{CellCache, signal_column},
-    lookaheads::{LookaheadInstance, LookaheadKind, LookaheadNode},
+    lookaheads::{LookaheadInstance, LookaheadKind, LookaheadNode, signal_number},
     samplers::SamplerNode,
 };
 use monte_config::SignalSamplingConfig;
@@ -17,7 +17,8 @@ use anyhow::{Result, anyhow, bail};
 #[cfg(feature = "profiling")]
 use std::time::Instant;
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    cmp::{Ordering, Reverse},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque},
     io::Write,
 };
 
@@ -69,12 +70,12 @@ pub(crate) fn apply_packet_to_sampling(
 ) {
     #[cfg(feature = "profiling")]
     let packet_start = signal_sampling.profile.enabled().then(Instant::now);
-    let mut cycles = Vec::with_capacity(2);
+    let mut cycles = std::mem::take(&mut signal_sampling.cycles_buf);
     // The BBO each cycle left, read as the cycle is made: a later step of the
     // same update can change the book again.
-    let mut cycle_bbos = Vec::with_capacity(2);
+    let mut cycle_bbos = std::mem::take(&mut signal_sampling.cycle_bbos_buf);
     for update in packet.into_updates() {
-        cycles.clear();
+        market_data.recycle_cycles(&mut cycles);
         cycle_bbos.clear();
         #[cfg(feature = "profiling")]
         let market_data_start = signal_sampling.profile.enabled().then(Instant::now);
@@ -102,6 +103,10 @@ pub(crate) fn apply_packet_to_sampling(
                 .record(sampling_start.elapsed());
         }
     }
+    market_data.recycle_cycles(&mut cycles);
+    cycle_bbos.clear();
+    signal_sampling.cycles_buf = cycles;
+    signal_sampling.cycle_bbos_buf = cycle_bbos;
     #[cfg(feature = "profiling")]
     if let Some(packet_start) = packet_start {
         signal_sampling
@@ -136,9 +141,11 @@ pub(crate) fn run_before_end_of_packet_sampling(
     market_data: &mut MarketDataEngine,
     signal_sampling: &mut SignalSamplingProcess,
 ) {
+    let mut notifications = std::mem::take(&mut signal_sampling.notifications_buf);
+    notifications.clear();
     #[cfg(feature = "profiling")]
     let before_start = signal_sampling.profile.enabled().then(Instant::now);
-    let notifications = market_data.on_before_end_of_packet();
+    market_data.on_before_end_of_packet_into(&mut notifications);
     #[cfg(feature = "profiling")]
     if let Some(before_start) = before_start {
         signal_sampling
@@ -157,15 +164,19 @@ pub(crate) fn run_before_end_of_packet_sampling(
             .sampling_before_end_packet
             .record(sampling_before_start.elapsed());
     }
+    notifications.clear();
+    signal_sampling.notifications_buf = notifications;
 }
 
 pub(crate) fn run_after_packet_sampling(
     market_data: &mut MarketDataEngine,
     signal_sampling: &mut SignalSamplingProcess,
 ) {
+    let mut notifications = std::mem::take(&mut signal_sampling.notifications_buf);
+    notifications.clear();
     #[cfg(feature = "profiling")]
     let after_start = signal_sampling.profile.enabled().then(Instant::now);
-    let notifications = market_data.on_after_packet();
+    market_data.on_after_packet_into(&mut notifications);
     #[cfg(feature = "profiling")]
     if let Some(after_start) = after_start {
         signal_sampling
@@ -184,6 +195,8 @@ pub(crate) fn run_after_packet_sampling(
             .sampling_after_packet
             .record(sampling_after_start.elapsed());
     }
+    notifications.clear();
+    signal_sampling.notifications_buf = notifications;
 }
 
 pub(crate) fn run_after_packet_sampling_with_notifications(
@@ -193,7 +206,7 @@ pub(crate) fn run_after_packet_sampling_with_notifications(
 ) {
     #[cfg(feature = "profiling")]
     let after_start = signal_sampling.profile.enabled().then(Instant::now);
-    notifications.extend(market_data.on_after_packet());
+    market_data.on_after_packet_into(&mut notifications);
     #[cfg(feature = "profiling")]
     if let Some(after_start) = after_start {
         signal_sampling
@@ -213,6 +226,12 @@ pub(crate) fn run_after_packet_sampling_with_notifications(
             .record(sampling_after_start.elapsed());
     }
 }
+
+struct PendingTimeLookahead {
+    target_ns: Timestamp,
+    row_index: usize,
+}
+
 pub(crate) struct SignalSamplingProcess {
     start_ns: Timestamp,
     end_ns: Timestamp,
@@ -221,12 +240,12 @@ pub(crate) struct SignalSamplingProcess {
     /// Pending time lookaheads, one queue per lookahead. A lookahead's delay
     /// is fixed and rows are appended in time order, so each queue's targets
     /// are already in order.
-    time_lookahead_queues: Vec<VecDeque<LookaheadInstance>>,
+    time_lookahead_queues: Vec<VecDeque<PendingTimeLookahead>>,
     trade_count_lookaheads: EventClockLookaheadState,
     bbo_price_change_lookaheads: EventClockLookaheadState,
     bbo_quantity_change_lookaheads: EventClockLookaheadState,
-    volume_lookahead_instances_by_instrument: BTreeMap<InstrumentId, Vec<LookaheadInstance>>,
-    signal_lookahead_instances_by_clock_signal: BTreeMap<SignalId, Vec<LookaheadInstance>>,
+    volume_lookaheads: VolumeLookaheadState,
+    signal_lookaheads: SignalLookaheadState,
     has_time_lookaheads: bool,
     has_trade_count_lookaheads: bool,
     has_bbo_price_change_lookaheads: bool,
@@ -239,30 +258,39 @@ pub(crate) struct SignalSamplingProcess {
     packet_dirty_signals: BTreeSet<SignalId>,
     signal_ids: Vec<SignalId>,
     signal_indices: Option<Vec<usize>>,
-    /// The longest row's signal cells so far, to size the next row's string.
-    signal_cells_capacity: usize,
+    /// The longest CSV row buffer so far, to size the next row's string.
+    csv_row_capacity: usize,
     /// One per output Signal, in `signal_indices` order.
     cell_caches: Vec<CellCache>,
+    cached_signals: String,
+    cached_numbers: bool,
     /// Each lookahead's Signal index, `None` if the graph lacks it, and its
     /// cell cache, in `lookaheads` order.
     lookahead_signal_indices: Vec<Option<usize>>,
     lookahead_cell_caches: Vec<CellCache>,
     columns: Vec<String>,
     rows: VecDeque<SampleRow>,
+    // A short burst can release several rows together. Bound the pool so a
+    // long lookahead cannot keep the entire drained queue alive.
+    spare_rows: Vec<SampleRow>,
     // Lookahead instances use absolute row indices even after the queue drains.
     first_row_index: usize,
     csv_header_written: bool,
+    cycles_buf: Vec<MarketDataEngineCycle>,
+    cycle_bbos_buf: Vec<SampleBbo>,
+    notifications_buf: Vec<SignalNotification>,
+    sampler_fired_buf: Vec<bool>,
     #[cfg(feature = "profiling")]
     pub(crate) profile: SignalSamplingProfile,
 }
 
 struct SampleRow {
-    timestamp_ns: Timestamp,
-    sampler_fired: Vec<bool>,
-    /// The output Signals' cells, each preceded by its comma, so the row
-    /// holds one string rather than one per Signal.
-    signal_cells: String,
-    lookahead_values: Vec<Option<String>>,
+    /// Timestamp, sampler flags and output Signals are known at sample time.
+    csv_buffer: String,
+    // Resolved cells follow the prefix in the same buffer, in fulfillment
+    // order. Ranges put them back in column order at write time.
+    prefix_len: usize,
+    lookahead_values: Vec<std::ops::Range<usize>>,
     pending_lookaheads: usize,
 }
 
@@ -356,6 +384,168 @@ impl EventClockLookaheadState {
     }
 }
 
+/// Pending volume lookaheads, one FIFO queue per instrument and threshold.
+///
+/// Trade sizes are non-negative so cumulative volume is monotonic; for a fixed
+/// threshold `volume`, target cumulative volumes arrive in non-decreasing
+/// order, so pushing appends and fulfilling pops from the front in O(1).
+#[derive(Default)]
+struct VolumeLookaheadState {
+    instruments: BTreeMap<InstrumentId, VolumeQueues>,
+}
+
+#[derive(Default)]
+struct VolumeQueues {
+    cumulative_volume: f64,
+    /// `(threshold_bits, (target_volume, instance) queue)`.
+    by_threshold: Vec<(u64, VecDeque<(f64, LookaheadInstance)>)>,
+}
+
+impl VolumeLookaheadState {
+    pub(crate) fn push(&mut self, instrument: InstrumentId, instance: LookaheadInstance) {
+        let queues = self.instruments.entry(instrument).or_default();
+        let threshold = instance
+            .volume_threshold()
+            .expect("volume lookahead instance has threshold");
+        let target = queues.cumulative_volume + threshold;
+        let threshold_bits = threshold.to_bits();
+        let queue = match queues
+            .by_threshold
+            .iter()
+            .position(|(existing, _)| *existing == threshold_bits)
+        {
+            Some(index) => &mut queues.by_threshold[index].1,
+            None => {
+                queues.by_threshold.push((threshold_bits, VecDeque::new()));
+                &mut queues.by_threshold.last_mut().expect("just pushed").1
+            }
+        };
+        queue.push_back((target, instance));
+    }
+
+    pub(crate) fn advance(&mut self, instrument: &InstrumentId, quantity: f64) -> Vec<LookaheadInstance> {
+        let Some(queues) = self.instruments.get_mut(instrument) else {
+            return Vec::new();
+        };
+        if !(quantity.is_finite() && quantity > 0.0) {
+            return Vec::new();
+        }
+        if queues.by_threshold.iter().all(|(_, queue)| queue.is_empty()) {
+            queues.cumulative_volume = 0.0;
+            return Vec::new();
+        }
+        queues.cumulative_volume += quantity;
+        let current = queues.cumulative_volume;
+        let mut fulfilled = Vec::new();
+        let mut any_pending = false;
+        let mut min_threshold = f64::INFINITY;
+        for (threshold_bits, queue) in &mut queues.by_threshold {
+            while queue.front().is_some_and(|(target, _)| current >= *target) {
+                fulfilled.push(queue.pop_front().expect("front exists").1);
+            }
+            any_pending |= !queue.is_empty();
+            min_threshold = min_threshold.min(f64::from_bits(*threshold_bits));
+        }
+        if !any_pending {
+            queues.cumulative_volume = 0.0;
+        } else if queues.cumulative_volume.is_finite()
+            && queues.cumulative_volume >= min_threshold * 1e6
+        {
+            let offset = queues.cumulative_volume;
+            queues.cumulative_volume = 0.0;
+            for (_, queue) in &mut queues.by_threshold {
+                for (target, _) in queue.iter_mut() {
+                    *target -= offset;
+                }
+            }
+        }
+        fulfilled
+    }
+}
+
+struct PendingSignalLookahead {
+    target: f64,
+    instance: LookaheadInstance,
+}
+
+impl PartialEq for PendingSignalLookahead {
+    fn eq(&self, other: &Self) -> bool {
+        self.target.total_cmp(&other.target) == Ordering::Equal
+            && self.instance.row_index == other.instance.row_index
+            && self.instance.lookahead_index == other.instance.lookahead_index
+    }
+}
+
+impl Eq for PendingSignalLookahead {}
+
+impl PartialOrd for PendingSignalLookahead {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PendingSignalLookahead {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.target
+            .total_cmp(&other.target)
+            .then_with(|| self.instance.row_index.cmp(&other.instance.row_index))
+            .then_with(|| {
+                self.instance
+                    .lookahead_index
+                    .cmp(&other.instance.lookahead_index)
+            })
+    }
+}
+
+/// Pending signal lookaheads, one min-heap per clock signal ordered by target.
+#[derive(Default)]
+struct SignalLookaheadState {
+    by_clock_signal: BTreeMap<SignalId, BinaryHeap<Reverse<PendingSignalLookahead>>>,
+}
+
+impl SignalLookaheadState {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_clock_signal.is_empty()
+    }
+
+    pub(crate) fn push(&mut self, clock_signal: SignalId, instance: LookaheadInstance) {
+        let target = instance
+            .signal_target()
+            .expect("signal lookahead instance has target");
+        if target.is_nan() {
+            return;
+        }
+        self.by_clock_signal
+            .entry(clock_signal)
+            .or_default()
+            .push(Reverse(PendingSignalLookahead { target, instance }));
+    }
+
+    pub(crate) fn advance_with(
+        &mut self,
+        clock_signal: &SignalId,
+        current_fn: impl FnOnce() -> Option<f64>,
+    ) -> Vec<LookaheadInstance> {
+        let Some(heap) = self.by_clock_signal.get_mut(clock_signal) else {
+            return Vec::new();
+        };
+        let Some(current) = current_fn() else {
+            return Vec::new();
+        };
+        let mut fulfilled = Vec::new();
+        while heap
+            .peek()
+            .is_some_and(|entry| current >= entry.0.target)
+        {
+            fulfilled.push(heap.pop().expect("peeked entry exists").0.instance);
+        }
+        if heap.is_empty() {
+            self.by_clock_signal.remove(clock_signal);
+        }
+        fulfilled
+    }
+}
+
 impl SignalSamplingProcess {
     pub(crate) fn new(
         config: &SignalSamplingConfig,
@@ -417,6 +607,7 @@ impl SignalSamplingProcess {
         }
         columns.extend(lookaheads.iter().map(|lookahead| lookahead.id.clone()));
 
+        let sampler_count = samplers.len();
         Ok(Self {
             start_ns,
             end_ns,
@@ -426,8 +617,8 @@ impl SignalSamplingProcess {
             trade_count_lookaheads: EventClockLookaheadState::default(),
             bbo_price_change_lookaheads: EventClockLookaheadState::default(),
             bbo_quantity_change_lookaheads: EventClockLookaheadState::default(),
-            volume_lookahead_instances_by_instrument: BTreeMap::new(),
-            signal_lookahead_instances_by_clock_signal: BTreeMap::new(),
+            volume_lookaheads: VolumeLookaheadState::default(),
+            signal_lookaheads: SignalLookaheadState::default(),
             has_time_lookaheads,
             has_trade_count_lookaheads,
             has_bbo_price_change_lookaheads,
@@ -440,14 +631,21 @@ impl SignalSamplingProcess {
             packet_dirty_signals: BTreeSet::new(),
             signal_ids,
             signal_indices: None,
-            signal_cells_capacity: 0,
+            csv_row_capacity: 0,
+            cached_signals: String::new(),
+            cached_numbers: false,
             cell_caches: Vec::new(),
             lookahead_signal_indices: Vec::new(),
             lookahead_cell_caches: Vec::new(),
             columns,
             rows: VecDeque::new(),
+            spare_rows: Vec::new(),
             first_row_index: 0,
             csv_header_written: false,
+            cycles_buf: Vec::with_capacity(2),
+            cycle_bbos_buf: Vec::with_capacity(2),
+            notifications_buf: Vec::new(),
+            sampler_fired_buf: vec![false; sampler_count],
             #[cfg(feature = "profiling")]
             profile: SignalSamplingProfile::default(),
         })
@@ -526,31 +724,36 @@ impl SignalSamplingProcess {
             return;
         }
 
-        let mut sampler_fired = vec![false; self.samplers.len()];
+        self.sampler_fired_buf.fill(false);
+        let mut any_fired = false;
         #[cfg(feature = "profiling")]
         let sampler_start = self.profile.enabled().then(Instant::now);
         for (cycle, bbo) in cycles.iter().zip(cycle_bbos) {
-            for (fired, sampler) in sampler_fired.iter_mut().zip(&mut self.samplers) {
-                *fired |= sampler.on_market_data_cycle(cycle, bbo);
+            for (fired, sampler) in self.sampler_fired_buf.iter_mut().zip(&mut self.samplers) {
+                let did_fire = sampler.on_market_data_cycle(cycle, bbo);
+                *fired |= did_fire;
+                any_fired |= did_fire;
             }
         }
         #[cfg(feature = "profiling")]
         if let Some(sampler_start) = sampler_start {
             self.profile.sampler_cycle.record(sampler_start.elapsed());
         }
-        if sampler_fired.iter().any(|fired| *fired) {
-            self.append_row(timestamp_ns, sampler_fired, engine);
+        if any_fired {
+            self.append_row(timestamp_ns, engine);
         }
     }
 
     pub(crate) fn on_end_of_packet(&mut self, timestamp_ns: Timestamp, engine: &MarketDataEngine) {
-        let mut sampler_fired = vec![false; self.samplers.len()];
+        let mut sampler_fired = std::mem::take(&mut self.sampler_fired_buf);
+        sampler_fired.fill(false);
         self.update_end_of_packet_samplers(&mut sampler_fired, engine);
-        if timestamp_ns < self.start_ns || timestamp_ns >= self.end_ns {
-            return;
-        }
-        if sampler_fired.iter().any(|fired| *fired) {
-            self.append_row(timestamp_ns, sampler_fired, engine);
+        let should_append = timestamp_ns >= self.start_ns
+            && timestamp_ns < self.end_ns
+            && sampler_fired.iter().any(|fired| *fired);
+        self.sampler_fired_buf = sampler_fired;
+        if should_append {
+            self.append_row(timestamp_ns, engine);
         }
     }
 
@@ -631,7 +834,8 @@ impl SignalSamplingProcess {
 
         self.fulfill_time_lookaheads_before(tick.timestamp_ns, engine);
 
-        let mut sampler_fired = vec![false; self.samplers.len()];
+        let mut sampler_fired = std::mem::take(&mut self.sampler_fired_buf);
+        sampler_fired.fill(false);
         for &sampler_index in &tick.timer_tokens {
             if let Some(fired) = sampler_fired.get_mut(sampler_index) {
                 *fired = true;
@@ -650,11 +854,12 @@ impl SignalSamplingProcess {
             // phase runs, and its changes stay out of the packet dirty set.
             engine.set_now_ns(tick.timestamp_ns);
         }
+        self.sampler_fired_buf = sampler_fired;
         if tick.timestamp_ns >= self.start_ns
             && tick.timestamp_ns < self.end_ns
-            && sampler_fired.iter().any(|fired| *fired)
+            && self.sampler_fired_buf.iter().any(|fired| *fired)
         {
-            self.append_row(tick.timestamp_ns, sampler_fired, engine);
+            self.append_sample(tick.timestamp_ns, engine, true);
         }
         if tick.has_time_clock() {
             let cleanup_notifications = engine.on_time_clock_cleanup();
@@ -672,12 +877,14 @@ impl SignalSamplingProcess {
     /// clock tick before it. Like a sampler-only clock tick, it advances
     /// `now_ns` first, so signals that follow it read `end_ts`.
     pub(crate) fn sample_end(&mut self, engine: &mut MarketDataEngine) {
-        let sampler_fired: Vec<bool> = self.samplers.iter().map(SamplerNode::is_end).collect();
-        if !sampler_fired.iter().any(|fired| *fired) {
+        for (fired, sampler) in self.sampler_fired_buf.iter_mut().zip(&self.samplers) {
+            *fired = sampler.is_end();
+        }
+        if !self.sampler_fired_buf.iter().any(|fired| *fired) {
             return;
         }
         engine.set_now_ns(self.end_ns);
-        self.append_row(self.end_ns, sampler_fired, engine);
+        self.append_row(self.end_ns, engine);
     }
 
     pub(crate) fn fulfill_time_lookaheads_before(
@@ -720,19 +927,13 @@ impl SignalSamplingProcess {
         };
         // Every instance fulfilled here reads the same engine state, so the
         // order across queues does not matter.
-        let mut fulfilled = Vec::new();
-        for queue in &mut self.time_lookahead_queues {
-            while queue.front().is_some_and(|instance| {
-                is_due(
-                    instance
-                        .time_target()
-                        .expect("time lookahead instance has target timestamp"),
-                )
-            }) {
-                fulfilled.push(queue.pop_front().expect("front exists"));
+        for lookahead_index in 0..self.time_lookahead_queues.len() {
+            while let Some(pending) = self.time_lookahead_queues[lookahead_index]
+                .pop_front_if(|pending| is_due(pending.target_ns))
+            {
+                self.fulfill_lookahead(pending.row_index, lookahead_index, engine);
             }
         }
-        self.fulfill_lookaheads(fulfilled, engine);
         #[cfg(feature = "profiling")]
         if let Some(start) = start {
             self.profile.time_lookaheads.record(start.elapsed());
@@ -787,7 +988,10 @@ impl SignalSamplingProcess {
         }
         // A synthetic cycle, the book a trade has cleaned, counts like any
         // other: the BBO it leaves is this packet's BBO change.
-        if matches!(cycle, MarketDataEngineCycle::Trade { .. }) {
+        if !matches!(
+            cycle,
+            MarketDataEngineCycle::Book { .. } | MarketDataEngineCycle::MultiLevelBook { .. }
+        ) {
             return;
         }
         let instrument = cycle.instrument().clone();
@@ -836,63 +1040,28 @@ impl SignalSamplingProcess {
         let MarketDataEngineCycle::Trade { update, .. } = cycle else {
             return;
         };
-        let instrument = update.instrument.clone();
-        let Some(mut instances) = self
-            .volume_lookahead_instances_by_instrument
-            .remove(&instrument)
-        else {
-            return;
-        };
-        let fulfilled = Self::take_matching_lookaheads(&mut instances, |instance| {
-            instance.on_volume_trade(update.update.size)
-        });
-        if !instances.is_empty() {
-            self.volume_lookahead_instances_by_instrument
-                .insert(instrument, instances);
+        let fulfilled = self
+            .volume_lookaheads
+            .advance(&update.instrument, update.update.size);
+        if !fulfilled.is_empty() {
+            self.fulfill_lookaheads(fulfilled, engine);
         }
-        self.fulfill_lookaheads(fulfilled, engine);
     }
 
     pub(crate) fn fulfill_signal_lookaheads(&mut self, engine: &MarketDataEngine) {
-        if !self.has_signal_lookaheads || self.signal_lookahead_instances_by_clock_signal.is_empty()
-        {
+        if !self.has_signal_lookaheads || self.signal_lookaheads.is_empty() {
             return;
         }
         let dirty_signals = std::mem::take(&mut self.packet_dirty_signals);
         for clock_signal in &dirty_signals {
-            let Some(mut instances) = self
-                .signal_lookahead_instances_by_clock_signal
-                .remove(clock_signal)
-            else {
-                continue;
-            };
-            let fulfilled = Self::take_matching_lookaheads(&mut instances, |instance| {
-                instance.on_end_of_packet(engine)
-            });
-            if !instances.is_empty() {
-                self.signal_lookahead_instances_by_clock_signal
-                    .insert(clock_signal.clone(), instances);
+            let fulfilled = self
+                .signal_lookaheads
+                .advance_with(clock_signal, || signal_number(engine, clock_signal));
+            if !fulfilled.is_empty() {
+                self.fulfill_lookaheads(fulfilled, engine);
             }
-            self.fulfill_lookaheads(fulfilled, engine);
         }
         self.packet_dirty_signals = dirty_signals;
-    }
-
-    pub(crate) fn take_matching_lookaheads(
-        instances: &mut Vec<LookaheadInstance>,
-        mut should_fulfill: impl FnMut(&mut LookaheadInstance) -> bool,
-    ) -> Vec<LookaheadInstance> {
-        let mut fulfilled = Vec::new();
-        let mut remaining = Vec::with_capacity(instances.len());
-        for mut instance in std::mem::take(instances) {
-            if should_fulfill(&mut instance) {
-                fulfilled.push(instance);
-            } else {
-                remaining.push(instance);
-            }
-        }
-        *instances = remaining;
-        fulfilled
     }
 
     pub(crate) fn fulfill_lookaheads(
@@ -901,31 +1070,32 @@ impl SignalSamplingProcess {
         engine: &MarketDataEngine,
     ) {
         for instance in instances {
-            self.fulfill_lookahead(instance, engine);
+            self.fulfill_lookahead(instance.row_index, instance.lookahead_index, engine);
         }
     }
 
-    pub(crate) fn fulfill_lookahead(
+    fn fulfill_lookahead(
         &mut self,
-        instance: LookaheadInstance,
+        row_index: usize,
+        lookahead_index: usize,
         engine: &MarketDataEngine,
     ) {
-        let mut value = String::new();
-        if let Some(index) = self.lookahead_signal_indices[instance.lookahead_index] {
-            self.lookahead_cell_caches[instance.lookahead_index]
-                .write(&mut value, engine.signal_snapshot_by_index(index));
-        }
-        let index = instance
-            .row_index
+        let index = row_index
             .checked_sub(self.first_row_index)
             .expect("pending lookahead row has not been written");
         let row = self
             .rows
             .get_mut(index)
             .expect("pending lookahead row exists");
-        let column = &mut row.lookahead_values[instance.lookahead_index];
-        debug_assert!(column.is_none());
-        *column = Some(value);
+        let column = &mut row.lookahead_values[lookahead_index];
+        debug_assert_eq!(*column, 0..0);
+        let start = row.csv_buffer.len();
+        if let Some(index) = self.lookahead_signal_indices[lookahead_index] {
+            self.lookahead_cell_caches[lookahead_index]
+                .write(&mut row.csv_buffer, engine.signal_snapshot_by_index(index));
+        }
+        *column = start..row.csv_buffer.len();
+        self.csv_row_capacity = self.csv_row_capacity.max(row.csv_buffer.len());
         row.pending_lookaheads -= 1;
     }
 
@@ -943,15 +1113,30 @@ impl SignalSamplingProcess {
         }
     }
 
-    pub(crate) fn append_row(
-        &mut self,
-        timestamp_ns: Timestamp,
-        sampler_fired: Vec<bool>,
-        engine: &MarketDataEngine,
-    ) {
+    fn append_row(&mut self, timestamp_ns: Timestamp, engine: &MarketDataEngine) {
+        self.append_sample(timestamp_ns, engine, false);
+    }
+
+    fn append_sample(&mut self, timestamp_ns: Timestamp, engine: &MarketDataEngine, clock: bool) {
+        use std::fmt::Write as _;
+
         #[cfg(feature = "profiling")]
         let start = self.profile.enabled().then(Instant::now);
         let row_index = self.first_row_index + self.rows.len();
+        let (mut csv_prefix, lookahead_values) = match self.spare_rows.pop() {
+            Some(mut row) => {
+                row.csv_buffer.clear();
+                (row.csv_buffer, row.lookahead_values)
+            }
+            None => (
+                String::with_capacity(self.csv_row_capacity),
+                vec![0..0; self.lookaheads.len()],
+            ),
+        };
+        write!(csv_prefix, "{timestamp_ns}").expect("writing to a String cannot fail");
+        for fired in &self.sampler_fired_buf {
+            csv_prefix.push_str(if *fired { ",1" } else { ",0" });
+        }
         #[cfg(feature = "profiling")]
         let signal_start = self.profile.enabled().then(Instant::now);
         if self.signal_indices.is_none() {
@@ -962,12 +1147,37 @@ impl SignalSamplingProcess {
             .signal_indices
             .as_ref()
             .expect("output signal indices are resolved");
-        let mut signal_cells = String::with_capacity(self.signal_cells_capacity);
-        for (index, cache) in signal_indices.iter().zip(&mut self.cell_caches) {
-            signal_cells.push(',');
-            cache.write(&mut signal_cells, engine.signal_snapshot_by_index(*index));
+        // Clock rows often repeat every numeric cell. Require an exact
+        // match, including validity and the sign of zero. Event samples
+        // change frequently, so write them once and invalidate the group.
+        if !clock {
+            self.cached_numbers = false;
+            for (index, cache) in signal_indices.iter().zip(&mut self.cell_caches) {
+                csv_prefix.push(',');
+                cache.write(&mut csv_prefix, engine.signal_snapshot_by_index(*index));
+            }
+        } else if self.cached_numbers
+            && signal_indices
+                .iter()
+                .zip(&self.cell_caches)
+                .all(|(index, cache)| cache.matches_number(engine.signal_snapshot_by_index(*index)))
+        {
+            csv_prefix.push_str(&self.cached_signals);
+        } else {
+            self.cached_numbers = true;
+            let start = csv_prefix.len();
+            for (index, cache) in signal_indices.iter().zip(&mut self.cell_caches) {
+                csv_prefix.push(',');
+                let snapshot = engine.signal_snapshot_by_index(*index);
+                cache.write(&mut csv_prefix, snapshot);
+                self.cached_numbers &= cache.matches_number(snapshot);
+            }
+            if self.cached_numbers {
+                self.cached_signals.clear();
+                self.cached_signals.push_str(&csv_prefix[start..]);
+            }
         }
-        self.signal_cells_capacity = self.signal_cells_capacity.max(signal_cells.len());
+        self.csv_row_capacity = self.csv_row_capacity.max(csv_prefix.len());
         #[cfg(feature = "profiling")]
         if let Some(signal_start) = signal_start {
             self.profile
@@ -975,10 +1185,9 @@ impl SignalSamplingProcess {
                 .record(signal_start.elapsed());
         }
         self.rows.push_back(SampleRow {
-            timestamp_ns,
-            sampler_fired,
-            signal_cells,
-            lookahead_values: vec![None; self.lookaheads.len()],
+            prefix_len: csv_prefix.len(),
+            csv_buffer: csv_prefix,
+            lookahead_values,
             pending_lookaheads: 0,
         });
         #[cfg(feature = "profiling")]
@@ -1002,12 +1211,13 @@ impl SignalSamplingProcess {
                 match instance.kind() {
                     LookaheadKind::Time => {
                         let queue = &mut self.time_lookahead_queues[lookahead_index];
-                        debug_assert!(
-                            queue
-                                .back()
-                                .is_none_or(|last| last.time_target() <= instance.time_target())
-                        );
-                        queue.push_back(instance);
+                        let target_ns =
+                            instance.time_target().expect("time lookahead has a target");
+                        debug_assert!(queue.back().is_none_or(|last| last.target_ns <= target_ns));
+                        queue.push_back(PendingTimeLookahead {
+                            target_ns,
+                            row_index,
+                        });
                     }
                     LookaheadKind::TradeCount => {
                         let instrument = instance
@@ -1036,20 +1246,14 @@ impl SignalSamplingProcess {
                             .volume_instrument()
                             .expect("volume lookahead instance has instrument")
                             .clone();
-                        self.volume_lookahead_instances_by_instrument
-                            .entry(instrument)
-                            .or_default()
-                            .push(instance);
+                        self.volume_lookaheads.push(instrument, instance);
                     }
                     LookaheadKind::Signal => {
                         let clock_signal = instance
                             .signal_clock_signal()
                             .expect("signal lookahead instance has clock signal")
                             .clone();
-                        self.signal_lookahead_instances_by_clock_signal
-                            .entry(clock_signal)
-                            .or_default()
-                            .push(instance);
+                        self.signal_lookaheads.push(clock_signal, instance);
                     }
                 }
             }

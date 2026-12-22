@@ -20,8 +20,8 @@ Live trading on OKX Spot (`cash` mode) and linear perpetual swaps (`cross` margi
 | **Market data** | [OKX Market Data](../market-data/okx.md) |
 
 ::: warning Watch out
-- **Swap sizes convert between base units and contracts:** strategies work in base units (matching OKX market data); the adapter divides by `ctVal` on the wire and multiplies back on fills and positions.
-- **Perps require `net_mode`:** hedge (`long_short_mode`) aborts startup.
+- **Swap sizes convert between base units and contracts:** strategies work in base units (matching OKX market data); the adapter divides by `ctVal` on the wire and multiplies back on fills and positions (e.g. with `ctVal = 0.01 BTC/contract`, a `0.05 BTC` order sends `5` contracts).
+- **Perps require `net_mode`:** `net_mode` holds one net signed position per instrument, whereas hedge (`long_short_mode`) holds separate simultaneous long and short legs; `long_short_mode` aborts startup.
 - **Dead-man switch failures trigger recovery:** a failed `cancel-all-after` refresh is treated as a health failure (cancelling open orders and reconciling); failure to re-arm after recovery is fatal.
 - **One sub-account and API key per strategy:** startup locks both the hashed API key and OKX `uid`, and refuses to start if any order rests on another instrument.
 :::
@@ -37,9 +37,9 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Batching** | Flushed in chunks of up to **20** per WS frame (`batch-cancel-orders`, `batch-amend-orders`, `batch-orders`), cancels first, then amends, then placements |
 | **In-flight limit** | Up to **64** frames await replies at once |
 | **GTC** | `Gtc` + `post_only: false` → `limit` (market orders refused locally) |
-| **Post-only** | `Gtc` + `post_only: true` → `post_only`. Crossing pushes `state: "canceled"` with `cancelSource: "31"` (no `live`) and crossing amends return `51511` → `PostOnlyWouldCross`. Other immediate cancels (e.g. STP `cancelSource: "32"`) map to `Expired` |
+| **Post-only** | `Gtc` + `post_only: true` → `post_only`. Crossing pushes `state: "canceled"` with `cancelSource: "31"` (no `live`) and crossing amends return `51511` → `PostOnlyWouldCross`. Other immediate cancels (e.g. STP — self-trade prevention, `cancelSource: "32"`) map to `Expired` |
 | **IOC** | `Ioc` → `ioc` (`Ioc` + `post_only` refused locally); unmatched IOC maps to `Expired`, not counted as submit rejection |
-| **Modify** | In-place `batch-amend-orders` (`cxlOnFail: false`, `newPx`, `newSz` = total size incl. filled). Gateway `sCode: "0"` is not final; resolves on `orders` push by `reqId`: `amendResult: "0"` transitions parent → child, while `amendResult: "-1"` or non-zero `sCode` keeps parent resting (`BatchRolledBack`). Cancels targeting the child while in flight wait until resolution. Not pipelined (`ModifyPipelining::None`) |
+| **Modify** | In-place `batch-amend-orders` (`cxlOnFail: false`, `newPx`, `newSz` = total size incl. filled). Gateway `sCode: "0"` is not final; resolves on `orders` push by `reqId`: `amendResult: "0"` transitions parent → child, while `amendResult: "-1"` or non-zero `sCode` keeps parent resting (`BatchRolledBack`). Cancels targeting the child while in flight wait until resolution. Not [pipelined](../../concepts/order-management.md#pipelined-modifies) (`ModifyPipelining::None`) |
 | **Price grid** | Multiples of `tickSz` (`InvalidPrice`, never rounded) |
 | **Size grid** | Multiples of `lotSz * ctVal` and ≥ `minSz * ctVal` (`InvalidSize`); simulation reads the same limits via `recorded_size_rules` |
 
@@ -53,9 +53,9 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 | | Spot (`BTC-USDT`) | Perpetual swap (`BTC-USDT-SWAP`) |
 | --- | --- | --- |
-| **Margin mode** | `cash` (`tdMode: "cash"`) | `cross` (`tdMode: "cross"`), `net_mode` only (hedge refused) |
+| **Margin mode** | `cash` (`tdMode: "cash"`) | `cross` (`tdMode: "cross"`), `net_mode` only (`long_short_mode` hedge refused) |
 | **Leverage** | Refused in config | Required (whole number ≥ 1, ≤ `lever`); set via `POST /api/v5/account/set-leverage` |
-| **Starting position** | `GET /api/v5/account/balance` (`cashBal` of base) − `target_base_quantity` | `GET /api/v5/account/positions` (`pos * ctVal`) |
+| **Starting position** | `GET /api/v5/account/balance` (`cashBal` of base) − `target_base_quantity` ([Position At Startup](../../operations/live-strategies.md#position-at-startup)) | `GET /api/v5/account/positions` (`pos * ctVal`; [Position At Startup](../../operations/live-strategies.md#position-at-startup)) |
 
 ## Startup and Shutdown
 
@@ -86,7 +86,7 @@ Shutdown:
 | **Lost or silent WS** | Recoverable | Rejects unsent queued commands as `NotSent`, reconnects with backoff, logs in and resubscribes, cancels via REST `cancel-batch-orders`, settles from `trade/order` + `trade/fills`, verifies position/balance, and re-arms `cancel-all-after` |
 | **Ambiguous timeouts** (`50004`, `51149`) | Recoverable | Triggers reconnect recovery to reconcile order state over REST |
 | **Failed dead-man switch refresh** | Recoverable | Treated as health failure: triggers reconnect recovery; fatal if `cancel-all-after` cannot be re-armed |
-| **Liquidation, ADL, or delivery** (`full_liquidation`, `partial_liquidation`, `adl`, `delivery`) | Fatal | Socket cancels + REST sweep (disarming switch only if sweep succeeds) and stop |
+| **Liquidation, ADL, or delivery** (Auto-Deleveraging forced unwind or contract expiry settlement: `full_liquidation`, `partial_liquidation`, `adl`, `delivery`) | Fatal | Socket cancels + REST sweep (disarming switch only if sweep succeeds) and stop |
 | **Foreign instrument or unknown `clOrdId`** | Fatal | Socket cancels + REST sweep and stop |
 | **Vanished acknowledged order or recovery timeout** | Fatal | Socket cancels + REST sweep and stop |
 | **Balance or position mismatch** | Fatal | Socket cancels + REST sweep and stop |

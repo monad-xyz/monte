@@ -13,8 +13,9 @@ Key rules:
   sides of the book to earn the spread; an **`Aggressor`** fires immediate
   (IOC) orders when the book crosses far enough through fair value. Several
   Actors can share an instrument and its position.
-- **Edge is how far inside fair value an Actor must trade,** set by
-  `baseline_edge_bps` and rounded outward to the price grid.
+- **Edge is how far from fair value an Actor must trade** (below it to buy,
+  above it to sell), set by `baseline_edge_bps` and rounded outward to the
+  price grid.
 - **Position skews edge back toward flat:** the side that would grow the
   position widens, the side that would shrink it tightens.
 - **`iterations_max` is a hard side limit.** At that position the growing
@@ -180,8 +181,9 @@ ask_price = round_up_to_tick(fair_value * (1 + ask_edge_bps / 10,000))
 - **The limit wins over edge.** A Quoter cancels a position-increasing order
   even if it still has enough edge; an Aggressor skips IOCs on that side.
 - **It stops new entry orders; it does not shrink them.** Orders already
-  resting can still fill, so a ladder of `num_levels` bids can carry the
-  position past `iterations_max` in one sweep.
+  resting can still fill, so a [ladder of `num_levels` bids](quoter.md#levels)
+  can carry the position past `iterations_max` in one sweep (one large incoming
+  sell filling multiple levels at once).
 - **An Aggressor also counts its unanswered IOCs**; see
   [In-flight IOCs](aggressor.md#in-flight-iocs).
 - **The Strategy adds `max_short_position`** on top; see
@@ -199,10 +201,10 @@ types:
 ### Order size rules and minimums
 
 Every order is checked against the venue's size grid, minimum quantity, and
-minimum notional value (`OrderSizeRules`), read from the venue at startup live
-(every live venue except Crystal, which sets none yet) and from
-the recording/spec in simulation (plus the 10 USDC live minimum on Hyperliquid
-main-dex perps):
+minimum notional value (`price × quantity`, `OrderSizeRules`), read from the
+venue at startup live (every live venue except Crystal, which sets none yet)
+and from the recording/spec in simulation (plus the 10 USDC live minimum on
+Hyperliquid main-dex perps):
 
 - **Configured `quantity` is never rounded:** a `quantity` off the venue's size
   grid or below its minimum quantity fails strategy build immediately.
@@ -216,8 +218,8 @@ main-dex perps):
 - **Price-drop warnings:** because minimum value depends on price, a previously
   valid `quantity` can drop below the venue's minimum value if the asset price
   falls. The live loop logs a warning (valuing the order 1% below the lower of
-  fair value and bid-side fair value) and an info line once it recovers with 1%
-  headroom.
+  fair value and [bid-side fair value](quoter.md#per-side-valuations)) and an
+  info line once it recovers with 1% headroom.
 
 ## When Actors Reevaluate
 

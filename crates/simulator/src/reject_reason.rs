@@ -4,6 +4,9 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RejectReason {
     DuplicateSimulatedOrder,
+    MaximumOrderNotional,
+    InvalidTick,
+    InvalidAmendQuantity,
     PostOnlyWouldCrossSimulatedLiquidity,
     PostOnlyWouldCrossRestingLiquidity,
     UnknownSimulatedOrder,
@@ -12,12 +15,17 @@ pub enum RejectReason {
     OrderAlreadyFilled,
     /// A replace whose parent had already left the book.
     ReplacedOrderGone,
+    /// A passive or resting order on an AMM venue that only accepts IOC swaps.
+    PassiveOrderUnsupported,
 }
 
 impl RejectReason {
     pub fn id(self) -> &'static str {
         match self {
             Self::DuplicateSimulatedOrder => "duplicate_simulated_order",
+            Self::MaximumOrderNotional => "maximum_order_notional",
+            Self::InvalidTick => "invalid_tick",
+            Self::InvalidAmendQuantity => "invalid_amend_quantity_for_order",
             Self::PostOnlyWouldCrossSimulatedLiquidity => {
                 "post_only_would_cross_simulated_liquidity"
             }
@@ -25,6 +33,7 @@ impl RejectReason {
             Self::UnknownSimulatedOrder => "unknown_simulated_order",
             Self::OrderAlreadyFilled => ORDER_ALREADY_FILLED_REASON,
             Self::ReplacedOrderGone => REPLACED_ORDER_GONE_REASON,
+            Self::PassiveOrderUnsupported => "passive_order_unsupported",
         }
     }
 }
@@ -36,7 +45,11 @@ impl RejectReason {
         use monte_execution::RejectReason as Execution;
         let id = self.id().to_owned();
         match self {
-            Self::DuplicateSimulatedOrder => Execution::InvalidOrder(id),
+            Self::DuplicateSimulatedOrder | Self::PassiveOrderUnsupported => {
+                Execution::InvalidOrder(id)
+            }
+            Self::MaximumOrderNotional | Self::InvalidAmendQuantity => Execution::InvalidSize(id),
+            Self::InvalidTick => Execution::InvalidPrice(id),
             Self::PostOnlyWouldCrossSimulatedLiquidity
             | Self::PostOnlyWouldCrossRestingLiquidity => Execution::PostOnlyWouldCross(id),
             Self::UnknownSimulatedOrder => Execution::OrderNotLive(id),

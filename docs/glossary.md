@@ -40,8 +40,8 @@ commit messages. Use these terms; do not introduce synonyms.
     and `-perp` for those six) listed under `recorders` in the deployment
     config.
   - Replaces: listener, capture writer, capture service, market data writer,
-    feed writer, `*_market_data_writer`, and, for Kuru and Perpl,
-    `kuru_historical_market_data_writer` and `perpl_backfill`
+    feed writer, `*_market_data_writer`, and, for Kuru,
+    `kuru_historical_market_data_writer`
     (production runs these as recorders), the `market_data_archive` crate, the
     `capture_services` deployment key, and `monte-capture-<venue>` units.
     Retire "capture" entirely; it also named the research tool now called
@@ -66,7 +66,7 @@ commit messages. Use these terms; do not introduce synonyms.
 - **Partition**: a catalog day: venue, symbol, and UTC date. Use it for nothing
   else.
 - **Market directory**: the directory holding one market's segments for one
-  stream, such as `perpl/order_events/31/`, under which the date directories and
+  stream, such as `crystal/incremental/0x.../`, under which the date directories and
   segments sit. Not a partition, which is a catalog day.
   - Replaces: partition (for this directory).
 - **Stream**: one kind of data a recorder writes for an instrument. Each venue
@@ -123,8 +123,8 @@ commit messages. Use these terms; do not introduce synonyms.
 - **Kuru**: the first Kuru spot protocol on Monad, venue `KURU1`, as in
   `KURU1.MONUSDC`. **Retired**: nothing trades it and its recorder no longer
   runs. **KURU2** is the second-generation protocol that replaced it on the
-  same markets. Kuru's archived segments still replay, so its parsers, venue
-  adapter, and fixtures stay; write new code against KURU2.
+  same markets. Kuru's archived segments still replay, so its parsers and venue
+  adapter stay. Write new code against KURU2.
   - Exception: introductory prose for readers outside the repo, such as the
     top of `docs/README.md`, may write **Kuru (KURU2)**, since Kuru is the
     name the venue is known by. Everywhere else, KURU2 means the current
@@ -154,12 +154,22 @@ commit messages. Use these terms; do not introduce synonyms.
   `XNAS.DBMBP10.ANT`, and `XNAS.DBMBO.ANT`.
   - Replaces: `DATABENTO` as the venue ID. Unlike `KURU`, the archive was
     rewritten to the new names, so nothing persisted keeps the old one.
-- **UNIV4** and **UNIV3**: Uniswap v4 and v3 pools on Monad, venues `UNIV4`
-  and `UNIV3`, as in `UNIV4.143.MONUSDC_500` (the suffix is the pool's fee in
-  pips). We record pools for their prices and do not trade them. A pool has
-  no orders, so its book is drawn from its liquidity, one level per tick,
-  each level carrying the **curve range** it covers; see
-  [Uniswap v4 market data](venues/market-data/univ4.md).
+- **UNIV4**, **UNIV3**, and **SLIPSTREAM**: concentrated-liquidity AMM pools
+  on supported EVM chains — Uniswap v4 (`UNIV4`), Uniswap v3 (`UNIV3`), and
+  Aerodrome/Aero Slipstream (`SLIPSTREAM`), as in `UNIV4.143.MONUSDC_500`
+  (chain ID + fee in pips, where `1 pip = 1e-6` so `500 = 0.05%`) or
+  `SLIPSTREAM.99901.HYPEUSDC_100` (chain ID + `tickSpacing`). We record all three
+  for market data and trade `UNIV3`/`UNIV4`
+  via `MonteClmmExecutor`. A pool has no orders, so its book is drawn from its
+  liquidity, one level per tick, each level carrying the **curve range** it
+  covers; see [Uniswap v4 market data](venues/market-data/univ4.md) and
+  [Slipstream market data](venues/market-data/slipstream.md).
+- **PENDLE**: Pendle V2 yield-tokenization AMM markets on supported EVM chains
+  (currently Monad `143`), projecting each pool's logit-curve state into coupled
+  Principal Token (`PT`) and Yield Token (`YT`) books quoted in the SY's
+  `accountingAsset`, as in `PENDLE.143.PT_SUSDE_28JAN2027_9BF15C` and
+  `PENDLE.143.YT_SUSDE_28JAN2027_9BF15C`; see
+  [Pendle market data](venues/market-data/pendle.md).
 - **Instrument**: one tradable book on one venue. Its **instrument ID** is
   `VENUE.SYMBOL`, for example `KURU2.MONUSDC`.
   - Replaces: market (as a synonym), pair, product.
@@ -173,7 +183,7 @@ commit messages. Use these terms; do not introduce synonyms.
   (`TSLAUSDCP`) can name a different market. Print the whole instrument ID.
   - Replaces: sub-exchange, sub-venue.
 - **Native ID**: the venue's own identifier for an instrument: a contract
-  address (Kuru, Crystal), `market_id` (Perpl), `product_id` (Coinbase),
+  address (Kuru, KURU2, Crystal), `product_id` (Coinbase),
   `coin` (Hyperliquid), `inst_id` (OKX), `pair` (Kraken), and so on. Binance,
   Bitget, Bybit, Gate, and KuCoin need two fields, `category` and the venue's
   own `symbol` (`{"category": "perp", "symbol": "BTCUSDT"}`), since each lists
@@ -273,8 +283,8 @@ Name each activity by what it does, and qualify it with **replay** or
 - **Receive time** and **venue time**: when the recorder received an update,
   and the venue's own time for the event, when its matching engine handled
   it or, for some venues' books, published it. Replay and live trading run
-  on receive time; an exchange simulator on Hyperliquid, Binance perps,
-  Bitget, Bybit, or OKX can match on venue time (`clock: "venue"`). See
+  on receive time. An exchange simulator can match on venue time
+  (`clock: "venue"`) when replay supplies venue timestamps. See
   [Venue Time](concepts/execution-and-simulator-semantics.md#venue-time).
   - In code: `MarketUpdateHeader::venue_timestamp_ns`, read from an
     archived row's `timestampNs`.
@@ -300,13 +310,18 @@ Name each activity by what it does, and qualify it with **replay** or
   - Replaces: "strategy position" and `strategy_position`.
 - **Starting positions**: where a run starts, per instrument. Not part of the
   strategy config. Live, read from the account: a perpetual's position, or a
-  spot account's base balance less the venue's `target_base_quantity`. In a
-  simulation, the spec's `starting_positions`.
+  spot or outcome account's base balance less the venue's
+  `target_base_quantity`. In a simulation, the spec's `starting_positions`.
   - In code: `RuntimeBuildOptions.starting_positions`.
-- **Target base quantity**: the base balance a spot account holds when flat, set
-  as `target_base_quantity` on a spot venue (`Kuru2`, `Crystal`, `Kraken`,
-  `Extended` spot, `Okx` spot, `Binance` spot, `Bybit` spot, or `Coinbase`) in
-  `runtime.json`. A live run starts at the account's base balance minus it.
+- **Target base quantity**: the base balance a spot or fully collateralized
+  outcome account holds when flat, set as `target_base_quantity` on a spot or
+  outcome venue (`Kuru2`, `Crystal`, `Kraken`, `Extended` spot, `Okx` spot,
+  `Binance` spot, `Bybit` spot, `Coinbase`, `Polymarket`, or `Hyperliquid`
+  HIP-4 outcomes) in `runtime.json`. Because spot and outcome accounts cannot
+  short (sell tokens they do not hold), a market maker pre-funds a neutral
+  base-token buffer to sell from; a live run starts at
+  `base_balance - target_base_quantity` so that neutral buffer counts as
+  position `0`.
 - **Global position**: positions in several instruments converted into an
   equivalent position by a global position projector, which states the
   conversion explicitly.
@@ -356,6 +371,9 @@ telemetry, and accepting control commands, but not trading.
 
 ## Orders
 
+- **ALO** (Add Liquidity Only) means an order with `post_only: true`.
+  A **non-ALO** order can take liquidity, even if it eventually rests.
+  This includes IOC orders and GTC limits with `post_only: false`.
 - **Order intent**: what an actor asks for (`OrderIntent`).
 - **Action**: an order request the strategy sends, as recorded in post-trade
   output. **Response**: the venue's reply, as recorded in post-trade output.
@@ -372,7 +390,8 @@ telemetry, and accepting control commands, but not trading.
 - **Iterations**: a position measured in orders: `abs(position) / quantity`. An
   Actor's position limits are in iterations: `iterations_max` stops the side
   that grows the position, and a Quoter's `iterations_widen` is where its skew
-  is full and its entry side starts to widen (`prop_skew_entry_widen`). An
+  is full and its position-increasing (entry) side starts to widen
+  (`prop_skew_entry_widen`). An
   Aggressor's `iterations_max_with_inflights` stops that side once the position
   plus its unanswered IOCs on it would reach that many iterations. The `global_`
   versions measure the global position in this Actor's quantity.
@@ -406,7 +425,9 @@ telemetry, and accepting control commands, but not trading.
   price)`, positive when the market moved our way. The 0s horizon marks it to
   the mark in effect when the fill is applied. **Markout mark**: the
   instrument's `Microprice` with `exclude_own_orders`, not its PnL mark signal
-  or a midpoint.
+  or a midpoint (a midpoint misreads a fill on the thin side of an imbalanced
+  book as a loss before the market moves, and including own orders lets our own
+  resting orders distort the mark).
 - **Quote**: the quote currency only (`quote_pnl`, `fee_quote`). Resting orders
   are orders.
 - **Wallet**: the on-chain account a strategy trades from. **Private key**: the
@@ -415,7 +436,8 @@ telemetry, and accepting control commands, but not trading.
   wallet per venue.
 - **API wallet**: a key a Hyperliquid account approves to trade for it, but
   not withdraw. It is the strategy's `STRATEGY_PRIVATE_KEY`, and
-  `account_address` names the account. Hyperliquid's own term.
+  `account_address` names the master account when trading it directly. For a
+  sub-account or vault, `vault_address` names the account traded. Hyperliquid's own term.
   - Replaces: agent wallet.
 
 ## Hosts
@@ -444,9 +466,9 @@ telemetry, and accepting control commands, but not trading.
 
 ## Tools And UIs
 
-- **LiveViewer**: the live ladder and strategy telemetry UI. It has two parts:
-  the **viewer server** (`crates/live_viewer`, unit `monte-live-viewer`) and
-  the **viewer web app** (`apps/live-viewer`).
+- **LiveViewer**: the live price-level order-book ladder and strategy telemetry
+  UI. The **viewer server** (`crates/live_viewer`, unit `monte-live-viewer`)
+  serves the **viewer web app** from `crates/live_viewer/src/ui/`.
   - Replaces: Market Data Viewer, market data viewer, `market_data_viewer`.
 - **Data Dashboard**: `data-dashboard`: segment availability and market stats.
   "The dashboard" means this.

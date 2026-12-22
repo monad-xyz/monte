@@ -1,0 +1,212 @@
+# Pendle V2 AMM (PENDLE) Market Data
+
+On-chain yield-tokenization AMM feed for Pendle V2 markets (`PendleMarketV7` and compatible factories), projecting each pool's logit-curve state into coupled Principal Token (`PT`) and Yield Token (`YT`) order books quoted in the Standardized Yield (`SY`) token's `accountingAsset`.
+
+| | |
+| --- | --- |
+| **Products & IDs** | Multi-chain Pendle PT and YT instruments (`PENDLE.<chain ID>.<PT\|YT>_<ASSET>_<DDMMMYYYY>_<ADDR6>`, e.g. `PENDLE.143.PT_SUSDE_28JAN2027_9BF15C`, `PENDLE.143.YT_SUSDE_28JAN2027_9BF15C`) |
+| **Chain & finality** | Monad (`143`) · `default` records **finalized** blocks; `proposed` publishes from proposed blocks |
+| **Book** | **Level** book drawn from `MarketMathCore` on a 2-tier implied-APY grid (100 × `0.5 bp` near touch + 100 × `5.0 bp` deep, ≤ 200 levels/side) with marginal telescoping prices in `accountingAsset` (`caps_book_depth: false`); two streams (`incremental` events + 1-minute `snapshot`s) |
+| **Trades vs. book** | Each instrument has its own packet. Only the packet for the traded instrument includes a `TradeUpdate` before the book update. |
+| **Per-event updates** | Yes for pool-state-moving logs: correlated `Swap`, `Mint`, `Burn`, standalone `UpdateImpliedRate`, and deduplicated `YT.NewInterestIndex` rows archive and redraw the book; minute snapshots capture `timeToExpiry` drift and dynamic `pyIndex` / router fee overrides |
+| **Same-event correlation** | Yes in Avro and on book updates via `(blockNumber, transactionIndex)` / `transactionHash` and `logIndex` (`BlockchainAttrs`); a `Swap`'s `TradeUpdate` is paired positionally right before its `MultiLevelBookUpdate` |
+| **Venue time ⇒ distinct event** | Yes on archived block `timestampNs` (`venue_timestamp_ns` is `None` downstream) |
+| **Clock** | Following runs on `receivedTimestampNs`; backfills run on whole-second block time (`timestampNs`); `supports_venue_time`: **no** |
+| **Seeding & backfill** | Seeds from `market.readState(router)` + `yt.pyIndexCurrent()` (2 `eth_call`s per market and router, deduplicated across paired `PT`/`YT`); **backfillable** with an archive RPC endpoint |
+| **Simulation & trading** | **Simulatable** (`QueueModel::PendleAmm`, IOC swaps only; passive orders rejected; `default_fee_bps` is `0/0` because swap fees are baked into the drawn levels) · No order entry |
+| **Units** | Natural `PT` or `YT` units (`10^pt_decimals`), quoted in `accountingAsset`. Prices lie in `(0, 1)`. No `instrument-metadata.json` entry is needed. |
+| **Config hot-reload** | No (restart `monte-recorder-<name>` after editing `instruments`) |
+
+::: warning Watch out
+- **Three distinct assets (`SY`, `yieldToken`, `accountingAsset`):** `1 PT + 1 YT = 1 accountingAsset` (`SY.assetInfo().assetAddress`, e.g. `USDe` for Monad `sUSDe`) `= 1 / pyIndex SY`. Both `PT` and `YT` books are quoted in `accountingAsset` with prices in `(0, 1)`. Because `MarketMathCore.sol` computes `totalAsset = totalSy * pyIndex / 1e18` in the same raw scale (`10^pt_decimals`) as `totalPt`, both standard and `Scaled18` SY wrappers normalize identically.
+- **Router fee override (`readState(ROUTER_V4)`):** `market.readState(0x0)` returns the base `lnFeeRateRoot`, whereas `market.readState(ROUTER_V4)` applies `factory.getMarketConfig(market, router)` (`overriddenFee`, often more than 2× lower). Recording passes the configured router address (the chain's `PendleRouterV4` by default) and persists `lnFeeRateRoot` and `reserveFeePercent` on every minute snapshot.
+- **`caps_book_depth` is `false`:** `YT` tokens trade near zero (e.g. `~0.0057 USDe` with ~600 bps spread on Monad `sUSDe` at 43 days to expiry), where bps-based depth capping would truncate nearly the entire YT book.
+- **Exact PT vs. YT trade attribution:** Both PT swaps and YT flash-swaps emit `PendleMarket.Swap`. The recorder correlates `YT.Mint` / `YT.Burn` logs strictly between `Market.UpdateImpliedRate` and `Market.Swap` within the same transaction (ignoring unrelated `YT.Mint`/`YT.Burn` logs earlier in multi-step zap transactions) and persists `isYtTrade` in Avro so live and replay match bit-for-bit without double-counting volume.
+- **Reserve accounting includes `netSyToReserve`:** On every `Swap`, `totalSy -= (netSyOut + netSyToReserve)` (the treasury skim leaves pool liquidity immediately).
+:::
+
+Shared on-chain recording behavior: [On-chain Recording Engine](../../reference/market-data-spec/onchain-engine.md). Off-chain Pendle limit orders on the same markets: [Pendle Limit Order Book (PENDLELOB)](pendle-lob.md).
+
+## How the Feed Works
+
+### Instruments
+
+The recorder resolves a Pendle market on-chain from its chain ID and market contract address. By default it records both the Principal Token (PT) and the Yield Token (YT). Set `kind` to `"pt"` or `"yt"` to record just one.
+
+For example, this recorder entry selects the sUSDe market on Monad that matures on 28 January 2027.
+
+```json
+{"chain_id": 143, "market_address": "0x9bf15c1824a4158d6f9c4ba8a19819e700f5e88b"}
+```
+
+| Instrument | Resolved instrument ID |
+| --- | --- |
+| Principal Token | `PENDLE.143.PT_SUSDE_28JAN2027_9BF15C` |
+| Yield Token | `PENDLE.143.YT_SUSDE_28JAN2027_9BF15C` |
+
+Here `SUSDE` identifies the yield-bearing asset (sUSDe). **Both books quote prices in USDe**, the SY's `accountingAsset`. The instrument ID omits the quote asset.
+
+Each instrument ID follows the form `PENDLE.<chain_id>.<PT|YT>_<ASSET>_<DDMMMYYYY>_<ADDR6>`.
+
+- `<ASSET>` is the sanitized `SY.symbol()` with leading `SY-` and trailing `-scaled18` stripped.
+- `<DDMMMYYYY>` is `market.expiry()` formatted in UTC.
+- `<ADDR6>` is the first six hex digits after `0x` in `market_address`, uppercased. This reduces the chance of an ID collision when multiple pools share the same asset and expiry. Two addresses can still share the same prefix.
+
+- **Factory check:** `factory.isValidMarket(market)` must return `true` and `market.factory()` must match the configured factory.
+- **Archive layout:** each instrument gets its own directory (`<market_address>_pt` and `<market_address>_yt`) under `pendle/<chain_id>/{incremental,snapshot}/`, while `PendleVenue` deduplicates RPC calls per unique `(market_address, router_address)`.
+
+### Book
+
+[`PendlePoolBook`](../../../crates/market_data/src/pendle/book.rs) evaluates [`MarketMathCore`](../../../crates/market_data/src/pendle/math.rs) (ported strictly with `libm` for determinism) on a fixed 2-tier implied-APY grid:
+
+1. **Near touch:** 100 steps × `0.5 bp` (`0.00005`) implied APY per side (±0.50% APY).
+2. **Deep book:** 100 steps × `5.0 bp` (`0.0005`) implied APY per side (out to ±5.50% APY), capped by Pendle's hard contract limits (`MAX_MARKET_PROPORTION = 0.96` when selling PT, and `postFeeExchangeRate >= 1.0` when buying PT).
+3. **Marginal telescoping prices:** each slice `[Q_{k-1}, Q_k]` carries `ΔC_k / ΔQ_k` (asks) or `ΔR_k / ΔQ_k` (bids) so walking to a grid point reproduces the continuous single-swap cost. Partial slices interpolate between grid points. Token rounding and the V7 minimum LP fee can make small swaps unavailable on chain, particularly near maturity. Above 1000% spot implied APY (near maturity or on distressed pools), `PendlePoolBook` switches from fixed APY steps to a dimensionless 2-tier logit grid so depth does not collapse under floating-point precision or `expm1` overflow. Exact PT/YT duality (`P_YT_bid = 1 - P_PT_ask`, `P_YT_ask = 1 - P_PT_bid`) holds at every level when the books use the same pool state and effective fee; near maturity, any sub-`1e-9` prefix slices on `YT` asks (and zero-fee top-of-book collisions on `YT` bids) merge into the first valid level to keep both telescoping and strict `best_bid < best_ask`. Separate PT and YT entries may use different routers. If their fees differ, opposite-side prices need not sum to one.
+4. **Time decay and `pyIndex`:** `YT.NewInterestIndex` updates `pyIndex` on the exact block it occurs; minute snapshots and `PendleReplay::refresh_on_continue` redraw the book across 1-minute continuation windows as `timeToExpiry` shrinks and whenever `verify()` picks up updated `pyIndex` or router fee overrides.
+5. **Live stream subjects:** publishes on `md.pendle.<symbol>.default` (with `.` replaced by `_`, e.g. `md.pendle.143_pt_susde_28jan2027_9bf15c.default`) and on `.proposed`.
+
+### Trades and book alignment
+
+- For a `PendleMarket.Swap`, the traded instrument receives a `TradeUpdate` followed by its resulting `MultiLevelBookUpdate` in the same packet. The other instrument receives its book update in a separate packet at the same timestamp.
+- **PT vs. YT attribution:** the recorder correlates `YT.Mint` and `YT.Burn` logs strictly between `Market.UpdateImpliedRate` and `Market.Swap` inside each transaction (`isYtTrade` persisted in Avro). A flash-swap `YT` Buy (`netPtOut < 0` + `YT.Mint`) emits `Side::Buy` on `YT` at `1 - pt_price`; a flash-swap `YT` Sell (`netPtOut > 0` + `YT.Burn`) emits `Side::Sell` on `YT` at `1 - pt_price`; pure `PT` swaps emit on `PT` at `pt_price`.
+
+### Clock and latency
+
+- **Following vs. backfill timestamps:** follows the [On-chain Recording Engine](../../reference/market-data-spec/onchain-engine.md) convention: `receivedTimestampNs` when following live blocks, whole-second block time (`timestampNs`) on backfill (`receivedTimestampNs` null), and minute-aligned block time on snapshots. See [Timestamp Basis](../../reference/market-data-spec/README.md#timestamp-basis).
+- **Finality:** `default` records only finalized blocks; `proposed` publishes from proposed blocks.
+
+## Gaps and Validity
+
+- **No data loss on restarts:** on restart or disconnect, the recorder re-reads each pool from the chain at its newest archived snapshot block and resumes into the segment. Any missed window is **backfillable** via `START_BLOCK` / `END_BLOCK` from an archive RPC.
+- **Quiet pools:** publishes updates for blocks that touch a tracked pool. At each minute boundary both live channels publish any time-decay level changes before processing the incoming block. The periodic snapshots use the same levels as the incremental feed; see [Feed Validity](../../architecture/feed-validity.md).
+- **Expired markets:** once `block_ts_s >= expiry`, `PendlePoolBook` clears both sides cleanly with zero-quantity removals (emitting an empty book rather than stale or negative-time quotes).
+
+### Seeding
+
+- Seeding runs 2 concurrent `eth_call`s per unique `(market_address, router_address)` (`market.readState(router)` and `yt.pyIndexCurrent()`), deduplicated across paired `PT`/`YT` instruments:
+  - Bounded backfill: at the block before `START_BLOCK`.
+  - Live resume: at each instrument's newest archived snapshot block.
+  - Fresh live start: at the finalized head.
+- Replay seeds from the newest archived `PendlePoolSnapshot` at or before start and refuses to replay events with no preceding snapshot.
+
+### Verification against the chain
+
+- At each 15-minute window boundary, `PendleVenue::verify()` reads `market.readState(router)` and `yt.pyIndexCurrent()` once per unique `(market_address, router_address)`:
+  - **Live follow (recent blocks):** detects and repairs any drift in `pyIndex`, router-overridden `lnFeeRateRoot`, `reserveFeePercent`, or core pool reserves (`totalPt`, `totalSy`, `totalLp`, `lastLnImpliedRate`), bumping `verify_generation` so `.proposed` resyncs.
+  - **Bounded backfill (historical blocks):** keeps reserve replay exact while refreshing out-of-band `pyIndex` and router fee overrides when the RPC serves archive state. Verification skips state-lag retries for historical blocks so a pruned read does not delay other pools. A decoding or pool update error stops the backfill before the incomplete window is published.
+  - **Multi-window replay:** `PendleReplay::refresh_on_continue` reconciles the full pool state, including repaired reserves and router fees, and redraws for `timeToExpiry` drift at each minute boundary, independent of replay chunk size.
+
+## Simulation
+
+The simulator matches on receive time only. Block time serves as a replay clock
+for backfills. Matching on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time)
+is unavailable.
+
+The `PendleAmm` fill model uses neither a FIFO queue nor a book lead. IOC swaps
+(`Aggressor`) walk the drawn PT or YT marginal telescoping levels directly at
+their recorded fee-inclusive prices without de-grossing, and `default_fee_bps`
+is `0 / 0` so swap fees are not double-counted (simulations can still pass an
+explicit `fees_bps` override).
+
+### Consumed liquidity invariants
+
+Each side has its own cumulative quantity axis, starting at the best price.
+For a limit covering `Q` tokens, let `C(Q)` be the amount already taken
+within that prefix of the curve.
+
+- **IOC.** Fill at most `Q - C(Q)`, taking the earliest available units.
+  A fill of `f` increases consumption at every prefix `x` to
+  `min(x, C(x) + f)`. Repeating an exhausted order fills zero.
+- **Time, index and fee changes.** Keep `C` unchanged. A redraw can move
+  prices, merge levels or hide the entire book. Restoring visibility alone
+  cannot restore consumed tokens.
+- **Mint and Burn.** Use the visible slices immediately before the change
+  and the last observed boundaries for hidden slices. A single interior
+  quote counts as the first visible slice. Deeper levels retain their
+  previous ends unless a merged level covers them. Even an empty book
+  must receive the resize. For each slice `[a, b]` and PT reserve scale `s`,
+  charge `min(C(b) - C(a), s * (b - a))` from the start of the new slice
+  at `s * a`. This makes the result independent of how many orders took
+  the same quantity inside a merged level. Two fills of 40 and 20 PT in
+  a slice shrinking from 100 to 75 PT leave 15 PT available. Excess
+  consumption never spills into another slice.
+- **Swap.** Both instruments receive the swap marker, even though only
+  one receives a trade print. A removed price transfers no consumption
+  to a nearby price.
+
+Replay can infer a missed proportional resize from the LP supply and both
+reserves when the implied rate is unchanged. Integer rounding may leave
+each reserve within one raw token unit of the proportional amount.
+
+For snapshots and older updates without a redraw cause, the simulator
+estimates which levels correspond by projecting prices at constant implied
+rate. When replay or live delivery restamps a Pendle update, the header
+retains the original block time for pricing. Receive time still controls
+order scheduling and expiry.
+
+The simulator parses UTC maturity from
+the canonical instrument ID and invalidates the book as soon as simulated time
+reaches maturity even without a new snapshot. An empty non-seed `BookSnapshot`
+signals a lost book and blocks partial level diffs until a fresh snapshot
+reseeds it, while an empty `RecorderBookSnapshot` (a newly seeded pool awaiting
+its first `Mint`) still accepts subsequent diffs. Passive resting orders
+(`Quoter`, GTC, or `post_only`) are rejected because Pendle AMM pools hold no
+resting limit orders; use [`PENDLELOB`](pendle-lob.md) for limit-order books.
+Each instrument has its own simulator instance, so simultaneous fills on paired
+`PT` and `YT` books in the same block do not deduct from each other's pool
+liquidity.
+
+## Recording and Development
+
+Shared on-chain recorder setup: [On-chain Venue Recording](../../operations/recorder-setup/onchain.md).
+
+### Configuration
+
+- **Binary & code:** `pendle_recorder` (`monte-market-data-recorder`), run as a per-chain unit such as `monte-recorder-pendle-monad.service`. Market definitions live in `crates/venues/src/pendle/`; curve math, book projection, event correlation, Avro schemas, recorder, and replay live in `crates/market_data/src/pendle/`.
+- **`production-services.json` recorder entry:**
+
+  ```json
+  {
+    "name": "pendle-monad",
+    "binary": "pendle_recorder",
+    "extra_env": {
+      "BATCH_BLOCKS": "100"
+    },
+    "instruments": [
+      {
+        "chain_id": 143,
+        "market_address": "0x9bf15c1824a4158d6f9c4ba8a19819e700f5e88b",
+        "kind": "both",
+        "expected_pt_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C",
+        "expected_yt_instrument": "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C",
+        "comment": "Monad sUSDe 28Jan2027 PT+YT"
+      }
+    ]
+  }
+  ```
+
+  `"kind"` defaults to `"both"` (`"pt"`, `"yt"`, or `"both"`); `"comment"` is optional and ignored by the recorder; `"factory_address"` and `"router_address"` optionally override the chain's defaults; `"expected_instrument"` (for single-side entries) and `"expected_pt_instrument"` / `"expected_yt_instrument"` assert resolved instrument IDs at startup. For manual runs or backfills, pass the same `{"instruments": [...]}` JSON via `MARKET_DATA_RECORDED_INSTRUMENTS`. Restart `monte-recorder-<name>` after editing `instruments`.
+
+- **Chain deployments & environment variables:**
+
+  | Chain | ID | Market Factory | Router (`ROUTER_V4`) | HTTP RPC Env Var (default) | Websocket Env Var (default) |
+  | --- | --- | --- | --- | --- | --- |
+  | Monad | `143` | `0xa3cb62a49b66eb2536cf6f3c7ac82293784888a3` | `0x888888888889758f76e7103c6cbf23abbf58f946` | `RPC_URL` (`https://rpc.monad.xyz`) | `RPC_WEBSOCKET_URL` (none) |
+
+::: details Avro schemas
+- **`crates/market_data/schemas/pendle_pool_event.avsc` (`PendlePoolEvent`):** correlated `Swap`, `Mint`, `Burn`, standalone `UpdateImpliedRate`, and deduplicated `NewInterestIndex` rows carrying `timestampNs`, `blockNumber`, `transactionIndex`, `logIndex`, `transactionHash`, `eventType`, addresses (`caller`, `receiver`), raw integer amounts as decimal strings (`netPtAmount`, `netSyAmount`, `netLpAmount`, `netSyFee`, `netSyToReserve`), `lastLnImpliedRate`, `pyIndex`, `isYtTrade`, and `receivedTimestampNs`.
+- **`crates/market_data/schemas/pendle_pool_snapshot.avsc` (`PendlePoolSnapshot`):** `snapshotTimestampNs`, `blockNumber`, `blockHash`, `totalPt`, `totalSy`, `totalLp`, `scalarRoot`, `lnFeeRateRoot`, `lastLnImpliedRate`, `pyIndex`, `expiry`, and `reserveFeePercent`.
+:::
+
+### Output
+
+```text
+MARKET_DATA_ROOT/
+  pendle/
+    <chain_id>/
+      incremental/<market_address>_{pt,yt}/<YYYY>/<MM>/<DD>/<first>_<last>.avro
+      snapshot/<market_address>_{pt,yt}/<YYYY>/<MM>/<DD>/<first>_<last>.avro
+```
+
+- **`incremental` (`PendlePoolEvent`):** one row per correlated `Swap`, `Mint`, `Burn`, standalone `UpdateImpliedRate`, or `NewInterestIndex` with block, transaction, and log index.
+- **`snapshot` (`PendlePoolSnapshot`):** complete pool reserves, immutable `scalarRoot`/`expiry`, active router-overridden `lnFeeRateRoot`/`reserveFeePercent`, `lastLnImpliedRate`, and `pyIndex`.

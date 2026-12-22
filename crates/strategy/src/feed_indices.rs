@@ -1,7 +1,24 @@
-//! A strategy's feeds as `FeedIndex`es into the engine a cycle runs against.
+//! A strategy's feeds as `FeedIndex`es into the engine a cycle runs against,
+//! with whether the strategy needs each one's book.
 
-use crate::MarketDataEngine;
-use monte_engine::FeedIndex;
+use crate::{MarketDataEngine, StrategyEngine};
+use monte_core::{BookEvent, InstrumentId};
+use monte_engine::{FeedIndex, Feeds};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+/// Whether the feed at `index` in `feeds` lets the strategy's Actors run: a
+/// valid book when the strategy needs it, otherwise a feed neither stale nor
+/// gapped. A feed the engine lacks never does.
+fn lets_actors_run(requires_book: bool, feeds: &Feeds, index: Option<FeedIndex>) -> bool {
+    index.is_some_and(|index| {
+        if requires_book {
+            feeds.is_valid_at(index)
+        } else {
+            !feeds.is_stale_at(index) && !feeds.is_gapped_at(index)
+        }
+    })
+}
 
 /// This strategy's feeds, in its own engine's index order, as indices into
 /// its own engine and into the shared engine of a batch run. A feed the
@@ -10,16 +27,130 @@ use monte_engine::FeedIndex;
 pub(crate) struct FeedIndices {
     own_engine: u64,
     own: Box<[Option<FeedIndex>]>,
+    /// Whether the strategy needs each feed's book, in `own` order: its
+    /// `requires_book` setting.
+    requires_book: Box<[bool]>,
+    /// Whether each feed whose book the strategy does not need has shown
+    /// book data in an engine a cycle ran against, in `own` order. A feed
+    /// never stops having shown it, so a noted feed stays noted.
+    shown_book_data: Box<[bool]>,
+    /// Optional books still waiting for their first frame.
+    waiting: Vec<usize>,
+    /// First frames since the last strategy cycle, including those seen
+    /// while handling an order event.
+    first_books: Vec<InstrumentId>,
     shared: Option<(u64, Box<[Option<FeedIndex>]>)>,
+    /// All strategy feeds exist in the most recently indexed shared engine.
+    pub(crate) shared_complete: bool,
+}
+
+/// The indices into `market_data`: `own` for the strategy's own engine, or
+/// the shared engine's when `shared` maps that one.
+fn indices_in<'a>(
+    own_engine: u64,
+    own: &'a [Option<FeedIndex>],
+    shared: &'a Option<(u64, Box<[Option<FeedIndex>]>)>,
+    market_data: &MarketDataEngine,
+) -> &'a [Option<FeedIndex>] {
+    if market_data.id() == own_engine {
+        return own;
+    }
+    match shared {
+        Some((id, indices)) if *id == market_data.id() => indices,
+        _ => panic!("a strategy's feeds are indexed in a shared engine before a cycle uses it"),
+    }
 }
 
 impl FeedIndices {
-    pub(crate) fn new(own: &MarketDataEngine) -> Self {
+    /// `own`'s feeds, each needing its book when `requires_book` says so of
+    /// its instrument.
+    pub(crate) fn new(own: &MarketDataEngine, requires_book: impl Fn(&InstrumentId) -> bool) -> Self {
+        let requires_book: Box<[bool]> = own
+            .feeds
+            .indices()
+            .map(|index| requires_book(own.feeds.at(index).instrument()))
+            .collect();
         Self {
             own_engine: own.id(),
             own: own.feeds.indices().map(Some).collect(),
+            waiting: (0..requires_book.len()).filter(|&i| !requires_book[i]).collect(),
+            first_books: Vec::new(),
+            requires_book,
+            shown_book_data: own.feeds.indices().map(|_| false).collect(),
             shared: None,
+            shared_complete: false,
         }
+    }
+
+    /// Whether the strategy needs `instrument`'s book; a feed outside `own`,
+    /// the strategy's own engine, counts as needed.
+    fn requires_book_of(&self, own: &MarketDataEngine, instrument: &InstrumentId) -> bool {
+        (own.feeds.index_of(instrument)).is_none_or(|index| self.requires_book[index.get()])
+    }
+
+    /// Whether each feed, in index order, is crossed in `market_data` and the
+    /// strategy needs its book. A book it does not need cancels nothing by
+    /// crossing.
+    pub(crate) fn needed_books_crossed<'a>(
+        &'a self,
+        market_data: &'a MarketDataEngine,
+    ) -> impl Iterator<Item = bool> + 'a {
+        (self.in_engine(market_data).iter())
+            .zip(&self.requires_book)
+            .map(|(index, &requires_book)| {
+                requires_book
+                    && index.is_some_and(|index| market_data.feeds.at(index).is_crossed())
+            })
+    }
+
+    /// Whether every feed lets the Actors run in `market_data`, the
+    /// strategy's own engine or the shared engine `index_in` last mapped.
+    pub(crate) fn needs_met(&self, market_data: &MarketDataEngine) -> bool {
+        (self.in_engine(market_data).iter())
+            .zip(&self.requires_book)
+            .all(|(&index, &requires_book)| lets_actors_run(requires_book, &market_data.feeds, index))
+    }
+
+    /// The instruments of `own`'s feeds that hold the Actors in
+    /// `market_data`, in instrument order. `market_data` need not be mapped.
+    pub(crate) fn needs_unmet<'a>(
+        &self,
+        own: &'a MarketDataEngine,
+        market_data: &MarketDataEngine,
+    ) -> Vec<&'a InstrumentId> {
+        (own.feeds.keys())
+            .filter(|instrument| {
+                let index = market_data.feeds.index_of(instrument);
+                !lets_actors_run(self.requires_book_of(own, instrument), &market_data.feeds, index)
+            })
+            .collect()
+    }
+
+    /// Notes the feeds whose book the strategy does not need that have shown
+    /// book data in `market_data`, an engine a cycle runs against, even just
+    /// an empty snapshot.
+    pub(crate) fn note_book_data(&mut self, market_data: &MarketDataEngine) {
+        let indices = indices_in(self.own_engine, &self.own, &self.shared, market_data);
+        self.waiting.retain(|&i| {
+            let Some(index) = indices[i] else {
+                return true;
+            };
+            let feed = market_data.feeds.at(index);
+            if !feed.has_received_book_data() {
+                return true;
+            }
+            self.shown_book_data[i] = true;
+            self.first_books.push(feed.instrument().clone());
+            false
+        });
+    }
+
+    pub(crate) fn books_initialized(&self) -> bool {
+        self.shared_complete && self.waiting.is_empty() && self.first_books.is_empty()
+    }
+
+    pub(crate) fn take_first_books(&mut self) -> Vec<InstrumentId> {
+        std::mem::take(&mut self.first_books)
     }
 
     /// Map this strategy's feeds into `shared`, unless they already are.
@@ -32,23 +163,60 @@ impl FeedIndices {
         {
             return;
         }
-        let indices = own
+        let indices: Box<[_]> = own
             .feeds
             .indices()
             .map(|index| shared.feeds.index_of(own.feeds.at(index).instrument()))
             .collect();
+        self.shared_complete = indices.iter().all(Option::is_some);
         self.shared = Some((shared.id(), indices));
     }
 
     /// The indices into `market_data`: the strategy's own engine, or the
     /// shared engine `index_in` last mapped.
     pub(crate) fn in_engine(&self, market_data: &MarketDataEngine) -> &[Option<FeedIndex>] {
-        if market_data.id() == self.own_engine {
-            return &self.own;
+        indices_in(self.own_engine, &self.own, &self.shared, market_data)
+    }
+}
+
+impl StrategyEngine {
+    /// Whether an unseeded or crossed book holds this strategy.
+    pub fn feed_requires_book(&self, instrument: &InstrumentId) -> bool {
+        self.feed_indices.requires_book_of(&self.market_data, instrument)
+    }
+
+    /// An empty book for each instrument an Actor quotes that has none in
+    /// `books`, because its book has no levels, when the strategy does not
+    /// need that book and its feed has shown book data. Its Actors then run
+    /// against the empty book. One whose feed has shown nothing yet stays
+    /// out, so its Actors wait for the first frame.
+    pub(crate) fn empty_books<'a>(
+        &'a self,
+        books: &'a BTreeMap<InstrumentId, BookEvent>,
+    ) -> impl Iterator<Item = (InstrumentId, BookEvent)> + 'a {
+        (self.actor_instruments())
+            .filter(move |instrument| !books.contains_key(*instrument))
+            .filter(|instrument| {
+                (self.market_data.feeds.index_of(instrument))
+                    .is_some_and(|index| self.feed_indices.shown_book_data[index.get()])
+            })
+            .map(|instrument| {
+                let empty = BookEvent::new(instrument.clone(), Vec::new(), Vec::new());
+                (instrument.clone(), empty)
+            })
+    }
+
+    /// `books` with the [`Self::empty_books`] it lacks.
+    pub(crate) fn with_empty_books<'b>(
+        &self,
+        books: &'b BTreeMap<InstrumentId, BookEvent>,
+    ) -> Cow<'b, BTreeMap<InstrumentId, BookEvent>> {
+        let mut empty = self.empty_books(books).peekable();
+        if empty.peek().is_none() {
+            return Cow::Borrowed(books);
         }
-        match &self.shared {
-            Some((id, indices)) if *id == market_data.id() => indices,
-            _ => panic!("a strategy's feeds are indexed in a shared engine before a cycle uses it"),
-        }
+        let mut with_empty = books.clone();
+        with_empty.extend(empty);
+        Cow::Owned(with_empty)
     }
 }

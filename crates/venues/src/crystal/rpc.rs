@@ -3,7 +3,7 @@
 use super::abi::{address, call, read_uint, signature, uint};
 use super::definition::get_market;
 use super::events::{FILL, ORDERS, TRADE};
-use super::{CrystalCall, CrystalMarketParams, MONAD_CHAIN_ID, Result, error};
+use super::{CrystalCall, CrystalMarketParams, Result, error};
 use crate::evm::fees::FeeCaps;
 use crate::evm::transport::{
     JsonRpc, LogTopics, RPC_TIMEOUT, RpcTransport, RpcTransportConfig, address_topic,
@@ -20,6 +20,9 @@ pub struct CrystalRpcConfig {
     pub rpc_url: String,
     pub private_key_hex: String,
     pub router_address: String,
+    /// The chain the router is deployed on; startup refuses an RPC serving
+    /// another.
+    pub chain_id: u64,
     pub fees: FeeCaps,
     pub pending_timeout: Duration,
 }
@@ -74,15 +77,19 @@ impl ChainMarket {
 
 impl CrystalMarketParams {
     /// Read a market's parameters from the router, so configuration cannot
-    /// disagree with the chain. Read-only; needs no signing key.
+    /// disagree with the chain. Read-only; needs no signing key. Checks
+    /// `eth_chainId` against `chain_id` first so a mismatched RPC fails cleanly
+    /// before any contract call.
     pub fn fetch(
         rpc_url: &str,
+        chain_id: u64,
         router_address: &str,
         market_address: &str,
         instrument: InstrumentId,
     ) -> Result<Self> {
         address(router_address)?;
         let rpc = JsonRpc::new(rpc_url, Some(RPC_TIMEOUT))?;
+        rpc.ensure_chain_id("Crystal", chain_id)?;
         let market = ChainMarket::read(&rpc, router_address, market_address)?;
         let params = Self {
             instrument,
@@ -114,13 +121,14 @@ pub(super) fn connect(
         rpc_url,
         private_key_hex,
         router_address,
+        chain_id,
         fees,
         pending_timeout,
     } = config;
     let market = params.market_address.clone();
     let transport = RpcTransport::connect(
         "Crystal",
-        MONAD_CHAIN_ID,
+        chain_id,
         RpcTransportConfig {
             rpc_url,
             private_key_hex,
@@ -329,6 +337,7 @@ mod tests {
         ];
         words.resize(14, word(0));
         let (url, server) = mock_rpc(vec![
+            ("eth_chainId", json!({"result": "0x8f"})),
             (
                 "eth_call",
                 json!({"result": format!("0x{}", words.concat())}),
@@ -339,6 +348,7 @@ mod tests {
 
         let params = CrystalMarketParams::fetch(
             &url,
+            crate::evm::chains::MONAD_CHAIN_ID,
             super::super::DEFAULT_ROUTER,
             super::super::MON_USDC_MARKET,
             InstrumentId::from("CRYSTAL.MONUSDC"),
@@ -354,8 +364,26 @@ mod tests {
         assert_eq!(params.min_size, 5_000_000);
         let calls = server.join().unwrap();
         // The decimals reads go to the token contracts the market names.
-        assert_eq!(calls[1][0]["to"], quote);
-        assert_eq!(calls[2][0]["to"], base);
+        assert_eq!(calls[2][0]["to"], quote);
+        assert_eq!(calls[3][0]["to"], base);
+    }
+
+    #[test]
+    fn fetch_refuses_wrong_chain_id_before_contract_calls() {
+        let (url, server) = mock_rpc(vec![("eth_chainId", json!({"result": "0x8f"}))]);
+        let error = CrystalMarketParams::fetch(
+            &url,
+            crate::evm::chains::MONAD_TESTNET_CHAIN_ID,
+            super::super::DEFAULT_ROUTER,
+            super::super::MON_USDC_MARKET,
+            InstrumentId::from("CRYSTAL.MONUSDC"),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("not chain 10143 (got 143)"),
+            "{error}"
+        );
+        server.join().unwrap();
     }
 
     /// `getAllOrdersByCloid`'s return: the cloid list, then the orders, each

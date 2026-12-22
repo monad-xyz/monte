@@ -49,6 +49,9 @@ supporting arithmetic, comparisons, standard math functions, and lazy
     values, and `NaN` for `NaN`.
   - `if(condition, true_value, false_value)`: emits `true_value` when
     `condition != 0.0`, otherwise emits `false_value`.
+  - `floor(x)`: largest integer less than or equal to `x`.
+  - `mod(x, y)`: Euclidean remainder of `x / y` in `[0, |y|)` (`rem_euclid`).
+    Invalidates when `y == 0.0`.
 
 ## Python Usage
 

@@ -20,9 +20,9 @@ const DELIVERY_NS: u64 = 20_000_000;
 /// about a second later.
 const ONCHAIN_SNAPSHOT_DELAY_NS: u64 = SECOND;
 
-/// 2026-06-29 01:00:00 to 01:14:57 UTC, which every feed below covers.
-const MON_START_NS: u64 = 1_782_694_800_000_000_000;
-const MON_END_NS: u64 = 1_782_695_697_000_000_000;
+/// 2026-12-04 15:00:00 to 15:14:59 UTC, which every feed below covers.
+const MON_START_NS: u64 = 1_796_396_400_000_000_000;
+const MON_END_NS: u64 = 1_796_397_299_000_000_000;
 
 /// The live venue here is the shadow one: it accepts every order at once.
 impl LiveVenue for ShadowExecutionVenue {
@@ -89,6 +89,7 @@ fn arrival(at_ns: u64, packet: MarketDataPacket) -> Arrival {
                 exchange: exchange.to_owned(),
                 instrument,
                 channel: "default".to_owned(),
+                market_type: None,
                 publisher_sequence: None,
                 publisher_session_id: None,
                 event_ts_ns: None,
@@ -171,8 +172,8 @@ fn live_runtime(config: &RuntimeConfig) -> LiveRuntime<ShadowExecutionVenue> {
     runtime
 }
 
-/// A Quoter on Perpl's MON perpetual priced from Coinbase's MON book, which
-/// also reads Kuru's MON market: one off-chain venue feed and two on-chain ones.
+/// A Quoter on KURU2's MON market priced from Coinbase's MON book: one
+/// off-chain venue feed and one on-chain one.
 /// `overrides` is added to the runtime JSON.
 fn mon_runtime(overrides: &str) -> LiveRuntime<ShadowExecutionVenue> {
     live_runtime(&mon_config(overrides))
@@ -180,17 +181,18 @@ fn mon_runtime(overrides: &str) -> LiveRuntime<ShadowExecutionVenue> {
 
 fn mon_config(overrides: &str) -> RuntimeConfig {
     config(
-        r#"{"type": "Perpl", "instrument": "PERPL.MONAUSDP", "tick_size": 0.000001,
-            "leverage": 5, "max_order_quantity": 100000, "max_order_quote_notional": 100000}"#,
+        r#"{"type": "Kuru2", "instrument": "KURU2.MONUSDC", "tick_size": 0.000001,
+            "market_address": "0xc9de998e272d59a19cea3783c8dd44f87a86405d",
+            "order_entry": "direct",
+            "max_order_quantity": 100000, "max_order_quote_notional": 100000}"#,
         r#"{
           "actors": [{"id": "Quoter:q", "type": "Quoter", "valuation": "Midpoint:fair",
-                      "instrument": "PERPL.MONAUSDP", "quantity": 1000, "post_only": true,
+                      "instrument": "KURU2.MONUSDC", "quantity": 1000, "post_only": true,
                       "iterations_widen": 100, "iterations_max": 100, "baseline_edge_bps": 5,
                       "prop_skew_entry": 0.1, "prop_skew_exit": 0, "prop_maintain": 0.1,
                       "price_change_mode": "cancel_and_submit"}],
           "signals": [{"id": "Midpoint:fair", "type": "Midpoint", "instrument": "COINBASE.MONUSD"}],
-          "feeds": [{"instrument": "COINBASE.MONUSD"}, {"instrument": "KURU1.MONUSDC"},
-                    {"instrument": "PERPL.MONAUSDP"}],
+          "feeds": [{"instrument": "COINBASE.MONUSD"}, {"instrument": "KURU2.MONUSDC"}],
           "pnl_mark_signal": "Midpoint:fair",
           "pnl_monitor_params": {"drawdown_reduce": 1000000, "drawdown_shutdown": 2000000,
                                  "pnl_mark_resume_delay_seconds": 0}
@@ -204,7 +206,7 @@ fn mon_stream() -> Vec<Arrival> {
     STREAM
         .get_or_init(|| {
             live_stream(
-                &["COINBASE.MONUSD", "KURU1.MONUSDC", "PERPL.MONAUSDP"],
+                &["COINBASE.MONUSD", "KURU2.MONUSDC"],
                 MON_START_NS,
                 MON_END_NS,
             )
@@ -400,14 +402,9 @@ fn healthy_recorded_feeds_are_never_held_for_silence() {
         quiet_s("COINBASE.MONUSD")
     );
     assert!(
-        quiet_s("KURU1.MONUSDC") < 15,
+        quiet_s("KURU2.MONUSDC") < 15,
         "{}",
-        quiet_s("KURU1.MONUSDC")
-    );
-    assert!(
-        quiet_s("PERPL.MONAUSDP") < 15,
-        "{}",
-        quiet_s("PERPL.MONAUSDP")
+        quiet_s("KURU2.MONUSDC")
     );
 
     let mut runtime = mon_runtime("");
@@ -486,12 +483,12 @@ fn assert_coinbase_outage_pulls_and_restores_quotes(runtime: &mut impl LiveLoop)
 /// since the runtime does not apply a seeded feed's recorder snapshots.
 #[test]
 fn a_silent_onchain_feed_is_held_after_90s_and_released_by_its_minute_snapshot() {
-    let kuru = InstrumentId::from("KURU1.MONUSDC");
+    let kuru = InstrumentId::from("KURU2.MONUSDC");
     let down_ns = MON_START_NS + 3 * 60 * SECOND + 30 * SECOND;
-    // Back just as the recorder publishes the 01:09 snapshot.
+    // Back just as the recorder publishes the 15:09 snapshot.
     let up_ns = MON_START_NS + 9 * 60 * SECOND + ONCHAIN_SNAPSHOT_DELAY_NS;
-    let (arrivals, last_heard_ns) = cut(mon_stream(), "KURU1.MONUSDC", down_ns, up_ns);
-    let first_back = first_after(&arrivals, "KURU1.MONUSDC", up_ns);
+    let (arrivals, last_heard_ns) = cut(mon_stream(), "KURU2.MONUSDC", down_ns, up_ns);
+    let first_back = first_after(&arrivals, "KURU2.MONUSDC", up_ns);
     assert!(first_back.is_recorder_snapshot());
     let first_back_ns = first_back.at_ns;
 
@@ -872,6 +869,82 @@ fn recorder_session_change_resets_packet_timestamp_watermark() {
         "session s2 packet must reset watermark and still trigger silence 30s later"
     );
     assert!(coinbase_changes[1].0 >= up_ns && !coinbase_changes[1].1);
+}
+
+/// Both `LiveRuntime` and `ShadowRuntime` share `live_feed_health`'s
+/// strictly-older off-chain packet guard with `monte_signal_runner`, dropping
+/// delayed BBO snapshots before and after a publisher restart so they cannot
+/// overwrite a fresher book.
+#[test]
+fn bot_drops_strictly_older_offchain_bbo_before_and_after_publisher_restart() {
+    let config = mon_config("");
+    let mut live = live_runtime(&config);
+    assert_bot_drops_older_bbo_across_restart(&mut live);
+
+    let sink = open_post_trade_sink(&config, &crate::bot::tests::test_output()).unwrap();
+    let mut shadow = ShadowRuntime::from_config(&config, sink, 0).unwrap();
+    shadow.apply_initial_mode(Some(StrategyMode::Normal));
+    assert_bot_drops_older_bbo_across_restart(&mut shadow);
+}
+
+fn assert_bot_drops_older_bbo_across_restart(runtime: &mut impl LiveLoop) {
+    let coinbase = InstrumentId::from("COINBASE.MONUSD");
+    let make_bbo = |ts_ns: u64, seq: u64, session: &str, bid: f64, ask: f64| {
+        let packet = MarketDataPacket::new(vec![monte_engine::MarketDataUpdate::book_snapshot(
+            monte_engine::BookSnapshot::new(
+                ts_ns,
+                coinbase.clone(),
+                vec![monte_feed::FeedBookLevel::aggregate(bid, 100.0)],
+                vec![monte_feed::FeedBookLevel::aggregate(ask, 100.0)],
+            ),
+        )]);
+        let mut env = arrival(ts_ns, packet).envelope;
+        env.meta.publisher_sequence = Some(seq);
+        env.meta.publisher_session_id = Some(session.to_owned());
+        env
+    };
+
+    let base = MON_START_NS;
+    // Session s1, seq 0: 1.00 / 1.02.
+    runtime.on_envelope(make_bbo(base, 0, "s1", 1.00, 1.02), base);
+    assert_eq!(
+        runtime.market_data().feeds[&coinbase]
+            .best_bid()
+            .map(|l| l.price),
+        Some(1.00)
+    );
+
+    // Session s1, seq 1: delayed 60s-old BBO 0.10 / 0.12 is dropped before book mutation.
+    let t1 = base + 10_000_000;
+    runtime.on_envelope(make_bbo(base - 60 * SECOND, 1, "s1", 0.10, 0.12), t1);
+    assert_eq!(
+        runtime.market_data().feeds[&coinbase]
+            .best_bid()
+            .map(|l| l.price),
+        Some(1.00)
+    );
+    assert!(!runtime.market_data().feed_is_stale(&coinbase));
+
+    // Session s2 restart, seq 0: 1.05 / 1.07 resets baseline and clears reseeding.
+    let t2 = base + 20_000_000;
+    runtime.on_envelope(make_bbo(t2, 0, "s2", 1.05, 1.07), t2);
+    assert_eq!(
+        runtime.market_data().feeds[&coinbase]
+            .best_bid()
+            .map(|l| l.price),
+        Some(1.05)
+    );
+
+    // Session s2, seq 1: strictly older post-restart BBO 0.20 / 0.22 is also dropped.
+    let t3 = base + 30_000_000;
+    runtime.on_envelope(make_bbo(base - 90 * SECOND, 1, "s2", 0.20, 0.22), t3);
+    assert_eq!(
+        runtime.market_data().feeds[&coinbase]
+            .best_bid()
+            .map(|l| l.price),
+        Some(1.05)
+    );
+    assert!(!runtime.market_data().feed_is_stale(&coinbase));
 }
 
 

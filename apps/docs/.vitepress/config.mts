@@ -131,12 +131,34 @@ const config = withMermaid({
     "(.*)/README.md": "(.*)/index.md",
   },
   transformPageData(pageData, ctx) {
-    if (pageData.frontmatter?.description) {
+    const sourcePath = path.join(ctx.siteConfig.srcDir, pageData.filePath);
+    if (!fs.existsSync(sourcePath)) {
       return;
     }
-    const sourcePath = path.join(ctx.siteConfig.srcDir, pageData.filePath);
-    if (fs.existsSync(sourcePath)) {
-      const markdown = fs.readFileSync(sourcePath, "utf8");
+    const markdown = fs.readFileSync(sourcePath, "utf8");
+
+    if (pageData.frontmatter?.aside == null) {
+      let inFence = false;
+      let hasOutlineHeading = false;
+      for (const line of markdown.split(/\r?\n/)) {
+        if (/^\s*(?:```|~~~)/.test(line)) {
+          inFence = !inFence;
+          continue;
+        }
+        if (!inFence && /^##\s+\S/.test(line)) {
+          hasOutlineHeading = true;
+          break;
+        }
+      }
+      if (!hasOutlineHeading) {
+        pageData.frontmatter = {
+          ...pageData.frontmatter,
+          aside: false,
+        };
+      }
+    }
+
+    if (!pageData.frontmatter?.description) {
       pageData.description = extractPageDescription(
         markdown,
         DEFAULT_SITE_DESCRIPTION
@@ -225,6 +247,7 @@ const config = withMermaid({
       { text: "Quickstart", link: "/quickstart" },
       { text: "Architecture", link: "/architecture/overview" },
       { text: "Venues", link: "/venues/market-data/" },
+      { text: "Changelog", link: "/changelog" },
       {
         text: "Interactive Demos",
         items: [
@@ -238,6 +261,7 @@ const config = withMermaid({
         text: "Start Here",
         items: [
           { text: "Overview", link: "/" },
+          { text: "Changelog", link: "/changelog" },
           { text: "Trading Primer (New to Quant?)", link: "/trading-primer" },
           { text: "Quickstart (5-Min Local)", link: "/quickstart" },
           { text: "First Custom Experiment", link: "/core-workflow/first-experiment" },
@@ -262,6 +286,7 @@ const config = withMermaid({
         text: "Deep Concepts",
         collapsed: true,
         items: [
+          { text: "Why a Signal Graph?", link: "/concepts/why-signal-graph" },
           { text: "Timestamps", link: "/concepts/timestamps" },
           { text: "Signal Callbacks", link: "/concepts/signal-callbacks" },
           { text: "Strategy Config", link: "/concepts/strategies/config" },
@@ -277,77 +302,8 @@ const config = withMermaid({
         text: "Research Workflow",
         collapsed: true,
         items: [
-          {
-            text: "Signal Library",
-            link: "/signals/",
-            collapsed: true,
-            items: [
-              {
-                text: "Price and Depth",
-                collapsed: true,
-                items: [
-                  { text: "Midpoint", link: "/signals/midpoint" },
-                  { text: "Microprice", link: "/signals/microprice" },
-                  { text: "PriceForSize", link: "/signals/price-for-size" },
-                  { text: "PriceForNotional", link: "/signals/price-for-notional" },
-                  {
-                    text: "PriceForRestingQuantity",
-                    link: "/signals/price-for-resting-quantity",
-                  },
-                  { text: "BookField", link: "/signals/book-field" },
-                  { text: "PassiveOFIImpulse", link: "/signals/passive-ofi-impulse" },
-                ],
-              },
-              {
-                text: "Trade and Metadata",
-                collapsed: true,
-                items: [
-                  { text: "TradeAttrImpulse", link: "/signals/trade-attr-impulse" },
-                  {
-                    text: "TradePacketAccumulatorImpulse",
-                    link: "/signals/trade-packet-accumulator-impulse",
-                  },
-                  { text: "BlockchainAttr", link: "/signals/blockchain-attr" },
-                  { text: "MarketDataCounter", link: "/signals/market-data-counter" },
-                ],
-              },
-              {
-                text: "Time and State",
-                collapsed: true,
-                items: [
-                  { text: "TimeClock", link: "/signals/time-clock" },
-                  { text: "Now", link: "/signals/now" },
-                  { text: "Hold", link: "/signals/hold" },
-                  { text: "PreviousPacket", link: "/signals/previous-packet" },
-                  { text: "Accumulator", link: "/signals/accumulator" },
-                  { text: "Aggregate", link: "/signals/aggregate" },
-                ],
-              },
-              {
-                text: "Smoothing and Bands",
-                collapsed: true,
-                items: [
-                  { text: "EMA", link: "/signals/ema" },
-                  { text: "WeightedEMA", link: "/signals/weighted-ema" },
-                  { text: "VolumeClockedEMA", link: "/signals/volume-clocked-ema" },
-                  { text: "BollingerBand", link: "/signals/bollinger-band" },
-                ],
-              },
-              {
-                text: "Math and Control Flow",
-                collapsed: true,
-                items: [
-                  { text: "Expression", link: "/signals/expression" },
-                  { text: "LinearCombination", link: "/signals/linear-combination" },
-                  { text: "TreeEnsemble", link: "/signals/tree-ensemble" },
-                  { text: "Cond", link: "/signals/cond" },
-                  { text: "Constant", link: "/signals/constant" },
-                  { text: "Invalid", link: "/signals/invalid" },
-                ],
-              },
-              { text: "Fit Signals", link: "/signals/fit-signals" },
-            ],
-          },
+          { text: "Historical Candle Replay", link: "/core-workflow/candle-replay" },
+          { text: "Validate Offline Market Data", link: "/market-data-quality" },
           { text: "Sample Signals", link: "/core-workflow/signal-sampling" },
           { text: "Signal Viewer", link: "/core-workflow/signal-viewer" },
           { text: "Fit a Model", link: "/core-workflow/fitting-a-model" },
@@ -364,8 +320,89 @@ const config = withMermaid({
         ],
       },
       {
+        text: "Signals",
+        link: "/signals/",
+        collapsed: true,
+        items: [
+          {
+            text: "Price and Depth",
+            collapsed: true,
+            items: [
+              { text: "Midpoint", link: "/signals/midpoint" },
+              { text: "Microprice", link: "/signals/microprice" },
+              { text: "PriceForSize", link: "/signals/price-for-size" },
+              { text: "PriceForNotional", link: "/signals/price-for-notional" },
+              {
+                text: "PriceForRestingQuantity",
+                link: "/signals/price-for-resting-quantity",
+              },
+              { text: "BookField", link: "/signals/book-field" },
+              { text: "PassiveOFIImpulse", link: "/signals/passive-ofi-impulse" },
+            ],
+          },
+          {
+            text: "Trade and Metadata",
+            collapsed: true,
+            items: [
+              { text: "TradeAttrImpulse", link: "/signals/trade-attr-impulse" },
+              {
+                text: "TradePacketAccumulatorImpulse",
+                link: "/signals/trade-packet-accumulator-impulse",
+              },
+              {
+                text: "AggressorTradeImpulse",
+                link: "/signals/aggressor-trade-impulse",
+              },
+              { text: "TradeImpactImpulse", link: "/signals/trade-impact-impulse" },
+              { text: "CandleField", link: "/signals/candle-field" },
+              { text: "BlockchainAttr", link: "/signals/blockchain-attr" },
+              { text: "ExternalScalar", link: "/signals/external-scalar" },
+              { text: "MarketDataCounter", link: "/signals/market-data-counter" },
+            ],
+          },
+          {
+            text: "Time and State",
+            collapsed: true,
+            items: [
+              { text: "TimeClock", link: "/signals/time-clock" },
+              { text: "Now", link: "/signals/now" },
+              { text: "TimeToExpiry", link: "/signals/time-to-expiry" },
+              { text: "Hold", link: "/signals/hold" },
+              { text: "PreviousPacket", link: "/signals/previous-packet" },
+              { text: "TimeLag", link: "/signals/time-lag" },
+              { text: "Accumulator", link: "/signals/accumulator" },
+              { text: "Aggregate", link: "/signals/aggregate" },
+            ],
+          },
+          {
+            text: "Smoothing and Bands",
+            collapsed: true,
+            items: [
+              { text: "EMA", link: "/signals/ema" },
+              { text: "WeightedEMA", link: "/signals/weighted-ema" },
+              { text: "VolumeClockedEMA", link: "/signals/volume-clocked-ema" },
+              { text: "BollingerBand", link: "/signals/bollinger-band" },
+            ],
+          },
+          {
+            text: "Math and Control Flow",
+            collapsed: true,
+            items: [
+              { text: "Expression", link: "/signals/expression" },
+              { text: "ImpliedApy", link: "/signals/implied-apy" },
+              { text: "LinearCombination", link: "/signals/linear-combination" },
+              { text: "TreeEnsemble", link: "/signals/tree-ensemble" },
+              { text: "Cond", link: "/signals/cond" },
+              { text: "Constant", link: "/signals/constant" },
+              { text: "Invalid", link: "/signals/invalid" },
+            ],
+          },
+          { text: "Fit Signals", link: "/signals/fit-signals" },
+        ],
+      },
+      {
         text: "Recipes",
-        collapsed: false,
+        collapsed: true,
         items: [
           { text: "All Recipes", link: "/recipes/" },
           {
@@ -386,23 +423,33 @@ const config = withMermaid({
               { text: "Kuru (KURU2)", link: "/venues/market-data/kuru2" },
               { text: "HelloTrade", link: "/venues/market-data/hellotrade" },
               { text: "Crystal", link: "/venues/market-data/crystal" },
-              { text: "Travix", link: "/venues/market-data/travix" },
-              { text: "Uniswap v3 (UNIV3)", link: "/venues/market-data/univ3" },
-              { text: "Uniswap v4 (UNIV4)", link: "/venues/market-data/univ4" },
+              { text: "Aero Slipstream (SLIPSTREAM)", link: "/venues/market-data/slipstream" },
               { text: "Aftermath Perps (AFPERPS)", link: "/venues/market-data/aftermath-perps" },
-              { text: "Extended", link: "/venues/market-data/extended" },
-              { text: "Hyperliquid", link: "/venues/market-data/hyperliquid" },
-              { text: "Lighter", link: "/venues/market-data/lighter" },
+              { text: "ATLAS", link: "/venues/market-data/atlas" },
+              { text: "Based (Atlas)", link: "/venues/market-data/based" },
               { text: "Binance", link: "/venues/market-data/binance" },
               { text: "Bitget", link: "/venues/market-data/bitget" },
               { text: "Bybit", link: "/venues/market-data/bybit" },
-              { text: "Crypto.com (CDC)", link: "/venues/market-data/cdc" },
               { text: "Coinbase", link: "/venues/market-data/coinbase" },
+              { text: "Crypto.com (CDC)", link: "/venues/market-data/cdc" },
+              { text: "EdgeX", link: "/venues/market-data/edgex" },
+              { text: "Extended", link: "/venues/market-data/extended" },
               { text: "Gate", link: "/venues/market-data/gate" },
+              { text: "Hyperliquid", link: "/venues/market-data/hyperliquid" },
+              { text: "Kalshi", link: "/venues/market-data/kalshi" },
               { text: "Kraken", link: "/venues/market-data/kraken" },
+              { text: "Kraken Futures", link: "/venues/market-data/kraken-futures" },
               { text: "KuCoin", link: "/venues/market-data/kucoin" },
+              { text: "Lighter", link: "/venues/market-data/lighter" },
               { text: "OKX", link: "/venues/market-data/okx" },
+              { text: "Pendle V2 AMM (PENDLE)", link: "/venues/market-data/pendle" },
+              { text: "Pendle LOB", link: "/venues/market-data/pendle-lob" },
               { text: "Polymarket", link: "/venues/market-data/polymarket" },
+              { text: "Ondo Perps", link: "/venues/market-data/ondo" },
+              { text: "QFEX", link: "/venues/market-data/qfex" },
+              { text: "Travix", link: "/venues/market-data/travix" },
+              { text: "Uniswap v3 (UNIV3)", link: "/venues/market-data/univ3" },
+              { text: "Uniswap v4 (UNIV4)", link: "/venues/market-data/univ4" },
               { text: "Upbit", link: "/venues/market-data/upbit" },
               { text: "NASDAQ", link: "/venues/market-data/nasdaq" },
               { text: "NYSE", link: "/venues/market-data/nyse" },
@@ -414,6 +461,7 @@ const config = withMermaid({
               { text: "Pyth Pro", link: "/venues/market-data/pyth" },
             ],
           },
+          { text: "Tardis.dev Replay Fallback", link: "/venues/market-data/tardis" },
           {
             text: "Order Entry by Venue",
             link: "/venues/order-entry/",
@@ -422,18 +470,27 @@ const config = withMermaid({
               { text: "Kuru (KURU2)", link: "/venues/order-entry/kuru2" },
               { text: "HelloTrade", link: "/venues/order-entry/hellotrade" },
               { text: "Crystal", link: "/venues/order-entry/crystal" },
+              { text: "Aftermath Perps (AFPERPS)", link: "/venues/order-entry/aftermath-perps" },
+              { text: "ATLAS", link: "/venues/order-entry/atlas" },
+              { text: "Based (Atlas)", link: "/venues/order-entry/based" },
+              { text: "Binance", link: "/venues/order-entry/binance" },
+              { text: "Bitget", link: "/venues/order-entry/bitget" },
+              { text: "Bybit", link: "/venues/order-entry/bybit" },
+              { text: "Coinbase", link: "/venues/order-entry/coinbase" },
+              { text: "EdgeX", link: "/venues/order-entry/edgex" },
+              { text: "Extended", link: "/venues/order-entry/extended" },
+              { text: "Hyperliquid", link: "/venues/order-entry/hyperliquid" },
+              { text: "Kalshi", link: "/venues/order-entry/kalshi" },
+              { text: "Kraken", link: "/venues/order-entry/kraken" },
+              { text: "Kraken Futures", link: "/venues/order-entry/kraken-futures" },
+              { text: "Lighter", link: "/venues/order-entry/lighter" },
+              { text: "OKX", link: "/venues/order-entry/okx" },
+              { text: "Polymarket", link: "/venues/order-entry/polymarket" },
+              { text: "Ondo Perps", link: "/venues/order-entry/ondo" },
+              { text: "QFEX", link: "/venues/order-entry/qfex" },
               { text: "Travix", link: "/venues/order-entry/travix" },
               { text: "Uniswap v3 (UNIV3)", link: "/venues/order-entry/univ3" },
               { text: "Uniswap v4 (UNIV4)", link: "/venues/order-entry/univ4" },
-              { text: "Aftermath Perps (AFPERPS)", link: "/venues/order-entry/aftermath-perps" },
-              { text: "Extended", link: "/venues/order-entry/extended" },
-              { text: "Hyperliquid", link: "/venues/order-entry/hyperliquid" },
-              { text: "Lighter", link: "/venues/order-entry/lighter" },
-              { text: "Binance", link: "/venues/order-entry/binance" },
-              { text: "Bybit", link: "/venues/order-entry/bybit" },
-              { text: "Coinbase", link: "/venues/order-entry/coinbase" },
-              { text: "Kraken", link: "/venues/order-entry/kraken" },
-              { text: "OKX", link: "/venues/order-entry/okx" },
             ],
           },
         ],
@@ -450,10 +507,13 @@ const config = withMermaid({
           { text: "NATS Server", link: "/operations/nats-server" },
           { text: "Users & Permissions", link: "/operations/users-and-permissions" },
           { text: "Live Recording Setup", link: "/operations/recorder-setup/" },
+          { text: "External Feeds & Archiving", link: "/operations/external-feeds" },
           { text: "Data Backfill", link: "/operations/data-backfill/" },
           { text: "Data Dashboard", link: "/operations/dashboard" },
           { text: "Market Stats", link: "/operations/market-stats" },
           { text: "Running Live Strategies", link: "/operations/live-strategies" },
+          { text: "Headless Signal Runner", link: "/operations/signal-runner" },
+          { text: "Using Testnets", link: "/operations/testnets" },
           { text: "Strategy Repo", link: "/operations/strategy-repo" },
           { text: "LiveViewer", link: "/core-workflow/live-viewer/" },
         ],
@@ -469,6 +529,7 @@ const config = withMermaid({
           { text: "Feed Validity", link: "/architecture/feed-validity" },
           { text: "Packet Lifecycle", link: "/architecture/packet-lifecycle" },
           { text: "Prod Strategy Architecture", link: "/architecture/prod-strategy-architecture" },
+          { text: "Deterministic Simulation Testing", link: "/architecture/deterministic-simulation-testing" },
           { text: "Config Schema", link: "/reference/config-schema" },
           { text: "CLI Commands", link: "/reference/cli-commands" },
           { text: "Instruments", link: "/reference/instruments" },

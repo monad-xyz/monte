@@ -10,8 +10,9 @@
 //! A venue with no fee confirmed has no default, so a simulation must give one.
 
 use crate::{
-    binance, bitget, bybit, cdc, coinbase, crystal, extended, gate, hellotrade, hyperliquid,
-    kraken, kucoin, kuru, kuru2, lighter, okx, perpl, polymarket, travix, univ3, univ4,
+    atlas, based, binance, bitget, bybit, cdc, coinbase, crystal, extended, gate, hellotrade,
+    hyperliquid, kraken, kucoin, kuru, kuru2, lighter, okx, polymarket, qfex, travix, univ3,
+    univ4,
 };
 use monte_execution::FeeBps;
 
@@ -36,6 +37,10 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
     let (venue, symbol) = instrument.split_once('.')?;
     let perp = monte_core::is_perp_symbol(symbol);
     match venue {
+        // docs.based.trade/concepts/fees (U0 base tier, 2026-12): 1.5 bps maker / 4.5 bps taker
+        // on perpetuals (matches GET /fapi/v1/commissionRate). Spot is not yet live on Based API.
+        based::VENUE if perp => bps(1.5, 4.5),
+        based::VENUE => None,
         // binance.com/en/fee/schedule (VIP 0) and the USDⓈ-M FAQ, 2026-11.
         binance::VENUE if perp => bps(2.0, 5.0),
         binance::VENUE => bps(10.0, 10.0),
@@ -55,9 +60,13 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // (RWA perps are 1.5 bps, specify in simulation spec); spot taker is 5.5 bps.
         extended::VENUE if perp => bps(0.0, 3.5),
         extended::VENUE => bps(0.0, 5.5),
+        // EdgeX V2 getMetaData defaultMakerFeeRate/defaultTakerFeeRate, 2026-12-21.
+        crate::edgex::VENUE => bps(4.0, 4.5),
         // Gate's VIP 0 spot and USDT perpetual rates (gate.com/fee), 2026-12.
         gate::VENUE if perp => bps(2.0, 5.0),
         gate::VENUE => bps(10.0, 10.0),
+        // Ondo /v1/markets makerFee and takerFee, 2026-12-21.
+        crate::ondo::VENUE => bps(2.0, 5.0),
         // KuCoin's VIP 0 Class A spot and futures rates (kucoin.com/vip/privilege), 2026-12.
         kucoin::VENUE if perp => bps(2.0, 6.0),
         kucoin::VENUE => bps(10.0, 10.0),
@@ -67,9 +76,16 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // Coinbase Advanced's US entry tier from 2026-09-16, as reported;
         // Coinbase's own page could not be read.
         coinbase::VENUE => bps(50.0, 90.0),
+        // Kraken Futures base tier, support.kraken.com/articles/360048917612-fee-schedule, 2026-12-20.
+        kraken::VENUE if perp => bps(2.0, 5.0),
         // Kraken Pro tier 1, from 2026-07-09
         // (blog.kraken.com/product/pro/new-kraken-pro-fee-tiers).
         kraken::VENUE => bps(40.0, 80.0),
+        // Perp tier 0 (under 2.5M USD over 14 days) and spot tier 0, before
+        // any ZRO staking discount or market discount
+        // (docs.atlas.layerzero.network, Fees: Trading fees), 2026-12.
+        atlas::VENUE if perp => bps(1.5, 4.5),
+        atlas::VENUE => bps(4.0, 7.0),
         hyperliquid::VENUE => hyperliquid_fees(symbol, perp),
         // Default to Premium (no LIT staked); Standard and Plus are selected
         // via simulator `account_type` (see LIGHTER_*_FEE_BPS above).
@@ -86,9 +102,6 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // `ClearingHouse.market_params.fees_params` on Sui mainnet, 2026-12-10.
         // Priority taker fee (10 bps) applies only when `gas_price > epoch_RGP`.
         crate::aftermath_perps::definition::VENUE => bps(-0.5, 4.5),
-        // Tier 1, under $5M over 14 days (docs.perpl.xyz/exchange/fees),
-        // 2026-11.
-        perpl::definition::VENUE => bps(0.45, 3.45),
         // Tier 0, charged on every fill at execution; higher tiers are
         // rebated the next day.
         hellotrade::market::VENUE => bps(0.0, 2.0),
@@ -107,6 +120,30 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // maker rebates on fee-enabled markets, docs.polymarket.com, 2026-12),
         // so there is no single flat bps default.
         polymarket::VENUE => None,
+        // Kalshi event fees are nonlinear in price (`ceil(0.07 * C * P * (1 - P))`
+        // taker; series-dependent maker fees `ceil(0.0175 * C * P * (1 - P))` or 0),
+        // and Kalshi perp/margin fees vary by asset class and member tier
+        // (`GET /margin/fees`, docs.kalshi.com, 2026-12), so there is no single
+        // flat bps default. Live fills report exact `fee_cost` per fill.
+        crate::kalshi::VENUE => None,
+        // QFEX Tier 5 (< $2M 30-day effective volume; docs.qfex.com/qfex/fees,
+        // 2026-12): single stocks (the common case across ~340 listed symbols)
+        // pay 5.0 bps maker / 10.0 bps taker; commodities and equity indices
+        // pay 2.0 bps maker / 5.0 bps taker (specify in simulation spec).
+        qfex::VENUE => bps(5.0, 10.0),
+        // Slipstream pools adjust swap fees dynamically via `swapFeeManager`
+        // and suffix their instrument IDs with `tickSpacing` rather than fee,
+        // so there is no static bps default from the symbol alone.
+        crate::slipstream::definition::VENUE => None,
+        // Pendle AMM swap fees depend on time to expiry (`exp(lnFeeRateRoot * T / 365d)`)
+        // and per-market router fee overrides (`factory.getMarketConfig(market, router)`),
+        // and are already baked into the projected PT/YT book prices, so no
+        // additional flat bps fee is charged on top.
+        crate::pendle::definition::VENUE => bps(0.0, 0.0),
+        // Pendle Limit Order Book maker fees are 0, while taker fees scale with
+        // time to expiry and implied rate on `PendleLimitRouter`, so there is
+        // no static flat bps default.
+        crate::pendle_lob::VENUE => None,
         _ => None,
     }
 }
@@ -126,6 +163,10 @@ fn clmm_pool_fees(symbol: &str) -> Option<FeeBps> {
 /// A builder dex's perps (`XYZ.TSLAUSDCP`) pay twice the main dex's at the
 /// standard fee scale; one in growth mode pays a tenth of that, which this
 /// cannot tell, so give its fees in the simulation spec.
+/// HIP-4 outcome markets (`OUTCOME.<ID>_<SIDE>`) follow the spot tier (4/7 bps
+/// at VIP 0) on closing/settling legs (0 bps on opening/minting; deployer
+/// markets with `deployerFeeScale: "1.0"` pay 2x), so give custom fees in the
+/// simulation spec when modeling deployer markets or closing-only asymmetry.
 fn hyperliquid_fees(symbol: &str, perp: bool) -> Option<FeeBps> {
     let builder_dex = symbol.contains('.');
     match (perp, builder_dex) {
@@ -148,6 +189,9 @@ mod tests {
     #[test]
     fn spot_and_perps_pay_their_own_venue_s_fees() {
         for (instrument, expected) in [
+            ("ATLAS.BTCUSDTP", (1.5, 4.5)),
+            ("ATLAS.ZROUSDT", (4.0, 7.0)),
+            ("BASED.BTCUSDTP", (1.5, 4.5)),
             ("BINANCE.BTCUSDT", (10.0, 10.0)),
             ("BINANCE.BTCUSDTP", (2.0, 5.0)),
             ("BINANCE.BTCGBP", (10.0, 10.0)),
@@ -167,18 +211,23 @@ mod tests {
             ("OKX.BTCUSDT", (8.0, 10.0)),
             ("OKX.BTCUSDTP", (2.0, 5.0)),
             ("COINBASE.BTCUSD", (50.0, 90.0)),
+            ("KRAKEN.BTCUSDP", (2.0, 5.0)),
             ("KRAKEN.BTCUSD", (40.0, 80.0)),
             ("HYPERLIQUID.BTCUSDCP", (1.5, 4.5)),
             ("HYPERLIQUID.HYPEUSDC", (4.0, 7.0)),
             ("HYPERLIQUID.XYZ.TSLAUSDCP", (3.0, 9.0)),
+            ("HYPERLIQUID.OUTCOME.53892_YES", (4.0, 7.0)),
+            ("HYPERLIQUID.OUTCOME.70373_NOP", (4.0, 7.0)),
             ("LIGHTER.BTCUSDCP", (0.4, 2.8)),
             ("KURU2.MONUSDC", (1.0, 2.0)),
             ("CRYSTAL.MONUSDC", (-0.5, 3.5)),
             ("AFPERPS.BTCUSDCP", (-0.5, 4.5)),
-            ("PERPL.MONAUSDP", (0.45, 3.45)),
             ("HELLOTRADE.BTCUSDCP", (0.0, 2.0)),
+            ("QFEX.AAPLUSDP", (5.0, 10.0)),
             ("UNIV3.143.MONUSDC_3000", (-30.0, 30.0)),
             ("UNIV4.143.MONUSDC_500", (-5.0, 5.0)),
+            ("PENDLE.143.PT_SUSDE_28JAN2027_9BF15C", (0.0, 0.0)),
+            ("PENDLE.143.YT_SUSDE_28JAN2027_9BF15C", (0.0, 0.0)),
         ] {
             assert_eq!(fees(instrument), Some(expected), "{instrument}");
         }
@@ -194,6 +243,7 @@ mod tests {
     #[test]
     fn non_trading_and_unknown_venues_have_no_default() {
         for instrument in [
+            "BASED.BTCUSDT",
             "DB.EQUSM.AAPL",
             "POLYMARKET.TEST_YES_01234567",
             "PYTH.METAL.XAUUSD",
@@ -201,6 +251,11 @@ mod tests {
             "BTCUSD",
             "TRAVIX.BTCUSDCP",
             "UNIV3.143.MONUSDC_10000",
+            // Slipstream suffixes tick spacing, not fee, and uses dynamic fees.
+            "SLIPSTREAM.99901.KNTQHYPE_200",
+            // Pendle LOB taker fees scale with time-to-expiry and implied rate.
+            "PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C",
+            "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C",
         ] {
             assert_eq!(fees(instrument), None, "{instrument}");
         }

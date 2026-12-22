@@ -15,6 +15,7 @@ from monte.signal_sampling import (
     EOPSignalSampler,
     SignalSampling,
     SignalSamplingSpec,
+    TradeSampler,
 )
 from monte.signals import (
     BookField,
@@ -28,6 +29,7 @@ from tests.signal_sampling_fixture import assert_matches_fixture
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests/fixtures"
 STEM = "binance_perp_monusdt_passive_ofi_2026-10-28_125900_130145"
+TRADES_STEM = "binance_perp_monusdt_passive_ofi_trades_2026-10-28_125900_130000"
 INSTRUMENT = "BINANCE.MONUSDTP"
 
 
@@ -43,6 +45,12 @@ def sampling_spec(output_path: Path) -> SignalSamplingSpec:
     ofi_band_cancel = PassiveOFIImpulse(
         INSTRUMENT, band_bps=15, unit="notional", component="cancel"
     )
+    ofi_band_queue_cancel = PassiveOFIImpulse(
+        INSTRUMENT, band_bps=15, unit="notional", component="queue_cancel"
+    )
+    ofi_band_reprice_cancel = PassiveOFIImpulse(
+        INSTRUMENT, band_bps=15, unit="notional", component="reprice_cancel"
+    )
     significant_ofi = Expression("abs(s0) >= 250", [ofi_band_notional])
 
     fields = [
@@ -57,6 +65,8 @@ def sampling_spec(output_path: Path) -> SignalSamplingSpec:
         ofi_bbo_notional,
         ofi_band_add,
         ofi_band_cancel,
+        ofi_band_queue_cancel,
+        ofi_band_reprice_cancel,
     ]
     return SignalSamplingSpec(
         signals=[*fields, significant_ofi],
@@ -71,7 +81,81 @@ def sampling_spec(output_path: Path) -> SignalSamplingSpec:
     )
 
 
+def trade_cancel_components_spec(output_path: Path) -> SignalSamplingSpec:
+    ofi_cancel = PassiveOFIImpulse(
+        INSTRUMENT, band_bps=15, unit="notional", component="cancel"
+    )
+    ofi_queue_cancel = PassiveOFIImpulse(
+        INSTRUMENT, band_bps=15, unit="notional", component="queue_cancel"
+    )
+    ofi_reprice_cancel = PassiveOFIImpulse(
+        INSTRUMENT, band_bps=15, unit="notional", component="reprice_cancel"
+    )
+    fields = [
+        BookField(INSTRUMENT, "bid", "price", 0),
+        BookField(INSTRUMENT, "ask", "price", 0),
+        TradeAttrImpulse(INSTRUMENT, "signed_quantity"),
+        TradeAttrImpulse(INSTRUMENT, "price"),
+        ofi_cancel,
+        ofi_queue_cancel,
+        ofi_reprice_cancel,
+    ]
+    return SignalSamplingSpec(
+        signals=fields,
+        output_signals=fields,
+        samplers=[TradeSampler(INSTRUMENT)],
+        start_ts="2026-10-28T12:59:00 GMT",
+        end_ts="2026-10-28T13:00:00 GMT",
+        output_path=str(output_path),
+        output_format="csv",
+    )
+
+
 class PassiveOFISignalSamplingTests(unittest.TestCase):
+    def test_kuru2_trade_attribution(self) -> None:
+        instrument = "KURU2.MONUSDC"
+        fields = [
+            TradeAttrImpulse(instrument, "signed_quantity"),
+            TradeAttrImpulse(instrument, "price"),
+            *(
+                PassiveOFIImpulse(instrument, component=component, **params)
+                for params in (
+                    dict(band_bps=50, unit="base"),
+                    dict(levels=3, unit="normalized", power=0.5),
+                )
+                for component in ("cancel", "queue_cancel", "reprice_cancel")
+            ),
+        ]
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "samples.csv"
+            spec = SignalSamplingSpec(
+                signals=fields,
+                output_signals=fields,
+                samplers=[TradeSampler(instrument)],
+                start_ts="2026-10-19T14:47:00 GMT",
+                end_ts="2026-10-19T14:57:00 GMT",
+                output_path=str(output),
+                output_format="csv",
+            )
+            SignalSampling.run(
+                spec,
+                binary_path=os.environ.get("MONTE_SIGNAL_SAMPLING_BINARY"),
+                env={"MARKET_DATA_ROOT": FIXTURES / "market_data"},
+            )
+            expected = FIXTURES / "kuru2_monusdc_passive_ofi_2026-10-19_144700_145700.csv"
+            assert_matches_fixture(self, output.read_text(), expected, min_rows=26)
+            with output.open() as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(len(rows), 26)
+            for row in rows:
+                cancel, queue, reprice = (float(row[field.id]) for field in fields[2:5])
+                self.assertAlmostEqual(cancel, queue + reprice, places=8)
+            # At 14:48:30 the fill accounts for the entire reduction. Using
+            # post-fill depth to subtract it leaves a false normalized impulse.
+            pure_fill = next(row for row in rows if row["timestamp"] == "1792421310000000000")
+            for field in fields[2:]:
+                self.assertEqual(float(pure_fill[field.id]), 0.0)
+
     def test_passive_ofi_sampling(self) -> None:
         with TemporaryDirectory() as tmp:
             output = Path(tmp) / "samples.csv"
@@ -84,6 +168,36 @@ class PassiveOFISignalSamplingTests(unittest.TestCase):
             )
             expected = FIXTURES / f"{STEM}.csv"
             assert_matches_fixture(self, output.read_text(), expected)
+
+    def test_passive_ofi_cancel_components_on_trades(self) -> None:
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "samples.csv"
+            SignalSampling.run(
+                trade_cancel_components_spec(output),
+                binary_path=os.environ.get("MONTE_SIGNAL_SAMPLING_BINARY"),
+                env={
+                    "MARKET_DATA_ROOT": FIXTURES / "market_data",
+                },
+            )
+            expected = FIXTURES / f"{TRADES_STEM}.csv"
+            assert_matches_fixture(self, output.read_text(), expected)
+            with expected.open() as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertGreaterEqual(len(rows), 20)
+            ofi_can = PassiveOFIImpulse(
+                INSTRUMENT, band_bps=15, unit="notional", component="cancel"
+            )
+            ofi_qcan = PassiveOFIImpulse(
+                INSTRUMENT, band_bps=15, unit="notional", component="queue_cancel"
+            )
+            ofi_rcan = PassiveOFIImpulse(
+                INSTRUMENT, band_bps=15, unit="notional", component="reprice_cancel"
+            )
+            for row in rows:
+                can = float(row[ofi_can.id])
+                qcan = float(row[ofi_qcan.id])
+                rcan = float(row[ofi_rcan.id])
+                self.assertAlmostEqual(can, qcan + rcan, places=4)
 
     def test_fixture_invariants(self) -> None:
         with (FIXTURES / f"{STEM}.csv").open() as handle:
@@ -100,6 +214,12 @@ class PassiveOFISignalSamplingTests(unittest.TestCase):
         ofi_band_cancel = PassiveOFIImpulse(
             INSTRUMENT, band_bps=15, unit="notional", component="cancel"
         )
+        ofi_band_queue_cancel = PassiveOFIImpulse(
+            INSTRUMENT, band_bps=15, unit="notional", component="queue_cancel"
+        )
+        ofi_band_reprice_cancel = PassiveOFIImpulse(
+            INSTRUMENT, band_bps=15, unit="notional", component="reprice_cancel"
+        )
 
         def col(sig_id: str) -> str:
             return next(name for name in rows[0] if sig_id in name)
@@ -108,6 +228,8 @@ class PassiveOFISignalSamplingTests(unittest.TestCase):
         c_norm = col(ofi_band_norm.id)
         c_add = col(ofi_band_add.id)
         c_can = col(ofi_band_cancel.id)
+        c_qcan = col(ofi_band_queue_cancel.id)
+        c_rcan = col(ofi_band_reprice_cancel.id)
 
         pos_count = 0
         neg_count = 0
@@ -116,12 +238,15 @@ class PassiveOFISignalSamplingTests(unittest.TestCase):
             norm = float(row[c_norm])
             add = float(row[c_add])
             can = float(row[c_can])
+            qcan = float(row[c_qcan])
+            rcan = float(row[c_rcan])
             self.assertGreaterEqual(abs(net), 250.0)
             self.assertTrue(math.isfinite(norm))
             # Bounded normalized OFI stays well-behaved (at most 1 per update).
             self.assertLessEqual(abs(norm), 2.0)
-            # Net equals add + cancel identically.
+            # Net equals add + cancel, and cancel equals queue_cancel + reprice_cancel.
             self.assertAlmostEqual(net, add + can, places=4)
+            self.assertAlmostEqual(can, qcan + rcan, places=4)
             if net > 0:
                 pos_count += 1
             elif net < 0:

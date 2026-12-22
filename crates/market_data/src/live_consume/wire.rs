@@ -18,6 +18,50 @@ use serde_json::{Map, Value as JsonValue};
 use std::borrow::Cow;
 use std::fmt;
 
+#[derive(Deserialize)]
+pub(super) struct WireSource {
+    #[serde(default, deserialize_with = "opt_non_negative_u64")]
+    pub source_sequence: Option<u64>,
+}
+
+fn opt_non_negative_u64<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    struct OptNonNegU64;
+    impl<'de> Visitor<'de> for OptNonNegU64 {
+        type Value = Option<u64>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a non-negative integer, decimal string, or null")
+        }
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(u64::try_from(v).ok())
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if let Ok(u) = trimmed.parse::<u64>() {
+                return Ok(Some(u));
+            }
+            if let Ok(i) = trimmed.parse::<i64>() {
+                return Ok(u64::try_from(i).ok());
+            }
+            Err(de::Error::custom(format!("invalid source_sequence {v:?}")))
+        }
+    }
+    deserializer.deserialize_any(OptNonNegU64)
+}
+
 /// An envelope's header, with its updates as `U`: `Vec<WireUpdate>` to parse
 /// them, `IgnoredAny` to skip them. Every field is optional so a heartbeat,
 /// which may carry no header, still parses; the caller requires what it needs.
@@ -32,6 +76,8 @@ pub(super) struct WireEnvelope<U> {
     #[serde(default)]
     pub channel: Option<String>,
     #[serde(default)]
+    pub market_type: Option<String>,
+    #[serde(default)]
     pub feed_id: Option<String>,
     #[serde(default, deserialize_with = "loose_u64")]
     pub publisher_sequence: Option<u64>,
@@ -45,6 +91,8 @@ pub(super) struct WireEnvelope<U> {
     pub normalized_ts_ns: Option<u64>,
     #[serde(default, deserialize_with = "loose_u64")]
     pub published_ts_ns: Option<u64>,
+    #[serde(default)]
+    pub source: Option<WireSource>,
     #[serde(default = "Option::default")]
     pub updates: Option<U>,
 }
@@ -57,6 +105,7 @@ impl<U> WireEnvelope<U> {
             exchange: self.exchange,
             instrument: self.instrument,
             channel: self.channel,
+            market_type: self.market_type,
             feed_id: self.feed_id,
             publisher_sequence: self.publisher_sequence,
             publisher_session_id: self.publisher_session_id,
@@ -64,6 +113,7 @@ impl<U> WireEnvelope<U> {
             received_ts_ns: self.received_ts_ns,
             normalized_ts_ns: self.normalized_ts_ns,
             published_ts_ns: self.published_ts_ns,
+            source: self.source,
             updates: self.updates.map(map),
         }
     }
@@ -101,10 +151,11 @@ pub(super) enum WireUpdate {
 /// strings, `null`s, a repeated key) goes to it instead, rebuilt from the same
 /// bytes, so both paths always agree.
 ///
-/// [`FlatUpdate::Status`] is the exception: only the hand-written reader in
-/// `canonical` gives it. Here a status always goes to the field-by-field
-/// parser, which also turns it into no update and ends the run of deltas, so
-/// the two paths still agree.
+/// [`FlatUpdate::Status`] and [`FlatUpdate::Scalar`] are exceptions: only the
+/// hand-written reader in `canonical` produces them. On the serde path they go
+/// to the field-by-field parser, which produces the same normalized updates and
+/// ends any pending run of deltas without flagging non-canonical external
+/// spellings as unexpected fallbacks.
 pub(super) enum FlatUpdate {
     BookDelta {
         side: Side,
@@ -117,10 +168,16 @@ pub(super) enum FlatUpdate {
         side: Side,
         price: f64,
         quantity: f64,
+        trade_id_core_seq: Option<u64>,
     },
     BookSnapshot {
         bids: Vec<FlatLevel>,
         asks: Vec<FlatLevel>,
+    },
+    /// `{"key", "type": "Scalar"}` with optional `"value"` (finite number or `null`).
+    Scalar {
+        key: String,
+        value: Option<f64>,
     },
     /// `{"message", "type": "Status"}`. Gives no `MarketDataUpdate` itself,
     /// but ends any pending run of `BookDelta`s.
@@ -416,6 +473,10 @@ impl<'de> RawFields<'de> {
             quantity: raw_field(self.quantity, raw_f64)?,
             level: raw_field(self.level, raw_u64)?,
             trade_id: self.trade_id.is_some(),
+            trade_id_core_seq: self
+                .trade_id
+                .and_then(raw_str)
+                .and_then(|s| crate::atlas::parse_trade_core_seq(&s)),
             bids: raw_field(self.bids, raw_json)?,
             asks: raw_field(self.asks, raw_json)?,
         })
@@ -437,8 +498,7 @@ impl<'de> RawFields<'de> {
     }
 }
 
-/// An update's known fields, each parsed to the type a flat shape reads it
-/// as. `trade_id` is only ever checked for, never read.
+/// An update's known fields, each parsed to the type a flat shape reads it as.
 #[derive(Default)]
 struct TypedFields<'de> {
     kind: Option<Cow<'de, str>>,
@@ -449,8 +509,50 @@ struct TypedFields<'de> {
     quantity: Option<f64>,
     level: Option<u64>,
     trade_id: bool,
+    trade_id_core_seq: Option<u64>,
     bids: Option<Vec<FlatLevel>>,
     asks: Option<Vec<FlatLevel>>,
+}
+
+struct TradeIdCoreSeq(Option<u64>);
+
+impl<'de> Deserialize<'de> for TradeIdCoreSeq {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TradeIdVisitor;
+        impl<'de> Visitor<'de> for TradeIdVisitor {
+            type Value = TradeIdCoreSeq;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON trade_id value")
+            }
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(TradeIdCoreSeq(crate::atlas::parse_trade_core_seq(value)))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(TradeIdCoreSeq(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(TradeIdCoreSeq(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(TradeIdCoreSeq(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(TradeIdCoreSeq(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(TradeIdCoreSeq(None))
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(TradeIdCoreSeq(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(TradeIdCoreSeq(None))
+            }
+        }
+        deserializer.deserialize_any(TradeIdVisitor)
+    }
 }
 
 impl<'de> TypedFields<'de> {
@@ -466,7 +568,7 @@ impl<'de> TypedFields<'de> {
             "quantity" => self.quantity = Some(map.next_value()?),
             "level" => self.level = Some(map.next_value()?),
             "trade_id" => {
-                map.next_value::<IgnoredAny>()?;
+                self.trade_id_core_seq = map.next_value::<TradeIdCoreSeq>()?.0;
                 self.trade_id = true;
             }
             "bids" => self.bids = Some(map.next_value()?),
@@ -516,6 +618,7 @@ impl<'de> TypedFields<'de> {
                 side: side_token(self.side.as_deref()?)?,
                 price: self.price?,
                 quantity: self.quantity?,
+                trade_id_core_seq: self.trade_id_core_seq,
             })
         } else if kind.eq_ignore_ascii_case("RowBoundary") {
             only(&["type"]).then_some(FlatUpdate::RowBoundary)

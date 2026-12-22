@@ -2,7 +2,8 @@ use monte_config::{ConfigError, KuruVenueConfig, RuntimeConfig, VenueConfig};
 use monte_core::{InstrumentId, InternalOrderId, VenueOrderId};
 use monte_engine::{
     EventLoopConfigError, MarketDataPacket, MarketDataUpdatePayload, SourceExchange,
-    TradeOrderUpdate,
+    TradeOrderUpdate, feed_policy_overrides_from_runtime, feed_policy_overrides_from_settings,
+    merge_feed_policy_overrides,
 };
 use monte_execution::{
     CancelOrderIdentifier, ExecutionVenue, FillLiquidity, LiveOrder, OrderEvent, OrderStatus,
@@ -16,23 +17,32 @@ use monte_strategy::{
 };
 use monte_venues::kuru::{KuruExecutionLimits, KuruMarket};
 pub mod aftermath_perps;
+pub mod atlas;
+pub mod based;
 pub mod binance;
+pub mod bitget;
 pub mod bot;
 pub mod bybit;
+pub mod candle_replay;
 pub mod coinbase;
 pub mod crystal;
+pub mod edgex;
 pub mod extended;
 pub mod hellotrade;
 pub mod hyperliquid;
 pub mod kraken;
 pub mod lighter;
+pub(crate) mod live_feed_health;
 pub mod markout_mark;
 pub mod okx;
 mod onchain;
 pub mod order_rules;
 pub mod output_access;
-pub mod perpl;
+pub mod polymarket;
+pub mod kalshi;
+pub mod qfex;
 pub mod secrets_env;
+pub mod signal_runner;
 pub mod strategy_simulation;
 pub mod travix;
 pub mod univ3;
@@ -389,13 +399,7 @@ pub fn build_runtime_options_with_prod_strategy_id(
         .with_prod_strategy_id(prod_strategy_id)
         .with_feeds_show_own_orders(true);
     for venue in &config.venues {
-        let instrument = venue
-            .instrument()
-            .cloned()
-            .ok_or(RuntimeBuildError::MissingField("venue.instrument"))?;
-        let tick_size = venue
-            .tick_size()
-            .ok_or(RuntimeBuildError::MissingField("venue.tick_size"))?;
+        let (instrument, tick_size) = instrument_and_tick_size(venue)?;
         options = options
             .with_cancel_identifier_for_instrument(
                 instrument.clone(),
@@ -409,19 +413,27 @@ pub fn build_runtime_options_with_prod_strategy_id(
 fn cancel_identifier_for_venue(venue: &VenueConfig) -> CancelOrderIdentifier {
     cancel_identifier_for_exchange(&match venue {
         VenueConfig::AftermathPerps(_) => SourceExchange::AftermathPerps,
+        VenueConfig::Atlas(_) => SourceExchange::Atlas,
         VenueConfig::Kuru2(_) => SourceExchange::Kuru2,
-        VenueConfig::Perpl(_) => SourceExchange::Perpl,
         VenueConfig::Crystal(_) => SourceExchange::Crystal,
+        VenueConfig::EdgeX(_) => SourceExchange::EdgeX,
         VenueConfig::Extended(_) => SourceExchange::Extended,
         VenueConfig::HelloTrade(_) => SourceExchange::HelloTrade,
         VenueConfig::Hyperliquid(_) => SourceExchange::Hyperliquid,
+        VenueConfig::Kraken(v) if v.is_perp() => SourceExchange::KrakenFutures,
         VenueConfig::Kraken(_) => SourceExchange::Kraken,
         VenueConfig::Lighter(_) => SourceExchange::Lighter,
         VenueConfig::Okx(_) => SourceExchange::Okx,
+        VenueConfig::Based(_) => SourceExchange::Based,
         VenueConfig::Binance(_) => SourceExchange::Binance,
+        VenueConfig::Bitget(_) => SourceExchange::Bitget,
         VenueConfig::Bybit(_) => SourceExchange::Bybit,
         VenueConfig::Coinbase(_) => SourceExchange::Coinbase,
+        VenueConfig::Ondo(_) => SourceExchange::Ondo,
+        VenueConfig::Qfex(_) => SourceExchange::Qfex,
+        VenueConfig::Kalshi(_) => SourceExchange::Kalshi,
         VenueConfig::Travix(_) => SourceExchange::Travix,
+        VenueConfig::Polymarket(_) => SourceExchange::Polymarket,
         VenueConfig::Univ3(_) => SourceExchange::Univ3,
         VenueConfig::Univ4(_) => SourceExchange::Univ4,
     })
@@ -450,6 +462,17 @@ pub fn build_kuru_market(venue_config: &VenueConfig) -> Result<KuruMarket, Runti
             .ok_or(RuntimeBuildError::MissingField("venue.market_address"))?,
         symbol,
     ))
+}
+
+fn instrument_and_tick_size(venue: &VenueConfig) -> Result<(InstrumentId, f64), RuntimeBuildError> {
+    let instrument = venue
+        .instrument()
+        .cloned()
+        .ok_or(RuntimeBuildError::MissingField("venue.instrument"))?;
+    let tick_size = venue
+        .tick_size()
+        .ok_or(RuntimeBuildError::MissingField("venue.tick_size"))?;
+    Ok((instrument, tick_size))
 }
 
 /// The AccountCore account a KURU2 venue trades, if configured; otherwise the
@@ -548,7 +571,7 @@ pub fn build_strategy_engine_starting_at(
         prod_strategy_id,
         starting_positions,
         order_rules,
-        true,
+        ExecutionMode::Live,
     )
 }
 
@@ -568,8 +591,13 @@ pub(crate) fn build_live_sim_strategy_engine(
         prod_strategy_id,
         starting_positions,
         order_rules,
-        false,
+        ExecutionMode::Simulated,
     )
+}
+
+enum ExecutionMode {
+    Live,
+    Simulated,
 }
 
 fn build_strategy_engine_inner(
@@ -578,20 +606,30 @@ fn build_strategy_engine_inner(
     prod_strategy_id: u64,
     starting_positions: BTreeMap<InstrumentId, f64>,
     order_rules: BTreeMap<InstrumentId, OrderSizeRules>,
-    feeds_show_own_orders: bool,
+    execution: ExecutionMode,
 ) -> Result<StrategyEngine, RuntimeBuildError> {
     config.validate_with_registry(&signal_registry.validation_registry())?;
-    let mut options = build_runtime_options_with_prod_strategy_id(config, prod_strategy_id)?
-        .with_feeds_show_own_orders(feeds_show_own_orders);
+    let mut options = build_runtime_options_with_prod_strategy_id(config, prod_strategy_id)?;
+    if matches!(execution, ExecutionMode::Simulated) {
+        options = options.with_simulated_execution();
+    }
     options.starting_positions = starting_positions;
     for (instrument, rules) in order_rules {
         options = options.with_order_rules(instrument, rules);
     }
-    Ok(StrategyEngine::from_config(
+    let mut engine = StrategyEngine::from_config(
         &markout_mark::with_markout_mark_signals(&config.strategy)?,
         &options,
         signal_registry,
-    )?)
+    )?;
+    if !config.feed_overrides.is_empty() {
+        let merged = merge_feed_policy_overrides(
+            feed_policy_overrides_from_settings(&config.strategy.feed_settings),
+            feed_policy_overrides_from_runtime(&config.feed_overrides),
+        );
+        engine.market_data.set_feed_policy_overrides(merged);
+    }
+    Ok(engine)
 }
 
 /// Where a strategy process writes its files when `--output-dir` is not

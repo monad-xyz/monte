@@ -1582,6 +1582,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "url",
 ]
 
 [[package]]
@@ -1652,6 +1653,7 @@ dependencies = [
  "futures-util",
  "hex",
  "libc",
+ "libm",
  "monte-config",
  "monte-core",
  "monte-engine",
@@ -1663,6 +1665,7 @@ dependencies = [
  "monte-strategy",
  "monte-venues",
  "num-bigint",
+ "num-rational",
  "num-traits",
  "rand 0.9.4",
  "reqwest",
@@ -1729,6 +1732,7 @@ dependencies = [
  "monte-venues",
  "serde",
  "serde_json",
+ "socket2",
  "tikv-jemallocator",
  "tokio",
 ]
@@ -1813,6 +1817,7 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "poseidon-hash",
+ "proptest",
  "prost-types",
  "rand 0.9.4",
  "rand_core 0.6.4",
@@ -1868,6 +1873,17 @@ version = "0.1.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7969661fd2958a5cb096e56c8e1ad0444ac2bbcd0061bd28660485a44879858f"
 dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "num-rational"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824"
+dependencies = [
+ "num-bigint",
+ "num-integer",
  "num-traits",
 ]
 

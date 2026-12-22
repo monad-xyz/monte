@@ -109,6 +109,51 @@ impl Segments {
             .downcast_ref::<Vec<U>>()
             .expect("checked or just decoded as Vec<U>"))
     }
+
+    /// Every record in `path` as a `T`, decoded with a schema-compiled fast
+    /// path when `compile` recognizes the file's schema, or falling back to
+    /// `serde` otherwise. Cached once per segment like [`Self::rows`].
+    pub(crate) fn rows_with<T: DeserializeOwned + Send + 'static, P>(
+        &mut self,
+        path: &Path,
+        compile: impl FnOnce(&crate::avro_decode::CompiledSchema) -> Option<P>,
+        decode: impl FnMut(
+            &P,
+            &crate::avro_decode::CompiledSchema,
+            &mut &[u8],
+        ) -> crate::avro_decode::DecodeResult<T>,
+    ) -> Result<&[T]> {
+        let metadata = fs::metadata(path)
+            .map_err(|error| anyhow!("failed to open {}: {error}", path.display()))?;
+        let version = (metadata.len(), metadata.modified().ok());
+        let cached = self.segments.iter().position(|segment| {
+            segment.path == path && segment.version == version && segment.rows.is::<Vec<T>>()
+        });
+        let index = match cached {
+            Some(index) => index,
+            None => {
+                if !self.keep {
+                    self.segments.clear();
+                }
+                self.segments.retain(|segment| segment.path != path);
+                let mut rows = Vec::new();
+                crate::avro_decode::read_rows_with(path, compile, decode, |row: T| {
+                    rows.push(row);
+                    Ok(())
+                })?;
+                self.segments.push(Segment {
+                    path: path.to_path_buf(),
+                    version,
+                    rows: Box::new(rows),
+                });
+                self.segments.len() - 1
+            }
+        };
+        Ok(self.segments[index]
+            .rows
+            .downcast_ref::<Vec<T>>()
+            .expect("checked or just decoded as Vec<T>"))
+    }
 }
 
 #[cfg(test)]

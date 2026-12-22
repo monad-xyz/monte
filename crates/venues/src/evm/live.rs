@@ -1,4 +1,4 @@
-//! On-chain order entry off the strategy thread, shared by Crystal and Perpl.
+//! On-chain order entry off the strategy thread, used by Crystal.
 //!
 //! An on-chain venue signs on the calling thread, sends each transaction on
 //! its own thread, and makes several blocking RPC calls per poll. A live venue
@@ -20,8 +20,8 @@
 use super::gas_spent::GasSpent;
 use super::transport::SendWaker;
 use crate::worker::{
-    COMMAND_CAPACITY, CommandQueue, QueueError, VenueEvent, WorkerCommand, WorkerOutput,
-    WorkerVenue, now_timestamp_ns,
+    COMMAND_CAPACITY, CommandQueue, QueueError, SweepResult, VenueEvent, WorkerCommand,
+    WorkerOutput, WorkerVenue, now_timestamp_ns,
 };
 use monte_core::InternalOrderId;
 use monte_execution::{ExecutionError, ExecutionVenue, TimedActionLifecycle};
@@ -117,17 +117,27 @@ where
         }
     }));
     venue.read_off_thread()?;
+    let (sweep, requests) = mpsc::channel::<mpsc::Sender<SweepResult>>();
     WorkerVenue::spawn(name, thread_name, Inbox(inputs), move |output| {
-        Worker {
+        let mut worker = Worker {
             name,
             venue,
             settings,
             output,
             poll_failures: 0,
+            fatal_sweep: None,
+        };
+        worker.run(input_rx);
+        if let Ok(reply) = requests.try_recv() {
+            // A fatal during the last poll may already have consumed the
+            // venue's one-shot sweep. Return its outcome, including errors.
+            let result = worker
+                .fatal_sweep
+                .unwrap_or_else(|| worker.venue.sweep_after_fatal());
+            let _ = reply.send(result);
         }
-        .run(input_rx)
     })
-    .map(|worker| worker.with_gas_spent(gas_spent))
+    .map(|worker| worker.with_gas_spent(gas_spent).with_shutdown_sweep(sweep))
 }
 
 enum Input {
@@ -156,10 +166,11 @@ struct Worker<V> {
     settings: LiveSettings,
     output: WorkerOutput,
     poll_failures: u32,
+    fatal_sweep: Option<SweepResult>,
 }
 
 impl<V: PolledVenue> Worker<V> {
-    fn run(mut self, inputs: Receiver<Input>) {
+    fn run(&mut self, inputs: Receiver<Input>) {
         let mut next_poll = Instant::now();
         loop {
             let wait = next_poll.saturating_duration_since(Instant::now());
@@ -186,7 +197,8 @@ impl<V: PolledVenue> Worker<V> {
     /// would cancel them.
     fn stop(&mut self, fatal: ExecutionError) {
         self.output.stop(fatal);
-        match self.venue.sweep_after_fatal() {
+        let result = self.venue.sweep_after_fatal();
+        match &result {
             Ok(None) => {}
             Ok(Some(cancels)) => eprintln!(
                 "{} swept its resting orders after its fatal error ({cancels} cancels)",
@@ -198,6 +210,7 @@ impl<V: PolledVenue> Worker<V> {
                 self.name
             ),
         }
+        self.fatal_sweep = Some(result);
     }
 
     fn report_timings(&mut self) {
@@ -319,7 +332,9 @@ impl<V: PolledVenue> Worker<V> {
 mod tests {
     use super::*;
     use crate::evm::fees::FeeCaps;
-    use crate::evm::transport::{ChainTransport, LogTopics, MONAD_CHAIN_ID, RpcTransport};
+    use crate::evm::transport::{
+        ChainTransport, LogTopics, MONAD_CHAIN_ID, RpcTransport, RpcTransportConfig,
+    };
     use crate::mock_rpc::mock_rpc;
     use monte_execution::{
         CancelOrderRequest, OrderEvent, RejectReason, ReplaceOrderRequest, SubmitOrderRequest,
@@ -330,7 +345,7 @@ mod tests {
     use std::thread;
 
     const CONTRACT: &str = "0x508254c838B2e936B0631440c5C6E3AB3a4a98BD";
-    const ACCOUNT: &str = "0x1111111111111111111111111111111111111111";
+    const TEST_KEY: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 
     struct TransportVenue {
         transport: RpcTransport,
@@ -382,7 +397,7 @@ mod tests {
         }
         fn sweep_after_fatal(&mut self) -> Result<Option<usize>, ExecutionError> {
             self.sweeps.fetch_add(1, Ordering::SeqCst);
-            Ok(Some(1))
+            Err(ExecutionError::new("resting-order sweep failed"))
         }
     }
 
@@ -395,16 +410,20 @@ mod tests {
         let anchor_hash = format!("0x{:064x}", 0xb009);
         let parent_hash = format!("0x{:064x}", 0xb008);
         let (url, server) = mock_rpc(vec![
-            // Startup checks for `connect_watching`.
+            // Startup checks for `connect`.
             (
                 "eth_chainId",
                 json!({"result": format!("0x{MONAD_CHAIN_ID:x}")}),
             ),
+            ("eth_getTransactionCount", json!({"result": "0x0"})),
+            ("eth_getTransactionCount", json!({"result": "0x0"})),
             ("eth_blockNumber", json!({"result": "0x9"})),
             (
                 "eth_getBlockByNumber",
                 json!({"result": {"hash": anchor_hash, "parentHash": parent_hash, "timestamp": "0x64"}}),
             ),
+            // First poll runs the throttled outside-sender check once.
+            ("eth_getTransactionCount", json!({"result": "0x0"})),
             // Three consecutive failed polls: anchor header read succeeds,
             // eth_blockNumber fails (interleaved with waiting-Ok runs).
             (
@@ -432,13 +451,16 @@ mod tests {
                 json!({"error": {"code": -32000, "message": "rpc down"}}),
             ),
         ]);
-        let transport = RpcTransport::connect_watching(
+        let transport = RpcTransport::connect(
             "Test",
             MONAD_CHAIN_ID,
-            url,
-            FeeCaps::fixed(10, 1),
+            RpcTransportConfig {
+                rpc_url: url,
+                private_key_hex: TEST_KEY.into(),
+                fees: FeeCaps::fixed(10, 1),
+                pending_timeout: Duration::from_secs(60),
+            },
             CONTRACT.into(),
-            ACCOUNT,
             |_| Ok(LogTopics(Vec::new())),
         )
         .unwrap();
@@ -475,6 +497,11 @@ mod tests {
             assert!(Instant::now() < deadline, "fatal sweep did not run");
             thread::sleep(Duration::from_millis(5));
         }
+        // Shutdown can request a sweep after the worker has already gone
+        // fatal. Its original failure must surface without a second attempt.
+        let error = worker.sweep_after_shutdown().unwrap_err();
+        assert_eq!(error.message(), "resting-order sweep failed");
+        assert_eq!(sweeps.load(Ordering::SeqCst), 1);
         drop(worker);
         server.join().unwrap();
     }
@@ -552,8 +579,8 @@ mod tests {
         })
     }
 
-    /// Even if a waiting poll emits non-chain events (such as Perpl forwarded
-    /// API refusals), it must still emit them without resetting the chain poll
+    /// Even if a waiting poll emits non-chain events (such as local API
+    /// refusals), it must still emit them without resetting the chain poll
     /// failure streak.
     #[test]
     fn waiting_poll_with_events_does_not_reset_failure_streak() {

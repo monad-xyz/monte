@@ -76,7 +76,10 @@ impl LiveVenue for ThreadedVenue {
         Ok(Vec::new())
     }
 
-    fn sweep_after_shutdown(&mut self) -> Result<Option<String>, CliError> {
+    fn sweep_after_shutdown(
+        &mut self,
+        _unresolved: Option<&BTreeSet<InstrumentId>>,
+    ) -> Result<Option<String>, CliError> {
         self.state().sweeps += 1;
         Ok(None)
     }
@@ -858,4 +861,59 @@ pub(in crate::bot) fn quoting_strategy_runtime<V: LiveVenue>(
             .unwrap();
     }
     runtime
+}
+
+/// What a Bitget perp recorder published on mainnet for ETHUSDT, as a
+/// subscriber that joined mid-stream read it: 19 envelopes of updates and
+/// trades, the recorder's minute book image, and three more of updates.
+const BITGET_MINUTE_IMAGE_RUN: &str =
+    include_str!("../../../../tests/fixtures/bitget/live_envelopes_ethusdtp_minute_image.jsonl");
+
+/// Updates never seed a Bitget feed however many arrive: the strategy is held, as
+/// the status line shows, until the recorder's next minute book image.
+#[test]
+fn a_bot_joining_a_running_bitget_recorder_seeds_on_its_minute_image() {
+    let perp = "BITGET.ETHUSDTP";
+    let config = serde_json::json!({
+        "strategy_id": "Strategy:test",
+        "venue": {"type": "Bitget", "instrument": perp, "symbol": "ETHUSDT", "tick_size": 0.01,
+                  "leverage": 20},
+        "strategy": {
+            "actors": [{"id": "Quoter:q", "type": "Quoter", "valuation": "Midpoint:fair",
+                        "instrument": perp, "quantity": 0.01, "iterations_widen": 4,
+                        "iterations_max": 8, "baseline_edge_bps": 200, "prop_skew_entry": 0,
+                        "prop_skew_exit": 0, "prop_maintain": 0.1, "post_only": true,
+                        "price_change_mode": "cancel_and_submit"}],
+            "signals": [{"id": "Midpoint:fair", "type": "Midpoint", "instrument": perp}],
+            "feeds": [{"instrument": perp}],
+            "pnl_mark_signal": "Midpoint:fair",
+            "pnl_monitor_params": {"drawdown_reduce": 500, "drawdown_shutdown": 1000}
+        }
+    });
+    let venue = ThreadedVenue::default();
+    let mut runtime = quoting_strategy_runtime(&config.to_string(), venue.clone(), &[]);
+    let envelopes = BITGET_MINUTE_IMAGE_RUN.lines().map(serde_json::from_str);
+    let envelopes: Vec<serde_json::Value> = envelopes.map(Result::unwrap).collect();
+    // Moved in time as one, so that the last was received a millisecond ago.
+    let last = &envelopes.last().unwrap()["received_ts_ns"];
+    let shift = now_timestamp_ns() - 1_000_000 - last.as_u64().unwrap();
+    let mut imaged = false;
+    for mut envelope in envelopes {
+        for of in ["event", "received", "normalized", "published"] {
+            let at = &mut envelope[format!("{of}_ts_ns")];
+            *at = (at.as_u64().unwrap() + shift).into();
+        }
+        imaged |= envelope["updates"][0]["type"] == "BookSnapshot";
+        let envelope = parse_market_data_envelope(envelope.to_string().as_bytes());
+        let envelope = envelope.unwrap().expect("a market data envelope");
+        runtime.on_envelope(envelope, now_timestamp_ns()).unwrap();
+        assert_eq!(runtime.runner.engine.feeds_valid(), imaged);
+        let status = runtime.waiting_for_feeds_suffix();
+        let waiting = status == " waiting_for_feeds=[BITGET.ETHUSDTP]";
+        assert!(waiting != imaged && status.is_empty() == imaged);
+        // The strategy quotes once seeded, not on no book.
+        assert!(imaged || venue.state().submitted.is_empty());
+    }
+    assert!(imaged && runtime.feeds_valid);
+    assert!(!venue.state().submitted.is_empty());
 }
