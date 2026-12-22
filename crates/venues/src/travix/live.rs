@@ -390,6 +390,9 @@ impl Session {
                             if let Some(end) = self.handle_ws_text(&text).await {
                                 return end;
                             }
+                            if self.orders.has_missing_fills() {
+                                return disconnected("Travix trades behind reported fills".to_owned());
+                            }
                         }
                         Ok(None) => continue,
                         Err(reason) => return disconnected(reason),

@@ -7,7 +7,7 @@
 //! (`GET /stream.extended.exchange/v1/account`).
 
 use super::orders::OrderTracker;
-use super::account::{AccountUpdate, monitor_settlement};
+use super::account::{AccountUpdate, RecoveryUpdates};
 use super::signing::{OrderSettlementInput, StarkSigner, parse_felt_hex, sign_order};
 use super::units::MarketUnits;
 use super::{MarketKind, USER_AGENT, instrument_id_for_market};
@@ -622,11 +622,14 @@ impl SessionState {
 
     async fn recover(
         &mut self,
+        original: crate::live_session::Socket,
         rx: &mut mpsc::Receiver<WorkerCommand>,
         output: &WorkerOutput,
         reason: &str,
         deadline: Instant,
     ) -> Result<crate::live_session::Socket, Interrupt> {
+        let updates = RecoveryUpdates::default();
+        updates.drain_original(original).map_err(Interrupt::Failed)?;
         let rest = self.rest.clone();
         // An uncertain placement can land after the original countdown.
         let mut refresh = self.pending_submit.as_ref().map(|_| interval(DMS_REFRESH_INTERVAL));
@@ -647,19 +650,17 @@ impl SessionState {
             .map_err(|err| Interrupt::Lost(format!("Extended reconnect after {reason}: {err}")))
         }).await?;
 
-        let buffered = monitor_settlement(&mut socket, async {
+        updates.monitor(&mut socket, async {
             with_switch_refresh(
                 &rest,
                 &mut refresh,
-                self.settle_after_reconnect(rx, output, deadline),
+                self.settle_after_reconnect(rx, output, deadline, &updates),
             ).await?;
             rest.set_deadmanswitch(DMS_COUNTDOWN_SECS)
                 .await
                 .map_err(|err| Interrupt::Lost(format!("Extended re-arm failed: {err}")))
         }).await?;
-        for update in buffered {
-            update.apply(&mut self.tracker, output).map_err(Interrupt::Failed)?;
-        }
+        updates.replay(&mut self.tracker, output).map_err(Interrupt::Failed)?;
         Ok(socket)
     }
 
@@ -668,6 +669,7 @@ impl SessionState {
         rx: &mut mpsc::Receiver<WorkerCommand>,
         output: &WorkerOutput,
         deadline: Instant,
+        updates: &RecoveryUpdates,
     ) -> Result<(), Interrupt> {
         let rest = &self.rest;
         let market = self.config.market_name.as_str();
@@ -699,6 +701,8 @@ impl SessionState {
             let now = now_timestamp_ns();
 
             // Both snapshots have indexed venue IDs for trades without externalOrderId.
+            updates.merge_trades(&mut self.tracker, &mut trades)
+                .map_err(Interrupt::Failed)?;
             trades.sort_by_key(|t| t.id);
             for t in &trades {
                 let events = self
@@ -890,13 +894,10 @@ async fn run_worker(
                 return;
             }
             SessionEnd::Disconnected(reason) => {
-                // An ambiguous REST response can leave the original socket
-                // connected. Retire it before opening its replacement.
-                drop(ws);
                 // The retry helpers bound retry starts. Also bound in-flight
                 // reads, switch refreshes and the final re-arm.
                 let deadline = Instant::now() + reconnect_limit;
-                let recovery = state.recover(&mut rx, &output, &reason, deadline);
+                let recovery = state.recover(ws, &mut rx, &output, &reason, deadline);
                 let result = before_recovery_deadline(deadline, &reason, recovery).await;
                 ws = match result {
                     Ok(socket) => socket,

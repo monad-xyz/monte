@@ -39,6 +39,7 @@ pub(crate) struct WsOrderResult {
 
 #[derive(Clone, Debug)]
 struct SettledOrderInfo {
+    filled_quantity: f64,
     internal_order_id: InternalOrderId,
     side: Side,
     post_only: bool,
@@ -62,6 +63,8 @@ pub(crate) struct TravixOrders {
     /// `expected_position`.
     settled_orders: HashMap<String, SettledOrderInfo>,
     settled_order_queue: VecDeque<String>,
+    // WS cumulative fills can lead REST even after a cancel removes the order.
+    missing_fills: HashMap<InternalOrderId, f64>,
     /// Trade IDs already processed (including pre-existing trades at startup).
     seen_trade_ids: HashSet<String>,
 }
@@ -93,6 +96,7 @@ impl TravixOrders {
             by_client_id: HashMap::new(),
             settled_orders: HashMap::new(),
             settled_order_queue: VecDeque::new(),
+            missing_fills: HashMap::new(),
             seen_trade_ids: preexisting_trade_ids.into_iter().collect(),
         }
     }
@@ -311,8 +315,17 @@ impl TravixOrders {
 
         let status = update.normalized_status();
         let Some(internal_id) = internal_id else {
-            if self.settled_orders.contains_key(&venue_id) {
-                return Ok(WsOrderResult::default());
+            if let Some(order) = self.settled_orders.get(&venue_id) {
+                // A REST open snapshot may have already closed this order.
+                let missing = update.filled_qty() - order.filled_quantity;
+                if missing > QTY_EPS {
+                    let target = self.missing_fills.entry(order.internal_order_id.clone()).or_default();
+                    *target = target.max(missing);
+                }
+                return Ok(WsOrderResult {
+                    needs_trade_sync: missing > QTY_EPS,
+                    ..Default::default()
+                });
             }
             if matches!(status, Some(OrderStatusCode::Partial | OrderStatusCode::Filled)) {
                 return Err(ExecutionError::new(format!(
@@ -330,11 +343,17 @@ impl TravixOrders {
                 order.venue_order_id = Some(venue_id.clone());
                 self.by_venue_id.insert(venue_id.clone(), internal_id.clone());
             }
+            let missing = update.filled_qty() - order.filled_quantity;
+            if missing > QTY_EPS {
+                let target = self.missing_fills.entry(internal_id.clone()).or_default();
+                *target = target.max(missing);
+                result.needs_trade_sync = true;
+            }
             // During recovery a buffered fill notification can lead the trade
             // feed. Keep polling until the snapshot proves the order is open,
             // the full quantity replays, or a cancellation settles the remainder.
             if !order.accepted && !matches!(status, Some(OrderStatusCode::Canceled)) {
-                result.needs_trade_sync =
+                result.needs_trade_sync |=
                     matches!(status, Some(OrderStatusCode::Partial | OrderStatusCode::Filled));
                 return Ok(result);
             }
@@ -358,10 +377,6 @@ impl TravixOrders {
                 }
                 Some(OrderStatusCode::Canceled) => {
                     let cancel_requested = order.cancel_requested;
-                    let ws_filled = update.filled_qty();
-                    if ws_filled > order.filled_quantity + QTY_EPS {
-                        result.needs_trade_sync = true;
-                    }
                     self.remove_order(&internal_id);
                     let ev = if cancel_requested {
                         OrderEvent::CancelAccepted {
@@ -449,7 +464,7 @@ impl TravixOrders {
                 .or_else(|| self.by_client_id.get(client_id))
                 .cloned();
             let settled_info = if active_internal.is_none() {
-                self.settled_orders.get(&venue_order_id).cloned()
+                self.settled_orders.get_mut(&venue_order_id)
             } else {
                 None
             };
@@ -517,6 +532,7 @@ impl TravixOrders {
                 (internal_id, side, liquidity, left_book)
             } else {
                 let info = settled_info.unwrap();
+                info.filled_quantity += quantity;
                 let signed = match info.side {
                     Side::Buy => quantity,
                     Side::Sell => -quantity,
@@ -528,9 +544,15 @@ impl TravixOrders {
                     None if info.post_only => FillLiquidity::Passive,
                     None => FillLiquidity::Unknown,
                 };
-                (info.internal_order_id, info.side, liquidity, true)
+                (info.internal_order_id.clone(), info.side, liquidity, true)
             };
 
+            if let Some(missing) = self.missing_fills.get_mut(&internal_id) {
+                *missing -= quantity;
+                if *missing <= QTY_EPS {
+                    self.missing_fills.remove(&internal_id);
+                }
+            }
             events.push(stamp.event(OrderEvent::Filled {
                 timestamp: stamp.timestamp(),
                 internal_order_id: internal_id,
@@ -651,7 +673,15 @@ impl TravixOrders {
         events
     }
 
+    pub(crate) fn has_missing_fills(&self) -> bool {
+        !self.missing_fills.is_empty()
+    }
+
     pub(crate) fn check_position(&self, actual_position: f64) -> Result<(), ExecutionError> {
+        // A stale position or offsetting trades can mask missing executions.
+        if self.has_missing_fills() {
+            return Err(ExecutionError::new("Travix trades behind reported fills"));
+        }
         let tolerance = (self.units.quantity_step.value() * 0.5).max(1e-8);
         if (actual_position - self.expected_position).abs() > tolerance {
             return Err(ExecutionError::new(format!(
@@ -671,6 +701,7 @@ impl TravixOrders {
                 self.settled_orders.insert(
                     vid.clone(),
                     SettledOrderInfo {
+                        filled_quantity: removed.filled_quantity,
                         internal_order_id: removed.internal_order_id,
                         side: removed.side,
                         post_only: removed.post_only,

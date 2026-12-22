@@ -44,6 +44,7 @@ struct FakeState {
     delay_visible_order: Option<Duration>,
     fail_first_trade_read: bool,
     cancel_during_recovery: bool,
+    lag_until_position: bool,
     hidden_order: Option<(String, Value)>,
     open_orders: HashMap<String, Value>,
     trades: Vec<Value>,
@@ -334,7 +335,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
                     "200 OK",
                     json!({
                         "error": {"code": 1, "message": ""},
-                        "trades": st.trades
+                        "trades": if st.lag_until_position { &[][..] } else { &st.trades[..] }
                     }),
                 )
             }
@@ -342,11 +343,16 @@ async fn handle_http(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
         ("GET", "/api/v1/position") => {
             let mut st = state.lock().unwrap();
             st.position_reads += 1;
+            let positions = st.positions.clone();
+            if std::mem::take(&mut st.lag_until_position) {
+                // Return the previous flat snapshot, then expose the trade and position.
+                st.positions.push(json!({"pair_name": "BTC-USDC", "side": 1, "quantity": "0.001"}));
+            }
             (
                 "200 OK",
                 json!({
                     "error": {"code": 1, "message": ""},
-                    "positions": st.positions
+                    "positions": positions
                 }),
             )
         }
@@ -721,6 +727,34 @@ fn settlement_deadline_includes_retry_backoff_after_transient_error() {
 }
 
 #[test]
+fn recovery_waits_for_trades_after_cancel_even_when_position_matches() {
+    let server = FakeTravixServer::start(FakeState {
+        cancel_during_recovery: true,
+        ..Default::default()
+    });
+    let signer = TravixSigner::from_private_key_hex(TEST_KEY).unwrap();
+    let limits = RecoveryLimits { poll: Duration::from_millis(20), ..Default::default() };
+    let mut venue = spawn_live_venue_with(test_config(&server), signer, limits).unwrap();
+    venue.submit(submit_req("late", Side::Buy, 50000.0, 0.002, true)).unwrap();
+    assert!(matches!(wait_events(&mut venue, 1)[0].event, OrderEvent::Accepted { .. }));
+    {
+        let mut st = server.state.lock().unwrap();
+        st.lag_until_position = true;
+        st.trades.push(json!({
+            "trade_id": "late-fill", "order_id": "9001", "pair_name": "BTC-USDC",
+            "price": "50000", "quantity": "0.001", "actual_fee": "0.01", "actual_rebate": "0"
+        }));
+    }
+    server.drop_ws();
+    let events = wait_events(&mut venue, 2);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(matches!(events[0].event, OrderEvent::Expired { .. }));
+    assert!(matches!(&events[1].event, OrderEvent::Filled { fill_id, fee_quote, .. }
+        if fill_id == "late-fill" && *fee_quote == 0.01));
+    venue.check_health().unwrap();
+}
+
+#[test]
 fn recovery_prefers_buffered_cancel_confirmation_to_open_snapshot() {
     let server = FakeTravixServer::start(FakeState {
         cancel_during_recovery: true,
@@ -1044,6 +1078,9 @@ fn multi_fill_order_and_partial_fill_then_cancel_do_not_drop_fills() {
         OrderEvent::CancelAccepted { .. }
     ));
 
+    // A stale position can match even while the cancel reports a missing fill.
+    assert!(orders.check_position(0.004).is_err());
+
     let late_trade: Vec<UserTradeRecord> = serde_json::from_value(json!([{
         "trade_id": "t-pfc-1",
         "order_id": "v-pfc",
@@ -1057,6 +1094,7 @@ fn multi_fill_order_and_partial_fill_then_cancel_do_not_drop_fills() {
     }]))
     .unwrap();
     let late_events = orders.apply_trades(&late_trade, 550).unwrap();
+    assert!(!orders.on_ws_order_update(&ws_canceled, 560).unwrap().needs_trade_sync);
     assert_eq!(late_events.len(), 1);
     assert!(matches!(
         &late_events[0].event,
