@@ -245,6 +245,58 @@ fn sequence_tracker_detects_gaps_ignores_reorders_and_resets_on_session_change()
 }
 
 #[test]
+fn renamed_exchange_has_the_same_live_and_replayed_trigger() {
+    use crate::live_publish::{LiveEnvelopeMeta, LiveMarketDataUpdate, encode_envelope_payload};
+
+    const T0: u64 = 1_795_467_590_000_000_000;
+    let root = temp_dir("renamed-exchange");
+    let payload = encode_envelope_payload(
+        &LiveEnvelopeMeta::new("KURU", "MONUSDC", 0, "session", T0 as i64, T0 as i64)
+            .with_source_sequence(Some(42)),
+        &[LiveMarketDataUpdate::Scalar {
+            key: "fair_value".to_owned(),
+            value: Some(0.025),
+        }],
+        T0,
+    )
+    .unwrap();
+    let parsed = crate::live_consume::parse_unscaled_market_data_envelope(&payload)
+        .unwrap()
+        .unwrap();
+    let trigger = parsed.meta.market_data_trigger();
+    assert_eq!(trigger.instrument.as_str(), "KURU1.MONUSDC");
+    assert_eq!(trigger.exchange, "KURU1");
+
+    crate::test_env::with_env(&[("MARKET_DATA_SEGMENT_SPOOL", Some("none"))], || {
+        let mut writers = EnvelopeArchiveWriters::new(
+            root.join("external"),
+            Some(Duration::from_secs(60)),
+            AvroCodecChoice::Null,
+        );
+        writers
+            .write_packet(&parsed.meta, &parsed.packet.unwrap(), T0 as i64)
+            .unwrap();
+        writers.close_all((T0 + 1_000) as i64).unwrap();
+        let packets = GenericHistoricalSource
+            .load_packets(
+                &root,
+                &trigger.instrument,
+                None,
+                T0,
+                T0 + 1_000,
+                false,
+                None,
+                #[cfg(feature = "profiling")]
+                None,
+            )
+            .unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].archived_trigger.as_deref(), Some(&trigger));
+    });
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn envelope_archive_writers_tracks_sequence_gaps_and_resets_across_sessions() {
     let root = temp_dir("sequence-gaps");
     let make_meta = |session: &str, seq: u64, ts: u64| EnvelopeMeta {
