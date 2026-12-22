@@ -1,8 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
   "bootstrap-sha": "57a3c05089a170eb844b53410d0c3c3e8e628bd0",
-  "bump-minor-pre-major": true,
-  "bump-patch-for-minor-pre-major": false,
   "changelog-sections": [
     {
       "type": "feat",
@@ -57,6 +55,7 @@
       "package-name": "monte",
       "include-component-in-tag": false,
       "initial-version": "0.1.0",
+      "versioning": "manual-major",
       "draft": true,
       "force-tag-creation": true,
       "skip-changelog": true,

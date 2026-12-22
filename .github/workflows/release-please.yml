@@ -24,6 +24,20 @@ jobs:
       tag_name: ${{ steps.release.outputs.tag_name }}
       sha: ${{ steps.release.outputs.sha }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      # release-please from scripts/release/package-lock.json, before any token
+      # exists, with install scripts off.
+      - name: Install release-please
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix scripts/release
+
       - name: Mint release app token
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -34,15 +48,15 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
-      # Cargo.toml and Cargo.lock are both updated atomically by release-please
-      # via extra-files GenericToml, so no runner git commit is needed.
+      # release-please-action cannot load the manual-major versioning strategy,
+      # so this runs the same steps as the action with it registered. Cargo.toml
+      # and Cargo.lock are both updated atomically by release-please via
+      # extra-files GenericToml, so no runner git commit is needed.
       - name: Run release-please
         id: release
-        uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5
-        with:
-          token: ${{ steps.app-token.outputs.token }}
-          config-file: release-please-config.json
-          manifest-file: .release-please-manifest.json
+        env:
+          RELEASE_PLEASE_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: node scripts/release/release-please.cjs
 
   build-binaries:
     needs: release-please

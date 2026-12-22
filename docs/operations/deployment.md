@@ -391,8 +391,9 @@ titles merged to `main`.
 - Every push to `main` updates the Release PR, which bumps the version in
   `pyproject.toml`, `Cargo.toml`, and `Cargo.lock`. Merging it creates the
   `v<version>` tag and a draft release.
-- Version: before 1.0, a breaking change (`!` or `BREAKING CHANGE`) or a `feat`
-  bumps the minor version; any other type bumps the patch.
+- Version: a breaking change (`!` or `BREAKING CHANGE`) or a `feat` bumps the
+  minor version; any other type bumps the patch. The major version changes only
+  by hand: put `Release-As: X.0.0` in a squash commit's body.
 - Release notes list `feat`, `fix`, `perf`, and `revert` changes. They are on
   the GitHub Release only; [the changelog](../changelog.md) stays curated by
   hand.
