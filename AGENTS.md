@@ -84,6 +84,12 @@
 - When adding a new trading (order-entry) venue, read and follow
   `docs/checklists/new-trading-venue.md` before writing code.
 
+## Exchange Simulator
+
+- When enabling a venue in strategy simulation or changing the exchange
+  simulator's fill rules, read and follow
+  `docs/checklists/simulator-invariants.md` before writing code.
+
 ## Markouts
 
 - Markouts are a common way to compare and select strategies, configs, and
