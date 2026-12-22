@@ -46,20 +46,13 @@ pub(crate) const ACTIONS_CSV_HEADER: &[&str] = &[
     "best_ask_price",
     "best_ask_quantity",
     "post_only",
-];
-
-// Replay has no live envelope. Keep its CSV layout stable.
-const TRIGGER_COLUMNS: &[&str] = &[
     "trigger_exchange",
     "trigger_instrument",
+    "trigger_channel",
     "trigger_publisher_session_id",
     "trigger_publisher_sequence",
     "trigger_source_sequence",
 ];
-
-fn live_action_header() -> Vec<&'static str> {
-    [ACTIONS_CSV_HEADER, TRIGGER_COLUMNS].concat()
-}
 
 pub(crate) const RESPONSES_CSV_HEADER: &[&str] = &[
     "timestamp",
@@ -260,7 +253,7 @@ pub struct CsvPostTradeWriter<A, R> {
 impl CsvPostTradeWriter<BufWriter<File>, BufWriter<File>> {
     pub fn create(actions_path: &Path, responses_path: &Path) -> io::Result<Self> {
         Ok(Self {
-            actions_csv: CsvFile::create(actions_path, &live_action_header())?,
+            actions_csv: CsvFile::create(actions_path, ACTIONS_CSV_HEADER)?,
             responses_csv: CsvFile::create(responses_path, RESPONSES_CSV_HEADER)?,
             context: PostTradeCsvContext::default(),
         })
@@ -268,7 +261,7 @@ impl CsvPostTradeWriter<BufWriter<File>, BufWriter<File>> {
 
     pub fn append(actions_path: &Path, responses_path: &Path) -> io::Result<Self> {
         Ok(Self {
-            actions_csv: CsvFile::append(actions_path, &live_action_header())?,
+            actions_csv: CsvFile::append(actions_path, ACTIONS_CSV_HEADER)?,
             responses_csv: CsvFile::append(responses_path, RESPONSES_CSV_HEADER)?,
             context: PostTradeCsvContext::default(),
         })
@@ -279,7 +272,7 @@ impl<A: Write, R: Write> CsvPostTradeWriter<A, R> {
     pub fn write_action(&mut self, record: &ActionRecord) -> io::Result<()> {
         self.context.record_action(record);
         self.actions_csv
-            .write_row(|row| write_live_action_csv_row(row, record, &self.context))?;
+            .write_row(|row| write_action_csv_row(row, record, &self.context))?;
         self.actions_csv.flush()
     }
 
@@ -430,10 +423,10 @@ pub fn write_post_trade_csv_logs(
         .count();
     let mut csv_context = PostTradeCsvContext::from_records(records);
 
-    let mut actions_csv = CsvFile::create(action_log_path, &live_action_header())?;
+    let mut actions_csv = CsvFile::create(action_log_path, ACTIONS_CSV_HEADER)?;
     for record in records {
         if let PostTradeRecord::Action(record) = record {
-            actions_csv.write_row(|row| write_live_action_csv_row(row, record, &csv_context))?;
+            actions_csv.write_row(|row| write_action_csv_row(row, record, &csv_context))?;
         }
     }
     actions_csv.flush()?;
@@ -624,18 +617,11 @@ pub(crate) fn write_action_csv_row(
     match record.post_only {
         Some(value) => row.field_bool(value),
         None => row.empty_field(),
-    }
-}
-
-fn write_live_action_csv_row(
-    row: &mut CsvRow<'_, impl Write>,
-    record: &ActionRecord,
-    context: &PostTradeCsvContext,
-) -> io::Result<()> {
-    write_action_csv_row(row, record, context)?;
+    }?;
     let trigger = record.market_data_trigger.as_deref();
     row.field_option_str(trigger.map(|t| t.exchange.as_str()))?;
     row.field_option_str(trigger.map(|t| t.instrument.as_str()))?;
+    row.field_option_str(trigger.and_then(|t| t.channel.as_deref()))?;
     row.field_option_str(trigger.and_then(|t| t.publisher_session_id.as_deref()))?;
     row.field_option_u64(trigger.and_then(|t| t.publisher_sequence))?;
     row.field_option_u64(trigger.and_then(|t| t.source_sequence))
@@ -1081,12 +1067,16 @@ mod tests {
 
         let (actions, responses) = writer.into_strings();
         assert!(actions.contains("timestamp,source_event_ts,feed_receive_ts,packet_publish_ts"));
+        let post_only = ACTIONS_CSV_HEADER
+            .iter()
+            .position(|&col| col == "post_only")
+            .unwrap();
         let flags: Vec<_> = actions
             .lines()
-            .map(|line| line.rsplit(',').nth(TRIGGER_COLUMNS.len()).unwrap())
+            .map(|line| line.split(',').nth(post_only).unwrap())
             .collect();
         assert_eq!(flags, ["post_only", "false", "true", "false", ""]);
-        assert!(actions.lines().skip(1).all(|line| line.ends_with(",,,,,")));
+        assert!(actions.lines().skip(1).all(|line| line.ends_with(",,,,,,")));
         assert!(actions.contains("100,,,,,,,,,,Strategy:s,42,Quoter:q,Quoter,normal,submit"));
         assert!(responses.contains("timestamp,answer_observed_ts,venue_ts,response_apply_ts"));
         assert!(
@@ -1273,6 +1263,7 @@ mod tests {
             market_data_trigger: Some(std::sync::Arc::new(crate::MarketDataTrigger {
                 exchange: "BINANCE".to_owned(),
                 instrument: InstrumentId::from("BINANCE.BTCUSDTP"),
+                channel: Some("bbo".into()),
                 publisher_session_id: Some("session,one".to_owned()),
                 publisher_sequence: Some(0),
                 source_sequence: Some(u64::MAX),
@@ -1338,21 +1329,21 @@ mod tests {
         let (actions, responses) = writer.into_strings();
         assert!(actions.contains("100,1,2,3,4,5,6,7,8,9,Strategy:s"));
         assert!(actions.lines().next().unwrap().ends_with(
-            "trigger_exchange,trigger_instrument,trigger_publisher_session_id,trigger_publisher_sequence,trigger_source_sequence"
+            "trigger_exchange,trigger_instrument,trigger_channel,trigger_publisher_session_id,trigger_publisher_sequence,trigger_source_sequence"
         ));
         assert!(
             actions
                 .lines()
                 .nth(1)
                 .unwrap()
-                .ends_with(r#",BINANCE,BINANCE.BTCUSDTP,"session,one",0,18446744073709551615"#)
+                .ends_with(r#",BINANCE,BINANCE.BTCUSDTP,bbo,"session,one",0,18446744073709551615"#)
         );
         assert!(responses.contains("101,10,11,12,13,14,accepted"));
     }
 
     impl CsvPostTradeWriter<Vec<u8>, Vec<u8>> {
         fn create_in_memory() -> io::Result<Self> {
-            let actions_csv = CsvFile::with_header(Vec::new(), &live_action_header())?;
+            let actions_csv = CsvFile::with_header(Vec::new(), ACTIONS_CSV_HEADER)?;
             let responses_csv = CsvFile::with_header(Vec::new(), RESPONSES_CSV_HEADER)?;
             Ok(Self {
                 actions_csv,

@@ -1,6 +1,6 @@
 use crate::{MarketDataPacket, StrategyEngine, StrategyEngineCycle, StrategyEngineOrderEventCycle};
 use monte_core::{
-    ActionLifecycleTimestamps, BookEvent, InstrumentId, InternalOrderId,
+    ActionLifecycleTimestamps, BookEvent, InstrumentId, InternalOrderId, MarketDataTrigger,
     ResponseLifecycleTimestamps, SignalId, Timestamp, wall_timestamp_ns,
 };
 use monte_engine::MarketDataEngine;
@@ -11,7 +11,66 @@ use monte_feed::{BookUpdate, TradeUpdate};
 use monte_post_trade::{ActionRecord, ActionTriggerType, BboRecord, PostTradeSink};
 use monte_signals::{SignalNotification, SignalSnapshot};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// One replay packet drives all cases and their end-of-packet actions.
+/// Native archives identify the feed but have no publisher envelope.
+pub struct ReplayTrigger {
+    instrument: InstrumentId,
+    identity: std::cell::OnceCell<Arc<MarketDataTrigger>>,
+}
+
+impl ReplayTrigger {
+    pub fn from_packet(packet: &MarketDataPacket) -> Self {
+        Self {
+            instrument: packet.instrument().clone(),
+            identity: packet
+                .archived_trigger
+                .clone()
+                .map(Into::into)
+                .unwrap_or_default(),
+        }
+    }
+
+    fn attach(&self, records: &mut [ActionRecord]) {
+        if records.is_empty() {
+            return;
+        }
+        let trigger = self.identity.get_or_init(|| {
+            let exchange = self
+                .instrument
+                .as_str()
+                .split_once('.')
+                .map_or("", |(exchange, _)| exchange);
+            Arc::new(MarketDataTrigger {
+                exchange: exchange.to_owned(),
+                instrument: self.instrument.clone(),
+                channel: None,
+                publisher_session_id: None,
+                publisher_sequence: None,
+                source_sequence: None,
+            })
+        });
+        for record in records {
+            record.market_data_trigger = Some(trigger.clone());
+        }
+    }
+}
+
+fn attach_envelope(
+    records: &mut [ActionRecord],
+    trigger: impl FnOnce() -> Option<MarketDataTrigger>,
+) {
+    if !records.is_empty()
+        && let Some(trigger) = trigger()
+    {
+        let trigger = Arc::new(trigger);
+        for record in records {
+            record.market_data_trigger = Some(trigger.clone());
+        }
+    }
+}
 
 pub struct StrategyRunner<V, S> {
     pub engine: StrategyEngine,
@@ -177,14 +236,7 @@ where
             .packet_receive_ts
             .or(self.latest_market_data_receive_ts_seen);
         let mut cycle = self.engine.on_market_data_packet(packet)?;
-        if !cycle.action_records.is_empty()
-            && let Some(trigger) = trigger()
-        {
-            let trigger = std::sync::Arc::new(trigger);
-            for record in &mut cycle.action_records {
-                record.market_data_trigger = Some(trigger.clone());
-            }
-        }
+        attach_envelope(&mut cycle.action_records, trigger);
         let previous = self.current_action_lifecycle_timestamps;
         self.current_action_lifecycle_timestamps = lifecycle_timestamps;
         let result = self.handle_market_data_cycle_outputs(&cycle);
@@ -198,9 +250,11 @@ where
         packet: MarketDataPacket,
         start_ns: Timestamp,
     ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
-        let cycle = self
+        let trigger = ReplayTrigger::from_packet(&packet);
+        let mut cycle = self
             .engine
             .on_market_data_packet_with_start_time(packet, start_ns)?;
+        trigger.attach(&mut cycle.action_records);
         self.handle_market_data_cycle_outputs(&cycle)?;
         Ok(cycle)
     }
@@ -213,8 +267,9 @@ where
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
         shared_market_data: impl Into<crate::SharedFeeds<'a>>,
+        trigger: &ReplayTrigger,
     ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
-        let cycle = self.engine.on_shared_market_data_cycle(
+        let mut cycle = self.engine.on_shared_market_data_cycle(
             timestamp,
             start_ns,
             signal_notifications,
@@ -222,6 +277,7 @@ where
             books,
             shared_market_data,
         )?;
+        trigger.attach(&mut cycle.action_records);
         self.handle_market_data_cycle_outputs(&cycle)?;
         Ok(cycle)
     }
@@ -322,6 +378,7 @@ where
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
         shared_market_data: &MarketDataEngine,
+        trigger: Option<&ReplayTrigger>,
     ) -> Result<(), StrategyRunnerError<S::Error>> {
         let prior_order_request_count = cycle.order_requests.len();
         let prior_action_record_count = cycle.action_records.len();
@@ -335,6 +392,9 @@ where
             books,
             shared_market_data,
         )?;
+        if let Some(trigger) = trigger {
+            trigger.attach(&mut cycle.action_records[prior_action_record_count..]);
+        }
         self.send_requests_and_write_action_records(
             &cycle.order_requests[prior_order_request_count..],
             &cycle.action_records[prior_action_record_count..],
@@ -360,9 +420,19 @@ where
         timestamp: Timestamp,
         trigger: ActionTriggerType,
     ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
-        let cycle = self
+        self.cancel_all_for_invalid_feed_with_trigger(timestamp, trigger, || None)
+    }
+
+    pub fn cancel_all_for_invalid_feed_with_trigger(
+        &mut self,
+        timestamp: Timestamp,
+        trigger: ActionTriggerType,
+        envelope: impl FnOnce() -> Option<MarketDataTrigger>,
+    ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
+        let mut cycle = self
             .engine
             .cancel_all_for_invalid_feed(timestamp, trigger)?;
+        attach_envelope(&mut cycle.action_records, envelope);
         self.handle_market_data_cycle_outputs(&cycle)?;
         Ok(cycle)
     }

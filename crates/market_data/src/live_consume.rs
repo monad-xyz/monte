@@ -64,6 +64,20 @@ pub struct EnvelopeMeta {
     pub published_ts_ns: Option<u64>,
 }
 
+impl EnvelopeMeta {
+    /// Build the identity shared by actions from this envelope.
+    pub fn market_data_trigger(&self) -> monte_core::MarketDataTrigger {
+        monte_core::MarketDataTrigger {
+            exchange: self.exchange.clone(),
+            instrument: self.instrument.clone(),
+            channel: Some(self.channel.clone()),
+            publisher_session_id: self.publisher_session_id.clone(),
+            publisher_sequence: self.publisher_sequence,
+            source_sequence: self.source_sequence,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NatsMessage {
     pub subscription_id: u64,

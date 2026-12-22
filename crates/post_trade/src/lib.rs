@@ -224,14 +224,7 @@ impl DecisionContextRecord {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct MarketDataTrigger {
-    pub exchange: String,
-    pub instrument: InstrumentId,
-    pub publisher_session_id: Option<String>,
-    pub publisher_sequence: Option<u64>,
-    pub source_sequence: Option<u64>,
-}
+pub use monte_core::MarketDataTrigger;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActionRecord {

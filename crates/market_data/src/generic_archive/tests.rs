@@ -585,6 +585,12 @@ fn replay_preserves_distinct_update_timestamps_and_filters_without_truncating() 
                 (START + 3_000) as i64,
             )
             .unwrap();
+        // A distinct envelope at the same packet time has its own identity.
+        let mut second = make_meta(2, START + 3_000);
+        second.source_sequence = Some(u64::MAX);
+        writers
+            .write_packet(&second, &in_window_packet, (START + 3_000) as i64)
+            .unwrap();
         // A delayed envelope received in the next segment still belongs to
         // the first segment according to its embedded timestamp.
         let delayed_ts = START + 59_000_000_000;
@@ -592,13 +598,25 @@ fn replay_preserves_distinct_update_timestamps_and_filters_without_truncating() 
         let delayed = MarketDataPacket::scalar_update(ScalarUpdate::new(
             delayed_ts, instrument.as_str(), "alpha", Some(3.0),
         ));
-        writers.write_packet(&make_meta(2, received), &delayed, received as i64).unwrap();
-        writers.close_all((received + 2_000_000_000) as i64).unwrap();
-        let replay = GenericHistoricalSource.load_packets(
-            &root, &instrument, None, delayed_ts, START + 60_000_000_000, false, None,
-            #[cfg(feature = "profiling")]
-            None,
-        ).unwrap();
+        writers
+            .write_packet(&make_meta(3, received), &delayed, received as i64)
+            .unwrap();
+        writers
+            .close_all((received + 2_000_000_000) as i64)
+            .unwrap();
+        let replay = GenericHistoricalSource
+            .load_packets(
+                &root,
+                &instrument,
+                None,
+                delayed_ts,
+                START + 60_000_000_000,
+                false,
+                None,
+                #[cfg(feature = "profiling")]
+                None,
+            )
+            .unwrap();
         assert_eq!(replay.len(), 1);
         assert_eq!(replay[0].timestamp(), delayed_ts);
 
@@ -616,8 +634,17 @@ fn replay_preserves_distinct_update_timestamps_and_filters_without_truncating() 
             )
             .unwrap();
         // Row 1 is filtered out (not emitted, and does NOT truncate Row 2), and Row 2 preserves its own timestamp.
-        assert_eq!(packets.len(), 1);
-        assert_eq!(packets[0].timestamp(), in_window_ts);
+        assert_eq!(packets.len(), 2);
+        for (index, packet) in packets.into_iter().enumerate() {
+            let packet = crate::quantity_scaling::scale_packet(packet, 2.0);
+            assert_eq!(packet.timestamp(), in_window_ts);
+            let trigger = packet.archived_trigger.unwrap();
+            assert_eq!(trigger.instrument, instrument);
+            assert_eq!(trigger.channel.as_deref(), Some("default"));
+            assert_eq!(trigger.publisher_session_id.as_deref(), Some("sess-1"));
+            assert_eq!(trigger.publisher_sequence, Some(1 + index as u64));
+            assert_eq!(trigger.source_sequence, (index == 1).then_some(u64::MAX));
+        }
     });
     let _ = fs::remove_dir_all(&root);
 }

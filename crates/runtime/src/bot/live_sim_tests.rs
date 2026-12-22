@@ -959,6 +959,7 @@ fn backlog_recovery_snapshot_venue_gates_cancels_silence_empty_and_quiet_snapsho
         let trigger = action.market_data_trigger.as_ref().unwrap();
         assert_eq!(trigger.exchange, "HYPERLIQUID");
         assert_eq!(trigger.instrument, instrument);
+        assert_eq!(trigger.channel.as_deref(), Some("l2"));
         assert_eq!(trigger.publisher_session_id.as_deref(), Some("sess-1"));
         assert_eq!(trigger.publisher_sequence, Some(1));
         assert_eq!(trigger.source_sequence, None);
@@ -976,7 +977,14 @@ fn backlog_recovery_snapshot_venue_gates_cancels_silence_empty_and_quiet_snapsho
         .backlog_delivery_gate(&stale_env, stale_recv)
         .unwrap()
         .expect("stale envelope should be discarded and trigger recovery");
-    assert!(!cancel_cycles.is_empty());
+    assert_eq!(
+        cancel_cycles[0].action_records[0]
+            .market_data_trigger
+            .as_ref()
+            .unwrap()
+            .publisher_sequence,
+        Some(2)
+    );
     assert!(!runtime.runner.engine.feeds_valid());
     assert_eq!(runtime.backlog_recovery.episodes(), 1);
     assert_eq!(runtime.backlog_recovery.waiting_count(), 1);

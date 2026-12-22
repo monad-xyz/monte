@@ -264,6 +264,7 @@ fn a_submit_and_its_cancel_both_wait_for_timing() {
             Some(std::sync::Arc::new(monte_post_trade::MarketDataTrigger {
                 exchange: "BINANCE".to_owned(),
                 instrument: "BINANCE.BTCUSDTP".into(),
+                channel: None,
                 publisher_session_id: None,
                 publisher_sequence: Some(seq),
                 source_sequence: None,

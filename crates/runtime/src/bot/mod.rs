@@ -710,16 +710,6 @@ fn now_timestamp_ns() -> u64 {
     monte_core::wall_timestamp_ns()
 }
 
-fn market_data_trigger(meta: &EnvelopeMeta) -> monte_post_trade::MarketDataTrigger {
-    monte_post_trade::MarketDataTrigger {
-        exchange: meta.exchange.clone(),
-        instrument: meta.instrument.clone(),
-        publisher_session_id: meta.publisher_session_id.clone(),
-        publisher_sequence: meta.publisher_sequence,
-        source_sequence: meta.source_sequence,
-    }
-}
-
 fn action_lifecycle_from_envelope(
     meta: &EnvelopeMeta,
     packet_receive_ts: u64,
@@ -1043,7 +1033,9 @@ impl ShadowRuntime {
         {
             cycles.push(
                 self.runner
-                    .cancel_all_for_invalid_feed(now, trigger)
+                    .cancel_all_for_invalid_feed_with_trigger(now, trigger, || {
+                        Some(envelope.meta.market_data_trigger())
+                    })
                     .map_err(|error| CliError::Shadow(format!("{error:?}")))?,
             );
             self.record_market_cycles(&cycles);
@@ -1111,7 +1103,9 @@ impl ShadowRuntime {
         {
             cycles.push(
                 self.runner
-                    .cancel_all_for_invalid_feed(now, trigger)
+                    .cancel_all_for_invalid_feed_with_trigger(now, trigger, || {
+                        envelope.map(EnvelopeMeta::market_data_trigger)
+                    })
                     .map_err(|error| CliError::Shadow(format!("{error:?}")))?,
             );
         }
@@ -1400,7 +1394,7 @@ impl EventLoopHandler for ShadowRuntimeLoopHandler<'_> {
                 .on_market_data_packet_with_trigger(
                     packet,
                     self.action_lifecycle_timestamps,
-                    || self.envelope.map(market_data_trigger),
+                    || self.envelope.map(EnvelopeMeta::market_data_trigger),
                 )
                 .map_err(runner_error)?,
         );
@@ -2595,6 +2589,11 @@ mod tests {
             .on_envelope(envelope("OKX.XAUUSDTP", 4), start_ns + 1_000)
             .unwrap();
         assert!(timed_event_triggers(&cycles).contains(&ActionTriggerType::FeedGap));
+        for action in cycles.iter().flat_map(|cycle| &cycle.action_records) {
+            let trigger = action.market_data_trigger.as_ref().unwrap();
+            assert_eq!(trigger.instrument.as_str(), "OKX.XAUUSDTP");
+            assert_eq!(trigger.publisher_sequence, Some(4));
+        }
         runtime.poll_venue().unwrap();
         let hold_expiry_ns = start_ns + 1_000 + FEED_GAP_HOLD_NS;
         assert_eq!(
@@ -2618,6 +2617,12 @@ mod tests {
             timed_event_triggers(&cycles)
                 .iter()
                 .all(|trigger| *trigger == ActionTriggerType::FeedHoldReleased)
+        );
+        assert!(
+            cycles
+                .iter()
+                .flat_map(|cycle| &cycle.action_records)
+                .all(|action| action.market_data_trigger.is_none())
         );
         assert!(!runtime.feed_sequences.release_cycle_due);
         assert_eq!(runtime.runner.engine.next_deadline_ns(), None);
@@ -3183,7 +3188,7 @@ mod tests {
                 snapshot("OKX.XAUUSDTP", stale),
                 now_timestamp_ns(),
                 lifecycle,
-                None,
+                Some(&envelope_meta("OKX.XAUUSDTP", Some(5), "session-1")),
             )
             .unwrap();
         assert!(
@@ -3191,7 +3196,13 @@ mod tests {
                 .iter()
                 .flat_map(|cycle| &cycle.action_records)
                 .all(|record| record.trigger_type
-                    == monte_post_trade::ActionTriggerType::StaleFeed),
+                    == monte_post_trade::ActionTriggerType::StaleFeed
+                    && record
+                        .market_data_trigger
+                        .as_ref()
+                        .unwrap()
+                        .publisher_sequence
+                        == Some(5)),
             "only the stale-feed cancels act"
         );
         runtime.poll_venue().unwrap();

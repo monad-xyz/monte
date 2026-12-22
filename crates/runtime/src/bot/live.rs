@@ -950,7 +950,9 @@ impl<V: LiveVenue> LiveRuntime<V> {
         {
             cycles.push(
                 self.runner
-                    .cancel_all_for_invalid_feed(now, trigger)
+                    .cancel_all_for_invalid_feed_with_trigger(now, trigger, || {
+                        Some(envelope.meta.market_data_trigger())
+                    })
                     .map_err(|error| CliError::Live(format!("{error:?}")))?,
             );
             self.record_market_cycles(&cycles);
@@ -1023,7 +1025,9 @@ impl<V: LiveVenue> LiveRuntime<V> {
         {
             cycles.push(
                 self.runner
-                    .cancel_all_for_invalid_feed(now, trigger)
+                    .cancel_all_for_invalid_feed_with_trigger(now, trigger, || {
+                        envelope.map(EnvelopeMeta::market_data_trigger)
+                    })
                     .map_err(|error| CliError::Live(format!("{error:?}")))?,
             );
         }
@@ -1405,7 +1409,7 @@ impl<V: LiveVenue> EventLoopHandler for LiveRuntimeLoopHandler<'_, V> {
                 .on_market_data_packet_with_trigger(
                     packet,
                     self.action_lifecycle_timestamps,
-                    || self.envelope.map(market_data_trigger),
+                    || self.envelope.map(EnvelopeMeta::market_data_trigger),
                 )
                 .map_err(|error| CliError::Live(format!("{error:?}")))?,
         );
