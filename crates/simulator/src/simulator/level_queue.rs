@@ -489,22 +489,36 @@ impl LevelBook {
         Arc::ptr_eq(&self.quantities, &other.quantities)
     }
 
-    // Release all readers before the writer applies a delta. No case can
+    // Full snapshots replace all public history. Partial images preserve
+    // deeper levels and prints, so only start sharing from an empty book.
+    pub(super) fn can_follow_snapshot(&self, source: &Self) -> bool {
+        self.feed.images == source.feed.images
+            && (!self.feed.images
+                || self.shares_depth(source)
+                || (self.quantities.is_empty()
+                    && source.quantities.is_empty()
+                    && self.traded.is_empty()
+                    && source.traded.is_empty()))
+    }
+
+    // Release all readers before the writer updates depth. No case can
     // run an order against the placeholder between detach and follow.
     pub(super) fn detach_depth(&mut self) {
         static EMPTY: LazyLock<Arc<BTreeMap<LevelKey, f64>>> = LazyLock::new(Arc::default);
         self.quantities = Arc::clone(&EMPTY);
     }
 
-    pub(super) fn follow_lighter(&mut self, source: &Self, changes: &[BookUpdate]) {
-        debug_assert!(!self.feed.images && self.feed.book_lead_ns == 0);
+    pub(super) fn follow_depth(&mut self, source: &Self, changes: &[BookUpdate]) {
+        debug_assert_eq!(self.feed.book_lead_ns, 0);
+        // A diff switches a partial-image feed to incremental depth.
+        self.feed.images = source.feed.images;
         self.quantities = Arc::clone(&source.quantities);
         self.best_bid_bound = source.best_bid_bound;
         self.best_ask_bound = source.best_ask_bound;
         self.deepest_bid = source.deepest_bid;
         self.deepest_ask = source.deepest_ask;
         self.awaiting_seed = source.awaiting_seed;
-        // Lighter prints have no case-specific reduction cutoffs. Only
+        // These feeds have no case-specific reduction cutoffs. Only
         // simulated consumption depends on which orders this case sent.
         self.traded.clone_from(&source.traded);
         self.earliest_traded_ts = source.earliest_traded_ts;
@@ -1251,13 +1265,36 @@ mod tests {
     };
 
     #[test]
+    fn partial_images_keep_deeper_levels_private_until_histories_match() {
+        let mut first = LevelBook::new(IMAGES);
+        let mut second = LevelBook::new(IMAGES);
+        assert!(second.can_follow_snapshot(&first));
+        first.apply_image(&image(&[(98.0, 5.0)], &[]));
+        second.apply_image(&image(&[(98.0, 3.0)], &[]));
+        assert!(!second.can_follow_snapshot(&first));
+        let shallow = image(&[(99.0, 2.0)], &[]);
+        first.apply_image(&shallow);
+        second.apply_image(&shallow);
+        let key = LevelKey::new(Side::Buy, 98.0);
+        assert_eq!(first.level(key), Some(5.0));
+        assert_eq!(second.level(key), Some(3.0));
+
+        // Once both feeds switch to diffs, a full snapshot can reunite them.
+        let change = BookUpdate::new(1, Side::Buy, 99.0, 2.0, 1.0);
+        first.apply_changes(1, std::slice::from_ref(&change));
+        assert!(!second.can_follow_snapshot(&first));
+        second.apply_changes(1, &[change]);
+        assert!(second.can_follow_snapshot(&first));
+    }
+
+    #[test]
     fn shared_depth_keeps_consumption_private_across_deletes_and_refills() {
         let mut first = LevelBook::new(CHANGES);
         let mut second = LevelBook::new(CHANGES);
         let key = LevelKey::new(Side::Sell, 10.0);
         let ask = |qty| BookUpdate::new(0, Side::Sell, 10.0, 0.0, qty);
         first.apply_changes(0, &[ask(8.0)]);
-        second.follow_lighter(&first, &[]);
+        second.follow_depth(&first, &[]);
         first.aggress(key, 1.0);
         second.aggress(key, 6.0);
         for (qty, expected) in [(4.0, 4.0), (0.0, 0.0)] {
@@ -1265,7 +1302,7 @@ mod tests {
             second.detach_depth();
             assert_eq!(Arc::strong_count(&first.quantities), 1);
             first.apply_changes(1, &changes);
-            second.follow_lighter(&first, &changes);
+            second.follow_depth(&first, &changes);
             assert!(second.shares_depth(&first));
             assert_eq!(second.aggressed_at(key), expected);
             assert_eq!(first.aggressed_at(key), qty.min(1.0));

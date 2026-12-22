@@ -170,7 +170,7 @@ impl MultiInstrumentOrderBookExchangeSimulator {
     }
 
     /// Replay one packet across independent strategies. Only homogeneous
-    /// single-instrument Lighter cases can share recorded depth.
+    /// single-instrument cases with compatible level feeds can share depth.
     /// Feed every case the same sequence of packets, including trade prints,
     /// from the initial snapshot onward.
     pub fn replay_batch<T>(
@@ -180,7 +180,10 @@ impl MultiInstrumentOrderBookExchangeSimulator {
         packet: &MarketDataPacket,
     ) {
         if cases.len() > 1
-            && SourceExchange::from_instrument(packet.instrument()) == SourceExchange::Lighter
+            && venue(&mut cases[0])
+                .simulators
+                .get(packet.instrument())
+                .is_some_and(OrderBookExchangeSimulator::can_share_depth)
         {
             let count = cases.len();
             let mut sims = Vec::with_capacity(count);
@@ -202,7 +205,7 @@ impl MultiInstrumentOrderBookExchangeSimulator {
                     .iter()
                     .all(|s| s.config().timeline() == sims[0].config().timeline())
             {
-                OrderBookExchangeSimulator::replay_lighter_batch(&mut sims, packet);
+                OrderBookExchangeSimulator::replay_level_batch(&mut sims, packet);
                 return;
             }
         }

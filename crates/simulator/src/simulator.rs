@@ -647,10 +647,20 @@ impl OrderBookExchangeSimulator {
         }
     }
 
-    /// All cases have the same Lighter instrument and simulator timeline.
-    /// Full images establish a common history. Deltas require pointer
-    /// identity so cases with divergent depth take the ordinary update path.
-    pub(crate) fn replay_lighter_batch(cases: &mut [&mut Self], packet: &MarketDataPacket) {
+    /// Book-leading feeds reconcile delayed trades against reductions tagged
+    /// with each case's order sequence. Transformed books have their own models.
+    pub(crate) fn can_share_depth(&self) -> bool {
+        matches!(self.queue_model, QueueModel::Levels(feed)
+            if feed.book_lead_ns == 0 && !feed.is_kalshi && !feed.is_kraken_futures)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_depth_with(&self, other: &Self) -> bool {
+        self.level_book.shares_depth(&other.level_book)
+    }
+
+    /// All cases have the same eligible instrument and simulator timeline.
+    pub(crate) fn replay_level_batch(cases: &mut [&mut Self], packet: &MarketDataPacket) {
         let (first, rest) = cases.split_first_mut().unwrap();
         for update in packet.updates() {
             let snapshot = update.as_book_snapshot();
@@ -667,12 +677,16 @@ impl OrderBookExchangeSimulator {
                 s.instrument == first.instrument && !(s.bids.is_empty() && s.asks.is_empty())
             });
             let shared = update.instrument() == &first.instrument
-                && (image.is_some()
-                    || (delta.is_some()
+                && if image.is_some() {
+                    rest.iter()
+                        .all(|s| s.level_book.can_follow_snapshot(&first.level_book))
+                } else {
+                    delta.is_some()
                         && !first.level_book.recovering()
                         && rest
                             .iter()
-                            .all(|s| s.level_book.shares_depth(&first.level_book))));
+                            .all(|s| s.level_book.shares_depth(&first.level_book))
+                };
             if !shared {
                 first.on_market_data_update(update);
                 for case in &mut *rest {
@@ -684,9 +698,8 @@ impl OrderBookExchangeSimulator {
                 case.advance_to(update.timestamp());
                 if let Some(snapshot) = image {
                     case.advance_to(snapshot.timestamp);
-                } else {
-                    case.level_book.detach_depth();
                 }
+                case.level_book.detach_depth();
             }
             first.on_market_data_update(update);
             let (at, changes) = if let Some(snapshot) = image {
@@ -696,7 +709,7 @@ impl OrderBookExchangeSimulator {
             };
             for case in &mut *rest {
                 case.level_book.next_order_sequence = case.next_order_sequence;
-                case.level_book.follow_lighter(&first.level_book, changes);
+                case.level_book.follow_depth(&first.level_book, changes);
                 case.update_level_queues(at, None);
                 case.fill_level_crosses(at);
             }
