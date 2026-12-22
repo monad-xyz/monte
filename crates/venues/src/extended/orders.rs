@@ -78,6 +78,12 @@ pub(crate) struct TrackedOrder {
     pub terminal: bool,
 }
 
+impl TrackedOrder {
+    fn fully_filled(&self) -> bool {
+        self.filled_qty + 1e-12 >= self.qty
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WsOrder {
@@ -260,6 +266,13 @@ impl OrderTracker {
             .get(external_id)
             .and_then(|id| self.orders.get(id))
             .is_some_and(|order| order.terminal)
+    }
+
+    pub(crate) fn needs_fill_replay(&self, external_id: &str) -> bool {
+        self.external_to_internal
+            .get(external_id)
+            .and_then(|id| self.orders.get(id))
+            .is_some_and(|order| !order.fully_filled())
     }
 
     pub(crate) fn mark_terminal(&mut self, id: &InternalOrderId) {
@@ -484,7 +497,7 @@ impl OrderTracker {
         }
 
         order.filled_qty += qty;
-        let left_book = order.filled_qty + 1e-12 >= order.qty;
+        let left_book = order.fully_filled();
         if left_book {
             order.terminal = true;
         }

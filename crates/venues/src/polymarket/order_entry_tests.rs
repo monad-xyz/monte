@@ -48,6 +48,7 @@ struct FakeClobState {
     unmatched_next_order: bool,
     cancel_market_orders_calls: usize,
     heartbeat_delay: Duration,
+    order_delay: Duration,
     heartbeat_ids: Vec<Value>,
     heartbeat_mismatches: usize,
     http_requests: usize,
@@ -229,6 +230,10 @@ async fn handle_http_connection(stream: &mut tokio::net::TcpStream, state: &Arc<
     let body = String::from_utf8_lossy(&raw[body_start..body_end]);
 
     let (status, resp_body) = route_http(method, path, query, &body, state);
+    if path == "/order" && method == "POST" {
+        let delay = state.lock().unwrap().order_delay;
+        tokio::time::sleep(delay).await;
+    }
     if path == "/v1/heartbeats" {
         let delay = state.lock().unwrap().heartbeat_delay;
         tokio::time::sleep(delay).await;
@@ -705,6 +710,36 @@ fn reconnect_preserves_heartbeat_and_retries_with_expected_id() {
     let state = server.state.lock().unwrap();
     assert_eq!(state.heartbeat_ids, [json!(""), json!("id-1"), json!("expected")]);
     assert_eq!(state.ws_connections, 2);
+}
+
+#[test]
+fn slow_order_crossing_heartbeat_expiry_reconciles_before_queued_submit() {
+    let server = FakeClobServer::start(FakeClobState {
+        order_delay: Duration::from_secs(11),
+        ..Default::default()
+    });
+    let mut config = server.config();
+    config.enable_heartbeats = true;
+    let (mut venue, _) =
+        connect_polymarket_live_venue_with_limits(config, RecoveryLimits::default()).unwrap();
+    for id in ["slow", "queued"] {
+        venue.submit(submit_req(id, Side::Buy, 0.50, 10.0, OrderType::Limit, true)).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(16);
+    while server.state.lock().unwrap().heartbeat_ids.len() < 2 {
+        venue.check_health().unwrap();
+        assert!(Instant::now() < deadline, "heartbeat was not restored");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.submitted_orders.len(), 1);
+    assert_eq!(state.cancel_market_orders_calls, 1);
+    assert_eq!(state.ws_connections, 2);
+    assert!(state.open_orders.is_empty());
+    assert!(venue.poll().iter().any(|event| matches!(
+        event, OrderEvent::Rejected { internal_order_id, reason: RejectReason::Reconnecting(_), .. }
+            if internal_order_id.as_str() == "queued"
+    )));
 }
 
 #[test]

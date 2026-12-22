@@ -56,6 +56,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(10);
 const WS_SILENCE_TIMEOUT: Duration = Duration::from_secs(30);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+const HEARTBEAT_EXPIRY: Duration = Duration::from_secs(10);
 const FAILED_SETTLEMENT_GRACE: Duration = Duration::from_secs(90);
 const BALANCE_TOLERANCE: f64 = 1e-4;
 
@@ -272,6 +273,7 @@ pub(crate) fn connect_polymarket_live_venue_with_limits(
                 untimed: UntimedRequests::default(),
                 next_salt: initial_salt(),
                 heartbeat_id: None,
+                heartbeat_started: Instant::now(),
                 pending_ambiguous_submit: None,
                 limits,
             };
@@ -376,6 +378,7 @@ struct PolymarketWorker {
     untimed: UntimedRequests,
     next_salt: u64,
     heartbeat_id: Option<String>,
+    heartbeat_started: Instant,
     pending_ambiguous_submit: Option<(monte_core::InternalOrderId, String)>,
     limits: RecoveryLimits,
 }
@@ -426,8 +429,8 @@ impl PolymarketWorker {
 
     async fn refresh_heartbeat(&mut self) -> Result<(), String> {
         if self.enable_heartbeats {
-            // The venue expires registrations after ten seconds. Reserve a
-            // full refresh interval even if the first response was delayed.
+            // Request start is a conservative lower bound on acceptance time.
+            let started = Instant::now();
             let response = tokio::time::timeout(
                 HEARTBEAT_INTERVAL,
                 self.rest.post_heartbeat(self.heartbeat_id.as_deref()),
@@ -436,6 +439,7 @@ impl PolymarketWorker {
             .map_err(|_| "Polymarket heartbeat timed out".to_owned())?
             .map_err(|err| format!("Polymarket heartbeat failed: {err}"))?;
             self.heartbeat_id = Some(response.heartbeat_id);
+            self.heartbeat_started = started;
         }
         Ok(())
     }
@@ -448,16 +452,33 @@ impl PolymarketWorker {
     ) -> SessionEnd {
         let mut ping_tick = interval(WS_PING_INTERVAL);
         ping_tick.tick().await;
-        let mut hb_tick = interval(HEARTBEAT_INTERVAL);
-        hb_tick.tick().await;
         let mut last_rx = Instant::now();
 
         loop {
+            // A REST command can block this loop longer than the registration
+            // lasts. A later successful heartbeat cannot undo a queued cancel-all.
+            let refresh_at = self.heartbeat_started + HEARTBEAT_INTERVAL;
+            let expires_at = self.heartbeat_started + HEARTBEAT_EXPIRY;
+            if self.enable_heartbeats && Instant::now() >= refresh_at {
+                if Instant::now() >= expires_at {
+                    return live_session::disconnected("heartbeat may have expired".to_owned());
+                }
+                match tokio::time::timeout_at(expires_at, self.refresh_heartbeat()).await {
+                    Ok(Ok(())) if Instant::now() < expires_at => continue,
+                    Ok(Err(err)) => return live_session::disconnected(err),
+                    _ => return live_session::disconnected("heartbeat renewal crossed expiry".to_owned()),
+                }
+            }
             tokio::select! {
                 cmd = commands.recv() => {
                     let Some(command) = cmd else {
                         return SessionEnd::Shutdown;
                     };
+                    // The worker may have been suspended while waiting in select.
+                    if self.enable_heartbeats && Instant::now() >= expires_at {
+                        live_session::reject_command_during_recovery(command, output, VENUE_NAME);
+                        return live_session::disconnected("heartbeat may have expired".to_owned());
+                    }
                     match self.handle_command(command, output).await {
                         Ok(None) => {}
                         Ok(Some(end)) => return end,
@@ -518,11 +539,7 @@ impl PolymarketWorker {
                         return live_session::disconnected(format!("PING failed: {err}"));
                     }
                 }
-                _ = hb_tick.tick(), if self.enable_heartbeats => {
-                    if let Err(err) = self.refresh_heartbeat().await {
-                        return live_session::disconnected(err);
-                    }
-                }
+                _ = tokio::time::sleep_until(refresh_at), if self.enable_heartbeats => {}
             }
         }
     }

@@ -437,6 +437,7 @@ impl Session {
                         }
                     }
                     Ok(Err(reason)) => {
+                        let reconnect = matches!(reason, RejectReason::Reconnecting(_));
                         let events = self.orders.on_submit_reject(
                             &req.internal_order_id,
                             reason,
@@ -445,9 +446,12 @@ impl Session {
                         for ev in events {
                             self.output.emit(ev);
                         }
+                        if reconnect {
+                            return Some(disconnected("Travix submit authentication refused".to_owned()));
+                        }
                     }
                     Err(err) => {
-                        // Transport/401 error: recover to verify whether order landed.
+                        // The submit may have reached the venue.
                         return Some(disconnected(err));
                     }
                 }

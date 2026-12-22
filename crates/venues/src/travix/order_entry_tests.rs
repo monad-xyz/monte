@@ -39,6 +39,7 @@ fn btc_def() -> MarketDefinition {
 #[derive(Default)]
 struct FakeState {
     next_order_id: u64,
+    position_reads: usize,
     delay_after_gateway_error: bool,
     hidden_order: Option<(String, Value)>,
     open_orders: HashMap<String, Value>,
@@ -227,7 +228,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
             let mut st = state.lock().unwrap();
             if let Some((code, msg)) = st.reject_next_submit.take() {
                 (
-                    "200 OK",
+                    if code == 401 { "401 Unauthorized" } else { "200 OK" },
                     json!({
                         "error": {"code": code, "message": msg}
                     }),
@@ -293,7 +294,8 @@ async fn handle_http(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
             )
         }
         ("GET", "/api/v1/position") => {
-            let st = state.lock().unwrap();
+            let mut st = state.lock().unwrap();
+            st.position_reads += 1;
             (
                 "200 OK",
                 json!({
@@ -551,6 +553,45 @@ fn submit_fill_cancel_reject_and_every_request_is_timed_sent_or_not() {
     assert_eq!(timings.len(), 1);
     assert_eq!(timings[0].internal_order_id.as_str(), "ord-2");
     assert!(timings[0].timing.send_start_ts.is_some());
+}
+
+#[test]
+fn auth_refusal_settles_submit_and_recovers_after_login() {
+    for code in [401, 4001] {
+        let server = FakeTravixServer::start(FakeState {
+            reject_next_submit: Some((code, "token expired".into())),
+            ..Default::default()
+        });
+        let signer = TravixSigner::from_private_key_hex(TEST_KEY).unwrap();
+        let mut venue =
+            spawn_live_venue_with(test_config(&server), signer, RecoveryLimits::default()).unwrap();
+        venue.submit(submit_req("refused", Side::Buy, 50000.0, 0.002, true)).unwrap();
+        let events = wait_events(&mut venue, 1);
+        assert!(matches!(
+            &events[0].event,
+            OrderEvent::Rejected { reason: RejectReason::Reconnecting(_), .. }
+        ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.state.lock().unwrap().position_reads < 2 {
+            venue.check_health().unwrap();
+            assert!(Instant::now() < deadline, "no position check after login");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // A command racing the final recovery drain can still be refused locally.
+        loop {
+            venue.submit(submit_req("fresh", Side::Buy, 50000.0, 0.002, true)).unwrap();
+            let events = wait_events(&mut venue, 1);
+            match &events[0].event {
+                OrderEvent::Accepted { .. } => break,
+                OrderEvent::Rejected { reason: RejectReason::Reconnecting(_), .. } => {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                event => panic!("unexpected event {event:?}"),
+            }
+        }
+        assert_eq!(server.state.lock().unwrap().next_order_id, 1);
+    }
 }
 
 #[test]

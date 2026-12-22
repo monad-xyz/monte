@@ -131,6 +131,12 @@ impl RestClient {
             .await
             .map_err(|err| format!("Travix POST /api/v1/order: {}", err.without_url()))?;
         let status = resp.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            // The status alone settles the submit even if reading the body fails.
+            return Ok(Err(RejectReason::Reconnecting(
+                "Travix submit refused (HTTP 401)".to_owned(),
+            )));
+        }
         let body = resp
             .text()
             .await
@@ -303,10 +309,11 @@ fn parse_order_response(
             && !err.is_ok()
         {
             if is_auth_error(err.code, &err.message) {
-                return Err(format!(
-                    "Travix {context} auth error {}: {}",
-                    err.code, err.message
-                ));
+                let message = format!("Travix {context} auth error {}: {}", err.code, err.message);
+                if context.starts_with("POST ") {
+                    return Ok(Err(RejectReason::Reconnecting(message)));
+                }
+                return Err(message);
             }
             return Ok(Err(classify_reject(err.code, &err.message)));
         }

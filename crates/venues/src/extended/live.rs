@@ -162,6 +162,13 @@ async fn connect_account_ws(
 pub fn connect_extended_live_venue(
     config: ExtendedLiveConfig,
 ) -> Result<(WorkerVenue, ExtendedStartupInfo), ExecutionError> {
+    connect_with_reconnect_limit(config, RECONNECT_LIMIT)
+}
+
+pub(super) fn connect_with_reconnect_limit(
+    config: ExtendedLiveConfig,
+    reconnect_limit: Duration,
+) -> Result<(WorkerVenue, ExtendedStartupInfo), ExecutionError> {
     let (tx, rx) = mpsc::channel::<WorkerCommand>(COMMAND_CAPACITY);
     spawn_session_with(
         "Extended",
@@ -293,7 +300,7 @@ pub fn connect_extended_live_venue(
                 untimed: UntimedRequests::default(),
             };
 
-            Ok((info, run_worker(state, ws, rx, output)))
+            Ok((info, run_worker(state, ws, rx, output, reconnect_limit)))
         },
     )
 }
@@ -655,8 +662,8 @@ impl SessionState {
         rx: &mut mpsc::Receiver<WorkerCommand>,
         output: &WorkerOutput,
         reason: &str,
+        deadline: Instant,
     ) -> Result<crate::live_session::Socket, Interrupt> {
-        let deadline = Instant::now() + RECONNECT_LIMIT;
         let rest = self.rest.clone();
         let uncertain = self.pending_submit.is_some();
         let recovery = async {
@@ -672,7 +679,7 @@ impl SessionState {
             .ok_or(Interrupt::Shutdown)?
             .map_err(|err| Interrupt::Lost(format!("Extended reconnect after {reason}: {err}")))?;
             self.settle_after_reconnect(rx, output, deadline).await?;
-            Ok(socket)
+            Ok::<_, Interrupt>(socket)
         };
         tokio::pin!(recovery);
 
@@ -680,17 +687,21 @@ impl SessionState {
         // the backstop running through both WS retries and REST settlement.
         let mut refresh = interval(DMS_REFRESH_INTERVAL);
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
+        let socket = loop {
             tokio::select! {
                 biased;
-                result = &mut recovery => return result,
+                result = &mut recovery => break result?,
                 _ = refresh.tick(), if uncertain => {
                     rest.set_deadmanswitch(DMS_COUNTDOWN_SECS).await.map_err(|err| {
                         Interrupt::Lost(format!("Extended recovery switch refresh failed: {err}"))
                     })?;
                 }
             }
-        }
+        };
+        rest.set_deadmanswitch(DMS_COUNTDOWN_SECS)
+            .await
+            .map_err(|err| Interrupt::Lost(format!("Extended re-arm failed: {err}")))?;
+        Ok(socket)
     }
 
     async fn settle_after_reconnect(
@@ -737,20 +748,20 @@ impl SessionState {
 
             // Placement can finish after the first successful snapshot. Never
             // infer rejection from absence while the submit is unresolved.
-            if let Some(id) = &self.pending_submit
-                && !self.tracker.is_terminal_external_id(id)
-                && !open.iter().any(|o| &o.external_id == id)
-                && !history.iter().any(|o| {
-                    &o.external_id == id
-                        && matches!(
-                            o.status.as_str(),
-                            "FILLED" | "REJECTED" | "CANCELLED" | "EXPIRED"
-                        )
-                })
-            {
-                if Instant::now() >= deadline {
-                    return Err(Interrupt::Lost(format!("Extended submit {id} still unresolved")));
-                }
+            let unresolved = self.pending_submit.as_ref().is_some_and(|id| {
+                !self.tracker.is_terminal_external_id(id)
+                    && !open.iter().any(|o| &o.external_id == id)
+                    && !history.iter().any(|o| {
+                        &o.external_id == id
+                            && matches!(o.status.as_str(), "REJECTED" | "CANCELLED" | "EXPIRED")
+                    })
+            });
+            // History can lead the trade feed, even when the earlier open
+            // snapshot still lists the order. Only trades account for inventory.
+            let missing_fills = history.iter().any(|o| {
+                o.status == "FILLED" && self.tracker.needs_fill_replay(&o.external_id)
+            });
+            if unresolved || missing_fills {
                 wait_poll_commands(Duration::from_millis(250), rx, output, "Extended").await?;
                 continue;
             }
@@ -874,6 +885,7 @@ async fn run_worker(
     mut ws: crate::live_session::Socket,
     mut rx: mpsc::Receiver<WorkerCommand>,
     mut output: WorkerOutput,
+    reconnect_limit: Duration,
 ) {
     loop {
         let end = run_session(&mut state, &mut ws, &mut rx, &output).await;
@@ -889,7 +901,16 @@ async fn run_worker(
                 return;
             }
             SessionEnd::Disconnected(reason) => {
-                let err = match state.recover(&mut rx, &output, &reason).await {
+                // The retry helpers bound retry starts. Also bound in-flight
+                // reads, switch refreshes and the final re-arm.
+                let deadline = Instant::now() + reconnect_limit;
+                let recovery = state.recover(&mut rx, &output, &reason, deadline);
+                let result = tokio::time::timeout_at(deadline, recovery)
+                    .await
+                    .unwrap_or_else(|_| Err(Interrupt::Lost(format!(
+                        "Extended recovery timed out after {reason}"
+                    ))));
+                let err = match result {
                     Ok(socket) => {
                         ws = socket;
                         None
@@ -904,12 +925,6 @@ async fn run_worker(
                 if let Some(err) = err {
                     let _ = state.rest.mass_cancel_market(&state.config.market_name).await;
                     output.stop(err);
-                    drain_after_fatal(&mut rx, &output).await;
-                    return;
-                }
-                if let Err(err) = state.rest.set_deadmanswitch(DMS_COUNTDOWN_SECS).await {
-                    let _ = state.rest.mass_cancel_market(&state.config.market_name).await;
-                    output.stop(ExecutionError::new(format!("Extended re-arm failed: {err}")));
                     drain_after_fatal(&mut rx, &output).await;
                     return;
                 }
