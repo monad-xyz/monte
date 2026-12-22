@@ -28,6 +28,7 @@ fn the_grant_matches_the_sdk_typed_data() {
         owner: owner.address(),
         signer: parse_address(WALLET).unwrap(),
         nonce: 4,
+        expiry: 0, // Preserve the original SDK reference vector.
         deadline: 1_720_000_300,
     };
     assert_eq!(
@@ -45,7 +46,19 @@ fn the_grant_matches_the_sdk_typed_data() {
     assert_eq!(payload["authorizer"], OWNER);
     assert_eq!(payload["signer"], WALLET);
     assert_eq!(payload["permissions"], "1");
-    assert_eq!(payload["expiry"], "0");
+    assert_eq!(
+        grant.verify_signature(&hex::encode(signature)).unwrap(),
+        signature
+    );
+    let timed = Grant {
+        expiry: 1_720_086_400,
+        ..grant
+    };
+    assert!(timed.verify_signature(&hex::encode(signature)).is_err());
+    let timed_signature = owner.sign_digest(&timed.digest()).unwrap();
+    assert_eq!(timed.typed_data()["message"]["expiry"], "1720086400");
+    assert_eq!(timed.payload(&timed_signature)["expiry"], "1720086400");
+    assert!(timed.verify_signature("bad").is_err());
 }
 
 #[test]
@@ -82,7 +95,7 @@ fn the_owner_key_cannot_be_its_own_trading_key() {
         "http://127.0.0.1:1",
         Some("http://relay".into()),
         Some(143),
-        &key(1),
+        WALLET,
         &key(1),
     )
     .err()
@@ -116,8 +129,7 @@ fn a_fresh_key_is_delegated_and_granted_in_one_relay_request() {
     let mut script = login_script("2099-01-01T00:00:00Z");
     script.push(broadcast(&hash("aa")));
     let (relay_url, relay_server) = mock_relay(script);
-    let onboarding =
-        Onboarding::new(&rpc_url, Some(relay_url), Some(143), &key(2), &key(1)).unwrap();
+    let onboarding = Onboarding::new(&rpc_url, Some(relay_url), Some(143), OWNER, &key(1)).unwrap();
 
     let plan = onboarding.plan().unwrap();
     assert_eq!(
@@ -131,7 +143,33 @@ fn a_fresh_key_is_delegated_and_granted_in_one_relay_request() {
             needs_grant: true,
         }
     );
-    let outcome = onboarding.execute(&plan).unwrap();
+    assert!(onboarding.execute(&plan, 0, |_| unreachable!()).is_err());
+    let mut expiry = Value::Null;
+    let outcome = onboarding
+        .execute(&plan, 2, |data| {
+            assert_eq!(data["primaryType"], "AuthorizeAccountSigner");
+            assert_eq!(data["message"]["signer"], WALLET);
+            assert_eq!(data["message"]["authorizer"], OWNER);
+            assert_eq!(data["domain"]["chainId"], 143);
+            let message = &data["message"];
+            expiry = message["expiry"].clone();
+            let grant = Grant {
+                account_core: parse_address(MAINNET_CORE).unwrap(),
+                chain_id: 143,
+                owner: parse_address(OWNER).unwrap(),
+                signer: parse_address(WALLET).unwrap(),
+                nonce: 4,
+                expiry: expiry.as_str().unwrap().parse().unwrap(),
+                deadline: message["deadline"].as_str().unwrap().parse().unwrap(),
+            };
+            assert_eq!(
+                grant.expiry,
+                grant.deadline - GRANT_DEADLINE_SECS + 2 * 86_400
+            );
+            let owner = EvmLocalSigner::from_private_key_hex(&key(2)).unwrap();
+            Ok(hex::encode(owner.sign_digest(&grant.digest()).unwrap()))
+        })
+        .unwrap();
 
     assert_eq!(
         outcome,
@@ -154,6 +192,7 @@ fn a_fresh_key_is_delegated_and_granted_in_one_relay_request() {
         Some("/relay/ws?account_id=12")
     );
     assert_eq!(send["payload"]["nonce"], "4");
+    assert_eq!(send["payload"]["expiry"], expiry);
     assert_eq!(send["authorization7702"]["nonce"], "7");
     assert_eq!(send["authorization7702"]["authority"], WALLET);
 }
@@ -170,7 +209,7 @@ fn a_key_delegated_elsewhere_is_refused() {
         &rpc_url,
         Some("http://127.0.0.1:1".into()),
         Some(143),
-        &key(2),
+        OWNER,
         &key(1),
     )
     .unwrap();
@@ -188,7 +227,7 @@ fn an_owner_without_an_account_must_deposit_first() {
         &rpc_url,
         Some("http://127.0.0.1:1".into()),
         Some(143),
-        &key(2),
+        OWNER,
         &key(1),
     )
     .unwrap();
