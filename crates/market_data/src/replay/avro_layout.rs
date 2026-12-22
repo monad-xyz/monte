@@ -78,7 +78,12 @@ pub(super) fn array<T>(
         if count == 0 {
             return Ok(items);
         }
-        items.reserve(count.min(4096));
+        // Most arrays fit in one block. Avoid spare capacity for small cached updates.
+        if items.is_empty() {
+            items.reserve_exact(count.min(4096));
+        } else {
+            items.reserve(count.min(4096));
+        }
         for _ in 0..count {
             items.push(read(input)?);
         }
