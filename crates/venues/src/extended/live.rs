@@ -288,6 +288,7 @@ pub fn connect_extended_live_venue(
                 max_fee_rate,
                 starting_position,
                 tracker,
+                pending_submit: None,
                 next_nonce: initial_nonce(),
                 untimed: UntimedRequests::default(),
             };
@@ -319,6 +320,7 @@ struct SessionState {
     max_fee_rate: String,
     starting_position: f64,
     tracker: OrderTracker,
+    pending_submit: Option<String>,
     next_nonce: u64,
     untimed: UntimedRequests,
 }
@@ -581,13 +583,13 @@ impl SessionState {
         let send_done = res.is_ok().then(now_timestamp_ns);
         self.untimed.sent(output, [&id], send_start, send_done);
 
-        match res {
+        let reason = match res {
+            Ok((status, text))
+                if status >= 500 || serde_json::from_str::<ApiEnvelope<Value>>(&text).is_err() =>
+            {
+                format!("Extended submit HTTP {status}: outcome unknown")
+            }
             Ok((status, text)) => {
-                if status >= 500 || serde_json::from_str::<ApiEnvelope<Value>>(&text).is_err() {
-                    return Some(disconnected(format!(
-                        "Extended submit HTTP {status}: outcome unknown"
-                    )));
-                }
                 if let Some(reason) = parse_rest_reject(status, &text, is_replace, false) {
                     self.emit_submit_reject(id, reason, parent_id.as_ref(), output);
                     return None;
@@ -598,16 +600,12 @@ impl SessionState {
                     self.tracker.record_venue_id(&id, data.id);
                     return None;
                 }
-                Some(disconnected("Extended submit missing order ID".to_owned()))
+                "Extended submit missing order ID".to_owned()
             }
-            Err(err) => {
-                // Ambiguous transport error: order may have reached Extended. Leave it
-                // non-terminal and reconcile via REST instead of falsely marking NotSent.
-                Some(disconnected(format!(
-                    "Extended order submit transport error (outcome unknown): {err}"
-                )))
-            }
-        }
+            Err(err) => format!("Extended order submit transport error (outcome unknown): {err}"),
+        };
+        self.pending_submit = Some(ext_id);
+        Some(disconnected(reason))
     }
 
     fn handle_ws_text(&mut self, text: &str, output: &WorkerOutput) -> Result<(), ExecutionError> {
@@ -668,6 +666,20 @@ impl SessionState {
             async || {
                 let open = rest.fetch_open_orders(Some(market)).await?;
                 let history = rest.fetch_order_history(market).await?;
+                // Placement can finish after the first successful snapshot. Never
+                // infer rejection from absence while the submit is unresolved.
+                if let Some(id) = &self.pending_submit
+                    && !open.iter().any(|o| &o.external_id == id)
+                    && !history.iter().any(|o| {
+                        &o.external_id == id
+                            && matches!(
+                                o.status.as_str(),
+                                "FILLED" | "REJECTED" | "CANCELLED" | "EXPIRED"
+                            )
+                    })
+                {
+                    return Err(format!("Extended submit {id} still unresolved"));
+                }
                 Ok((open, history, rest.fetch_trades(market).await?))
             },
         )
@@ -675,6 +687,7 @@ impl SessionState {
         .ok_or(Interrupt::Shutdown)?
         .map_err(Interrupt::Lost)?;
         let now = now_timestamp_ns();
+        self.pending_submit = None;
         // 1. Index open orders and order history FIRST, before replaying trades
         //    (in case a REST trade omits externalOrderId).
         self.tracker.index_venue_ids(&open);
@@ -921,6 +934,9 @@ async fn shutdown_cleanup(state: &SessionState) {
         && let Err(err) = state.rest.mass_cancel_market(&state.config.market_name).await
     {
         eprintln!("Extended shutdown cancel failed, leaving switch armed: {err}");
+        return;
+    }
+    if state.pending_submit.is_some() {
         return;
     }
     // The switch covers the account. Only disarm on a confirmed empty account.

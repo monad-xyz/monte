@@ -64,6 +64,8 @@ struct FakeState {
     dms_countdowns: Vec<u64>,
     fail_dms: bool,
     fail_after_placement: bool,
+    delayed_placement: bool,
+    hidden_order: Option<Value>,
     next_venue_id: u64,
     reject_next_place: Option<(u16, Value)>,
     /// Paths whose next `GET` fails with a 503.
@@ -281,7 +283,11 @@ fn handle_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<FakeState
         return (200, json!({"status": "OK", "data": st.order_history}).to_string());
     }
     if method == "GET" && path.starts_with("/api/v1/user/orders") {
-        return (200, json!({"status": "OK", "data": st.open_orders}).to_string());
+        let response = json!({"status": "OK", "data": st.open_orders}).to_string();
+        if let Some(order) = st.hidden_order.take() {
+            st.open_orders.push(order);
+        }
+        return (200, response);
     }
     if method == "GET" && path.starts_with("/api/v1/user/trades") {
         return (200, json!({"status": "OK", "data": st.trades}).to_string());
@@ -323,6 +329,12 @@ fn handle_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<FakeState
         st.placed_bodies.push(parsed);
         st.next_venue_id += 1;
         let vid = st.next_venue_id;
+        if st.delayed_placement {
+            st.hidden_order = Some(json!({
+                "id": vid, "externalId": ext_id, "market": "BTC-USD", "status": "NEW"
+            }));
+            return (200, json!({"status": "OK", "data": {}}).to_string());
+        }
         if st.fail_after_placement {
             st.open_orders.push(json!({
                 "id": vid, "externalId": ext_id, "market": "BTC-USD", "status": "NEW"
@@ -367,11 +379,24 @@ fn startup_requires_a_working_dead_man_switch() {
 }
 
 #[test]
+fn missing_id_waits_for_placement_after_empty_snapshot() {
+    let server = FakeServer::start(FakeState {
+        delayed_placement: true,
+        ..Default::default()
+    });
+    assert_recovered_once(&server);
+}
+
+#[test]
 fn gateway_failure_after_placement_recovers_the_order_once() {
     let server = FakeServer::start(FakeState {
         fail_after_placement: true,
         ..Default::default()
     });
+    assert_recovered_once(&server);
+}
+
+fn assert_recovered_once(server: &FakeServer) {
     let (mut venue, _) = connect_extended_live_venue(server.config()).unwrap();
     venue
         .submit(submit_req("unknown", Side::Buy, 46700.0, 0.001, true))
