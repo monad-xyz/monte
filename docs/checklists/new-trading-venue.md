@@ -118,6 +118,22 @@
   `wallet_telemetry`, and `wallet_balances`. These matches are exhaustive, so
   the compiler finds them, but check each one's meaning, not just that it
   compiles.
+- For a worker that can reconcile by client order ID, run the shared recovery
+  scenarios in `crates/venues/src/recovery_conformance.rs`. Implement `Fixture`
+  on its fake server and register `recovery_suite!(YourServer)` in the order
+  entry tests. Extended and Travix show how to wire the fake account into the
+  submit, open orders, trades, position and cancel endpoints. Keep venue
+  state independent of the events the worker emits.
+  - A gateway error after placement must never lead to a second placement.
+    While the order is missing from reads, replay other fills exactly once
+    and refuse new submits locally. Check that the recovered order can be
+    canceled and that shutdown leaves no resting order after a failed read.
+  - Lose the cancel reply both before and after applying the cancel. A
+    still-open order must be cancellable again. A confirmed cancellation
+    must settle exactly once.
+  - Run `cargo test -p monte-venues --lib recovery_conformance` across adapters.
+    Put new shared failure cases in that suite. Keep protocol-specific checks
+    such as cancellation timer refreshes in the venue tests.
 - Test against a fake venue in the venue's crate: replies, rejects, fills,
   reconnect recovery, and the startup and shutdown cancels, including any
   signing checked byte for byte against the venue's reference SDK. Add a
