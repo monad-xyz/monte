@@ -109,6 +109,39 @@ fn read(file: &Path, instrument: &str, start: u64, end: u64) -> Result<Vec<Settl
     Ok(rows)
 }
 
+// A research host can fetch a rolling snapshot before its first finalized
+// segment. Always prefer the finalized file and fail if it is corrupt.
+fn read_day(
+    root: &Path,
+    dir: Option<&Path>,
+    name: &str,
+    start: u64,
+    end: u64,
+    today: u64,
+) -> Result<Vec<Settlement>> {
+    let day = start / DAY * DAY;
+    ensure!(!name.contains('/'), "invalid funding snapshot name");
+    let cached = root.join(".funding-open").join(format!("{name}.avro"));
+    if let Some(closed) = dir.map(|d| path(d, day, true)).filter(|p| p.exists()) {
+        return read(&closed, name, start, end);
+    }
+    ensure!(
+        day == today,
+        "missing finalized funding for {name} on UTC day {day}"
+    );
+    if let Some(dir) = dir {
+        let open = path(dir, day, false);
+        if open.exists() {
+            let local = read(&open, name, start, end);
+            // A manual backfill may cover less of today than the latest sync.
+            if local.is_ok() || !cached.exists() {
+                return local;
+            }
+        }
+    }
+    read(&cached, name, start, end)
+}
+
 pub type Schedule = BTreeMap<Timestamp, Vec<(InstrumentId, Settlement)>>;
 
 pub fn load<'a>(
@@ -121,6 +154,7 @@ pub fn load<'a>(
         start < end && end <= i64::MAX as u64,
         "invalid funding replay interval"
     );
+    let today = chrono::Utc::now().timestamp_nanos_opt().unwrap() as u64 / DAY * DAY;
     let mut schedule = Schedule::new();
     for id in instruments {
         let name = id.as_str();
@@ -130,9 +164,9 @@ pub fn load<'a>(
         let Some((venue, _)) = name.split_once('.') else {
             continue;
         };
-        let Some(prefix) = stream(venue) else {
-            continue;
-        };
+        let prefix = stream(venue).with_context(|| {
+            format!("unsupported funding instrument {name} with include_funding enabled")
+        })?;
         let stream_root = root.join(prefix);
         let selector = match venue {
             "AFPERPS" | "LIGHTER" | "ATLAS" | "KUCOIN" | "KALSHI" => {
@@ -150,14 +184,19 @@ pub fn load<'a>(
                 root.display()
             )
         };
-        let dir = stream_root.join(market_dir_name(&stream_root, name)?.with_context(hint)?);
+        let dir = market_dir_name(&stream_root, name)?.map(|dir| stream_root.join(dir));
         let mut day = start / DAY * DAY;
         while day < end {
-            let mut file = path(&dir, day, true);
-            if !file.exists() {
-                file = path(&dir, day, false);
-            }
-            for row in read(&file, name, start.max(day), end.min(day + DAY)).with_context(hint)? {
+            let rows = read_day(
+                root,
+                dir.as_deref(),
+                name,
+                start.max(day),
+                end.min(day + DAY),
+                today,
+            )
+            .with_context(hint)?;
+            for row in rows {
                 schedule
                     .entry(row.timestamp_ns)
                     .or_default()

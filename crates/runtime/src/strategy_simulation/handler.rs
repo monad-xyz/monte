@@ -205,7 +205,7 @@ impl SimulationReplayHandler {
             let marks = engine
                 .market_data
                 .signal_snapshots_for(engine.pnl_mark_signals.values());
-            settle(engine, &rows, &marks)?;
+            settle(engine, &self.runner.venue, &rows, &marks)?;
             ActionTriggerType::Funding
         } else if deadline_due(engine.next_deadline_ns(), timestamp) {
             engine.deadline_trigger_at(timestamp)
@@ -872,7 +872,7 @@ impl MultiSimulationReplayHandler {
         if let Some(rows) = &funding {
             let marks = self.fair_value_snapshots();
             for case in &mut self.cases {
-                settle(&mut case.runner.engine, rows, &marks)?;
+                settle(&mut case.runner.engine, &case.runner.venue, rows, &marks)?;
             }
         }
         let signal_notifications = self.market_data.set_now_ns(timestamp);

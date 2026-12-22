@@ -343,11 +343,12 @@ fn uncovered_days(rows: &[Settlement], start: u64, end: u64) -> Result<BTreeSet<
         );
         let prev = i.checked_sub(1).and_then(|j| intervals.get(j)).copied();
         let next = intervals.get(i + 1).copied();
-        // An isolated longer interval suggests a skipped settlement. Keep
-        // the affected days out of the archive and retry on reconciliation.
-        let isolated = prev == next && prev.is_some_and(|n| n < hours);
-        if !matches!(hours, 1 | 2 | 4 | 8) || isolated {
-            let step = if isolated { prev.unwrap() } else { 1 };
+        // A longer final interval may hide a skipped settlement just before
+        // midnight. Withhold the affected days until the next interval can
+        // distinguish a cadence change from an isolated gap.
+        let missed_step = prev.filter(|&n| n < hours && (next.is_none() || next == prev));
+        if !matches!(hours, 1 | 2 | 4 | 8) || missed_step.is_some() {
+            let step = missed_step.unwrap_or(1);
             let left = slot(rows[i].timestamp_ns);
             let right = slot(rows[i + 1].timestamp_ns);
             for h in (left + step..right).step_by(step as usize) {
@@ -487,6 +488,7 @@ impl Job {
         } else {
             (0, self.now)
         };
+        let checked_from = day;
         let mut withheld = Vec::new();
         while day < stop {
             if path(&dir, day, true).exists() {
@@ -579,6 +581,17 @@ impl Job {
         }
         if self.range.is_none() {
             fs::write(dir.join(".funding-reconciled"), today.to_string())?;
+            // The scheduled uploader only publishes snapshots verified by this run.
+            let open = path(&dir, today, false);
+            let snapshot =
+                (self.now > today && !withheld.contains(&today) && open.is_file()).then_some(open);
+            println!(
+                "{}",
+                json!({
+                    "instrument": instrument, "checked_from": checked_from, "through": stop,
+                    "withheld": withheld, "snapshot": snapshot
+                })
+            );
         }
         if !withheld.is_empty() {
             ensure!(
@@ -596,6 +609,24 @@ impl Job {
 
 pub async fn run() -> Result<()> {
     let args: Vec<_> = env::args().collect();
+    // Read-only preflight for a staged simulation. No registry, spool or HTTP.
+    if args.get(1).is_some_and(|arg| arg == "--check") {
+        ensure!(
+            args.len() >= 6,
+            "usage: funding_sync --check ROOT START_NS END_NS INSTRUMENT..."
+        );
+        let ids: BTreeSet<_> = args[5..]
+            .iter()
+            .map(|id| InstrumentId::from(id.as_str()))
+            .collect();
+        super::load(
+            Path::new(&args[2]),
+            ids.iter(),
+            args[3].parse()?,
+            args[4].parse()?,
+        )?;
+        return Ok(());
+    }
     let arg = |key: &str| {
         args.windows(2)
             .find(|a| a[0] == key)
@@ -722,6 +753,11 @@ mod tests {
         assert!(check(&[0, 8, 16, 20, 24, 25, 26], 26).unwrap().is_empty());
         assert!(check(&[16, 24, 32], 36).unwrap().is_empty());
         assert_eq!(check(&[0, 1, 3, 4], 4).unwrap(), BTreeSet::from([DAY]));
+        // At 00:05 we cannot yet tell whether 23:00 was skipped. The next
+        // settlement either confirms the gap or establishes a two-hour cadence.
+        assert_eq!(check(&[21, 22, 24], 24).unwrap(), BTreeSet::from([DAY]));
+        assert_eq!(check(&[21, 22, 24, 25], 25).unwrap(), BTreeSet::from([DAY]));
+        assert!(check(&[21, 22, 24, 26], 26).unwrap().is_empty());
         assert_eq!(
             check(&[20, 24, 32, 36, 40], 40).unwrap(),
             BTreeSet::from([2 * DAY])
@@ -749,8 +785,19 @@ mod tests {
         let load = |start, end| super::super::load(&root, std::iter::once(&id), start, end);
         publish(&dir, &definition, DAY, DAY + 2 * HOUR, &rows, Some(&spool))?;
         assert!(!spool.exists());
-        assert!(load(DAY, DAY + HOUR)?.is_empty());
-        assert!(load(DAY, DAY + 3 * HOUR).is_err());
+        let read_open =
+            |end, today| super::read_day(&root, Some(&dir), id.as_str(), DAY, end, today);
+        assert!(read_open(DAY + HOUR, DAY)?.is_empty());
+        assert!(read_open(DAY + 3 * HOUR, DAY).is_err());
+        assert!(read_open(DAY + HOUR, 2 * DAY).is_err());
+        let cache = root.join(".funding-open");
+        fs::create_dir_all(&cache)?;
+        fs::rename(path(&dir, DAY, false), cache.join(format!("{id}.avro")))?;
+        assert_eq!(read_open(DAY + 2 * HOUR, DAY)?, rows);
+        assert!(read_open(DAY + HOUR, 2 * DAY).is_err());
+        // Discovery caches missing market directories for a replay process.
+        // Check the snapshot-only path directly before publishing a new file.
+        assert!(super::read_day(&root, None, id.as_str(), DAY, DAY + HOUR, 2 * DAY).is_err());
         publish(&dir, &definition, DAY, 2 * DAY, &rows, Some(&spool))?;
         assert_eq!(fs::read_dir(spool)?.count(), 1);
         assert!(!path(&dir, DAY, false).exists());

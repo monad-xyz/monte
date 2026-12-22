@@ -35,15 +35,18 @@ class FundingTests(unittest.TestCase):
         self.time = self.start + 1_000_000
         self.config["end_ns"] = self.start + 100_000_000
 
-    def segment(self, rows, *, count=None):
+    def segment(self, rows, *, count=None, through=None, instrument=ID):
         day = self.start // DAY * DAY
-        path = self.root / f"univ/binance/usdm/funding/BTCUSDT/2026/10/22/{day}_{day + DAY}.avro"
+        stream = {ID: "binance/usdm", "BYBIT.BTCUSDTP": "bybit/linear"}[instrument]
+        path = self.root / f"univ/{stream}/funding/BTCUSDT/2026/10/22/{day}_{day + DAY}.avro"
         path.parent.mkdir(parents=True, exist_ok=True)
         header = _avro_header(
             {
                 "avro.schema": (REPO / "crates/market_data/schemas/funding.avsc").read_bytes(),
-                "market_definition": json.dumps({"instrument": ID}).encode(),
-                "funding_coverage": json.dumps([day, day + DAY, len(rows) if count is None else count]).encode(),
+                "market_definition": json.dumps({"instrument": instrument}).encode(),
+                "funding_coverage": json.dumps(
+                    [day, through or day + DAY, len(rows) if count is None else count]
+                ).encode(),
             }
         )
         body = b""
@@ -91,6 +94,87 @@ class FundingTests(unittest.TestCase):
         self.assertEqual(cases["short"]["funding_quote"], -cases["long"]["funding_quote"])
         self.assertEqual(cases["flat"]["funding_quote"], 0.0)
 
+    def test_static_hedge_funding_and_effective_case_overrides(self):
+        from monte.market_data.funding import funding_instruments
+
+        hedge = "BYBIT.BTCUSDTP"
+        self.config["starting_positions"] = {hedge: -1.0, "HELLOTRADE.BTCUSDCP": 0.0}
+        self.segment([])
+        self.simulate(f"missing or invalid funding coverage for {hedge}")
+        self.segment([(self.time, 0.0001, 100000.0)], instrument=hedge)
+        self.assertAlmostEqual(self.simulate()["funding_quote"], 10.0)
+        self.config.pop("output")
+        strategy = self.config.pop("strategy_path")
+        self.config["strategy_cases"] = [
+            dict(name="inherited", strategy_path=strategy),
+            dict(name="flat", strategy_path=strategy, starting_positions={}),
+            dict(name="long", strategy_path=strategy, starting_positions={hedge: 2.0}),
+        ]
+        self.assertEqual(funding_instruments(self.config), [ID, hedge])
+        cases = self.simulate()["strategies"]
+        self.assertEqual(
+            {k: v["funding_quote"] for k, v in cases.items()}, {"inherited": 10.0, "flat": 0.0, "long": -20.0}
+        )
+        self.config["starting_positions"] = {"HELLOTRADE.BTCUSDCP": 1.0}
+        self.config["strategy_cases"].pop(0)
+        self.assertEqual(funding_instruments(self.config), [ID, hedge])
+        self.assertEqual(self.simulate()["strategies"]["long"]["funding_quote"], -20.0)
+
+    def test_unsupported_perpetual_fails_before_replay(self):
+        from monte.market_data.funding import funding_instruments
+
+        self.segment([])
+        self.config["starting_positions"] = {"HELLOTRADE.BTCUSDCP": 1}
+        error = "unsupported funding instrument HELLOTRADE.BTCUSDCP"
+        with self.assertRaisesRegex(ValueError, error):
+            funding_instruments(self.config)
+        self.simulate(error)
+        self.config["include_funding"] = False
+        self.assertEqual(funding_instruments(self.config), [])
+        self.assertNotIn("funding_quote", self.simulate())
+
+    def test_remote_funding_prefetch_without_books(self):
+        from monte.signal_sampling.historical_research import (
+            RemoteHistoricalResearchClient,
+            RemoteHistoricalResearchConfig,
+        )
+
+        client = RemoteHistoricalResearchClient(RemoteHistoricalResearchConfig(host="example", colo="tok"))
+        self.config["init_ns"] = self.start - DAY
+        self.config["starting_positions"] = {"BYBIT.BTCUSDTP": -1}
+        calls = []
+        client.prefetch_funding(self.config, runner=calls.append)
+        self.assertEqual(len(calls), 1)
+        command = calls[0][-1]
+        self.assertIn("--funding", command)
+        self.assertIn("--instrument BYBIT.BTCUSDTP", command)
+        self.assertIn(f"--start {self.start}", command)
+        self.assertNotIn("--colo tok", command)
+        self.assertIn("funding_sync --check", command)
+
+        # Exercise both public entry points through dispatch, stopping at
+        # replay so this test never needs a remote machine.
+        def dispatch(argv):
+            if "strategy_simulation --config" in argv[-1]:
+                raise RuntimeError("replay started")
+            if "--funding" in argv[-1]:
+                calls.append(argv)
+
+        batch = self.config.copy()
+        batch["strategy_cases"] = [
+            dict(name="one", strategy_path=batch.pop("strategy_path"), output=batch.pop("output"))
+        ]
+        for run, spec in [(client.run_simulation, self.config), (client.run_simulation_batch, batch)]:
+            calls.clear()
+            with self.assertRaisesRegex(RuntimeError, "replay started"):
+                run(spec, prefetch=False, runner=dispatch)
+            self.assertEqual(len(calls), 1)
+            self.assertNotIn("--colo tok", calls[0][-1])
+            calls.clear()
+            with self.assertRaisesRegex(RuntimeError, "replay started"):
+                run(spec, prefetch=False, prefetch_funding=False, runner=dispatch)
+            self.assertFalse(calls)
+
     def test_coverage_and_opt_out(self):
         self.simulate("funding_sync --instrument")
         self.segment([], count=1)
@@ -132,8 +216,11 @@ else:
         generate_deployment(DeploymentConfig.from_dict(dict(settings, colo="univ", funding_sync=True)), out)
         timer = out / "systemd/monte-funding-sync.timer"
         self.assertIn("*:05:00 UTC", timer.read_text())
+        self.assertIn("*:35:00 UTC", (timer.parent / "monte-funding-health.timer").read_text())
+        self.assertIn("monte.deployment.funding check", (timer.parent / "monte-funding-health.service").read_text())
         unit = (out / "systemd/monte-funding-sync.service").read_text()
         self.assertLess(unit.index("ExecStartPre="), unit.index("ExecStart="))
+        self.assertIn("monte.deployment.funding collect", unit)
         refresh = shlex.split(unit.split("ExecStartPre=")[1].splitlines()[0])
         markets = self.root / "funding-sync.json"
         env = dict(os.environ, PYTHONPATH=str(REPO / "src"), MARKET_DATA_RECORDED_INSTRUMENTS=str(markets))
@@ -286,6 +373,7 @@ else:
             {"instrument": name} for name in [ID, "BINANCE.BTCUSDT", "BYBIT.ETHGBP", "HYPERLIQUID.OUTCOME.1P"]
         ]
         (command,) = client._funding_prefetch_commands(self.config, True)
+        self.assertIn("--funding", command)
         self.assertIn("--colo univ", command)
         self.assertIn("/data/market_data/univ", command)
         self.assertIn("--instrument " + ID, command)
@@ -293,6 +381,124 @@ else:
         self.assertNotIn("trds", command)
         self.config["include_funding"] = False
         self.assertEqual(client._funding_prefetch_commands(self.config, True), [])
+
+    def test_funding_includes_executed_fill_before_delivery(self):
+        # The first buy executes 266 ms into this recording.
+        self.config.update(starting_positions={}, end_ns=self.start + 500_000_000)
+        fills = self.root / "fills.csv"
+        self.config["output"]["fills_csv"] = str(fills)
+        self.segment([(self.start + ms * 1_000_000, 0.001, 100000.0) for ms in (265, 267, 280)])
+        for delay in (0, 5):
+            with self.subTest(delay=delay):
+                self.config["simulator"].update(clock="venue", response_latency_ms=delay)
+                self.assertAlmostEqual(self.simulate()["funding_quote"], -0.2)
+                with fills.open() as f:
+                    fill = next(csv.DictReader(f))
+                self.assertEqual(int(fill["timestamp"]), self.start + (266 + delay) * 1_000_000)
+
+        self.config.pop("output")
+        strategy = self.config.pop("strategy_path")
+        self.config["strategy_cases"] = [
+            {"name": name, "strategy_path": strategy, "starting_positions": {ID: position}}
+            for name, position in [("flat", 0.0), ("long", 0.001)]
+        ]
+        cases = self.simulate()["strategies"]
+        self.assertAlmostEqual(cases["flat"]["funding_quote"], -0.2)
+        self.assertAlmostEqual(cases["long"]["funding_quote"], -0.5)
+
+    def test_snapshot_upload_prefetch_and_finalization(self):
+        from unittest.mock import patch
+        from monte.deployment.funding import collect
+        from monte.market_data.funding import OPEN_PREFIX, prefetch_range
+        from monte.market_data.sync import ObjectStore
+        import sys
+
+        day = self.start // DAY * DAY
+        self.segment([(self.time, 0.001, 100000.0)], through=self.config["end_ns"])
+        source = next((self.root / "univ").rglob("*.avro")).rename(self.root / "open.avro")
+        report = dict(
+            instrument=ID, snapshot=str(source), checked_from=day, through=self.config["end_ns"], withheld=[]
+        )
+        binary = self.root / "collector"
+        binary.write_text(f"#!{sys.executable}\nprint({json.dumps(report)!r})\n")
+        binary.chmod(0o755)
+        rclone = self.root / "rclone"
+        rclone.write_text(f"""#!{sys.executable}
+import sys, shutil
+from pathlib import Path
+cmd, src, dest, *args = sys.argv[1:]
+assert cmd == "copy"
+if "--files-from-raw" in args:
+    names = Path(args[args.index("--files-from-raw")+1]).read_text().splitlines()
+    assert names == ["{ID}.avro"]
+    for name in names:
+        shutil.copy(Path(src) / name, dest)
+else:
+    assert "--ignore-times" in args
+    shutil.copytree(src, dest, dirs_exist_ok=True)
+""")
+        rclone.chmod(0o755)
+        remote = str(self.root / "archive")
+        status = self.root / "status.json"
+        with patch("monte.deployment.funding.time.time_ns", return_value=self.config["end_ns"]):
+            collect(str(binary), str(rclone), remote, status)
+        self.assertTrue((Path(remote) / OPEN_PREFIX / f"{ID}.avro").exists())
+        self.assertFalse(json.loads(status.read_text())["failed"])
+        with patch("monte.market_data.funding.time.time_ns", return_value=self.start):
+            prefetch_range(
+                instruments=[ID],
+                start=self.start,
+                end=self.config["end_ns"],
+                market_data_root=self.root / "univ",
+                catalog_root=self.root / "catalog",
+                store=ObjectStore.for_colo(remote, "univ"),
+                rclone_bin=str(rclone),
+            )
+        cached = self.root / "univ/.funding-open" / f"{ID}.avro"
+        self.assertEqual(cached.read_bytes(), source.read_bytes())
+        # The fixture day has ended. A previously sufficient rolling copy
+        # must force a retry for the finalized day, even for a short window.
+        self.simulate("missing finalized funding")
+
+        def finalize(*_):
+            self.segment([(self.time, 0.0001, 100000.0)])
+            return True
+
+        with patch("monte.market_data.funding.prefetch_funding", side_effect=finalize) as fetch:
+            self.assertEqual(self.simulate()["funding_quote"], -10.0)
+            fetch.assert_called_once()
+
+    def test_failed_sync_and_missing_status_fail_health_check(self):
+        import subprocess
+        from unittest.mock import patch
+        from monte.deployment import funding_health
+        from monte.deployment.funding import collect
+
+        path = self.root / "status.json"
+        with patch.object(funding_health, "STATUS", path):
+            with self.assertRaisesRegex(SystemExit, "no funding sync report"):
+                funding_health.check()
+            with self.assertRaises(subprocess.CalledProcessError), patch("sys.stderr"):
+                collect("/bin/false", "rclone", str(self.root / "archive"), path)
+            with self.assertRaisesRegex(SystemExit, "collection or upload failed"):
+                funding_health.check()
+
+    def test_health_tracks_gaps_across_incremental_runs(self):
+        from monte.deployment.funding_health import issues, update_status, HOUR
+
+        path = self.root / "status.json"
+        report = dict(instrument=ID, snapshot=None, through=DAY, checked_from=0, withheld=[DAY])
+        status = update_status(path, [report], False, DAY)
+        self.assertIn("overdue", issues(status, DAY)[0])
+        report.update(snapshot="open", through=2 * DAY, checked_from=2 * DAY, withheld=[])
+        status = update_status(path, [report], False, 2 * DAY)
+        self.assertIn("persistent", issues(status, 2 * DAY)[0])
+        status = update_status(path, [], True, 2 * DAY)
+        self.assertEqual(len(issues(status, 2 * DAY)), 2)
+        report.update(checked_from=DAY)
+        status = update_status(path, [report], False, 2 * DAY)
+        self.assertFalse(issues(status, 2 * DAY))
+        self.assertIn("two hours", issues(status, 2 * DAY + 2 * HOUR)[0])
 
     def test_settlement_at_start_with_venue_clock(self):
         self.config["simulator"].update(clock="venue", response_latency_ms=5)

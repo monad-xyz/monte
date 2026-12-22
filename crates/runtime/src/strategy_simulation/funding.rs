@@ -17,12 +17,13 @@ pub(super) fn next_deadline(funding: &Schedule, other: Option<Timestamp>) -> Opt
 // All instruments settling together contribute to one drawdown check.
 pub(super) fn settle(
     engine: &mut monte_strategy::StrategyEngine,
+    venue: &monte_simulator::MultiInstrumentOrderBookExchangeSimulator,
     rows: &[(InstrumentId, Settlement)],
     marks: &BTreeMap<SignalId, SignalSnapshot>,
 ) -> Result<()> {
     let mut payment = 0.0;
     for (id, row) in rows {
-        let position = engine.strategy.position_for_instrument(id);
+        let position = venue.venue_position(id, engine.strategy.position_for_instrument(id));
         if position == 0.0 || row.funding_rate == 0.0 {
             continue;
         }

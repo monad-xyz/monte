@@ -6,15 +6,18 @@ import argparse
 import json
 import os
 import shlex
+import shutil
 import socket
 import subprocess
+import sys
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
-from monte.market_data.funding import FUNDING_VENUES
+from monte.market_data.funding import FUNDING_VENUES, OPEN_PREFIX, snapshot_name
 
-from . import recorded_instruments
+from . import funding_health, recorded_instruments
 
 if TYPE_CHECKING:
     from .services import DeploymentConfig
@@ -126,25 +129,67 @@ def refresh(rclone: str, registry: str, output: Path) -> None:
         merged.replace(output)
 
 
+def collect(binary: str, rclone: str, remote: str, status_path: Path) -> None:
+    from monte.market_data.sync import ObjectStore
+
+    destination = ObjectStore.for_colo(remote, "univ").remote_path(OPEN_PREFIX)
+    reports = []
+    failed = True
+    try:
+        result = subprocess.run([binary], stdout=subprocess.PIPE, text=True)
+        reports = [json.loads(line) for line in result.stdout.splitlines()]
+        # Publish successful markets even if another venue was unavailable.
+        with TemporaryDirectory() as tmp:
+            for report in reports:
+                if report["snapshot"]:
+                    shutil.copyfile(report["snapshot"], Path(tmp) / snapshot_name(report["instrument"]))
+            if any(Path(tmp).iterdir()):
+                subprocess.run(
+                    [rclone, "copy", tmp, destination, "--ignore-times"],
+                    check=True,
+                )
+        result.check_returncode()
+        failed = False
+    finally:
+        now = time.time_ns()
+        status = funding_health.update_status(status_path, reports, failed, now)
+        for error in funding_health.issues(status, now):
+            print(f"<3>{error}", file=sys.stderr)
+    if status["unavailable"]:
+        raise SystemExit("incomplete current funding coverage")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("publish", "refresh"))
+    parser.add_argument("action", choices=("publish", "refresh", "collect", "check"))
     parser.add_argument("--remote", default=os.environ.get("MONTE_RCLONE_REMOTE"))
     parser.add_argument("--rclone-bin", default="rclone")
+    parser.add_argument("--binary", default="target/release/funding_sync")
     parser.add_argument("--publisher")
     parser.add_argument("--source", nargs=2, action="append", default=[])
     args = parser.parse_args()
+    if args.action == "check":
+        return funding_health.check()
     if not args.remote:
         parser.error("set MONTE_RCLONE_REMOTE or --remote")
     registry = f"{args.remote.rstrip('/')}/{REGISTRY}"
-    if args.action == "publish":
+    if args.action == "collect":
+        collect(args.binary, args.rclone_bin, args.remote, funding_health.STATUS)
+    elif args.action == "publish":
         if not args.publisher:
             parser.error("publish requires --publisher")
         payload = registered_markets([(binary, Path(path)) for binary, path in args.source])
         key = f"{args.publisher}-{socket.gethostname()}.json"
-        subprocess.run([args.rclone_bin, "rcat", f"{registry}/{key}"], input=payload, text=True, check=True, timeout=60)
+        subprocess.run(
+            [args.rclone_bin, "rcat", f"{registry}/{key}"], input=payload, text=True, check=True, timeout=60
+        )
     else:
-        refresh(args.rclone_bin, registry, Path(os.environ["MARKET_DATA_RECORDED_INSTRUMENTS"]))
+        try:
+            refresh(args.rclone_bin, registry, Path(os.environ["MARKET_DATA_RECORDED_INSTRUMENTS"]))
+        except Exception:
+            if os.environ.get("STATE_DIRECTORY"):
+                funding_health.update_status(funding_health.STATUS, [], True, time.time_ns())
+            raise
 
 
 def generate(config: DeploymentConfig, output: Path) -> list[Path]:
@@ -152,9 +197,20 @@ def generate(config: DeploymentConfig, output: Path) -> list[Path]:
         return []
     if config.colo != "univ":
         raise ValueError("funding_sync requires colo univ")
-    command = [config.python_bin, "-m", "monte.deployment.funding", "refresh", "--rclone-bin", config.rclone_bin]
-    if config.rclone_remote:
-        command.extend(["--remote", config.rclone_remote])
+
+    def command(action: str) -> str:
+        args = [
+            config.python_bin,
+            "-m",
+            "monte.deployment.funding",
+            action,
+            "--rclone-bin",
+            config.rclone_bin,
+        ]
+        if config.rclone_remote:
+            args.extend(["--remote", config.rclone_remote])
+        return shlex.join(args)
+
     service = output / "systemd/monte-funding-sync.service"
     timer = service.with_suffix(".timer")
     service.write_text(
@@ -172,10 +228,11 @@ Environment=MARKET_DATA_ROOT={config.market_data_root}
 EnvironmentFile={config.env_file}
 Environment=PYTHONPATH={config.repo_path}/src
 RuntimeDirectory=monte-funding-sync
+StateDirectory=monte-funding-sync
 Environment=MARKET_DATA_RECORDED_INSTRUMENTS=/run/monte-funding-sync/funding-sync.json
 Environment=MARKET_DATA_SEGMENT_SPOOL={config.segment_spool_root}
-ExecStartPre={shlex.join(command)}
-ExecStart={config.repo_path}/target/release/funding_sync
+ExecStartPre={command("refresh")}
+ExecStart={command("collect")}
 TimeoutStartSec=12h
 """,
         encoding="utf-8",
@@ -193,7 +250,38 @@ WantedBy=timers.target
 """,
         encoding="utf-8",
     )
-    return [service, timer]
+    # Run independently so a stopped or stuck sync also produces a failure.
+    health = service.with_name("monte-funding-health.service")
+    health_timer = health.with_suffix(".timer")
+    health.write_text(
+        f"""[Unit]
+Description=Check perpetual funding coverage and collection freshness
+
+[Service]
+Type=oneshot
+User={config.user}
+Group={config.group}
+WorkingDirectory={config.repo_path}
+Environment=PYTHONPATH={config.repo_path}/src
+ExecStart={shlex.join([config.python_bin, "-m", "monte.deployment.funding", "check"])}
+SyslogLevel=err
+""",
+        encoding="utf-8",
+    )
+    health_timer.write_text(
+        """[Unit]
+Description=Check the hourly funding sync
+
+[Timer]
+OnCalendar=*-*-* *:35:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+""",
+        encoding="utf-8",
+    )
+    return [service, timer, health, health_timer]
 
 
 if __name__ == "__main__":

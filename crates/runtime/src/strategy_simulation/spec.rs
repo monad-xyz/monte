@@ -218,12 +218,21 @@ impl SimulationSpec {
             .map(|simulator| &simulator.instrument)
             .collect();
         let funding = if raw.include_funding {
+            // A static hedge is marked and settles funding even without an
+            // order simulator. Cases already have their effective overrides.
+            let mut exposed = simulated.clone();
+            for case in &spec.strategy_cases {
+                exposed.extend(case.starting_positions.iter().filter_map(|(id, &position)| {
+                    (position != 0.0).then_some(id)
+                }));
+            }
             let root = raw
                 .funding_root
+                .or_else(|| std::env::var_os("MONTE_FUNDING_ROOT").map(PathBuf::from))
                 .unwrap_or_else(|| spec.market_data_root.with_file_name("univ"));
             Some(monte_market_data::funding::load(
                 &root,
-                simulated.iter().copied(),
+                exposed.into_iter(),
                 spec.start_ns,
                 spec.end_ns,
             )?)
