@@ -389,8 +389,8 @@ Releases are GitHub Releases of `monte`, versioned from the Conventional Commit
 titles merged to `main`.
 
 - Every push to `main` updates the Release PR, which bumps the version in
-  `pyproject.toml`, `Cargo.toml`, and `Cargo.lock`. Merging it creates the
-  `v<version>` tag and a draft release.
+  `pyproject.toml`, `Cargo.toml`, and `Cargo.lock`. Merging it starts the
+  release: its run builds the release commit, then waits for approval.
 - Version: a breaking change (`!` or `BREAKING CHANGE`) or a `feat` bumps the
   minor version; any other type bumps the patch. The major version changes only
   by hand: put `Release-As: X.0.0` in a squash commit's body.
@@ -400,13 +400,27 @@ titles merged to `main`.
 - The release commit is built without caches for `x86_64-unknown-linux-gnu`
   (on Ubuntu 24.04, so glibc 2.39 or newer) and `aarch64-apple-darwin`, with
   `build-release.sh --stage`.
-- Publishing waits for a reviewer's approval of the `release` environment; the
-  person who triggered it cannot approve. Build archives are kept 7 days, so
+- Approval: a reviewer of the `release` environment approves the run's
+  `publish-release` job; the person who merged the Release PR cannot. Read the
+  release notes in the run's summary first. Build archives are kept 7 days, so
   approve within that.
+- After approval, `publish-release` creates the `v<version>` tag and a draft,
+  uploads the assets, and publishes only if the draft holds exactly those
+  assets with the build's digests, with the notes from the run's summary.
+- Only `publish-release` can create `v*` tags: the Release PR job's GitHub App
+  cannot.
+- A failed or rejected release does not restart on a later push: re-run the
+  Release PR merge's run. No new Release PR opens until it is published.
 - A published release is immutable. Its assets are
   `monte-<tag>-<target>.tar.gz`, each with a `.sha256`, a combined
-  `SHA256SUMS`, and build provenance attestations. Verify an archive with
-  `gh attestation verify <archive> -R monad-xyz/monte`.
+  `SHA256SUMS`, and build provenance attestations. Verify an archive with:
+
+  ```sh
+  gh attestation verify <archive> -R monad-xyz/monte \
+    --signer-workflow monad-xyz/monte/.github/workflows/release-please.yml \
+    --source-ref refs/heads/main \
+    --deny-self-hosted-runners
+  ```
 - The same build runs on PRs that change the release workflows, the release
   config, `build-release.sh`, or `rust-toolchain.toml`; weekly on `main`; and
   by hand from the Release Build workflow.
