@@ -79,7 +79,7 @@ Shutdown:
 | Condition | Severity | Behavior |
 | --- | --- | --- |
 | **HTTP 429 / rate limit** | Backoff | `RejectReason::RateLimited` → strategy backoff |
-| **Uncertain submission, including HTTP 5xx** | Recoverable until the settlement deadline | Retains the client order ID across empty snapshots. Polls open orders and trades until the order appears or fills completely. A trade can supply the venue order ID for later fills and buffered WebSocket updates. A partial fill leaves the remainder unresolved until confirmed open or fully filled. If unresolved at the deadline, sweeps open orders and stops. |
+| **Uncertain submission, including HTTP 5xx** | Recoverable until the settlement deadline | Retains the client order ID across empty snapshots. Polls open orders and trades until the order appears or fills completely. A trade can supply the venue order ID for later fills and buffered WebSocket updates. A partial fill leaves the remainder unresolved until confirmed open or fully filled. The 30-second settlement deadline starts when the private WebSocket reconnects and covers polls, in-flight reads, retries and position confirmation. On timeout, sweeps open orders and stops. |
 | **WS disconnect or auth expiry** | Recoverable | Rejects a submit refused with HTTP 401 or an explicit authentication error as `Reconnecting`. Re-authenticates via wallet login, reconnects private WS, fetches `GET /api/v1/order`, `GET /api/v1/order/trades`, and `GET /api/v1/position`, reconciles fills/closures, and verifies position matches expected fills |
 | **Unknown order or fill** | Fatal | Per-order REST cancel + open-orders sweep and stop |
 | **Liquidation** (`position_liquidated` on `v1_positions`) | Fatal | Per-order REST cancel + open-orders sweep and stop |

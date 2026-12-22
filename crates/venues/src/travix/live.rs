@@ -33,8 +33,8 @@ use super::signing::TravixSigner;
 use super::units::MarketUnits;
 use crate::live_session::{
     Interrupt, RecoveryLimits, SessionEnd, Socket, connect, disconnected,
-    drain_commands_during_recovery, fatal, next_json, read_frame, send_json, spawn_session,
-    wait_poll_commands, within,
+    drain_commands_during_recovery, fatal, next_json, read_frame, retry_until_or_shutdown,
+    send_json, spawn_session, wait_poll_commands, within,
 };
 use crate::resting_at_startup::{RestingAtStartup, RestingOrders, cancel_resting_at_startup};
 use crate::worker::{
@@ -630,57 +630,92 @@ impl Session {
         }
     }
 
+    async fn reconnect(&mut self, deadline: Instant) -> Result<Option<Socket>, ExecutionError> {
+        let result = retry_until_or_shutdown(
+            deadline,
+            "Travix reconnect",
+            &mut self.commands,
+            &self.output,
+            VENUE,
+            async || {
+                let auth = self.rest.login(&self.signer).await?;
+                let socket = open_authenticated_socket(&self.websocket_url, &auth.token).await?;
+                Ok((auth, socket))
+            },
+        )
+        .await;
+        let Some(result) = result else {
+            return Ok(None);
+        };
+        let (auth, socket) = result.map_err(ExecutionError::new)?;
+        self.auth = auth;
+        Ok(Some(socket))
+    }
+
     async fn recover(&mut self) -> Result<Option<Socket>, ExecutionError> {
-        let deadline = Instant::now() + self.limits.reconnect;
-        let mut backoff = Duration::from_millis(250);
-        let mut last_error;
+        let reconnect_deadline = Instant::now() + self.limits.reconnect;
+        let Some(socket) = self.reconnect(reconnect_deadline).await? else {
+            return Ok(None);
+        };
+        // All settlement attempts share one deadline, including authentication
+        // on a replacement socket after a transient read failure.
+        let deadline = Instant::now() + self.limits.settle;
+        let socket = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => return Err(self.settlement_timeout()),
+            result = self.settle_with_retries(socket, deadline) => result?,
+        };
+        if Instant::now() >= deadline {
+            return Err(self.settlement_timeout());
+        }
+        // Refuse anything queued during the final position read.
+        if drain_commands_during_recovery(&mut self.commands, &self.output, VENUE) {
+            return Ok(None);
+        }
+        Ok(socket)
+    }
 
-        loop {
-            if drain_commands_during_recovery(&mut self.commands, &self.output, VENUE) {
-                return Ok(None);
-            }
-
-            match self.try_recover_once().await {
-                Ok(Some(socket)) => {
-                    // Refuse anything queued during login, reconciliation, or the
-                    // final position read so stale pre-recovery orders never send.
-                    if drain_commands_during_recovery(&mut self.commands, &self.output, VENUE) {
-                        return Ok(None);
-                    }
-                    return Ok(Some(socket));
-                }
-                Ok(None) => return Ok(None),
-                Err(RecoveryAttemptError::Fatal(err)) => return Err(err),
-                Err(RecoveryAttemptError::Transient(msg)) => {
-                    last_error = msg;
-                }
-            }
-            if Instant::now() >= deadline {
-                return Err(ExecutionError::new(format!(
-                    "Travix recovery timed out: {last_error}"
-                )));
-            }
-            if matches!(
-                wait_poll_commands(backoff, &mut self.commands, &self.output, VENUE).await,
-                Err(Interrupt::Shutdown)
-            ) {
-                return Ok(None);
-            }
-            backoff = (backoff * 2).min(Duration::from_secs(5));
+    fn settlement_timeout(&self) -> ExecutionError {
+        if self.orders.has_unresolved_submit() {
+            ExecutionError::new("Travix submit still unresolved after reconnect")
+        } else {
+            ExecutionError::new("Travix settlement timed out after reconnect")
         }
     }
 
-    async fn try_recover_once(&mut self) -> Result<Option<Socket>, RecoveryAttemptError> {
-        let auth = self
-            .rest
-            .login(&self.signer)
-            .await
-            .map_err(RecoveryAttemptError::Transient)?;
-        let socket = open_authenticated_socket(&self.websocket_url, &auth.token)
-            .await
-            .map_err(RecoveryAttemptError::Transient)?;
-        self.auth = auth;
-        let settle_deadline = Instant::now() + self.limits.settle;
+    async fn settle_with_retries(
+        &mut self,
+        mut socket: Socket,
+        deadline: Instant,
+    ) -> Result<Option<Socket>, ExecutionError> {
+        let mut backoff = Duration::from_millis(250);
+        loop {
+            match self.settle(socket, deadline).await {
+                Ok(result) => return Ok(result),
+                Err(RecoveryAttemptError::Fatal(err)) => return Err(err),
+                Err(RecoveryAttemptError::Transient(err)) => {
+                    eprintln!("Travix settlement read failed ({err}); reconnecting");
+                }
+            }
+            if wait_poll_commands(backoff, &mut self.commands, &self.output, VENUE)
+                .await
+                .is_err()
+            {
+                return Ok(None);
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(5));
+            let Some(new_socket) = self.reconnect(deadline).await? else {
+                return Ok(None);
+            };
+            socket = new_socket;
+        }
+    }
+
+    async fn settle(
+        &mut self,
+        socket: Socket,
+        settle_deadline: Instant,
+    ) -> Result<Option<Socket>, RecoveryAttemptError> {
         loop {
             let open_orders = self
                 .rest
@@ -693,6 +728,9 @@ impl Session {
                 .await
                 .map_err(RecoveryAttemptError::Transient)?;
 
+            if Instant::now() >= settle_deadline {
+                return Err(RecoveryAttemptError::Fatal(self.settlement_timeout()));
+            }
             let events = self
                 .orders
                 .reconcile_open_orders_and_trades(&open_orders, &recent_trades, now_timestamp_ns())
@@ -703,11 +741,6 @@ impl Session {
 
             if !self.orders.has_unresolved_submit() {
                 break;
-            }
-            if Instant::now() >= settle_deadline {
-                return Err(RecoveryAttemptError::Fatal(ExecutionError::new(
-                    "Travix submit still unresolved after reconnect",
-                )));
             }
             if wait_poll_commands(self.limits.poll, &mut self.commands, &self.output, VENUE)
                 .await

@@ -56,6 +56,7 @@ fn cancel_req(id: &str, side: Side) -> CancelOrderRequest {
 struct FakeState {
     open_orders: Vec<Value>,
     order_history: Vec<Value>,
+    history_reads: usize,
     trades: Vec<Value>,
     positions: Vec<Value>,
     placed_bodies: Vec<Value>,
@@ -282,6 +283,7 @@ fn handle_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<FakeState
         return (200, json!({"status": "OK", "data": {"market": "BTC-USD", "leverage": "10"}}).to_string());
     }
     if method == "GET" && path.starts_with("/api/v1/user/orders/history") {
+        st.history_reads += 1;
         return (200, json!({"status": "OK", "data": st.order_history}).to_string());
     }
     if method == "GET" && path.starts_with("/api/v1/user/orders") {
@@ -500,6 +502,71 @@ fn spot_partial_fill_waits_for_trade_in_open_orders_and_cancelled_history() {
         [OrderEvent::Accepted { .. }, OrderEvent::Filled { left_book: false, .. },
          OrderEvent::Expired { .. }]
     ), "{cancelled:?}");
+}
+
+#[test]
+fn unresolved_submit_stops_on_first_account_fatal_snapshot() {
+    for reason in ["NEGATIVE_EQUITY", "ACCOUNT_LIQUIDATION"] {
+        let server = FakeServer::start(FakeState {
+            delayed_placement: true,
+            order_history: vec![json!({
+                "id": 900, "externalId": "other", "market": "BTC-USD",
+                "status": "CANCELLED", "statusReason": reason
+            })],
+            ..Default::default()
+        });
+        let (mut venue, _) = connect_extended_live_venue(server.config()).unwrap();
+        // A failed trade read must not hide a fatal order snapshot.
+        server.state.lock().unwrap().fail_next_get.insert("/api/v1/user/trades");
+        venue.submit(submit_req("unknown", Side::Buy, 46700.0, 0.001, true)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Err(err) = venue.check_health() {
+                assert!(err.to_string().contains(reason), "{err}");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "missed {reason}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.history_reads, 1);
+        assert!(state.fail_next_get.contains("/api/v1/user/trades"));
+        assert_eq!(state.mass_cancel_count, 1);
+        assert!(venue.poll().is_empty());
+    }
+}
+
+#[test]
+fn cumulative_fills_allow_rounding_but_require_the_last_size_step() {
+    use super::orders::OrderTracker;
+
+    for (status, qty) in [("PARTIALLY_FILLED", 22000.0), ("FILLED", 20000.7)] {
+        let mut tracker = OrderTracker::new("BTC-USD".into(), 0.1);
+        let ext = tracker.register_submit(&submit_req("split", Side::Buy, 1.0, qty, true));
+        let order = serde_json::from_value(json!({
+            "id": 1, "externalId": ext, "market": "BTC-USD",
+            "status": status, "filledQty": "20000.7"
+        })).unwrap();
+        tracker.index_snapshot(&[order]).unwrap();
+        for (id, size) in [(1, "10000.3"), (2, "10000.4")] {
+            let trade = serde_json::from_value(json!({
+                "id": id, "market": "BTC-USD", "orderId": 1,
+                "side": "BUY", "price": "1", "qty": size, "fee": "0",
+                "tradeType": "TRADE", "createdTime": 1700000001000u64, "isTaker": false
+            })).unwrap();
+            tracker.on_trade_update(&trade, 1).unwrap();
+            assert_eq!(tracker.needs_fill_replay(), id == 1);
+        }
+        assert_eq!(tracker.is_terminal_external_id(&ext), status == "FILLED");
+        if status == "PARTIALLY_FILLED" {
+            let next = serde_json::from_value(json!({
+                "id": 1, "externalId": ext, "market": "BTC-USD",
+                "status": status, "filledQty": "20000.8"
+            })).unwrap();
+            tracker.index_snapshot(&[next]).unwrap();
+            assert!(tracker.needs_fill_replay());
+        }
+    }
 }
 
 #[test]

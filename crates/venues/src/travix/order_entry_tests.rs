@@ -41,6 +41,8 @@ struct FakeState {
     next_order_id: u64,
     position_reads: usize,
     delay_after_gateway_error: bool,
+    delay_visible_order: Option<Duration>,
+    fail_first_trade_read: bool,
     hidden_order: Option<(String, Value)>,
     open_orders: HashMap<String, Value>,
     trades: Vec<Value>,
@@ -190,6 +192,15 @@ async fn handle_http(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
     let path = target.split('?').next().unwrap_or(target);
     let body_str = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
 
+    if method == "GET" && path == "/api/v1/order" {
+        let delay = {
+            let mut st = state.lock().unwrap();
+            if st.open_orders.is_empty() { None } else { st.delay_visible_order.take() }
+        };
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+    }
     let (status, resp_body) = match (method, path) {
         ("POST", "/api/v1/auth/nonce") => (
             "200 OK",
@@ -284,14 +295,18 @@ async fn handle_http(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
             )
         }
         ("GET", "/api/v1/order/trades") => {
-            let st = state.lock().unwrap();
-            (
-                "200 OK",
-                json!({
-                    "error": {"code": 1, "message": ""},
-                    "trades": st.trades
-                }),
-            )
+            let mut st = state.lock().unwrap();
+            if !st.open_orders.is_empty() && std::mem::take(&mut st.fail_first_trade_read) {
+                ("503 Service Unavailable", json!({}))
+            } else {
+                (
+                    "200 OK",
+                    json!({
+                        "error": {"code": 1, "message": ""},
+                        "trades": st.trades
+                    }),
+                )
+            }
         }
         ("GET", "/api/v1/position") => {
             let mut st = state.lock().unwrap();
@@ -596,8 +611,18 @@ fn auth_refusal_settles_submit_and_recovers_after_login() {
 
 #[test]
 fn gateway_failure_keeps_client_id_across_empty_snapshot() {
+    assert_gateway_recovery(false);
+}
+
+#[test]
+fn gateway_recovery_retries_a_transient_read_within_the_deadline() {
+    assert_gateway_recovery(true);
+}
+
+fn assert_gateway_recovery(fail_first_trade_read: bool) {
     let server = FakeTravixServer::start(FakeState {
         delay_after_gateway_error: true,
+        fail_first_trade_read,
         ..Default::default()
     });
     let signer = TravixSigner::from_private_key_hex(TEST_KEY).unwrap();
@@ -618,15 +643,17 @@ fn gateway_failure_keeps_client_id_across_empty_snapshot() {
     venue.check_health().unwrap();
 }
 
-#[test]
-fn unresolved_submit_stops_and_sweeps_late_order_at_deadline() {
+fn assert_settlement_timeout(poll: Duration, delay: Option<Duration>, fail_read: bool) {
     let server = FakeTravixServer::start(FakeState {
         delay_after_gateway_error: true,
+        delay_visible_order: delay,
+        fail_first_trade_read: fail_read,
         ..Default::default()
     });
     let signer = TravixSigner::from_private_key_hex(TEST_KEY).unwrap();
     let limits = RecoveryLimits {
-        settle: Duration::ZERO,
+        settle: Duration::from_millis(200),
+        poll,
         ..Default::default()
     };
     let mut venue = spawn_live_venue_with(test_config(&server), signer, limits).unwrap();
@@ -641,7 +668,25 @@ fn unresolved_submit_stops_and_sweeps_late_order_at_deadline() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(venue.poll().is_empty());
-    assert_eq!(server.state.lock().unwrap().canceled_ids, ["9001"]);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.canceled_ids, ["9001"]);
+    assert!(!state.fail_first_trade_read);
+    assert!(state.delay_visible_order.is_none());
+}
+
+#[test]
+fn unresolved_submit_stops_and_sweeps_late_order_at_deadline() {
+    assert_settlement_timeout(Duration::from_secs(1), None, false);
+}
+
+#[test]
+fn settlement_deadline_interrupts_in_flight_order_read() {
+    assert_settlement_timeout(Duration::from_millis(10), Some(Duration::from_secs(1)), false);
+}
+
+#[test]
+fn settlement_deadline_includes_retry_backoff_after_transient_error() {
+    assert_settlement_timeout(Duration::from_millis(10), None, true);
 }
 
 #[test]

@@ -80,8 +80,10 @@ pub(crate) struct TrackedOrder {
 }
 
 impl TrackedOrder {
-    fn fully_filled(&self) -> bool {
-        self.filled_qty + 1e-12 >= self.qty
+    fn filled_through(&self, target: f64, size_step: f64) -> bool {
+        // A sum of decimal fills can fall a few ulps short of the snapshot.
+        // Quantities are on the size grid, so a whole missing step still counts.
+        target - self.filled_qty < size_step * 0.5
     }
 }
 
@@ -100,6 +102,22 @@ pub(crate) struct WsOrder {
     pub updated_time: Option<u64>,
     #[serde(default)]
     pub created_time: Option<u64>,
+}
+
+impl WsOrder {
+    fn check_account_status(&self) -> Result<(), ExecutionError> {
+        // Account-level liquidation / negative equity is fatal regardless of market.
+        if matches!(
+            self.status_reason.as_deref(),
+            Some("ACCOUNT_LIQUIDATION" | "NEGATIVE_EQUITY")
+        ) {
+            return Err(ExecutionError::new(format!(
+                "Extended account liquidation or negative equity on order {} (market {}, {:?})",
+                self.id, self.market, self.status_reason
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -122,6 +140,7 @@ pub(crate) struct WsTrade {
 /// Manages all live orders and fill deduplication for one Extended market.
 pub(crate) struct OrderTracker {
     market: String,
+    size_step: f64,
     session_prefix: String,
     next_seq: u64,
     orders: HashMap<InternalOrderId, TrackedOrder>,
@@ -134,13 +153,14 @@ pub(crate) struct OrderTracker {
 }
 
 impl OrderTracker {
-    pub(crate) fn new(market: String) -> Self {
+    pub(crate) fn new(market: String, size_step: f64) -> Self {
         let start_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         Self {
             market,
+            size_step,
             session_prefix: format!("monte-{start_ms}-"),
             next_seq: 0,
             orders: HashMap::new(),
@@ -258,6 +278,7 @@ impl OrderTracker {
     /// disappears from the next snapshot before its trades become visible.
     pub(crate) fn index_snapshot(&mut self, orders: &[WsOrder]) -> Result<(), ExecutionError> {
         for msg in orders {
+            msg.check_account_status()?;
             let Some(id) = self.external_to_internal.get(&msg.external_id) else {
                 continue;
             };
@@ -296,7 +317,9 @@ impl OrderTracker {
     }
 
     pub(crate) fn needs_fill_replay(&self) -> bool {
-        self.orders.values().any(|order| order.filled_qty + 1e-12 < order.reported_filled_qty)
+        self.orders.values().any(|order| {
+            !order.filled_through(order.reported_filled_qty, self.size_step)
+        })
     }
 
     pub(crate) fn mark_terminal(&mut self, id: &InternalOrderId) {
@@ -323,16 +346,7 @@ impl OrderTracker {
         msg: &WsOrder,
         now: Timestamp,
     ) -> Result<Vec<VenueEvent>, ExecutionError> {
-        // Account-level liquidation / negative equity is fatal regardless of market.
-        if matches!(
-            msg.status_reason.as_deref(),
-            Some("ACCOUNT_LIQUIDATION" | "NEGATIVE_EQUITY")
-        ) {
-            return Err(ExecutionError::new(format!(
-                "Extended account liquidation or negative equity on order {} (market {}, {:?})",
-                msg.id, msg.market, msg.status_reason
-            )));
-        }
+        msg.check_account_status()?;
         if msg.market != self.market {
             return Ok(Vec::new());
         }
@@ -521,7 +535,7 @@ impl OrderTracker {
         }
 
         order.filled_qty += qty;
-        let left_book = order.fully_filled();
+        let left_book = order.filled_through(order.qty, self.size_step);
         if left_book {
             order.terminal = true;
         }

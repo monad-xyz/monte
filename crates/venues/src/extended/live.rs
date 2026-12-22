@@ -255,7 +255,7 @@ pub(super) fn connect_with_reconnect_limit(
 
             // 6. Seed seen_trade_ids from prior account trades so reconnect recovery
             //    never mistakes historical trades for unknown live fills.
-            let mut tracker = OrderTracker::new(market_info.name);
+            let mut tracker = OrderTracker::new(market_info.name, units.size_step);
             let prior_trades = rt.block_on(rest.fetch_trades(&config.market_name))?;
             tracker.seed_seen_trades(&prior_trades);
 
@@ -720,21 +720,26 @@ impl SessionState {
                 output,
                 "Extended",
                 async || {
+                    // Check each snapshot immediately, including unknown orders.
+                    // Only transport/read errors should retry the sequence.
                     let open = rest.fetch_open_orders(Some(market)).await?;
+                    if let Err(err) = self.tracker.index_snapshot(&open) {
+                        return Ok(Err(err));
+                    }
                     let history = rest.fetch_order_history(market).await?;
-                    Ok((open, history, rest.fetch_trades(market).await?))
+                    if let Err(err) = self.tracker.index_snapshot(&history) {
+                        return Ok(Err(err));
+                    }
+                    Ok(Ok((open, history, rest.fetch_trades(market).await?)))
                 },
             )
             .await
             .ok_or(Interrupt::Shutdown)?
-            .map_err(Interrupt::Lost)?;
+            .map_err(Interrupt::Lost)?
+            .map_err(Interrupt::Failed)?;
             let now = now_timestamp_ns();
-            // 1. Index open orders and order history FIRST, before replaying trades
-            //    (in case a REST trade omits externalOrderId).
-            self.tracker.index_snapshot(&open).map_err(Interrupt::Failed)?;
-            self.tracker.index_snapshot(&history).map_err(Interrupt::Failed)?;
 
-            // 2. Replay any missed trades for our market (oldest first).
+            // Both snapshots have indexed venue IDs for trades without externalOrderId.
             trades.sort_by_key(|t| t.id);
             for t in &trades {
                 let events = self
@@ -765,7 +770,7 @@ impl SessionState {
             break (open, history, now);
         };
 
-        // 3. Apply open orders and order history to settle every tracked live order.
+        // Apply open orders and order history to settle every tracked live order.
         let open_ext_ids: HashSet<String> = open.iter().map(|o| o.external_id.clone()).collect();
         for o in &open {
             let events = self
@@ -836,7 +841,7 @@ impl SessionState {
             }
         }
 
-        // 4. Reconcile perpetual position against starting_position + filled_net_qty.
+        // Reconcile perpetual position against starting_position + filled_net_qty.
         if self.kind == MarketKind::Perp {
             let live_pos = retry_until_or_shutdown(
                 deadline,
