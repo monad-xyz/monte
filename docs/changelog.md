@@ -15,20 +15,18 @@ Daily changes to **monte**, grouped by merge date. Each day starts at midnight P
 - **[Lighter](venues/order-entry/lighter.md)** processes order updates from both connections during renewal and counts each fill once ([#982](https://github.com/monad-xyz/monte/pull/982)).
 
 ### Market Data & Signals
-- (perf) **[Signal sampling](core-workflow/signal-sampling.md)** reuses formatted numeric columns when their values stay unchanged between clock samples, reducing CSV export time ([#1011](https://github.com/monad-xyz/monte/pull/1011)).
 - **[`TimeLag`](signals/time-lag.md)** returns the last observation at or before a target time. **[`TradeImpactImpulse`](signals/trade-impact-impulse.md)** sums signed trade notional or price impact within a packet, with configurable size weighting ([#939](https://github.com/monad-xyz/monte/pull/939)).
 - **[`TreeEnsemble`](signals/tree-ensemble.md)** accepts an optional clock to control when it evaluates. Signal constructors now require Signal instances for dependencies ([#937](https://github.com/monad-xyz/monte/pull/937), [#944](https://github.com/monad-xyz/monte/pull/944)).
 - **Signal sampling** resolves renamed venues consistently in samplers, lookaheads, and inferred feeds. Remote backfills now require `--colo` before work starts ([#952](https://github.com/monad-xyz/monte/pull/952), [#950](https://github.com/monad-xyz/monte/pull/950)).
 - **[`WeightedEMA`](signals/weighted-ema.md)** holds its last value through zero-weight samples, preventing drift during long gaps between trades ([#985](https://github.com/monad-xyz/monte/pull/985)).
 - **[Offline market data validation](market-data-quality.md)** checks recordings before replay and stages the approved files for reuse ([#968](https://github.com/monad-xyz/monte/pull/968)).
 - **Tardis prefetch** verifies fallback coverage through replay and includes `--catalog-root` in the suggested backfill command so the next run can find the data ([#994](https://github.com/monad-xyz/monte/pull/994)).
+- **The Kalshi recorder** now honors `MARKET_DATA_BUSY_POLL` and `MARKET_DATA_PIN_CPU` ([#990](https://github.com/monad-xyz/monte/pull/990)).
+- (perf) **[Signal sampling](core-workflow/signal-sampling.md)** reuses formatted numeric columns when their values stay unchanged between clock samples, reducing CSV export time ([#1011](https://github.com/monad-xyz/monte/pull/1011)).
 - (perf) **[Signal sampling](core-workflow/signal-sampling.md)** reduces memory use and CSV writing overhead by reusing row buffers and processing time lookaheads directly in the sample table ([#998](https://github.com/monad-xyz/monte/pull/998), [#999](https://github.com/monad-xyz/monte/pull/999), [#1005](https://github.com/monad-xyz/monte/pull/1005), [#1006](https://github.com/monad-xyz/monte/pull/1006)).
 - (perf) **Trade impulse Signals** use less CPU by skipping resets on idle packets ([#979](https://github.com/monad-xyz/monte/pull/979)).
-- **The Kalshi recorder** now honors `MARKET_DATA_BUSY_POLL` and `MARKET_DATA_PIN_CPU` ([#990](https://github.com/monad-xyz/monte/pull/990)).
 
 ### Replay & Simulation
-- (perf) **[Avro block caching](core-workflow/profiling.md)** can speed up repeated signal sampling and simulation runs by reusing decompressed blocks. Set `MONTE_AVRO_BLOCK_CACHE` to a private, trusted local directory to enable caching ([#1014](https://github.com/monad-xyz/monte/pull/1014)).
-- (perf) **Batch simulation on clock ticks** runs faster by checking once whether all Quoters would hold their quotes and skipping redundant strategy cycles ([#1012](https://github.com/monad-xyz/monte/pull/1012), [#1015](https://github.com/monad-xyz/monte/pull/1015)).
 - **[Perpetual funding](core-workflow/build-a-strategy.md#funding-in-perpetual-simulations)** is available in single and batch simulations. Set `include_funding=True` to apply historical settlements to PnL and drawdown when complete funding coverage is available ([#900](https://github.com/monad-xyz/monte/pull/900)).
 - **Kalshi simulation** now models fills for Event and Perp contracts ([#936](https://github.com/monad-xyz/monte/pull/936)).
 - **[Pendle V2 AMM](venues/market-data/pendle.md)** simulation supports IOC swaps against fee-inclusive PT and YT books, preserves consumed liquidity across curve redraws, and stops fills at maturity. Passive orders are unsupported ([#943](https://github.com/monad-xyz/monte/pull/943), [#981](https://github.com/monad-xyz/monte/pull/981)).
@@ -36,6 +34,8 @@ Daily changes to **monte**, grouped by merge date. Each day starts at midnight P
 - **Simulated order events** now reach strategies at their scheduled times, even between market data packets. Strategies can respond before the next book update ([#996](https://github.com/monad-xyz/monte/pull/996)).
 - **Batch cases** retain the default book depth when another case requests a tighter limit and see time-based Signal changes triggered by another case’s deadline ([#986](https://github.com/monad-xyz/monte/pull/986), [#987](https://github.com/monad-xyz/monte/pull/987)).
 - **Single-strategy simulations** skip unused instruments in the replay configuration, avoiding a startup feed error ([#988](https://github.com/monad-xyz/monte/pull/988)).
+- (perf) **[Avro block caching](core-workflow/profiling.md)** can speed up repeated signal sampling and simulation runs by reusing decompressed blocks. Set `MONTE_AVRO_BLOCK_CACHE` to a private, trusted local directory to enable caching ([#1014](https://github.com/monad-xyz/monte/pull/1014)).
+- (perf) **Batch simulation on clock ticks** runs faster by checking once whether all Quoters would hold their quotes and skipping redundant strategy cycles ([#1012](https://github.com/monad-xyz/monte/pull/1012), [#1015](https://github.com/monad-xyz/monte/pull/1015)).
 - (perf) **Venue-time simulation** streams traded feeds in bounded windows to reduce memory use in single and batch runs ([#1001](https://github.com/monad-xyz/monte/pull/1001)).
 - (perf) **Hyperliquid replay** processes size changes faster by updating the best level in place when its price stays the same ([#1008](https://github.com/monad-xyz/monte/pull/1008)).
 - (perf) **Avro replay** decodes common KURU1, KURU2, Hyperliquid, Databento, Tardis, and Pyth records directly to speed up replay ([#1000](https://github.com/monad-xyz/monte/pull/1000), [#1003](https://github.com/monad-xyz/monte/pull/1003)).
@@ -46,9 +46,9 @@ Daily changes to **monte**, grouped by merge date. Each day starts at midnight P
 ### Runtime & Tools
 - **[Recorder deployment](operations/deployment.md)** keeps each recorder’s `extra_env` settings separate. Before installing with segment compaction enabled, remove `MARKET_DATA_SEGMENT_SPOOL` and `AVRO_ZSTD_LEVEL` from the shared `monte.env` ([#989](https://github.com/monad-xyz/monte/pull/989)).
 - **[Signal Viewer](core-workflow/signal-viewer.md)** accepts `--colo` with `--source-from-cloud` and fetches displayed books and warmup data. Rejected and expired orders now disappear from the book ([#992](https://github.com/monad-xyz/monte/pull/992), [#993](https://github.com/monad-xyz/monte/pull/993)).
-- (perf) **Post-trade CSV export** spends less time formatting repeated numeric values across rows ([#1002](https://github.com/monad-xyz/monte/pull/1002)).
 - **Market stats** now store hourly base volume to eight decimal places by default, preserving fractional trades ([#991](https://github.com/monad-xyz/monte/pull/991)).
 - **Nix users** can run `nix develop` for a reproducible development shell or `nix build` to build release binaries ([#919](https://github.com/monad-xyz/monte/pull/919)).
+- (perf) **Post-trade CSV export** spends less time formatting repeated numeric values across rows ([#1002](https://github.com/monad-xyz/monte/pull/1002)).
 
 ---
 
@@ -213,14 +213,14 @@ Daily changes to **monte**, grouped by merge date. Each day starts at midnight P
 - **Multi-chain CLMMs**: Added multi-chain EVM naming (`Ethereum`, `Monad`, `HyperEVM`, `Base`, `Arbitrum One`, `Elysium`), inverted `UNIV3` pools, per-chain RPCs, and deployments ([#784](https://github.com/monad-xyz/monte/pull/784)).
 
 ### Market Data & Signals
-- (perf) **Kraken** lowers market data latency by publishing non-crossed diffs before CRC32 verification. Default book depth is now 500 ([#807](https://github.com/monad-xyz/monte/pull/807)).
 - **Binance**: Arbitrated `@bookTicker` over depth, added USD-M `@depth@0ms` fast lane, and added Spot SBE binary streams ([#803](https://github.com/monad-xyz/monte/pull/803)).
 - **OKX**: Arbitrated 10 ms `bbo-tbt` over 100 ms `books`, added VIP WebSocket login (`books-l2-tbt` / `books50-l2-tbt`), and dropped port `8443` ([#802](https://github.com/monad-xyz/monte/pull/802)).
 - **Bybit**: Split fast and deep WebSocket lanes and added an optional MMWS SBE binary fast lane ([#799](https://github.com/monad-xyz/monte/pull/799)).
 - **Bitget & KuCoin**: Switched Bitget to v3 binary SBE (`books1` and `books50`) and arbitrated KuCoin UTA `obu` `depth=1` over `increment@10ms` ([#800](https://github.com/monad-xyz/monte/pull/800)).
-- (perf) **Gate recording performance** improved with the switch to v4 binary SBE ([#798](https://github.com/monad-xyz/monte/pull/798)).
 - **Coinbase**: Switched trades from Advanced Trade to Coinbase Exchange `matches`, added `takerOrderId`/`makerOrderId`, and added single-pass JSON routing ([#796](https://github.com/monad-xyz/monte/pull/796)).
 - **Lighter**: Arbitrated per-nonce `ticker` BBO over 50 ms `order_book`, added trade account/order IDs and WebSocket auth ([#797](https://github.com/monad-xyz/monte/pull/797)), and filtered older trades on startup to seed `seen_trades` ([#793](https://github.com/monad-xyz/monte/pull/793)).
+- (perf) **Kraken** lowers market data latency by publishing non-crossed diffs before CRC32 verification. Default book depth is now 500 ([#807](https://github.com/monad-xyz/monte/pull/807)).
+- (perf) **Gate recording performance** improved with the switch to v4 binary SBE ([#798](https://github.com/monad-xyz/monte/pull/798)).
 
 ### Runtime & Tools
 - **KURU2**: Included reconciliation block height in fatal shutdown reasons ([#781](https://github.com/monad-xyz/monte/pull/781)).
@@ -306,9 +306,9 @@ Daily changes to **monte**, grouped by merge date. Each day starts at midnight P
 Public release of **monte**.
 
 ### Venues & Order Entry
-- (perf) **Lighter and HelloTrade order entry** has lower latency. Loopback NATS connections no longer busy-poll ([#661](https://github.com/monad-xyz/monte/pull/661)).
 - **Order management** rolls back order state on aborted intent batches and failed sends ([#663](https://github.com/monad-xyz/monte/pull/663)).
 - **Perpl** walks the chain when starting a fresh follow with an empty archive ([#664](https://github.com/monad-xyz/monte/pull/664)).
+- (perf) **Lighter and HelloTrade order entry** has lower latency. Loopback NATS connections no longer busy-poll ([#661](https://github.com/monad-xyz/monte/pull/661)).
 
 ### Runtime & Tools
 - **Runtime configuration** is validated against the Signal registry ([#685](https://github.com/monad-xyz/monte/pull/685)).
@@ -322,14 +322,14 @@ Public release of **monte**.
 Pre-release changes.
 
 ### Venues & Order Entry
-- (perf) **Order-entry parsing** reduces allocations by borrowing data directly from incoming WebSocket frames ([#646](https://github.com/monad-xyz/monte/pull/646)).
-- (perf) **Lighter signing performance** improves by precomputing Schnorr commitments during idle time with a 7-bit generator table ([#647](https://github.com/monad-xyz/monte/pull/647)).
 - **Strategy control** verifies the target `strategy_id` ([#631](https://github.com/monad-xyz/monte/pull/631)).
 - **KURU2 Relay** reads shutdown sweep slots at finalized blocks ([#641](https://github.com/monad-xyz/monte/pull/641)).
 - **On-chain recovery** settles unconfirmed nonces and bypasses latched `RpcTransport` faults during fatal sweeps. Async RPC waits preserve EVM poll failure counts ([#638](https://github.com/monad-xyz/monte/pull/638), [#652](https://github.com/monad-xyz/monte/pull/652), [#655](https://github.com/monad-xyz/monte/pull/655)).
 - **Crystal** seeds untracked fills and suppresses deferred `Place` entries from the same transaction ([#636](https://github.com/monad-xyz/monte/pull/636)).
 - **HelloTrade** handles object-valued report messages and accounts for fees during reconnect ([#648](https://github.com/monad-xyz/monte/pull/648), [#651](https://github.com/monad-xyz/monte/pull/651)).
+- (perf) **Order-entry parsing** reduces allocations by borrowing data directly from incoming WebSocket frames ([#646](https://github.com/monad-xyz/monte/pull/646)).
+- (perf) **Lighter signing performance** improves by precomputing Schnorr commitments during idle time with a 7-bit generator table ([#647](https://github.com/monad-xyz/monte/pull/647)).
 
 ### Market Data & Signals
-- (perf) **Hyperliquid** reduces the size of BBO updates by emitting compact `BookDelta` messages ([#653](https://github.com/monad-xyz/monte/pull/653)).
 - **Signals**: Interleaved EOP dependency propagation in topological order ([#649](https://github.com/monad-xyz/monte/pull/649)).
+- (perf) **Hyperliquid** reduces the size of BBO updates by emitting compact `BookDelta` messages ([#653](https://github.com/monad-xyz/monte/pull/653)).

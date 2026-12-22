@@ -39,7 +39,8 @@ Place each change where users would look for it. For example, put a new
 trading venue with both market data and order entry under **Venues & Order
 Entry**. Put a later recorder fix under **Market Data & Signals**. Group
 related changes on the same day and split unrelated changes into separate
-bullets. Keep performance improvements with the feature they affect.
+bullets. Put each performance improvement in the section for the feature it
+affects. List all `(perf)` bullets last within each section.
 
 ## Write and verify
 
