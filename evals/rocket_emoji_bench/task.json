@@ -1,0 +1,37 @@
+{
+  "name": "btc-hyperliquid-2026-12-18T14",
+  "history_start_ns": 1797516000000000000,
+  "live_start_ns": 1797602400000000000,
+  "live_hours": 1,
+  "research_seconds": 1800,
+  "max_warmup_seconds": 3600,
+  "history_gaps_ns": [],
+  "venues": {
+    "HYPERLIQUID": {
+      "fees_bps": {
+        "maker": 1.5,
+        "taker": 4.5
+      },
+      "simulator": {
+        "alo_submit_latency_ms": 225,
+        "non_alo_submit_latency_ms": 225,
+        "cancel_latency_ms": 225,
+        "clock": "venue",
+        "response_latency_ms": 230
+      }
+    }
+  },
+  "markets": {
+    "HYPERLIQUID.BTCUSDCP": {
+      "data": "hyperliquid/events/BTC",
+      "max_position": 0.5,
+      "tick_size": 1.0,
+      "size_step": 1e-05,
+      "min_order_notional": 10.0
+    }
+  },
+  "reference_instruments": {
+    "BINANCE.BTCUSDTP": "binance/usdm/events/BTCUSDT",
+    "BYBIT.BTCUSDTP": "bybit/linear/events/BTCUSDT"
+  }
+}

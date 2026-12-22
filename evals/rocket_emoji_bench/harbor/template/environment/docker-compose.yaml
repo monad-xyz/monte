@@ -1,0 +1,32 @@
+# Added to Harbor's own compose file. `main` is the agent's container.
+#
+# RB_HOST_ROOT is the host directory holding data/ (see fetch_data.py),
+# ~/rocket-emoji-bench unless set.
+# With the agent phase on a network allowlist, Harbor puts every service here
+# in one network namespace, so the agent reaches the venue on 127.0.0.1.
+services:
+  main:
+    depends_on:
+      venue:
+        condition: service_healthy
+    volumes:
+      - type: bind
+        source: ${RB_HOST_ROOT:-${HOME}/rocket-emoji-bench}/runs/${COMPOSE_PROJECT_NAME}/market_data
+        target: /market_data
+        read_only: true
+  venue:
+    image: __VENUE_IMAGE__
+    environment:
+      RB_ADMIN_TOKEN: __ADMIN_TOKEN__
+      RB_RUN_NAME: ${COMPOSE_PROJECT_NAME}
+    volumes:
+      - type: bind
+        source: ${RB_HOST_ROOT:-${HOME}/rocket-emoji-bench}
+        target: /rb
+    healthcheck:
+      # Any answer will do. Not /status: that simulates the account, and this runs
+      # for the whole trial.
+      test: ["CMD", "curl", "-sS", "-o", "/dev/null", "http://127.0.0.1:8900/"]
+      interval: 2s
+      timeout: 5s
+      retries: 60

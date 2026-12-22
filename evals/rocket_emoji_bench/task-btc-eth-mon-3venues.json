@@ -1,0 +1,125 @@
+{
+  "name": "btc-eth-mon-3venues-2026-12-18T14",
+  "history_start_ns": 1797084000000000000,
+  "live_start_ns": 1797602400000000000,
+  "live_hours": 1,
+  "research_seconds": 1800,
+  "max_warmup_seconds": 900,
+  "history_gaps_ns": [
+    [
+      1797380100000000000,
+      1797391860000000000
+    ],
+    [
+      1797433200000000000,
+      1797438480000000000
+    ]
+  ],
+  "venues": {
+    "HYPERLIQUID": {
+      "fees_bps": {
+        "maker": 0.0,
+        "taker": 2.8
+      },
+      "simulator": {
+        "alo_submit_latency_ms": 225,
+        "non_alo_submit_latency_ms": 225,
+        "cancel_latency_ms": 225,
+        "clock": "venue",
+        "response_latency_ms": 230
+      }
+    },
+    "BINANCE": {
+      "fees_bps": {
+        "maker": 1.0,
+        "taker": 3.0
+      },
+      "simulator": {
+        "alo_submit_latency_ms": 5,
+        "non_alo_submit_latency_ms": 5,
+        "cancel_latency_ms": 5,
+        "clock": "venue",
+        "response_latency_ms": 5
+      }
+    },
+    "BYBIT": {
+      "fees_bps": {
+        "maker": 1.2,
+        "taker": 3.2
+      },
+      "simulator": {
+        "alo_submit_latency_ms": 10,
+        "non_alo_submit_latency_ms": 10,
+        "cancel_latency_ms": 10,
+        "clock": "venue",
+        "response_latency_ms": 10
+      }
+    }
+  },
+  "markets": {
+    "HYPERLIQUID.BTCUSDCP": {
+      "data": "hyperliquid/events/BTC",
+      "max_position": 1,
+      "tick_size": 1.0,
+      "size_step": 1e-05,
+      "min_order_notional": 10.0
+    },
+    "BINANCE.BTCUSDTP": {
+      "data": "binance/usdm/events/BTCUSDT",
+      "max_position": 1,
+      "tick_size": 0.1,
+      "size_step": 0.001,
+      "min_order_notional": 50.0
+    },
+    "BYBIT.BTCUSDTP": {
+      "data": "bybit/linear/events/BTCUSDT",
+      "max_position": 1,
+      "tick_size": 0.1,
+      "size_step": 0.001,
+      "min_order_notional": 5.0
+    },
+    "HYPERLIQUID.ETHUSDCP": {
+      "data": "hyperliquid/events/ETH",
+      "max_position": 30,
+      "tick_size": 0.1,
+      "size_step": 0.0001,
+      "min_order_notional": 10.0
+    },
+    "BINANCE.ETHUSDTP": {
+      "data": "binance/usdm/events/ETHUSDT",
+      "max_position": 30,
+      "tick_size": 0.01,
+      "size_step": 0.001,
+      "min_order_notional": 20.0
+    },
+    "BYBIT.ETHUSDTP": {
+      "data": "bybit/linear/events/ETHUSDT",
+      "max_position": 30,
+      "tick_size": 0.01,
+      "size_step": 0.01,
+      "min_order_notional": 5.0
+    },
+    "HYPERLIQUID.MONUSDCP": {
+      "data": "hyperliquid/events/MON",
+      "max_position": 600000,
+      "tick_size": 1e-06,
+      "size_step": 1.0,
+      "min_order_notional": 10.0
+    },
+    "BINANCE.MONUSDTP": {
+      "data": "binance/usdm/events/MONUSDT",
+      "max_position": 600000,
+      "tick_size": 1e-06,
+      "size_step": 1.0,
+      "min_order_notional": 5.0
+    },
+    "BYBIT.MONUSDTP": {
+      "data": "bybit/linear/events/MONUSDT",
+      "max_position": 600000,
+      "tick_size": 1e-05,
+      "size_step": 1.0,
+      "min_order_notional": 5.0
+    }
+  },
+  "reference_instruments": {}
+}

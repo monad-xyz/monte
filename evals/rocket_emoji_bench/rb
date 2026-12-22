@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""rb: the agent's client for the rocket-emoji-bench venue."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+import time
+import urllib.error
+import urllib.request
+
+URL = os.environ.get("RB_VENUE_URL", "http://127.0.0.1:8900")
+# Your Signals crate. The venue builds its src/ (less src/bin/) for each deployment and sample.
+SIGNALS = Path(os.environ.get("RB_SIGNALS_CRATE", "/workspace/signals"))
+
+
+def call(method: str, path: str, body: object | None = None) -> str:
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(URL + path, data=data, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=600) as response:
+            return response.read().decode()
+    except urllib.error.HTTPError as error:
+        sys.stderr.write(error.read().decode())
+        sys.exit(1)
+    except OSError as error:
+        sys.exit(f"no answer from the venue at {URL}: {error}")
+
+
+def signals() -> dict[str, str] | None:
+    src = SIGNALS / "src"
+    if not (src / "lib.rs").exists():
+        return None
+    paths = sorted(path for path in src.rglob("*.rs") if path.relative_to(src).parts[0] != "bin")
+    return {path.relative_to(src).as_posix(): path.read_text(encoding="utf-8") for path in paths}
+
+
+def emit(text: str, output: str | None) -> None:
+    if output:
+        Path(output).write_text(text, encoding="utf-8")
+        print(f"wrote {output} ({max(0, text.count(chr(10)) - 1)} rows)")
+    else:
+        sys.stdout.write(text)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="rb", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("status", help="clock, PnL, positions, the Strategy's state, last fills")
+    commands.add_parser("start", help="end the research phase and start the live session now")
+    deploy = commands.add_parser("deploy", help="run a Strategy config, with signals/ as it is now, replacing the one running")
+    deploy.add_argument("strategy_json")
+    deploy.add_argument("--warmup-seconds", type=int, help="history replayed into the Signals first (default 300)")
+    commands.add_parser("stop", help="stop the Strategy; its orders go, its positions stay")
+    commands.add_parser("flatten", help="stop the Strategy and close every position at the book")
+    fills = commands.add_parser("fills", help="every fill so far, as CSV")
+    fills.add_argument("-o", "--output")
+    sample = commands.add_parser("sample", help="signal sampling on the venue's data, up to now")
+    sample.add_argument("spec_json")
+    sample.add_argument("-o", "--output")
+    wait = commands.add_parser("wait", help="sleep, then print the status")
+    wait.add_argument("seconds", type=float)
+    args = parser.parse_args()
+
+    if args.command == "status":
+        sys.stdout.write(call("GET", "/status"))
+    elif args.command in ("start", "stop", "flatten"):
+        sys.stdout.write(call("POST", f"/{args.command}"))
+    elif args.command == "deploy":
+        strategy = json.loads(Path(args.strategy_json).read_text(encoding="utf-8"))
+        body = {"strategy": strategy, "warmup_seconds": args.warmup_seconds, "signals": signals()}
+        sys.stdout.write(call("POST", "/deploy", body))
+    elif args.command == "fills":
+        emit(call("GET", "/fills"), args.output)
+    elif args.command == "sample":
+        spec = json.loads(Path(args.spec_json).read_text(encoding="utf-8"))
+        emit(call("POST", "/sample", {"spec": spec, "signals": signals()}), args.output)
+    elif args.command == "wait":
+        time.sleep(max(0.0, args.seconds))
+        sys.stdout.write(call("GET", "/status"))
+
+
+if __name__ == "__main__":
+    main()

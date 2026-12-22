@@ -1,0 +1,21 @@
+# Your own Signals, built into the `signal_sampling` and `strategy_simulation`
+# binaries your simulations and the venue run. The venue builds `src/` with its
+# own copy of this file and of `src/bin/`, so the dependencies are fixed.
+[package]
+name = "bench-signals"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+monte-config = { path = "/opt/monte/crates/config" }
+monte-core = { path = "/opt/monte/crates/core" }
+monte-feed = { path = "/opt/monte/crates/feed" }
+monte-runtime = { path = "/opt/monte/crates/runtime" }
+monte-signal-sampling = { path = "/opt/monte/crates/signal_sampling" }
+monte-signals = { path = "/opt/monte/crates/signals" }
+tikv-jemallocator = "0.6"

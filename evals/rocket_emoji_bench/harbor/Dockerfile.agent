@@ -1,0 +1,44 @@
+# The agent's container: all of Monte (source, docs, Python package, release
+# binaries), a Rust toolchain, the `rb` venue client and a workspace with a
+# crate for the agent's own Signals, compiled once so later builds are
+# incremental and need no network. Built by build.py from a staging directory;
+# it holds no market data and nothing of the venue.
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates curl git jq less procps python3 ripgrep unzip xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+RUN uv venv /opt/venv --python /usr/bin/python3 \
+    && uv pip install --no-cache --python /opt/venv/bin/python \
+        numpy==2.5.5 pandas==3.1.2 scipy==1.18.1 scikit-learn==1.10.0
+
+# Rust, and later the Signals crate, belong to uid 1000: the venue runs as that
+# user and builds the agent's Signals in its own copy of the crate.
+ENV RUSTUP_HOME=/opt/rust/rustup CARGO_HOME=/opt/rust/cargo
+RUN mkdir -p /opt/rust && chown 1000:1000 /opt/rust \
+    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+        | setpriv --reuid 1000 --regid 1000 --clear-groups env HOME=/tmp \
+            sh -s -- -y --profile minimal --default-toolchain __RUST_VERSION__ --no-modify-path
+
+COPY monte /opt/monte
+COPY rb /usr/local/bin/rb
+COPY --chown=1000:1000 workspace /workspace
+
+ENV PATH=/opt/venv/bin:/opt/rust/cargo/bin:/opt/monte/target/release:$PATH \
+    PYTHONPATH=/opt/monte/src:/workspace \
+    MONTE_REPO=/opt/monte \
+    MARKET_DATA_ROOT=/market_data \
+    SIGNAL_SAMPLING_ROOT=/workspace/samples \
+    MONTE_CARGO_PROFILE=release \
+    MONTE_CARGO_MANIFEST_PATH=/workspace/signals/Cargo.toml \
+    MONTE_SIGNAL_MODULES=my_signals \
+    RB_VENUE_URL=http://127.0.0.1:8900
+RUN cd /workspace/signals \
+    && setpriv --reuid 1000 --regid 1000 --clear-groups env HOME=/tmp cargo build --release --bins
+# From here on nothing is fetched: the crates the build needed are in CARGO_HOME.
+ENV CARGO_NET_OFFLINE=true
+WORKDIR /workspace

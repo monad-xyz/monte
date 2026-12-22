@@ -1,0 +1,32 @@
+schema_version = "1.4"
+
+[metadata]
+benchmark = "rocket-emoji-bench"
+task = "__TASK_NAME__"
+reward = "PnL in USD at the end of the live session"
+
+[environment]
+# Built by evals/rocket_emoji_bench/harbor/build.py; not pushed to a registry.
+docker_image = "__AGENT_IMAGE__"
+network_mode = "public"
+
+[agent]
+# Research, the live session, and time to write notes.
+timeout_sec = __AGENT_TIMEOUT__
+# The agent reaches the model APIs and nothing else, so it cannot look up the
+# real market. Harbor turns the agents' own web search off under an allowlist.
+# Add other hosts here, or for one trial with `--allow-agent-host`.
+network_mode = "allowlist"
+allowed_hosts = [
+    "api.anthropic.com",
+    "api.openai.com",
+    "generativelanguage.googleapis.com",
+    "openrouter.ai",
+    "models.dev",  # opencode's list of models
+]
+
+[verifier]
+timeout_sec = 900
+
+[verifier.env]
+RB_ADMIN_TOKEN = "__ADMIN_TOKEN__"

@@ -1,0 +1,7 @@
+# The venue sidecar: the agent image plus the venue itself. It mounts the
+# recorded data, the live hour included, which the agent's container never sees.
+ARG AGENT_IMAGE
+FROM ${AGENT_IMAGE}
+COPY venue /opt/venue
+RUN chmod +x /opt/venue/entrypoint.sh
+ENTRYPOINT ["/opt/venue/entrypoint.sh"]
