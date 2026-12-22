@@ -710,6 +710,16 @@ fn now_timestamp_ns() -> u64 {
     monte_core::wall_timestamp_ns()
 }
 
+fn market_data_trigger(meta: &EnvelopeMeta) -> monte_post_trade::MarketDataTrigger {
+    monte_post_trade::MarketDataTrigger {
+        exchange: meta.exchange.clone(),
+        instrument: meta.instrument.clone(),
+        publisher_session_id: meta.publisher_session_id.clone(),
+        publisher_sequence: meta.publisher_sequence,
+        source_sequence: meta.source_sequence,
+    }
+}
+
 fn action_lifecycle_from_envelope(
     meta: &EnvelopeMeta,
     packet_receive_ts: u64,
@@ -1119,6 +1129,7 @@ impl ShadowRuntime {
                 runner: &mut self.runner,
                 fill_markouts: &mut self.fill_markouts,
                 action_lifecycle_timestamps,
+                envelope,
                 cycles: Vec::new(),
             };
             self.event_loop
@@ -1214,6 +1225,7 @@ impl ShadowRuntime {
             runner: &mut self.runner,
             fill_markouts: &mut self.fill_markouts,
             action_lifecycle_timestamps: ActionLifecycleTimestamps::default(),
+            envelope: None,
             cycles: Vec::new(),
         };
         self.event_loop
@@ -1357,6 +1369,7 @@ struct ShadowRuntimeLoopHandler<'a> {
     runner: &'a mut StrategyRunner<ShadowExecutionVenue, RuntimePostTradeSink>,
     fill_markouts: &'a mut strategy_control::FillMarkouts,
     action_lifecycle_timestamps: ActionLifecycleTimestamps,
+    envelope: Option<&'a EnvelopeMeta>,
     cycles: Vec<StrategyEngineCycle>,
 }
 
@@ -1384,9 +1397,10 @@ impl EventLoopHandler for ShadowRuntimeLoopHandler<'_> {
     fn on_market_data_packet(&mut self, packet: MarketDataPacket) -> Result<(), Self::Error> {
         self.cycles.push(
             self.runner
-                .on_market_data_packet_with_action_lifecycle(
+                .on_market_data_packet_with_trigger(
                     packet,
                     self.action_lifecycle_timestamps,
+                    || self.envelope.map(market_data_trigger),
                 )
                 .map_err(runner_error)?,
         );
@@ -2150,6 +2164,7 @@ mod tests {
             instrument: InstrumentId::from(instrument),
             channel: "default".to_owned(),
             market_type: None,
+            source_sequence: None,
             publisher_sequence,
             publisher_session_id: Some(session.to_owned()),
             event_ts_ns: None,
@@ -2706,6 +2721,7 @@ mod tests {
             instrument: kuru.clone(),
             channel: "default".to_owned(),
             market_type: None,
+            source_sequence: None,
             publisher_sequence: Some(1),
             publisher_session_id: None,
             event_ts_ns: Some(block_ns),

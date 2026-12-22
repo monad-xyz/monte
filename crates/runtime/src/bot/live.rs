@@ -1041,6 +1041,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
                 runner: &mut self.runner,
                 fill_markouts: &mut self.fill_markouts,
                 action_lifecycle_timestamps,
+                envelope,
                 cycles: Vec::new(),
                 order_event_cycles: Vec::new(),
             };
@@ -1161,6 +1162,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
             runner: &mut self.runner,
             fill_markouts: &mut self.fill_markouts,
             action_lifecycle_timestamps: ActionLifecycleTimestamps::default(),
+            envelope: None,
             cycles: Vec::new(),
             order_event_cycles: Vec::new(),
         };
@@ -1369,6 +1371,7 @@ struct LiveRuntimeLoopHandler<'a, V: LiveVenue> {
     runner: &'a mut LiveRunner<V>,
     fill_markouts: &'a mut strategy_control::FillMarkouts,
     action_lifecycle_timestamps: ActionLifecycleTimestamps,
+    envelope: Option<&'a EnvelopeMeta>,
     cycles: Vec<StrategyEngineCycle>,
     order_event_cycles: Vec<StrategyEngineOrderEventCycle>,
 }
@@ -1399,9 +1402,10 @@ impl<V: LiveVenue> EventLoopHandler for LiveRuntimeLoopHandler<'_, V> {
             .extend(V::on_market_data_packet(self.runner, &packet)?);
         self.cycles.push(
             self.runner
-                .on_market_data_packet_with_action_lifecycle(
+                .on_market_data_packet_with_trigger(
                     packet,
                     self.action_lifecycle_timestamps,
+                    || self.envelope.map(market_data_trigger),
                 )
                 .map_err(|error| CliError::Live(format!("{error:?}")))?,
         );

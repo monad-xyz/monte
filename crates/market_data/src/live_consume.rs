@@ -54,6 +54,8 @@ pub struct EnvelopeMeta {
     pub instrument: InstrumentId,
     pub channel: String,
     pub market_type: Option<String>,
+    /// Exchange sequence on the wire envelope, independent of publisher sequencing.
+    pub source_sequence: Option<u64>,
     pub publisher_sequence: Option<u64>,
     pub publisher_session_id: Option<String>,
     pub event_ts_ns: Option<u64>,
@@ -892,6 +894,7 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
         instrument: InstrumentId::from(instrument.as_str()),
         channel,
         market_type: envelope.market_type,
+        source_sequence: envelope_source_sequence,
         publisher_sequence: envelope.publisher_sequence,
         publisher_session_id: envelope.publisher_session_id,
         event_ts_ns,

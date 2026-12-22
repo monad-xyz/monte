@@ -225,6 +225,15 @@ impl DecisionContextRecord {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MarketDataTrigger {
+    pub exchange: String,
+    pub instrument: InstrumentId,
+    pub publisher_session_id: Option<String>,
+    pub publisher_sequence: Option<u64>,
+    pub source_sequence: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActionRecord {
     pub timestamp: Timestamp,
     #[serde(default)]
@@ -236,6 +245,9 @@ pub struct ActionRecord {
     pub strategy_mode: RecordStrategyMode,
     pub action_type: ActionType,
     pub trigger_type: ActionTriggerType,
+    /// Envelope that drove this packet cycle, shared by all actions in the cycle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_data_trigger: Option<std::sync::Arc<MarketDataTrigger>>,
     pub internal_order_id: Option<InternalOrderId>,
     pub venue_order_id: Option<VenueOrderId>,
     /// For a modify, the order it replaces; `internal_order_id` is the new order
@@ -298,6 +310,7 @@ impl ActionRecord {
                     ActionType::Submit
                 },
                 trigger_type,
+                market_data_trigger: None,
                 internal_order_id: Some(request.internal_order_id.clone()),
                 venue_order_id: None,
                 parent_internal_order_id: None,
@@ -330,6 +343,7 @@ impl ActionRecord {
                     strategy_mode: context.strategy_mode,
                     action_type: ActionType::Cancel,
                     trigger_type,
+                    market_data_trigger: None,
                     internal_order_id: Some(request.internal_order_id.clone()),
                     venue_order_id: request.venue_order_id.clone(),
                     parent_internal_order_id: None,
@@ -358,6 +372,7 @@ impl ActionRecord {
                 strategy_mode: context.strategy_mode,
                 action_type: ActionType::Modify,
                 trigger_type,
+                market_data_trigger: None,
                 internal_order_id: Some(request.submit.internal_order_id.clone()),
                 venue_order_id: request.cancel.venue_order_id.clone(),
                 parent_internal_order_id: Some(request.cancel.internal_order_id.clone()),

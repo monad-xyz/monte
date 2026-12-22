@@ -160,17 +160,37 @@ where
         packet: MarketDataPacket,
         lifecycle_timestamps: ActionLifecycleTimestamps,
     ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
-        let previous = self.current_action_lifecycle_timestamps;
-        self.current_action_lifecycle_timestamps = lifecycle_timestamps;
+        self.on_market_data_packet_with_trigger(packet, lifecycle_timestamps, || None)
+    }
+
+    /// Materialize the envelope identity only when a packet produces actions.
+    pub fn on_market_data_packet_with_trigger(
+        &mut self,
+        packet: MarketDataPacket,
+        lifecycle_timestamps: ActionLifecycleTimestamps,
+        trigger: impl FnOnce() -> Option<monte_post_trade::MarketDataTrigger>,
+    ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
         self.latest_market_data_source_ts_seen = lifecycle_timestamps
             .source_event_ts
             .or(self.latest_market_data_source_ts_seen);
         self.latest_market_data_receive_ts_seen = lifecycle_timestamps
             .packet_receive_ts
             .or(self.latest_market_data_receive_ts_seen);
-        let result = self.on_market_data_packet(packet);
+        let mut cycle = self.engine.on_market_data_packet(packet)?;
+        if !cycle.action_records.is_empty()
+            && let Some(trigger) = trigger()
+        {
+            let trigger = std::sync::Arc::new(trigger);
+            for record in &mut cycle.action_records {
+                record.market_data_trigger = Some(trigger.clone());
+            }
+        }
+        let previous = self.current_action_lifecycle_timestamps;
+        self.current_action_lifecycle_timestamps = lifecycle_timestamps;
+        let result = self.handle_market_data_cycle_outputs(&cycle);
         self.current_action_lifecycle_timestamps = previous;
-        result
+        result?;
+        Ok(cycle)
     }
 
     pub fn on_market_data_packet_with_start_time(
