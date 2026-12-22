@@ -71,7 +71,7 @@ fn resolve_confined_spec_output_path(spec_output_path: &str, sampling_root: &Pat
     Ok(resolved_candidate)
 }
 
-fn resolve_existing_prefix(path: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_existing_prefix(path: &Path) -> Result<PathBuf> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -209,6 +209,7 @@ pub(crate) struct Args {
     pub(crate) output_path: Option<PathBuf>,
     pub(crate) market_data_root: Option<PathBuf>,
     pub(crate) trace_json: bool,
+    pub(crate) additional: Vec<(PathBuf, PathBuf)>,
     pub(crate) viewer_instruments: Vec<InstrumentId>,
     pub(crate) book_depth: usize,
     pub(crate) viewer_instrument_depths: BTreeMap<InstrumentId, usize>,
@@ -235,6 +236,11 @@ impl Args {
                         &mut args,
                         "--market-data-root",
                     )?))
+                }
+                "--also-sample" => {
+                    let spec = required_arg(&mut args, "--also-sample")?;
+                    let output = required_arg(&mut args, "--also-sample")?;
+                    parsed.additional.push((spec.into(), output.into()));
                 }
                 "--trace-json" => parsed.trace_json = true,
                 "--viewer-instrument" => {
@@ -313,7 +319,7 @@ where
 
 fn print_usage() {
     eprintln!(
-        "usage: signal_sampling [--spec <PATH>] [--output-path <PATH>] [--market-data-root <PATH>] [--trace-json [--viewer-instrument <INSTRUMENT>]... [--book-depth <N>] [--viewer-instrument-depth <INSTRUMENT=DEPTH>]...]"
+        "usage: signal_sampling [--spec <PATH>] [--output-path <PATH>] [--market-data-root <PATH>] [--also-sample <SPEC> <CSV>]... [--trace-json [--viewer-instrument <INSTRUMENT>]... [--book-depth <N>] [--viewer-instrument-depth <INSTRUMENT=DEPTH>]...]"
     );
 }
 

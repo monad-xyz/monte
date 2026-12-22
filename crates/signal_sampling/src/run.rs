@@ -19,6 +19,9 @@ use anyhow::{Result, bail};
 use std::time::Instant;
 use std::{io::Write, path::PathBuf};
 
+#[path = "shared.rs"]
+pub(crate) mod shared;
+
 pub(crate) struct HistoricalSignalSamplingRun {
     replay: HistoricalReplayRun,
     event_loop: VenueEventLoop,
