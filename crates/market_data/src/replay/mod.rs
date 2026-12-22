@@ -5,6 +5,7 @@
 //! so exchange parsing and book reconstruction stay consistent.
 
 mod atlas;
+mod avro_layout;
 pub(crate) mod based;
 mod binance;
 pub(crate) mod binance_book;

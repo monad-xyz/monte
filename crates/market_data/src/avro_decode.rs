@@ -1221,9 +1221,11 @@ impl<'de> de::VariantAccess<'de> for Decoder<'_, 'de> {
 /// Avro bytes, fixed or decimal, as written. Short values -- hashes,
 /// addresses, decimals -- are held inline, so a row a reader decodes and then
 /// drops, such as one outside the requested window, costs no allocation.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 #[derive(Clone)]
 pub(crate) struct RawBytes(Stored);
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
 #[derive(Clone)]
 enum Stored {
     Inline { len: u8, buf: [u8; INLINE_BYTES] },
@@ -1270,11 +1272,16 @@ impl<'de> de::Deserialize<'de> for RawBytes {
 
 /// An Avro decimal's unscaled value: its two's-complement bytes, converted
 /// only when read.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 #[derive(serde::Deserialize)]
 #[serde(transparent)]
 pub(crate) struct UnscaledDecimal(RawBytes);
 
 impl UnscaledDecimal {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+        Self(RawBytes::new(bytes))
+    }
+
     pub(crate) fn value(&self) -> BigInt {
         BigInt::from_signed_bytes_be(self.0.as_slice())
     }
@@ -1321,11 +1328,16 @@ impl From<BigInt> for UnscaledDecimal {
 }
 
 /// Avro bytes or fixed, read as `0x`-prefixed hex when asked.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 #[derive(serde::Deserialize)]
 #[serde(transparent)]
 pub(crate) struct Hex(RawBytes);
 
 impl Hex {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+        Self(RawBytes::new(bytes))
+    }
+
     /// The bytes as `hex_data` writes them.
     pub(crate) fn to_hex(&self) -> String {
         const DIGITS: &[u8; 16] = b"0123456789abcdef";
