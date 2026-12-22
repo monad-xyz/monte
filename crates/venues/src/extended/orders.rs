@@ -105,7 +105,7 @@ pub(crate) struct WsOrder {
 }
 
 impl WsOrder {
-    fn check_account_status(&self) -> Result<(), ExecutionError> {
+    pub(super) fn check_account_status(&self) -> Result<(), ExecutionError> {
         // Account-level liquidation / negative equity is fatal regardless of market.
         if matches!(
             self.status_reason.as_deref(),
@@ -135,6 +135,22 @@ pub(crate) struct WsTrade {
     pub trade_type: String,
     pub created_time: u64,
     pub is_taker: bool,
+}
+
+impl WsTrade {
+    pub(super) fn check_account_status(&self) -> Result<(), ExecutionError> {
+        // Account-level liquidation / ADL / force-close is fatal regardless of market.
+        if matches!(
+            self.trade_type.as_str(),
+            "LIQUIDATION" | "DELEVERAGE" | "FORCE_CLOSE"
+        ) {
+            return Err(ExecutionError::new(format!(
+                "Extended fatal trade type {} on trade {} (market {})",
+                self.trade_type, self.id, self.market
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Manages all live orders and fill deduplication for one Extended market.
@@ -447,16 +463,7 @@ impl OrderTracker {
         if !self.seen_trade_ids.insert(trade.id) {
             return Ok(Vec::new());
         }
-        // Account-level liquidation / ADL / force-close is fatal regardless of market.
-        if matches!(
-            trade.trade_type.as_str(),
-            "LIQUIDATION" | "DELEVERAGE" | "FORCE_CLOSE"
-        ) {
-            return Err(ExecutionError::new(format!(
-                "Extended fatal trade type {} on trade {} (market {})",
-                trade.trade_type, trade.id, trade.market
-            )));
-        }
+        trade.check_account_status()?;
         if trade.market != self.market {
             return Ok(Vec::new());
         }

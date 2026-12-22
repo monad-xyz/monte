@@ -330,6 +330,14 @@ impl TravixOrders {
                 order.venue_order_id = Some(venue_id.clone());
                 self.by_venue_id.insert(venue_id.clone(), internal_id.clone());
             }
+            // During recovery a buffered fill notification can lead the trade
+            // feed. Keep polling until the snapshot proves the order is open,
+            // the full quantity replays, or a cancellation settles the remainder.
+            if !order.accepted && !matches!(status, Some(OrderStatusCode::Canceled)) {
+                result.needs_trade_sync =
+                    matches!(status, Some(OrderStatusCode::Partial | OrderStatusCode::Filled));
+                return Ok(result);
+            }
             if !order.accepted && !venue_id.is_empty() {
                 order.accepted = true;
                 result.events.push(stamp.event(OrderEvent::Accepted {
@@ -621,8 +629,13 @@ impl TravixOrders {
             events.push(VenueEvent::local(ev));
         }
 
-        // Gone orders are settled above. Release any remaining pending
-        // cancels so the strategy can cancel the still-resting orders again.
+        Ok(events)
+    }
+
+    /// Only infer a failed cancel after replaying confirmations queued on the
+    /// replacement socket while REST was reading orders, trades and position.
+    pub(crate) fn release_pending_cancels(&mut self, now: Timestamp) -> Vec<VenueEvent> {
+        let mut events = Vec::new();
         for order in self.active.values_mut() {
             if order.cancel_requested {
                 order.cancel_requested = false;
@@ -635,7 +648,7 @@ impl TravixOrders {
             }
         }
 
-        Ok(events)
+        events
     }
 
     pub(crate) fn check_position(&self, actual_position: f64) -> Result<(), ExecutionError> {

@@ -6,7 +6,8 @@
 //! fills, fees, and cancellations arrive over Extended's private WebSocket
 //! (`GET /stream.extended.exchange/v1/account`).
 
-use super::orders::{OrderTracker, WsOrder, WsTrade};
+use super::orders::OrderTracker;
+use super::account::{AccountUpdate, monitor_settlement};
 use super::signing::{OrderSettlementInput, StarkSigner, parse_felt_hex, sign_order};
 use super::units::MarketUnits;
 use super::{MarketKind, USER_AGENT, instrument_id_for_market};
@@ -24,7 +25,6 @@ use monte_core::{InstrumentId, Side, TimeInForce};
 use monte_execution::{
     ExecutionError, OrderEvent, RejectReason, ReplaceOrderRequest, SubmitOrderRequest,
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -617,44 +617,7 @@ impl SessionState {
     }
 
     fn handle_ws_text(&mut self, text: &str, output: &WorkerOutput) -> Result<(), ExecutionError> {
-        let env: RawAccountWsEnvelope = serde_json::from_str(text).map_err(|err| {
-            ExecutionError::new(format!("malformed Extended account WS JSON: {err}: {text}"))
-        })?;
-        let now = now_timestamp_ns();
-        match env.msg_type.as_str() {
-            "ORDER" => {
-                let data: AccountWsData = serde_json::from_value(env.data).map_err(|err| {
-                    ExecutionError::new(format!(
-                        "malformed Extended account WS ORDER payload: {err}"
-                    ))
-                })?;
-                if let Some(orders) = data.orders {
-                    for o in &orders {
-                        let events = self.tracker.on_order_update(o, now)?;
-                        if !events.is_empty() {
-                            output.emit_all(events);
-                        }
-                    }
-                }
-            }
-            "TRADE" => {
-                let data: AccountWsData = serde_json::from_value(env.data).map_err(|err| {
-                    ExecutionError::new(format!(
-                        "malformed Extended account WS TRADE payload: {err}"
-                    ))
-                })?;
-                if let Some(trades) = data.trades {
-                    for t in &trades {
-                        let events = self.tracker.on_trade_update(t, now)?;
-                        if !events.is_empty() {
-                            output.emit_all(events);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        Ok(())
+        AccountUpdate::parse(text)?.apply(&mut self.tracker, output)
     }
 
     async fn recover(
@@ -665,9 +628,13 @@ impl SessionState {
         deadline: Instant,
     ) -> Result<crate::live_session::Socket, Interrupt> {
         let rest = self.rest.clone();
-        let uncertain = self.pending_submit.is_some();
-        let recovery = async {
-            let socket = retry_until_or_shutdown(
+        // An uncertain placement can land after the original countdown.
+        let mut refresh = self.pending_submit.as_ref().map(|_| interval(DMS_REFRESH_INTERVAL));
+        if let Some(timer) = &mut refresh {
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        }
+        let mut socket = with_switch_refresh(&rest, &mut refresh, async {
+            retry_until_or_shutdown(
                 deadline,
                 "Extended account WS reconnect",
                 rx,
@@ -677,30 +644,22 @@ impl SessionState {
             )
             .await
             .ok_or(Interrupt::Shutdown)?
-            .map_err(|err| Interrupt::Lost(format!("Extended reconnect after {reason}: {err}")))?;
-            self.settle_after_reconnect(rx, output, deadline).await?;
-            Ok::<_, Interrupt>(socket)
-        };
-        tokio::pin!(recovery);
+            .map_err(|err| Interrupt::Lost(format!("Extended reconnect after {reason}: {err}")))
+        }).await?;
 
-        // An uncertain placement can land after the original countdown. Keep
-        // the backstop running through both WS retries and REST settlement.
-        let mut refresh = interval(DMS_REFRESH_INTERVAL);
-        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let socket = loop {
-            tokio::select! {
-                biased;
-                result = &mut recovery => break result?,
-                _ = refresh.tick(), if uncertain => {
-                    rest.set_deadmanswitch(DMS_COUNTDOWN_SECS).await.map_err(|err| {
-                        Interrupt::Lost(format!("Extended recovery switch refresh failed: {err}"))
-                    })?;
-                }
-            }
-        };
-        rest.set_deadmanswitch(DMS_COUNTDOWN_SECS)
-            .await
-            .map_err(|err| Interrupt::Lost(format!("Extended re-arm failed: {err}")))?;
+        let buffered = monitor_settlement(&mut socket, async {
+            with_switch_refresh(
+                &rest,
+                &mut refresh,
+                self.settle_after_reconnect(rx, output, deadline),
+            ).await?;
+            rest.set_deadmanswitch(DMS_COUNTDOWN_SECS)
+                .await
+                .map_err(|err| Interrupt::Lost(format!("Extended re-arm failed: {err}")))
+        }).await?;
+        for update in buffered {
+            update.apply(&mut self.tracker, output).map_err(Interrupt::Failed)?;
+        }
         Ok(socket)
     }
 
@@ -865,20 +824,49 @@ impl SessionState {
     }
 }
 
-#[derive(Deserialize)]
-struct RawAccountWsEnvelope {
-    #[serde(rename = "type", default)]
-    msg_type: String,
-    #[serde(default)]
-    data: Value,
+async fn with_switch_refresh<T>(
+    rest: &RestClient,
+    refresh: &mut Option<tokio::time::Interval>,
+    operation: impl Future<Output = Result<T, Interrupt>>,
+) -> Result<T, Interrupt> {
+    let Some(timer) = refresh else {
+        return operation.await;
+    };
+    tokio::pin!(operation);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut operation => return result,
+            _ = timer.tick() => {
+                rest.set_deadmanswitch(DMS_COUNTDOWN_SECS).await.map_err(|err| {
+                    Interrupt::Lost(format!("Extended recovery switch refresh failed: {err}"))
+                })?;
+            }
+        }
+    }
 }
 
-#[derive(Default, Deserialize)]
-struct AccountWsData {
-    #[serde(default)]
-    orders: Option<Vec<WsOrder>>,
-    #[serde(default)]
-    trades: Option<Vec<WsTrade>>,
+async fn before_recovery_deadline<T>(
+    deadline: Instant,
+    reason: &str,
+    recovery: impl Future<Output = Result<T, Interrupt>>,
+) -> Result<T, Interrupt> {
+    // timeout_at polls the inner future first when both become ready together.
+    match tokio::time::timeout_at(deadline, recovery).await {
+        Ok(Err(err)) => Err(err),
+        Ok(Ok(value)) if Instant::now() < deadline => Ok(value),
+        _ => Err(Interrupt::Lost(format!("Extended recovery timed out after {reason}"))),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ready_rearm_at_deadline_cannot_resume_trading() {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let result = before_recovery_deadline(deadline, "disconnect", async {
+        tokio::time::sleep_until(deadline).await;
+        Ok(())
+    }).await;
+    assert!(matches!(result, Err(Interrupt::Lost(_))));
 }
 
 async fn run_worker(
@@ -902,33 +890,31 @@ async fn run_worker(
                 return;
             }
             SessionEnd::Disconnected(reason) => {
+                // An ambiguous REST response can leave the original socket
+                // connected. Retire it before opening its replacement.
+                drop(ws);
                 // The retry helpers bound retry starts. Also bound in-flight
                 // reads, switch refreshes and the final re-arm.
                 let deadline = Instant::now() + reconnect_limit;
                 let recovery = state.recover(&mut rx, &output, &reason, deadline);
-                let result = tokio::time::timeout_at(deadline, recovery)
-                    .await
-                    .unwrap_or_else(|_| Err(Interrupt::Lost(format!(
-                        "Extended recovery timed out after {reason}"
-                    ))));
-                let err = match result {
-                    Ok(socket) => {
-                        ws = socket;
-                        None
-                    }
-                    Err(Interrupt::Shutdown) => {
-                        shutdown_cleanup(&state).await;
+                let result = before_recovery_deadline(deadline, &reason, recovery).await;
+                ws = match result {
+                    Ok(socket) => socket,
+                    Err(failure) => {
+                        let error = match failure {
+                            Interrupt::Lost(err) => ExecutionError::new(err),
+                            Interrupt::Failed(err) => err,
+                            Interrupt::Shutdown => {
+                                shutdown_cleanup(&state).await;
+                                return;
+                            }
+                        };
+                        let _ = state.rest.mass_cancel_market(&state.config.market_name).await;
+                        output.stop(error);
+                        drain_after_fatal(&mut rx, &output).await;
                         return;
                     }
-                    Err(Interrupt::Lost(err)) => Some(ExecutionError::new(err)),
-                    Err(Interrupt::Failed(err)) => Some(err),
                 };
-                if let Some(err) = err {
-                    let _ = state.rest.mass_cancel_market(&state.config.market_name).await;
-                    output.stop(err);
-                    drain_after_fatal(&mut rx, &output).await;
-                    return;
-                }
                 // Refuse anything queued during reconnect, settlement, or
                 // dead-man switch re-arm so stale orders never reach `run_session()`.
                 if drain_commands_during_recovery(&mut rx, &output, "Extended") {

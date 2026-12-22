@@ -40,7 +40,7 @@ use crate::resting_at_startup::{RestingAtStartup, RestingOrders, cancel_resting_
 use crate::worker::{
     COMMAND_CAPACITY, UntimedRequests, WorkerCommand, WorkerOutput, WorkerVenue, now_timestamp_ns,
 };
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use monte_core::InstrumentId;
 use monte_execution::{ExecutionError, RejectReason};
 use serde_json::{Value, json};
@@ -711,9 +711,34 @@ impl Session {
         }
     }
 
+    async fn replay_recovery_frames(
+        &mut self,
+        socket: &mut Socket,
+    ) -> Result<(), RecoveryAttemptError> {
+        while let Some(frame) = socket.next().now_or_never() {
+            let Some(text) = read_frame(socket, frame, VENUE)
+                .await
+                .map_err(RecoveryAttemptError::Transient)?
+            else {
+                continue;
+            };
+            match self.handle_ws_text(&text).await {
+                None => {}
+                Some(SessionEnd::Disconnected(reason)) => {
+                    return Err(RecoveryAttemptError::Transient(reason));
+                }
+                Some(SessionEnd::Fatal { error, .. }) => {
+                    return Err(RecoveryAttemptError::Fatal(error));
+                }
+                Some(SessionEnd::Shutdown) => unreachable!("WS frames cannot request shutdown"),
+            }
+        }
+        Ok(())
+    }
+
     async fn settle(
         &mut self,
-        socket: Socket,
+        mut socket: Socket,
         settle_deadline: Instant,
     ) -> Result<Option<Socket>, RecoveryAttemptError> {
         loop {
@@ -739,6 +764,9 @@ impl Session {
                 self.output.emit(ev);
             }
 
+            // REST may only show a partial fill. The socket can already have
+            // the terminal cancellation for the remaining quantity.
+            self.replay_recovery_frames(&mut socket).await?;
             if !self.orders.has_unresolved_submit() {
                 break;
             }
@@ -760,8 +788,14 @@ impl Session {
                 .map_err(RecoveryAttemptError::Transient)?;
             let actual_position = net_position_for_pair(&positions, self.orders.venue_symbol())
                 .map_err(RecoveryAttemptError::Transient)?;
+            self.replay_recovery_frames(&mut socket).await?;
             match self.orders.check_position(actual_position) {
-                Ok(()) => return Ok(Some(socket)),
+                Ok(()) => {
+                    for event in self.orders.release_pending_cancels(now_timestamp_ns()) {
+                        self.output.emit(event);
+                    }
+                    return Ok(Some(socket));
+                }
                 Err(mismatch) => {
                     if Instant::now() >= settle_deadline {
                         return Err(RecoveryAttemptError::Fatal(mismatch));

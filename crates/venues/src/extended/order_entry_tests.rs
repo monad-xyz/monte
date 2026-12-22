@@ -505,6 +505,37 @@ fn spot_partial_fill_waits_for_trade_in_open_orders_and_cancelled_history() {
 }
 
 #[test]
+fn recovery_stops_on_cross_market_liquidation_while_submit_is_unresolved() {
+    let server = FakeServer::start(FakeState {
+        reject_next_place: Some((503, String::new())),
+        ..Default::default()
+    });
+    let (mut venue, _) = connect_extended_live_venue(server.config()).unwrap();
+    venue.submit(submit_req("unknown", Side::Buy, 46700.0, 0.001, true)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while server.state.lock().unwrap().history_reads == 0 {
+        assert!(std::time::Instant::now() < deadline, "recovery did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    server.push_ws(json!({
+        "type": "TRADE", "data": {"trades": [{
+            "id": 9999, "market": "ETH-USD", "orderId": 999, "side": "SELL",
+            "price": "2500", "qty": "1.0", "fee": "0.0", "tradeType": "LIQUIDATION",
+            "createdTime": 1700000002000u64, "isTaker": true
+        }]}
+    }));
+    loop {
+        if let Err(err) = venue.check_health() {
+            assert!(err.to_string().contains("LIQUIDATION"), "{err}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "missed liquidation during settlement");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(server.state.lock().unwrap().mass_cancel_count, 1);
+}
+
+#[test]
 fn unresolved_submit_stops_on_first_account_fatal_snapshot() {
     for reason in ["NEGATIVE_EQUITY", "ACCOUNT_LIQUIDATION"] {
         let server = FakeServer::start(FakeState {
