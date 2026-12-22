@@ -65,7 +65,7 @@ struct FakeState {
     fail_dms: bool,
     fail_after_placement: bool,
     delayed_placement: bool,
-    spot_fill_before_trade: bool,
+    spot_status_before_trade: Option<&'static str>,
     delayed_trade: Option<Value>,
     hidden_order: Option<Value>,
     next_venue_id: u64,
@@ -223,7 +223,7 @@ fn handle_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<FakeState
             "status": "OK",
             "data": [{
                 "name": "BTC-USD",
-                "type": if st.spot_fill_before_trade { "SPOT" } else { "PERPETUAL" },
+                "type": if st.spot_status_before_trade.is_some() { "SPOT" } else { "PERPETUAL" },
                 "category": "Crypto",
                 "assetName": "BTC",
                 "assetPrecision": 5,
@@ -335,10 +335,18 @@ fn handle_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<FakeState
         st.placed_bodies.push(parsed);
         st.next_venue_id += 1;
         let vid = st.next_venue_id;
-        if st.spot_fill_before_trade {
-            st.order_history.push(json!({
-                "id": vid, "externalId": ext_id, "market": "BTC-USD", "status": "FILLED"
-            }));
+        if let Some(status) = st.spot_status_before_trade {
+            let mut order = json!({
+                "id": vid, "externalId": ext_id, "market": "BTC-USD", "status": status
+            });
+            if status != "FILLED" {
+                order["filledQty"] = json!("0.001");
+            }
+            if status == "PARTIALLY_FILLED" {
+                st.open_orders.push(order);
+            } else {
+                st.order_history.push(order);
+            }
             st.delayed_trade = Some(json!({
                 "id": 777, "market": "BTC-USD", "orderId": vid, "externalOrderId": ext_id,
                 "side": "BUY", "price": "46700", "qty": "0.001", "fee": "0.0",
@@ -452,26 +460,46 @@ fn unresolved_submit_replays_other_fills_once_and_refreshes_switch() {
     assert!(st.dms_countdowns.iter().all(|&secs| secs == 30));
 }
 
-#[test]
-fn spot_filled_history_waits_for_the_trade_before_resuming() {
+fn recover_spot_fill(status: &'static str, qty: f64, expected: usize) -> Vec<OrderEvent> {
     let server = FakeServer::start(FakeState {
-        spot_fill_before_trade: true,
+        spot_status_before_trade: Some(status),
         ..Default::default()
     });
     let mut config = server.config();
     config.instrument = InstrumentId::from("EXTENDED.BTCUSDC");
     config.leverage = None;
-    let mut request = submit_req("spot", Side::Buy, 46700.0, 0.001, true);
+    let mut request = submit_req("spot", Side::Buy, 46700.0, qty, true);
     request.instrument = config.instrument.clone();
     let (mut venue, _) = connect_extended_live_venue(config).unwrap();
     venue.submit(request).unwrap();
-    let events = poll_events(&mut venue, 2);
+    let events = poll_events(&mut venue, expected);
+    assert_eq!(server.state.lock().unwrap().placed_bodies.len(), 1);
+    venue.check_health().unwrap();
+    events
+}
+
+#[test]
+fn spot_filled_history_waits_for_the_trade_before_resuming() {
+    let events = recover_spot_fill("FILLED", 0.001, 2);
     assert!(matches!(
         events.as_slice(),
         [OrderEvent::Accepted { .. }, OrderEvent::Filled { left_book: true, .. }]
     ), "{events:?}");
-    assert_eq!(server.state.lock().unwrap().placed_bodies.len(), 1);
-    venue.check_health().unwrap();
+}
+
+#[test]
+fn spot_partial_fill_waits_for_trade_in_open_orders_and_cancelled_history() {
+    let open = recover_spot_fill("PARTIALLY_FILLED", 0.002, 2);
+    assert!(matches!(
+        open.as_slice(),
+        [OrderEvent::Accepted { .. }, OrderEvent::Filled { left_book: false, .. }]
+    ), "{open:?}");
+    let cancelled = recover_spot_fill("CANCELLED", 0.002, 3);
+    assert!(matches!(
+        cancelled.as_slice(),
+        [OrderEvent::Accepted { .. }, OrderEvent::Filled { left_book: false, .. },
+         OrderEvent::Expired { .. }]
+    ), "{cancelled:?}");
 }
 
 #[test]

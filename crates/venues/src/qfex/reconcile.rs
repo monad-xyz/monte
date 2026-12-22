@@ -443,8 +443,12 @@ impl QfexOrderTracker {
             events.push(VenueEvent::local(event));
         }
 
-        // Gone orders are settled above. Release any remaining pending
-        // cancels so the strategy can cancel the still-resting orders again.
+        events
+    }
+
+    /// Only infer a lost cancel after replaying responses buffered during recovery.
+    pub(super) fn release_pending_cancels(&mut self, local_ts: Timestamp) -> Vec<VenueEvent> {
+        let mut events = Vec::new();
         for order in self.orders.values_mut() {
             if !order.terminal && order.cancel_requested {
                 order.cancel_requested = false;

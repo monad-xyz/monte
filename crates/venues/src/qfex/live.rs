@@ -838,6 +838,11 @@ impl QfexSession {
             self.handle_text(&frame).map_err(Interrupt::Failed)?;
         }
 
+        let cancel_events = self.tracker.release_pending_cancels(now_timestamp_ns());
+        if !cancel_events.is_empty() {
+            self.output.emit_all(cancel_events);
+        }
+
         // 5. Confirm account position matches our tracked fills via REST `/user/positions`.
         let settle_deadline = Instant::now() + self.recovery_limits.settle;
         loop {

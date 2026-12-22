@@ -72,6 +72,7 @@ pub(crate) struct TrackedOrder {
     pub venue_id: Option<u64>,
     pub qty: f64,
     pub filled_qty: f64,
+    reported_filled_qty: f64,
     pub accepted: bool,
     pub cancel_requested: bool,
     pub is_replace: bool,
@@ -91,6 +92,8 @@ pub(crate) struct WsOrder {
     pub external_id: String,
     pub market: String,
     pub status: String,
+    #[serde(default)]
+    pub filled_qty: Option<String>,
     #[serde(default)]
     pub status_reason: Option<String>,
     #[serde(default)]
@@ -172,6 +175,7 @@ impl OrderTracker {
                 venue_id: None,
                 qty: req.quantity,
                 filled_qty: 0.0,
+                reported_filled_qty: 0.0,
                 accepted: false,
                 cancel_requested: false,
                 is_replace: false,
@@ -199,6 +203,7 @@ impl OrderTracker {
                 venue_id: None,
                 qty: req.submit.quantity,
                 filled_qty: 0.0,
+                reported_filled_qty: 0.0,
                 accepted: false,
                 cancel_requested: false,
                 is_replace: true,
@@ -248,17 +253,39 @@ impl OrderTracker {
         }
     }
 
-    /// Index `venue_id -> internal_id` from REST open/historical orders before replaying
-    /// trades during reconnect recovery.
-    pub(crate) fn index_venue_ids(&mut self, orders: &[WsOrder]) {
+    /// Index IDs before replaying trades that may omit externalOrderId.
+    /// Retain the highest cumulative fill across polls, even if an order
+    /// disappears from the next snapshot before its trades become visible.
+    pub(crate) fn index_snapshot(&mut self, orders: &[WsOrder]) -> Result<(), ExecutionError> {
         for msg in orders {
-            if let Some(internal_id) = self.external_to_internal.get(&msg.external_id).cloned() {
-                self.by_venue_id.insert(msg.id, internal_id.clone());
-                if let Some(order) = self.orders.get_mut(&internal_id) {
-                    order.venue_id = Some(msg.id);
+            let Some(id) = self.external_to_internal.get(&msg.external_id) else {
+                continue;
+            };
+            let Some(order) = self.orders.get_mut(id) else {
+                continue;
+            };
+            self.by_venue_id.insert(msg.id, id.clone());
+            order.venue_id = Some(msg.id);
+            let reported = match (msg.status.as_str(), msg.filled_qty.as_deref()) {
+                ("FILLED", _) => order.qty,
+                ("PARTIALLY_FILLED", None) => {
+                    return Err(ExecutionError::new(format!(
+                        "Extended partial fill missing filledQty for order {}", msg.id
+                    )));
                 }
-            }
+                (_, None) => continue,
+                (_, Some(raw)) => raw.parse::<f64>().ok()
+                    .filter(|qty| {
+                        qty.is_finite() && *qty >= 0.0
+                            && (msg.status != "PARTIALLY_FILLED" || *qty > 0.0)
+                    })
+                    .ok_or_else(|| ExecutionError::new(format!(
+                        "invalid Extended filledQty {raw:?} for order {}", msg.id
+                    )))?,
+            };
+            order.reported_filled_qty = order.reported_filled_qty.max(reported);
         }
+        Ok(())
     }
 
     pub(crate) fn is_terminal_external_id(&self, external_id: &str) -> bool {
@@ -268,11 +295,8 @@ impl OrderTracker {
             .is_some_and(|order| order.terminal)
     }
 
-    pub(crate) fn needs_fill_replay(&self, external_id: &str) -> bool {
-        self.external_to_internal
-            .get(external_id)
-            .and_then(|id| self.orders.get(id))
-            .is_some_and(|order| !order.fully_filled())
+    pub(crate) fn needs_fill_replay(&self) -> bool {
+        self.orders.values().any(|order| order.filled_qty + 1e-12 < order.reported_filled_qty)
     }
 
     pub(crate) fn mark_terminal(&mut self, id: &InternalOrderId) {

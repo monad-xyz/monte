@@ -745,26 +745,72 @@ fn liquidation_ws_event_is_fatal() {
     assert!(err.to_string().contains("liquidated"), "{err}");
 }
 
-#[test]
-fn multi_fill_order_and_partial_fill_then_cancel_do_not_drop_fills() {
-    use super::orders::{TravixOrders, WsOrderUpdate};
-    use super::rest::{OpenOrderRecord, OrderAck, UserTradeRecord};
-    use super::units::MarketUnits;
-
-    let def = btc_def();
-    let units = MarketUnits::new(&def).unwrap();
-    let mut orders = TravixOrders::new(
+fn test_orders() -> super::orders::TravixOrders {
+    super::orders::TravixOrders::new(
         InstrumentId::from("TRAVIX.BTCUSDCP"),
         "BTC-USDC".into(),
         1,
-        units,
+        super::units::MarketUnits::new(&btc_def()).unwrap(),
         10,
         2,
         1,
         0.0,
         std::iter::empty(),
-    );
+    )
+}
 
+#[test]
+fn trade_only_recovery_remembers_venue_id_for_buffered_fill() {
+    let mut orders = test_orders();
+    let req = submit_req("unacked", Side::Buy, 50000.0, 0.002, true);
+    let body = orders.prepare_submit(&req).unwrap();
+    assert!(orders.reconcile_open_orders_and_trades(&[], &[], 100).unwrap().is_empty());
+    for (id, complete) in [("first", false), ("second", true)] {
+        let trade = serde_json::from_value(json!({
+            "trade_id": id, "order_id": "v1",
+            "client_order_id": (!complete).then_some(&body.client_order_id),
+            "price": "50000.0", "quantity": "0.001"
+        })).unwrap();
+        let events = orders.reconcile_open_orders_and_trades(&[], &[trade], 200).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0].event, OrderEvent::Filled { left_book, .. }
+            if *left_book == complete));
+        assert_eq!(orders.has_unresolved_submit(), !complete);
+    }
+    let update = serde_json::from_value(json!({
+        "order_id": "v1", "status": "FILLED", "filled_quantity": "0.002"
+    })).unwrap();
+    let result = orders.on_ws_order_update(&update, 300).unwrap();
+    assert!(result.events.is_empty());
+    assert!(!result.needs_trade_sync);
+    orders.check_position(0.002).unwrap();
+}
+
+#[test]
+fn partial_trade_before_open_snapshot_keeps_the_remainder_live() {
+    let mut orders = test_orders();
+    let req = submit_req("unacked", Side::Buy, 50000.0, 0.002, true);
+    let body = orders.prepare_submit(&req).unwrap();
+    let trade = serde_json::from_value(json!({
+        "trade_id": "partial", "order_id": "v1", "client_order_id": body.client_order_id,
+        "price": "50000.0", "quantity": "0.001"
+    })).unwrap();
+    orders.reconcile_open_orders_and_trades(&[], &[trade], 100).unwrap();
+    assert!(orders.has_unresolved_submit());
+    let open = serde_json::from_value(json!({"order_id": "v1"})).unwrap();
+    let events = orders.reconcile_open_orders_and_trades(&[open], &[], 200).unwrap();
+    assert!(matches!(&events[0].event, OrderEvent::Accepted { venue_order_id, .. }
+        if venue_order_id.as_str() == "v1"));
+    assert!(!orders.has_unresolved_submit());
+    assert_eq!(orders.active_venue_order_ids(), [(req.internal_order_id, "v1".to_owned())]);
+}
+
+#[test]
+fn multi_fill_order_and_partial_fill_then_cancel_do_not_drop_fills() {
+    use super::orders::WsOrderUpdate;
+    use super::rest::{OpenOrderRecord, OrderAck, UserTradeRecord};
+
+    let mut orders = test_orders();
     // 1. Multi-fill order where WS reports FILLED before trades are synced.
     let req1 = submit_req("multi-1", Side::Buy, 50000.0, 0.004, true);
     let body1 = orders.prepare_submit(&req1).unwrap();

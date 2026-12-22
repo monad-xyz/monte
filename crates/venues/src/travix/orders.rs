@@ -495,6 +495,12 @@ impl TravixOrders {
                     };
                     let left_book = order.filled_quantity + QTY_EPS >= order.quantity
                         || (order.venue_reported_filled && remaining_after == 0);
+                    // A trade may identify the order before any acknowledgment.
+                    // Preserve its ID for later trades and buffered WS updates.
+                    if order.venue_order_id.is_none() && !venue_order_id.is_empty() {
+                        self.by_venue_id.insert(venue_order_id.clone(), internal_id.clone());
+                        order.venue_order_id = Some(venue_order_id.clone());
+                    }
                     (order.side, liquidity, left_book)
                 };
                 if left_book {
@@ -534,7 +540,8 @@ impl TravixOrders {
     }
 
     pub(crate) fn has_unresolved_submit(&self) -> bool {
-        self.active.values().any(|order| order.venue_order_id.is_none())
+        // A partial trade identifies the order but cannot settle the remainder.
+        self.active.values().any(|order| !order.accepted)
     }
 
     /// Reconcile local state against REST open orders and recent trades after a
@@ -557,27 +564,27 @@ impl TravixOrders {
             }
             let vid = open.order_id_str();
             let cid = open.client_order_id.as_deref().unwrap_or("");
-            if !self.by_venue_id.contains_key(&vid) && !self.by_client_id.contains_key(cid) {
+            let Some(internal_id) = self.by_venue_id.get(&vid)
+                .or_else(|| self.by_client_id.get(cid))
+                .cloned()
+            else {
                 return Err(ExecutionError::new(format!(
                     "Travix recovery found unmanaged open order {vid} on {}",
                     self.venue_symbol
                 )));
-            }
-            if let Some(internal_id) = self.by_client_id.get(cid).cloned()
-                && let Some(order) = self.active.get_mut(&internal_id)
-                && order.venue_order_id.is_none()
+            };
+            if let Some(order) = self.active.get_mut(&internal_id)
+                && !order.accepted
             {
                 order.venue_order_id = Some(vid.clone());
                 self.by_venue_id.insert(vid.clone(), internal_id.clone());
-                if !order.accepted {
-                    order.accepted = true;
-                    events.push(VenueEvent::local(OrderEvent::Accepted {
-                        timestamp: now,
-                        internal_order_id: internal_id,
-                        venue_order_id: VenueOrderId::from(vid.clone()),
-                        transaction_hash: None,
-                    }));
-                }
+                order.accepted = true;
+                events.push(VenueEvent::local(OrderEvent::Accepted {
+                    timestamp: now,
+                    internal_order_id: internal_id,
+                    venue_order_id: VenueOrderId::from(vid.clone()),
+                    transaction_hash: None,
+                }));
             }
             live_venue_ids.insert(vid);
         }
@@ -590,7 +597,9 @@ impl TravixOrders {
             .values()
             // A missing acknowledgment can precede placement. Keep the client
             // ID until an open order or a complete fill resolves the submit.
-            .filter(|o| o.venue_order_id.as_ref().is_some_and(|id| !live_venue_ids.contains(id)))
+            .filter(|o| {
+                o.accepted && o.venue_order_id.as_ref().is_some_and(|id| !live_venue_ids.contains(id))
+            })
             .map(|o| (o.internal_order_id.clone(), o.cancel_requested))
             .collect();
 

@@ -731,8 +731,8 @@ impl SessionState {
             let now = now_timestamp_ns();
             // 1. Index open orders and order history FIRST, before replaying trades
             //    (in case a REST trade omits externalOrderId).
-            self.tracker.index_venue_ids(&open);
-            self.tracker.index_venue_ids(&history);
+            self.tracker.index_snapshot(&open).map_err(Interrupt::Failed)?;
+            self.tracker.index_snapshot(&history).map_err(Interrupt::Failed)?;
 
             // 2. Replay any missed trades for our market (oldest first).
             trades.sort_by_key(|t| t.id);
@@ -756,12 +756,8 @@ impl SessionState {
                             && matches!(o.status.as_str(), "REJECTED" | "CANCELLED" | "EXPIRED")
                     })
             });
-            // History can lead the trade feed, even when the earlier open
-            // snapshot still lists the order. Only trades account for inventory.
-            let missing_fills = history.iter().any(|o| {
-                o.status == "FILLED" && self.tracker.needs_fill_replay(&o.external_id)
-            });
-            if unresolved || missing_fills {
+            // Both open orders and history can lead the trade feed.
+            if unresolved || self.tracker.needs_fill_replay() {
                 wait_poll_commands(Duration::from_millis(250), rx, output, "Extended").await?;
                 continue;
             }
