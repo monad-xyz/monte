@@ -7,6 +7,7 @@ import json
 import os
 from functools import partial
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -962,6 +963,82 @@ class SignalSamplingSpecTests(unittest.TestCase):
         self.assertEqual(payload["name"], "coinbase_mon_features")
         self.assertEqual(payload["output_path"], "/tmp/explicit_sampling.csv")
         self.assertEqual(spec.output_path, "/tmp/explicit_sampling.csv")
+
+    def test_run_many_matches_standalone_and_reuses_individual_outputs(self) -> None:
+        instrument = "KURU1.MONUSDC"
+
+        def spec(side, field, **kwargs):
+            signal = BookField(instrument, side, field, 0)
+            return SignalSamplingSpec(
+                signals=[signal],
+                output_signals=[signal],
+                samplers=[BookSampler(instrument=instrument, bbo_price_only=True)],
+                start_ts="2026-05-26T00:00:00 GMT",
+                end_ts="2026-05-26T00:03:00 GMT",
+                **kwargs,
+            )
+
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            env = {
+                "MARKET_DATA_ROOT": self.FIXTURES / "market_data",
+                "SIGNAL_SAMPLING_ROOT": root,
+            }
+            named = spec("bid", "price", name="bid")
+            hashed = spec("ask", "quantity")
+            explicit = spec("ask", "price", output_path=root / "ask.csv")
+            result = SignalSampling.run_many([named, hashed, explicit], env=env)
+            self.assertEqual(result.args.count("--also-sample"), 2)
+            hashed_path = Path(result.args[result.args.index("--also-sample") + 2])
+            for path, side, field in [
+                (root / "bid" / "samples.csv", "bid", "price"),
+                (hashed_path, "ask", "quantity"),
+                (root / "ask.csv", "ask", "price"),
+            ]:
+                reference = root / "reference.csv"
+                SignalSampling.run(spec(side, field, output_path=reference), env=env)
+                self.assertEqual(path.read_bytes(), reference.read_bytes())
+
+            self.assertIn("reused sampling", SignalSampling.run(hashed, env=env).stdout)
+            reused = SignalSampling.run_many([named, hashed], env=env)
+            self.assertEqual(reused.stdout.count("reused sampling"), 2)
+            (root / "ask.csv").unlink()
+            mixed = SignalSampling.run_many([named, explicit], env=env)
+            self.assertNotIn("--also-sample", mixed.args)
+            self.assertTrue((root / "ask.csv").exists())
+
+    def test_run_many_rejects_conflicts_without_publishing_results(self) -> None:
+        with self.assertRaisesRegex(ValueError, "at least one"):
+            SignalSampling.run_many([])
+
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            env = {
+                "SIGNAL_SAMPLING_ROOT": root,
+                "MARKET_DATA_ROOT": self.FIXTURES / "market_data",
+            }
+            signal = Midpoint("KURU1.MONUSDC")
+
+            def spec(name, interval):
+                return SignalSamplingSpec(
+                    name=name,
+                    signals=[signal],
+                    output_signals=[signal],
+                    samplers=[ClockSampler(interval)],
+                    start_ts="2026-05-26T00:00:00 GMT",
+                    end_ts="2026-05-26T00:03:00 GMT",
+                )
+
+            with self.assertRaisesRegex(ValueError, "duplicate sampling destination"):
+                SignalSampling.run_many([spec("a", 100), spec("a", 200)], env=env)
+            self.assertFalse((root / "a").exists())
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                SignalSampling.run_many([spec("a", 100), spec("b", 200)], env=env)
+            self.assertIn("clock schedules", error.exception.stderr)
+            for name in ("a", "b"):
+                self.assertFalse((root / name / "spec.json").exists())
+                self.assertFalse((root / name / "samples.csv").exists())
+                self.assertFalse((root / name / "sampling_metadata.json").exists())
 
     def test_sampling_data_uses_deterministic_hash_folder_without_name(self) -> None:
         script = """
