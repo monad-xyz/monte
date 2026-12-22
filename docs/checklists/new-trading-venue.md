@@ -131,6 +131,10 @@
   - Lose the cancel reply both before and after applying the cancel. A
     still-open order must be cancellable again. A confirmed cancellation
     must settle exactly once.
+  - Deliver a late acknowledgment after cancellation and check that the next
+    order still settles normally. Keep recovery reads failing while an order
+    rests. Verify a refused cancel gets local timing and shutdown still
+    cancels the order.
   - Run `cargo test -p monte-venues --lib recovery_conformance` across adapters.
     Put new shared failure cases in that suite. Keep protocol-specific checks
     such as cancellation timer refreshes in the venue tests.

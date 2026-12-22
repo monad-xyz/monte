@@ -20,7 +20,9 @@ pub(crate) struct Account {
     pub placements: Vec<(String, String)>, // venue ID, client ID
     pub open: bool,
     pub hidden: bool,
-    pub fail_next_read: bool,
+    fail_next_read: bool,
+    failed_reads: usize,
+    fail_reads_until_cancel: bool,
     pub empty_reads: usize,
     pub cancels: Vec<String>,
     pub cancel_fault: Option<CancelFault>,
@@ -35,6 +37,14 @@ impl Account {
         self.open = true;
         // Execute the previous buy as the next placement reaches the venue.
         fill_previous.then(|| &self.placements[self.placements.len() - 2])
+    }
+
+    pub fn fail_read(&mut self) -> bool {
+        if std::mem::take(&mut self.fail_next_read) || (self.fail_reads_until_cancel && self.open) {
+            self.failed_reads += 1;
+            return true;
+        }
+        false
     }
 
     pub fn snapshot(&mut self) -> Option<&(String, String)> {
@@ -58,6 +68,8 @@ impl Account {
 
 pub(crate) trait Fixture: Sized {
     fn connect() -> (Self, WorkerVenue);
+    fn disconnect(&self);
+    fn order_update(&self, venue_id: &str, client_id: &str, canceled: bool);
     fn buy(id: &str) -> SubmitOrderRequest;
     fn account<R>(&self, f: impl FnOnce(&mut Account) -> R) -> R;
 }
@@ -152,23 +164,25 @@ pub(crate) fn missed_fill<F: Fixture>() {
     fake.account(|a| assert!(!a.open && a.placements.len() == 2, "{a:?}"));
 }
 
-fn cancel<F: Fixture>(fake: &F, venue: &mut WorkerVenue, id: &str, fault: CancelFault) {
+fn cancel_request<F: Fixture>(id: &str, venue_id: String) -> CancelOrderRequest {
     let buy = F::buy(id);
+    CancelOrderRequest {
+        timestamp: 0,
+        internal_order_id: buy.internal_order_id,
+        actor_id: buy.actor_id,
+        instrument: buy.instrument,
+        venue_order_id: Some(venue_id.into()),
+        side: buy.side,
+    }
+}
+
+fn cancel<F: Fixture>(fake: &F, venue: &mut WorkerVenue, id: &str, fault: CancelFault) {
     let (venue_id, count) = fake.account(|a| {
         a.cancel_fault = Some(fault);
         (a.placements.last().unwrap().0.clone(), a.cancels.len())
     });
-    let event = when_ready(venue, |v| {
-        v.cancel(CancelOrderRequest {
-            timestamp: 0,
-            internal_order_id: buy.internal_order_id.clone(),
-            actor_id: buy.actor_id.clone(),
-            instrument: buy.instrument.clone(),
-            venue_order_id: Some(venue_id.clone().into()),
-            side: buy.side,
-        })
-        .unwrap()
-    });
+    let request = cancel_request::<F>(id, venue_id);
+    let event = when_ready(venue, |v| v.cancel(request.clone()).unwrap());
     assert_eq!(event.internal_order_id().as_str(), id);
     assert!(
         matches!(
@@ -218,6 +232,90 @@ pub(crate) fn failed_read<F: Fixture>() {
     });
 }
 
+pub(crate) fn late_ack<F: Fixture>() {
+    let (fake, mut venue) = F::connect();
+    venue.submit(F::buy("old")).unwrap();
+    accepted(&fake, next(&mut venue), "old", 1);
+    cancel(&fake, &mut venue, "old", CancelFault::After);
+    let event = when_ready(&mut venue, |v| v.submit(F::buy("current")).unwrap());
+    accepted(&fake, event, "current", 2);
+
+    // Send the stale acknowledgment and a real expiry on the same stream.
+    // Observing the expiry proves the worker read past the stale message.
+    let [old, current] = fake.account(|a| {
+        a.open = false;
+        [a.placements[0].clone(), a.placements[1].clone()]
+    });
+    fake.order_update(&old.0, &old.1, false);
+    fake.order_update(&current.0, &current.1, true);
+    let event = next(&mut venue);
+    assert!(
+        matches!(&event, OrderEvent::Expired { internal_order_id, .. }
+        if internal_order_id.as_str() == "current"),
+        "{event:?}"
+    );
+    shutdown(venue);
+    fake.account(|a| assert_eq!(a.cancels.len(), 1, "{a:?}"));
+}
+
+pub(crate) fn shutdown_during_recovery<F: Fixture>() {
+    let (fake, mut venue) = F::connect();
+    venue.submit(F::buy("resting")).unwrap();
+    accepted(&fake, next(&mut venue), "resting", 1);
+    // Acceptance can precede the final position check and re-arm. A cancel
+    // for an unknown order is answered locally. Wait for OrderNotLive so
+    // the disconnect starts a new recovery instead of interrupting the first.
+    assert_eq!(venue.poll_action_lifecycle_timestamps().len(), 1);
+    let probe = cancel_request::<F>("probe", "unknown".into());
+    let event = when_ready(&mut venue, |v| {
+        v.cancel(probe.clone()).unwrap();
+        assert_eq!(
+            crate::worker::wait_for_timings(v, 1),
+            [("probe".to_owned(), false)]
+        );
+    });
+    assert!(
+        matches!(
+            &event,
+            OrderEvent::CancelRejected {
+                reason: RejectReason::OrderNotLive(_),
+                ..
+            }
+        ),
+        "{event:?}"
+    );
+    let venue_id = fake.account(|a| {
+        a.fail_reads_until_cancel = true;
+        a.placements[0].0.clone()
+    });
+    fake.disconnect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fake.account(|a| a.failed_reads) < 2 {
+        venue.check_health().unwrap();
+        assert!(Instant::now() < deadline, "no second recovery read");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // A local refusal must have its own timing record with no send timestamps.
+    venue
+        .cancel(cancel_request::<F>("resting", venue_id))
+        .unwrap();
+    let event = next(&mut venue);
+    assert!(
+        matches!(&event, OrderEvent::CancelRejected {
+        internal_order_id, reason: RejectReason::Reconnecting(_), ..
+    } if internal_order_id.as_str() == "resting"),
+        "{event:?}"
+    );
+    assert_eq!(
+        crate::worker::wait_for_timings(&mut venue, 1),
+        [("resting".to_owned(), false)]
+    );
+    fake.account(|a| assert!(a.open && a.cancels.is_empty(), "{a:?}"));
+    shutdown(venue);
+    fake.account(|a| assert!(!a.open && a.placements.len() == 1, "{a:?}"));
+}
+
 /// Run several order lifetimes on one session. A lost cancel before commit
 /// keeps the same order live, while a loss after commit requires a new ID.
 /// Shrinking the sequence preserves those preconditions.
@@ -261,6 +359,14 @@ macro_rules! recovery_suite {
             ) {
                 crate::recovery_conformance::cancel_sequence::<$fake>(&committed);
             }
+        }
+        #[test]
+        fn recovery_conformance_shutdown_during_recovery() {
+            crate::recovery_conformance::shutdown_during_recovery::<$fake>();
+        }
+        #[test]
+        fn recovery_conformance_late_ack_after_cancel() {
+            crate::recovery_conformance::late_ack::<$fake>();
         }
         #[test]
         fn recovery_conformance_failed_read_then_shutdown() {

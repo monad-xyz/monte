@@ -245,7 +245,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
         ("GET", "/api/v1/order") => {
             let mut st = state.lock().unwrap();
             if let Some(account) = &mut st.account {
-                if std::mem::take(&mut account.fail_next_read) {
+                if account.fail_read() {
                     return; // Close before sending the snapshot.
                 }
                 st.open_orders = account.snapshot().map(|(id, client)| (id.clone(), json!({
@@ -1310,6 +1310,22 @@ impl crate::recovery_conformance::Fixture for FakeTravixServer {
         let venue = spawn_live_venue_with(test_config(&server), signer, limits).unwrap();
         server.state.lock().unwrap().account = Some(Default::default());
         (server, venue)
+    }
+
+    fn disconnect(&self) {
+        self.drop_ws();
+    }
+
+    fn order_update(&self, venue_id: &str, client_id: &str, canceled: bool) {
+        self.push_ws(json!({
+            "type": "channel_data", "channel": "v1_orders/42",
+            "contents": {
+                "order_id": venue_id, "client_order_id": client_id,
+                "pair_id": 1, "pair_name": "BTC-USDC",
+                "status": if canceled { 3 } else { 0 },
+                "updated_at": 1_765_490_001_000i64
+            }
+        }));
     }
 
     fn buy(id: &str) -> SubmitOrderRequest {

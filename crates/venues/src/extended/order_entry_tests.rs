@@ -318,7 +318,7 @@ fn handle_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<FakeState
     }
     if method == "GET" && path.starts_with("/api/v1/user/orders") {
         if let Some(account) = &mut st.account {
-            if std::mem::take(&mut account.fail_next_read) {
+            if account.fail_read() {
                 return (503, "unavailable".to_owned());
             }
             st.open_orders = account.snapshot().map(|(id, client)| json!({
@@ -1469,6 +1469,22 @@ impl crate::recovery_conformance::Fixture for FakeServer {
         let (venue, _) = connect_extended_live_venue(server.config()).unwrap();
         server.state.lock().unwrap().account = Some(Default::default());
         (server, venue)
+    }
+
+    fn disconnect(&self) {
+        self.close_ws();
+    }
+
+    fn order_update(&self, venue_id: &str, client_id: &str, canceled: bool) {
+        self.push_ws(json!({
+            "type": "ORDER",
+            "data": {"orders": [{
+                "id": venue_id.parse::<u64>().unwrap(), "externalId": client_id,
+                "market": "BTC-USD", "side": "BUY",
+                "status": if canceled { "CANCELLED" } else { "NEW" },
+                "updatedTime": 1700000000100u64
+            }]}
+        }));
     }
 
     fn buy(id: &str) -> SubmitOrderRequest {
