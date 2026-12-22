@@ -79,6 +79,7 @@ Shutdown:
 | Condition | Severity | Behavior |
 | --- | --- | --- |
 | **HTTP 429 / rate limit** | Backoff | `RejectReason::RateLimited` → strategy backoff |
+| **Uncertain submission, including HTTP 5xx** | Recoverable until the settlement deadline | Retains the client order ID across empty snapshots. Polls open orders and trades until the order appears or fills completely. If unresolved, sweeps open orders and stops. |
 | **WS disconnect or auth expiry** | Recoverable | Re-authenticates via wallet login, reconnects private WS, fetches `GET /api/v1/order`, `GET /api/v1/order/trades`, and `GET /api/v1/position`, reconciles fills/closures, and verifies position matches expected fills |
 | **Unknown order or fill** | Fatal | Per-order REST cancel + open-orders sweep and stop |
 | **Liquidation** (`position_liquidated` on `v1_positions`) | Fatal | Per-order REST cancel + open-orders sweep and stop |

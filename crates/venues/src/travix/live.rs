@@ -675,29 +675,46 @@ impl Session {
         let socket = open_authenticated_socket(&self.websocket_url, &auth.token)
             .await
             .map_err(RecoveryAttemptError::Transient)?;
-        let open_orders = self
-            .rest
-            .open_orders(&auth.token, Some(self.orders.venue_symbol()))
-            .await
-            .map_err(RecoveryAttemptError::Transient)?;
-        let recent_trades = self
-            .rest
-            .recent_trades(&auth.token, self.orders.venue_symbol(), 100)
-            .await
-            .map_err(RecoveryAttemptError::Transient)?;
-
-        let events = self
-            .orders
-            .reconcile_open_orders_and_trades(&open_orders, &recent_trades, now_timestamp_ns())
-            .map_err(RecoveryAttemptError::Fatal)?;
         self.auth = auth;
-        for ev in events {
-            self.output.emit(ev);
+        let settle_deadline = Instant::now() + self.limits.settle;
+        loop {
+            let open_orders = self
+                .rest
+                .open_orders(&self.auth.token, Some(self.orders.venue_symbol()))
+                .await
+                .map_err(RecoveryAttemptError::Transient)?;
+            let recent_trades = self
+                .rest
+                .recent_trades(&self.auth.token, self.orders.venue_symbol(), 100)
+                .await
+                .map_err(RecoveryAttemptError::Transient)?;
+
+            let events = self
+                .orders
+                .reconcile_open_orders_and_trades(&open_orders, &recent_trades, now_timestamp_ns())
+                .map_err(RecoveryAttemptError::Fatal)?;
+            for ev in events {
+                self.output.emit(ev);
+            }
+
+            if !self.orders.has_unresolved_submit() {
+                break;
+            }
+            if Instant::now() >= settle_deadline {
+                return Err(RecoveryAttemptError::Fatal(ExecutionError::new(
+                    "Travix submit still unresolved after reconnect",
+                )));
+            }
+            if wait_poll_commands(self.limits.poll, &mut self.commands, &self.output, VENUE)
+                .await
+                .is_err()
+            {
+                return Ok(None);
+            }
         }
 
         // Poll trades + position up to `limits.settle` to tolerate brief
         // eventual consistency between `/api/v1/order/trades` and `/api/v1/position`.
-        let settle_deadline = Instant::now() + self.limits.settle;
         loop {
             let positions = self
                 .rest

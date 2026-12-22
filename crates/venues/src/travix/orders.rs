@@ -533,6 +533,10 @@ impl TravixOrders {
         Ok(events)
     }
 
+    pub(crate) fn has_unresolved_submit(&self) -> bool {
+        self.active.values().any(|order| order.venue_order_id.is_none())
+    }
+
     /// Reconcile local state against REST open orders and recent trades after a
     /// disconnect. Binds `client_order_id -> venue_order_id` from `open_orders`
     /// *before* applying trades so an order whose HTTP ack was lost before
@@ -584,10 +588,9 @@ impl TravixOrders {
         let gone: Vec<(InternalOrderId, bool)> = self
             .active
             .values()
-            .filter(|o| match o.venue_order_id.as_deref() {
-                Some(vid) => !live_venue_ids.contains(vid),
-                None => true,
-            })
+            // A missing acknowledgment can precede placement. Keep the client
+            // ID until an open order or a complete fill resolves the submit.
+            .filter(|o| o.venue_order_id.as_ref().is_some_and(|id| !live_venue_ids.contains(id)))
             .map(|o| (o.internal_order_id.clone(), o.cancel_requested))
             .collect();
 

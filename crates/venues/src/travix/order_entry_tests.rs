@@ -39,6 +39,8 @@ fn btc_def() -> MarketDefinition {
 #[derive(Default)]
 struct FakeState {
     next_order_id: u64,
+    delay_after_gateway_error: bool,
+    hidden_order: Option<(String, Value)>,
     open_orders: HashMap<String, Value>,
     trades: Vec<Value>,
     positions: Vec<Value>,
@@ -206,8 +208,11 @@ async fn handle_http(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
             }),
         ),
         ("GET", "/api/v1/order") => {
-            let st = state.lock().unwrap();
+            let mut st = state.lock().unwrap();
             let orders: Vec<Value> = st.open_orders.values().cloned().collect();
+            if let Some((id, order)) = st.hidden_order.take() {
+                st.open_orders.insert(id, order);
+            }
             (
                 "200 OK",
                 json!({
@@ -246,16 +251,21 @@ async fn handle_http(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
                     "filledQuantity": "0",
                     "status": 0
                 });
-                st.open_orders.insert(oid.clone(), open_rec);
-                (
-                    "200 OK",
-                    json!({
-                        "error": {"code": 1, "message": ""},
-                        "order_id": oid,
-                        "client_order_id": cid,
-                        "status": "NEW"
-                    }),
-                )
+                if st.delay_after_gateway_error {
+                    st.hidden_order = Some((oid, open_rec));
+                    ("502 Bad Gateway", json!({"error": {"code": 502, "message": "gateway"}}))
+                } else {
+                    st.open_orders.insert(oid.clone(), open_rec);
+                    (
+                        "200 OK",
+                        json!({
+                            "error": {"code": 1, "message": ""},
+                            "order_id": oid,
+                            "client_order_id": cid,
+                            "status": "NEW"
+                        }),
+                    )
+                }
             }
         }
         ("DELETE", p) if p.starts_with("/api/v1/order/") => {
@@ -541,6 +551,56 @@ fn submit_fill_cancel_reject_and_every_request_is_timed_sent_or_not() {
     assert_eq!(timings.len(), 1);
     assert_eq!(timings[0].internal_order_id.as_str(), "ord-2");
     assert!(timings[0].timing.send_start_ts.is_some());
+}
+
+#[test]
+fn gateway_failure_keeps_client_id_across_empty_snapshot() {
+    let server = FakeTravixServer::start(FakeState {
+        delay_after_gateway_error: true,
+        ..Default::default()
+    });
+    let signer = TravixSigner::from_private_key_hex(TEST_KEY).unwrap();
+    let limits = RecoveryLimits {
+        poll: Duration::from_millis(20),
+        ..Default::default()
+    };
+    let mut venue = spawn_live_venue_with(test_config(&server), signer, limits).unwrap();
+    venue.submit(submit_req("late", Side::Buy, 50000.0, 0.002, true)).unwrap();
+    let events = wait_events(&mut venue, 1);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        &events[0].event,
+        OrderEvent::Accepted { internal_order_id, venue_order_id, .. }
+            if internal_order_id.as_str() == "late" && venue_order_id.as_str() == "9001"
+    ));
+    assert_eq!(server.state.lock().unwrap().next_order_id, 1);
+    venue.check_health().unwrap();
+}
+
+#[test]
+fn unresolved_submit_stops_and_sweeps_late_order_at_deadline() {
+    let server = FakeTravixServer::start(FakeState {
+        delay_after_gateway_error: true,
+        ..Default::default()
+    });
+    let signer = TravixSigner::from_private_key_hex(TEST_KEY).unwrap();
+    let limits = RecoveryLimits {
+        settle: Duration::ZERO,
+        ..Default::default()
+    };
+    let mut venue = spawn_live_venue_with(test_config(&server), signer, limits).unwrap();
+    venue.submit(submit_req("late", Side::Buy, 50000.0, 0.002, true)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Err(err) = venue.check_health() {
+            assert!(err.to_string().contains("submit still unresolved"), "{err}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "expected recovery to stop");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(venue.poll().is_empty());
+    assert_eq!(server.state.lock().unwrap().canceled_ids, ["9001"]);
 }
 
 #[test]
