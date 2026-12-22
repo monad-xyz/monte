@@ -9,6 +9,7 @@ use monte_core::Side;
 
 pub(super) enum Layout {
     Null,
+    Int,
     Long,
     Double,
     Bytes,
@@ -28,6 +29,7 @@ impl Layout {
     fn at(&self, plan: &[Node], index: usize) -> bool {
         match (self, &plan[index]) {
             (Self::Null, Node::Null)
+            | (Self::Int, Node::Int)
             | (Self::Long, Node::Long)
             | (Self::Double, Node::Double)
             | (Self::Bytes, Node::Bytes)
@@ -52,6 +54,33 @@ impl Layout {
                         })
             }
             _ => false,
+        }
+    }
+}
+
+pub(super) fn int(input: &mut &[u8]) -> DecodeResult<i32> {
+    i32::try_from(read_long(input)?).map_err(serde::de::Error::custom)
+}
+
+pub(super) fn string(input: &mut &[u8]) -> DecodeResult<String> {
+    crate::avro_decode::read_str(input).map(str::to_owned)
+}
+
+/// All items across Avro array blocks. Bound speculative allocation even
+/// when a truncated or malformed block advertises a very large count.
+pub(super) fn array<T>(
+    input: &mut &[u8],
+    read: impl Fn(&mut &[u8]) -> DecodeResult<T>,
+) -> DecodeResult<Vec<T>> {
+    let mut items = Vec::new();
+    loop {
+        let count = crate::avro_decode::block_len(input)?;
+        if count == 0 {
+            return Ok(items);
+        }
+        items.reserve(count.min(4096));
+        for _ in 0..count {
+            items.push(read(input)?);
         }
     }
 }
