@@ -8,23 +8,11 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-// IDs in a page share the same prefix and decimal width. Indexing by the
-// low nonce bits is unambiguous because a page covers only one nonce group.
-// A page is retained only while an order or its manager still references it.
-const WIDTH: u64 = 16;
-struct Page {
-    prefix: Arc<str>,
-    group: u64,
-    digits: u32,
-    labels: OnceLock<Box<[OnceLock<Box<str>>; WIDTH as usize]>>,
-}
-
-/// Keep one current page per actor so alternating actors can reuse their pages.
-/// An order manager uses a separate buffer for each side.
+/// Cache only immutable prefixes. An order manager uses one buffer per side.
 #[derive(Default)]
 pub struct OrderIdBuffer {
     key: Option<(StrategyId, Side)>,
-    pages: BTreeMap<ActorId, Arc<Page>>,
+    prefixes: BTreeMap<ActorId, Arc<String>>,
 }
 
 impl OrderIdBuffer {
@@ -35,92 +23,95 @@ impl OrderIdBuffer {
         side: Side,
         nonce: u64,
     ) -> InternalOrderId {
-        let group = nonce / WIDTH;
-        let digits = nonce.checked_ilog10().unwrap_or(0) + 1;
         if !matches!(&self.key, Some((s, d)) if s == strategy && *d == side) {
-            self.pages.clear();
+            self.prefixes.clear();
             self.key = Some((strategy.clone(), side));
         }
-        let prefix = match self.pages.get(actor) {
-            Some(page) if page.group == group && page.digits == digits => {
-                return InternalOrderId {
-                    page: page.clone(),
-                    nonce,
-                };
+        let prefix = match self.prefixes.get(actor) {
+            Some(prefix) => prefix.clone(),
+            None => {
+                let prefix = Arc::new(format!("{strategy}|{actor}|{}|", side.as_str()));
+                self.prefixes.insert(actor.clone(), prefix.clone());
+                prefix
             }
-            Some(page) => page.prefix.clone(),
-            None => Arc::from(format!("{strategy}|{actor}|{}|", side.as_str())),
         };
-        let page = Arc::new(Page {
+        InternalOrderId(Repr::Generated {
             prefix,
-            group,
-            digits,
-            labels: OnceLock::new(),
-        });
-        self.pages.insert(actor.clone(), page.clone());
-        InternalOrderId { page, nonce }
+            nonce,
+            label: OnceLock::new(),
+        })
     }
 }
 
-/// Generated IDs keep the nonce numeric until a consumer needs the text.
-/// IDs received as text retain their exact spelling, including leading zeros.
+/// A generated ID shares its prefix and owns its lazy wire spelling. Clones
+/// made after formatting share that spelling. Earlier clones render independently.
 #[derive(Clone)]
-pub struct InternalOrderId {
-    page: Arc<Page>,
-    nonce: u64,
+pub struct InternalOrderId(Repr);
+
+#[derive(Clone)]
+enum Repr {
+    Text(Arc<str>),
+    Generated {
+        prefix: Arc<String>,
+        nonce: u64,
+        label: OnceLock<Arc<str>>,
+    },
 }
+
 impl InternalOrderId {
     pub fn new(value: impl Into<String>) -> Self {
         Self::from(value.into())
     }
+
     pub fn as_str(&self) -> &str {
-        if self.page.digits == 0 {
-            return &self.page.prefix;
-        }
-        // Sparse pages need no label storage until the first text consumer.
-        let labels = self.page.labels.get_or_init(Box::default);
-        labels[(self.nonce % WIDTH) as usize].get_or_init(|| {
-            let mut label =
-                String::with_capacity(self.page.prefix.len() + self.page.digits as usize);
-            label.push_str(&self.page.prefix);
-            write!(label, "{}", self.nonce).expect("writing to a String cannot fail");
-            label.into_boxed_str()
-        })
-    }
-
-    fn text(text: Arc<str>) -> Self {
-        Self {
-            page: Arc::new(Page {
-                prefix: text,
-                group: 0,
-                digits: 0,
-                labels: OnceLock::new(),
+        match &self.0 {
+            Repr::Text(text) => text,
+            Repr::Generated {
+                prefix,
+                nonce,
+                label,
+            } => label.get_or_init(|| {
+                let mut text = String::with_capacity(prefix.len() + digits(*nonce) as usize);
+                text.push_str(prefix);
+                write!(text, "{nonce}").expect("writing to a String cannot fail");
+                text.into()
             }),
-            nonce: 0,
         }
     }
+}
 
-    #[inline(never)]
-    fn compare_pages(&self, rhs: &Self) -> Ordering {
-        let a = &self.page;
-        let b = &rhs.page;
-        if a.digits != 0 && b.digits != 0 {
-            if Arc::ptr_eq(&a.prefix, &b.prefix) || a.prefix == b.prefix {
+fn digits(n: u64) -> u32 {
+    n.checked_ilog10().unwrap_or(0) + 1
+}
+
+impl Ord for InternalOrderId {
+    fn cmp(&self, rhs: &Self) -> Ordering {
+        if let (
+            Repr::Generated {
+                prefix: a,
+                nonce: x,
+                ..
+            },
+            Repr::Generated {
+                prefix: b,
+                nonce: y,
+                ..
+            },
+        ) = (&self.0, &rhs.0)
+        {
+            if Arc::ptr_eq(a, b) || a == b {
+                let (x, y) = (*x, *y);
                 // Compare matching decimal widths, then put the shorter
                 // spelling first when it is a prefix. The gap is at most 19.
-                let (x, y) = (self.nonce, rhs.nonce);
-                return match a.digits.cmp(&b.digits) {
+                let (dx, dy) = (digits(x), digits(y));
+                return match dx.cmp(&dy) {
                     Ordering::Equal => x.cmp(&y),
-                    Ordering::Less => x
-                        .cmp(&(y / 10u64.pow(b.digits - a.digits)))
-                        .then(Ordering::Less),
-                    Ordering::Greater => (x / 10u64.pow(a.digits - b.digits))
-                        .cmp(&y)
-                        .then(Ordering::Greater),
+                    Ordering::Less => x.cmp(&(y / 10u64.pow(dy - dx))).then(Ordering::Less),
+                    Ordering::Greater => (x / 10u64.pow(dx - dy)).cmp(&y).then(Ordering::Greater),
                 };
             }
-            let n = a.prefix.len().min(b.prefix.len());
-            let order = a.prefix.as_bytes()[..n].cmp(&b.prefix.as_bytes()[..n]);
+            let n = a.len().min(b.len());
+            let order = a.as_bytes()[..n].cmp(&b.as_bytes()[..n]);
             if order != Ordering::Equal {
                 return order;
             }
@@ -131,16 +122,6 @@ impl InternalOrderId {
     }
 }
 
-impl Ord for InternalOrderId {
-    #[inline]
-    fn cmp(&self, rhs: &Self) -> Ordering {
-        if Arc::ptr_eq(&self.page, &rhs.page) {
-            self.nonce.cmp(&rhs.nonce)
-        } else {
-            self.compare_pages(rhs)
-        }
-    }
-}
 impl PartialOrd for InternalOrderId {
     fn partial_cmp(&self, rhs: &Self) -> Option<Ordering> {
         Some(self.cmp(rhs))
@@ -159,12 +140,12 @@ impl Hash for InternalOrderId {
 }
 impl From<String> for InternalOrderId {
     fn from(s: String) -> Self {
-        Self::text(s.into())
+        Self(Repr::Text(s.into()))
     }
 }
 impl From<&str> for InternalOrderId {
     fn from(s: &str) -> Self {
-        Self::text(s.into())
+        Self(Repr::Text(s.into()))
     }
 }
 impl fmt::Display for InternalOrderId {
@@ -245,8 +226,15 @@ mod tests {
         }
     }
 
+    fn generated(id: &InternalOrderId) -> (&Arc<String>, &OnceLock<Arc<str>>) {
+        let Repr::Generated { prefix, label, .. } = &id.0 else {
+            panic!("expected generated ID");
+        };
+        (prefix, label)
+    }
+
     #[test]
-    fn alternating_actors_reuse_pages_without_mixing_labels() {
+    fn alternating_actors_share_only_prefixes() {
         let mut buffer = OrderIdBuffer::default();
         let strategy = StrategyId::from("Strategy:test");
         let actors = [ActorId::from("Quoter:a"), ActorId::from("Quoter:b")];
@@ -254,11 +242,10 @@ mod tests {
             .map(|n| buffer.next_id(&strategy, &actors[n as usize % 2], Side::Buy, n))
             .collect();
         for (i, id) in ids.iter().enumerate() {
-            let first = &ids[i / 16 * 16 + i % 2];
-            assert!(Arc::ptr_eq(&id.page, &first.page));
-            assert!(id.page.labels.get().is_none());
+            let first = &ids[i % 2];
+            assert!(Arc::ptr_eq(generated(id).0, generated(first).0));
+            assert!(generated(id).1.get().is_none());
         }
-        assert!(!Arc::ptr_eq(&ids[0].page, &ids[16].page));
         for (i, id) in ids.iter().enumerate() {
             assert_eq!(
                 id.as_str(),
@@ -277,15 +264,31 @@ mod tests {
         let ninety = make(90);
         assert!(nine < ninety);
         assert!(ninety > eight);
-        assert!(ninety.page.labels.get().is_none());
+        assert!(generated(&ninety).1.get().is_none());
         assert_eq!(nine, nine.clone());
-        assert!(nine.page.labels.get().is_none());
+        assert!(generated(&nine).1.get().is_none());
         let cloned = nine.clone();
         std::thread::spawn(move || assert_eq!(cloned.as_str(), "strategy|actor|buy|9"))
             .join()
             .unwrap();
         assert_eq!(nine.as_str(), "strategy|actor|buy|9");
-        let labels = nine.page.labels.get().unwrap();
-        assert_eq!(labels.iter().filter(|l| l.get().is_some()).count(), 1);
+        assert!(generated(&eight).1.get().is_none());
+    }
+
+    #[test]
+    fn dropping_a_formatted_id_releases_its_label_while_neighbor_survives() {
+        let mut buffer = OrderIdBuffer::default();
+        let mut make = |n| buffer.next_id(&"strategy".into(), &"actor".into(), Side::Buy, n);
+        let filled = make(1);
+        let canceled = make(2);
+        assert_eq!(filled.as_str(), "strategy|actor|buy|1");
+        assert_eq!(canceled.as_str(), "strategy|actor|buy|2");
+        let label = Arc::downgrade(generated(&canceled).1.get().unwrap());
+        let cloned = canceled.clone();
+        drop(canceled);
+        assert!(label.upgrade().is_some());
+        drop(cloned);
+        assert!(label.upgrade().is_none());
+        assert_eq!(filled.as_str(), "strategy|actor|buy|1");
     }
 }
