@@ -110,6 +110,10 @@ impl Quoter {
 }
 
 impl Actor for Quoter {
+    fn submits_before_cancel(&self) -> bool {
+        self.price_change_mode == QuoterPriceChangeMode::SubmitThenCancel
+    }
+
     fn hold_range(
         &self,
         fair: f64,

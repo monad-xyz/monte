@@ -255,6 +255,11 @@ pub struct ActorOrderEvent {
 }
 
 pub trait Actor {
+    /// Does a new limit on this side leave an old quote exposed until accepted?
+    fn submits_before_cancel(&self) -> bool {
+        false
+    }
+
     /// A conservative interval where a valid, single valuation in Normal
     /// mode produces no intents for this position and these resting orders.
     /// Only stateless Actors independent of the book in this interval opt in.

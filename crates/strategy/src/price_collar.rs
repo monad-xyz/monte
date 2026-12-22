@@ -136,19 +136,7 @@ pub(crate) fn gate_price_collar(
     if allowed {
         Some(intent)
     } else {
-        match intent {
-            OrderIntent::ModifyLimit {
-                actor_id,
-                instrument,
-                side,
-                ..
-            } => Some(OrderIntent::Cancel {
-                actor_id,
-                instrument,
-                side,
-            }),
-            _ => None,
-        }
+        runtime.cancel_blocked_replacement(intent)
     }
 }
 

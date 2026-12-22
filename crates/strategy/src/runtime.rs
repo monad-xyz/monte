@@ -901,6 +901,28 @@ impl StrategyRuntime {
         crate::price_collar::gate_price_collar(self, intent, book)
     }
 
+    /// A blocked replacement never gets the acknowledgement that would
+    /// normally trigger cancellation of the old quote.
+    pub(crate) fn cancel_blocked_replacement(&self, intent: OrderIntent) -> Option<OrderIntent> {
+        match intent {
+            OrderIntent::SubmitLimit { actor_id, instrument, side, .. } => {
+                let slot = self.actor_slot(&actor_id, &instrument)?;
+                let cancelable = slot.actor.submits_before_cancel() && slot.resting_orders.iter().any(|order| {
+                    order.side == side && match order.status {
+                        monte_actors::ActorOrderStatus::Resting => true,
+                        monte_actors::ActorOrderStatus::PendingSubmit => slot.can_cancel_pending_submit,
+                        _ => false,
+                    }
+                });
+                cancelable.then_some(OrderIntent::Cancel { actor_id, instrument, side })
+            }
+            OrderIntent::ModifyLimit { actor_id, instrument, side, .. } => {
+                Some(OrderIntent::Cancel { actor_id, instrument, side })
+            }
+            _ => None,
+        }
+    }
+
     fn gate_short_capacity(
         &self,
         intent: OrderIntent,
@@ -942,19 +964,7 @@ impl StrategyRuntime {
         let next_projected_sell_quantity = *projected_sell_quantity + sell_quantity;
         let position = self.position_for_instrument(&slot.instrument);
         if short_exposure(position, next_projected_sell_quantity) > max_short_position {
-            return match intent {
-                OrderIntent::ModifyLimit {
-                    actor_id,
-                    instrument,
-                    side,
-                    ..
-                } => Some(OrderIntent::Cancel {
-                    actor_id,
-                    instrument,
-                    side,
-                }),
-                _ => None,
-            };
+            return self.cancel_blocked_replacement(intent);
         }
 
         *projected_sell_quantity = next_projected_sell_quantity;

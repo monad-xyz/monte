@@ -1236,6 +1236,50 @@ fn runtime_blocks_sell_intents_that_would_exceed_max_short_position() {
     );
 }
 
+#[test]
+fn blocked_submit_then_cancel_reprice_cancels_the_stale_sell() {
+    let instrument = InstrumentId::from("KURU1.MONUSDC");
+    for collar in [false, true] {
+        let mut state = flat_state(DrawdownParams::new(500.0, 1500.0));
+        if !collar {
+            state = state.with_max_short_position(0.0);
+        }
+        let mut runtime = StrategyRuntime::new(state);
+        if collar {
+            runtime = runtime.with_max_order_price_deviation_bps(instrument.clone(), 100.0);
+        }
+        runtime.set_position_for_instrument(instrument.clone(), 1000.0);
+        let quoter = Quoter::with_price_change_mode(
+            ActorParams::new(
+                "Quoter:q1", instrument.clone(), 1000.0,
+                monte_actors::IterationLimits::quoter(50.0, 100.0, 0.0),
+                2.0, 0.5, 0.25,
+            ),
+            0.5,
+            monte_actors::QuoterPriceChangeMode::SubmitThenCancel,
+        );
+        runtime.add_actor(ActorSlot::new(
+            Box::new(quoter), "Midpoint:fair", instrument.clone(), 0.01,
+        ).with_resting_orders(vec![RestingOrder {
+            internal_order_id: InternalOrderId::from("old-sell"),
+            side: Side::Sell,
+            price: 100.0,
+            remaining_quantity: 1000.0,
+            filled_quantity: 0.0,
+            status: ActorOrderStatus::Resting,
+            parent_internal_order_id: None,
+            modify_group: None,
+        }]));
+        let intents = runtime.collect_actor_intents(fair_value(105.0, true), &books());
+        assert!(intents.contains(&OrderIntent::Cancel {
+            actor_id: ActorId::from("Quoter:q1"),
+            instrument: instrument.clone(),
+            side: Side::Sell,
+        }), "{intents:?}");
+        assert!(!intents.iter().any(|i| matches!(i, OrderIntent::SubmitLimit { side: Side::Sell, .. })));
+    }
+}
+
 /// The resting sell can still fill until the venue confirms its cancel, so
 /// the cancel frees no short capacity for a replacement in the same cycle.
 #[test]
