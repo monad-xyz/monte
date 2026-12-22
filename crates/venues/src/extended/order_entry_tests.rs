@@ -62,6 +62,8 @@ struct FakeState {
     cancelled_external_ids: Vec<String>,
     mass_cancel_count: usize,
     dms_countdowns: Vec<u64>,
+    fail_dms: bool,
+    fail_after_placement: bool,
     next_venue_id: u64,
     reject_next_place: Option<(u16, Value)>,
     /// Paths whose next `GET` fails with a 503.
@@ -297,6 +299,9 @@ fn handle_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<FakeState
         );
     }
     if method == "POST" && path.starts_with("/api/v1/user/deadmanswitch") {
+        if st.fail_dms {
+            return (503, "unavailable".to_owned());
+        }
         if let Some(v) = path.split("countdownTime=").nth(1)
             && let Ok(n) = v.parse::<u64>()
         {
@@ -318,6 +323,12 @@ fn handle_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<FakeState
         st.placed_bodies.push(parsed);
         st.next_venue_id += 1;
         let vid = st.next_venue_id;
+        if st.fail_after_placement {
+            st.open_orders.push(json!({
+                "id": vid, "externalId": ext_id, "market": "BTC-USD", "status": "NEW"
+            }));
+            return (503, json!({"status": "ERROR", "error": {"code": 503, "message": "unavailable"}}).to_string());
+        }
         return (
             200,
             json!({"status": "OK", "data": {"id": vid, "externalId": ext_id}}).to_string(),
@@ -341,6 +352,38 @@ fn poll_events(venue: &mut crate::WorkerVenue, want: usize) -> Vec<OrderEvent> {
         std::thread::sleep(Duration::from_millis(15));
     }
     all
+}
+
+#[test]
+fn startup_requires_a_working_dead_man_switch() {
+    let server = FakeServer::start(FakeState {
+        fail_dms: true,
+        ..Default::default()
+    });
+    let error = connect_extended_live_venue(server.config())
+        .err()
+        .expect("a failed timer must prevent order entry");
+    assert!(error.to_string().contains("deadmanswitch HTTP 503"), "{error}");
+}
+
+#[test]
+fn gateway_failure_after_placement_recovers_the_order_once() {
+    let server = FakeServer::start(FakeState {
+        fail_after_placement: true,
+        ..Default::default()
+    });
+    let (mut venue, _) = connect_extended_live_venue(server.config()).unwrap();
+    venue
+        .submit(submit_req("unknown", Side::Buy, 46700.0, 0.001, true))
+        .unwrap();
+    let events = poll_events(&mut venue, 1);
+    assert!(
+        matches!(events.as_slice(), [OrderEvent::Accepted { internal_order_id, .. }]
+            if internal_order_id.as_str() == "unknown"),
+        "{events:?}"
+    );
+    assert_eq!(server.state.lock().unwrap().placed_bodies.len(), 1);
+    assert!(venue.check_health().is_ok());
 }
 
 #[test]
