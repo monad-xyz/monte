@@ -865,6 +865,7 @@ impl StrategyRuntime {
             | StrategyMode::ReducePositionOutsideTradingHours
             | StrategyMode::Stopped => match intent {
                 OrderIntent::Cancel { .. }
+                | OrderIntent::CancelAllForSide { .. }
                 | OrderIntent::CancelOrder { .. }
                 | OrderIntent::CancelAllForActor { .. } => return Some(intent),
                 OrderIntent::SubmitLimit { .. }
@@ -894,6 +895,7 @@ impl StrategyRuntime {
                     }
                 }
                 OrderIntent::Cancel { .. }
+                | OrderIntent::CancelAllForSide { .. }
                 | OrderIntent::CancelOrder { .. }
                 | OrderIntent::CancelAllForActor { .. } => return Some(intent),
             },
@@ -923,7 +925,9 @@ impl StrategyRuntime {
                                 _ => false,
                             }
                     });
-                cancelable.then_some(OrderIntent::Cancel {
+                // A rejected cancel can leave both the old quote and its
+                // replacement resting even for a single-level Quoter.
+                cancelable.then_some(OrderIntent::CancelAllForSide {
                     actor_id,
                     instrument,
                     side,

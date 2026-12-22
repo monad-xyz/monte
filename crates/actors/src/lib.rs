@@ -202,6 +202,12 @@ pub enum OrderIntent {
         instrument: InstrumentId,
         side: Side,
     },
+    /// Cancel every cancellable order for this Actor on one side.
+    CancelAllForSide {
+        actor_id: ActorId,
+        instrument: InstrumentId,
+        side: Side,
+    },
     CancelOrder {
         actor_id: ActorId,
         instrument: InstrumentId,

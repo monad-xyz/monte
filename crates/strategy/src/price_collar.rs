@@ -114,6 +114,7 @@ pub(crate) fn gate_price_collar(
             ..
         } => (instrument, *limit_price),
         OrderIntent::Cancel { .. }
+        | OrderIntent::CancelAllForSide { .. }
         | OrderIntent::CancelOrder { .. }
         | OrderIntent::CancelAllForActor { .. } => return Some(intent),
     };
