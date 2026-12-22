@@ -1,0 +1,472 @@
+use super::*;
+use proptest::prelude::*;
+
+fn config(policy: Policy) -> Config {
+    Config {
+        policy,
+        rearm: policy == Policy::SweepMarket,
+        reconnect_ns: 100,
+        settle_ns: 50,
+    }
+}
+
+fn buy(id: &str) -> Order {
+    Order {
+        id: id.into(),
+        side: Side::Buy,
+        quantity: 10,
+        filled: 0,
+        placement: Placement::Uncertain,
+        cancel_pending: false,
+        key: 0,
+        ioc: false,
+    }
+}
+
+fn fill(id: &str, trade: &str, quantity: u64) -> Fill {
+    Fill {
+        order: id.into(),
+        venue: id.into(),
+        trade: trade.into(),
+        quantity,
+    }
+}
+
+fn snapshot(position: i128, orders: Vec<(&str, Status)>) -> Snapshot {
+    Snapshot {
+        position: Some(position),
+        history_complete: true,
+        book_empty: Some(!orders.iter().any(|(_, s)| matches!(s, Status::Open(_)))),
+        orders: orders
+            .into_iter()
+            .map(|(id, status)| (id.into(), status))
+            .collect(),
+        fills: vec![],
+    }
+}
+
+fn reply(m: &mut RecoveryManager, now: Timestamp, r: Reply) -> Vec<Action> {
+    m.apply(now, Input::Reply(m.sequence, r))
+}
+
+fn connected(policy: Policy, orders: Vec<Order>) -> RecoveryManager {
+    let (mut m, actions) = RecoveryManager::start(config(policy), 0, 0, orders, vec![]);
+    assert_eq!(actions, [Action::Request(1, Step::Connect)]);
+    let actions = reply(&mut m, 1, Reply::Connected);
+    assert_eq!(actions.last(), Some(&Action::Request(2, Step::Read)));
+    m
+}
+
+#[test]
+fn missed_fill_replays_once_while_a_second_submit_is_invisible() {
+    let mut m = connected(Policy::Keep, vec![buy("a"), buy("b")]);
+    let trade = fill("a", "t", 10);
+    let mut read = snapshot(10, vec![]);
+    read.fills.push(trade.clone());
+    assert_eq!(
+        reply(&mut m, 2, Reply::Snapshot(read)),
+        [
+            Action::Accepted("a".into(), "a".into()),
+            Action::Filled(trade.clone()),
+            Action::Request(3, Step::Read)
+        ]
+    );
+    assert_eq!(
+        m.apply(3, Input::Submit("stale".into())),
+        [Action::RefuseSubmit("stale".into())]
+    );
+    assert_eq!(
+        m.apply(3, Input::Cancel("b".into())),
+        [Action::RefuseCancel("b".into())]
+    );
+    let mut read = snapshot(10, vec![("b", Status::Open("b".into()))]);
+    read.fills.push(trade);
+    assert_eq!(
+        reply(&mut m, 4, Reply::Snapshot(read)),
+        [
+            Action::Accepted("b".into(), "b".into()),
+            Action::Request(4, Step::Drain)
+        ]
+    );
+    assert_eq!(reply(&mut m, 5, Reply::Drained), [Action::Resume]);
+    assert_eq!(m.position, 10);
+}
+
+#[test]
+fn lost_cancel_releases_open_order_or_settles_after_the_final_fill() {
+    let mut order = buy("a");
+    order.placement = Placement::Accepted("a".into());
+    order.cancel_pending = true;
+    let mut m = connected(Policy::Keep, vec![order]);
+    let read = snapshot(0, vec![("a", Status::Open("a".into()))]);
+    assert_eq!(
+        reply(&mut m, 2, Reply::Snapshot(read)),
+        [
+            Action::CancelRejected("a".into()),
+            Action::Request(3, Step::Drain)
+        ]
+    );
+    assert!(!m.orders[&Id::from("a")].cancel_pending);
+
+    let mut order = buy("b");
+    order.cancel_pending = true;
+    let mut m = connected(Policy::Keep, vec![order]);
+    let closed = || snapshot(4, vec![("b", Status::Closed("b".into(), 4))]);
+    assert_eq!(
+        reply(&mut m, 2, Reply::Snapshot(closed())),
+        [
+            Action::Accepted("b".into(), "b".into()),
+            Action::Request(3, Step::Read)
+        ]
+    );
+    let mut read = closed();
+    let trade = fill("b", "t", 4);
+    read.fills.push(trade.clone());
+    assert_eq!(
+        reply(&mut m, 3, Reply::Snapshot(read)),
+        [
+            Action::Filled(trade),
+            Action::CancelAccepted("b".into()),
+            Action::Request(4, Step::Drain)
+        ]
+    );
+    assert!(
+        m.apply(4, Input::Acknowledged("b".into(), "b".into()))
+            .is_empty()
+    );
+    assert!(m.orders.is_empty());
+}
+
+#[test]
+fn shutdown_interrupts_retries_and_invalidates_stale_success() {
+    let mut m = connected(Policy::Keep, vec![buy("a")]);
+    assert_eq!(
+        reply(&mut m, 2, Reply::Failed),
+        [Action::Request(3, Step::Read)]
+    );
+    assert_eq!(
+        m.apply(3, Input::Shutdown),
+        [Action::CancelMarket, Action::Request(4, Step::Read)]
+    );
+    assert!(
+        m.apply(4, Input::Reply(3, Reply::Snapshot(snapshot(0, vec![]))))
+            .is_empty()
+    );
+    let late = snapshot(0, vec![("a", Status::Open("a".into()))]);
+    assert_eq!(
+        reply(&mut m, 5, Reply::Snapshot(late)),
+        [
+            Action::Accepted("a".into(), "a".into()),
+            Action::CancelMarket,
+            Action::Request(5, Step::Read)
+        ]
+    );
+    let closed = snapshot(0, vec![("a", Status::Closed("a".into(), 0))]);
+    assert_eq!(
+        reply(&mut m, 6, Reply::Snapshot(closed)),
+        [Action::Expired("a".into()), Action::ShutdownComplete]
+    );
+    assert!(m.apply(7, Input::Lost).is_empty());
+}
+
+#[test]
+fn lighter_split_keys_exclude_unsent_and_ioc_but_still_account_for_ioc_fills() {
+    let mut other = buy("other");
+    other.key = 1;
+    let mut ioc = buy("ioc");
+    ioc.ioc = true;
+    let mut queued = buy("queued");
+    queued.placement = Placement::Queued;
+    let (mut m, actions) = RecoveryManager::start(
+        config(Policy::SweepByKey),
+        0,
+        0,
+        vec![queued, buy("a"), other, ioc],
+        vec![],
+    );
+    assert_eq!(
+        actions,
+        [
+            Action::RefuseSubmit("queued".into()),
+            Action::Request(1, Step::Connect)
+        ]
+    );
+    assert_eq!(
+        m.apply(0, Input::Cancel("a".into())),
+        [Action::CoverCancel("a".into())]
+    );
+    let targets = BTreeMap::from([(0, vec!["a".into()]), (1, vec!["other".into()])]);
+    assert_eq!(
+        reply(&mut m, 1, Reply::Connected),
+        [Action::CancelByKey(targets), Action::Request(2, Step::Read)]
+    );
+    let mut read = snapshot(
+        10,
+        vec![
+            ("a", Status::Closed("a".into(), 0)),
+            ("other", Status::Rejected),
+        ],
+    );
+    read.fills.push(fill("ioc", "t", 10));
+    let actions = reply(&mut m, 2, Reply::Snapshot(read));
+    assert!(actions.contains(&Action::CancelAccepted("a".into())));
+    assert!(actions.contains(&Action::Rejected("other".into())));
+    assert_eq!(m.position, 10);
+    assert_eq!(m.pending, Some(Step::Drain));
+}
+
+#[test]
+fn hyperliquid_flat_position_does_not_replace_history_or_final_sweep() {
+    let mut sell = buy("sell");
+    sell.side = Side::Sell;
+    let mut m = connected(Policy::SweepMarket, vec![buy("buy"), sell]);
+    let mut read = snapshot(0, vec![]);
+    read.fills = vec![fill("buy", "x", 10), fill("sell", "y", 10)];
+    read.history_complete = false;
+    reply(&mut m, 49, Reply::Snapshot(read));
+    assert_eq!(m.pending, Some(Step::Read));
+    let mut read = snapshot(0, vec![]);
+    read.position = None;
+    read.book_empty = Some(false);
+    assert_eq!(
+        reply(&mut m, 50, Reply::Snapshot(read)),
+        [Action::CancelMarket, Action::Request(4, Step::Read)]
+    );
+    let mut read = snapshot(0, vec![]);
+    read.book_empty = None;
+    assert_eq!(
+        reply(&mut m, 60, Reply::Snapshot(read)),
+        [Action::Request(5, Step::Read)]
+    );
+    assert_eq!(
+        reply(&mut m, 70, Reply::Snapshot(snapshot(0, vec![]))),
+        [Action::Request(6, Step::Arm)]
+    );
+    assert_eq!(
+        reply(&mut m, 71, Reply::Armed),
+        [Action::Request(7, Step::Drain)]
+    );
+    assert_eq!(
+        m.apply(72, Input::Submit("queued".into())),
+        [Action::RefuseSubmit("queued".into())]
+    );
+    assert_eq!(reply(&mut m, 73, Reply::Drained), [Action::Resume]);
+}
+
+#[test]
+fn another_disconnect_cannot_reset_the_budget_or_accept_stale_replies() {
+    let mut m = connected(Policy::SweepMarket, vec![buy("a")]);
+    assert_eq!(
+        m.apply(48, Input::Lost),
+        [Action::Request(3, Step::Connect)]
+    );
+    assert!(
+        m.apply(49, Input::Reply(2, Reply::Snapshot(snapshot(0, vec![]))))
+            .is_empty()
+    );
+    reply(&mut m, 50, Reply::Connected);
+    assert!(matches!(
+        m.apply(51, Input::Tick).as_slice(),
+        [Action::CancelMarket, Action::Stop(_)]
+    ));
+    assert!(m.apply(52, Input::Shutdown).is_empty());
+}
+
+#[test]
+fn conflicting_replay_or_lost_protection_stops_trading() {
+    let mut order = buy("a");
+    order.filled = 2;
+    let (mut m, _) = RecoveryManager::start(
+        config(Policy::Keep),
+        0,
+        2,
+        vec![order],
+        vec![fill("a", "t", 2)],
+    );
+    assert!(m.apply(1, Input::Trade(fill("a", "t", 2))).is_empty());
+    assert!(matches!(
+        m.apply(2, Input::Trade(fill("a", "t", 3))).as_slice(),
+        [Action::CancelMarket, Action::Stop(_)]
+    ));
+    let mut m = connected(Policy::SweepMarket, vec![]);
+    assert!(matches!(
+        m.apply(2, Input::ProtectionLost).as_slice(),
+        [Action::CancelMarket, Action::Stop(_)]
+    ));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1024))]
+    #[test]
+    fn replay_is_idempotent_across_disconnects_and_failed_reads(
+        steps in proptest::collection::vec(0u8..=14, 1..50)
+    ) {
+        let mut m = connected(Policy::Keep, vec![buy("a")]);
+        let mut trades = BTreeSet::new();
+        for (i, step) in steps.into_iter().enumerate() {
+            let now = i as u64 + 1;
+            let input = match step {
+                0..=9 => Input::Trade(fill("a", &step.to_string(), 1)),
+                10 => Input::Lost,
+                11 => Input::Reply(m.sequence, Reply::Failed),
+                12 => Input::Reply(m.sequence - 1, Reply::Drained),
+                13 => Input::Submit("blocked".into()),
+                _ if m.pending == Some(Step::Connect) => Input::Reply(m.sequence, Reply::Connected),
+                _ => Input::Reply(m.sequence, Reply::Snapshot(Snapshot::default())),
+            };
+            let actions = m.apply(now, input);
+            let fresh = step < 10 && trades.insert(step);
+            prop_assert_eq!(actions.iter().filter(|a| matches!(a, Action::Filled(_))).count(), usize::from(fresh));
+            prop_assert_eq!(m.position, trades.len() as i128);
+            prop_assert!(!m.done);
+        }
+        let actions = m.apply(51, Input::Tick);
+        prop_assert!(matches!(actions.last(), Some(Action::Stop(_))));
+    }
+}
+
+#[test]
+fn lighter_single_key_sweeps_but_does_not_infer_rejection_from_absence() {
+    let (mut m, _) =
+        RecoveryManager::start(config(Policy::SweepSingleKey), 0, 0, vec![buy("a")], vec![]);
+    assert_eq!(
+        reply(&mut m, 1, Reply::Connected),
+        [Action::CancelMarket, Action::Request(2, Step::Read)]
+    );
+    assert_eq!(
+        reply(&mut m, 2, Reply::Snapshot(snapshot(0, vec![]))),
+        [Action::CancelMarket, Action::Request(3, Step::Read)]
+    );
+    assert!(matches!(
+        m.apply(51, Input::Tick).last(),
+        Some(Action::Stop(_))
+    ));
+}
+
+#[test]
+fn hyperliquid_late_open_invalidates_rearm_and_gets_an_immediate_cancel() {
+    let mut m = connected(Policy::SweepMarket, vec![]);
+    reply(&mut m, 2, Reply::Snapshot(snapshot(0, vec![])));
+    assert_eq!(m.pending, Some(Step::Arm));
+    assert_eq!(
+        m.apply(3, Input::UnexpectedOpen("late".into())),
+        [
+            Action::CancelVenueOrder("late".into()),
+            Action::Request(4, Step::Read)
+        ]
+    );
+    assert!(m.apply(4, Input::Reply(3, Reply::Armed)).is_empty());
+    reply(&mut m, 5, Reply::Snapshot(snapshot(0, vec![])));
+    assert!(matches!(
+        reply(&mut m, 6, Reply::Failed).last(),
+        Some(Action::Stop(_))
+    ));
+}
+
+#[test]
+fn terminal_evidence_survives_stale_open_and_missing_history_on_the_next_poll() {
+    let mut m = connected(Policy::Keep, vec![buy("a")]);
+    let closed = snapshot(0, vec![("a", Status::Closed("a".into(), 3))]);
+    reply(&mut m, 2, Reply::Snapshot(closed));
+    let stale = snapshot(0, vec![("a", Status::Open("a".into()))]);
+    assert_eq!(
+        reply(&mut m, 3, Reply::Snapshot(stale)),
+        [Action::Request(4, Step::Read)]
+    );
+    let trade = fill("a", "late", 3);
+    m.apply(4, Input::Trade(trade));
+    assert_eq!(
+        reply(&mut m, 5, Reply::Snapshot(snapshot(3, vec![]))),
+        [Action::Expired("a".into()), Action::Request(6, Step::Drain)]
+    );
+}
+
+#[test]
+fn never_guess_between_two_candidates_for_one_venue_id() {
+    let mut m = connected(Policy::SweepMarket, vec![buy("a"), buy("b")]);
+    let read = snapshot(
+        0,
+        vec![
+            ("a", Status::Open("same".into())),
+            ("b", Status::Open("same".into())),
+        ],
+    );
+    let actions = reply(&mut m, 2, Reply::Snapshot(read));
+    assert!(matches!(actions.last(), Some(Action::Stop(_))));
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::CancelMarket, Action::Stop(_)]
+    ));
+}
+
+#[test]
+fn extended_trade_during_rearm_invalidates_the_position_check() {
+    let mut cfg = config(Policy::Keep);
+    cfg.rearm = true;
+    let (mut m, _) = RecoveryManager::start(cfg, 0, 0, vec![buy("a")], vec![]);
+    reply(&mut m, 1, Reply::Connected);
+    reply(
+        &mut m,
+        2,
+        Reply::Snapshot(snapshot(0, vec![("a", Status::Open("a".into()))])),
+    );
+    assert_eq!(m.pending, Some(Step::Arm));
+    m.apply(3, Input::Trade(fill("a", "t", 10)));
+    assert!(m.apply(4, Input::Reply(3, Reply::Armed)).is_empty());
+    reply(&mut m, 5, Reply::Snapshot(snapshot(0, vec![])));
+    assert_eq!(m.pending, Some(Step::Read));
+    reply(&mut m, 6, Reply::Snapshot(snapshot(10, vec![])));
+    assert_eq!(m.pending, Some(Step::Arm));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1024))]
+    #[test]
+    fn cancel_outcome_and_readiness_follow_independent_evidence(
+        policy in prop_oneof![Just(Policy::Keep), Just(Policy::SweepMarket),
+            Just(Policy::SweepByKey), Just(Policy::SweepSingleKey)],
+        canceled in any::<bool>(),
+        history_complete in any::<bool>(),
+        position_matches in any::<bool>(),
+        book_read in any::<bool>(),
+        partial in 0u64..10,
+        shutdown in any::<bool>(),
+    ) {
+        let mut order = buy("a");
+        order.cancel_pending = true;
+        let mut m = connected(policy, vec![order]);
+        if shutdown {
+            m.apply(2, Input::Shutdown);
+        }
+        let status = if canceled {
+            Status::Closed("a".into(), partial)
+        } else {
+            Status::Open("a".into())
+        };
+        let mut read = snapshot(partial as i128, vec![("a", status)]);
+        if partial != 0 {
+            read.fills.push(fill("a", "t", partial));
+        }
+        read.history_complete = history_complete;
+        if !position_matches { read.position = Some(-1); }
+        if !book_read { read.book_empty = None; }
+        let actions = reply(&mut m, 3, Reply::Snapshot(read));
+        let can_keep = policy == Policy::Keep && !shutdown;
+        prop_assert_eq!(actions.contains(&Action::CancelAccepted("a".into())), canceled);
+        prop_assert_eq!(actions.contains(&Action::CancelRejected("a".into())), !canceled && can_keep);
+        prop_assert_eq!(m.position, partial as i128);
+        let ready = (canceled || can_keep) && history_complete && position_matches && book_read;
+        if !ready {
+            prop_assert_eq!(m.pending, Some(Step::Read));
+            prop_assert!(!m.done);
+        } else if shutdown {
+            prop_assert_eq!(actions.last(), Some(&Action::ShutdownComplete));
+        } else {
+            if policy == Policy::SweepMarket {
+                prop_assert_eq!(m.pending, Some(Step::Arm));
+                reply(&mut m, 4, Reply::Armed);
+            }
+            prop_assert_eq!(reply(&mut m, 5, Reply::Drained), vec![Action::Resume]);
+        }
+    }
+}
