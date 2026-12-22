@@ -1,40 +1,36 @@
 """Build release binaries on one host and install them on others.
 
-A host that runs recorders and strategies can rebuild in place with
-`build-release.sh --pull`, but a release build takes every core and several
-GB of memory for minutes, which the processes it runs feel as latency. This
-plan builds on another host instead — a production-tier builder that shares
-production's operator trust boundary (not a lower-trust research host), or a
-build whose `SHA256SUMS` is compared against an independent rebuild — and
-installs the binaries on each target host without building there:
+Use a dedicated builder without trading keys, operator logins or research
+jobs. The builder is trusted to supply the production binaries.
 
 1. The build host pulls, builds, and stages the binaries, their commit, and
    `SHA256SUMS` over `bin/*`.
-2. The bundle comes back to the machine running this plan, which records its
-   SHA-256 and verifies it before each upload to a target host. The hosts
+2. The builder returns the archive digest over SSH. The control host checks
+   the download and each target checks the upload before extraction. The hosts
    never need SSH access to each other.
 3. Each target host verifies `SHA256SUMS` (and that every binary in `bin/` is
-   listed in it), checks that every binary links against its libraries,
+   listed in it), checks direct library requirements,
    fast-forwards its checkout to the bundle's commit, and renames each binary
    into `target/release`. A running service keeps its old binary until it is
    restarted, exactly as after a build in place. Nothing is restarted.
 
-`SHA256SUMS` catches corruption and transit tampering, not a compromised build
-host: keep the builder in the production trust boundary or compare against an
-independent rebuild.
+These checks rely on a trusted builder. Compare binaries with an independent
+rebuild to verify the builder's output.
 """
 
 from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
+import re
 import shlex
+import shutil
 import subprocess
 from typing import Sequence
 
-from monte._hashing import file_sha256
 from monte._subprocess import (
     join_remote_commands_in_dir,
     run_checked,
@@ -55,7 +51,7 @@ from monte.deployment.hosts import (
 from monte.deployment.services import DeploymentConfig
 from monte.deployment.staging import Staging, create_remote_dir_command, with_cleanup
 
-DEFAULT_LOCAL_BUNDLE = "/tmp/monte-release.tar.gz"
+DIGEST_PLACEHOLDER = "__BUILD_HOST_SHA256__"
 # Under the checkout's target/, so the service user owns them and a staged
 # binary renames into target/release on the same filesystem.
 STAGE_DIR = "target/ship-release"
@@ -63,6 +59,12 @@ BUNDLE_FILE = "target/ship-release.tar.gz"
 INCOMING_DIR = "target/ship-incoming"
 # Inside the owner-only staging directory each target host gets.
 REMOTE_UPLOAD_NAME = "release.tar.gz"
+
+
+@dataclass(frozen=True, kw_only=True)
+class ReleaseShipPlan(HostDeployPlan):
+    local_bundle: Path
+    private_directory: Path | None
 
 
 @dataclass(frozen=True)
@@ -76,12 +78,17 @@ def build_release_ship_plan(
     build_host: HostDeployConfig,
     target_hosts: Sequence[HostDeployConfig],
     services_config: DeploymentConfig,
-    local_bundle: str = DEFAULT_LOCAL_BUNDLE,
+    local_bundle: str | None = None,
     staging_token: str | None = None,
     extension_manifest: str | None = None,
-) -> HostDeployPlan:
+) -> ReleaseShipPlan:
     if not target_hosts:
         raise ValueError("at least one target host is required")
+    stage = Staging.create(staging_token)
+    private_directory = None
+    if local_bundle is None:
+        private_directory = Path(stage.local_dir)
+        local_bundle = str(private_directory / REMOTE_UPLOAD_NAME)
     build_repo = _repo_path(build_host, services_config)
     resolved_manifest = extension_manifest or build_host.extension_manifest
     build_args: list[str] = ["--pull"]
@@ -103,7 +110,10 @@ def build_release_ship_plan(
                 services_config,
                 join_remote_commands_in_dir(
                     build_repo,
-                    [f"tar -czf {BUNDLE_FILE} -C {STAGE_DIR} COMMIT SHA256SUMS bin"],
+                    [
+                        f"tar -czf {BUNDLE_FILE} -C {STAGE_DIR} COMMIT SHA256SUMS bin",
+                        f"sha256sum {BUNDLE_FILE}",
+                    ],
                 ),
             ),
         ),
@@ -122,7 +132,6 @@ def build_release_ship_plan(
             ),
         ),
     ]
-    stage = Staging.create(staging_token)
     upload = stage.remote(REMOTE_UPLOAD_NAME)
     cleanup = []
     for host in target_hosts:
@@ -165,7 +174,10 @@ def build_release_ship_plan(
                 _install_bundle_command(host, services_config, stage),
             )
         )
-    return HostDeployPlan(actions=tuple(actions), cleanup=tuple(cleanup))
+    return ReleaseShipPlan(
+        actions=tuple(actions), cleanup=tuple(cleanup),
+        local_bundle=Path(local_bundle), private_directory=private_directory,
+    )
 
 
 def install_bundle_script(branch: str, upload: str = "-") -> str:
@@ -186,7 +198,7 @@ def install_bundle_script(branch: str, upload: str = "-") -> str:
             f"rm -rf {incoming}",
             f"mkdir -p {incoming} target/release",
             f"tar -xzf {shlex.quote(upload)} -C {incoming}",
-            # Verify the manifest before running ldd, advancing git, or moving
+            # Verify the manifest before inspecting binaries, advancing git, or moving
             # binaries into target/release. Also require every file in bin/ to
             # be covered so an unlisted binary cannot slip past sha256sum -c.
             f'if [ ! -s {incoming}/SHA256SUMS ]; then',
@@ -198,16 +210,6 @@ def install_bundle_script(branch: str, upload: str = "-") -> str:
             'echo "ship-release: $exe is not listed in SHA256SUMS" >&2; exit 1; fi; '
             "done)",
             f'commit=$(cat {incoming}/COMMIT)',
-            # A binary built against a newer glibc than this host has fails
-            # only when its service next starts.
-            f"for exe in {incoming}/bin/*; do",
-            '  missing=$(ldd "$exe" 2>&1 | grep "not found" || true)',
-            '  if [ -n "$missing" ]; then',
-            '    echo "ship-release: $(basename "$exe") cannot run on this host:" >&2',
-            '    echo "$missing" >&2',
-            "    exit 1",
-            "  fi",
-            "done",
             # The checkout must match the binaries, for the scripts and
             # configs services read beside them, and stay on its branch: the
             # bundle's commit must already be on that branch at origin.
@@ -222,6 +224,25 @@ def install_bundle_script(branch: str, upload: str = "-") -> str:
             f'  echo "ship-release: bundle commit $commit is not on "{remote_branch_q} >&2',
             "  exit 1",
             "fi",
+            'git merge-base --is-ancestor HEAD "$commit" || { echo "ship-release: checkout ahead of the bundle or diverged" >&2; exit 1; }',
+            # Inspect ELF metadata without asking the dynamic loader to load it.
+            'libs=$(/sbin/ldconfig -p)',
+            'libc=$(getconf GNU_LIBC_VERSION | cut -d " " -f 2)',
+            f"for exe in {incoming}/bin/*; do",
+            '  metadata=$(LC_ALL=C readelf -d -V "$exe") || exit 1',
+            r"""  needed=$(printf '%s\n' "$metadata" | sed -n 's/.*(NEEDED).*\[\([^]]*\)\].*/\1/p')""",
+            '  for lib in $needed; do',
+            r"""    if ! printf '%s\n' "$libs" | awk -v name="$lib" '$1 == name { found = 1 } END { exit !found }'; then""",
+            '      echo "ship-release: $(basename "$exe") cannot run on this host: missing $lib" >&2',
+            '      exit 1',
+            '    fi',
+            '  done',
+            r"""  required=$(printf '%s\n' "$metadata" | sed -n 's/.*Name: GLIBC_\([0-9.]*\).*/\1/p' | sort -V | tail -1)""",
+            '  if [ -n "$required" ] && ! dpkg --compare-versions "$libc" ge "$required"; then',
+            '    echo "ship-release: $(basename "$exe") cannot run on this host: needs GLIBC_$required" >&2',
+            '    exit 1',
+            '  fi',
+            "done",
             'git merge --ff-only --quiet "$commit"',
             'if [ "$(git rev-parse HEAD)" != "$commit" ]; then',
             '  echo "ship-release: checkout is at $(git rev-parse --short HEAD), ahead of the bundle\'s $commit" >&2',
@@ -238,37 +259,50 @@ def install_bundle_script(branch: str, upload: str = "-") -> str:
     )
 
 
+def _check_archive(path: Path, expected: str) -> None:
+    digest = hashlib.sha256()
+    with path.open("rb") as archive:
+        for chunk in iter(lambda: archive.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != expected:
+        raise RuntimeError(f"release bundle {path} does not match the build host digest")
+
+
 def execute_release_ship_plan(
-    plan: HostDeployPlan,
+    plan: ReleaseShipPlan,
     *,
-    local_bundle: str | Path,
     runner: Runner | None = None,
 ) -> ReleaseShipResult:
-    """Run a release ship plan, recording the downloaded bundle's SHA-256 and
-    verifying it has not changed on disk before each target upload."""
+    """Take the expected digest only from the builder's SSH response."""
     runner = runner or run_checked
     results: list[subprocess.CompletedProcess[str]] = []
-    bundle_sha256: str | None = None
+    if plan.private_directory is not None:
+        plan.private_directory.mkdir(mode=0o700)
     try:
-        for action in plan.actions:
-            if action.kind == "upload" and bundle_sha256 is not None:
-                current = file_sha256(local_bundle)
-                if current != bundle_sha256:
-                    raise RuntimeError(
-                        f"release bundle {local_bundle} changed between download and upload "
-                        f"(expected sha256 {bundle_sha256}, got {current})"
-                    )
-            results.append(runner(list(action.argv)))
-            if action.kind == "download":
-                bundle_sha256 = file_sha256(local_bundle)
+        build, download, *targets = plan.actions
+        results.append(runner(list(build.argv)))
+        line = results[0].stdout.rstrip().split("\n")[-1]
+        match = re.fullmatch(r"([0-9a-f]{64})  " + re.escape(BUNDLE_FILE), line)
+        if not match:
+            raise RuntimeError("build host did not return a valid release bundle SHA-256")
+        bundle_sha256 = match.group(1)
+        results.append(runner(list(download.argv)))
+        _check_archive(plan.local_bundle, bundle_sha256)
+        for action in targets:
+            argv = list(action.argv)
+            if action.kind == "upload":
+                _check_archive(plan.local_bundle, bundle_sha256)
+            elif action.kind == "ssh":
+                argv[-1] = argv[-1].replace(DIGEST_PLACEHOLDER, bundle_sha256)
+            results.append(runner(argv))
     finally:
+        if plan.private_directory is not None:
+            shutil.rmtree(plan.private_directory, ignore_errors=True)
         for action in plan.cleanup:
             try:
                 runner(list(action.argv))
             except Exception:  # best effort: keep the actions' own error
                 pass
-    if bundle_sha256 is None:
-        raise RuntimeError("release ship plan did not include a download action")
     return ReleaseShipResult(results=tuple(results), bundle_sha256=bundle_sha256)
 
 
@@ -278,7 +312,8 @@ def _install_bundle_command(
     repo = shlex.quote(_repo_path(host, services_config))
     # The SSH user's owner-only staging directory is closed to the service
     # user, so the SSH user opens the bundle and hands it over on stdin.
-    install = _as_service_user(
+    verify = f"echo '{DIGEST_PLACEHOLDER}  {stage.remote(REMOTE_UPLOAD_NAME)}' | sha256sum -c -"
+    install = verify + " && " + _as_service_user(
         services_config, f"cd {repo} && {install_bundle_script(host.branch)}"
     ) + f" < {shlex.quote(stage.remote(REMOTE_UPLOAD_NAME))}"
     # The SSH user made the directory, so can remove it, whether or not the
@@ -312,8 +347,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--local-bundle",
-        default=DEFAULT_LOCAL_BUNDLE,
-        help=f"where the bundle is kept between hosts (default {DEFAULT_LOCAL_BUNDLE})",
+        help="keep the bundle at a trusted private path (default: temporary private directory)",
     )
     parser.add_argument(
         "--extension-manifest",
@@ -346,7 +380,7 @@ def main(argv: list[str] | None = None) -> int:
         extension_manifest=args.extension_manifest,
     )
     if args.execute:
-        shipped = execute_release_ship_plan(plan, local_bundle=args.local_bundle)
+        shipped = execute_release_ship_plan(plan)
         print(
             json.dumps(
                 {

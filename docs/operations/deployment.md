@@ -347,25 +347,23 @@ Preview the plan, then add `--execute` (with committed configs in
 services config works here since `ship-release.py` reads only the shared user
 and repo path.
 
-- **Build-host trust boundary:** Any host that builds `monte_bot` for
-  production sits in the production trusted computing base because those
-  binaries run with every strategy's keys. Use a production-tier builder (same
-  operator access boundary as prod hosts) or build in place on a prod host —
-  do not use a shared lower-trust research host as the sole builder unless you
-  rebuild independently and compare `SHA256SUMS`.
-- The build host runs `build-release.sh --pull --stage`, refusing uncommitted
-  changes or untracked files under `crates/`, and packages the binaries,
-  `COMMIT`, and `SHA256SUMS` over `bin/*`.
-- The bundle transfers through your control host, which records its SHA-256 on
-  download, verifies it has not changed before each target upload, and prints
-  `bundle_sha256` in the summary. Target hosts need no SSH access to each other.
-- Each target verifies `SHA256SUMS` with `sha256sum -c` (and confirms every
-  file in `bin/` is listed), checks every binary with `ldd`, fast-forwards its
-  checkout to the bundle's commit (requiring that commit on the target's
-  configured `branch` at `origin`), and renames the binaries into
-  `target/release`. Any failed check or diverged checkout leaves the target
-  unchanged. (`SHA256SUMS` catches corruption and transit tampering, not a
-  compromised build host.)
+- Use a dedicated builder without trading keys, research jobs or operator
+  logins. Compare the binaries with an independent build when verifying the
+  builder. Digest checks rely on a trustworthy builder and SSH connection.
+- The build host runs `build-release.sh --pull --stage` and refuses local Cargo
+  configuration changes, including ignored files under `.cargo/`. Commit the
+  extension lockfile before building. All release builds use `--locked`.
+- The builder returns the archive SHA-256 over SSH. The control host downloads
+  into a fresh private directory, checks the digest after download and before
+  each upload, and removes the directory on exit. Use `--local-bundle` only
+  with a private path you want to keep. The summary includes `bundle_sha256`.
+- Each target checks the uploaded archive against the builder's digest before
+  extraction. It checks `SHA256SUMS` for every binary and verifies the commit
+  is on the configured branch at origin. Install `binutils` on Debian or Ubuntu
+  targets for `readelf`, which inspects direct dependencies and the required
+  glibc version. The helper then fast-forwards the checkout and installs the
+  binaries in `target/release`. Hosts are updated individually. Check which
+  targets finished if the run stops midway.
 - Nothing is restarted automatically; restart services when ready.
 - Set `"build_release": false` in target host configs so `hosts.py` does not
   build on them either.
