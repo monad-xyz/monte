@@ -57,6 +57,21 @@ impl Execution {
     }
 }
 
+/// A margin check can cancel the remainder after a trade. A positive
+/// cumulative size proves acceptance even if the trades have yet to arrive.
+pub(super) fn placement_rejected(status: &str, accepted: bool, cumulative: Option<u64>) -> bool {
+    !accepted
+        && cumulative.unwrap_or(0) == 0
+        && matches!(
+            status,
+            "canceled-post-only"
+                | "canceled-margin-not-allowed"
+                | "canceled-invalid-balance"
+                | "canceled-position-not-allowed"
+                | "canceled-reduce-only"
+        )
+}
+
 impl LighterOrders {
     /// Apply one raw WebSocket channel frame without constructing a
     /// `serde_json::Value` tree. An error is fatal: the venue did something
@@ -302,33 +317,26 @@ impl LighterOrders {
                     update.raw
                 )));
             }
-            "canceled-post-only"
-            | "canceled-margin-not-allowed"
-            | "canceled-invalid-balance"
-            | "canceled-position-not-allowed"
-            | "canceled-reduce-only"
-                if !self.orders[&index].accepted
-                    && self.orders[&index].filled == 0
-                    // Its trades can still be on their way.
-                    && update
-                        .filled_base_amount
-                        .is_none_or(|filled| self.units.reported_quantity(filled) == Ok(0)) =>
-            {
-                return self.reject_order(index, update.status, at, events);
-            }
             status if status == "canceled" || status.starts_with("canceled-") => EndKind::Cancelled,
             // In progress, pending, or a trigger state: nothing yet.
             _ => return Ok(()),
         };
-        let filled = update
+        let cumulative = update
             .filled_base_amount
-            .ok_or_else(|| "no filled_base_amount".to_owned())
-            .and_then(|text| self.units.reported_quantity(text))
+            .map(|text| self.units.reported_quantity(text))
+            .transpose()
             .map_err(|error| fatal(format!("Lighter order update {error}: {}", update.raw)))?;
+        let order = &self.orders[&index];
+        if placement_rejected(update.status, order.accepted || order.filled > 0, cumulative) {
+            return self.reject_order(index, update.status, at, events);
+        }
+        let filled = cumulative.ok_or_else(|| {
+            fatal(format!("Lighter order update no filled_base_amount: {}", update.raw))
+        })?;
         let initial = update
             .initial_base_amount
             .and_then(|text| self.units.reported_quantity(text).ok());
-        let quantity = self.orders[&index].quantity;
+        let quantity = order.quantity;
         if initial.is_some_and(|initial| initial != quantity) || filled > quantity {
             return Err(fatal(format!(
                 "Lighter order update does not match the order's size {}: {}",

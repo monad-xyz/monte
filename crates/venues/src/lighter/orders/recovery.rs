@@ -224,13 +224,7 @@ impl Recovery {
                         return Err(ExecutionError::new("Lighter liquidation during recovery"));
                     }
                     "filled" | "canceled" => Status::Closed(venue, cumulative),
-                    "canceled-post-only"
-                    | "canceled-margin-not-allowed"
-                    | "canceled-invalid-balance"
-                    | "canceled-position-not-allowed"
-                    | "canceled-reduce-only"
-                        if !identity.accepted =>
-                    {
+                    s if updates::placement_rejected(s, identity.accepted, cumulative) => {
                         Status::Rejected
                     }
                     s if s.starts_with("canceled-") => Status::Closed(venue, cumulative),

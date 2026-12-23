@@ -4153,3 +4153,65 @@ fn replayed_trade_must_agree_with_the_recovered_order_index() {
         assert_eq!(orders.position(), before);
     }
 }
+
+#[test]
+fn recovery_waits_for_trades_on_a_margin_cancel_before_acknowledgment() {
+    for filled in ["1000.0", "0.0"] {
+        let mut orders = orders();
+        orders
+            .submit(&ioc("i1", Side::Sell, 0.0097, 2500.0), NOW)
+            .unwrap();
+        let batch = take(&mut orders);
+        send(&mut orders, &batch);
+        orders.lose_connection(NOW);
+        let mut recovery = Recovery::start(&mut orders, RecoveryLimits::default()).unwrap();
+        recovery.episode.reply(Reply::Connected).unwrap();
+        let oid = 281_474_976_710_700;
+        let mut end = order_json(
+            index(1),
+            oid,
+            "canceled-margin-not-allowed",
+            "2500.0",
+            filled,
+        );
+        end["is_ask"] = json!(true);
+        end["time_in_force"] = json!("immediate-or-cancel");
+        let (events, _) = recovery
+            .reconcile(
+                &mut orders,
+                Some(vec![]),
+                Some(vec![end]),
+                Some(vec![]),
+                NOW,
+            )
+            .unwrap();
+        if filled == "0.0" {
+            assert!(matches!(
+                plain(events).as_slice(),
+                [OrderEvent::Rejected { .. }]
+            ));
+            assert_eq!(orders.position(), 0);
+        } else {
+            assert!(matches!(
+                plain(events).as_slice(),
+                [OrderEvent::Accepted { .. }]
+            ));
+            assert_eq!(recovery.episode.step, Some(Step::Read));
+            let trade = trade_json(3, index(1), oid, Side::Sell, filled, false);
+            let (events, _) = recovery
+                .reconcile(
+                    &mut orders,
+                    Some(vec![]),
+                    Some(vec![]),
+                    Some(vec![trade]),
+                    NOW,
+                )
+                .unwrap();
+            assert!(matches!(plain(events).as_slice(),
+                [OrderEvent::Filled { quantity, .. }, OrderEvent::Expired { .. }] if *quantity == 1000.0));
+            assert_eq!(orders.position(), -10_000);
+        }
+        assert_eq!(recovery.episode.step, Some(Step::Position));
+        assert!(orders.open_orders().is_empty());
+    }
+}

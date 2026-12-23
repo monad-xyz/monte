@@ -307,7 +307,13 @@ evidence of each order’s outcome. Batches on that key remain sequential.
 Other keys can send during a stalled nonce lookup or cancel. An idle key
 refreshes its nonce through the normal trading loop when it next has work.
 
-Both paths still account for IOC fills. During a slow read, the manager
+Both paths still account for IOC fills. Lighter can cancel the remainder
+of a partially filled order for insufficient margin. Live updates and
+recovery use the same rule. If the cancellation reports a positive filled
+amount, wait for the trades and publish the fills before expiring the
+remainder. An unacknowledged order with zero fills can still be rejected.
+
+During a slow read, the manager
 supplies another sweep only while an active order can rest. A pending
 sweep uses the same targets as an ordinary retry and the original settlement
 deadline. The worker reads recent terminal orders, paginated trades and then
