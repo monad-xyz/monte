@@ -297,6 +297,14 @@ impl Recovery {
         for update in updates.drain(..) {
             self.report(orders, &update, false)?;
         }
+        // Even a report with an unknown status can identify an execution.
+        // Forward links learned before this batch, including interrupted reads.
+        snapshot
+            .bindings
+            .extend(orders.active.values().filter_map(|order| {
+                let venue = order.venue_order_id.as_ref()?;
+                (!order.accepted).then(|| (order.internal_order_id.clone(), venue.clone().into()))
+            }));
         snapshot.unattributed.append(&mut self.unbound);
         snapshot.orders.append(&mut self.reports);
         let mut wire = HashMap::new();
@@ -311,6 +319,9 @@ impl Recovery {
             if key.is_empty() || venue.is_empty() || qty == 0 {
                 return Err(ExecutionError::new("invalid Travix trade identity or size"));
             }
+            snapshot
+                .trade_order
+                .insert(key.clone(), trade.created_at_ms().unwrap_or(0));
             let Some(order) = orders.bind(&venue, trade.client_order_id.as_deref())? else {
                 if awaiting_id && trade.client_order_id.as_deref().is_none_or(str::is_empty) {
                     snapshot.unattributed.push((

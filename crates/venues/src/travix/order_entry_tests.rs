@@ -1778,7 +1778,6 @@ fn generated_recovery_history() {
 // Both executions are available when the second one supplies the binding.
 // Their exchange timestamps determine which execution removed the order.
 #[test]
-#[ignore = "known Travix discrepancy when a later trade binds a retained execution"]
 fn generated_counterexample_late_binding_preserves_last_execution() {
     for split in [false, true] {
         let mut orders = test_orders();
@@ -1806,4 +1805,35 @@ fn generated_counterexample_late_binding_preserves_last_execution() {
             .collect();
         assert_eq!(fills, [("1", false), ("2", true)], "split={split}");
     }
+}
+
+#[test]
+fn unknown_status_can_identify_a_retained_trade_without_another_history_page() {
+    let mut orders = test_orders();
+    let submit = orders
+        .prepare_submit(&submit_req("a", Side::Buy, 50000., 0.001, true))
+        .unwrap();
+    let mut rec = recovery(&orders);
+    let trade = serde_json::from_value(json!({
+        "trade_id": "1", "order_id": "v", "price": "50000", "quantity": "0.001"
+    }))
+    .unwrap();
+    assert!(read(&mut rec, &mut orders, &[], &[trade]).is_empty());
+    rec.remember_history(vec![
+        serde_json::from_value(json!({
+            "order_id": "v", "client_order_id": submit.client_order_id, "status": 99
+        }))
+        .unwrap(),
+    ]);
+    let events = read(&mut rec, &mut orders, &[], &[]);
+    assert_eq!(events.len(), 2);
+    assert!(matches!(events[0].event, OrderEvent::Accepted { .. }));
+    assert!(matches!(
+        events[1].event,
+        OrderEvent::Filled {
+            left_book: true,
+            ..
+        }
+    ));
+    assert_eq!(rec.episode.step, Some(Step::Position));
 }

@@ -98,7 +98,11 @@ pub(crate) enum Status {
 pub(crate) struct Snapshot {
     // Preserve independent observations until the ledger validates the batch.
     pub(crate) orders: Vec<(Id, Status)>,
+    // A link can identify a retained execution without establishing status.
+    pub(crate) bindings: Vec<(Id, VenueOrderId)>,
     pub(crate) fills: Vec<Fill>,
+    // Optional venue sequence or timestamp, with trade ID as the tie breaker.
+    pub(crate) trade_order: BTreeMap<String, u64>,
     pub(crate) unattributed: Vec<(VenueOrderId, VenueFact)>,
     // Explicit cancellation evidence for orders without a local request.
     pub(crate) canceled_untracked: BTreeSet<VenueOrderId>,

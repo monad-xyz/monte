@@ -43,7 +43,7 @@ pub(super) fn snapshot(position: i128, orders: Vec<(&str, Status)>) -> Snapshot 
             .collect(),
         fills: vec![],
         unattributed: vec![],
-        canceled_untracked: BTreeSet::new(),
+        ..Default::default()
     }
 }
 
@@ -1343,4 +1343,88 @@ fn accounting_sources_cannot_bypass_each_others_checks() {
     ] {
         assert!(matches!(actions.as_slice(), [Action::CancelMarket, Action::Stop(_)]));
     }
+}
+
+#[test]
+fn venue_sequence_orders_retained_and_current_executions_in_either_direction() {
+    for (prior, current, first) in [(1, 2, "z"), (2, 1, "a"), (1, 1, "a")] {
+        let mut m = connected(Policy::Keep, vec![buy("a")]);
+        let mut early = snapshot(0, vec![]);
+        early.unattributed.push((
+            "a".into(),
+            VenueFact::Trade {
+                trade: "z".into(),
+                quantity: 4,
+                side: Some(Side::Buy),
+            },
+        ));
+        early.trade_order.insert("z".into(), prior);
+        assert_eq!(
+            reply(&mut m, 2, Reply::Snapshot(early)),
+            [Action::Request(3, Step::Read)]
+        );
+        let mut late = snapshot(10, vec![]);
+        late.fills.push(fill("a", "a", 6));
+        late.trade_order.insert("a".into(), current);
+        let actions = reply(&mut m, 3, Reply::Snapshot(late));
+        assert!(matches!(actions.as_slice(), [
+            Action::Accepted(..), Action::Filled(x), Action::Filled(y), Action::Request(4, Step::Drain)
+        ] if x.trade == first && x.trade != y.trade));
+    }
+}
+
+#[test]
+fn identity_alone_neither_accepts_nor_proves_an_open_order() {
+    let mut m = connected(Policy::Keep, vec![buy("a")]);
+    let mut page = snapshot(0, vec![]);
+    page.bindings.push(("a".into(), "a".into()));
+    assert_eq!(
+        reply(&mut m, 2, Reply::Snapshot(page)),
+        [Action::Request(3, Step::Read)]
+    );
+    let mut trade = snapshot(3, vec![]);
+    trade.unattributed.push((
+        "a".into(),
+        VenueFact::Trade {
+            trade: "t".into(),
+            quantity: 3,
+            side: None,
+        },
+    ));
+    assert_eq!(
+        reply(&mut m, 3, Reply::Snapshot(trade)),
+        [
+            Action::Accepted("a".into(), "a".into()),
+            Action::Filled(fill("a", "t", 3)),
+            Action::Request(4, Step::Read),
+        ]
+    );
+}
+
+#[test]
+fn identity_resolves_a_retained_terminal_report_before_expiry() {
+    let mut m = connected(Policy::Keep, vec![buy("a")]);
+    let mut page = snapshot(0, vec![]);
+    page.unattributed.push((
+        "v".into(),
+        VenueFact::Report {
+            cumulative: Some(0),
+            end: Some(OrderEnd::Canceled),
+            history: false,
+        },
+    ));
+    assert_eq!(
+        reply(&mut m, 2, Reply::Snapshot(page)),
+        [Action::Request(3, Step::Read)]
+    );
+    let mut link = snapshot(0, vec![]);
+    link.bindings.push(("a".into(), "v".into()));
+    assert_eq!(
+        reply(&mut m, 3, Reply::Snapshot(link)),
+        [
+            Action::Accepted("a".into(), "v".into()),
+            Action::Expired("a".into()),
+            Action::Request(4, Step::Drain),
+        ]
+    );
 }
