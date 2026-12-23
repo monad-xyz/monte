@@ -57,6 +57,8 @@ pub(crate) struct Fill {
 
 #[derive(Debug)]
 pub(crate) enum Status {
+    // An acknowledgment establishes identity but cannot prove current exposure.
+    Accepted(VenueOrderId),
     Open(VenueOrderId),
     // Authoritative terminal evidence, with the final cumulative fill size.
     Closed(VenueOrderId, u64),
@@ -66,7 +68,8 @@ pub(crate) enum Status {
 
 #[derive(Default, Debug)]
 pub(crate) struct Snapshot {
-    pub(crate) orders: BTreeMap<Id, Status>,
+    // Preserve independent observations until the ledger validates the batch.
+    pub(crate) orders: Vec<(Id, Status)>,
     pub(crate) fills: Vec<Fill>,
     // Explicit cancellation evidence for orders without a local request.
     pub(crate) canceled_untracked: BTreeSet<VenueOrderId>,

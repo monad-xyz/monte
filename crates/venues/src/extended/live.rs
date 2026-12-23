@@ -644,6 +644,8 @@ impl SessionState {
         let mut recovery = Recovery::start(
             &self.tracker, self.starting_position + self.tracker.filled_net_qty, deadline,
         ).map_err(Interrupt::Failed)?;
+        // Monitor the socket inside the refresh loop. Losing the replacement
+        // socket must not cancel a refresh after consuming its timer tick.
         let mut socket = None;
         while let Some(step) = recovery.step {
             if step == Step::Connect {
@@ -668,10 +670,8 @@ impl SessionState {
             match step {
                 Step::Connect => unreachable!(),
                 Step::Read => {
-                    let read = with_switch_refresh(
-                        &rest, &mut refresh, self.read_snapshot(rx, output, deadline),
-                    );
-                    let Some(snapshot) = updates.monitor(ws, read).await? else {
+                    let read = updates.monitor(ws, self.read_snapshot(rx, output, deadline));
+                    let Some(snapshot) = with_switch_refresh(&rest, &mut refresh, read).await? else {
                         recovery.lost().map_err(Interrupt::Failed)?;
                         continue;
                     };
@@ -682,10 +682,8 @@ impl SessionState {
                     // Spot has no position endpoint. Cross-check the session's
                     // signed fills against the integer ledger instead.
                     let position = if self.kind == MarketKind::Perp {
-                        let read = with_switch_refresh(
-                            &rest, &mut refresh, self.read_position(rx, output, deadline),
-                        );
-                        let Some(position) = updates.monitor(ws, read).await? else {
+                        let read = updates.monitor(ws, self.read_position(rx, output, deadline));
+                        let Some(position) = with_switch_refresh(&rest, &mut refresh, read).await? else {
                             recovery.lost().map_err(Interrupt::Failed)?;
                             continue;
                         };

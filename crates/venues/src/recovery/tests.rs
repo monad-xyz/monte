@@ -986,7 +986,7 @@ fn separate_position_check_requires_fresh_settled_orders_and_current_token() {
     let read = || Reply::Orders(Snapshot {
         history_complete: true,
         book_empty: Some(false),
-        orders: BTreeMap::from([("order".into(), Status::Open("42".into()))]),
+        orders: vec![("order".into(), Status::Open("42".into()))],
         ..Snapshot::default()
     });
     assert_eq!(
@@ -1008,4 +1008,75 @@ fn separate_position_check_requires_fresh_settled_orders_and_current_token() {
     assert_eq!(reply(&mut m, 9, Reply::Position(0)), [Action::Request(9, Step::Arm)]);
     assert_eq!(reply(&mut m, 10, Reply::Armed), [Action::Request(10, Step::Drain)]);
     assert_eq!(reply(&mut m, 11, Reply::Drained), [Action::Resume]);
+}
+
+#[test]
+fn published_closure_waits_for_accounting_without_another_terminal_event() {
+    for total in [None, Some(4)] {
+        let mut order = buy("a");
+        order.state = OrderState::Closed {
+            venue: "a".into(),
+            total,
+            published: true,
+        };
+        let mut m = connected(Policy::Keep, vec![order]);
+        let mut read = snapshot(4, vec![]);
+        let trade = fill("a", "t", 4);
+        read.fills.push(trade.clone());
+        let next = if total.is_some() {
+            Step::Drain
+        } else {
+            Step::Read
+        };
+        assert_eq!(
+            reply(&mut m, 2, Reply::Snapshot(read)),
+            [Action::Filled(trade), Action::Request(3, next)]
+        );
+        if total.is_none() {
+            let closed = snapshot(4, vec![("a", Status::Closed("a".into(), 4))]);
+            assert_eq!(
+                reply(&mut m, 3, Reply::Snapshot(closed)),
+                [Action::Request(4, Step::Drain)]
+            );
+        }
+        assert_eq!(reply(&mut m, 4, Reply::Drained), [Action::Resume]);
+    }
+}
+
+#[test]
+fn same_batch_open_and_terminal_observations_are_order_independent() {
+    for reverse in [false, true] {
+        for rejected in [false, true] {
+            let terminal = if rejected {
+                Status::Rejected
+            } else {
+                Status::Closed("v".into(), 0)
+            };
+            let mut reports = vec![("a", Status::Open("v".into())), ("a", terminal)];
+            if reverse {
+                reports.reverse();
+            }
+            let mut m = connected(Policy::Keep, vec![buy("a")]);
+            let actions = reply(&mut m, 2, Reply::Snapshot(snapshot(0, reports)));
+            if rejected {
+                assert!(matches!(
+                    actions.as_slice(),
+                    [Action::CancelMarket, Action::Stop(_)]
+                ));
+            } else {
+                assert_eq!(
+                    actions,
+                    [
+                        Action::Accepted("a".into(), "v".into()),
+                        Action::Expired("a".into()),
+                        Action::Request(3, Step::Read),
+                    ]
+                );
+                assert_eq!(
+                    reply(&mut m, 3, Reply::Snapshot(snapshot(0, vec![]))),
+                    [Action::Request(4, Step::Drain)]
+                );
+            }
+        }
+    }
 }

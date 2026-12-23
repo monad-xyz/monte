@@ -22,14 +22,19 @@ pub(crate) enum OrderState {
     Uncertain,
     Accepted(VenueOrderId),
     // The final cumulative size can arrive before the corresponding trades.
-    Closed(VenueOrderId, u64),
+    Closed {
+        venue: VenueOrderId,
+        // A closure can be published live before its final quantity is known.
+        total: Option<u64>,
+        published: bool,
+    },
     Rejected,
 }
 
 impl Order {
     pub(super) fn venue(&self) -> Option<&VenueOrderId> {
         match &self.state {
-            OrderState::Accepted(venue) | OrderState::Closed(venue, _) => Some(venue),
+            OrderState::Accepted(venue) | OrderState::Closed { venue, .. } => Some(venue),
             _ => None,
         }
     }
@@ -41,7 +46,7 @@ impl Order {
     fn accounted(&self) -> bool {
         match self.state {
             OrderState::Queued | OrderState::Rejected => true,
-            OrderState::Closed(_, total) => self.filled == total,
+            OrderState::Closed { total, .. } => Some(self.filled) == total,
             _ => false,
         }
     }
@@ -64,29 +69,44 @@ impl Order {
     ) -> Result<(), &'static str> {
         if total < self.filled
             || total > self.quantity
-            || matches!(self.state, OrderState::Closed(_, old) if old != total)
+            || matches!(self.state, OrderState::Closed { total: Some(old), .. } if old != total)
         {
             return Err("inconsistent terminal quantity");
         }
-        if matches!(self.state, OrderState::Closed(..)) {
-            return Ok(());
+        if let OrderState::Closed { total: known, .. } = &mut self.state {
+            *known = Some(total);
+        } else {
+            self.state = OrderState::Closed {
+                venue: venue.clone(),
+                total: Some(total),
+                published: false,
+            };
         }
-        self.state = OrderState::Closed(venue.clone(), total);
         self.finish(out);
         Ok(())
     }
 
-    // Called only on a new closure or a new trade. Once fully accounted,
-    // neither another closure nor another unique trade can advance the order.
+    // Live trading may already have published the closure before disconnect.
+    // In recovery, defer it until the last execution has been published.
     fn finish(&mut self, out: &mut Vec<Action>) {
-        let OrderState::Closed(_, total) = self.state else {
+        let OrderState::Closed {
+            total: Some(total),
+            published,
+            ..
+        } = &mut self.state
+        else {
             return;
         };
+        if *published {
+            return;
+        }
+        let total = *total;
         if total == self.quantity {
             if std::mem::take(&mut self.cancel_pending) && self.filled < total {
                 out.push(Action::Cancel(self.id.clone(), CancelOutcome::PendingFill));
             }
         } else if self.filled == total {
+            *published = true;
             out.push(if std::mem::take(&mut self.cancel_pending) {
                 Action::Cancel(self.id.clone(), CancelOutcome::Accepted)
             } else {
@@ -153,7 +173,9 @@ impl Ledger {
             }
         }
         for order in orders {
-            if order.quantity <= order.filled
+            if matches!(order.state, OrderState::Closed { total: Some(total), .. }
+                if total < order.filled || total > order.quantity)
+                || order.quantity <= order.filled
                 || ledger
                     .orders
                     .insert(order.id.clone(), order.clone())
@@ -199,7 +221,9 @@ impl Ledger {
             .get_mut(&fill.order)
             .ok_or("unattributed fill")?;
         let limit = match order.state {
-            OrderState::Closed(_, total) => total,
+            OrderState::Closed {
+                total: Some(total), ..
+            } => total,
             _ => order.quantity,
         };
         if fill.quantity == 0 || fill.quantity > limit - order.filled {
@@ -240,7 +264,7 @@ impl Ledger {
         for fill in &snapshot.fills {
             next.fill(fill, &mut events)?;
         }
-        let mut fresh = true;
+        let mut open = BTreeSet::new();
         for (id, status) in &snapshot.orders {
             match status {
                 Status::Rejected => {
@@ -254,13 +278,13 @@ impl Ledger {
                         events.push(Action::Rejected(id.clone()));
                     }
                 }
+                Status::Accepted(venue) => next.acknowledge(id, venue, &mut events)?,
                 Status::Open(venue) => {
                     next.acknowledge(id, venue, &mut events)?;
                     if next.bindings.owners.get(venue) != Some(id) {
                         return Err("unmanaged open order");
                     }
-                    // A terminal trade can overtake the open-orders read.
-                    fresh &= next.orders.get(id).is_some_and(Order::active);
+                    open.insert(id);
                 }
                 Status::Closed(venue, total) => {
                     next.acknowledge(id, venue, &mut events)?;
@@ -270,14 +294,15 @@ impl Ledger {
                 }
             }
         }
-        let settled = fresh
-            && snapshot.history_complete
-            && next.orders.values().all(|order| {
-                order.accounted()
-                    || (keep
-                        && !order.ioc
-                        && matches!(snapshot.orders.get(&order.id), Some(Status::Open(_))))
-            });
+        // A closure or fill can overtake an open-orders read in either
+        // observation order. Require a fresh book before resuming.
+        let settled =
+            open.iter()
+                .all(|id| next.orders.get(*id).is_some_and(Order::active))
+                && snapshot.history_complete
+                && next.orders.values().all(|order| {
+                    order.accounted() || (keep && !order.ioc && open.contains(&order.id))
+                });
         *self = next;
         out.extend(events);
         Ok(settled)

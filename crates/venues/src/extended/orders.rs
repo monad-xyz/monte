@@ -76,6 +76,7 @@ pub(crate) struct TrackedOrder {
     ioc: bool,
     pub filled_qty: f64,
     reported_filled_qty: f64,
+    awaiting_final_qty: bool,
     pub accepted: bool,
     pub cancel_requested: bool,
     pub is_replace: bool,
@@ -208,6 +209,7 @@ pub(crate) struct OrderTracker {
     external_to_internal: HashMap<String, InternalOrderId>,
     by_venue_id: HashMap<u64, InternalOrderId>,
     seen_trade_ids: HashSet<u64>,
+    pending_acks: BTreeMap<u64, WsOrder>,
     pending_history: BTreeMap<u64, WsOrder>,
     /// Net signed base-quantity change from fills we have emitted since startup.
     pub filled_net_qty: f64,
@@ -229,6 +231,7 @@ impl OrderTracker {
             external_to_internal: HashMap::new(),
             by_venue_id: HashMap::new(),
             seen_trade_ids: HashSet::new(),
+            pending_acks: BTreeMap::new(),
             pending_history: BTreeMap::new(),
             filled_net_qty: 0.0,
         }
@@ -259,6 +262,7 @@ impl OrderTracker {
                 ioc: req.time_in_force == monte_core::TimeInForce::Ioc,
                 filled_qty: 0.0,
                 reported_filled_qty: 0.0,
+                awaiting_final_qty: false,
                 accepted: false,
                 cancel_requested: false,
                 is_replace: false,
@@ -288,6 +292,7 @@ impl OrderTracker {
                 ioc: req.submit.time_in_force == monte_core::TimeInForce::Ioc,
                 filled_qty: 0.0,
                 reported_filled_qty: 0.0,
+                awaiting_final_qty: false,
                 accepted: false,
                 cancel_requested: false,
                 is_replace: true,
@@ -328,13 +333,16 @@ impl OrderTracker {
     }
 
     /// History can roll off the REST page while a trade read retries or
-    /// fills catch up. Keep one report per tracked order until replay.
+    /// fills catch up. Keep acknowledgments separate from terminal reports
+    /// so the ledger can detect contradictory evidence in one batch.
     pub(super) fn index_history(&mut self, history: Vec<WsOrder>) -> Result<(), ExecutionError> {
         self.index_snapshot(&history)?;
         for msg in history {
-            if msg.market != self.market || !self.external_to_internal.contains_key(&msg.external_id)
-                || matches!(msg.status.as_str(), "NEW" | "PARTIALLY_FILLED" | "UNTRIGGERED")
-            {
+            if msg.market != self.market || !self.external_to_internal.contains_key(&msg.external_id) {
+                continue;
+            }
+            if matches!(msg.status.as_str(), "NEW" | "PARTIALLY_FILLED" | "UNTRIGGERED") {
+                self.pending_acks.insert(msg.id, msg);
                 continue;
             }
             if let Some(old) = self.pending_history.get(&msg.id) {
@@ -351,10 +359,6 @@ impl OrderTracker {
             self.pending_history.insert(msg.id, msg);
         }
         Ok(())
-    }
-
-    pub(super) fn take_history(&mut self) -> BTreeMap<u64, WsOrder> {
-        std::mem::take(&mut self.pending_history)
     }
 
     /// Index IDs before replaying trades that may omit externalOrderId.
@@ -396,6 +400,12 @@ impl OrderTracker {
                         "invalid Extended filledQty {raw:?} for order {}", msg.id
                     )))?,
             };
+            if matches!(msg.status.as_str(), "FILLED" | "CANCELLED" | "EXPIRED") {
+                if reported < order.reported_filled_qty {
+                    return Err(ExecutionError::new("inconsistent Extended terminal quantity"));
+                }
+                order.awaiting_final_qty = false;
+            }
             order.reported_filled_qty = order.reported_filled_qty.max(reported);
         }
         Ok(())
@@ -440,11 +450,10 @@ impl OrderTracker {
         let Some(internal_id) = self.external_to_internal.get(&msg.external_id).cloned() else {
             return Ok(Vec::new());
         };
-        self.by_venue_id.insert(msg.id, internal_id.clone());
+        self.index_snapshot(std::slice::from_ref(msg))?;
         let Some(order) = self.orders.get_mut(&internal_id) else {
             return Ok(Vec::new());
         };
-        order.venue_id = Some(msg.id);
         if order.terminal {
             return Ok(Vec::new());
         }
@@ -466,9 +475,6 @@ impl OrderTracker {
                 }
             }
             "FILLED" => {
-                // The trade can arrive after a disconnect. Retain the final
-                // quantity even though the order is no longer resting.
-                order.reported_filled_qty = order.qty;
                 if !order.accepted {
                     order.accepted = true;
                     out.push(stamp.event(OrderEvent::Accepted {
@@ -492,7 +498,9 @@ impl OrderTracker {
             }
             "CANCELLED" => {
                 order.terminal = true;
-                if !order.accepted && msg.status_reason.as_deref() == Some("POST_ONLY_FAILED") {
+                let rejected = !order.accepted && msg.status_reason.as_deref() == Some("POST_ONLY_FAILED");
+                order.awaiting_final_qty = !rejected && msg.filled_qty.is_none();
+                if rejected {
                     out.push(stamp.event(OrderEvent::Rejected {
                         timestamp: ts,
                         internal_order_id: internal_id,
@@ -515,6 +523,7 @@ impl OrderTracker {
             }
             "EXPIRED" => {
                 order.terminal = true;
+                order.awaiting_final_qty = msg.filled_qty.is_none();
                 out.push(stamp.event(OrderEvent::Expired {
                     timestamp: ts,
                     internal_order_id: internal_id,
@@ -571,7 +580,7 @@ impl OrderTracker {
         let stamp = Stamp::from_ms(Some(trade.created_time), now);
         let ts = stamp.timestamp();
         let mut out = Vec::new();
-        if !order.accepted {
+        if !order.accepted && !order.terminal {
             order.accepted = true;
             out.push(stamp.event(OrderEvent::Accepted {
                 timestamp: ts,
@@ -585,6 +594,7 @@ impl OrderTracker {
         let left_book = order.filled_through(order.qty, self.size_step);
         if left_book {
             order.terminal = true;
+            order.awaiting_final_qty = false;
         }
         match side {
             Side::Buy => self.filled_net_qty += qty,

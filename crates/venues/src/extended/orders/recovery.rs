@@ -12,6 +12,7 @@ use tokio::time::Instant;
 
 pub(in crate::extended) struct Recovery {
     manager: RecoveryManager,
+    wire: Wire,
     start: Instant,
     token: u64,
     pub(in crate::extended) step: Option<Step>,
@@ -50,17 +51,27 @@ impl Recovery {
     ) -> Result<Self, ExecutionError> {
         let mut orders = Vec::new();
         for (id, order) in &tracker.orders {
-            if order.terminal && order.filled_through(order.reported_filled_qty, tracker.size_step)
+            if order.terminal
+                && !order.awaiting_final_qty
+                && order.filled_through(order.reported_filled_qty, tracker.size_step)
             {
                 continue;
             }
-            let state = if order.accepted {
+            let state = if order.accepted || order.terminal {
                 let venue = order
                     .venue_id
                     .ok_or_else(|| ExecutionError::new("missing Extended venue ID"))?;
                 let venue = venue.to_string().into();
                 if order.terminal {
-                    OrderState::Closed(venue, size(order.reported_filled_qty, tracker.size_step)?)
+                    OrderState::Closed {
+                        venue,
+                        total: if order.awaiting_final_qty {
+                            None
+                        } else {
+                            Some(size(order.reported_filled_qty, tracker.size_step)?)
+                        },
+                        published: true,
+                    }
                 } else {
                     OrderState::Accepted(venue)
                 }
@@ -96,6 +107,7 @@ impl Recovery {
         );
         let mut recovery = Self {
             manager,
+            wire: Wire::default(),
             start,
             token: 0,
             step: None,
@@ -149,7 +161,7 @@ impl Recovery {
         output: &WorkerOutput,
     ) -> Result<(), ExecutionError> {
         let actions = self.apply(Input::Reply(self.token, reply))?;
-        tracker.publish(actions, Wire::default(), output)
+        tracker.publish(actions, &mut self.wire, output)
     }
 
     pub(in crate::extended) fn position(
@@ -174,9 +186,9 @@ impl Recovery {
     ) -> Result<(), ExecutionError> {
         tracker.index_history(std::mem::take(&mut updates.orders))?;
         read.trades.append(&mut updates.trades);
-        let (snapshot, wire) = tracker.evidence(read, &self.manager)?;
+        let snapshot = tracker.evidence(read, &self.manager, &mut self.wire)?;
         let actions = self.apply(Input::Reply(self.token, Reply::Orders(snapshot)))?;
-        tracker.publish(actions, wire, output)
+        tracker.publish(actions, &mut self.wire, output)
     }
 }
 
@@ -185,8 +197,8 @@ impl OrderTracker {
         &mut self,
         mut read: Read,
         manager: &RecoveryManager,
-    ) -> Result<(Snapshot, Wire), ExecutionError> {
-        let mut wire = Wire::default();
+        wire: &mut Wire,
+    ) -> Result<Snapshot, ExecutionError> {
         let mut snapshot = Snapshot {
             book_empty: Some(read.open.is_empty()),
             ..Snapshot::default()
@@ -254,10 +266,20 @@ impl OrderTracker {
             }
             snapshot
                 .orders
-                .insert(id.clone(), Status::Open(msg.id.to_string().into()));
-            wire.reports.insert(id.clone(), msg);
+                .push((id.clone(), Status::Open(msg.id.to_string().into())));
+            // A stale open read must not replace a deferred closure's stamp.
+            wire.reports.entry(id.clone()).or_insert(msg);
         }
-        for msg in self.take_history().into_values() {
+        for msg in std::mem::take(&mut self.pending_acks).into_values() {
+            let id = &self.external_to_internal[&msg.external_id];
+            if manager.tracks_order(id) {
+                snapshot
+                    .orders
+                    .push((id.clone(), Status::Accepted(msg.id.to_string().into())));
+                wire.reports.entry(id.clone()).or_insert(msg);
+            }
+        }
+        for msg in std::mem::take(&mut self.pending_history).into_values() {
             let id = &self.external_to_internal[&msg.external_id];
             if !manager.tracks_order(id) {
                 continue;
@@ -290,24 +312,22 @@ impl OrderTracker {
                 }
                 _ => return Err(ExecutionError::new("unknown Extended order status")),
             };
-            if snapshot.orders.insert(id.clone(), status).is_some() {
-                // The terminal update overtook the open-orders read.
-                snapshot.history_complete = false;
-            }
+            snapshot.orders.push((id.clone(), status));
             wire.reports.insert(id.clone(), msg);
         }
-        Ok((snapshot, wire))
+        Ok(snapshot)
     }
 
     fn publish(
         &mut self,
         actions: Vec<Action>,
-        mut wire: Wire,
+        wire: &mut Wire,
         output: &WorkerOutput,
     ) -> Result<(), ExecutionError> {
         let now = now_timestamp_ns();
         let mut events = Vec::new();
-        for action in actions {
+        let mut actions = actions.into_iter().peekable();
+        while let Some(action) = actions.next() {
             let id = match &action {
                 Action::Filled(fill) => {
                     let trade = wire
@@ -332,8 +352,16 @@ impl OrderTracker {
                 .get_mut(&id)
                 .ok_or_else(|| ExecutionError::new("missing Extended recovery order"))?;
             let report = wire.reports.get(&id);
+            // The ledger emits a trade-inferred acceptance immediately before
+            // its fill, even when a later terminal report is in the same batch.
+            let inferred = match (&action, actions.peek()) {
+                (Action::Accepted(..), Some(Action::Filled(fill))) if fill.order == id => {
+                    wire.trades.get(&fill.trade).map(|trade| trade.created_time)
+                }
+                _ => None,
+            };
             let stamp = Stamp::from_ms(
-                report.and_then(|msg| msg.updated_time.or(msg.created_time)),
+                inferred.or_else(|| report.and_then(|msg| msg.updated_time.or(msg.created_time))),
                 now,
             );
             let timestamp = stamp.timestamp();

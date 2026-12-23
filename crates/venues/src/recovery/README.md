@@ -12,6 +12,8 @@ the starting position plus already published fills in size steps. The session
 tracker filters prior trade IDs, retains cumulative fill reports across
 failed REST reads and keeps the wire metadata needed to publish decisions.
 The manager applies attributed fills and terminal reports atomically.
+When a trade first proves acceptance, the acceptance uses the trade's
+venue time. A deferred closure retains its report across reads.
 
 - A fresh open-orders read can confirm a resting order. Absence alone
   cannot settle an uncertain submit or a lost cancel. A cancellation needs
@@ -23,6 +25,7 @@ The manager applies attributed fills and terminal reports atomically.
 - A position mismatch requests another order read. A buffered account report
   invalidates an in-flight position check or re-arm. Losing the replacement
   socket requests another connection within the original worker deadline.
+  A socket loss cannot interrupt a periodic dead-man switch refresh.
 - After re-arm, drain queued commands before releasing retryable cancels
   and resuming trading. An unresolved order or mismatch at the deadline
   stops the session and triggers a market cancellation attempt.
@@ -45,6 +48,17 @@ the replay window on every read.
 | Accepted | Yes | Confirm it resting in this read under a keep policy, or establish closure. |
 | Closed | No | Account for the exact final cumulative fill size. |
 | Rejected | No | None. An acceptance or fill contradicts the rejection. |
+
+An order may have multiple observations in one batch. Acknowledgments
+establish identity, while only the current open-orders read can confirm
+a resting order. Rejection contradicts either observation. An open read
+and a closure can coexist when the closure overtakes the read. That batch
+can publish the closure, but resuming requires another read.
+
+A closed order records the final quantity, if known, and whether the
+worker already published the closure. This lets a late trade update
+position without issuing a second cancellation or expiry. A missing
+final quantity stays unknown until a terminal report or full fill proves it.
 
 A full fill establishes closure. Replaying an identical trade, acknowledgment
 or terminal report emits no duplicate event. A mismatched venue ID or final
