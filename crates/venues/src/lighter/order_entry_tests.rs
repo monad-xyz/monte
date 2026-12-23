@@ -4030,3 +4030,80 @@ fn optional_trade_facts_survive_sparse_replays() {
         }
     }
 }
+
+#[test]
+fn recovery_rechecks_the_book_after_an_unmanaged_socket_open() {
+    for still_open in [true, false] {
+        let mut orders = orders();
+        orders.lose_connection(NOW);
+        let mut recovery = Recovery::start(&mut orders, RecoveryLimits::default()).unwrap();
+        recovery.episode.reply(Reply::Connected).unwrap();
+        recovery.observe(ws_order(42, 700, "open", "0.0"), MARKET);
+        let (events, _) = recovery
+            .reconcile(&mut orders, Some(vec![]), Some(vec![]), Some(vec![]), NOW)
+            .unwrap();
+        assert!(events.is_empty());
+        assert_eq!(recovery.episode.step, Some(Step::Read));
+        let active = if still_open {
+            vec![order_json(42, 700, "open", "2500.0", "0.0")]
+        } else {
+            vec![]
+        };
+        let result = recovery.reconcile(&mut orders, Some(active), Some(vec![]), Some(vec![]), NOW);
+        if still_open {
+            assert!(
+                result
+                    .unwrap_err()
+                    .message()
+                    .contains("unmanaged open Lighter order")
+            );
+        } else {
+            // A delayed update is harmless once a subsequent read confirms absence.
+            result.unwrap();
+            assert_eq!(recovery.episode.step, Some(Step::Position));
+        }
+    }
+}
+
+#[test]
+fn replayed_trade_must_agree_with_the_recovered_order_index() {
+    for replay_id in [701, 700] {
+        let mut orders = orders();
+        orders
+            .submit(&submit("maker", Side::Buy, 0.0098, 2500.0), NOW)
+            .unwrap();
+        let batch = take(&mut orders);
+        send(&mut orders, &batch);
+        let placed: Value = serde_json::from_str(&batch.txs[0].tx_info).unwrap();
+        let index = placed["ClientOrderIndex"].as_i64().unwrap();
+        let replay = trade_json(1, index, replay_id, Side::Buy, "500.0", true);
+        let mut sparse = replay.clone();
+        sparse.as_object_mut().unwrap().remove("bid_id");
+        assert_eq!(events(&mut orders, trades(vec![sparse])).len(), 2);
+        let before = orders.position();
+        orders.lose_connection(NOW);
+        let mut recovery = Recovery::start(&mut orders, RecoveryLimits::default()).unwrap();
+        recovery.episode.reply(Reply::Connected).unwrap();
+        let end = order_json(index, 700, "canceled", "2500.0", "500.0");
+        let result = recovery.reconcile(
+            &mut orders,
+            Some(vec![]),
+            Some(vec![end]),
+            Some(vec![replay]),
+            NOW,
+        );
+        if replay_id == 700 {
+            assert_eq!(result.unwrap().0.len(), 1);
+            assert_eq!(recovery.episode.step, Some(Step::Position));
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .message()
+                    .contains("conflicting Lighter order indexes")
+            );
+            assert_eq!(orders.open_orders().len(), 1);
+        }
+        assert_eq!(orders.position(), before);
+    }
+}

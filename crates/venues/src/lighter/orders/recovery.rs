@@ -1,5 +1,6 @@
 //! Client indexes are stable across both API keys, including before the
 //! exchange assigns an order index. Keep both identities through settlement.
+use super::updates::CheckedTrade;
 use super::*;
 use crate::live_session::RecoveryLimits;
 use crate::recovery::{
@@ -167,7 +168,16 @@ impl Recovery {
         };
         // Only REST can certify the current book and history coverage.
         let updates = std::mem::take(&mut self.socket_orders);
-        for (current, rows) in [(true, active), (false, inactive), (false, Some(updates))] {
+        enum Source {
+            Active,
+            Inactive,
+            Socket,
+        }
+        for (source, rows) in [
+            (Source::Active, active),
+            (Source::Inactive, inactive),
+            (Source::Socket, Some(updates)),
+        ] {
             for row in rows.into_iter().flatten() {
                 if row["market_index"].as_i64() != Some(orders.units.market_index) {
                     return Err(ExecutionError::new("unexpected Lighter market in recovery"));
@@ -176,8 +186,14 @@ impl Recovery {
                     .as_i64()
                     .filter(|i| self.identities.contains_key(i))
                 else {
-                    if current {
-                        return Err(ExecutionError::new("unmanaged open Lighter order"));
+                    match source {
+                        Source::Active => {
+                            return Err(ExecutionError::new("unmanaged open Lighter order"));
+                        }
+                        // This open may have arrived after the active-orders
+                        // snapshot. Require a subsequent read to rule it out.
+                        Source::Socket if row["status"] == "open" => snapshot.book_empty = None,
+                        _ => {}
                     }
                     continue;
                 };
@@ -202,7 +218,7 @@ impl Recovery {
                 let venue = index.to_string().into();
                 let status = row["status"].as_str().unwrap_or_default();
                 let observation = match status {
-                    "open" if current => Status::Open(venue),
+                    "open" if matches!(source, Source::Active) => Status::Open(venue),
                     "open" => Status::Accepted(venue),
                     "canceled-liquidation" => {
                         return Err(ExecutionError::new("Lighter liquidation during recovery"));
@@ -237,8 +253,17 @@ impl Recovery {
             .flatten()
             .chain(self.socket_trades.drain(..))
         {
-            let Some((trade_id, execution)) = orders.check_trade(&row)? else {
-                continue;
+            let at = Stamp::from_ms(row["timestamp"].as_u64(), now);
+            let (trade_id, execution) = match orders.check_trade(&row)? {
+                Some(CheckedTrade::New(id, execution)) => (id, execution),
+                Some(CheckedTrade::Replay(execution)) => {
+                    // Closed orders may predate this episode.
+                    if let Some(identity) = self.identities.get_mut(&execution.index) {
+                        identity.bind(execution.order_id, at)?;
+                    }
+                    continue;
+                }
+                None => continue,
             };
             let trade = trade_id.to_string();
             let index = execution.index;
@@ -247,7 +272,6 @@ impl Recovery {
                 .get_mut(&index)
                 .filter(|o| o.side == execution.side)
                 .ok_or_else(|| ExecutionError::new("unattributed Lighter trade"))?;
-            let at = Stamp::from_ms(row["timestamp"].as_u64(), now);
             identity.bind(execution.order_id, at)?;
             if let Some((_, previous, _)) = executions.get_mut(&trade) {
                 previous.merge_replay(&execution)?;

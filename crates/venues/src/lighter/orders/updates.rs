@@ -25,6 +25,12 @@ pub(super) struct Execution {
     fee_rate: Option<i64>,
 }
 
+/// Replays can add identity evidence even after the fill was published.
+pub(super) enum CheckedTrade {
+    New(i64, Execution),
+    Replay(Execution),
+}
+
 impl Execution {
     pub(super) fn merge_replay(&mut self, other: &Self) -> Result<(), ExecutionError> {
         if self.index != other.index
@@ -456,7 +462,7 @@ impl LighterOrders {
     pub(super) fn check_trade(
         &mut self,
         trade: &Value,
-    ) -> Result<Option<(i64, Execution)>, ExecutionError> {
+    ) -> Result<Option<CheckedTrade>, ExecutionError> {
         let view = TradeView::from_value(trade);
         self.check_trade_view(&view)
     }
@@ -488,16 +494,20 @@ impl LighterOrders {
         {
             return Ok(());
         }
-        if let Some((id, execution)) = self.check_trade_view(trade)? {
-            self.execute(id, execution, Stamp::from_ms(trade.timestamp, now), events)?;
+        let at = Stamp::from_ms(trade.timestamp, now);
+        match self.check_trade_view(trade)? {
+            Some(CheckedTrade::New(id, execution)) => self.execute(id, execution, at, events),
+            Some(CheckedTrade::Replay(execution)) => {
+                self.acknowledge(execution.index, execution.order_id, at, events)
+            }
+            None => Ok(()),
         }
-        Ok(())
     }
 
     fn check_trade_view(
         &mut self,
         trade: &TradeView<'_>,
-    ) -> Result<Option<(i64, Execution)>, ExecutionError> {
+    ) -> Result<Option<CheckedTrade>, ExecutionError> {
         if trade.market_id != Some(self.units.market_index) {
             return Ok(None);
         }
@@ -566,9 +576,9 @@ impl LighterOrders {
         };
         if let Some(Some(old)) = previous {
             old.merge_replay(&execution)?;
-            return Ok(None);
+            return Ok(Some(CheckedTrade::Replay(*old)));
         }
-        Ok(Some((trade_id, execution)))
+        Ok(Some(CheckedTrade::New(trade_id, execution)))
     }
 
     pub(super) fn execute(
