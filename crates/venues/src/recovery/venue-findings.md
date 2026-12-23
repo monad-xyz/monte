@@ -16,7 +16,7 @@ review findings. The workers still own shutdown and fatal cleanup.
 | --- | --- | --- | --- |
 | Extended | Keep confirmed resting orders, re-arm protection | Closure, publication and fill completeness are independent. A stale open row requires another read. Interrupted requests must preserve evidence. | Spot checks two local accounts of fills. It has no independent position endpoint. Protection still depends on worker scheduling. |
 | Travix | Keep confirmed resting orders without re-arm | A later identity can unlock a trade or cancellation missing from the next page. Disappearance cannot settle a cancel. Cumulative quantities constrain fills across reads. | Identity, relevance and ordering are split across the adapter and ledger. Recent history and trades are bounded to 100 rows each. |
-| Hyperliquid | Sweep, then confirm an empty book and position together | Offset fills can hide behind a flat position. A REST-only sighting must survive cancellation and trigger a history check. Identical modifies may only be attributable as a group. | The native tracker decides when the group is complete. The manager sees only its projected position. Partial executions and sweep timing remain open below. |
+| Hyperliquid | Sweep, then confirm an empty book and position together | Offset fills can hide behind a flat position. A REST-only sighting must survive cancellation and trigger a history check. Identical modifies may only be attributable as a group. | The native tracker decides when the group is complete. The manager sees only its projected position. Sweep timing remains open below. |
 | Lighter | Sweep one key or target original client indexes per key | Stable client indexes allow individual accounting before exchange IDs arrive. IOC orders need accounting even when excluded from sweeps. A missing reply proves nothing about placement. | A dropped transaction with no order history now causes a stop. Recent inactive orders are bounded. A retry needs the right nonce even if only part of a batch landed. |
 | Aster (offline) | Keep confirmed resting orders in one-way mode | A trade can supply side and exchange order ID before any client ID. Replaying the execution over REST and the stream must count once. | Synthetic V3 responses only. Market data is available, but there is no order-entry worker. Paging, session scope and shutdown remain unverified. |
 | QFEX | Keep confirmed resting orders with the configured cancel-on-disconnect setting | A trade can identify an exchange order before an active row links it to a client. A native modify changes the exchange ID while retaining the client ID. | A disconnected account can lose the terminal report. Active orders and trades alone may never prove why a partially executed order disappeared. |
@@ -55,22 +55,9 @@ history window is complete. A matching position cannot establish either.
 
 ### Identity, relevance and publication
 
-- In [Travix recovery](../travix/orders/recovery.rs), trade A may arrive
-  without a client ID. A later trade B supplies the identity. Sorting the
-  current page alone lets B publish before retained A. This can also change
-  acceptance time and which fill carries the final book transition.
-- An unrecognized Travix status can bind IDs in the tracker without forwarding
-  that binding to the ledger. Conversely, a client-less historical partial
-  report missing its cumulative size can fail validation before we know if
+- In [Travix recovery](../travix/orders/recovery.rs), a client-less historical
+  partial report missing its cumulative size can fail validation before we know if
   it belongs to the session. Test matching and unrelated histories separately.
-- In [Hyperliquid recovery](../hyperliquid/orders/recovery_book.rs), a REST
-  sighting followed by a partial cancellation without a client ID can be
-  classified as an untracked fill before history establishes a valid modify
-  group. In the reverse case, after [group settlement](../hyperliquid/orders/settle.rs),
-  replaying the stale open, partial cancellation and duplicate trade on a
-  second reconnect can produce the same false stop. Both traces reproduced
-  locally. Preserve every accounted exchange ID, including partial executions.
-  Full execution remains a separate fact for expiry.
 - The [Lighter experiment](../lighter/orders/recovery.rs) relies on client
   indexes and the session's prior trade IDs. The manager checks contradictory
   replays within an episode. Across episodes it only sees trades the session
@@ -96,31 +83,25 @@ history window is complete. A matching position cannot establish either.
 
 ## Generated replay results
 
-The [shared schedules](generated.rs) pass for the six individual-order
-examples. Three more specific traces fail when run explicitly with
-`cargo test -p monte-venues --lib generated_counterexample -- --ignored`.
+The [shared schedules](generated.rs) exercise six individual-order examples.
+The following regressions run in the default suite. Run them separately with
+`cargo test -p monte-venues --lib generated_counterexample`.
 
-| Trace | Observed discrepancy | Required outcome |
+| Trace | Previously observed | Current behavior |
 | --- | --- | --- |
-| Travix late binding | Moving the first execution onto its own page changes the order from 1, 2 to 2, 1. Execution 1 now carries `left_book`. | When both executions become attributable together, apply them in venue order so execution 2 removes the order. |
-| Hyperliquid before group binding | A partial cancellation without a client ID is classified as an untracked fill despite a matching group projection and confirmed history. | Reconcile the partial quantity against the proven group before deciding ownership. |
-| Hyperliquid after group commit | A stale open row, partial cancellation and duplicate trade trigger an unknown-order stop on the next reconnect. | Retain the exchange ID of the accounted partial fill and keep the original inventory. |
+| Travix late binding | Splitting the page reversed executions 1 and 2. Execution 1 carried `left_book`. | The [ledger](ledger.rs) orders retained and current trades together. Execution 2 removes the order. An unknown status can also supply a binding. |
+| Hyperliquid before group binding | A partial cancellation without a client ID triggered an untracked fill error. | The [recovery book](../hyperliquid/orders/recovery_book.rs) compares terminal quantities with the current group projection. Losing the projection restores the requirement to account for the execution. |
+| Hyperliquid after group commit | A stale open row, partial cancellation and duplicate trade triggered a stop on reconnect. | [Group settlement](../hyperliquid/orders/settle.rs) remembers IDs with any execution. Only full execution affects the choice between expiry and cancel acceptance. |
 
 These cases isolate accounting and publication. A slow network request
 starving a protective sweep still needs a worker-level timing test.
 
 ## Next shared change
 
-1. Extend [Ledger](ledger.rs) to retain exchange facts independently of their
-   owner. Record bindings separately from status. Resolve to one local order,
-   a proven group, or an unresolved candidate. Validate retained and current
-   trades together before publication. Keep venue-specific matching rules,
-   wire timestamps, fees, nonces and signing in adapters. Never invent an
-   individual assignment to make an ambiguous group fit.
-2. Make outstanding protection work visible between requests. Bound each
-   request by the next protection or shutdown obligation and the episode
-   deadline. Retain the original budget across socket loss. Keep sweep scope
-   explicit so a delayed split-key cancel cannot touch new quotes.
+Make outstanding protection work visible between requests. Bound each
+request by the next protection or shutdown obligation and the episode
+deadline. Retain the original budget across socket loss. Keep sweep scope
+explicit so a delayed split-key cancel cannot touch new quotes.
 
 For every prefix, require no duplicate fills or closures, no publication from
 a contradictory batch, no resume with unresolved session exposure, and no

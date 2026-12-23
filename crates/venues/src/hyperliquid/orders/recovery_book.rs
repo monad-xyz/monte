@@ -1,7 +1,7 @@
 //! Venue IDs observed during recovery. A sweep targets potential exposure
 //! immediately, even when only later history can identify a modify attempt.
 
-use super::{GroupPlan, HyperliquidOrders, fatal};
+use super::{GroupPlan, HyperliquidOrders, fatal, settle::TerminalSize};
 use monte_execution::ExecutionError;
 use std::collections::{BTreeMap, VecDeque};
 
@@ -16,7 +16,8 @@ enum Evidence {
     // No matching request. Require a terminal update by venue ID.
     Untracked,
     Closed,
-    UntrackedFill,
+    // Terminal status alone cannot decide who owns the executions.
+    Canceled(TerminalSize),
 }
 
 #[derive(Default)]
@@ -79,8 +80,10 @@ impl RecoveryBook {
 
     pub(super) fn cancel_untracked(&mut self, oid: u64, total: Option<u64>, left: Option<u64>) {
         let state = match (total, left) {
-            (Some(total), Some(left)) if total == left => Evidence::Closed,
-            (Some(total), Some(left)) if left < total => Evidence::UntrackedFill,
+            (Some(quantity), Some(left)) if left <= quantity => Evidence::Canceled(TerminalSize {
+                quantity,
+                executed: quantity - left,
+            }),
             _ => Evidence::Untracked,
         };
         self.ids.insert(oid, state);
@@ -98,15 +101,24 @@ impl RecoveryBook {
         }
     }
 
-    pub(super) fn check_fills(&self) -> Result<(), ExecutionError> {
-        if let Some((oid, _)) = self
-            .ids
-            .iter()
-            .find(|(_, state)| **state == Evidence::UntrackedFill)
-        {
-            return Err(fatal(format!(
-                "Hyperliquid filled an order this strategy did not place: oid {oid}"
-            )));
+    pub(super) fn check_fills(&self, plan: Option<&GroupPlan>) -> Result<(), ExecutionError> {
+        // Consult the current projection without consuming the observation.
+        // A retry can discard the plan before any trades are committed.
+        for (&oid, state) in &self.ids {
+            let Evidence::Canceled(observed) = state else {
+                continue;
+            };
+            if let Some(size) = plan.and_then(|p| p.terminal(oid)) {
+                if size != *observed {
+                    return Err(fatal(format!(
+                        "conflicting Hyperliquid terminal sizes for oid {oid}"
+                    )));
+                }
+            } else if observed.executed > 0 {
+                return Err(fatal(format!(
+                    "Hyperliquid filled an order this strategy did not place: oid {oid}"
+                )));
+            }
         }
         Ok(())
     }
@@ -180,7 +192,7 @@ impl HyperliquidOrders {
     pub(crate) fn reconcile_resting(&mut self, plan: Option<&GroupPlan>) -> bool {
         for (&oid, state) in &mut self.recovery_book.ids {
             if matches!(state, Evidence::Observed | Evidence::Staged) {
-                *state = if plan.is_some_and(|p| p.covers(oid)) {
+                *state = if plan.and_then(|p| p.terminal(oid)).is_some() {
                     Evidence::Staged
                 } else {
                     self.recovery_book.history_required = true;

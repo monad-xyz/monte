@@ -42,10 +42,9 @@ schedule must preserve the outcome even if intermediate events differ.
   bid, a rejected submission and a terminal ask exercise exact signed
   position, duplicate replay and release of a lost cancel after the drain.
 
-The [venue comparison](venue-findings.md) lists three known failures.
-Run `cargo test -p monte-venues --lib generated_counterexample -- --ignored`
-to reproduce them. These tests assert the intended outcome and currently
-fail. Remove each ignore marker when fixing the corresponding behavior.
+The [venue comparison](venue-findings.md) describes three additional
+regressions covered by the same command. These exercise late binding on
+Travix and partial executions before and after Hyperliquid group settlement.
 
 ## Extended
 
@@ -111,8 +110,11 @@ requests another market sweep while settlement is incomplete.
 Hyperliquid’s `RecoveryBook` records observations by venue order ID.
 A REST row can belong to an unanswered modify. The worker keeps targeting
 that ID during protective sweeps while history determines ownership.
-Terminal evidence ends cancellation retries. A partial cancellation for
-an untracked order blocks resumption, even when the net position matches.
+Terminal evidence ends cancellation retries. The tracker compares the
+original and executed sizes of a cancellation with the current group plan
+by exchange ID. The plan uses the shared `FillProgress` checks for each ID.
+Discarding a plan leaves the observation intact. Conflicting sizes or an
+unexplained partial execution block resumption even if net inventory matches.
 The tracker remembers recent completed fills across all time-in-force
 types so delayed opens cannot turn an accounted fill into an unknown one.
 
@@ -215,6 +217,13 @@ link these facts to an internal order. The ledger validates the combined
 evidence before publishing any actions. A repeated trade must agree on
 venue order ID and quantity. A pending trade can settle from the identity
 link alone, even if the next page omits the execution.
+
+The ledger learns every binding in a batch before applying trades. A bare
+binding establishes neither acceptance nor current exposure. When an adapter
+supplies `Snapshot.trade_order`, the ledger retains each key until publication
+and merges newly attributable trades with the current page in venue order.
+Travix uses creation time in milliseconds with trade ID as a tie breaker.
+A previously published execution is never reordered.
 
 Unresolved executions and private reports block resumption. History can
 include earlier sessions, so an unmatched historical report only constrains

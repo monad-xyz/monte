@@ -1353,7 +1353,7 @@ fn recovery_does_not_guess_between_identical_unanswered_modifies() {
             .unwrap()
             .is_empty()
     );
-    orders.check_settled_fills().unwrap();
+    orders.check_settled_fills(None).unwrap();
     assert_eq!(orders.position(), 100);
 }
 
@@ -2743,7 +2743,7 @@ fn a_lost_connection_rejects_what_never_went_out_and_settles_the_rest() {
     let late = events(&mut orders, update(cloid(2), 78, "open", "0.001", "0.001"));
     assert!(matches!(late.as_slice(), [OrderEvent::Accepted { .. }]));
     assert_eq!(orders.position(), 200);
-    assert!(orders.check_settled_fills().is_ok());
+    assert!(orders.check_settled_fills(None).is_ok());
 }
 
 #[test]
@@ -3684,7 +3684,7 @@ fn accounted_partial_gtc_cancel_survives_late_opens_in_either_order() {
             .unwrap();
         assert!(orders.apply_fills(&[trade], NOW).unwrap().is_empty());
         assert_eq!(orders.position(), 100);
-        orders.check_settled_fills().unwrap();
+        orders.check_settled_fills(None).unwrap();
     }
 }
 
@@ -3771,7 +3771,7 @@ fn untracked_partial_cancellation_cannot_settle_from_lagging_fill_history() {
     // A socket cancellation overtook the next REST poll.
     assert_eq!(orders.begin_history_read(), Some(100));
     assert!(!orders.has_open_orders());
-    assert!(orders.check_settled_fills().unwrap_err().to_string().contains("oid 900"));
+    assert!(orders.check_settled_fills(None).unwrap_err().to_string().contains("oid 900"));
 }
 
 #[test]
@@ -6305,18 +6305,16 @@ fn generated_recovery_history() {
             )
         });
         assert_eq!(tracker.position(), 200);
-        tracker.check_settled_fills().unwrap();
+        tracker.check_settled_fills(None).unwrap();
     }
 }
 
 #[test]
-#[ignore = "known Hyperliquid discrepancy before modify group attribution"]
 fn generated_counterexample_partial_before_group_binding() {
     replay_ambiguous_partial(true);
 }
 
 #[test]
-#[ignore = "known Hyperliquid discrepancy after modify group settlement"]
 fn generated_counterexample_partial_after_group_commit() {
     replay_ambiguous_partial(false);
 }
@@ -6344,20 +6342,45 @@ fn replay_ambiguous_partial(before: bool) {
     assert_eq!(plan.projected_position(&orders), Some(100));
     assert!(plan.confirmed_by("BTC", std::slice::from_ref(&trade)));
     assert!(!orders.reconcile_resting(Some(&plan)));
-    if !before {
-        orders.check_settled_fills().unwrap();
-        let _ = orders.commit_groups(plan, NOW);
-        orders.finish_recovery();
-        assert_eq!(orders.position(), 100);
-        orders.lose_connection(NOW + 1_000_000);
-        orders.observe_resting(80, NOW / 1_000_000);
-        assert!(orders.reconcile_resting(None));
-        orders.begin_history_read();
-        orders
-            .settle(&json!({"status":"order","order":row}), NOW)
-            .unwrap();
-        assert!(orders.apply_fills(&[trade], NOW).unwrap().is_empty());
-        orders.finish_history_read();
+    orders.check_settled_fills(Some(&plan)).unwrap();
+    if before {
+        // A discarded projection must leave the original evidence intact.
+        assert!(orders.check_settled_fills(None).is_err());
     }
-    orders.check_settled_fills().unwrap();
+    let _ = orders.commit_groups(plan, NOW);
+    orders.finish_recovery();
+    assert_eq!(orders.position(), 100);
+    orders.lose_connection(NOW + 1_000_000);
+    orders.observe_resting(80, NOW / 1_000_000);
+    assert!(!orders.reconcile_resting(None));
+    assert!(orders.sweep_oids().next().is_none());
+    orders.begin_history_read();
+    orders
+        .settle(&json!({"status":"order","order":row}), NOW)
+        .unwrap();
+    assert!(orders.apply_fills(&[trade], NOW).unwrap().is_empty());
+    orders.finish_history_read();
+    orders.check_settled_fills(None).unwrap();
+    assert_eq!(orders.position(), 100);
+}
+
+#[test]
+fn group_projection_cannot_erase_conflicting_terminal_quantities() {
+    let mut orders = unanswered_requotes();
+    orders.observe_resting(80, NOW / 1_000_000);
+    let mut row = requote_row(80, "canceled");
+    row["order"]["cloid"] = Value::Null;
+    row["order"]["sz"] = json!("0.002");
+    events(&mut orders, json!({"channel":"orderUpdates","data":[row]}));
+    let history = Value::Array((78..=81).map(|oid| requote_row(oid, "canceled")).collect());
+    let plan = orders.stage_history(&history, NOW, &mut vec![]).unwrap();
+    assert!(!orders.reconcile_resting(Some(&plan)));
+    let error = orders.check_settled_fills(Some(&plan)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("conflicting Hyperliquid terminal sizes")
+    );
+    assert_eq!(orders.position(), 0);
+    assert_eq!(orders.open_orders().len(), 4);
 }

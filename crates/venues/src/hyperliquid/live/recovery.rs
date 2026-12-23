@@ -275,7 +275,7 @@ impl Session {
             return Ok(None);
         }
         self.orders
-            .check_settled_fills()
+            .check_settled_fills(staged.map(|s| &s.plan))
             .map_err(Interrupt::Failed)?;
         Ok(position)
     }
