@@ -12,8 +12,8 @@ the same evidence leads to the same order events even when venues use
 different protocols.
 
 Extended, Travix, Lighter and QFEX use the shared ledger for individual
-orders. Hyperliquid uses its native tracker for group accounting and
-reports the projected position to the manager. See the
+orders. Hyperliquid, Binance and Based use native trackers to account for
+modifies and report the projected position or balance to the manager. See the
 [venue policies](#venue-policies) and [six-venue comparison](venue-findings.md)
 for coverage and known limits.
 
@@ -92,11 +92,44 @@ position in each snapshot.
 | Extended | Live | `Keep` with re-arm | Preserve an uncertain placement through empty reads, process other fills and re-arm protection before trading. |
 | Travix | Live | `Keep` | Recover the venue order ID by client order ID and release an unsuccessful cancel when the order is confirmed resting. |
 | Hyperliquid | Live | `SweepMarket` | Cover cancels during recovery, sweep late opens, verify complete fill history and give the final position check a fresh budget. Re-arm when enabled. |
+| Binance | Live | `SweepSymbol` | Cancel orders on the symbol, reconcile cumulative fills and verify an empty book and the account within one settlement deadline. |
+| Based | Live | `SweepSymbol` | Same checks as Binance. Re-arm the dead-man switch for perpetuals before resuming. |
 | Lighter, one key | Live | `SweepSingleKey` | Sweep the market and verify the position within the original settlement budget. |
 | Lighter, split keys | Live | `SweepByKey` | Cancel only pre-disconnect orders eligible to rest, using the originating key. Still settle IOC fills. |
 | QFEX | Live | `Keep` | Restore the configured cancel-on-disconnect setting and resolve pending modifies before resuming. |
 | Aster | Tests only | `Keep` | Attribute trades by exchange order ID and verify the side when a client ID becomes available. |
 | KURU2 Relay | Tests only | `Kuru2` | Compare finalized account slots with the local slot book and require a verified signing-gate sweep on shutdown. |
+
+## Binance and Based
+
+Suppose a buy order for 0.010 BTC is canceled after trading 0.002 BTC.
+The order query can report the cancellation before trade history contains
+the fill. Publishing the cancellation immediately would leave the strategy
+with the wrong inventory.
+
+Both workers use the [same recovery loop](../binance_compat/sweep.rs).
+After reconnecting, the worker cancels all orders on its symbol and queries
+each tracked order by client order ID. A missing row after an ambiguous
+placement remains unresolved. An in-place modify can keep the same exchange
+order ID, so the native tracker resolves ownership before applying trades.
+
+The worker replays trades from the same starting cursor on every attempt
+and deduplicates by trade ID. Before closing an order it checks that the
+fills match the exchange's cumulative quantity and cover any earlier
+terminal stream report. In the example, the worker publishes the 0.002 BTC
+fill before expiring the remainder.
+
+The manager requires a fresh empty open-orders list for the symbol and an
+independent account read. For perpetuals, the signed position must match in
+whole quantity steps. For spot, the worker accounts for fees charged in the
+base asset and allows a quarter of a quantity step in the balance comparison.
+Based also refreshes its automatic cancellation timer for perpetuals.
+
+A failed read, late open order, mismatch or failed final refresh starts
+another sweep within the same deadline. The worker rejects commands queued
+during recovery before resuming. If evidence stays incomplete through the
+deadline, the worker stops and attempts a final cancel. Shutdown and socket
+management remain in each worker.
 
 ## Generated histories
 
@@ -115,7 +148,9 @@ schedule must preserve the outcome even if intermediate events differ.
   socket timing and shutdown during network requests.
 - Extended, Travix, Lighter and QFEX exercise their recovery adapters,
   including a failed read after reconnect. Hyperliquid exercises native
-  order settlement. Aster exercises its offline V3 translation and checks
+  order settlement. Binance and Based exercise their native perpetual order
+  trackers and the shared manager, including delayed trade history.
+  Aster exercises its offline V3 translation and checks
   ledger actions. No authenticated sessions or wall-clock sleeps are needed.
 - The model independently injects loss, shutdown, timeout and protection
   loss at each request, plus new account evidence after connection.
