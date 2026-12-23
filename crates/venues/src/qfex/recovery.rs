@@ -2,8 +2,8 @@
 //! reuses a client ID, so the old and new exchange IDs name distinct orders.
 use super::orders::{PendingModify, QfexOrderTracker};
 use super::wire::{
-    QfexFillResponse, QfexOrderResponse, QfexUserTrade, is_modify_reject_status, parse_wire_side,
-    stamped_event, unix_secs_to_ns,
+    QfexFillResponse, QfexOrderResponse, QfexUserTrade, classify_order_status_reject,
+    is_modify_reject_status, parse_wire_side, stamped_event, unix_secs_to_ns,
 };
 use crate::live_session::RecoveryLimits;
 use crate::recovery::{
@@ -145,38 +145,37 @@ impl Recovery {
             self.terminal.insert(p.child_internal_id.clone(), row);
             return Ok(());
         }
-        let vid = vid.ok_or_else(|| ExecutionError::new("missing QFEX order ID"))?;
-        let (id, side, quantity) = if let Some(p) = pending.filter(|p| vid != p.old_venue_order_id)
-        {
-            // QFEX rejects modifies of partially executed orders. A proven
-            // replacement therefore establishes zero executions on its parent.
-            if !current
-                && status != "MODIFIED"
-                && !self.replacements.contains_key(&p.child_internal_id)
-            {
-                return Err(ExecutionError::new("unconfirmed QFEX replacement identity"));
-            }
-            self.replaced.insert(p.parent_internal_id.clone());
-            batch.orders.push((
-                p.parent_internal_id.clone(),
-                Status::Closed(p.old_venue_order_id.clone().into(), Some(0)),
-            ));
-            self.replacements
-                .entry(p.child_internal_id.clone())
-                .or_insert_with(|| row.clone());
-            (p.child_internal_id.clone(), p.side, p.new_qty_lots)
-        } else {
-            let id = tracker
-                .resolve_order_id(Some(vid), cid)
-                .ok_or_else(|| ExecutionError::new("unmanaged QFEX order"))?;
-            let o = &tracker.orders[&id];
-            if cid.is_some_and(|c| c != o.client_order_id)
-                || !self.episode.manager.tracks_order(&id)
-            {
-                return Err(ExecutionError::new("unexpected QFEX order identity"));
-            }
-            (id, o.side, o.qty_lots)
-        };
+        let (id, side, quantity) =
+            if let Some(p) = pending.filter(|p| vid.is_some_and(|v| v != p.old_venue_order_id)) {
+                // QFEX rejects modifies of partially executed orders. A proven
+                // replacement therefore establishes zero executions on its parent.
+                if !current
+                    && status != "MODIFIED"
+                    && !self.replacements.contains_key(&p.child_internal_id)
+                {
+                    return Err(ExecutionError::new("unconfirmed QFEX replacement identity"));
+                }
+                self.replaced.insert(p.parent_internal_id.clone());
+                batch.orders.push((
+                    p.parent_internal_id.clone(),
+                    Status::Closed(p.old_venue_order_id.clone().into(), Some(0)),
+                ));
+                self.replacements
+                    .entry(p.child_internal_id.clone())
+                    .or_insert_with(|| row.clone());
+                (p.child_internal_id.clone(), p.side, p.new_qty_lots)
+            } else {
+                let id = tracker
+                    .resolve_order_id(vid, cid)
+                    .ok_or_else(|| ExecutionError::new("unmanaged QFEX order"))?;
+                let o = &tracker.orders[&id];
+                if cid.is_some_and(|c| c != o.client_order_id)
+                    || !self.episode.manager.tracks_order(&id)
+                {
+                    return Err(ExecutionError::new("unexpected QFEX order identity"));
+                }
+                (id, o.side, o.qty_lots)
+            };
         if row
             .side
             .as_deref()
@@ -193,7 +192,7 @@ impl Recovery {
         if let Some(ts) = unix_secs_to_ns(row.update_time) {
             self.times.entry(id.clone()).or_insert(ts);
         }
-        if let Some(ro) = row.reduce_only {
+        if let Some(ro) = row.reduce_only_conversion().or(row.reduce_only) {
             self.reduce_only.insert(id.clone(), ro);
         }
         let executed = row
@@ -211,6 +210,39 @@ impl Recovery {
                 "inconsistent QFEX partial fill quantity",
             ));
         }
+        // A zero-fill ALO cancellation on entry means the order crossed.
+        // A prior acknowledgment or a requested cancel rules that out.
+        let crossed = status == "CANCELLED"
+            && executed == Some(0)
+            && tracker
+                .orders
+                .get(&id)
+                .is_some_and(|o| o.awaiting_alo_entry())
+            && !batch.orders.iter().any(|(other, state)| {
+                *other == id && matches!(state, Status::Open(_) | Status::Accepted(_))
+            });
+        // A rejected submission may never have received an exchange ID.
+        // Keep any supplied ID so a conflicting trade invalidates the batch.
+        if !current
+            && pending.is_none()
+            && (crossed
+                || matches!(
+                    classify_order_status_reject(status),
+                    RejectReason::InvalidPrice(_)
+                        | RejectReason::InvalidOrder(_)
+                        | RejectReason::InvalidSize(_)
+                        | RejectReason::BelowMinimumValue(_)
+                        | RejectReason::RateLimited(_)
+                ))
+        {
+            if let Some(vid) = vid {
+                batch.bindings.push((id.clone(), vid.to_owned().into()));
+            }
+            batch.orders.push((id.clone(), Status::Rejected));
+            self.terminal.insert(id, row);
+            return Ok(());
+        }
+        let vid = vid.ok_or_else(|| ExecutionError::new("missing QFEX order ID"))?;
         let venue = vid.to_owned().into();
         let observation = match status {
             "FILLED" => Status::Closed(venue, Some(quantity)),
@@ -357,6 +389,15 @@ impl Recovery {
             }
         }
         let actions = self.episode.reply(Reply::Orders(batch))?;
+        // A reduce-only conversion can explain a rejected modify even
+        // though its parent is still resting. Translate against that state.
+        for (id, ro) in self.reduce_only.drain() {
+            if let Some(order) = tracker.orders.get_mut(&id) {
+                order.reduce_only = ro;
+            } else if let Some(row) = self.replacements.get_mut(&id) {
+                row.reduce_only = Some(ro);
+            }
+        }
         let mut events = Vec::new();
         for action in actions {
             match action {
@@ -424,11 +465,6 @@ impl Recovery {
             {
                 order.reported_lots = total;
                 order.missing_final_size = false;
-            }
-        }
-        for (id, ro) in self.reduce_only.drain() {
-            if let Some(order) = tracker.orders.get_mut(&id) {
-                order.reduce_only = ro;
             }
         }
         Ok(events)

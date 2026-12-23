@@ -46,7 +46,18 @@ pub(super) struct PendingModify {
     pub(super) reduce_only: bool,
 }
 
+impl TrackedOrder {
+    pub(super) fn awaiting_alo_entry(&self) -> bool {
+        !self.acked && !self.terminal && !self.cancel_requested && self.order_type == "ALO"
+    }
+}
+
 impl QfexOrderResponse {
+    pub(super) fn reduce_only_conversion(&self) -> Option<bool> {
+        (self.status == "MODIFIED" && self.order_origin.as_deref() == Some("SET_REDUCE_ONLY_ALL"))
+            .then_some(self.reduce_only.unwrap_or(true))
+    }
+
     pub(super) fn executed_lots(
         &self,
         rules: &QfexMarketRules,
@@ -434,13 +445,13 @@ impl QfexOrderTracker {
 
         // 1. Exchange-initiated soft-liquidation reduce-only conversion:
         //    preserves order_id and price/time priority; update local reduce_only.
-        if status == "MODIFIED" && resp.order_origin.as_deref() == Some("SET_REDUCE_ONLY_ALL") {
+        if let Some(reduce_only) = resp.reduce_only_conversion() {
             if let Some(internal_id) = self.resolve_order_id(
                 resp.order_id.as_deref(),
                 resp.client_order_id.as_deref(),
             ) && let Some(order) = self.orders.get_mut(&internal_id)
             {
-                order.reduce_only = resp.reduce_only.unwrap_or(true);
+                order.reduce_only = reduce_only;
             }
             return Vec::new();
         }
@@ -603,6 +614,7 @@ impl QfexOrderTracker {
                 if order.terminal {
                     return Vec::new();
                 }
+                let awaiting_entry = order.awaiting_alo_entry();
                 order.terminal = true;
                 let event = if order.cancel_requested && status == "CANCELLED" {
                     OrderEvent::CancelAccepted {
@@ -610,7 +622,7 @@ impl QfexOrderTracker {
                         internal_order_id: internal_id,
                         transaction_hash: None,
                     }
-                } else if !order.acked && order.order_type == "ALO" && status == "CANCELLED" {
+                } else if awaiting_entry && status == "CANCELLED" {
                     // QFEX cancels an incoming ALO that would cross without resting.
                     OrderEvent::Rejected {
                         timestamp: local_ts,

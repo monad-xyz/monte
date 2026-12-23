@@ -1824,3 +1824,101 @@ fn generated_recovery_history() {
         assert!(recovery.drain(&mut tracker, 3).unwrap().is_empty());
     }
 }
+
+#[test]
+fn recovery_applies_reduce_only_before_translating_modify_rejection() {
+    for implicit in [false, true] {
+        let (mut tracker, cid) = recovery_order();
+        let parent = order_resp(
+            "V",
+            &cid,
+            "ACK",
+            "BUY",
+            200.,
+            2.,
+            false,
+            None,
+            1_797_057_500.,
+        );
+        tracker.on_order_response(&parent, 2);
+        tracker
+            .prepare_replace(
+                &ReplaceOrderRequest {
+                    cancel: CancelOrderRequest {
+                        timestamp: 3,
+                        internal_order_id: "pending".into(),
+                        venue_order_id: Some("V".into()),
+                        actor_id: "quoter".into(),
+                        instrument: "QFEX.AAPLUSDP".into(),
+                        side: Side::Buy,
+                    },
+                    submit: submit_req("child", Side::Buy, 200.1, 2., true),
+                },
+                3,
+            )
+            .unwrap();
+        let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+        recovery.episode.reply(Reply::Connected).unwrap();
+        let mut conversion = json!({"order_response":{"order_id":"V","client_order_id":cid,
+            "status":"MODIFIED","order_origin":"SET_REDUCE_ONLY_ALL"}});
+        if !implicit {
+            conversion["order_response"]["reduce_only"] = json!(true);
+        }
+        let rejection = json!({"order_response":{"order_id":"V","client_order_id":cid,
+            "status":"CANNOT_MODIFY_NO_SUCH_ORDER"}});
+        let events = recovery
+            .reconcile(
+                &mut tracker,
+                Some(vec![parent]),
+                Some(vec![]),
+                vec![conversion.to_string(), rejection.to_string()],
+                4,
+            )
+            .unwrap();
+        assert!(events.iter().any(|e| matches!(&e.event,
+            OrderEvent::CancelRejected { internal_order_id, .. } if internal_order_id.as_str() == "pending")));
+        assert!(events.iter().any(|e| matches!(&e.event,
+            OrderEvent::Rejected { internal_order_id, .. } if internal_order_id.as_str() == "child")));
+        assert_eq!(recovery.episode.step, Some(Step::Position));
+        assert_eq!(tracker.open_orders().len(), 1);
+    }
+}
+
+#[test]
+fn recovery_preserves_definitive_placement_rejections() {
+    for status in ["REJECTED_LESS_THAN_MIN_NOTIONAL", "CANCELLED"] {
+        for with_id in [true, false] {
+            let (mut tracker, cid) = recovery_order();
+            let mut row = json!({"order_response":{"client_order_id":cid,
+                "status":status,"quantity_remaining":2.0}});
+            if with_id {
+                row["order_response"]["order_id"] = json!("V");
+            }
+            let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+            recovery.episode.reply(Reply::Connected).unwrap();
+            let events = recovery
+                .reconcile(
+                    &mut tracker,
+                    Some(vec![]),
+                    Some(vec![]),
+                    vec![row.to_string()],
+                    2,
+                )
+                .unwrap();
+            assert_eq!(events.len(), 1);
+            let OrderEvent::Rejected { reason, .. } = &events[0].event else {
+                panic!("{events:?}")
+            };
+            assert!(matches!(
+                (status, reason),
+                ("CANCELLED", RejectReason::PostOnlyWouldCross(_))
+                    | (
+                        "REJECTED_LESS_THAN_MIN_NOTIONAL",
+                        RejectReason::BelowMinimumValue(_)
+                    )
+            ));
+            assert_eq!(recovery.episode.step, Some(Step::Position));
+            assert!(tracker.open_orders().is_empty());
+        }
+    }
+}
