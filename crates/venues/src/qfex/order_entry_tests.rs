@@ -1200,6 +1200,115 @@ fn err_response_handles_string_incoming_message_and_soft_liq_modify_race() {
     )));
 }
 
+fn cancel_req(id: &str) -> CancelOrderRequest {
+    CancelOrderRequest {
+        timestamp: 1_000,
+        internal_order_id: InternalOrderId::from(id),
+        venue_order_id: None,
+        actor_id: ActorId::from("quoter"),
+        instrument: InstrumentId::from("QFEX.AAPLUSDP"),
+        side: Side::Buy,
+    }
+}
+
+/// A tracker with `o1` resting as `vid-1` and its modify into `o2` unanswered,
+/// and the client order ID the two share.
+fn tracker_with_unanswered_modify() -> (QfexOrderTracker, String) {
+    let rules = QfexMarketRules::from_definition(&aapl_def()).unwrap();
+    let mut tracker = QfexOrderTracker::new(rules, false, "sess".to_string(), 0);
+    let submit = tracker
+        .prepare_submit(&submit_req("o1", Side::Buy, 200.0, 1.0, true), 100)
+        .unwrap();
+    let cloid = submit["params"]["client_order_id"].as_str().unwrap().to_string();
+    tracker.on_order_response(&buy_resp("vid-1", &cloid, "ACK"), 110);
+    tracker
+        .prepare_replace(
+            &ReplaceOrderRequest {
+                cancel: cancel_req("o1"),
+                submit: submit_req("o2", Side::Buy, 200.1, 1.0, true),
+            },
+            120,
+        )
+        .unwrap();
+    (tracker, cloid)
+}
+
+fn buy_resp(oid: &str, cloid: &str, status: &str) -> QfexOrderResponse {
+    order_resp(oid, cloid, status, "BUY", 200.0, 1.0, false, None, 1_797_057_500.0)
+}
+
+fn only_event(events: Vec<crate::worker::VenueEvent>) -> OrderEvent {
+    assert_eq!(events.len(), 1, "{events:?}");
+    events.into_iter().next().unwrap().event
+}
+
+#[test]
+fn the_new_order_of_an_unanswered_modify_can_be_cancelled() {
+    let (mut tracker, cloid) = tracker_with_unanswered_modify();
+    let wire = tracker.prepare_cancel(&cancel_req("o2"), 130).unwrap();
+    assert_eq!(wire["params"]["cancel_order_id_type"], "client_order_id");
+    assert_eq!(wire["params"]["order_id"], cloid);
+
+    // The modify lands first, so the cancel ends the new order.
+    tracker.on_order_response(&buy_resp("vid-2", &cloid, "MODIFIED"), 140);
+    let event = only_event(tracker.on_order_response(&buy_resp("vid-2", &cloid, "CANCELLED"), 150));
+    assert!(
+        matches!(&event, OrderEvent::CancelAccepted { internal_order_id, .. } if internal_order_id.as_str() == "o2"),
+        "{event:?}"
+    );
+    assert!(!tracker.has_open_orders());
+}
+
+/// QFEX holds a LIMIT modify for 500 ms and a cancel not at all.
+#[test]
+fn a_cancel_that_overtakes_its_modify_ends_both_orders() {
+    let (mut tracker, cloid) = tracker_with_unanswered_modify();
+    tracker.prepare_cancel(&cancel_req("o2"), 130).unwrap();
+
+    let event = only_event(tracker.on_order_response(&buy_resp("vid-1", &cloid, "CANCELLED"), 140));
+    assert!(
+        matches!(&event, OrderEvent::CancelAccepted { internal_order_id, .. } if internal_order_id.as_str() == "o1"),
+        "{event:?}"
+    );
+    let event = only_event(tracker.on_order_response(
+        &buy_resp("vid-1", &cloid, "CANNOT_MODIFY_NO_SUCH_ORDER"),
+        640,
+    ));
+    assert!(
+        matches!(&event, OrderEvent::Rejected { internal_order_id, reason: RejectReason::ReplacedOrderGone, .. } if internal_order_id.as_str() == "o2"),
+        "{event:?}"
+    );
+    assert!(!tracker.has_open_orders());
+}
+
+/// The old order's own cancel was not refused: it is still being replaced.
+#[test]
+fn a_refused_cancel_of_a_pending_new_order_names_that_order() {
+    let refused = |event: OrderEvent| match event {
+        OrderEvent::CancelRejected { internal_order_id, .. } => internal_order_id.to_string(),
+        other => panic!("expected CancelRejected, got {other:?}"),
+    };
+
+    let (mut tracker, cloid) = tracker_with_unanswered_modify();
+    let wire = tracker.prepare_cancel(&cancel_req("o2"), 130).unwrap();
+    let err = QfexErrResponse {
+        error_code: "RateLimited".to_string(),
+        message: None,
+        incoming_message: Some(wire),
+    };
+    assert_eq!(refused(only_event(tracker.on_err_response(&err, 140))), "o2");
+
+    tracker.prepare_cancel(&cancel_req("o2"), 150).unwrap();
+    let events = tracker.on_order_response(&buy_resp("", &cloid, "NO_SUCH_ORDER"), 160);
+    assert_eq!(refused(only_event(events)), "o2");
+
+    // Neither refusal decided the modify, and the cancel is no longer waiting.
+    let events = tracker.on_order_response(&buy_resp("vid-2", &cloid, "MODIFIED"), 170);
+    assert_eq!(events.len(), 2, "{events:?}");
+    let event = only_event(tracker.on_order_response(&buy_resp("vid-2", &cloid, "CANCELLED"), 180));
+    assert!(matches!(event, OrderEvent::Expired { .. }), "{event:?}");
+}
+
 #[test]
 fn partial_fill_blocks_modify_and_fill_dedup_unknown_wrong_symbol() {
     let rules = QfexMarketRules::from_definition(&aapl_def()).unwrap();
