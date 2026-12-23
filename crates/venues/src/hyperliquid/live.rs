@@ -37,8 +37,8 @@ use super::wire::Wire;
 use super::{MarketKind, fetch_metas, outcome_asset_id, resolve};
 pub(crate) use crate::live_session::RecoveryLimits;
 use crate::live_session::{
-    SessionEnd, Socket, connect, disconnected, next_json, post_json, read_frame, send_text,
-    spawn_session_with, within,
+    RecoveryShutdown, SessionEnd, Socket, connect, disconnected, next_json, post_json, read_frame,
+    recovery_channel, send_text, spawn_session_with, within,
 };
 use crate::resting_at_startup::{RestingAtStartup, RestingOrders, cancel_resting_at_startup};
 use crate::worker::{
@@ -177,7 +177,7 @@ fn spawn_live_venue_with_sz_decimals(
     limits: RecoveryLimits,
     heartbeat_interval: Duration,
 ) -> Result<(WorkerVenue, u32), ExecutionError> {
-    let (commands, command_rx) = mpsc::channel(COMMAND_CAPACITY);
+    let (commands, command_rx, shutdown) = recovery_channel(COMMAND_CAPACITY);
     spawn_session_with(
         VENUE,
         "hyperliquid-oe",
@@ -195,7 +195,7 @@ fn spawn_live_venue_with_sz_decimals(
             )
             .map(|session| {
                 let sz_decimals = session.orders.units().sz_decimals();
-                (sz_decimals, session.run())
+                (sz_decimals, session.run(shutdown))
             })
         },
     )
@@ -329,11 +329,16 @@ struct Session {
 }
 
 impl Session {
-    async fn run(mut self) {
+    async fn run(mut self, mut shutdown: RecoveryShutdown) {
+        let mut interrupted = false;
         let mut end = self.trade().await;
         while let SessionEnd::Disconnected(reason) = end {
-            end = match self.recover(reason).await {
+            end = match shutdown.during(self.recover(reason)).await {
                 Ok(()) => self.trade().await,
+                Err(SessionEnd::Shutdown) => {
+                    interrupted = true;
+                    SessionEnd::Shutdown
+                }
                 Err(end) => end,
             };
         }
@@ -360,17 +365,26 @@ impl Session {
             SessionEnd::Disconnected(_) => unreachable!("recovered above"),
             SessionEnd::Shutdown => {
                 // Graceful shutdown cancels each order; this catches any left.
-                let clean = self.cancel_everything(true).await;
-                if clean && !unresolved {
+                // An interrupted handshake or re-arm has an unknown
+                // outcome. Keep protection armed and bound the stale socket.
+                let limit = if interrupted {
+                    self.limits.poll
+                } else {
+                    HANDSHAKE_TIMEOUT
+                };
+                let clean = self.cancel_everything(true, limit).await;
+                if clean && !interrupted && !unresolved {
                     self.disarm_dead_man_switch().await;
                 }
-                let _ = self.socket.close(None).await;
+                if !interrupted {
+                    let _ = self.socket.close(None).await;
+                }
             }
             SessionEnd::Fatal { error, connected } => {
                 eprintln!("Hyperliquid venue stopping: {error}");
                 self.output.stop(error);
                 self.untimed.drain(&self.output);
-                let clean = self.cancel_everything(connected).await;
+                let clean = self.cancel_everything(connected, HANDSHAKE_TIMEOUT).await;
                 if clean && !unresolved {
                     self.disarm_dead_man_switch().await;
                 }
@@ -616,15 +630,19 @@ impl Session {
     /// which, unlike the strategy's own cancels, cannot wait for it.
     ///
     /// Returns `true` when the REST sweep confirmed no orders remain resting.
-    async fn cancel_everything(&mut self, connected: bool) -> bool {
+    async fn cancel_everything(&mut self, connected: bool, limit: Duration) -> bool {
         let on_socket = if connected {
-            self.cancel_all_on_socket().await
+            within(limit, "closing cancels", self.cancel_all_on_socket()).await
         } else {
             Err("connection lost".to_owned())
         };
         let sweep = async {
-            let visible = self.rest.cancel_resting(&mut self.orders).await?;
-            if visible != 0 && !self.rest.open_orders().await?.is_empty() {
+            let visible = self.rest.cancel_resting(&mut self.orders, limit).await?;
+            if visible != 0
+                && !within(limit, "shutdown confirmation", self.rest.open_orders())
+                    .await?
+                    .is_empty()
+            {
                 return Err("openOrders still contains orders after shutdown cancels".to_owned());
             }
             Ok::<(), String>(())
@@ -1110,17 +1128,13 @@ impl Rest {
 
     /// Cancel orders observed on the coin through either stream. Count all
     /// visible rows so only a fresh, empty account snapshot can disarm.
-    async fn cancel_resting(&self, orders: &mut HyperliquidOrders) -> Result<usize, String> {
-        self.cancel_snapshot(orders, self.open_orders().await, HANDSHAKE_TIMEOUT)
-            .await
-    }
-
-    async fn cancel_snapshot(
+    async fn cancel_resting(
         &self,
         orders: &mut HyperliquidOrders,
-        snapshot: Result<Vec<Value>, String>,
-        per_chunk: Duration,
+        limit: Duration,
     ) -> Result<usize, String> {
+        // Even if discovery times out, cancel IDs from earlier observations.
+        let snapshot = within(limit, "Hyperliquid openOrders", self.open_orders()).await;
         let coin = orders.units().coin.clone();
         let mut oids = Vec::new();
         let mut malformed = false;
@@ -1144,7 +1158,7 @@ impl Rest {
         oids.extend(orders.sweep_oids());
         oids.sort_unstable();
         oids.dedup();
-        self.cancel_oids(orders, &oids, per_chunk).await?;
+        self.cancel_oids(orders, &oids, limit).await?;
         let visible = snapshot?.len();
         if malformed {
             return Err("Hyperliquid openOrders missing coin or venue order ID".to_owned());

@@ -3684,3 +3684,79 @@ fn check_split_sweep(route: &str) {
     wait_for_events(&mut venue, |events| events.len() == 2);
     venue.check_health().unwrap();
 }
+
+#[test]
+fn shutdown_interrupts_recovery_io_and_sweeps_with_a_fresh_nonce() {
+    for route in ["accountInactiveOrders", "sendTx"] {
+        let socket = MockSocket::start();
+        let api = MockApi::start();
+        let (venue, _) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(10));
+        api.replies("nextNonce", vec![json!({"nonce":41}), json!({"nonce":48})]);
+        let hold = api.hold_next(route);
+        socket.close();
+        assert_eq!(api.expect_send().txs()[0].1["Nonce"], 41);
+        if route == "accountInactiveOrders" {
+            api.expect(route);
+        }
+        crate::live_session::drop_during_recovery(venue);
+        let sweep = api.expect_send().txs();
+        assert_eq!(sweep[0].0, super::tx::TX_TYPE_CANCEL_ALL_ORDERS);
+        assert_eq!(sweep[0].1["Nonce"], 48);
+        drop(hold);
+    }
+}
+
+#[test]
+fn shutdown_sweeps_both_keys_while_one_nonce_read_is_stalled() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn(split_live_config(&socket, &api), Duration::from_secs(10)).unwrap();
+    socket.expect_subscription("account_tx");
+    let mut gtc = submit("take", Side::Buy, 0.0098, 2500.);
+    gtc.post_only = false;
+    venue.submit(gtc).unwrap();
+    let index = socket.expect_send().txs()[0].1["ClientOrderIndex"]
+        .as_i64()
+        .unwrap();
+    socket.connections.lock().unwrap()[0]
+        .send(MockAction::Text(ws_order(index, 700, "open", "0.0")))
+        .unwrap();
+    wait_for_events(&mut venue, |events| !events.is_empty());
+    let held = api.hold_next("nextNonce");
+    let dropper = thread::spawn(move || drop(venue));
+    let first = api
+        .try_expect("sendTx", Duration::from_secs(1))
+        .expect("both keys stalled");
+    drop(held);
+    let second = api.expect_send();
+    dropper.join().unwrap();
+    let mut keys = [first, second].map(|request| {
+        let (kind, tx) = &request.txs()[0];
+        assert_eq!(*kind, super::tx::TX_TYPE_CANCEL_ALL_ORDERS);
+        tx["ApiKeyIndex"].as_u64().unwrap()
+    });
+    keys.sort();
+    assert_eq!(keys, [5, 6]);
+}
+
+#[test]
+fn stalled_retry_read_preserves_the_position_mismatch() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, index) = trading_with_a_partial_fill(&socket, &api, Duration::from_millis(500));
+    api.reply(
+        "accountInactiveOrders",
+        json!({"code": 200, "orders": [
+            order_json(index, 700, "canceled", "2500.0", "1000.0"),
+        ]}),
+    );
+    api.reply("account", account_reply("2000.0"));
+    socket.close();
+    api.expect_send();
+    api.expect("account");
+    let hold = api.hold_next("accountInactiveOrders");
+    api.expect("accountInactiveOrders");
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("but the fills add up to 1000.0"), "{error}");
+    drop(hold);
+}

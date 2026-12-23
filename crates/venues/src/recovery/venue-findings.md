@@ -96,9 +96,12 @@ local HTTP and WebSocket servers.
 - Extended tests disconnect during re-arm and a stalled switch refresh.
   Uncertain exposure keeps protection armed on shutdown.
 
-The sweep clock does not service socket frames or command queues during
-the protected read. Shutdown latency during network I/O remains a separate
-worker concern. Keep testing protection and progress together.
+Hyperliquid and Lighter use the [queue shutdown signal](../live_session.rs)
+during recovery. Tests hold network replies through worker exit, including
+a Hyperliquid subscription, status lookup and re-arm, and a Lighter history
+lookup and cancellation send. The shared test fills the queue and closes it
+while a recovery result is ready. Other commands and socket frames still
+wait for the worker to service them during recovery.
 
 For every prefix, require no duplicate fills or closures, no publication from
 a contradictory batch, no resume with unresolved session exposure, and no

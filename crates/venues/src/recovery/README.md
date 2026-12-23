@@ -112,6 +112,30 @@ episode deadline. Success still requires the usual account checks. The
 interval controls when to attempt another sweep. Network latency and signing
 time still determine when the exchange receives a cancel.
 
+## Shutdown during recovery
+
+Hyperliquid and Lighter pair the strategy command queue with a
+[shutdown signal](../live_session.rs). Dropping the queue wakes the worker
+even during reconnect, a stalled REST request or a retry wait. Shutdown
+takes priority if the recovery result is ready at the same time. The worker
+drops the recovery future before starting cleanup. There is no background
+task that can resume trading. During ordinary trading the worker still
+drains queued shutdown cancels through the command channel.
+
+Canceling a future cannot recall a request that reached the venue. Each
+worker therefore performs its own final cleanup and waits for those network
+operations. The shutdown signal interrupts recovery only. It does not
+guarantee that the exchange received or honored the closing cancels.
+
+- Hyperliquid keeps the dead-man switch armed on interruption, including
+  when a re-arm reply is outstanding. The closing socket attempt, REST
+  discovery, each REST cancel batch and the empty-book confirmation each
+  get one poll interval. The REST sweep still runs if the socket fails.
+- Lighter reads a fresh nonce before sweeping outstanding orders. When a
+  taker order can rest, the maker and taker keys sweep independently.
+  After interrupted recovery each key has the shutdown send grace period
+  for its nonce read and send together.
+
 ## Hyperliquid
 
 Hyperliquid can have several unresolved modify attempts with the same

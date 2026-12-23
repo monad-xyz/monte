@@ -41,7 +41,7 @@ use monte_execution::{ExecutionError, OrderEvent, RejectReason};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::{
-    Instant, Interval, MissedTickBehavior, interval_at, sleep, sleep_until, timeout, timeout_at,
+    Instant, Interval, MissedTickBehavior, interval_at, sleep, sleep_until, timeout_at,
 };
 /// Fills read back before the oldest open order's submission, for clock skew
 /// between this host and the venue.
@@ -204,14 +204,9 @@ impl Session {
         result.map_err(Interrupt::Failed)
     }
 
-    // Bound discovery independently so even a stalled openOrders cannot
-    // suppress cancellation of IDs retained from earlier observations.
     async fn recovery_sweep(&mut self) -> Result<usize, String> {
-        let snapshot = timeout(self.limits.poll, self.rest.open_orders())
-            .await
-            .unwrap_or_else(|_| Err("Hyperliquid openOrders timed out".to_owned()));
         self.rest
-            .cancel_snapshot(&mut self.orders, snapshot, self.limits.poll)
+            .cancel_resting(&mut self.orders, self.limits.poll)
             .await
     }
 

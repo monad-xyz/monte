@@ -104,7 +104,7 @@ impl Session {
                         }),
                     )
                     .await
-                    .map_err(|_| expired())??;
+                    .map_err(|_| mismatch.take().map(fatal).unwrap_or_else(expired))??;
                     let read = |result: Result<Vec<serde_json::Value>, String>| {
                         result
                             .inspect_err(|e| eprintln!("Lighter recovery read failed: {e}"))
@@ -118,7 +118,16 @@ impl Session {
                             read(trades),
                             now_timestamp_ns(),
                         )
-                        .map_err(fatal)?;
+                        .map_err(|error| {
+                            // The deadline can also expire inside the manager
+                            // after the retry read has already returned.
+                            match &mismatch {
+                                Some(previous) => fatal(ExecutionError::new(format!(
+                                    "{error} (last position check was unsuccessful. {previous})"
+                                ))),
+                                None => fatal(error),
+                            }
+                        })?;
                     self.output.emit_all(events);
                     actions
                 }
@@ -205,7 +214,11 @@ impl Session {
         timeout_at(deadline, async {
             match action {
                 Action::CancelMarket if self.taker.is_none() => {
-                    retry_until(deadline, "Lighter sweep", async || self.sweep_key(0).await).await
+                    let orders = tokio::sync::Mutex::new(&mut self.orders);
+                    retry_until(deadline, "Lighter sweep", async || {
+                        super::sweep_key(&orders, 0, &self.rest).await
+                    })
+                    .await
                 }
                 Action::CancelByKey(targets) => {
                     // Serialize access to signing state only. Each key can send

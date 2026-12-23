@@ -3720,8 +3720,11 @@ fn pending_rest_cancel_retries_even_when_local_placement_never_resolves() {
     // First sighting, a protective retry and the fatal sweep.
     let sweeps = api.route_count("openOrders") - before;
     assert!(sweeps >= 3);
-    assert_eq!(api.route_count("exchange:cancel"), sweeps);
-    for _ in 0..sweeps {
+    // A timed-out discovery request might never reach the server.
+    // The worker still has to cancel the retained ID on that pass.
+    let cancels = api.route_count("exchange:cancel");
+    assert!(cancels >= sweeps);
+    for _ in 0..cancels {
         let cancel = api.expect_action("cancel");
         assert_eq!(cancel["action"]["cancels"], json!([{"a":1, "o":900}]));
     }
@@ -6454,4 +6457,70 @@ fn sweep_widening_in_flight_history_requires_another_read() {
     assert_eq!(orders.begin_history_read(), Some(100));
     orders.finish_history_read();
     assert!(!orders.history_required());
+}
+
+#[test]
+fn shutdown_interrupts_recovery_reads_and_sweeps_before_the_reply() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, _) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(10));
+    api.expect_action("scheduleCancel");
+    let hold = api.hold_route("orderStatus");
+    socket.close();
+    socket.expect("cancelByCloid");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while api.route_count("orderStatus") == 0 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
+    venue
+        .submit(submit("stale", Side::Buy, 60_000., 0.001))
+        .unwrap();
+    let reads = api.route_count("openOrders");
+    crate::live_session::drop_during_recovery(venue);
+    assert!(api.route_count("openOrders") > reads);
+    assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
+    assert!(
+        socket
+            .try_expect("order", Duration::from_millis(20))
+            .is_none()
+    );
+    drop(hold);
+}
+
+#[test]
+fn shutdown_during_rearm_does_not_race_a_disarm() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let venue = spawn(live_config(&socket, &api), Duration::from_secs(10)).unwrap();
+    api.expect_action("scheduleCancel");
+    let hold = api.hold_route("exchange:scheduleCancel");
+    socket.close();
+    api.expect_action("scheduleCancel");
+    let reads = api.route_count("openOrders");
+    crate::live_session::drop_during_recovery(venue);
+    assert!(api.route_count("openOrders") > reads);
+    assert_eq!(api.route_count("exchange:scheduleCancel"), 2);
+    drop(hold);
+}
+
+#[test]
+fn shutdown_interrupts_reconnect_before_subscription_completes() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (venue, _) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(10));
+    api.expect_action("scheduleCancel");
+    socket.hold_replies();
+    socket.close();
+    socket.expect("orderUpdates");
+    let reads = api.route_count("openOrders");
+    api.replies(
+        "openOrders",
+        vec![json!([{"coin":"BTC","oid":77}]), json!([])],
+    );
+    crate::live_session::drop_during_recovery(venue);
+    socket.release_replies();
+    assert_eq!(api.expect_action("cancel")["action"]["cancels"][0]["o"], 77);
+    assert_eq!(api.route_count("openOrders"), reads + 2);
+    assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
 }

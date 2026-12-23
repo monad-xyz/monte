@@ -28,6 +28,56 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const FIRST_RETRY: Duration = Duration::from_millis(250);
 const LAST_RETRY: Duration = Duration::from_secs(5);
 
+/// Dropping the strategy's queue wakes recovery even if the queue is full
+/// or the worker is blocked on I/O. Normal trading still drains the queue
+/// through recv(), including any graceful shutdown cancels.
+pub(crate) struct RecoveryShutdown(tokio::sync::oneshot::Receiver<()>);
+
+pub(crate) fn recovery_channel(
+    capacity: usize,
+) -> (
+    impl CommandQueue,
+    mpsc::Receiver<WorkerCommand>,
+    RecoveryShutdown,
+) {
+    struct Queue {
+        _shutdown: tokio::sync::oneshot::Sender<()>,
+        commands: mpsc::Sender<WorkerCommand>,
+    }
+
+    impl CommandQueue for Queue {
+        fn try_push(&self, command: WorkerCommand) -> Result<(), crate::worker::QueueError> {
+            self.commands.try_push(command)
+        }
+    }
+
+    let (commands, rx) = mpsc::channel(capacity);
+    let (tx, shutdown) = tokio::sync::oneshot::channel();
+    (
+        Queue {
+            _shutdown: tx,
+            commands,
+        },
+        rx,
+        RecoveryShutdown(shutdown),
+    )
+}
+
+impl RecoveryShutdown {
+    /// Only race recovery. Cleanup owns its own network requests and must
+    /// still run when a recovery write has an unknown outcome.
+    pub(crate) async fn during(
+        &mut self,
+        recovery: impl Future<Output = Result<(), SessionEnd>>,
+    ) -> Result<(), SessionEnd> {
+        tokio::select! {
+            biased;
+            _ = &mut self.0 => Err(SessionEnd::Shutdown),
+            result = recovery => result,
+        }
+    }
+}
+
 /// Start the venue's worker thread on a current-thread runtime of its own.
 /// `start` runs there first and returns startup metadata `T` alongside the
 /// session to run; `(venue, info)` is returned once it succeeds, or its error
@@ -495,6 +545,21 @@ pub(crate) async fn drain_commands_after_fatal(
     }
 }
 
+/// Keep the mock response blocked until the worker joins. A timeout also
+/// releases the caller's hold during unwinding, avoiding a stuck test.
+#[cfg(test)]
+pub(crate) fn drop_during_recovery(venue: WorkerVenue) {
+    let (done, stopped) = std_mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        drop(venue);
+        let _ = done.send(());
+    });
+    stopped
+        .recv_timeout(Duration::from_secs(2))
+        .expect("shutdown waited for recovery I/O");
+    worker.join().unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,6 +580,22 @@ mod tests {
             !balance_confirmed("V", "BTC", Ok(1.0), f64::INFINITY, f64::INFINITY, false).unwrap()
         );
         assert!(balance_confirmed("V", "BTC", Ok(f64::NAN), 1.0, 0.001, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn shutdown_preempts_ready_recovery_with_a_full_queue() {
+        let (queue, mut commands, mut shutdown) = recovery_channel(1);
+        assert!(queue.try_push(WorkerCommand::CancelAll(vec![])).is_ok());
+        assert!(matches!(
+            queue.try_push(WorkerCommand::CancelAll(vec![])),
+            Err(crate::worker::QueueError::Full)
+        ));
+        drop(queue);
+        let result = shutdown
+            .during(async { panic!("resumed after shutdown") })
+            .await;
+        assert!(matches!(result, Err(SessionEnd::Shutdown)));
+        assert!(commands.try_recv().is_ok());
     }
 
     #[test]
