@@ -157,6 +157,10 @@ Recovery:
   soon as one is under 30: a recorder working through a backlog crosses 30
   seconds on its way down, and quoting then would price against data still
   most of 30 seconds behind.
+- On Aster and Kalshi book feeds, a late trade can make the feed stale.
+  Only a fresh book update can clear that hold. A
+  [scalar-only feed](../signals/external-scalar.md#behavior-and-validity)
+  on the same instrument ID can recover on a fresh scalar update.
 - Why 2 seconds: an on-chain venue's block time is in whole seconds and the
   `default` channel carries finalized blocks (about 0.57 s after proposal),
   so its data arrives up to about 2 seconds old even when caught up. The
@@ -171,11 +175,11 @@ Limits: `STALE_FEED_AGE_NS` and `FRESH_FEED_AGE_NS` in `monte_bot`.
 Age measures only data that arrives, and a recorder that has died sends
 nothing to measure: the book stops moving and the strategy would keep quoting
 around it. So the live loop also checks on its own clock, and a feed goes
-stale when **no envelope has arrived for it** for longer than its limit:
+stale when its **silence timer** runs past the configured limit.
 
 | Feed | Default limit | Why |
 | --- | --- | --- |
-| Off-chain venue (Binance, Bitget, Bybit, CDC, Coinbase, Extended, Gate, Kalshi, KuCoin, OKX, Kraken, Hyperliquid, Lighter, PENDLELOB, Polymarket, QFEX, Travix, Upbit, Databento, HelloTrade, Pyth Pro) | 30 s | Each recorder publishes every venue stream message it receives, and a venue stream keeps sending while its market trades. The same 30 s that makes arriving data stale. |
+| Off-chain venue (Aster, Binance, Bitget, Bybit, CDC, Coinbase, Extended, Gate, Kalshi, KuCoin, OKX, Kraken, Hyperliquid, Lighter, PENDLELOB, Polymarket, QFEX, Travix, Upbit, Databento, HelloTrade, Pyth Pro) | 30 s | The default silence limit matches the age limit for arriving data. Quiet markets may need a longer silence limit. |
 | On chain (Kuru, KURU2, Crystal, PENDLE, SLIPSTREAM, UNIV3, UNIV4) | 90 s | The recorder publishes only blocks that touch the market, so a quiet market can send no update for minutes. It also publishes the whole book every minute of block time, which is the signal a healthy quiet feed always sends: one minute, plus the same 30 s. |
 
 In the committed fixture recordings, no off-chain venue feed goes longer than about
@@ -183,14 +187,23 @@ In the committed fixture recordings, no off-chain venue feed goes longer than ab
 market goes over 5 minutes without an update while its minute snapshots keep
 coming; the silent-feed tests replay both.
 
-- **Any envelope counts,** with or without a packet: a recorder publishes
-  every envelope it numbers, even one that normalizes to no update (see
-  [Gapped](#gapped)). So does an on-chain recorder's minute book snapshot,
-  though the runtime does not apply it to a seeded book. One exception: an
-  off-chain recorder's synthetic minute book image carries the receive time of
-  the last venue book update applied to that book, so an off-chain envelope
-  whose packet timestamp has not advanced past the last one seen in the
-  current publisher session does not reset silence or feed age.
+- By default, any envelope resets the timer, even one that normalizes to
+  no update (see [Gapped](#gapped)). An on-chain minute snapshot counts
+  even when the runtime skips it on a seeded book.
+- An off-chain recorder timestamps a minute image with the receipt time
+  of the last venue book update it applied. Within a publisher session,
+  off-chain packets with a repeated or older timestamp cannot reset
+  silence or refresh feed age.
+- **Aster and Kalshi book feeds** track depth independently of trades.
+  The first envelope starts the timer. After that, only advancing depth
+  resets it. Trades, scalar updates and empty envelopes cannot extend the
+  deadline or advance the book timestamp. A scalar-only subscription on
+  either venue follows the default rule.
+- On these book feeds, the first depth packet in a session and any
+  advancing recorder image start the timer from the depth receipt time,
+  capped at the current time. This applies both on joining and after a
+  gap. For example, if a minute image arrives with 29-second-old depth,
+  only one second remains under the default 30-second limit.
 - Recorders send no heartbeat on a market's subject. A `heartbeat` envelope
   names no instrument, so it could not keep a feed alive even if one were
   sent. Each recorder's instrument list, on `md.<venue>.instruments`, is
@@ -305,9 +318,9 @@ Recovery:
   each scalar key until the publisher updates or invalidates it.
 - All other feeds also need an accepted book update. The envelope that
   detected the gap qualifies only if it carries a non-empty full book
-  snapshot. Kalshi keeps this requirement until a nonempty venue snapshot
-  or recorder minute image restores the full book. A delta at one price
-  cannot repair a lost deletion at another. For other venues, any book
+  snapshot. Aster and Kalshi keep this requirement until a nonempty venue
+  snapshot or recorder minute image restores the full book. A delta at one
+  price cannot repair a lost deletion at another. For other venues, any book
   update on the next consecutive sequence or on sequence zero of a new
   session qualifies. Trades, scalar updates and empty envelopes leave the
   book requirement in place.
