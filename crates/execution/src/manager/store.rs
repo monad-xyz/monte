@@ -31,7 +31,7 @@ impl OrderStore {
             .chain(self.overflow.values().map(Box::as_ref))
     }
 
-    pub(super) fn ordered_values(&self) -> impl Iterator<Item = &LiveOrder> {
+    pub(super) fn ordered_values(&self) -> impl ExactSizeIterator<Item = &LiveOrder> {
         // Only the bounded window needs sorting. Merge it with the ordered overflow.
         let mut recent = self
             .recent
@@ -41,10 +41,14 @@ impl OrderStore {
         recent.sort_unstable_by(|a, b| a.internal_order_id.cmp(&b.internal_order_id));
         let mut recent = recent.into_iter().peekable();
         let mut stored = self.overflow.values().map(Box::as_ref).peekable();
-        std::iter::from_fn(move || match (recent.peek(), stored.peek()) {
-            (Some(x), Some(y)) if x.internal_order_id < y.internal_order_id => recent.next(),
-            (_, Some(_)) => stored.next(),
-            _ => recent.next(),
+        // Each step consumes one order. Keep the exact length so Vec can reserve once.
+        (0..recent.len() + stored.len()).map(move |_| {
+            match (recent.peek(), stored.peek()) {
+                (Some(x), Some(y)) if x.internal_order_id < y.internal_order_id => recent.next(),
+                (_, Some(_)) => stored.next(),
+                _ => recent.next(),
+            }
+            .expect("merge length matches retained orders")
         })
     }
 

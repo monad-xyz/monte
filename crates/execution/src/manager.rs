@@ -130,7 +130,7 @@ impl OrderManager {
     }
 
     /// Borrow all retained orders in the same ID order as `orders().values()`.
-    pub fn ordered_values(&self) -> impl Iterator<Item = &LiveOrder> {
+    pub fn ordered_values(&self) -> impl ExactSizeIterator<Item = &LiveOrder> {
         self.orders.ordered_values()
     }
 

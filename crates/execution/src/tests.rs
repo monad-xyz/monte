@@ -3875,7 +3875,19 @@ fn numeric_handles_verify_wire_ids_and_survive_wrap_and_revert() {
         .unwrap();
     let id = |n| InternalOrderId::from(format!("Strategy:test|Quoter:q1|buy|{n}"));
     assert_eq!(manager.orders().len(), 130);
-    assert!(manager.ordered_values().eq(manager.orders().values()));
+    assert_eq!(
+        manager.ordered_values().nth(70),
+        manager.orders().values().nth(70)
+    );
+    {
+        let mut orders = manager.ordered_values();
+        for (remaining, expected) in (1..=130).rev().zip(manager.orders().values()) {
+            assert_eq!(orders.size_hint(), (remaining, Some(remaining)));
+            assert_eq!(orders.next(), Some(expected));
+        }
+        assert_eq!(orders.size_hint(), (0, Some(0)));
+        assert_eq!(orders.next(), None);
+    }
     for n in 1..=130 {
         assert_eq!(manager.live_order(&id(n)).unwrap().nonce, n);
     }
