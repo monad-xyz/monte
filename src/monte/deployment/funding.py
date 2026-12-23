@@ -241,10 +241,10 @@ TimeoutStartSec=12h
     )
     timer.write_text(
         """[Unit]
-Description=Sync funding five minutes after each UTC hour
+Description=Sync funding twenty minutes after each UTC hour
 
 [Timer]
-OnCalendar=*-*-* *:05:00 UTC
+OnCalendar=*-*-* *:20:00 UTC
 Persistent=true
 
 [Install]

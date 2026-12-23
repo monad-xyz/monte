@@ -226,7 +226,7 @@ else:
         out = self.root / "collector"
         generate_deployment(DeploymentConfig.from_dict(dict(settings, colo="univ", funding_sync=True)), out)
         timer = out / "systemd/monte-funding-sync.timer"
-        self.assertIn("*:05:00 UTC", timer.read_text())
+        self.assertIn("*:20:00 UTC", timer.read_text())
         self.assertIn("*:35:00 UTC", (timer.parent / "monte-funding-health.timer").read_text())
         self.assertIn("monte.deployment.funding check", (timer.parent / "monte-funding-health.service").read_text())
         unit = (out / "systemd/monte-funding-sync.service").read_text()

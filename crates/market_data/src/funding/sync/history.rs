@@ -104,6 +104,38 @@ async fn hellotrade_history(
 }
 
 impl Market {
+    // A delisted market may still have settlements long after it disappears
+    // from the live instruments channel. Require an explicit matching archive.
+    pub(super) fn hellotrade_definition(&self, path: &Path) -> Result<Value> {
+        use hellotrade::market::{DEFINITION_SCHEMA_VERSION, MarketDefinition, VENUE};
+
+        ensure!(
+            self.venue == VENUE,
+            "--hellotrade-segment requires a HelloTrade market"
+        );
+        let reader = Reader::new(File::open(path)?)?;
+        let definition: MarketDefinition = serde_json::from_slice(
+            reader
+                .user_metadata()
+                .get(MARKET_DEFINITION_KEY)
+                .context("missing HelloTrade market definition in segment")?,
+        )?;
+        let base = monte_venues::evm::market_definition::symbol_part(VENUE, &self.native)
+            .map_err(anyhow::Error::msg)?;
+        ensure!(
+            definition.schema_version == DEFINITION_SCHEMA_VERSION
+                && definition.kind == "perp"
+                && definition.id >= 0
+                && definition.raw_symbol == self.native
+                && definition.base == self.native
+                && definition.quote == "USDC"
+                && definition.instrument == format!("{VENUE}.{base}USDCP"),
+            "segment does not describe HelloTrade perpetual {}",
+            self.native
+        );
+        Ok(serde_json::to_value(definition)?)
+    }
+
     fn request(&self, http: &Client, start: u64, end: u64, page: u64) -> Result<RequestBuilder> {
         // end is exclusive. Page-number endpoints have no time filter.
         let id = &self.native;
@@ -445,6 +477,36 @@ mod tests {
             venue: venue.into(),
             native: native.into(),
         }
+    }
+
+    #[test]
+    fn hellotrade_backfill_requires_a_matching_archived_definition() -> Result<()> {
+        use crate::replay::recorded_markets::write_segment;
+        let dir = env::temp_dir().join(crate::avro_files::spool_event_id()?);
+        let path = dir.join("events.avro");
+        let mut definition = json!({
+            "schema_version": 1, "instrument": "HELLOTRADE.QQQUSDCP", "raw_symbol": "QQQ",
+            "id": 5, "kind": "perp", "base": "QQQ", "quote": "USDC",
+            "price_precision": 2, "quantity_precision": 3
+        });
+        write_segment(&path, &definition);
+        let qqq = Market::explicit("HELLOTRADE.QQQUSDCP")?;
+        assert_eq!(qqq.hellotrade_definition(&path)?, definition);
+        assert!(
+            market("HELLOTRADE", "SPY")
+                .hellotrade_definition(&path)
+                .is_err()
+        );
+        assert!(
+            market("HYPERLIQUID", "QQQ")
+                .hellotrade_definition(&path)
+                .is_err()
+        );
+        definition["id"] = json!(-1);
+        write_segment(&path, &definition);
+        assert!(qqq.hellotrade_definition(&path).is_err());
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]
