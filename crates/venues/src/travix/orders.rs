@@ -41,6 +41,8 @@ pub(crate) struct WsOrderResult {
     /// True when the WS update indicates a partial or full fill and the worker
     /// should query `GET /api/v1/order/trades` for exact fill IDs and fees.
     pub(crate) needs_trade_sync: bool,
+    /// The stream confirmed closure but only history can supply the final size.
+    pub(crate) needs_recovery: bool,
 }
 
 impl TrackedOrder {
@@ -405,6 +407,12 @@ impl TravixOrders {
                 }));
             }
             if matches!(status, Some(OrderStatusCode::Canceled)) {
+                if order.final_quantity.is_none() {
+                    // Keep the closure unpublished until recovery accounts for
+                    // the final size, while the history row is still recent.
+                    result.needs_recovery = true;
+                    return Ok(result);
+                }
                 let cancel_requested = order.cancel_requested;
                 self.remove_order(&internal_id);
                 let ev = if cancel_requested {

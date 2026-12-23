@@ -50,6 +50,7 @@ struct FakeState {
     lag_trade: bool,
     history: Vec<Value>,
     history_reads: usize,
+    fail_history: bool,
     hidden_order: Option<(String, Value)>,
     open_orders: HashMap<String, Value>,
     trades: Vec<Value>,
@@ -365,6 +366,9 @@ async fn handle_http(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
         ("GET", "/api/v1/order/history") => {
             let mut st = state.lock().unwrap();
             st.history_reads += 1;
+            if st.fail_history {
+                return; // Drop the history response without interrupting the private socket.
+            }
             ("200 OK", json!({
                 "error": {"code": 1, "message": ""},
                 "orders": if st.account.as_mut().is_some_and(|a| a.hide_history()) { &[][..] } else { &st.history[..] }
@@ -603,7 +607,8 @@ fn submit_fill_cancel_reject_and_every_request_is_timed_sent_or_not() {
         Some(1_765_490_000_500_000_000)
     );
 
-    // 4. Submit + cancel + WS CANCELED confirmation.
+    // 4. A live cancellation without a final size must recover the delayed
+    // trade from REST before publishing the cancellation.
     venue
         .submit(submit_req("ord-2", Side::Sell, 51000.0, 0.002, true))
         .unwrap();
@@ -631,6 +636,17 @@ fn submit_fill_cancel_reject_and_every_request_is_timed_sent_or_not() {
     {
         std::thread::sleep(Duration::from_millis(10));
     }
+    {
+        let mut st = server.state.lock().unwrap();
+        st.history.push(json!({
+            "order_id": venue_oid2, "status": 3, "filled_quantity": "0.001"
+        }));
+        st.lag_trade = true;
+        st.trades.push(json!({
+            "trade_id": "late-sell", "order_id": venue_oid2, "price": "51000",
+            "quantity": "0.001", "actual_fee": "0.01", "actual_rebate": "0"
+        }));
+    }
     server.push_ws(json!({
         "type": "channel_data",
         "channel": "v1_orders/42",
@@ -642,8 +658,11 @@ fn submit_fill_cancel_reject_and_every_request_is_timed_sent_or_not() {
             "updated_at": 1_765_490_001_000i64
         }
     }));
-    let events = wait_events(&mut venue, 1);
-    assert!(matches!(&events[0].event, OrderEvent::CancelAccepted { .. }));
+    let events = wait_events(&mut venue, 2);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(matches!(&events[0].event, OrderEvent::Filled { fill_id, .. } if fill_id == "late-sell"));
+    assert!(matches!(&events[1].event, OrderEvent::CancelAccepted { .. }));
+    assert!(server.state.lock().unwrap().history_reads > 0);
     let timings = venue.poll_action_lifecycle_timestamps();
     assert_eq!(timings.len(), 1);
     assert_eq!(timings[0].internal_order_id.as_str(), "ord-2");
@@ -846,7 +865,7 @@ fn recovery_settles_partial_trade_and_buffered_cancel_without_submit_ack() {
 
 #[test]
 fn reconnect_recovery_reconciles_fills_and_position_and_shutdown_cancels_open() {
-    let server = FakeTravixServer::start(FakeState::default());
+    let server = FakeTravixServer::start(FakeState { fail_history: true, ..Default::default() });
     let signer = TravixSigner::from_private_key_hex(TEST_KEY).unwrap();
     let limits = RecoveryLimits {
         reconnect: Duration::from_secs(5),
@@ -896,14 +915,21 @@ fn reconnect_recovery_reconciles_fills_and_position_and_shutdown_cancels_open() 
         } if fill_id == "tr-rec-1"
     ));
 
-    // Place another order and drop venue -> shutdown cancels it.
-    venue
-        .submit(submit_req("ord-shut", Side::Sell, 51000.0, 0.002, true))
-        .unwrap();
-    let events = wait_events(&mut venue, 1);
-    let shut_oid = match &events[0].event {
-        OrderEvent::Accepted { venue_order_id, .. } => venue_order_id.as_str().to_owned(),
-        other => panic!("expected Accepted, got {other:?}"),
+    assert!(server.state.lock().unwrap().history_reads > 0);
+
+    // A fill can precede the position check. Retry only a local refusal.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let shut_oid = loop {
+        venue.submit(submit_req("ord-shut", Side::Sell, 51000.0, 0.002, true)).unwrap();
+        let events = wait_events(&mut venue, 1);
+        match &events[0].event {
+            OrderEvent::Accepted { venue_order_id, .. } => break venue_order_id.as_str().to_owned(),
+            OrderEvent::Rejected { reason: RejectReason::Reconnecting(_), .. } => {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => panic!("expected Accepted, got {other:?}"),
+        }
     };
     drop(venue);
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -1462,4 +1488,80 @@ fn history_without_client_id_can_be_attributed_by_a_trade_in_the_same_batch() {
     assert!(matches!(events[1].event, OrderEvent::Filled { left_book: false, .. }));
     assert!(matches!(events[2].event, OrderEvent::Expired { .. }));
     assert_eq!(rec.episode.step, Some(Step::Position));
+}
+
+#[test]
+fn recovery_validates_late_fill_after_a_settled_zero_fill_cancel() {
+    let mut orders = test_orders();
+    let body = orders.prepare_submit(&submit_req("closed", Side::Buy, 50000.0, 0.002, true)).unwrap();
+    let cancel = serde_json::from_value(json!({
+        "order_id": "v1", "client_order_id": body.client_order_id,
+        "status": "CANCELED", "filled_quantity": "0"
+    })).unwrap();
+    orders.on_ws_order_update(&cancel, 1).unwrap();
+    let mut rec = recovery(&orders);
+    let snapshot = rec.open(&mut orders, &[]).unwrap();
+    let fill = serde_json::from_value(json!({"order_id": "v1", "status": "FILLED"})).unwrap();
+    let err = rec.reconcile(&mut orders, snapshot, &[], &mut vec![fill], 2).unwrap_err();
+    assert!(err.to_string().contains("inconsistent Travix terminal quantity"), "{err}");
+}
+
+#[test]
+fn recovery_keeps_cumulative_fill_evidence_without_a_recognized_status() {
+    for status in [Value::Null, json!("UNKNOWN")] {
+        let mut orders = test_orders();
+        let body = orders.prepare_submit(&submit_req("open", Side::Buy, 50000.0, 0.002, true)).unwrap();
+        let open = [serde_json::from_value(json!({
+            "order_id": "v1", "client_order_id": body.client_order_id
+        })).unwrap()];
+        let mut rec = recovery(&orders);
+        let snapshot = rec.open(&mut orders, &open).unwrap();
+        let report = serde_json::from_value(json!({
+            "order_id": "v1", "status": status, "filled_quantity": "0.001"
+        })).unwrap();
+        rec.reconcile(&mut orders, snapshot, &[], &mut vec![report], 2).unwrap();
+        assert_eq!(rec.episode.step, Some(Step::Read));
+        assert!(orders.check_position(0.0).is_err());
+        let trade = serde_json::from_value(json!({
+            "trade_id": "late", "order_id": "v1", "price": "50000", "quantity": "0.001"
+        })).unwrap();
+        let events = read(&mut rec, &mut orders, &open, &[trade]);
+        assert!(matches!(events[0].event, OrderEvent::Filled { .. }));
+        assert_eq!(rec.episode.step, Some(Step::Position));
+    }
+}
+
+#[test]
+fn history_outage_does_not_confirm_a_missing_cancel() {
+    let server = FakeTravixServer::start(FakeState { fail_history: true, ..Default::default() });
+    let signer = TravixSigner::from_private_key_hex(TEST_KEY).unwrap();
+    let limits = RecoveryLimits {
+        settle: Duration::from_millis(500),
+        poll: Duration::from_millis(20),
+        ..Default::default()
+    };
+    let mut venue = spawn_live_venue_with(test_config(&server), signer, limits).unwrap();
+    venue.submit(submit_req("cancel", Side::Buy, 50000.0, 0.002, true)).unwrap();
+    assert!(matches!(wait_events(&mut venue, 1)[0].event, OrderEvent::Accepted { .. }));
+    venue.cancel(CancelOrderRequest {
+        timestamp: 2,
+        internal_order_id: InternalOrderId::from("cancel"),
+        actor_id: ActorId::from("test"),
+        instrument: InstrumentId::from("TRAVIX.BTCUSDCP"),
+        side: Side::Buy,
+        venue_order_id: Some(monte_core::VenueOrderId::from("9001")),
+    }).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server.state.lock().unwrap().canceled_ids.is_empty() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    server.drop_ws();
+    while venue.check_health().is_ok() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(venue.check_health().unwrap_err().to_string().contains("settlement timed out"));
+    assert!(venue.poll().is_empty());
+    assert!(server.state.lock().unwrap().history_reads > 0);
 }

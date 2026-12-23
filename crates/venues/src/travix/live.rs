@@ -603,6 +603,9 @@ impl Session {
             Err(error) => return Some(fatal(error)),
         };
         self.output.emit_all(result.events);
+        if result.needs_recovery {
+            return Some(disconnected("Travix cancellation missing final size".into()));
+        }
         if result.needs_trade_sync {
             if let Some(end) = self.sync_trades().await {
                 return Some(end);
@@ -736,11 +739,19 @@ impl Session {
             Step::Read => {
                 let open = self.monitor(socket, updates, rest.open_orders(&token, Some(&pair))).await?;
                 let read = recovery.open(&mut self.orders, &open).map_err(Interrupt::Failed)?;
-                if recovery.needs_history(&read, &self.orders) {
-                    let history = self.monitor(socket, updates, rest.order_history(&token, &pair)).await?;
-                    recovery.remember_history(history);
-                }
                 let trades = self.monitor(socket, updates, rest.recent_trades(&token, &pair, 100)).await?;
+                // History can supply identity for a client-less trade. Keep it
+                // in the same batch, but a failed history request must not
+                // discard trades or private reports that settle it on their own.
+                if recovery.needs_history(&read, &self.orders) {
+                    let history = self.monitor(socket, updates, async {
+                        Ok(rest.order_history(&token, &pair).await)
+                    }).await?;
+                    match history {
+                        Ok(rows) => recovery.remember_history(rows),
+                        Err(err) => eprintln!("Travix recovery history unavailable ({err})"),
+                    }
+                }
                 let events = recovery.reconcile(&mut self.orders, read, &trades, updates, now_timestamp_ns())
                     .map_err(Interrupt::Failed)?;
                 self.output.emit_all(events);

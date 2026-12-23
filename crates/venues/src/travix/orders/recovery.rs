@@ -163,14 +163,14 @@ impl Recovery {
             return Ok(());
         };
         let id = order.internal_order_id.clone();
+        // Fill evidence also constrains previously settled session orders
+        // and reports whose status cannot be translated into a ledger action.
+        order.observe_fills(update)?;
         if !self.episode.manager.tracks_order(&id) {
             return Ok(());
         }
         let Some(status) = status else { return Ok(()) };
         let qty = update.filled_qty()?;
-        // Retain the final total on the session record too. In particular a
-        // closure published before disconnect must stay accounted next time.
-        order.observe_fills(update)?;
         let status = match status {
             OrderStatusCode::Pending | OrderStatusCode::Partial => {
                 if status == OrderStatusCode::Partial && qty.is_none_or(|v| v == 0.0) {
