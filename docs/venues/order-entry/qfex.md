@@ -36,7 +36,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Submission** | WS `add_order` with `symbol`, `side` (`BUY`/`SELL`), `order_type` (`ALO` when `post_only: true`, else `LIMIT`), `order_time_in_force` (`GTC`/`IOC`), exact grid-aligned numeric `price` & `quantity`, `reduce_only: false`, unique `client_order_id`, and optional `dark: true` (hidden from the public order book) |
 | **Post-only (`ALO`)** | `order_type: "ALO"` (Add Liquidity Only), `order_time_in_force: "GTC"` — bypasses the 500 ms speed bump; crossing on entry cancels without resting (`PostOnlyWouldCross`) |
 | **GTC / IOC (`LIMIT`)** | `order_type: "LIMIT"` with `GTC` or `IOC` — subject to QFEX's 500 ms speed bump |
-| **Cancellation** | WS `cancel_order` using `order_id` (`cancel_order_id_type: "order_id"`) after ACK, or `client_order_id` (`cancel_order_id_type: "client_order_id"`) before ACK and while a modify is unanswered |
+| **Cancellation** | WS `cancel_order` using `order_id` (`cancel_order_id_type: "order_id"`) after ACK, or `client_order_id` (`cancel_order_id_type: "client_order_id"`) before ACK or when canceling the child of an unanswered modify |
 | **Modify** | WS `modify_order` using parent's venue `order_id`, `side`, `order_type`, `price`, `quantity`, and current `reduce_only`. Replaces `order_id` on `MODIFIED`; rejected modifies leave the parent resting |
 | **Local checks** | Validates `instrument`, `tick_size` (`InvalidPrice`), `quantity_step` / `[min_quantity, max_quantity]` (`InvalidSize`), and `ALO` requires `GTC` (`InvalidOrder`) before WS send |
 | **Send times** | `send_start_ts` and `send_done_ts` recorded around each WS send (`sent: false` on local reject or recovery drop) |
@@ -82,8 +82,15 @@ Shutdown:
 The exchange can cancel orders on disconnect while the worker is offline.
 An empty active list cannot tell the worker how much traded first. If no
 terminal report or complete set of fills resolves the order, recovery
-times out even when the position matches. A pending modify keeps its
-client ID as the cleanup target because either exchange ID may be live.
+times out even when the position matches.
+
+A cancel for the child of an unanswered modify uses the client ID shared
+by the parent and child. If the cancel overtakes the modify, it cancels
+the parent and QFEX rejects the modify. If the modify lands first, the
+cancel targets the child. After a disconnect, seeing the parent alone
+leaves the modify unresolved. If recovery confirms the child is still
+resting, the strategy can retry its cancel after the position check.
+Shutdown cleanup also uses the shared client ID while the modify is pending.
 
 ## Configuration
 

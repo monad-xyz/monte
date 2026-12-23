@@ -349,6 +349,12 @@ publishes the native replacement pair. Trades without client IDs wait for
 a binding and retain fees and timestamps. The ledger checks the trade side
 when the binding arrives.
 
+A cancel for a pending child goes out under the shared client ID, so it
+can reach whichever order rests. The ledger keeps the cancel request on
+the child across disconnects. Seeing only the parent cannot release that
+cancel for retry. If the child is still resting after reconciliation, the
+final drain emits a retryable cancel rejection for the child.
+
 A definitive placement rejection can resolve an unanswered submission by
 client ID alone. For a post-only order with no acknowledgment or cancel
 request, the adapter interprets a zero-fill `CANCELLED` on entry as a

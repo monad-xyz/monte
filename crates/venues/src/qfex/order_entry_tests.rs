@@ -2031,3 +2031,89 @@ fn recovery_preserves_definitive_placement_rejections() {
         }
     }
 }
+
+#[test]
+fn reconnect_releases_a_lost_cancel_only_after_confirming_the_modify_child() {
+    let (mut tracker, cid) = tracker_with_unanswered_modify();
+    tracker.prepare_cancel(&cancel_req("o2"), 130).unwrap();
+    let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+    recovery.episode.reply(Reply::Connected).unwrap();
+
+    // Neither a visible parent nor a disconnect resolves the child's cancel.
+    let parent = buy_resp("vid-1", &cid, "ACK");
+    let events = recovery
+        .reconcile(&mut tracker, Some(vec![parent]), Some(vec![]), vec![], 140)
+        .unwrap();
+    assert!(events.is_empty());
+    assert_eq!(recovery.episode.step, Some(Step::Read));
+    recovery.episode.lost().unwrap();
+    recovery.episode.reply(Reply::Connected).unwrap();
+
+    let child = buy_resp("vid-2", &cid, "ACK");
+    let events = recovery
+        .reconcile(&mut tracker, Some(vec![child]), Some(vec![]), vec![], 150)
+        .unwrap();
+    assert!(matches!(&events[..], [_, accepted] if matches!(
+        &accepted.event, OrderEvent::Accepted { internal_order_id, .. }
+            if internal_order_id.as_str() == "o2"
+    )));
+    recovery.episode.reply(Reply::Position(0)).unwrap();
+    let event = only_event(recovery.drain(&mut tracker, 160).unwrap());
+    assert!(matches!(event, OrderEvent::CancelRejected {
+        internal_order_id, reason: RejectReason::NotSent(_), ..
+    } if internal_order_id.as_str() == "o2"));
+
+    let wire = tracker.prepare_cancel(&cancel_req("o2"), 170).unwrap();
+    assert_eq!(wire["params"]["order_id"], "vid-2");
+    assert_eq!(wire["params"]["cancel_order_id_type"], "order_id");
+}
+
+#[test]
+fn reconnect_settles_a_pending_child_cancel_in_either_exchange_order() {
+    for modify_first in [true, false] {
+        let (mut tracker, cid) = tracker_with_unanswered_modify();
+        tracker.prepare_cancel(&cancel_req("o2"), 130).unwrap();
+        let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+        recovery.episode.reply(Reply::Connected).unwrap();
+        let report = |vid: &str, status: &str| {
+            json!({"order_response":{"order_id":vid,"client_order_id":cid,
+                "status":status,"quantity_remaining":1.0}})
+            .to_string()
+        };
+        let frames = if modify_first {
+            vec![report("vid-2", "MODIFIED"), report("vid-2", "CANCELLED")]
+        } else {
+            vec![
+                report("vid-1", "CANCELLED"),
+                report("vid-1", "CANNOT_MODIFY_NO_SUCH_ORDER"),
+            ]
+        };
+        let events = recovery
+            .reconcile(&mut tracker, Some(vec![]), Some(vec![]), frames, 140)
+            .unwrap();
+        assert!(
+            matches!(&events[0].event, OrderEvent::CancelAccepted { internal_order_id, .. }
+            if internal_order_id.as_str() == "o1")
+        );
+        if modify_first {
+            assert_eq!(events.len(), 3);
+            assert!(
+                matches!(&events[1].event, OrderEvent::Accepted { internal_order_id, .. }
+                if internal_order_id.as_str() == "o2")
+            );
+            assert!(
+                matches!(&events[2].event, OrderEvent::CancelAccepted { internal_order_id, .. }
+                if internal_order_id.as_str() == "o2")
+            );
+        } else {
+            assert_eq!(events.len(), 2);
+            assert!(
+                matches!(&events[1].event, OrderEvent::Rejected { internal_order_id,
+                reason: RejectReason::ReplacedOrderGone, .. } if internal_order_id.as_str() == "o2")
+            );
+        }
+        recovery.episode.reply(Reply::Position(0)).unwrap();
+        assert!(recovery.drain(&mut tracker, 150).unwrap().is_empty());
+        assert!(!tracker.has_open_orders());
+    }
+}

@@ -44,7 +44,7 @@ pub(super) struct PendingModify {
     pub(super) order_type: &'static str,
     pub(super) new_qty_lots: u64,
     pub(super) reduce_only: bool,
-    /// The new order was cancelled before QFEX answered the modify.
+    /// A cancel was sent for the child before QFEX answered the modify.
     pub(super) cancel_requested: bool,
 }
 

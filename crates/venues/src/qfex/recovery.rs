@@ -79,7 +79,7 @@ impl Recovery {
                 quantity: p.new_qty_lots,
                 fills: FillProgress::default(),
                 state: OrderState::Uncertain,
-                cancel_pending: false,
+                cancel_pending: p.cancel_requested,
                 key: 0,
                 ioc: false,
             });
