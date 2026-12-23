@@ -1,4 +1,4 @@
-# What four reconnect implementations teach us
+# Order recovery findings across five venues
 
 The most useful shared unit is an order observed at the exchange. We may know
 it traded before we know which local request owns it. We may know it closed
@@ -7,8 +7,8 @@ both unsafe resumes and unnecessary stops.
 
 This comparison covers [Extended](https://github.com/monad-xyz/monte/pull/1080),
 [Travix](https://github.com/monad-xyz/monte/pull/1083),
-[Hyperliquid at 55fc6a22](https://github.com/monad-xyz/monte/pull/1100)
-and the Lighter experiment. It distinguishes regression coverage from open
+[Hyperliquid at 55fc6a22](https://github.com/monad-xyz/monte/pull/1100),
+the Lighter experiment and [offline Aster recovery](aster.rs). It distinguishes regression coverage from open
 review findings. The workers still own shutdown and fatal cleanup.
 
 | Venue | Recovery decision | What the integration established | Remaining limit |
@@ -17,6 +17,19 @@ review findings. The workers still own shutdown and fatal cleanup.
 | Travix | Keep confirmed resting orders without re-arm | A later identity can unlock a trade or cancellation missing from the next page. Disappearance cannot settle a cancel. Cumulative quantities constrain fills across reads. | Identity, relevance and ordering are split across the adapter and ledger. Recent history and trades are bounded to 100 rows each. |
 | Hyperliquid | Sweep, then confirm an empty book and position together | Offset fills can hide behind a flat position. A REST-only sighting must survive cancellation and trigger a history check. Identical modifies may only be attributable as a group. | The native tracker decides when the group is complete. The manager sees only its projected position. Partial executions and sweep timing remain open below. |
 | Lighter | Sweep one key or target original client indexes per key | Stable client indexes allow individual accounting before exchange IDs arrive. IOC orders need accounting even when excluded from sweeps. A missing reply proves nothing about placement. | A dropped transaction with no order history now causes a stop. Recent inactive orders are bounded. A retry needs the right nonce even if only part of a batch landed. |
+| Aster (offline) | Keep confirmed resting orders in one-way mode | A trade can supply side and exchange order ID before any client ID. Replaying the execution over REST and the stream must count once. | Synthetic V3 responses only. Market data is available, but there is no order-entry worker. Paging, session scope and shutdown remain unverified. |
+
+## What Aster adds
+
+Travix and Aster both need late binding. Aster's [V3 account trade list](https://github.com/asterdex/api-docs/blob/master/V3%28Recommended%29/EN/aster-finance-futures-api-v3.md#account-trade-list-user_data)
+also exposes a concrete validation gap. A sell trade attributed later to a
+buy order would move inventory in the wrong direction if the adapter kept
+only its ID and size. Pending trades now carry an optional side. The ledger
+checks it when the owner becomes known, before publishing the batch.
+The offline tests cover both arrival orders, missing history on reconnect,
+REST and socket duplicates, and a contradictory side. A live adapter would
+also need to establish which trades belong to the session and whether the
+history window is complete. A matching position cannot establish either.
 
 ## Open cases worth preserving
 

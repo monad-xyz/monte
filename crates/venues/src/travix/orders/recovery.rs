@@ -316,6 +316,7 @@ impl Recovery {
                     snapshot.unattributed.push((
                         venue.into(),
                         VenueFact::Trade {
+                            side: None,
                             trade: key.clone(),
                             quantity: qty,
                         },

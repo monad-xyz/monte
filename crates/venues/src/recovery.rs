@@ -61,7 +61,12 @@ pub(crate) struct Fill {
 // History can also include other sessions, so it only constrains a match.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum VenueFact {
-    Trade { trade: String, quantity: u64 },
+    Trade {
+        trade: String,
+        quantity: u64,
+        // Some trade feeds identify the side before we can identify the owner.
+        side: Option<Side>,
+    },
     Report {
         cumulative: Option<u64>,
         end: Option<OrderEnd>,
@@ -598,6 +603,8 @@ impl RecoveryManager {
     }
 }
 
+#[cfg(test)]
+mod aster;
 #[cfg(test)]
 pub(crate) mod kuru2;
 #[cfg(test)]

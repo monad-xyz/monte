@@ -237,7 +237,7 @@ impl Ledger {
         for (venue, facts) in std::mem::take(&mut self.pending) {
             let owner = self.bindings.owners.get(&venue).cloned();
             for fact in &facts {
-                if let VenueFact::Trade { trade, quantity } = fact {
+                if let VenueFact::Trade { trade, quantity, side } = fact {
                     if *quantity == 0 {
                         return Err("invalid fill quantity");
                     }
@@ -252,6 +252,11 @@ impl Ledger {
                         return Err("conflicting trade ID");
                     }
                     if let Some(id) = &owner {
+                        if let Some(side) = side
+                            && self.orders.get(id).is_some_and(|order| order.side != *side)
+                        {
+                            return Err("trade side conflicts with order");
+                        }
                         self.fill(
                             &Fill {
                                 order: id.clone(),

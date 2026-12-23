@@ -1188,6 +1188,7 @@ fn an_unattributed_trade_blocks_resume_until_the_same_execution_is_identified() 
         let known = fill("a", "known", 10);
         page.fills.push(known.clone());
         page.unattributed.push(("b".into(), VenueFact::Trade {
+            side: None,
             trade: "pending".into(), quantity: 3,
         }));
         assert_eq!(
@@ -1216,6 +1217,7 @@ fn pending_trade_contradicts_zero_fill_closure_before_publication() {
         let mut m = connected(Policy::Keep, vec![buy("a")]);
         let mut page = snapshot(0, vec![]);
         page.unattributed.push(("v".into(), VenueFact::Trade {
+            side: None,
             trade: "t".into(), quantity: 3,
         }));
         if !same_page {
@@ -1238,6 +1240,7 @@ fn binding_resolves_pending_execution_and_closure_without_a_trade_replay() {
         cumulative: Some(3), end: Some(OrderEnd::Canceled), history: true,
     }));
     page.unattributed.push(("a".into(), VenueFact::Trade {
+        side: None,
         trade: "t".into(), quantity: 3,
     }));
     reply(&mut m, 2, Reply::Snapshot(page));

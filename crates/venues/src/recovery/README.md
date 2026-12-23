@@ -7,7 +7,7 @@ and convert wire quantities to integer size steps with the same checks.
 Lighter uses the same ledger with native integer quantities. Hyperliquid
 uses its native tracker for order accounting.
 
-See the [four-venue comparison](four-venue-findings.md) for known gaps
+See the [five-venue comparison](venue-findings.md) for known gaps
 and proposed regression cases.
 
 Other workers still use their own recovery implementations. The worker owns
@@ -119,6 +119,23 @@ An unanswered placement can now stop the worker even when the account
 looks flat. The previous worker inferred rejection at timeout. The new
 worker needs definitive evidence. Shutdown and fatal cleanup still use
 the existing worker paths.
+
+## Aster offline experiment
+
+The [Aster harness](aster.rs) uses the existing market definition resolver
+and exact LOT_SIZE step. It exercises the keep policy with synthetic
+[Aster V3 futures responses](https://github.com/asterdex/api-docs/blob/master/V3%28Recommended%29/EN/aster-finance-futures-api-v3.md).
+Only a fresh openOrders response establishes resting exposure. allOrders
+and ORDER_TRADE_UPDATE can bind the exchange ID to the client order.
+userTrades can arrive before either. The ledger keeps the reported side
+until it can check that binding and deduplicates executions by trade ID.
+A single positionRisk row for the requested symbol in one-way mode checks
+signed inventory.
+
+The fixtures use session-scoped rows, explicit pagination completeness
+and internal IDs as client IDs. They exercise neither authenticated I/O
+nor shutdown. Monte currently has [Aster market data](../../../../docs/venues/market-data/aster.md)
+and no Aster order-entry worker. Run `cargo test -p monte-venues --lib recovery::aster`.
 
 ## Order evidence
 
