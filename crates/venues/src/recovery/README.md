@@ -13,7 +13,9 @@ different protocols.
 
 Extended, Travix, Lighter and QFEX use the shared ledger for individual
 orders. Hyperliquid, Binance and Based use native trackers to account for
-modifies and report the projected position or balance to the manager. See the
+modifies and report the projected position or balance to the manager.
+Nine other workers pass their reconciled book and account read through
+the [native tracker interface](native.rs). See the
 [venue policies](#venue-policies) and [six-venue comparison](venue-findings.md)
 for coverage and known limits.
 
@@ -33,7 +35,7 @@ flowchart LR
   command refusals and cleanup. It passes buffered account updates to
   the adapter before confirming recovery.
 - The **adapter** maps order IDs, converts quantities to integer size steps
-  and retains the wire data needed to publish events. The five workers
+  and retains the wire data needed to publish events. The workers
   use [RecoveryDriver](driver.rs) to track the request token and deadline.
 - The **manager** takes one input at a time and returns actions in order.
   It can publish a proven fill while still waiting for another order.
@@ -97,6 +99,15 @@ position in each snapshot.
 | Lighter, one key | Live | `SweepSingleKey` | Sweep the market and verify the position within the original settlement budget. |
 | Lighter, split keys | Live | `SweepByKey` | Cancel only pre-disconnect orders eligible to rest, using the originating key. Still settle IOC fills. |
 | QFEX | Live | `Keep` | Restore the configured cancel-on-disconnect setting and resolve pending modifies before resuming. |
+| Atlas | Live | Native | Replay account reports, resolve unanswered writes within the nonce window and validate surviving orders. |
+| Kalshi | Live | Native | Resolve ambiguous creates and amendments against the listing and fill history. Preserve the cumulative fill requirement across retries. |
+| Bitget | Live | Native | Verify the contract is clear, compare the position and refresh protection when enabled. |
+| Bybit | Live | Native | Check execution history, order status and the listing for the symbol before confirming the account. |
+| Coinbase | Live | Native | Cancel orders on the product, settle from history and verify a fresh listing and base balance. |
+| HelloTrade | Live | Native | Resolve sent orders from terminal history and price any missed quantity from cumulative notional. |
+| Kraken spot | Live | Native | Reconcile executions and order totals, then verify the pair is clear and the base balance matches. |
+| OKX | Live | Native | Resolve amendments before fills, verify the instrument is clear and re-arm automatic cancellation. |
+| Polymarket | Live | Native | Wait for failed trades to settle individually, verify the token book and balance, then restore the user socket and heartbeat. |
 | Aster | Tests only | `Keep` | Attribute trades by exchange order ID and verify the side when a client ID becomes available. |
 | KURU2 Relay | Tests only | `Kuru2` | Compare finalized account slots with the local slot book and require a verified signing-gate sweep on shutdown. |
 
@@ -131,6 +142,43 @@ during recovery before resuming. If evidence stays incomplete through the
 deadline, the worker stops and attempts a final cancel. Shutdown and socket
 management remain in each worker.
 
+## Workers with native order trackers
+
+An order can appear in several places at once. For example, Kalshi may list
+an amended order with zero fills while the worker already knows that four
+contracts traded. An open order's cumulative quantity is a lower bound.
+The ledger keeps the four executions. If a listing instead reports six,
+the worker must account for two more before resuming. A later empty listing
+cannot erase those missing executions.
+
+These workers enter RecoveryManager at the reconciliation step. They own
+reconnection, cancellation, history pagination, attribution and publication
+of order events. The shared code makes the following decisions.
+
+- The ledger checks the identity and fill progress of surviving orders. An
+  immediate-or-cancel order cannot survive. Atlas and Kalshi can keep
+  confirmed resting orders. Other workers require their own orders to settle.
+- Bitget, Bybit, Coinbase, Kraken spot and OKX check the exchange listing
+  again after cancellation. A missing listing or an order that arrived late
+  requires another read. Polymarket also verifies the token listing.
+- The manager checks the account against the tracker's projection. A retry
+  requires a new observation. Workers retain their existing polling budgets
+  and may finish the last read already in flight.
+- Only after any required protection refresh and refusal of stale commands
+  can the manager authorize trading.
+
+Bitget, HelloTrade, Kraken spot and OKX also use the ledger's
+[fill progress](progress.rs) to validate exact terminal quantities.
+Bybit, Bitget, Coinbase, HelloTrade, Kraken spot and OKX stop when a sent
+placement remains unresolved through the deadline. A placement still in
+the worker's unsent queue can be rejected immediately.
+
+The manager does not reconstruct every historical execution in this mode.
+For a cleared book the native tracker still proves individual closures and
+deduplicates trades. The worker owns shutdown and fatal cleanup. Kraken
+Futures stops after losing the private stream and reconnects for cleanup
+only. Transaction receipt and finalized slot recovery remain separate.
+
 ## Generated histories
 
 Run `cargo test -p monte-venues --lib generated_` for the deterministic
@@ -138,7 +186,7 @@ Run `cargo test -p monte-venues --lib generated_` for the deterministic
 They use exchange facts as the expected outcome. Changing the delivery
 schedule must preserve the outcome even if intermediate events differ.
 
-- Each venue replays the same order history under 96 delivery schedules.
+- Each of the eight adapters listed below replays the same order history under 96 delivery schedules.
   One buy order receives two equal-sized fills, then the venue cancels the
   remainder. The generator varies the order of the three reports (6 ways),
   page boundaries (4 ways), duplication (2 ways) and connection loss
@@ -591,6 +639,6 @@ Native modify groups, Hyperliquid group fill attribution, transaction nonces,
 venue-specific history pagination and the conversion of decisions into timed
 order events are adapter responsibilities.
 
-Run `cargo test -p monte-venues --lib -- extended:: travix:: hyperliquid:: lighter:: qfex::` for all five workers.
+Run `cargo test -p monte-venues --lib` for all live workers and the shared model.
 Run `cargo test -p monte-venues --lib recovery::tests` for the pure model or
 `cargo test -p monte-venues --lib recovery` for the wider regression suite.
