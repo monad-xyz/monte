@@ -3878,3 +3878,24 @@ fn conflicting_socket_and_rest_prices_reject_the_recovery_batch() {
     assert!(error.message().contains("conflicting trade ID"));
     assert_eq!(orders.position(), 0);
 }
+
+#[test]
+fn socket_update_supersedes_a_stalled_recovery_position_check() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, index) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(3));
+    api.reply("accountInactiveOrders", json!({"orders": [
+        order_json(index, 700, "canceled", "2500.0", "1000.0")
+    ]}));
+    api.reply("account", account_reply("1000.0"));
+    let hold = api.hold_next("account");
+    socket.close();
+    api.expect_send();
+    api.expect("account");
+    // A new report contradicts the published closure. The stale position
+    // response stays blocked until the worker has rejected the contradiction.
+    socket.send(ws_order(index, 700, "canceled", "1500.0"));
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("inconsistent terminal quantity"), "{error}");
+    drop(hold);
+}

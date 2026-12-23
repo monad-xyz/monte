@@ -148,6 +148,10 @@ impl Recovery {
         }
     }
 
+    pub(in crate::lighter) fn has_updates(&self) -> bool {
+        !self.socket_orders.is_empty() || !self.socket_trades.is_empty()
+    }
+
     pub(in crate::lighter) fn reconcile(
         &mut self,
         orders: &mut LighterOrders,

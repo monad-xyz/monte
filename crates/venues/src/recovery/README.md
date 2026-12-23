@@ -210,7 +210,9 @@ Order reports and trade updates received during subscription or between
 order reads join the next REST batch, even across another disconnect.
 The subscription trade snapshot can include prior sessions and is ignored.
 Only the active orders endpoint certifies the current book. Socket updates
-cannot substitute for a successful history read.
+cannot substitute for a successful history read. New account evidence
+during the position check or final drain invalidates that request and
+requires another read within the original deadline.
 
 An unanswered placement can now stop the worker even when the account
 looks flat. The previous worker inferred rejection at timeout. The new

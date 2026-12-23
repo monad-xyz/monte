@@ -27,15 +27,12 @@
 
 use super::super::orders::{CancelAction, ClientIndex, MAX_BATCH, recovery::Recovery};
 use super::{Session, VENUE, open_session};
-use crate::live_session::{
-    Interrupt, SessionEnd, fatal, next_json, position_confirmed, retry_until,
-};
+use crate::live_session::{SessionEnd, fatal, next_json, position_confirmed, retry_until};
 use crate::recovery::{Action, Reply, Step, driver::SweepSchedule};
 use crate::worker::{WorkerCommand, now_timestamp_ns};
 use monte_execution::{ExecutionError, OrderEvent, RejectReason};
-use std::time::Duration;
-use tokio::time::timeout_at;
-use tokio::time::{Instant, sleep};
+use std::future::{pending, ready};
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 /// Trades read back before the oldest open order's submission, for clock
 /// skew between this host and the venue.
@@ -132,10 +129,14 @@ impl Session {
                     actions
                 }
                 Step::Position => {
-                    let read = timeout_at(deadline, self.rest.account())
-                        .await
-                        .map_err(|_| mismatch.take().map(fatal).unwrap_or_else(expired))?
-                        .and_then(|account| self.orders.account_position(&account));
+                    let rest = self.rest.clone();
+                    let Some(read) = self
+                        .monitor(&mut recovery, deadline, rest.account())
+                        .await?
+                    else {
+                        continue;
+                    };
+                    let read = read.and_then(|account| self.orders.account_position(&account));
                     mismatch = position_confirmed(
                         VENUE,
                         read.clone(),
@@ -157,6 +158,14 @@ impl Session {
                             return Err(expired());
                         }
                     }
+                    // Check frames already queued behind the position reply.
+                    if self
+                        .monitor(&mut recovery, deadline, ready(()))
+                        .await?
+                        .is_none()
+                    {
+                        continue;
+                    }
                     recovery.episode.reply(Reply::Drained).map_err(fatal)?
                 }
                 Step::Arm => return Err(fatal(ExecutionError::new("unexpected Lighter re-arm"))),
@@ -170,17 +179,8 @@ impl Session {
                 (Step::Read, Some(Step::Read))
                     | (Step::Position, Some(Step::Position | Step::Read))
             ) {
-                match timeout_at(deadline, self.idle(self.limits.poll, &mut recovery)).await {
-                    Ok(Ok(())) => {}
-                    Err(_) => return Err(mismatch.map(fatal).unwrap_or_else(expired)),
-                    Ok(Err(Interrupt::Shutdown)) => return Err(SessionEnd::Shutdown),
-                    Ok(Err(Interrupt::Failed(e))) => return Err(fatal(e)),
-                    Ok(Err(Interrupt::Lost(reason))) => {
-                        eprintln!("Lighter connection lost again ({reason})");
-                        self.orders.lose_connection(now_timestamp_ns());
-                        recovery.episode.lost().map_err(fatal)?;
-                    }
-                }
+                let poll = (Instant::now() + self.limits.poll).min(recovery.episode.deadline());
+                self.monitor(&mut recovery, poll, pending::<()>()).await?;
             }
         }
         self.last_frame = Instant::now();
@@ -250,24 +250,44 @@ impl Session {
         .map_err(|e| fatal(ExecutionError::new(e)))
     }
 
-    /// Wait `duration`, answering the socket and the strategy's requests.
-    async fn idle(&mut self, duration: Duration, recovery: &mut Recovery) -> Result<(), Interrupt> {
-        let until = sleep(duration);
-        tokio::pin!(until);
+    /// A new observation supersedes a position check or final drain. During
+    /// a poll wait for another read, retain it for the already scheduled batch.
+    async fn monitor<T>(
+        &mut self,
+        recovery: &mut Recovery,
+        until: Instant,
+        operation: impl Future<Output = T>,
+    ) -> Result<Option<T>, SessionEnd> {
+        let timer = sleep_until(until);
+        tokio::pin!(operation, timer);
         loop {
             tokio::select! {
-                _ = &mut until => return Ok(()),
-                // Only consume evidence when another ledger read is pending.
-                // A position-only retry leaves frames for the live worker.
-                frame = next_json(&mut self.socket, VENUE), if recovery.episode.step == Some(Step::Read) => {
-                    let message = frame.map_err(Interrupt::Lost)?;
-                    if let Some(error) = super::error_frame(&message) {
-                        return Err(Interrupt::Lost(format!("Lighter recovery socket error: {error}")));
-                    }
+                biased;
+                // Return to the deadline check even on a continuously busy socket.
+                _ = &mut timer => return Ok(None),
+                frame = next_json(&mut self.socket, VENUE) => {
+                    let message = frame.and_then(|message| match super::error_frame(&message) {
+                        Some(error) => Err(format!("Lighter recovery socket error: {error}")),
+                        None => Ok(message),
+                    });
+                    let message = match message {
+                        Ok(message) => message,
+                        Err(reason) => {
+                            eprintln!("Lighter connection lost again ({reason})");
+                            self.orders.lose_connection(now_timestamp_ns());
+                            recovery.episode.lost().map_err(fatal)?;
+                            return Ok(None);
+                        }
+                    };
                     recovery.observe(message, self.orders.units().market_index);
+                    if recovery.has_updates() && recovery.episode.step != Some(Step::Read) {
+                        recovery.episode.invalidate().map_err(fatal)?;
+                        return Ok(None);
+                    }
                 }
+                result = &mut operation => return Ok(Some(result)),
                 command = self.commands.recv() => {
-                    let command = command.ok_or(Interrupt::Shutdown)?;
+                    let command = command.ok_or(SessionEnd::Shutdown)?;
                     self.output.answered_locally(&command);
                     self.on_recovery_command(command);
                 }
