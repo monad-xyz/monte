@@ -1837,3 +1837,64 @@ fn unknown_status_can_identify_a_retained_trade_without_another_history_page() {
     ));
     assert_eq!(rec.episode.step, Some(Step::Position));
 }
+
+#[test]
+fn invalid_partial_history_only_constrains_its_owner() {
+    for quantity in [Value::Null, json!("0"), json!("invalid"), json!("0.00001")] {
+        for matched in [false, true] {
+            for delayed in [false, true] {
+                let mut orders = test_orders();
+                let submit = orders
+                    .prepare_submit(&submit_req("a", Side::Buy, 50000., 0.002, true))
+                    .unwrap();
+                let mut rec = recovery(&orders);
+                let row = serde_json::from_value(json!({
+                    "order_id": "v1", "status": "PARTIAL", "filled_quantity": quantity,
+                }))
+                .unwrap();
+                rec.remember_history(vec![row]);
+                if delayed {
+                    assert!(read(&mut rec, &mut orders, &[], &[]).is_empty());
+                    assert_eq!(rec.episode.step, Some(Step::Read));
+                    rec.episode.lost().unwrap();
+                    rec.episode
+                        .reply(crate::recovery::Reply::Connected)
+                        .unwrap();
+                }
+                let trade = serde_json::from_value(json!({
+                    "trade_id": "t", "order_id": if matched { "v1" } else { "v2" },
+                    "client_order_id": submit.client_order_id,
+                    "price": "50000", "quantity": "0.002",
+                }))
+                .unwrap();
+                let snapshot = rec.open(&mut orders, &[], &[]).unwrap();
+                let result = rec.reconcile(&mut orders, snapshot, &[trade], &mut vec![], 10);
+                if matched {
+                    assert!(result.is_err(), "{quantity:?} delayed={delayed}");
+                    orders.check_position(0.).unwrap();
+                } else {
+                    let events = result.unwrap();
+                    assert_eq!(events.len(), 2);
+                    assert!(matches!(events[1].event, OrderEvent::Filled { .. }));
+                    assert_eq!(rec.episode.step, Some(Step::Position));
+                    orders.check_position(0.002).unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_private_partial_fails_before_binding() {
+    let mut orders = test_orders();
+    orders
+        .prepare_submit(&submit_req("a", Side::Buy, 50000., 0.002, true))
+        .unwrap();
+    let mut rec = recovery(&orders);
+    let row = serde_json::from_value(json!({"order_id": "v1", "status": "PARTIAL"})).unwrap();
+    let snapshot = rec.open(&mut orders, &[], &[]).unwrap();
+    let err = rec
+        .reconcile(&mut orders, snapshot, &[], &mut vec![row], 10)
+        .unwrap_err();
+    assert!(err.to_string().contains("missing cumulative size"), "{err}");
+}

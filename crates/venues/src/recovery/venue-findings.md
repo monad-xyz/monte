@@ -55,9 +55,6 @@ history window is complete. A matching position cannot establish either.
 
 ### Identity, relevance and publication
 
-- In [Travix recovery](../travix/orders/recovery.rs), a client-less historical
-  partial report missing its cumulative size can fail validation before we know if
-  it belongs to the session. Test matching and unrelated histories separately.
 - The [Lighter experiment](../lighter/orders/recovery.rs) relies on client
   indexes and the session's prior trade IDs. The manager checks contradictory
   replays within an episode. Across episodes it only sees trades the session
@@ -77,6 +74,13 @@ The following regressions run in the default suite. Run them separately with
 | Travix late binding | Splitting the page reversed executions 1 and 2. Execution 1 carried `left_book`. | The [ledger](ledger.rs) orders retained and current trades together. Execution 2 removes the order. An unknown status can also supply a binding. |
 | Hyperliquid before group binding | A partial cancellation without a client ID triggered an untracked fill error. | The [recovery book](../hyperliquid/orders/recovery_book.rs) compares terminal quantities with the current group projection. Losing the projection restores the requirement to account for the execution. |
 | Hyperliquid after group commit | A stale open row, partial cancellation and duplicate trade triggered a stop on reconnect. | [Group settlement](../hyperliquid/orders/settle.rs) remembers IDs with any execution. Only full execution affects the choice between expiry and cancel acceptance. |
+
+The [Travix adapter tests](../travix/order_entry_tests.rs) also cover missing,
+zero, malformed and off-grid partial sizes. In
+`invalid_partial_history_only_constrains_its_owner`, the matching trade
+arrives in the same read or after a reconnect. In both cases the error
+prevents publication only when the trade identifies the historical order
+as ours. A private report with a missing partial size fails immediately.
 
 ## Protection and progress
 

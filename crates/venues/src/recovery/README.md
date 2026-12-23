@@ -281,6 +281,10 @@ Unresolved executions and private reports block resumption. History can
 include earlier sessions, so an unmatched historical report only constrains
 an order once the venue ID matches. A historical closure still takes effect
 if the first matching row is a stale open order several reads later.
+The adapter distinguishes a valid absent cumulative size from a malformed
+one. The ledger retains a historical quantity error with the venue ID and
+rejects the entire batch that links it to the session. An invalid private
+report fails immediately, even before the order is identified.
 
 An order may have multiple observations in one batch. Acknowledgments
 establish identity, while only the current open-orders read can confirm

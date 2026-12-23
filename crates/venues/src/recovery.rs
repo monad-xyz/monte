@@ -68,7 +68,9 @@ pub(crate) enum VenueFact {
         side: Option<Side>,
     },
     Report {
-        cumulative: Option<u64>,
+        // An absent total can be valid. A malformed one invalidates the
+        // batch as soon as the report is known to concern this session.
+        cumulative: Result<Option<u64>, &'static str>,
         end: Option<OrderEnd>,
         history: bool,
     },

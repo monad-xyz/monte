@@ -320,9 +320,16 @@ impl Ledger {
         for (venue, facts) in std::mem::take(&mut self.pending) {
             let owner = self.bindings.owners.get(&venue);
             let Some(order) = owner.and_then(|id| self.orders.get_mut(id)) else {
-                complete &= facts
-                    .iter()
-                    .all(|fact| matches!(fact, VenueFact::Report { history: true, .. }));
+                for fact in &facts {
+                    match fact {
+                        VenueFact::Report { history: true, .. } if owner.is_none() => continue,
+                        VenueFact::Report { cumulative, history, .. } => {
+                            (*cumulative)?;
+                            complete &= *history;
+                        }
+                        VenueFact::Trade { .. } => complete = false,
+                    }
+                }
                 self.pending.insert(venue, facts);
                 continue;
             };
@@ -331,6 +338,7 @@ impl Ledger {
                     cumulative, end, ..
                 } = fact
                 {
+                    let cumulative = cumulative?;
                     if let Some(qty) = cumulative {
                         order.fills.observe(order.quantity, qty, false)?;
                     }

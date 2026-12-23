@@ -1240,7 +1240,7 @@ fn binding_resolves_pending_execution_and_closure_without_a_trade_replay() {
     let mut m = connected(Policy::Keep, vec![buy("a")]);
     let mut page = snapshot(0, vec![]);
     page.unattributed.push(("a".into(), VenueFact::Report {
-        cumulative: Some(3), end: Some(OrderEnd::Canceled), history: true,
+        cumulative: Ok(Some(3)), end: Some(OrderEnd::Canceled), history: true,
     }));
     page.unattributed.push(("a".into(), VenueFact::Trade {
         side: None,
@@ -1256,12 +1256,35 @@ fn binding_resolves_pending_execution_and_closure_without_a_trade_replay() {
 }
 
 #[test]
+fn late_binding_rejects_invalid_history_before_publishing_a_fill() {
+    for via_snapshot in [false, true] {
+        let mut m = connected(Policy::Keep, vec![buy("a")]);
+        let mut page = snapshot(0, vec![]);
+        page.unattributed.push(("a".into(), VenueFact::Report {
+            cumulative: Err("invalid history"), end: None, history: true,
+        }));
+        assert_eq!(reply(&mut m, 2, Reply::Snapshot(page)), [Action::Request(3, Step::Read)]);
+        let trade = fill("a", "t", 10);
+        let actions = if via_snapshot {
+            let mut page = snapshot(10, vec![]);
+            page.fills.push(trade);
+            reply(&mut m, 3, Reply::Snapshot(page))
+        } else {
+            m.apply(3, Input::Trade(trade))
+        };
+        assert_eq!(actions, [Action::CancelMarket, Action::Stop("invalid history")]);
+        assert_eq!(m.ledger.position, 0);
+        assert!(!m.tracks_trade("t"));
+    }
+}
+
+#[test]
 fn only_session_evidence_blocks_resume_while_unmatched() {
     for history in [false, true] {
         let mut m = connected(Policy::Keep, vec![]);
         let mut page = snapshot(0, vec![]);
         page.unattributed.push(("old".into(), VenueFact::Report {
-            cumulative: Some(2), end: None, history,
+            cumulative: Ok(Some(2)), end: None, history,
         }));
         let step = if history { Step::Drain } else { Step::Read };
         assert_eq!(reply(&mut m, 2, Reply::Snapshot(page)), [Action::Request(3, step)]);
@@ -1411,7 +1434,7 @@ fn identity_resolves_a_retained_terminal_report_before_expiry() {
     page.unattributed.push((
         "v".into(),
         VenueFact::Report {
-            cumulative: Some(0),
+            cumulative: Ok(Some(0)),
             end: Some(OrderEnd::Canceled),
             history: false,
         },
