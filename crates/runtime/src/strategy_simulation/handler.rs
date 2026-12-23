@@ -64,7 +64,7 @@ pub(crate) struct SimulationReplayHandler {
 
 impl SimulationReplayHandler {
     pub(crate) fn new(
-        runner: SimulationRunner,
+        mut runner: SimulationRunner,
         start_ns: Timestamp,
         profile_enabled: bool,
     ) -> Self {
@@ -74,6 +74,17 @@ impl SimulationReplayHandler {
         let mut profile = SimulationHandlerProfile::default();
         #[cfg(feature = "profiling")]
         profile.set_enabled(profile_enabled);
+        // This private single-case replay consumes orders and marks, never
+        // the sequence of raw Signal notifications. Keep mark inputs eager.
+        let engine = &mut runner.engine;
+        engine.market_data.signal_graph.configure_packet_valuations(
+            engine
+                .strategy
+                .actors()
+                .iter()
+                .flat_map(|actor| actor.valuations()),
+            engine.pnl_mark_signals.values(),
+        );
         Self {
             runner,
             funding: Schedule::new(),
