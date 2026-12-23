@@ -1187,6 +1187,10 @@ struct MockSocket {
 
 impl MockSocket {
     fn start() -> Self {
+        Self::with_taker_gate(None)
+    }
+
+    fn with_taker_gate(mut gate: Option<tokio::sync::oneshot::Receiver<()>>) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -1211,6 +1215,11 @@ impl MockSocket {
             runtime.block_on(async move {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                 while let Ok((stream, _)) = listener.accept().await {
+                    // The fourth connection is the replacement taker on split keys.
+                    let taker_reconnect = shared.lock().unwrap().len() == 3;
+                    if taker_reconnect && let Some(wait) = gate.take() {
+                        let _ = wait.await;
+                    }
                     let (to_client, from_test) = tokio::sync::mpsc::unbounded_channel();
                     let mut connections = shared.lock().unwrap();
                     if let Some(late) = shared_late.lock().unwrap().take() {
@@ -1591,6 +1600,7 @@ impl MockApi {
                         .unwrap();
                 }
                 let (status, body) = match reply {
+                    Some(body) if body == "disconnect" => continue,
                     Some(body) => ("200 OK", body.to_string()),
                     None => (
                         "404 Not Found",
@@ -3275,7 +3285,8 @@ fn refused_split_sweep_refreshes_the_originating_nonce_before_retry() {
 }
 
 fn recover_split_maker(refuse: bool) {
-    let socket = MockSocket::start();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let socket = MockSocket::with_taker_gate(Some(wait));
     let api = MockApi::start();
     let mut venue = spawn(split_live_config(&socket, &api), Duration::from_secs(2)).unwrap();
     socket.expect_subscription("account_tx");
@@ -3300,7 +3311,10 @@ fn recover_split_maker(refuse: bool) {
         ]}),
     );
     socket.close();
-    let sweep = api.expect_send().txs();
+    // A stalled secondary handshake cannot delay protection on the maker key.
+    let sweep = api.try_expect("sendTx", Duration::from_secs(1))
+        .expect("maker cancel blocked by taker handshake").txs();
+    release.send(()).unwrap();
     assert_eq!(sweep[0].1["Nonce"], 41);
     assert_eq!(sweep[0].1["ApiKeyIndex"], 6);
     assert_eq!(sweep[0].0, super::tx::TX_TYPE_CANCEL_ORDER);
@@ -3953,4 +3967,32 @@ fn queued_report_contradicting_rest_prevents_expiry() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(2));
     }
+}
+
+#[test]
+fn lost_rest_sweep_does_not_block_sends_after_a_live_refusal() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, index) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(3));
+    api.replies("sendTx", vec![json!("disconnect"), json!("accept")]);
+    api.replies("nextNonce", vec![json!({"nonce":41}), json!({"nonce":42})]);
+    api.reply("accountInactiveOrders", json!({"orders": [
+        order_json(index, 700, "canceled", "2500.0", "1000.0")
+    ]}));
+    api.reply("account", account_reply("1000.0"));
+    socket.close();
+    for nonce in [41, 42] {
+        assert_eq!(api.expect_send().txs()[0].1["Nonce"], nonce);
+    }
+    wait_for_events(&mut venue, |events| !events.is_empty());
+    api.expect("account");
+    // Wait for the live loop to service a frame after the final account check.
+    socket.send_ping(vec![7]);
+    assert_eq!(socket.expect_pong(), [7]);
+    socket.send_replies(vec![json!({"error":{"code":21739,"message":"margin"}})]);
+    venue.submit(submit("o2", Side::Buy, 0.0098, 2500.0)).unwrap();
+    assert_eq!(socket.expect_send().txs()[0].1["Nonce"], 43);
+    wait_for_events(&mut venue, |events| !events.is_empty());
+    venue.submit(submit("o3", Side::Buy, 0.0098, 2500.0)).unwrap();
+    assert_eq!(socket.expect_send().txs()[0].1["Nonce"], 43);
 }

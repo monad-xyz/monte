@@ -916,6 +916,15 @@ impl LighterOrders {
         self.apply_send_reply_view(batch, reply, now)
     }
 
+    /// A failed REST send has no socket reply to wait for. Its nonce may
+    /// have been consumed, so the next sweep must read it from the venue.
+    pub(super) fn abandon_sweep(&mut self, request_id: &str) {
+        if let Some(pos) = self.in_flight.iter().position(|batch| batch.id == request_id) {
+            let batch = self.in_flight.remove(pos).expect("matched sweep");
+            self.keys[batch.key].next_nonce = None;
+        }
+    }
+
     /// The reply to the in-flight batch identified by `request_id`. An error is fatal.
     pub(crate) fn on_send_reply_for(
         &mut self,

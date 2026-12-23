@@ -461,7 +461,7 @@ impl Session {
         let mut interrupted = false;
         let mut end = self.trade().await;
         while let SessionEnd::Disconnected(reason) = end {
-            end = match shutdown.during(self.recover(reason)).await {
+            end = match shutdown.during(Box::pin(self.recover(reason))).await {
                 Ok(()) => self.trade().await,
                 Err(SessionEnd::Shutdown) => {
                     interrupted = true;
@@ -948,7 +948,13 @@ async fn sweep_key(
         orders.reset_nonce(key, nonce);
         orders.cancel_all_batch(key, now_timestamp_ns())?
     };
-    let reply = rest.send(&batch).await?;
+    let reply = match rest.send(&batch).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            orders.lock().await.abandon_sweep(&batch.id);
+            return Err(error);
+        }
+    };
     let refused = matches!(reply, SendReply::Refused { .. });
     orders
         .lock()

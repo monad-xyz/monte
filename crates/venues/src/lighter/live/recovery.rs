@@ -90,19 +90,10 @@ impl Session {
                         let active = rest.active_orders(Some(market), &token).await;
                         (inactive, trades, active)
                     };
-                    let pending = recovery.episode.manager.pending_sweep();
-                    let mut schedule = SweepSchedule::new(self.limits.poll);
-                    let (inactive, trades, active) = timeout_at(
-                        deadline,
-                        schedule.during(read, async || {
-                            if let Some(action) = &pending {
-                                self.sweep(&recovery, action, false).await?;
-                            }
-                            Ok::<_, SessionEnd>(())
-                        }),
-                    )
-                    .await
-                    .map_err(|_| mismatch.take().map(fatal).unwrap_or_else(expired))??;
+                    let (inactive, trades, active) =
+                        timeout_at(deadline, self.protected(&recovery, read))
+                            .await
+                            .map_err(|_| mismatch.take().map(fatal).unwrap_or_else(expired))??;
                     let read = |result: Result<Vec<serde_json::Value>, String>| {
                         result
                             .inspect_err(|e| eprintln!("Lighter recovery read failed: {e}"))
@@ -182,6 +173,22 @@ impl Session {
                 self.sweep(&recovery, &action, step == Step::Connect)
                     .await?;
             }
+            // The secondary transport is only needed for live submissions.
+            // Start protection first and keep sweeping through its handshake.
+            if step == Step::Connect && self.taker.is_some() {
+                let url = self.websocket_url.clone();
+                let until = recovery.episode.deadline();
+                let connect = retry_until(until, "Lighter taker reconnect", async || {
+                    super::connect(&url).await
+                });
+                let socket = timeout_at(until, self.protected(&recovery, connect))
+                    .await
+                    .map_err(|_| expired())??
+                    .map_err(|e| fatal(ExecutionError::new(e)))?;
+                let taker = self.taker.as_mut().expect("split-key session");
+                taker.socket = socket;
+                taker.last_frame = Instant::now();
+            }
             if matches!(
                 (step, recovery.episode.step),
                 (Step::Read, Some(Step::Read))
@@ -208,11 +215,23 @@ impl Session {
             recovery.observe(message, market)
         })
         .await?;
-        if let Some(taker) = &mut self.taker {
-            taker.socket = super::connect(&self.websocket_url).await?;
-            taker.last_frame = Instant::now();
-        }
         Ok(())
+    }
+
+    async fn protected<T>(
+        &mut self,
+        recovery: &Recovery,
+        operation: impl Future<Output = T>,
+    ) -> Result<T, SessionEnd> {
+        let pending = recovery.episode.manager.pending_sweep();
+        SweepSchedule::new(self.limits.poll)
+            .during(Box::pin(operation), async || {
+                if let Some(action) = &pending {
+                    Box::pin(self.sweep(recovery, action, false)).await?;
+                }
+                Ok(())
+            })
+            .await
     }
 
     async fn sweep(
