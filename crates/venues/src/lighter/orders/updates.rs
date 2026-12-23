@@ -307,7 +307,12 @@ impl LighterOrders {
             | "canceled-invalid-balance"
             | "canceled-position-not-allowed"
             | "canceled-reduce-only"
-                if !self.orders[&index].accepted && self.orders[&index].filled == 0 =>
+                if !self.orders[&index].accepted
+                    && self.orders[&index].filled == 0
+                    // Its trades can still be on their way.
+                    && update
+                        .filled_base_amount
+                        .is_none_or(|filled| self.units.reported_quantity(filled) == Ok(0)) =>
             {
                 return self.reject_order(index, update.status, at, events);
             }

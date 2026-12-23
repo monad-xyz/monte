@@ -947,6 +947,52 @@ fn an_ended_order_waits_for_its_trades_and_an_ioc_remainder_expires() {
     assert_eq!(orders.position(), -10_000);
 }
 
+/// Lighter checks margin after every trade, so a taker can fill in part and
+/// then be cancelled for margin. Its update can arrive before the trades, and
+/// what it filled still counts.
+#[test]
+fn a_taker_cancelled_for_margin_after_a_partial_fill_waits_for_its_trades() {
+    let mut orders = orders();
+    orders
+        .submit(&ioc("i1", Side::Sell, 0.0097, 2500.0), NOW)
+        .unwrap();
+    let batch = take(&mut orders);
+    send(&mut orders, &batch);
+    let ended = events(
+        &mut orders,
+        update(order_json(
+            index(1),
+            281_474_976_710_700,
+            "canceled-margin-not-allowed",
+            "2500.0",
+            "1000.0",
+        )),
+    );
+    assert!(
+        matches!(ended.as_slice(), [OrderEvent::Accepted { .. }]),
+        "{ended:?}"
+    );
+    let filled = events(
+        &mut orders,
+        trades(vec![trade_json(
+            3,
+            index(1),
+            281_474_976_710_700,
+            Side::Sell,
+            "1000.0",
+            false,
+        )]),
+    );
+    assert!(
+        matches!(
+            filled.as_slice(),
+            [OrderEvent::Filled { quantity, .. }, OrderEvent::Expired { .. }] if *quantity == 1000.0
+        ),
+        "{filled:?}"
+    );
+    assert_eq!(orders.position(), -10_000);
+}
+
 /// What the order state cannot explain is fatal: a fill of an order this run
 /// did not place, a liquidation of the account, or trades past an order's
 /// size.
