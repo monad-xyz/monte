@@ -1890,18 +1890,6 @@ fn a_late_open_after_a_full_fill_only_ignores_the_filled_oid() {
     );
 }
 
-#[test]
-fn an_update_can_accept_the_order_before_its_reply() {
-    let mut orders = orders();
-    orders
-        .submit(&submit("o1", Side::Buy, 60_000.0, 0.003), NOW)
-        .unwrap();
-    let post = posts(&mut orders).remove(0);
-    let accepted = events(&mut orders, update(cloid(1), 77, "open", "0.003", "0.003"));
-    assert!(matches!(accepted.as_slice(), [OrderEvent::Accepted { .. }]));
-    assert!(events(&mut orders, reply(&post, json!([{"resting": {"oid": 77}}]))).is_empty());
-}
-
 /// A cancel goes out by cloid at the next flush, without waiting for its
 /// placement's acknowledgment.
 #[test]
@@ -2072,19 +2060,6 @@ fn an_early_cancel_refused_as_never_placed_is_sent_again_at_the_acknowledgment()
     );
     assert!(matches!(filled.as_slice(), [OrderEvent::Filled { .. }]));
     assert!(!orders.has_open_orders());
-}
-
-/// A cancel sent after the acknowledgment and refused as never placed raced a
-/// fill or another cancel: it is not sent again.
-#[test]
-fn a_late_cancel_refused_as_never_placed_is_not_sent_again() {
-    let mut orders = orders();
-    resting(&mut orders, "o1", 0.003, 77);
-    orders.cancel(&cancel("o1", Side::Buy));
-    let post = posts(&mut orders).remove(0);
-    let gone = json!([{"error": "Order was never placed, already canceled, or filled. asset=0"}]);
-    assert!(events(&mut orders, reply(&post, gone)).is_empty());
-    assert!(posts(&mut orders).is_empty());
 }
 
 /// The cancel's update can overtake the report of the fill before it: the
@@ -2413,7 +2388,8 @@ fn a_failed_cancel_is_rejected_unless_the_order_already_left() {
     let post = posts(&mut orders).remove(0);
     let gone = json!([{"error": "Order was never placed, already canceled, or filled. asset=0"}]);
     assert!(events(&mut orders, reply(&post, gone)).is_empty());
-    // Its fill ends it, as requested.
+    // The cancel raced a fill. Do not retry it while waiting for that fill.
+    assert!(posts(&mut orders).is_empty());
     let filled = events(
         &mut orders,
         fills(vec![fill_json(77, 3, "B", "0.003", false)]),

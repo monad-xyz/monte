@@ -779,3 +779,59 @@ pub(crate) fn assert_live_replay_equivalence(
         replay_engine.on_after_packet();
     }
 }
+
+pub(crate) async fn assert_recent_block_verification<V: crate::onchain::OnchainVenue>(
+    number: u64,
+    setup: impl FnOnce(String) -> (V, V::State),
+) {
+    use crate::onchain::BlockRef;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"boom"}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+
+    let (venue, mut state) = setup(format!("http://{addr}"));
+
+    let old = BlockRef {
+        number,
+        hash: format!("0x{:064x}", number),
+        timestamp_ns: 1_700_000_000_000_000_000,
+    };
+    venue.verify(&mut state, &old).await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "old block must not hit RPC");
+
+    let now_ns = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )
+    .unwrap();
+    let recent = BlockRef {
+        number,
+        hash: format!("0x{:064x}", number),
+        timestamp_ns: now_ns,
+    };
+    venue.verify(&mut state, &recent).await.unwrap();
+    assert!(
+        hits.load(Ordering::SeqCst) > 0,
+        "recent block must attempt RPC and swallow errors non-fatally"
+    );
+    server.abort();
+}

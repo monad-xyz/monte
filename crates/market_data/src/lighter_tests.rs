@@ -688,83 +688,86 @@ fn sequence_gap_unseeds_resubscribes_and_resumes_on_fresh_snapshot() {
     );
 }
 
+async fn sequence_gap_server(contiguous_before_gap: bool) -> (String, tokio::task::JoinHandle<()>) {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+        for _ in 0..3 {
+            let _ = next_json(&mut ws).await;
+        }
+
+        let snap = |nonce: i64| {
+            json!({
+                "channel": "order_book:4510",
+                "type": "subscribed/order_book",
+                "timestamp": now_ms,
+                "order_book": {
+                    "bids": [{"price": "4012.50", "size": "1.2500"}],
+                    "asks": [{"price": "4013.00", "size": "0.7500"}],
+                    "nonce": nonce
+                }
+            })
+        };
+        let delta = |begin_nonce: i64, nonce: i64| {
+            json!({
+                "channel": "order_book:4510",
+                "type": "update/order_book",
+                "timestamp": now_ms + 10,
+                "order_book": {
+                    "bids": [{"price": "4012.50", "size": "2.0000"}],
+                    "asks": [],
+                    "begin_nonce": begin_nonce,
+                    "nonce": nonce
+                }
+            })
+        };
+
+        for base in [10, 20, 30] {
+            ws.send(Message::Text(snap(base).to_string().into()))
+                .await
+                .unwrap();
+            let gap = if contiguous_before_gap {
+                ws.send(Message::Text(delta(base, base + 1).to_string().into()))
+                    .await
+                    .unwrap();
+                base + 5
+            } else {
+                base + 2
+            };
+            ws.send(Message::Text(delta(gap, gap + 1).to_string().into()))
+                .await
+                .unwrap();
+
+            // Only the third consecutive gap ends the session without a resubscription.
+            if base == 30 && !contiguous_before_gap {
+                break;
+            }
+            for _ in 0..2 {
+                let _ = next_json(&mut ws).await;
+            }
+        }
+        if contiguous_before_gap {
+            ws.send(Message::Text(snap(40).to_string().into()))
+                .await
+                .unwrap();
+            ws.send(Message::Close(None)).await.unwrap();
+        }
+        while ws.next().await.is_some() {}
+    });
+    (format!("ws://{addr}"), handle)
+}
+
 /// Three consecutive sequence gaps without a contiguous update between them
 /// exit the recorder with an error rather than resubscribing forever.
 #[test]
 fn three_consecutive_sequence_gaps_exit_the_recorder() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let now_ms = chrono::Utc::now().timestamp_millis();
-
-    let (ws_url, server_handle) = runtime.block_on(async {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-
-            for _ in 0..3 {
-                let _ = next_json(&mut ws).await;
-            }
-
-            let snap = |nonce: i64| {
-                json!({
-                    "channel": "order_book:4510",
-                    "type": "subscribed/order_book",
-                    "timestamp": now_ms,
-                    "order_book": {
-                        "bids": [{"price": "4012.50", "size": "1.2500"}],
-                        "asks": [{"price": "4013.00", "size": "0.7500"}],
-                        "nonce": nonce
-                    }
-                })
-            };
-            let delta = |begin_nonce: i64, nonce: i64| {
-                json!({
-                    "channel": "order_book:4510",
-                    "type": "update/order_book",
-                    "timestamp": now_ms + 10,
-                    "order_book": {
-                        "bids": [{"price": "4012.50", "size": "2.0000"}],
-                        "asks": [],
-                        "begin_nonce": begin_nonce,
-                        "nonce": nonce
-                    }
-                })
-            };
-
-            // Gap 1 -> resubscribe
-            ws.send(Message::Text(snap(10).to_string().into()))
-                .await
-                .unwrap();
-            ws.send(Message::Text(delta(12, 13).to_string().into()))
-                .await
-                .unwrap();
-            for _ in 0..2 {
-                let _ = next_json(&mut ws).await;
-            }
-
-            // Gap 2 -> resubscribe
-            ws.send(Message::Text(snap(20).to_string().into()))
-                .await
-                .unwrap();
-            ws.send(Message::Text(delta(22, 23).to_string().into()))
-                .await
-                .unwrap();
-            for _ in 0..2 {
-                let _ = next_json(&mut ws).await;
-            }
-
-            // Gap 3 -> recorder exits with error
-            ws.send(Message::Text(snap(30).to_string().into()))
-                .await
-                .unwrap();
-            ws.send(Message::Text(delta(32, 33).to_string().into()))
-                .await
-                .unwrap();
-            while ws.next().await.is_some() {}
-        });
-        (format!("ws://{addr}"), handle)
-    });
+    let (ws_url, server_handle) = runtime.block_on(sequence_gap_server(false));
 
     with_recorder_env(
         &runtime,
@@ -810,70 +813,7 @@ fn three_consecutive_sequence_gaps_exit_the_recorder() {
 #[test]
 fn contiguous_update_resets_consecutive_gap_counter() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let now_ms = chrono::Utc::now().timestamp_millis();
-
-    let (ws_url, server_handle) = runtime.block_on(async {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-
-            for _ in 0..3 {
-                let _ = next_json(&mut ws).await;
-            }
-
-            let snap = |nonce: i64| {
-                json!({
-                    "channel": "order_book:4510",
-                    "type": "subscribed/order_book",
-                    "timestamp": now_ms,
-                    "order_book": {
-                        "bids": [{"price": "4012.50", "size": "1.2500"}],
-                        "asks": [{"price": "4013.00", "size": "0.7500"}],
-                        "nonce": nonce
-                    }
-                })
-            };
-            let delta = |begin_nonce: i64, nonce: i64| {
-                json!({
-                    "channel": "order_book:4510",
-                    "type": "update/order_book",
-                    "timestamp": now_ms + 10,
-                    "order_book": {
-                        "bids": [{"price": "4012.50", "size": "2.0000"}],
-                        "asks": [],
-                        "begin_nonce": begin_nonce,
-                        "nonce": nonce
-                    }
-                })
-            };
-
-            // Three gaps, each preceded by a healthy contiguous delta that resets the counter.
-            for round in 0..3 {
-                let base = (round + 1) * 10;
-                ws.send(Message::Text(snap(base).to_string().into()))
-                    .await
-                    .unwrap();
-                ws.send(Message::Text(delta(base, base + 1).to_string().into()))
-                    .await
-                    .unwrap();
-                ws.send(Message::Text(delta(base + 5, base + 6).to_string().into()))
-                    .await
-                    .unwrap();
-                for _ in 0..2 {
-                    let _ = next_json(&mut ws).await;
-                }
-            }
-
-            ws.send(Message::Text(snap(40).to_string().into()))
-                .await
-                .unwrap();
-            ws.send(Message::Close(None)).await.unwrap();
-            while ws.next().await.is_some() {}
-        });
-        (format!("ws://{addr}"), handle)
-    });
+    let (ws_url, server_handle) = runtime.block_on(sequence_gap_server(true));
 
     with_recorder_env(
         &runtime,
