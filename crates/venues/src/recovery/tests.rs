@@ -1,6 +1,5 @@
 use super::*;
 use proptest::prelude::*;
-use std::collections::BTreeSet;
 
 fn config(policy: Policy) -> Config {
     Config {
@@ -43,6 +42,7 @@ pub(super) fn snapshot(position: i128, orders: Vec<(&str, Status)>) -> Snapshot 
             .map(|(id, status)| (id.into(), status))
             .collect(),
         fills: vec![],
+        canceled_untracked: BTreeSet::new(),
     }
 }
 
@@ -362,9 +362,20 @@ fn hyperliquid_late_open_invalidates_rearm_and_gets_an_immediate_cancel() {
         ]
     );
     assert!(m.apply(4, Input::Reply(3, Reply::Armed)).is_empty());
-    reply(&mut m, 5, Reply::Snapshot(snapshot(0, vec![])));
+    let mut read = snapshot(0, vec![]);
+    read.canceled_untracked.insert("other".into());
+    assert_eq!(
+        reply(&mut m, 5, Reply::Snapshot(read)),
+        [Action::CancelMarket, Action::Request(5, Step::Read)]
+    );
+    let mut read = snapshot(0, vec![]);
+    read.canceled_untracked.insert("late".into());
+    assert_eq!(
+        reply(&mut m, 6, Reply::Snapshot(read)),
+        [Action::Request(6, Step::Arm)]
+    );
     assert!(matches!(
-        reply(&mut m, 6, Reply::Failed).last(),
+        reply(&mut m, 7, Reply::Failed).last(),
         Some(Action::Stop(_))
     ));
 }
@@ -904,4 +915,66 @@ fn hyperliquid_in_flight_poll_can_finish_after_the_retry_budget() {
         reply(&mut m, 56, Reply::Snapshot(snapshot(10, vec![]))),
         [Action::Request(4, Step::Arm)]
     );
+}
+
+#[test]
+fn historical_reports_must_match_prior_fills_even_without_an_outstanding_order() {
+    let start = || {
+        let (mut m, _) = RecoveryManager::start(
+            config(Policy::Keep),
+            0,
+            10,
+            vec![],
+            vec![fill("a", "t", 10)],
+        );
+        reply(&mut m, 1, Reply::Connected);
+        m
+    };
+    for (id, venue) in [("a", "wrong"), ("wrong", "a")] {
+        for report in [
+            Input::Acknowledged(id.into(), venue.into()),
+            Input::Reply(
+                2,
+                Reply::Snapshot(snapshot(10, vec![(id, Status::Closed(venue.into(), 10))])),
+            ),
+        ] {
+            let mut m = start();
+            assert!(matches!(
+                m.apply(2, report).as_slice(),
+                [Action::CancelMarket, Action::Stop(_)]
+            ));
+        }
+    }
+    let mut m = start();
+    assert!(
+        m.apply(2, Input::Acknowledged("a".into(), "a".into()))
+            .is_empty()
+    );
+    let read = snapshot(10, vec![("a", Status::Closed("a".into(), 10))]);
+    assert_eq!(
+        reply(&mut m, 3, Reply::Snapshot(read)),
+        [Action::Request(3, Step::Drain)]
+    );
+    assert_eq!(reply(&mut m, 4, Reply::Drained), [Action::Resume]);
+}
+
+#[test]
+fn hyperliquid_shutdown_requires_confirmation_for_each_unexpected_order() {
+    let mut m = connected(Policy::SweepMarket, vec![]);
+    m.apply(2, Input::UnexpectedOpen("a".into()));
+    m.apply(3, Input::UnexpectedOpen("b".into()));
+    m.apply(4, Input::Shutdown);
+    for (now, venue) in [(5, "a"), (6, "b")] {
+        let mut read = snapshot(0, vec![]);
+        read.canceled_untracked.insert(venue.into());
+        let actions = reply(&mut m, now, Reply::Snapshot(read));
+        if venue == "a" {
+            assert_eq!(
+                actions,
+                [Action::CancelMarket, Action::Request(6, Step::Read)]
+            );
+        } else {
+            assert_eq!(actions, [Action::ShutdownComplete]);
+        }
+    }
 }

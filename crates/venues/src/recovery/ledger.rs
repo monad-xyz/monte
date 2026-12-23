@@ -103,16 +103,20 @@ struct Bindings {
 }
 
 impl Bindings {
-    fn bind(&mut self, id: &Id, venue: &VenueOrderId) -> Result<(), &'static str> {
+    fn check(&self, id: &Id, venue: &VenueOrderId) -> Result<(), &'static str> {
         if self.owners.get(venue).is_some_and(|owner| owner != id) {
             return Err("ambiguous venue order ID");
         }
-        if let Some(old) = self.venues.get(id) {
-            return if old == venue {
-                Ok(())
-            } else {
-                Err("conflicting venue order ID")
-            };
+        if self.venues.get(id).is_some_and(|old| old != venue) {
+            return Err("conflicting venue order ID");
+        }
+        Ok(())
+    }
+
+    fn bind(&mut self, id: &Id, venue: &VenueOrderId) -> Result<(), &'static str> {
+        self.check(id, venue)?;
+        if self.venues.contains_key(id) {
+            return Ok(());
         }
         self.owners.insert(venue.clone(), id.clone());
         self.venues.insert(id.clone(), venue.clone());
@@ -169,11 +173,12 @@ impl Ledger {
         venue: &VenueOrderId,
         out: &mut Vec<Action>,
     ) -> Result<(), &'static str> {
-        if let Some(order) = self.orders.get_mut(id) {
-            self.bindings.bind(id, venue)?;
-            order.accept(venue, out)?;
-        }
-        Ok(())
+        let Some(order) = self.orders.get_mut(id) else {
+            // Validate historical reports without adopting unknown orders.
+            return self.bindings.check(id, venue);
+        };
+        self.bindings.bind(id, venue)?;
+        order.accept(venue, out)
     }
 
     pub(super) fn fill(

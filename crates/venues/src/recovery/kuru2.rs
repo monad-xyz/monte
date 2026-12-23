@@ -7,7 +7,6 @@ use crate::kuru::KuruOrderEvent as Event;
 use crate::kuru::v2::{Kuru2Context, ReconcileObservation, slots::MAX_SLOTS};
 use crate::units::to_raw;
 use monte_execution::RejectReason;
-use std::collections::BTreeSet;
 
 /// The adapter must supply the finalized block it pinned the account read to.
 /// A block number from Multicall3 alone does not establish finality.
@@ -114,24 +113,28 @@ impl Read<'_> {
                     ..
                 } => {
                     let quantity = self.units(*quantity)?;
-                    if let Some(old) = seen.get(fill_id) {
-                        if old.order != *id || old.quantity != quantity {
-                            return Err("conflicting KURU2 trade");
-                        }
-                        continue;
+                    let prior = seen.get(fill_id);
+                    if prior.is_some_and(|old| old.order != *id || old.quantity != quantity) {
+                        return Err("conflicting KURU2 trade");
                     }
-                    let order = manager
-                        .ledger
-                        .orders
-                        .get(id)
-                        .ok_or("unattributed KURU2 fill")?;
+                    let Some(order) = manager.ledger.orders.get(id) else {
+                        if prior.is_some() {
+                            continue; // Historical replay outside the episode.
+                        }
+                        return Err("unattributed KURU2 fill");
+                    };
                     if order.side != *side {
                         return Err("wrong KURU2 fill side");
                     }
                     let total = totals.get_mut(id).unwrap();
-                    *total = total.checked_add(quantity).ok_or("KURU2 fill overflow")?;
+                    if prior.is_none() {
+                        *total = total.checked_add(quantity).ok_or("KURU2 fill overflow")?;
+                    }
                     if *left_book && *total != order.quantity {
                         return Err("KURU2 terminal fill disagrees with raw order size");
+                    }
+                    if prior.is_some() {
+                        continue;
                     }
                     let fill = Fill {
                         order: id.clone(),
@@ -433,23 +436,27 @@ fn recovery_shutdown_requires_sweep_confirmation_and_balance() {
     assert_eq!(m.kuru2_read(5, 5, &evidence), [Action::ShutdownComplete]);
 }
 
+fn passive_fill(side: Side, left_book: bool) -> Event {
+    Event::Filled {
+        timestamp: 1,
+        internal_order_id: "maker".into(),
+        fill_id: crate::kuru::v2::fill_id(17),
+        side,
+        price: 1.0,
+        quantity: 0.03,
+        fee_quote: 0.0,
+        transaction_hash: None,
+        left_book,
+    }
+}
+
 #[test]
 fn recovery_replays_passive_fills_once_across_balance_retries() {
     let ctx = context(SlotBook::with_occupants(&[(0, 42)]));
     let mut order = buy("maker");
     order.state = OrderState::Accepted("42".into());
     let mut m = connected(Policy::Kuru2, vec![order]);
-    let fill = Event::Filled {
-        timestamp: 1,
-        internal_order_id: "maker".into(),
-        fill_id: crate::kuru::v2::fill_id(17),
-        side: Side::Buy,
-        price: 1.0,
-        quantity: 0.03,
-        fee_quote: 0.0,
-        transaction_hash: None,
-        left_book: false,
-    };
+    let fill = passive_fill(Side::Buy, false);
     let events = [fill.clone(), fill];
     let account = observation(vec![OccupiedSlot {
         slot: 0,
@@ -472,4 +479,29 @@ fn recovery_replays_passive_fills_once_across_balance_retries() {
         [Action::Request(4, Step::Drain)]
     );
     assert_eq!(m.ledger.position, 3);
+}
+
+#[test]
+fn recovery_checks_side_and_terminal_evidence_on_replayed_trades() {
+    let ctx = context(SlotBook::with_occupants(&[(0, 42)]));
+    let account = observation(vec![OccupiedSlot {
+        slot: 0,
+        order_id: 42,
+    }]);
+    for conflicting in [
+        passive_fill(Side::Sell, false),
+        passive_fill(Side::Buy, true),
+    ] {
+        let mut order = buy("maker");
+        order.state = OrderState::Accepted("42".into());
+        let mut m = connected(Policy::Kuru2, vec![order]);
+        let events = [passive_fill(Side::Buy, false), conflicting];
+        let mut evidence = read(&ctx, &account, &events);
+        evidence.size_decimals = 2;
+        assert!(matches!(
+            m.kuru2_read(2, 2, &evidence).last(),
+            Some(Action::Stop(_))
+        ));
+        assert_eq!(m.ledger.position, 0);
+    }
 }

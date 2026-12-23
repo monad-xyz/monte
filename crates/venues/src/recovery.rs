@@ -13,7 +13,7 @@
 //! Deliberately test-only until adapters can shadow these decisions.
 
 use monte_core::{InternalOrderId as Id, Side, Timestamp, VenueOrderId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod ledger;
 use ledger::{Ledger, Order, OrderState};
@@ -68,6 +68,8 @@ enum Status {
 struct Snapshot {
     orders: BTreeMap<Id, Status>,
     fills: Vec<Fill>,
+    // Explicit cancellation evidence for orders without a local request.
+    canceled_untracked: BTreeSet<VenueOrderId>,
     // False for incomplete pagination or unresolved attribution (including
     // identical modifies). Net position alone cannot verify fill history.
     history_complete: bool,
@@ -147,6 +149,7 @@ enum CancelOutcome {
 struct RecoveryManager {
     config: Config,
     ledger: Ledger,
+    unexpected_open: BTreeSet<VenueOrderId>,
     reconnect_deadline: Timestamp,
     settle_deadline: Option<Timestamp>,
     position_deadline: Option<Timestamp>,
@@ -170,6 +173,7 @@ impl RecoveryManager {
             reconnect_deadline: now.saturating_add(config.reconnect_ns),
             config,
             ledger: Ledger::default(),
+            unexpected_open: BTreeSet::new(),
             settle_deadline: None,
             position_deadline: None,
             pending: None,
@@ -299,6 +303,9 @@ impl RecoveryManager {
                     self.config.policy,
                     Policy::SweepMarket | Policy::SweepSingleKey
                 ) {
+                    if self.config.policy == Policy::SweepMarket {
+                        self.unexpected_open.insert(venue.clone());
+                    }
                     out.push(Action::CancelVenueOrder(venue));
                     if self.pending != Some(Step::Connect) {
                         self.request(Step::Read, &mut out);
@@ -387,8 +394,12 @@ impl RecoveryManager {
             _ => return Err("unexpected recovery evidence"),
         };
         let keep = self.config.policy.keeps_resting() && !self.shutdown;
-        let settled = self.ledger.reconcile(&snapshot, keep, out)?;
-        let has_active = self.ledger.orders.values().any(Order::active);
+        let orders_settled = self.ledger.reconcile(&snapshot, keep, out)?;
+        self.unexpected_open
+            .retain(|id| !snapshot.canceled_untracked.contains(id));
+        let settled = orders_settled && self.unexpected_open.is_empty();
+        let has_active =
+            !self.unexpected_open.is_empty() || self.ledger.orders.values().any(Order::active);
         if !settled
             && self.settle_deadline.is_some_and(|deadline| now >= deadline)
             && self.position_deadline.is_none()
