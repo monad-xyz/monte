@@ -781,6 +781,44 @@ fn cumulative_fills_allow_rounding_but_require_the_last_size_step() {
     }
 }
 
+fn assert_recovery_stopped(server: &FakeServer, venue: &mut crate::WorkerVenue, reason: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Err(err) = venue.check_health() {
+            assert!(err.to_string().contains(reason), "{err}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "expected {reason}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(server.state.lock().unwrap().mass_cancel_count, 1);
+}
+
+#[test]
+fn failed_switch_refresh_during_uncertain_submit_stops_and_sweeps() {
+    let server = FakeServer::start(FakeState {
+        reject_next_place: Some((503, String::new())),
+        ..Default::default()
+    });
+    let (mut venue, _) = connect_extended_live_venue(server.config()).unwrap();
+    server.state.lock().unwrap().fail_dms = true;
+    venue.submit(submit_req("pending", Side::Buy, 46700.0, 0.001, true)).unwrap();
+    assert_recovery_stopped(&server, &mut venue, "recovery switch refresh failed");
+}
+
+#[test]
+fn second_disconnect_during_rearm_stops_and_sweeps() {
+    let server = FakeServer::start(FakeState::default());
+    let (mut venue, _) = connect_extended_live_venue(server.config()).unwrap();
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::sync_channel(1);
+    let (_release_tx, release_rx) = tokio::sync::oneshot::channel();
+    server.state.lock().unwrap().hold_next_dms = Some((arrived_tx, release_rx));
+    server.close_ws();
+    arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    server.close_ws();
+    assert_recovery_stopped(&server, &mut venue, "closed the connection");
+}
+
 #[test]
 fn recovery_deadline_interrupts_an_in_flight_switch_refresh() {
     let server = FakeServer::start(FakeState {

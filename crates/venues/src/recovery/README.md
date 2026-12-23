@@ -55,19 +55,26 @@ check after order reconciliation. On spot the replay derives the position
 from trades, so there is no independent position check.
 
 The comparison checks order events per poll, command refusals, readiness,
-re-arming and the final decision. It pins two differences in the fixtures.
+re-arming and the final decision. A failed switch refresh signals lost
+protection. If the next backoff would exceed the deadline, replay records
+the failed request and advances the model to the deadline. The tests pin
+three policy differences.
 
 - When the only outstanding order is acknowledged with a pending cancel
   and disappears from a complete empty read, Extended accepts the cancel
   after its final checks. The model still requests evidence of closure.
 - On a position mismatch Extended stops and attempts a market sweep.
   The model requests another read within its deadline.
+- When the replacement socket disconnects during recovery, Extended
+  attempts a sweep and stops. The model tries to reconnect if time remains.
 
 If shutdown interrupts recovery, the model requests a sweep and a read.
-Extended skips the sweep when it tracks no outstanding orders. Replay
-checks that the worker only attempts to disarm the dead man's switch
-after confirming the whole account is empty. That read alone cannot prove
-final fills, so replay does not assert model `ShutdownComplete`.
+Extended skips the sweep when it tracks no outstanding orders. If the
+sweep fails or a submit is still pending, Extended leaves the switch armed
+and skips the account read. Otherwise replay requires a final account read.
+A failed read or a nonempty account precludes disarm. An empty account
+requires one disarm attempt, which can itself fail. The account read alone
+cannot prove final fills, so replay does not assert model `ShutdownComplete`.
 
 ## Policies to compare in shadow mode
 

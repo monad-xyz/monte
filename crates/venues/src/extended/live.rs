@@ -721,7 +721,11 @@ impl SessionState {
                     record(Record::Arm);
                     rest.set_deadmanswitch(DMS_COUNTDOWN_SECS)
                         .await
-                        .map_err(|err| Interrupt::Lost(format!("Extended re-arm failed: {err}")))
+                        .map_err(|err| {
+                            #[cfg(test)]
+                            record(Record::SwitchFailed);
+                            Interrupt::Lost(format!("Extended re-arm failed: {err}"))
+                        })
                 })
                 .await?;
             #[cfg(test)]
@@ -815,6 +819,8 @@ async fn with_switch_refresh<T>(
             result = &mut operation => return result,
             _ = timer.tick() => {
                 rest.set_deadmanswitch(DMS_COUNTDOWN_SECS).await.map_err(|err| {
+                    #[cfg(test)]
+                    record(Record::SwitchFailed);
                     Interrupt::Lost(format!("Extended recovery switch refresh failed: {err}"))
                 })?;
             }
@@ -919,7 +925,9 @@ async fn run_worker(
 
 async fn shutdown_cleanup(state: &SessionState) {
     #[cfg(test)]
-    record(Record::ShutdownRequested);
+    record(Record::ShutdownRequested {
+        pending_submit: state.pending_submit.is_some(),
+    });
     if state.tracker.has_live_orders()
         && let Err(err) = state.rest.mass_cancel_market(&state.config.market_name).await
     {

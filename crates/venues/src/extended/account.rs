@@ -180,10 +180,12 @@ impl RecoveryUpdates {
                     }
                 }
                 other => {
-                    if let Some(text) = read_frame(socket, other, "Extended")
-                        .await
-                        .map_err(Interrupt::Lost)?
-                    {
+                    let frame = read_frame(socket, other, "Extended").await;
+                    #[cfg(test)]
+                    if frame.is_err() {
+                        crate::recovery::extended::record(crate::recovery::extended::Record::SocketLost);
+                    }
+                    if let Some(text) = frame.map_err(Interrupt::Lost)? {
                         self.push(&text).map_err(Interrupt::Failed)?;
                     }
                 }

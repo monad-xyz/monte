@@ -4,6 +4,8 @@ use super::orders::{WsOrder, WsTrade, map_rest_error};
 use monte_execution::RejectReason;
 use super::signing::{MAINNET_DOMAIN, StarknetDomain, TESTNET_DOMAIN};
 use super::{DEFAULT_REST_URL, DEFAULT_WS_URL, MarketInfo, MarketsResponse, TESTNET_REST_URL, TESTNET_WS_URL, USER_AGENT};
+#[cfg(test)]
+use crate::recovery::extended::{Record, record};
 use crate::wallet_balances::WalletBalance;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -219,11 +221,14 @@ impl RestClient {
     }
 
     pub(super) async fn mass_cancel_market(&self, market: &str) -> Result<(), String> {
-        #[cfg(test)]
-        crate::recovery::extended::record(crate::recovery::extended::Record::Sweep);
-        let (status, text) = self
+        let response = self
             .post_raw("/api/v1/user/order/massCancel", &json!({ "markets": [market] }))
-            .await?;
+            .await;
+        #[cfg(test)]
+        record(Record::Sweep {
+            succeeded: response.as_ref().is_ok_and(|(status, _)| (200..300).contains(status)),
+        });
+        let (status, text) = response?;
         if !(200..300).contains(&status) {
             return Err(format!("massCancel HTTP {status}: {text}"));
         }
@@ -231,8 +236,6 @@ impl RestClient {
     }
 
     pub(super) async fn set_deadmanswitch(&self, countdown_secs: u64) -> Result<(), String> {
-        #[cfg(test)]
-        crate::recovery::extended::record(crate::recovery::extended::Record::Switch(countdown_secs));
         let url = self.url(&format!(
             "/api/v1/user/deadmanswitch?countdownTime={countdown_secs}"
         ));
@@ -241,8 +244,16 @@ impl RestClient {
             .post(&url)
             .header("X-Api-Key", &self.api_key)
             .send()
-            .await
-            .map_err(|err| format!("POST {url}: {err}"))?;
+            .await;
+        #[cfg(test)]
+        if countdown_secs == 0 {
+            record(if resp.as_ref().is_ok_and(|r| r.status().is_success()) {
+                Record::Disarmed
+            } else {
+                Record::DisarmFailed
+            });
+        }
+        let resp = resp.map_err(|err| format!("POST {url}: {err}"))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();

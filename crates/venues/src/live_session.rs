@@ -171,7 +171,11 @@ pub(crate) async fn retry_until<T>(
                 sleep(retry).await;
                 retry = (retry * 2).min(LAST_RETRY);
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                #[cfg(test)]
+                crate::recovery::extended::record(crate::recovery::extended::Record::RetriesExhausted);
+                return Err(error);
+            }
         }
     }
 }

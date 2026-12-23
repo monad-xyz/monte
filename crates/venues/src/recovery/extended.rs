@@ -34,12 +34,16 @@ pub(crate) enum Record {
     Position(f64),
     Arm,
     Armed,
-    Switch(u64),
+    SwitchFailed,
+    SocketLost,
+    RetriesExhausted,
     Submit(Id),
     Cancel(Id),
     Event(OrderEvent),
-    ShutdownRequested,
-    Sweep,
+    ShutdownRequested { pending_submit: bool },
+    Sweep { succeeded: bool },
+    Disarmed,
+    DisarmFailed,
     Remaining(Option<usize>),
     Shutdown,
     Resumed,
@@ -178,6 +182,32 @@ fn compare(expected: &[Action], actual: &[&OrderEvent], evidence: &Evidence, led
     }
 }
 
+// Check cleanup in wire order. A failed read is evidence; a missing read
+// is only valid when protection must stay armed without consulting the book.
+fn verify_shutdown(records: &[Record], must_sweep: bool, pending_submit: bool) {
+    use Record::*;
+    let (sweep_failed, rest) = match records {
+        [Sweep { succeeded }, rest @ ..] if must_sweep => (!succeeded, rest),
+        _ if !must_sweep => (false, records),
+        _ => panic!("missing shutdown sweep: {records:?}"),
+    };
+    if sweep_failed || pending_submit {
+        assert!(
+            matches!(rest, [Shutdown]),
+            "must leave switch armed: {rest:?}"
+        );
+        return;
+    }
+    match rest {
+        // Disarm is best effort. In either case there must be one attempt.
+        [Remaining(Some(0)), Disarmed | DisarmFailed, Shutdown] => {}
+        [Remaining(Some(0)), ..] => panic!("missing disarm after empty account: {rest:?}"),
+        [Remaining(_), Shutdown] => {}
+        [Remaining(_), ..] => panic!("disarm without empty account: {rest:?}"),
+        _ => panic!("missing final account read: {rest:?}"),
+    }
+}
+
 impl Trace {
     fn verify(self) {
         let Self {
@@ -199,11 +229,8 @@ impl Trace {
         let mut actual = vec![];
         let mut refusals = vec![];
         let mut rejected = vec![];
-        let mut sweeps = 0;
         let mut arm = None;
         let mut armed = false;
-        let mut remaining = None;
-        let mut disarmed = false;
         let mut position_mismatch = false;
         let mut pass = None;
         let mut absent_cancel = None;
@@ -328,41 +355,43 @@ impl Trace {
                     }
                     continue;
                 }
-                Record::ShutdownRequested => {
+                Record::ShutdownRequested { pending_submit } => {
                     let actions = model.apply(0, Input::Shutdown);
                     assert!(matches!(
                         actions.as_slice(),
                         [Action::CancelMarket, Action::Request(_, Step::Read)]
                     ));
-                    continue;
-                }
-                Record::Remaining(count) => {
-                    remaining = *count;
-                    continue;
-                }
-                Record::Sweep => {
-                    sweeps += 1;
-                    continue;
-                }
-                Record::Switch(seconds) => {
-                    if *seconds == 0 {
-                        assert_eq!(remaining, Some(0), "disarm without empty account");
-                        disarmed = true;
-                    }
-                    continue;
-                }
-                Record::Shutdown => {
-                    assert!(model.shutdown && !model.done);
-                    assert_eq!(model.pending, Some(Step::Read));
-                    assert_eq!(
-                        sweeps,
-                        usize::from(model.ledger.orders.values().any(Order::active))
+                    verify_shutdown(
+                        &records[index + 1..],
+                        model.ledger.orders.values().any(Order::active),
+                        *pending_submit,
                     );
-                    assert_eq!(disarmed, remaining == Some(0));
+                    break;
+                }
+                Record::Remaining(_)
+                | Record::Disarmed
+                | Record::DisarmFailed
+                | Record::Shutdown => {
+                    panic!("cleanup outside shutdown: {record:?}");
+                }
+                Record::Sweep { .. } => {
+                    assert!(
+                        matches!(&records[index + 1..], [Record::Fatal { .. }]),
+                        "unexpected sweep"
+                    );
+                    continue;
+                }
+                Record::SwitchFailed | Record::SocketLost | Record::RetriesExhausted => {
+                    assert!(
+                        matches!(
+                            &records[index + 1..],
+                            [Record::Sweep { .. }, Record::Fatal { .. }]
+                        ),
+                        "Extended must sweep and stop after {record:?}"
+                    );
                     continue;
                 }
                 Record::Resumed => {
-                    assert_eq!(sweeps, 0);
                     assert!(armed && arm.is_none(), "re-arm has not completed");
                     assert!(
                         !evidence.buffered(),
@@ -386,7 +415,9 @@ impl Trace {
                     actions
                 }
                 Record::Fatal { error, expired } => {
-                    assert_eq!(sweeps, 1, "fatal recovery must sweep");
+                    let [before @ .., Record::Sweep { .. }] = &records[..index] else {
+                        panic!("fatal recovery must sweep");
+                    };
                     if position_mismatch {
                         assert!(error.contains("position mismatch"));
                         assert_eq!(model.pending, Some(Step::Read));
@@ -396,12 +427,35 @@ impl Trace {
                         assert!(model.done);
                         continue;
                     }
-                    let actions = if *expired {
-                        model.apply(budget, Input::Tick)
-                    } else if let Some(request) = arm {
-                        model.apply(0, Input::Reply(request, Reply::Failed))
-                    } else {
-                        panic!("unexplained Extended failure: {error}");
+                    let actions = match before.last() {
+                        Some(Record::SwitchFailed) if model.pending == Some(Step::Arm) => model
+                            .apply(
+                                0,
+                                Input::Reply(arm.expect("missing arm request"), Reply::Failed),
+                            ),
+                        Some(Record::SwitchFailed) => model.apply(0, Input::ProtectionLost),
+                        Some(Record::SocketLost) => {
+                            // Extended gives up on a second disconnect. The
+                            // shared model reconnects while it still has time.
+                            let retry = model.apply(0, Input::Lost);
+                            assert!(matches!(
+                                retry.as_slice(),
+                                [Action::Request(_, Step::Connect)]
+                            ));
+                            continue;
+                        }
+                        Some(Record::RetriesExhausted) => {
+                            // The next backoff would reach the deadline. The
+                            // failed request is the last one in this budget.
+                            let retry = model.apply(0, Input::Reply(token, Reply::Failed));
+                            assert!(matches!(
+                                retry.as_slice(),
+                                [Action::Request(_, Step::Connect | Step::Read)]
+                            ));
+                            model.apply(budget, Input::Tick)
+                        }
+                        _ if *expired => model.apply(budget, Input::Tick),
+                        _ => panic!("unexplained Extended failure: {error}"),
                     };
                     assert!(matches!(
                         actions.as_slice(),
@@ -477,12 +531,70 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "missing final account read")]
+    fn shutdown_cannot_skip_the_final_read() {
+        replay(vec![
+            Connected,
+            ShutdownRequested {
+                pending_submit: false,
+            },
+            Shutdown,
+        ]);
+    }
+
+    #[test]
+    fn shutdown_requires_the_read_only_when_disarm_is_safe_to_consider() {
+        verify_shutdown(&[Sweep { succeeded: false }, Shutdown], true, false);
+        verify_shutdown(&[Sweep { succeeded: true }, Shutdown], true, true);
+        verify_shutdown(
+            &[Sweep { succeeded: true }, Remaining(None), Shutdown],
+            true,
+            false,
+        );
+        verify_shutdown(&[Remaining(Some(1)), Shutdown], false, false);
+        for result in [Disarmed, DisarmFailed] {
+            verify_shutdown(&[Remaining(Some(0)), result, Shutdown], false, false);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "must leave switch armed")]
+    fn failed_sweep_cannot_be_overridden_by_an_empty_read() {
+        verify_shutdown(
+            &[
+                Sweep { succeeded: false },
+                Remaining(Some(0)),
+                Disarmed,
+                Shutdown,
+            ],
+            true,
+            false,
+        );
+    }
+
+    #[test]
+    fn final_failed_read_exhausts_the_retry_budget() {
+        replay(vec![
+            Connected,
+            Retry,
+            RetriesExhausted,
+            Sweep { succeeded: true },
+            Fatal {
+                error: "read failed".into(),
+                expired: false,
+            },
+        ]);
+    }
+
+    #[test]
     #[should_panic(expected = "disarm without empty account")]
     fn disarm_requires_verified_empty_account() {
         replay(vec![
-            ShutdownRequested,
+            ShutdownRequested {
+                pending_submit: false,
+            },
             Remaining(None),
-            Switch(0),
+            Disarmed,
             Shutdown,
         ]);
     }
