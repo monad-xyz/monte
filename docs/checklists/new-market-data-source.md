@@ -23,7 +23,18 @@ across the transition. Read [Recording](../architecture/recording.md) first.
   when available.
 - Identify instruments and native IDs, units, precision, timestamps and
   ordering rules. Distinguish absolute quantities from deltas. Normalize
-  trades to aggressor side. Buys consume asks and sells consume bids.
+  trades to aggressor side. On the visible book, buys consume asks
+  and sells consume bids.
+- Identify prints that bypass displayed liquidity. Preserve their flags
+  through recording and replay and classify them in
+  `PublicTradeUpdate::is_book_trade`. Test an off-book print large enough
+  to sweep the best level at its price. Trade Signals should see it, while
+  visible depth, simulated queue position and fills stay unchanged.
+- If subscribing returns recent trades, test adding a market after the
+  recorder starts. Include a print between recorder startup and the new
+  market's recording start. Exclude it from both archive and live output.
+  On resubscription, deduplicate overlapping history and retain any missed
+  trades within the recording window exactly once.
 - For migrations, specify how replay distinguishes historical formats.
   Preserve old decoding unless the compatibility change is intentional.
   For contract upgrades, record the chain, addresses, ABI versions, activation
@@ -43,6 +54,12 @@ across the transition. Read [Recording](../architecture/recording.md) first.
   and apply only later updates. Handle reconnects, duplicates, sequence gaps
   and resynchronization explicitly. Keep incomplete books invalid. Test
   supported creates, changes, cancels, partial and full fills, and resets.
+- For deltas with sequence ranges or predecessor IDs, test a gap
+  after several valid updates. A higher end sequence alone cannot
+  prove continuity. Check the start or previous sequence against the last
+  applied update for that market.
+  Verify that neither a subscription acknowledgement nor a delta can
+  reseed the book while waiting for a required venue snapshot.
 - For a truncated snapshot, track the range known to be complete on each
   side. An isolated update beyond that range leaves intervening levels
   unknown. Exclude sparse tails from published depth, including buffered
@@ -431,7 +448,7 @@ capability is absent or unknown.
 | --- | --- |
 | **Products & IDs** | Supported products and an instrument ID example for each. |
 | **Book** | Book model, streams, cadence, snapshot source, depth limits and overlays. |
-| **Trades vs. book** | Which stream leads and how the Engine applies trades to the book. |
+| **Trades vs. book** | Which stream leads, how the Engine applies trades to the book and which prints bypass visible depth. |
 | **Per-event updates** | Separately for book and trades, whether updates represent individual events, batches or sampled state. |
 | **Same-event correlation** | Which IDs or sequence ranges link rows within or across streams, and where matching is ambiguous. |
 | **Venue time ⇒ distinct event** | Whether a venue timestamp identifies a single event and where batching, precision or fallback clocks break that assumption. |

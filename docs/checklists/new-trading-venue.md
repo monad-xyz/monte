@@ -35,10 +35,21 @@
   simulation disagree with live without failing anything. If the adapter
   sets `client_order_ids`, it must put the ID on every order. Leaving a
   venue out gives it `NO_ADAPTER`, which claims client order IDs and modifies.
+- Exercise supported order types through the worker with the requests
+  `OrderManager` produces. Inspect the outbound order at the fake venue.
+  For IOC, cover both the Aggressor's IOC order type with IOC time in
+  force and a limit order with IOC time in force. Test no match and a
+  partial fill. Expire the unfilled quantity even when the venue reports
+  no match as an HTTP error. Distinguish that response from a refusal.
 - Add default fees to `default_fee_bps` in `crates/venues/src/fees.rs`: the
   lowest-volume tier, with the source and date. Where fills carry no fee,
   set `fills_report_fees: false`; the adapter then charges configured or
   default fees.
+- Verify the fee source against settled maker and taker fills. Check
+  whether a zero field is authoritative or a deprecated placeholder.
+  For market-specific fees, test the schedule and rounding on buys and
+  sells. Verify which asset pays the fee and reconcile position and cash,
+  including when recovery replays a fill.
 - Live order size rules and simulated ones must agree. Size the strategy's
   orders with the venue's grid (quantity step), minimum quantity, and minimum
   value (notional, `price × quantity`) from `order_rules`, and record the same
@@ -103,6 +114,10 @@
     code rather than reusing the shared `Levels` / `OrderByOrder` models, also
     profile `strategy_simulation` with callgrind and `--profile` (see
     `docs/core-workflow/profiling.md`).
+- Send raw replies and private stream frames through the live decoder in
+  fake venue tests. Include startup replies and unsolicited account events.
+  Test fields whose shape varies by message type, such as a text error
+  and a structured report under the same key.
 - Map every venue refusal to a specific `RejectReason`. Local checks
   (tick, size, minimum value) must be classified as such, so a strategy
   repeating them stops quickly. `VenueError` is for refusals nothing else
@@ -112,6 +127,9 @@
   retries, startup and recovery requests consume it. Apply the venue's
   cooldown alongside the [strategy's rate-limit backoff](../architecture/prod-strategy-architecture.md#rate-limits).
   Test these cases against a fake venue.
+  - Exercise each documented throttle code, including application errors
+    in HTTP 200 or WebSocket replies. Verify that backoff applies and
+    the throttle does not count toward submit or cancel stop thresholds.
   - Return a throttle such as HTTP 429 with `Retry-After` while other requests
     are queued. Record when sends begin. Once the worker observes the
     throttle, no new send using that quota may start before the deadline,
@@ -125,11 +143,19 @@
     while submits wait. If they share the throttled quota, keep the cancel
     pending and retry when permitted if the order is still open. Reconcile
     fills and resolve uncertain placements before retrying them.
+- Disconnect with one placement queued locally and another sent without
+  a reply. Verify the unsent request has no send timestamps and its local
+  reconnect refusal does not advance submit stop counters. Reconcile the
+  sent request before allowing a replacement.
 - Recover a lost connection, or fail. After a reconnect, settle every open
   order from the venue's order status and fill history. A fill the strategy
   did not place, a liquidation (forced venue close on low margin), or a
   position the fills do not explain is fatal. On a fatal, and on shutdown with
   orders open, cancel them.
+- If the worker renews a private stream, deliver a fill only on the old
+  connection during handoff and another on both connections. Verify both
+  count once. Interrupt the handoff and require reconciliation before
+  trading resumes if continuous coverage cannot be established.
 - Wire the config through: a `VenueConfig` variant with its `KeyUse`,
   validation, `worker_venue`, `multi_venue`, `venue_position`,
   `wallet_lock` (claim the key, and the account if it differs),
@@ -142,6 +168,9 @@
   cancel takes effect. Verify that no placement is duplicated, each fill is
   counted once, late acknowledgments cannot reopen terminal orders, and
   unresolved exposure blocks trading. Exercise shutdown during failed reads.
+  Fail a recovery read or drop the replacement connection mid-recovery.
+  Test both a successful retry with an intervening fill and exhaustion
+  of the retry limit. Keep unresolved exposure reserved throughout.
   - **Preserve resting orders.** For workers like Extended and Travix that
     recover by client order ID and refuse cancels locally during recovery,
     implement `Fixture` from `crates/venues/src/recovery_conformance.rs` and
