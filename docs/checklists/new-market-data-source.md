@@ -21,6 +21,16 @@ across the transition. Read [Recording](../architecture/recording.md) first.
   not establish current behavior, add and commit the missing coverage first.
   Include pre-upgrade fixtures and exercise both versions and the transition
   when available.
+- Prefer to preserve the meaning of what the exchange sent in both the
+  archive and the live stream. Keep event order, IDs, timestamps and flags
+  that a parser needs to interpret the data. For example, record a newest-first
+  trade array as received and apply the same chronological ordering in the
+  live and replay parsers. Test the recorded order and the resulting market
+  state separately.
+- Packet boundaries follow Monte's receive clock. Group the frames of one
+  socket read into one packet per market. If interpretation depends on which
+  events came from the same message, retain that information inside the
+  packet. Test two messages in one read.
 - Identify instruments and native IDs, units, precision, timestamps and
   ordering rules. Distinguish absolute quantities from deltas. Normalize
   trades to aggressor side. On the visible book, buys consume asks
@@ -44,7 +54,7 @@ across the transition. Read [Recording](../architecture/recording.md) first.
   per-fill trades, then aggregate level deltas, then periodic snapshots.
   Preserve full depth and precision when available, including when that
   requires decoding on-chain logs. Snapshots lose intervening changes.
-- Preserve source event boundaries and ordering in `MarketDataPacket`.
+- Keep each atomic source event together in `MarketDataPacket`.
   For order-by-order books, emit `Order` changes with order ID and remaining
   quantity. Use `TradeOrder` when one event both prints a trade and changes
   the order. See [Market Update Types](../architecture/market-update-types.md)
