@@ -51,15 +51,16 @@ REST and socket duplicates, and a contradictory side. A live adapter would
 also need to establish which trades belong to the session and whether the
 history window is complete. A matching position cannot establish either.
 
-## Open cases worth preserving
+## Lighter trade replays
 
-### Identity, relevance and publication
-
-- The [Lighter experiment](../lighter/orders/recovery.rs) relies on client
-  indexes and the session's prior trade IDs. The manager checks contradictory
-  replays within an episode. Across episodes it only sees trades the session
-  has not already counted. It cannot validate a changed historical trade
-  from an ID alone.
+The [session tracker](../lighter/orders/updates.rs) used to discard every
+previously seen trade ID, including contradictory replays after reconnect.
+It now retains the facts behind fills published during this session, even
+after the order is gone. Only pre-session trades retain ID-only filtering.
+Recovery validates the full trade batch before the ledger commits it.
+The [regressions](../lighter/order_entry_tests.rs) cover changes across
+episodes, conflicting socket and REST prices, and a malformed second trade
+that previously left inventory changed.
 
 ## Generated replay results
 

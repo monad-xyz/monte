@@ -13,6 +13,40 @@ use serde_json::value::RawValue;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+/// The facts behind a published fill, independent of the transport and timestamp.
+#[derive(Clone, Copy)]
+pub(super) struct Execution {
+    pub(super) index: ClientIndex,
+    pub(super) order_id: Option<i64>,
+    pub(super) side: Side,
+    pub(super) lots: u64,
+    price: f64,
+    maker: Option<bool>,
+    fee_rate: Option<i64>,
+}
+
+impl Execution {
+    pub(super) fn check_replay(&self, other: &Self) -> Result<(), ExecutionError> {
+        if self.index != other.index
+            || self.side != other.side
+            || self.lots != other.lots
+            || self.price != other.price
+            || self
+                .order_id
+                .zip(other.order_id)
+                .is_some_and(|(a, b)| a != b)
+            || self.maker.zip(other.maker).is_some_and(|(a, b)| a != b)
+            || self
+                .fee_rate
+                .zip(other.fee_rate)
+                .is_some_and(|(a, b)| a != b)
+        {
+            return Err(ExecutionError::new("conflicting trade ID on Lighter"));
+        }
+        Ok(())
+    }
+}
+
 impl LighterOrders {
     /// Apply one raw WebSocket channel frame without constructing a
     /// `serde_json::Value` tree. An error is fatal: the venue did something
@@ -415,32 +449,22 @@ impl LighterOrders {
         Ok(())
     }
 
-    /// Count one trade, from `account_all_trades` or the trade history.
+    pub(super) fn check_trade(
+        &self,
+        trade: &Value,
+    ) -> Result<Option<(i64, Execution)>, ExecutionError> {
+        let view = TradeView::from_value(trade);
+        self.check_trade_view(&view)
+    }
+
+    #[cfg(test)]
     pub(super) fn apply_trade(
         &mut self,
         trade: &Value,
         now: Timestamp,
         events: &mut Vec<VenueEvent>,
     ) -> Result<(), ExecutionError> {
-        let view = TradeView {
-            market_id: trade["market_id"].as_i64(),
-            bid_account_id: trade["bid_account_id"].as_i64(),
-            ask_account_id: trade["ask_account_id"].as_i64(),
-            is_maker_ask: trade["is_maker_ask"].as_bool(),
-            kind: trade["type"].as_str().unwrap_or("trade"),
-            trade_id: trade["trade_id"].as_i64(),
-            bid_client_id: trade["bid_client_id"].as_i64(),
-            ask_client_id: trade["ask_client_id"].as_i64(),
-            bid_id: trade["bid_id"].as_i64(),
-            ask_id: trade["ask_id"].as_i64(),
-            timestamp: trade["timestamp"].as_u64(),
-            size: trade["size"].as_str().unwrap_or_default(),
-            price: trade["price"].as_str(),
-            maker_fee: trade["maker_fee"].as_i64(),
-            taker_fee: trade["taker_fee"].as_i64(),
-            raw: trade,
-        };
-        self.apply_trade_view(&view, now, events)
+        self.apply_trade_view(&TradeView::from_value(trade), now, events)
     }
 
     fn apply_trade_view(
@@ -449,20 +473,39 @@ impl LighterOrders {
         now: Timestamp,
         events: &mut Vec<VenueEvent>,
     ) -> Result<(), ExecutionError> {
-        if trade.market_id != Some(self.units.market_index) {
-            return Ok(());
-        }
-        if trade
-            .trade_id
-            .is_some_and(|id| self.seen_trades.contains(&id))
+        // Live updates may include other accounts. Recovery history is
+        // account-scoped, so an unowned trade there must fail validation.
+        let account = Some(self.keys[0].context.account_index);
+        if trade.bid_account_id != account
+            && trade.ask_account_id != account
+            && !trade
+                .trade_id
+                .is_some_and(|id| self.seen_trades.contains_key(&id))
         {
             return Ok(());
+        }
+        if let Some((id, execution)) = self.check_trade_view(trade)? {
+            self.execute(id, execution, Stamp::from_ms(trade.timestamp, now), events)?;
+        }
+        Ok(())
+    }
+
+    fn check_trade_view(
+        &self,
+        trade: &TradeView<'_>,
+    ) -> Result<Option<(i64, Execution)>, ExecutionError> {
+        if trade.market_id != Some(self.units.market_index) {
+            return Ok(None);
+        }
+        let previous = trade.trade_id.and_then(|id| self.seen_trades.get(&id));
+        if matches!(previous, Some(None)) {
+            return Ok(None);
         }
         let account = self.keys[0].context.account_index;
         let bid = trade.bid_account_id == Some(account);
         let ask = trade.ask_account_id == Some(account);
         let side = match (bid, ask) {
-            (false, false) => return Ok(()),
+            (false, false) => return Err(ExecutionError::new("invalid Lighter trade ownership")),
             (true, true) => {
                 return Err(fatal(format!(
                     "Lighter matched the account with itself: {}",
@@ -478,7 +521,8 @@ impl LighterOrders {
         // One that fills our resting order liquidates someone else: it is an
         // ordinary fill, still checked below against the orders this run
         // placed. Taking in one, or any deleverage, is fatal.
-        let ordinary = trade.kind == "trade" || (trade.kind == "liquidation" && maker == Some(true));
+        let ordinary =
+            trade.kind == "trade" || (trade.kind == "liquidation" && maker == Some(true));
         if !ordinary {
             return Err(fatal(format!(
                 "Lighter {} of the account: {}",
@@ -495,48 +539,86 @@ impl LighterOrders {
             Side::Buy => (trade.bid_client_id, trade.bid_id),
             Side::Sell => (trade.ask_client_id, trade.ask_id),
         };
-        let Some(index) = client_id.filter(|index| self.orders.contains_key(index)) else {
-            return Err(fatal(format!(
-                "Lighter filled an order this strategy did not place: {}",
-                trade.raw
-            )));
+        let index = client_id.ok_or_else(|| ExecutionError::new("missing Lighter client index"))?;
+        let lots = self
+            .units
+            .reported_quantity(trade.size)
+            .map_err(|error| fatal(format!("Lighter trade {error}: {}", trade.raw)))?;
+        if lots == 0 {
+            return Err(ExecutionError::new("zero Lighter trade quantity"));
+        }
+        let execution = Execution {
+            index,
+            order_id,
+            side,
+            lots,
+            maker,
+            price: decimal_opt(trade.price, "price", trade.raw)?,
+            fee_rate: match maker {
+                Some(true) => trade.maker_fee,
+                Some(false) => trade.taker_fee,
+                None => None,
+            },
         };
-        let at = Stamp::from_ms(trade.timestamp, now);
+        if let Some(Some(old)) = previous {
+            old.check_replay(&execution)?;
+            return Ok(None);
+        }
+        Ok(Some((trade_id, execution)))
+    }
+
+    pub(super) fn execute(
+        &mut self,
+        trade_id: i64,
+        execution: Execution,
+        at: Stamp,
+        events: &mut Vec<VenueEvent>,
+    ) -> Result<(), ExecutionError> {
+        let Execution {
+            index,
+            order_id,
+            side,
+            lots,
+            maker,
+            price,
+            fee_rate,
+        } = execution;
+        let order = self.orders.get(&index).ok_or_else(|| {
+            fatal(format!(
+                "Lighter filled an order this strategy did not place: {index}"
+            ))
+        })?;
+        if side != order.side {
+            return Err(fatal(format!(
+                "Lighter trade side does not match order {}",
+                order.internal_order_id
+            )));
+        }
+        if lots > order.quantity - order.filled {
+            return Err(fatal(format!(
+                "Lighter filled order {} past its size",
+                order.internal_order_id
+            )));
+        }
         self.acknowledge(index, order_id, at, events)?;
         let order = self
             .orders
             .get_mut(&index)
             .expect("indexed orders are open");
-        if side != order.side {
-            return Err(fatal(format!(
-                "Lighter trade side does not match order {}: {}",
-                order.internal_order_id, trade.raw
-            )));
-        }
-        let lots = self
-            .units
-            .reported_quantity(trade.size)
-            .map_err(|error| fatal(format!("Lighter trade {error}: {}", trade.raw)))?;
         order.filled += lots;
-        if order.filled > order.quantity {
-            return Err(fatal(format!(
-                "Lighter filled order {} past its size: {}",
-                order.internal_order_id, trade.raw
-            )));
-        }
-        self.seen_trades.insert(trade_id);
+        self.seen_trades.insert(
+            trade_id,
+            Some(Execution {
+                order_id: order.order_index,
+                ..execution
+            }),
+        );
         self.position += match side {
             Side::Buy => i128::from(lots),
             Side::Sell => -i128::from(lots),
         };
-        let price = decimal_opt(trade.price, "price", trade.raw)?;
         let quantity = self.units.quantity_value(lots);
-        let fee_rate = match maker {
-            Some(true) => trade.maker_fee,
-            Some(false) => trade.taker_fee,
-            None => None,
-        }
-        .unwrap_or(0);
+        let fee_rate = fee_rate.unwrap_or(0);
         events.push(at.event(OrderEvent::Filled {
             timestamp: at.timestamp(),
             internal_order_id: order.internal_order_id.clone(),
@@ -661,6 +743,29 @@ struct TradeView<'a> {
     maker_fee: Option<i64>,
     taker_fee: Option<i64>,
     raw: &'a dyn std::fmt::Display,
+}
+
+impl<'a> TradeView<'a> {
+    fn from_value(trade: &'a Value) -> Self {
+        Self {
+            market_id: trade["market_id"].as_i64(),
+            bid_account_id: trade["bid_account_id"].as_i64(),
+            ask_account_id: trade["ask_account_id"].as_i64(),
+            is_maker_ask: trade["is_maker_ask"].as_bool(),
+            kind: trade["type"].as_str().unwrap_or("trade"),
+            trade_id: trade["trade_id"].as_i64(),
+            bid_client_id: trade["bid_client_id"].as_i64(),
+            ask_client_id: trade["ask_client_id"].as_i64(),
+            bid_id: trade["bid_id"].as_i64(),
+            ask_id: trade["ask_id"].as_i64(),
+            timestamp: trade["timestamp"].as_u64(),
+            size: trade["size"].as_str().unwrap_or_default(),
+            price: trade["price"].as_str(),
+            maker_fee: trade["maker_fee"].as_i64(),
+            taker_fee: trade["taker_fee"].as_i64(),
+            raw: trade,
+        }
+    }
 }
 
 /// Why the sequencer applied a transaction as a no-op, by its error text.

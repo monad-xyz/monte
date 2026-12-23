@@ -89,7 +89,7 @@ impl LighterOrders {
             if trade["market_id"].as_i64() == Some(self.units.market_index)
                 && let Some(trade_id) = trade["trade_id"].as_i64()
             {
-                self.seen_trades.insert(trade_id);
+                self.seen_trades.entry(trade_id).or_insert(None);
             }
         }
     }

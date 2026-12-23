@@ -227,55 +227,35 @@ impl Recovery {
                 snapshot.orders.push((id.clone(), observation));
             }
         }
-        let mut wire = HashMap::new();
-        let account = orders.keys[0].context.account_index;
+        let mut executions = HashMap::<String, (i64, updates::Execution, Stamp)>::new();
         for row in trades
             .into_iter()
             .flatten()
             .chain(self.socket_trades.drain(..))
         {
-            if row["market_id"].as_i64() != Some(orders.units.market_index) {
+            let Some((trade_id, execution)) = orders.check_trade(&row)? else {
                 continue;
-            }
-            let trade_id = row["trade_id"]
-                .as_i64()
-                .ok_or_else(|| ExecutionError::new("missing Lighter trade ID"))?;
-            let trade = trade_id.to_string();
-            if orders.seen_trades.contains(&trade_id) && !self.episode.manager.tracks_trade(&trade)
-            {
-                continue;
-            }
-            let (side, client, venue) = match (
-                row["bid_account_id"].as_i64() == Some(account),
-                row["ask_account_id"].as_i64() == Some(account),
-            ) {
-                (true, false) => (Side::Buy, "bid_client_id", "bid_id"),
-                (false, true) => (Side::Sell, "ask_client_id", "ask_id"),
-                _ => return Err(ExecutionError::new("invalid Lighter trade ownership")),
             };
-            let index = row[client]
-                .as_i64()
-                .ok_or_else(|| ExecutionError::new("missing Lighter client index"))?;
+            let trade = trade_id.to_string();
+            let index = execution.index;
             let identity = self
                 .identities
                 .get_mut(&index)
-                .filter(|o| o.side == side)
+                .filter(|o| o.side == execution.side)
                 .ok_or_else(|| ExecutionError::new("unattributed Lighter trade"))?;
-            identity.bind(
-                row[venue].as_i64(),
-                Stamp::from_ms(row["timestamp"].as_u64(), now),
-            )?;
-            let quantity = orders
-                .units
-                .reported_quantity(row["size"].as_str().unwrap_or_default())
-                .map_err(fatal)?;
+            let at = Stamp::from_ms(row["timestamp"].as_u64(), now);
+            identity.bind(execution.order_id, at)?;
+            if let Some((_, previous, _)) = executions.get(&trade) {
+                previous.check_replay(&execution)?;
+                continue;
+            }
             snapshot.fills.push(Fill {
                 order: identity.id.clone(),
                 venue: index.to_string().into(),
                 trade: trade.clone(),
-                quantity,
+                quantity: execution.lots,
             });
-            wire.entry(trade).or_insert(row);
+            executions.insert(trade, (trade_id, execution, at));
         }
         let mut events = Vec::new();
         let mut sweeps = Vec::new();
@@ -287,7 +267,10 @@ impl Recovery {
                     identity.accepted = true;
                     orders.acknowledge(index, identity.venue, identity.at.unwrap(), &mut events)?;
                 }
-                Action::Filled(fill) => orders.apply_trade(&wire[&fill.trade], now, &mut events)?,
+                Action::Filled(fill) => {
+                    let (id, execution, at) = executions[&fill.trade];
+                    orders.execute(id, execution, at, &mut events)?;
+                }
                 Action::Rejected(id) => {
                     let (at, status) = &self.terminal[&id];
                     orders.reject_order(self.indexes[&id], status, *at, &mut events)?;

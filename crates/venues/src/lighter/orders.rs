@@ -51,7 +51,7 @@ use monte_execution::{
     CancelOrderRequest, ExecutionError, OrderEvent, RejectReason, SubmitOrderRequest,
 };
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 
 /// The most transactions one `sendTxBatch` may carry.
@@ -324,9 +324,9 @@ pub(crate) struct LighterOrders {
     /// Transactions the API server took, by hash, until `account_tx` says
     /// what they did.
     executing: HashMap<String, (usize, Carried)>,
-    /// Trade IDs already counted, so a trade that two reads report counts
-    /// once.
-    seen_trades: HashSet<i64>,
+    /// Startup seeds only IDs. For trades counted by this session, keep
+    /// the execution after its order and recovery episode have ended.
+    seen_trades: HashMap<i64, Option<updates::Execution>>,
     /// The account's signed position in size units: as read at startup, then
     /// moved by every fill counted.
     position: i128,
@@ -351,7 +351,7 @@ impl LighterOrders {
             queued_cancel_all: false,
             in_flight: VecDeque::new(),
             executing: HashMap::new(),
-            seen_trades: HashSet::new(),
+            seen_trades: HashMap::new(),
             position: 0,
         }
     }

@@ -3812,3 +3812,69 @@ fn recovery_subscription_evidence_cannot_certify_rest_coverage() {
     assert!(events.is_empty());
     assert_eq!(recovery.episode.step, Some(Step::Position));
 }
+
+#[test]
+fn later_recovery_validates_trades_even_after_the_order_is_gone() {
+    let mut orders = orders();
+    let index = resting(&mut orders, "maker", 700);
+    let original = trade_json(1, index, 700, Side::Buy, "2500.0", true);
+    assert_eq!(events(&mut orders, trades(vec![original.clone()])).len(), 1);
+    assert!(orders.open_orders().is_empty());
+    let position = orders.position();
+    for (field, value) in [
+        ("size", json!("500.0")),
+        ("bid_client_id", json!(index + 1)),
+        ("bid_id", json!(701)),
+        ("price", json!("0.00981")),
+        ("is_maker_ask", json!(true)),
+        ("maker_fee", json!(100)),
+    ] {
+        let mut changed = original.clone();
+        changed[field] = value;
+        let mut recovery = Recovery::start(&mut orders, RecoveryLimits::default()).unwrap();
+        recovery.episode.reply(Reply::Connected).unwrap();
+        let err = recovery
+            .reconcile(&mut orders, Some(vec![]), Some(vec![]), Some(vec![changed.clone()]), NOW)
+            .unwrap_err();
+        assert!(err.message().contains("conflicting trade ID"), "{field}: {err}");
+        assert!(orders.on_message(&trades(vec![changed]), NOW).is_err());
+        assert_eq!(orders.position(), position);
+    }
+    let mut equivalent = original;
+    equivalent["size"] = json!("2500.00");
+    equivalent["price"] = json!("0.009800");
+    assert!(events(&mut orders, trades(vec![equivalent])).is_empty());
+}
+
+#[test]
+fn recovery_checks_the_whole_trade_batch_before_mutating_inventory() {
+    let mut orders = orders();
+    let index = resting(&mut orders, "maker", 700);
+    let mut recovery = Recovery::start(&mut orders, RecoveryLimits::default()).unwrap();
+    recovery.episode.reply(Reply::Connected).unwrap();
+    let first = trade_json(1, index, 700, Side::Buy, "500.0", true);
+    let mut invalid = trade_json(2, index, 700, Side::Buy, "500.0", true);
+    invalid["price"] = json!("invalid");
+    assert!(recovery
+        .reconcile(&mut orders, None, None, Some(vec![first, invalid]), NOW)
+        .is_err());
+    assert_eq!(orders.position(), 0);
+    assert!(!recovery.episode.manager.tracks_trade("1"));
+}
+
+#[test]
+fn conflicting_socket_and_rest_prices_reject_the_recovery_batch() {
+    let mut orders = orders();
+    let index = resting(&mut orders, "maker", 700);
+    let mut recovery = Recovery::start(&mut orders, RecoveryLimits::default()).unwrap();
+    recovery.episode.reply(Reply::Connected).unwrap();
+    let trade = trade_json(1, index, 700, Side::Buy, "500.0", true);
+    let mut changed = trade.clone();
+    changed["price"] = json!("0.00981");
+    recovery.observe(trades(vec![changed]), MARKET);
+    let error = recovery
+        .reconcile(&mut orders, None, None, Some(vec![trade]), NOW)
+        .unwrap_err();
+    assert!(error.message().contains("conflicting trade ID"));
+    assert_eq!(orders.position(), 0);
+}

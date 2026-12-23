@@ -184,7 +184,11 @@ After rejecting unsent placements, the worker seeds the ledger with every
 sent order, prior executions, pending cancellations and any terminal totals
 already received. The client index identifies an order across both keys.
 The adapter separately checks the exchange order index when present.
-The session tracker retains trade IDs from before the episode.
+The session tracker remembers pre-session trade IDs and the executions it
+counted during this session. A replay must agree on client index, side,
+size and price, plus exchange index, liquidity and fee rate when both
+reports supply them. The tracker checks the same facts for live updates
+and recovery reads, including after the order leaves the book.
 
 Single-key recovery sweeps the market. Split-key recovery targets resting
 candidates on their original API keys and omits IOC orders from cancellation.
