@@ -683,3 +683,48 @@ proptest! {
         prop_assert_eq!(h.orders.position_steps, fills as i128);
     }
 }
+
+#[test]
+fn generated_native_recovery_history() {
+    use crate::recovery::{generated, native::Recovery};
+    for schedule in generated::schedules() {
+        let mut h = Harness::new();
+        h.request(OrderIntent::SubmitLimit {
+            actor_id: ActorId::from("Quoter:q"),
+            instrument: InstrumentId::from(INSTRUMENT),
+            side: Side::Buy,
+            price: 1000.,
+            quantity: 0.03,
+            post_only: false,
+        });
+        h.answer("0").unwrap();
+        let (mut output, _) = crate::worker::WorkerOutput::capture_events();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut recovery = Recovery::new("Bitget", deadline, false).unwrap();
+        recovery.watch(&mut output, h.orders.exposure().unwrap());
+        let order_id = h.id.clone();
+        schedule.replay(order_id.as_str(), 0.01, true, |page| {
+            if page.reconnect {
+                recovery.interrupt(page);
+                assert!(!recovery.orders_ready(Default::default()).unwrap());
+            }
+            for _ in page.cancellations() {
+                let mut row = order(&h.cloid, "cancelled", "0.02", 200);
+                row["qty"] = json!("0.03");
+                h.orders
+                    .on_text(&push("order", row).to_string(), h.now())
+                    .unwrap();
+            }
+            for id in page.trades() {
+                let row = fill(&h.cloid, &id.to_string(), "0.01", "0.01");
+                h.orders
+                    .on_text(&push("fill", row).to_string(), h.now())
+                    .unwrap();
+            }
+            let events = h.orders.take_events();
+            output.emit_all(events.clone());
+            let ready = recovery.orders_ready(h.orders.exposure().unwrap()).unwrap();
+            (events.into_iter().map(|e| e.event).collect(), ready)
+        });
+    }
+}

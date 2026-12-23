@@ -250,7 +250,31 @@ impl PolymarketOrderTracker {
     }
 
     pub fn venue_order_id(&self, internal_id: &InternalOrderId) -> Option<&str> {
-        self.venue_id_by_internal.get(internal_id).map(String::as_str)
+        self.venue_id_by_internal
+            .get(internal_id)
+            .map(String::as_str)
+    }
+
+    pub(super) fn exposure(
+        &self,
+    ) -> Result<crate::recovery::Exposure, monte_execution::ExecutionError> {
+        let mut e = crate::recovery::Exposure::default();
+        for o in self.by_venue_id.values().filter(|o| !o.terminal) {
+            e.track_base(
+                &o.internal_order_id,
+                crate::recovery::Tracked {
+                    side: o.side,
+                    step: QTY_EPS,
+                    quantity: o.quantity,
+                    executed: o.filled_quantity,
+                    reported: o.matched_quantity,
+                    terminal: false,
+                    accepted: true,
+                    cancel_pending: o.cancel_requested,
+                },
+            )?;
+        }
+        Ok(e)
     }
 
     pub fn has_open_orders(&self) -> bool {
@@ -1264,6 +1288,13 @@ mod tests {
             } if (quantity - 4.0).abs() < 1e-9
         ));
         assert!(!tracker.has_open_orders());
+    }
+
+    #[test]
+    fn generated_native_recovery_history() {
+        let mut tracker = PolymarketOrderTracker::new(TOK.to_owned(), COND.to_owned());
+        track_order(&mut tracker, "test", Side::Buy, TimeInForce::Gtc);
+        tracker.exposure().unwrap().replay(3.);
     }
 
     fn track_order(tracker: &mut PolymarketOrderTracker, id: &str, side: Side, tif: TimeInForce) {

@@ -472,6 +472,32 @@ impl AtlasOrders {
         self.in_flight.contains_key(&id)
     }
 
+    pub(super) fn exposure(
+        &self,
+    ) -> Result<crate::recovery::Exposure, monte_execution::ExecutionError> {
+        let mut e = crate::recovery::Exposure::default();
+        for o in self.orders.values().filter(|o| {
+            !matches!(o.placement, Placement::Queued)
+                && (o.ending.is_none() || o.ending.is_some_and(|(_, n)| n > o.filled))
+        }) {
+            let accepted = matches!(o.placement, Placement::Placed);
+            e.track(
+                &o.internal_order_id,
+                crate::recovery::Tracked {
+                    side: o.side,
+                    step: self.units.quantity_value(1),
+                    quantity: o.command.quantity as u64,
+                    executed: if accepted { o.filled as u64 } else { 0 },
+                    reported: o.ending.map_or(o.filled, |(_, n)| n) as u64,
+                    terminal: o.ending.is_some(),
+                    accepted,
+                    cancel_pending: !matches!(o.cancel, CancelState::None),
+                },
+            )?;
+        }
+        Ok(e)
+    }
+
     /// Orders the venue may still hold: anything sent that has not ended.
     pub(crate) fn has_open_orders(&self) -> bool {
         self.orders

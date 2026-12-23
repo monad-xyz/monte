@@ -202,6 +202,46 @@ impl OkxOrders {
         self.base_balance
     }
 
+    pub(super) fn exposure(
+        &self,
+    ) -> Result<crate::recovery::Exposure, monte_execution::ExecutionError> {
+        let mut e = crate::recovery::Exposure::default();
+        for o in self.orders.values() {
+            let step = self.units.base_lot_step();
+            e.track(
+                &o.internal_order_id,
+                crate::recovery::Tracked {
+                    side: o.side,
+                    step,
+                    quantity: o.quantity,
+                    executed: o.filled,
+                    reported: o.ending.map_or(0, |t| t.venue_filled),
+                    terminal: o.ending.is_some(),
+                    accepted: o.accepted,
+                    cancel_pending: o.cancel != CancelState::None,
+                },
+            )?;
+            if let Some(a) = &o.pending_amend {
+                e.track(
+                    &a.child_id,
+                    crate::recovery::Tracked {
+                        side: o.side,
+                        step,
+                        quantity: a
+                            .sent_total_lots
+                            .unwrap_or_else(|| o.filled.saturating_add(a.new_remaining)),
+                        executed: o.filled,
+                        reported: 0,
+                        terminal: false,
+                        accepted: false,
+                        cancel_pending: a.cancel_requested,
+                    },
+                )?;
+            }
+        }
+        Ok(e)
+    }
+
     pub(crate) fn has_open_orders(&self) -> bool {
         !self.orders.is_empty()
     }

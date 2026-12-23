@@ -1959,3 +1959,56 @@ fn cancel_all_full_execution_as_first_ack_drops_queued_retry() {
     assert!(!orders.has_open_orders());
     assert!(orders.next_outbound_frame(1_795_000_000_002).is_none());
 }
+
+#[test]
+fn generated_native_recovery_history() {
+    use crate::recovery::{generated, native::Recovery};
+    for schedule in generated::schedules() {
+        let mut orders = linear_orders();
+        let request = submit_req(
+            "BYBIT.BTCUSDTP",
+            "test",
+            Side::Buy,
+            80000.,
+            0.003,
+            TimeInForce::Gtc,
+            true,
+        );
+        assert!(orders.queue_submit(request, 10).is_empty());
+        orders.next_outbound_frame(1_795_000_000_000).unwrap();
+        let (_, link, _) = orders.open_order_link_ids().pop().unwrap();
+        let (mut output, _) = crate::worker::WorkerOutput::capture_events();
+        let mut recovery = Recovery::new(
+            "Bybit",
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            false,
+        )
+        .unwrap();
+        recovery.watch(&mut output, orders.exposure().unwrap());
+        schedule.replay("test", 0.001, false, |page| {
+            if page.reconnect {
+                recovery.interrupt(page);
+                assert!(!recovery.orders_ready(Default::default()).unwrap());
+            }
+            let mut events = vec![];
+            for _ in page.cancellations() {
+                let row = json!({
+                    "symbol": "BTCUSDT", "orderLinkId": link, "orderId": "oid",
+                    "orderStatus": "Cancelled", "cumExecQty": "0.002"
+                });
+                orders.apply_order_update(&row, 1, &mut events).unwrap();
+            }
+            for id in page.trades() {
+                let fill = json!({
+                    "symbol": "BTCUSDT", "orderLinkId": link, "orderId": "oid",
+                    "execId": id.to_string(), "execQty": "0.001", "execPrice": "80000",
+                    "side": "Buy"
+                });
+                orders.apply_execution(&fill, 1, &mut events).unwrap();
+            }
+            output.emit_all(events.clone());
+            let ready = recovery.orders_ready(orders.exposure().unwrap()).unwrap();
+            (events.into_iter().map(|e| e.event).collect(), ready)
+        });
+    }
+}

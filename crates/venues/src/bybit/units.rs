@@ -19,7 +19,7 @@ pub(crate) struct OrderUnits {
     pub(crate) base: String,
     pub(crate) quote: String,
     price_step: DecimalStep,
-    qty_step: DecimalStep,
+    pub(super) qty_step: DecimalStep,
     min_qty: f64,
     min_notional: f64,
 }

@@ -1832,5 +1832,20 @@ fn dead_man_switch_fatal_disarms_only_after_clean_sweep() {
     }
 }
 
-
-
+#[test]
+fn generated_native_recovery_history() {
+    let mut orders = OkxOrders::new("OKX.BTCUSDT".into(), btc_spot_units(), 42);
+    orders
+        .queue_submit(submit_req(
+            "OKX.BTCUSDT",
+            "test",
+            Side::Buy,
+            95000.,
+            0.003,
+            true,
+            TimeInForce::Gtc,
+        ))
+        .unwrap();
+    orders.next_post().unwrap();
+    orders.exposure().unwrap().replay(0.001);
+}

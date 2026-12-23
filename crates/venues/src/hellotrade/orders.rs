@@ -163,6 +163,28 @@ impl HelloTradeOrders {
             .is_some_and(|order| matches!(order.cancel, CancelState::Deferred))
     }
 
+    pub(super) fn exposure(
+        &self,
+    ) -> Result<crate::recovery::Exposure, monte_execution::ExecutionError> {
+        let mut e = crate::recovery::Exposure::default();
+        for o in self.orders.values() {
+            e.track(
+                &o.internal_order_id,
+                crate::recovery::Tracked {
+                    side: o.side,
+                    step: 10f64.powi(-(self.units.quantity_decimals as i32)),
+                    quantity: o.quantity,
+                    executed: o.filled,
+                    reported: 0,
+                    terminal: false,
+                    accepted: o.accepted,
+                    cancel_pending: !matches!(o.cancel, CancelState::None),
+                },
+            )?;
+        }
+        Ok(e)
+    }
+
     pub(crate) fn has_open_orders(&self) -> bool {
         !self.orders.is_empty()
     }

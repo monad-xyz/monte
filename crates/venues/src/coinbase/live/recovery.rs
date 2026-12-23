@@ -32,7 +32,7 @@ pub(super) async fn recover(
     signer: &super::super::signing::CoinbaseSigner,
     orders: &mut CoinbaseOrders,
     commands: &mut mpsc::Receiver<WorkerCommand>,
-    output: &WorkerOutput,
+    output: &mut WorkerOutput,
     limits: RecoveryLimits,
     cause: &str,
 ) -> Result<Option<(Socket, Option<u64>)>, ExecutionError> {
@@ -108,11 +108,12 @@ async fn settle_and_confirm(
     rest: &Rest,
     orders: &mut CoinbaseOrders,
     commands: &mut mpsc::Receiver<WorkerCommand>,
-    output: &WorkerOutput,
+    output: &mut WorkerOutput,
     limits: RecoveryLimits,
 ) -> Result<Recovery, Interrupt> {
     let deadline = Instant::now() + limits.settle;
     let mut recovery = Recovery::new(VENUE, deadline, false).map_err(Interrupt::Failed)?;
+    recovery.watch(output, orders.exposure().map_err(Interrupt::Failed)?);
     let product_id = orders.product_id().to_owned();
     let base_currency = orders.units().base_currency.clone();
     let balance_tol = (orders.units().base_increment * 0.5).max(1e-9);
@@ -211,13 +212,10 @@ async fn settle_and_confirm(
 
         let past_deadline = Instant::now() >= deadline;
 
-        if orders.has_open_orders() {
-            if past_deadline {
-                return Err(Interrupt::Failed(ExecutionError::new(format!(
-                    "{VENUE}: could not settle {} open orders during recovery",
-                    orders.open_orders().len()
-                ))));
-            }
+        if !recovery
+            .orders_ready(orders.exposure().map_err(Interrupt::Failed)?)
+            .map_err(Interrupt::Failed)?
+        {
             idle(socket, expected_seq, commands, output, limits.poll).await?;
             continue;
         }

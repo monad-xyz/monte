@@ -198,6 +198,28 @@ impl BybitOrders {
         self.initial_position + self.position_delta
     }
 
+    pub(super) fn exposure(
+        &self,
+    ) -> Result<crate::recovery::Exposure, monte_execution::ExecutionError> {
+        let mut e = crate::recovery::Exposure::default();
+        for o in self.orders.values() {
+            e.track_base(
+                &o.internal_order_id,
+                crate::recovery::Tracked {
+                    side: o.side,
+                    step: self.units.qty_step.value(),
+                    quantity: o.qty,
+                    executed: o.filled_qty,
+                    reported: o.pending_terminal.as_ref().map_or(0., |t| t.cum_exec_qty),
+                    terminal: o.pending_terminal.is_some(),
+                    accepted: o.accepted,
+                    cancel_pending: o.cancel_requested,
+                },
+            )?;
+        }
+        Ok(e)
+    }
+
     pub(crate) fn has_open_orders(&self) -> bool {
         !self.orders.is_empty()
     }

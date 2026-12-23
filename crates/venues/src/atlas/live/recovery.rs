@@ -88,11 +88,11 @@ impl Session {
         .map_err(reconnect_failed)?;
         self.account_heard = Instant::now();
         self.trading_heard = Instant::now();
-        let unanswered_deadline = Instant::now() + self.limits.settle;
-        self.settle_unanswered(unanswered_deadline).await?;
         let settle_deadline = Instant::now() + self.limits.settle;
-        self.await_fills(settle_deadline).await?;
         let mut recovery = Recovery::new(VENUE, settle_deadline, false).map_err(fatal)?;
+        recovery.watch(&mut self.output, self.orders.exposure().map_err(fatal)?);
+        self.settle_unanswered(settle_deadline).await?;
+        self.await_fills(settle_deadline).await?;
         self.confirm_position(settle_deadline, &mut recovery)
             .await?;
         self.account_heard = Instant::now();

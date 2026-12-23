@@ -40,6 +40,16 @@ pub(crate) struct GroupPlan {
 }
 
 impl GroupPlan {
+    pub(crate) fn members<'a>(
+        &'a self,
+        orders: &'a HyperliquidOrders,
+    ) -> impl Iterator<Item = &'a monte_core::InternalOrderId> {
+        self.groups
+            .iter()
+            .flat_map(|(_, keys, _)| keys)
+            .map(|key| &orders.orders[key].internal_order_id)
+    }
+
     pub(super) fn terminal(&self, oid: u64) -> Option<TerminalSize> {
         self.groups
             .iter()

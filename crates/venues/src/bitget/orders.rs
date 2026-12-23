@@ -258,6 +258,28 @@ impl BitgetOrders {
             .filter(|(_, order)| !order.terminal)
     }
 
+    pub(super) fn exposure(
+        &self,
+    ) -> Result<crate::recovery::Exposure, monte_execution::ExecutionError> {
+        let mut e = crate::recovery::Exposure::default();
+        for (_, o) in self.open_orders() {
+            e.track(
+                &o.internal_order_id,
+                crate::recovery::Tracked {
+                    side: o.side,
+                    step: self.units.steps_to_base(1),
+                    quantity: o.quantity_steps,
+                    executed: o.filled_steps,
+                    reported: o.reported_steps,
+                    terminal: o.ending.is_some(),
+                    accepted: o.accepted,
+                    cancel_pending: o.om_cancel_pending,
+                },
+            )?;
+        }
+        Ok(e)
+    }
+
     pub(crate) fn has_open_orders(&self) -> bool {
         self.open_orders().next().is_some()
     }

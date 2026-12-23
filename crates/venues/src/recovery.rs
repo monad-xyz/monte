@@ -14,7 +14,9 @@ use monte_core::{InternalOrderId as Id, Side, Timestamp, VenueOrderId};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) mod driver;
+mod exposure;
 mod ledger;
+pub(crate) use exposure::{Exposure, Observer, Tracked};
 pub(crate) mod native;
 mod progress;
 use ledger::Ledger;
@@ -148,6 +150,7 @@ pub(crate) enum Reply {
     // Some workers obtain position only after settling the order read.
     Orders(Snapshot),
     Position(i128),
+    Tracked(Exposure),
     Native(native::Book, native::Account),
     // A native tracker can prove a terminal group without assigning its
     // trades to individual modify attempts. Supply the signed position only
@@ -391,7 +394,8 @@ impl RecoveryManager {
             return *token == self.sequence
                 && matches!(
                     (self.pending, reply),
-                    (Some(Step::Read), Reply::Native(..))
+                    (Some(Step::Read), Reply::Tracked(_))
+                        | (Some(Step::Read | Step::Position), Reply::Native(..))
                         | (Some(Step::Arm), Reply::Armed)
                         | (Some(Step::Drain), Reply::Drained)
                 );
@@ -502,6 +506,13 @@ impl RecoveryManager {
                         }
                         self.request(Step::Read, &mut out);
                     }
+                    (Step::Position, reply @ Reply::Native(..))
+                        if matches!(self.accounting, Accounting::Native) =>
+                    {
+                        if let Err(why) = self.reconcile(now, reply, &mut out) {
+                            self.stop(why, &mut out);
+                        }
+                    }
                     (Step::Position, reply) if !matches!(reply, Reply::Failed) => {
                         self.confirm_position(reply, now, &mut out);
                     }
@@ -512,6 +523,16 @@ impl RecoveryManager {
                     }
                     (Step::Arm, Reply::Armed) => self.request(Step::Drain, &mut out),
                     (Step::Drain, Reply::Drained) => {
+                        if let Some(exposure) = &mut self.ledger.exposure {
+                            if let Err(why) = exposure.reconcile() {
+                                self.stop(why, &mut out);
+                                return out;
+                            }
+                            if !exposure.complete(&self.ledger.orders) {
+                                self.stop("unresolved order at recovery drain", &mut out);
+                                return out;
+                            }
+                        }
                         // Only confirmed resting orders survive settlement. A
                         // newer update during re-arm or drain supersedes this token.
                         for order in self.ledger.orders.values_mut().filter(|o| o.active()) {
@@ -592,6 +613,24 @@ impl RecoveryManager {
         out: &mut Vec<Action>,
     ) -> Result<(), &'static str> {
         if matches!(self.accounting, Accounting::Native) {
+            if let Reply::Tracked(current) = reply {
+                let pending = !current.is_empty();
+                let exposure = self
+                    .ledger
+                    .exposure
+                    .as_mut()
+                    .ok_or("missing recovery exposure")?;
+                exposure.reconcile()?;
+                exposure.refresh(current)?;
+                if !pending && exposure.complete(&self.ledger.orders) {
+                    self.request(Step::Position, out);
+                } else if now >= self.deadline() {
+                    return Err("recovery deadline exceeded with unresolved orders");
+                } else {
+                    self.request(Step::Read, out);
+                }
+                return Ok(());
+            }
             let Reply::Native(book, account) = reply else {
                 return Err("missing native order evidence");
             };

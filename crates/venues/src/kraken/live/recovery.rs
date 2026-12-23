@@ -101,6 +101,7 @@ impl Session {
         // Settle tracked orders from TradesHistory and QueryOrders.
         let settle_deadline = Instant::now() + self.limits.settle;
         let mut recovery = Recovery::new(VENUE, settle_deadline, false).map_err(fatal)?;
+        recovery.watch(&mut self.output, self.orders.exposure().map_err(fatal)?);
         let mut unresolved = open_orders;
         loop {
             self.reject_pending_commands()?;
@@ -233,7 +234,10 @@ impl Session {
             }
 
             let past_deadline = Instant::now() >= settle_deadline;
-            if unresolved.is_empty() {
+            if recovery
+                .orders_ready(self.orders.exposure().map_err(fatal)?)
+                .map_err(fatal)?
+            {
                 let book = Book::after_sweep(
                     VENUE,
                     self.orders.has_open_orders(),
@@ -267,14 +271,7 @@ impl Session {
                     Ok(false) => {}
                     Err(error) => return Err(fatal(error)),
                 }
-            } else if past_deadline {
-                return Err(fatal(ExecutionError::new(format!(
-                    "Kraken recovery could not settle {} orders before deadline: {:?}",
-                    unresolved.len(),
-                    unresolved
-                ))));
             }
-
             self.idle(self.limits.poll).await?;
         }
     }

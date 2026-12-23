@@ -312,6 +312,26 @@ impl HyperliquidOrders {
         &self.units
     }
 
+    pub(super) fn exposure(&self) -> Result<crate::recovery::Exposure, ExecutionError> {
+        let mut exposure = crate::recovery::Exposure::default();
+        for order in self.orders.values() {
+            exposure.track(
+                &order.internal_order_id,
+                crate::recovery::Tracked {
+                    side: order.side,
+                    step: 10f64.powi(-(self.units.sz_decimals() as i32)),
+                    quantity: order.quantity,
+                    executed: order.filled,
+                    reported: order.ending.map_or(0, |end| end.venue_filled),
+                    terminal: order.ending.is_some(),
+                    accepted: order.accepted,
+                    cancel_pending: order.cancel != CancelState::None,
+                },
+            )?;
+        }
+        Ok(exposure)
+    }
+
     pub(crate) fn has_open_orders(&self) -> bool {
         !self.orders.is_empty() || self.unexpected_oids().next().is_some()
     }

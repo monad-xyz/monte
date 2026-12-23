@@ -1087,3 +1087,25 @@ fn recovery_advances_sequence_across_idle_heartbeats_without_reconnecting() {
         "recovery should not trigger a second spurious reconnect"
     );
 }
+
+#[test]
+fn generated_native_recovery_history() {
+    let units = super::units::MarketUnits {
+        product_id: PRODUCT_ID.into(),
+        base_currency: "MON".into(),
+        quote_currency: "USD".into(),
+        quote_increment: 0.01,
+        price_decimals: 2,
+        base_increment: 1.,
+        size_decimals: 0,
+        base_min_size: None,
+        base_max_size: None,
+        quote_min_size: None,
+        quote_max_size: None,
+    };
+    let mut orders = super::orders::CoinbaseOrders::new(INSTRUMENT.into(), units, 0, 0.);
+    orders
+        .prepare_submit(submit_req("test", Side::Buy, 1., 3., false), 0)
+        .unwrap();
+    orders.exposure().unwrap().replay(1.);
+}

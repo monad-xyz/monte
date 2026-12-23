@@ -1586,3 +1586,10 @@ fn a_future_counter_fill_on_our_channel_is_fatal() {
         .unwrap_err();
     assert!(error.message().contains("did not place"), "{error}");
 }
+
+#[test]
+fn generated_native_recovery_history() {
+    let mut orders = orders();
+    send_one(&mut orders, gtc("test", Side::Buy, 70000., 0.5));
+    orders.exposure().unwrap().replay(0.1);
+}

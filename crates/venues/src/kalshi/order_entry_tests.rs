@@ -1423,3 +1423,24 @@ fn a_strategy_ioc_is_sent_and_expires_unfilled() {
         "{events:?}"
     );
 }
+
+#[test]
+fn generated_native_recovery_history() {
+    let rules = super::units::KalshiMarketRules {
+        category: KalshiCategory::Event,
+        ticker: "KXTEST".into(),
+        contract_size: 1.0,
+        min_tick_ticks: 100,
+        price_bands: vec![],
+        min_qty_lots: 100,
+        qty_step_lots: 100,
+        fractional_trading_enabled: false,
+        exchange_index: None,
+        market_version: None,
+    };
+    let mut tracker = super::orders::KalshiOrderTracker::new(rules, "test".into(), 0);
+    let instrument = "KALSHI.KXTEST";
+    let parent = make_submit("parent", instrument, Side::Buy, 0.50, 3.0, true);
+    tracker.prepare_submit(&parent).unwrap();
+    tracker.exposure().unwrap().replay(1.0);
+}

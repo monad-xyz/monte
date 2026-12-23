@@ -341,7 +341,7 @@ impl Session {
                         &self.signer,
                         &mut self.orders,
                         &mut self.commands,
-                        &self.output,
+                        &mut self.output,
                         self.limits,
                         &cause,
                     )

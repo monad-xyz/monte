@@ -90,6 +90,27 @@ impl RecoveryDriver {
         Self::start(venue, Instant::now(), manager, actions)
     }
 
+    pub(crate) fn watch(&mut self, output: &mut crate::worker::WorkerOutput, exposure: Exposure) {
+        output.recovery = exposure.observe();
+        self.manager.ledger.exposure = Some(Box::new(exposure));
+    }
+
+    /// A confirmed group releases each request without inventing the owner
+    /// of its executions. The adapter commits the staged trades after drain.
+    pub(crate) fn confirmed_group<'a>(
+        &mut self,
+        ids: impl Iterator<Item = &'a Id>,
+    ) -> Result<(), ExecutionError> {
+        let outstanding = self
+            .manager
+            .ledger
+            .exposure
+            .as_mut()
+            .ok_or_else(|| ExecutionError::new("untracked recovery group"))?;
+        outstanding.reconcile().map_err(ExecutionError::new)?;
+        outstanding.confirmed_group(ids)
+    }
+
     pub(crate) fn deadline(&self) -> Instant {
         self.start + std::time::Duration::from_nanos(self.manager.deadline())
     }

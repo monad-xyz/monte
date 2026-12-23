@@ -222,6 +222,31 @@ impl BinanceOrders {
         self.last_trade_id
     }
 
+    pub(super) fn exposure(&self) -> Result<crate::recovery::Exposure, ExecutionError> {
+        let mut exposure = crate::recovery::Exposure::default();
+        for order in self.orders.values().filter(|o| !o.terminal) {
+            exposure.track(
+                &order.internal_order_id,
+                crate::recovery::Tracked {
+                    side: order.side,
+                    step: self.units.step_size(),
+                    quantity: order.quantity_steps,
+                    // A replacement keeps cumulative executions on the client ID.
+                    executed: if order.accepted {
+                        self.cum_filled_for(&order.client_order_id)
+                    } else {
+                        order.filled_steps
+                    },
+                    reported: order.ending.map_or(0, |end| end.venue_filled),
+                    terminal: order.ending.is_some(),
+                    accepted: order.accepted,
+                    cancel_pending: order.cancel != CancelState::None,
+                },
+            )?;
+        }
+        Ok(exposure)
+    }
+
     pub(crate) fn has_open_orders(&self) -> bool {
         self.orders.values().any(|order| !order.terminal)
     }

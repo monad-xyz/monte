@@ -2862,3 +2862,25 @@ fn a_strategy_ioc_is_sent_as_ioc() {
         assert_eq!(sent["params"]["time_in_force"], "ioc", "{sent}");
     }
 }
+
+#[test]
+fn generated_native_recovery_history() {
+    let units = super::units::OrderUnits {
+        pair: "BTC/USD".into(),
+        base: "BTC".into(),
+        quote: "USD".into(),
+        symbol: "BTCUSD".into(),
+        wsname: None,
+        altname: None,
+        price_precision: 1,
+        qty_precision: 8,
+        tick_size: 0.1,
+        min_quantity: 0.0001,
+        min_notional: 5.0,
+    };
+    let mut spot = super::orders::KrakenOrders::new("KRAKEN.BTCUSD".into(), units, 0);
+    spot.queue_submit(submit_req("test", Side::Buy, 45000., 0.01, false), 0)
+        .unwrap();
+    spot.next_requests("token");
+    spot.exposure().unwrap().replay(0.003);
+}

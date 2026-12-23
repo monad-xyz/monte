@@ -139,6 +139,7 @@ impl Bindings {
 
 #[derive(Clone, Default)]
 pub(super) struct Ledger {
+    pub(super) exposure: Option<Box<Exposure>>,
     pub(super) orders: BTreeMap<Id, Order>,
     pub(super) seen: BTreeMap<String, Fill>,
     pending: BTreeMap<VenueOrderId, Vec<VenueFact>>,

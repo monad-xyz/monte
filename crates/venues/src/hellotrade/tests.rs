@@ -1335,7 +1335,7 @@ fn an_order_the_history_never_shows_ended_stops_the_venue() {
         assert!(Instant::now() < deadline, "the venue stayed healthy");
         thread::sleep(Duration::from_millis(2));
     };
-    assert!(error.message().contains("still shows"), "{error}");
+    assert!(error.message().contains("unresolved orders"), "{error}");
     // The recovery's cancel-all, then the fatal's own on a fresh session.
     mock.expect("cancelAll");
     mock.expect("cancelAll");
@@ -1996,4 +1996,11 @@ fn an_order_on_another_instrument_stops_startup() {
     )
     .unwrap_err();
     assert!(error.message().contains("\"ETH\" order"), "{error:?}");
+}
+
+#[test]
+fn generated_native_recovery_history() {
+    let mut orders = orders();
+    placed(&mut orders, "test");
+    orders.exposure().unwrap().replay(0.005);
 }

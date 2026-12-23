@@ -32,9 +32,13 @@ impl Session {
         self.untimed.drain(&self.output);
         self.drain()?;
 
-        let episode =
+        let mut episode =
             RecoveryDriver::symbol(Self::VENUE, self.limits, self.category == Category::Perp)
                 .map_err(Interrupt::Failed)?;
+        episode.watch(
+            &mut self.output,
+            self.orders.exposure().map_err(Interrupt::Failed)?,
+        );
         let reconnect_deadline = episode.deadline();
         let _ = self.rest.sync_server_time().await;
         let user_stream_url = self.user_stream_url.clone();

@@ -93,7 +93,7 @@ impl Session {
             )))
         })?;
 
-        let recovery = self.settle_orders_and_position().await?;
+        let recovery = self.settle_orders_and_position(cancel_deadline).await?;
         // Refuse anything queued during the final position/balance read so
         // stale pre-recovery orders never enter `trade()`.
         self.reject_pending_commands()?;
@@ -106,120 +106,114 @@ impl Session {
         Ok(())
     }
 
-    async fn settle_orders_and_position(&mut self) -> Result<Recovery, SessionEnd> {
-        let deadline = Instant::now() + self.limits.settle;
+    async fn settle_orders_and_position(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Recovery, SessionEnd> {
+        let mut recovery = Recovery::new("Bybit", deadline, false).map_err(fatal)?;
+        recovery.watch(&mut self.output, self.orders.exposure().map_err(fatal)?);
+
+        recovery
+            .run(
+                self,
+                |s| s.orders.exposure(),
+                Self::read_orders,
+                Self::read_account,
+                async |s| s.recover_wait(s.limits.poll).await,
+                fatal,
+            )
+            .await?;
+        Ok(recovery)
+    }
+
+    async fn read_orders(&mut self) -> Result<(), SessionEnd> {
+        let category = self.category;
+        let symbol = self.orders.units().symbol.clone();
+        self.reject_pending_commands()?;
+        let now = now_timestamp_ns();
+
+        // Pull fills first so terminal order statuses see all fills.
+        // Anchor to the oldest open order (bounded below by started_ms so
+        // we never pull prior runs' fills and stay inside Bybit's 7-day
+        // startTime window).
+        let exec_start_ms = self
+            .orders
+            .oldest_open_ms()
+            .unwrap_or_else(now_unix_ms)
+            .saturating_sub(5_000)
+            .max(self.started_ms);
+        match self
+            .rest
+            .executions_since(category, &symbol, exec_start_ms)
+            .await
+        {
+            Ok(mut fills) => {
+                // Bybit returns newest first; apply oldest first.
+                fills.reverse();
+                let mut events = Vec::new();
+                for fill in &fills {
+                    self.orders
+                        .apply_execution(fill, now, &mut events)
+                        .map_err(fatal)?;
+                }
+                self.emit(events);
+            }
+            Err(error) => {
+                eprintln!("Bybit recovery execution history: {error}");
+                return Ok(());
+            }
+        }
+
+        let open = self.orders.open_order_link_ids();
+        for (internal_id, link_id, _) in open {
+            match self
+                .rest
+                .order_by_link_id(category, &symbol, &link_id)
+                .await
+            {
+                Ok(Some(order_json)) => {
+                    let mut events = Vec::new();
+                    self.orders
+                        .apply_order_update(&order_json, now, &mut events)
+                        .map_err(fatal)?;
+                    self.emit(events);
+                }
+                Ok(None) => continue,
+                Err(error) => {
+                    eprintln!("Bybit recovery order query failed for {internal_id}: {error}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn read_account(&mut self, recovery: &mut Recovery) -> Result<bool, SessionEnd> {
+        let deadline = recovery.deadline();
         let symbol = self.orders.units().symbol.clone();
         let base = self.orders.units().base.clone();
         let category = self.category;
-
-        // 1. Settle every open order from execution history and order status.
-        while self.orders.has_open_orders() {
-            self.reject_pending_commands()?;
-            let now = now_timestamp_ns();
-
-            // Pull fills first so terminal order statuses see all fills.
-            // Anchor to the oldest open order (bounded below by started_ms so
-            // we never pull prior runs' fills and stay inside Bybit's 7-day
-            // startTime window).
-            let exec_start_ms = self
-                .orders
-                .oldest_open_ms()
-                .unwrap_or_else(now_unix_ms)
-                .saturating_sub(5_000)
-                .max(self.started_ms);
-            match self
-                .rest
-                .executions_since(category, &symbol, exec_start_ms)
-                .await
-            {
-                Ok(mut fills) => {
-                    // Bybit returns newest first; apply oldest first.
-                    fills.reverse();
-                    let mut events = Vec::new();
-                    for fill in &fills {
-                        self.orders
-                            .apply_execution(fill, now, &mut events)
-                            .map_err(fatal)?;
-                    }
-                    self.emit(events);
-                }
-                Err(error) => {
-                    if Instant::now() >= deadline {
-                        return Err(fatal(ExecutionError::new(format!(
-                            "Bybit recovery execution history: {error}"
-                        ))));
-                    }
-                    self.recover_wait(self.limits.poll).await?;
-                    continue;
-                }
-            }
-
-            let open = self.orders.open_order_link_ids();
-            for (internal_id, link_id, _) in open {
-                match self
-                    .rest
-                    .order_by_link_id(category, &symbol, &link_id)
-                    .await
-                {
-                    Ok(Some(order_json)) => {
-                        let mut events = Vec::new();
-                        self.orders
-                            .apply_order_update(&order_json, now, &mut events)
-                            .map_err(fatal)?;
-                        self.emit(events);
-                    }
-                    Ok(None) => continue,
-                    Err(error) => {
-                        if Instant::now() >= deadline {
-                            return Err(fatal(ExecutionError::new(format!(
-                                "Bybit recovery order query failed for {internal_id}: {error}"
-                            ))));
-                        }
-                    }
-                }
-            }
-
-            if !self.orders.has_open_orders() {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err(fatal(ExecutionError::new(
-                    "Bybit recovery timed out waiting for open orders to settle",
-                )));
-            }
-            self.recover_wait(self.limits.poll).await?;
-        }
-
         // 2. Confirm account position (linear) or base balance (spot) matches fills.
-        let pos_deadline = Instant::now() + self.limits.settle;
-        let mut recovery = Recovery::new("Bybit", pos_deadline, false).map_err(fatal)?;
         let expected = to_scaled(self.orders.expected_position())
             .map_err(|e| fatal(ExecutionError::new(e)))?;
-        loop {
-            self.reject_pending_commands()?;
-            let book = Book::after_sweep(
-                "Bybit",
-                self.orders.has_open_orders(),
-                self.rest.open_on_symbol(category, &symbol).await,
-                async |_| self.rest.cancel_all(category, &symbol).await,
-            )
-            .await;
-            let read = match category {
-                Category::Linear => self.rest.linear_position(&symbol).await,
-                Category::Spot => self.rest.spot_base_balance(&base).await,
-            }
-            .and_then(to_scaled);
-            let past_deadline = Instant::now() >= pos_deadline;
-            let confirmed = recovery
-                .position(book, read, expected, past_deadline, |scaled| {
-                    format!("{:.8}", scaled as f64 / POSITION_SCALE)
-                })
-                .map_err(fatal)?;
-            if confirmed {
-                return Ok(recovery);
-            }
-            self.recover_wait(self.limits.poll).await?;
+        self.reject_pending_commands()?;
+        let book = Book::after_sweep(
+            "Bybit",
+            self.orders.has_open_orders(),
+            self.rest.open_on_symbol(category, &symbol).await,
+            async |_| self.rest.cancel_all(category, &symbol).await,
+        )
+        .await;
+        let read = match category {
+            Category::Linear => self.rest.linear_position(&symbol).await,
+            Category::Spot => self.rest.spot_base_balance(&base).await,
         }
+        .and_then(to_scaled);
+        let past_deadline = Instant::now() >= deadline;
+        recovery
+            .position(book, read, expected, past_deadline, |scaled| {
+                format!("{:.8}", scaled as f64 / POSITION_SCALE)
+            })
+            .map_err(fatal)
     }
 
     /// Wait up to `delay` while keeping the reconnected websockets drained

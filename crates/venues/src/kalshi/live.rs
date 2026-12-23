@@ -834,6 +834,7 @@ async fn recover_session(
 
     let mut recovery =
         crate::recovery::native::Recovery::new(VENUE_NAME, Instant::now() + limits.settle, false)?;
+    recovery.watch(output, state.tracker.exposure()?);
     let mut last_venue_pos = 0.0_f64;
     let mut last_expected_pos = 0.0_f64;
     let uncertain = state.tracker.uncertain_write();

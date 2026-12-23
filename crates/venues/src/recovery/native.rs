@@ -151,6 +151,52 @@ impl Recovery {
         RecoveryDriver::start(venue, start, manager, actions).map(Self)
     }
 
+    #[cfg(test)]
+    pub(crate) fn interrupt(&mut self, page: &generated::Page<'_>) {
+        page.interrupt(&mut self.0);
+    }
+
+    pub(crate) fn watch(&mut self, output: &mut crate::worker::WorkerOutput, exposure: Exposure) {
+        self.0.watch(output, exposure);
+    }
+
+    pub(crate) fn orders_ready(&mut self, current: Exposure) -> Result<bool, ExecutionError> {
+        self.0.reply(Reply::Tracked(current))?;
+        Ok(self.0.step == Some(Step::Position))
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        self.0.deadline()
+    }
+
+    /// One settlement budget for history, late socket reports and account
+    /// verification. A push during backoff can retire the last order.
+    pub(crate) async fn run<S, E>(
+        &mut self,
+        session: &mut S,
+        snapshot: impl Fn(&S) -> Result<Exposure, ExecutionError>,
+        mut read: impl AsyncFnMut(&mut S) -> Result<(), E>,
+        mut account: impl AsyncFnMut(&mut S, &mut Recovery) -> Result<bool, E>,
+        mut wait: impl AsyncFnMut(&mut S) -> Result<(), E>,
+        fatal: impl Fn(ExecutionError) -> E,
+    ) -> Result<(), E> {
+        loop {
+            let mut ready = self
+                .orders_ready(snapshot(session).map_err(&fatal)?)
+                .map_err(&fatal)?;
+            if !ready {
+                read(session).await?;
+                ready = self
+                    .orders_ready(snapshot(session).map_err(&fatal)?)
+                    .map_err(&fatal)?;
+            }
+            if ready && account(session, self).await? {
+                return Ok(());
+            }
+            wait(session).await?;
+        }
+    }
+
     fn check(&mut self, book: Book, account: Account) -> Result<bool, ExecutionError> {
         self.0.reply(Reply::Native(book, account))?;
         Ok(matches!(self.0.step, Some(Step::Arm | Step::Drain)))

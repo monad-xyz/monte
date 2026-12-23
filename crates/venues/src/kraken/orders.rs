@@ -181,6 +181,28 @@ impl KrakenOrders {
         self.base_balance_lots
     }
 
+    pub(super) fn exposure(
+        &self,
+    ) -> Result<crate::recovery::Exposure, monte_execution::ExecutionError> {
+        let mut e = crate::recovery::Exposure::default();
+        for o in self.orders.values() {
+            e.track(
+                &o.internal_order_id,
+                crate::recovery::Tracked {
+                    side: o.side,
+                    step: self.units.lots_to_f64(1),
+                    quantity: o.quantity,
+                    executed: o.filled,
+                    reported: o.ending.map_or(0, |t| t.venue_filled),
+                    terminal: o.ending.is_some(),
+                    accepted: o.accepted,
+                    cancel_pending: o.cancel != CancelState::None,
+                },
+            )?;
+        }
+        Ok(e)
+    }
+
     pub(crate) fn has_open_orders(&self) -> bool {
         !self.orders.is_empty()
     }

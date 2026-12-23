@@ -197,6 +197,28 @@ impl CoinbaseOrders {
         self.initial_base_balance + self.net_filled_base
     }
 
+    pub(super) fn exposure(
+        &self,
+    ) -> Result<crate::recovery::Exposure, monte_execution::ExecutionError> {
+        let mut e = crate::recovery::Exposure::default();
+        for o in self.orders.values().filter(|o| !o.terminal) {
+            e.track_base(
+                &o.internal_order_id,
+                crate::recovery::Tracked {
+                    side: o.side,
+                    step: self.units.base_increment,
+                    quantity: o.quantity,
+                    executed: o.reported_filled_qty,
+                    reported: 0.,
+                    terminal: false,
+                    accepted: o.accepted,
+                    cancel_pending: o.cancel_requested,
+                },
+            )?;
+        }
+        Ok(e)
+    }
+
     pub(crate) fn has_open_orders(&self) -> bool {
         self.orders.values().any(|order| !order.terminal)
     }

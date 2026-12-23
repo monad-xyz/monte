@@ -204,6 +204,47 @@ impl KalshiOrderTracker {
         }
     }
 
+    pub(super) fn exposure(
+        &self,
+    ) -> Result<crate::recovery::Exposure, monte_execution::ExecutionError> {
+        let mut e = crate::recovery::Exposure::default();
+        for o in self.orders.values().filter(|o| o.terminal_at.is_none()) {
+            e.track(
+                &o.internal_id,
+                crate::recovery::Tracked {
+                    side: o.side,
+                    step: lots_to_contracts(1),
+                    quantity: o.qty_lots,
+                    executed: o.filled_lots,
+                    reported: o.final_filled_lots.unwrap_or_default(),
+                    terminal: o.final_filled_lots.is_some(),
+                    accepted: o.acked,
+                    cancel_pending: o.cancel_requested,
+                },
+            )?;
+            if let Some(a) = self
+                .pending_amend
+                .as_ref()
+                .filter(|a| a.old_client_order_id == o.client_order_id)
+            {
+                e.track(
+                    &a.replacement.child,
+                    crate::recovery::Tracked {
+                        side: o.side,
+                        step: lots_to_contracts(1),
+                        quantity: a.total_lots,
+                        executed: o.filled_lots,
+                        reported: 0,
+                        terminal: false,
+                        accepted: false,
+                        cancel_pending: false,
+                    },
+                )?;
+            }
+        }
+        Ok(e)
+    }
+
     pub fn has_open_orders(&self) -> bool {
         self.pending_amend.is_some() || self.orders.values().any(|o| o.terminal_at.is_none())
     }

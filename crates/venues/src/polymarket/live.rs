@@ -411,7 +411,7 @@ impl PolymarketWorker {
                 SessionEnd::Disconnected(reason) => {
                     eprintln!("{VENUE_NAME}: User WS disconnected ({reason}); recovering");
                     self.untimed.drain(&output);
-                    match self.recover(&mut commands, &output).await {
+                    match self.recover(&mut commands, &mut output).await {
                         Ok(Some(new_socket)) => {
                             socket = new_socket;
                         }
@@ -988,6 +988,9 @@ impl PolymarketWorker {
             Err(err) => return Ok(Some(format!("Polymarket reconnect balance read: {err}"))),
         };
         let expected_balance = self.starting_balance + self.tracker.session_net_fill_qty();
+        if !recovery.orders_ready(self.tracker.exposure()?)? {
+            return Ok(Some("Polymarket recovery still owes order events".into()));
+        }
         let book = crate::recovery::native::Book::swept(
             self.tracker.has_open_orders() || self.tracker.oldest_failed_trade().is_some(),
         );
@@ -1009,7 +1012,7 @@ impl PolymarketWorker {
     async fn recover(
         &mut self,
         commands: &mut mpsc::Receiver<WorkerCommand>,
-        output: &WorkerOutput,
+        output: &mut WorkerOutput,
     ) -> Result<Option<Socket>, ExecutionError> {
         // Cancel resting orders on this market and poll until all fills, order
         // states, and on-chain CONDITIONAL balances settle.
@@ -1022,6 +1025,7 @@ impl PolymarketWorker {
             settle_deadline + FAILED_SETTLEMENT_GRACE,
             true,
         )?;
+        recovery.watch(output, self.tracker.exposure()?);
 
         loop {
             if drain_commands_during_recovery(commands, output, VENUE_NAME) {
