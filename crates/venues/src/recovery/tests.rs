@@ -1261,3 +1261,83 @@ fn only_session_evidence_blocks_resume_while_unmatched() {
         assert_eq!(reply(&mut m, 2, Reply::Snapshot(page)), [Action::Request(3, step)]);
     }
 }
+
+fn grouped_sweep(rearm: bool) -> RecoveryManager {
+    let (mut manager, actions) = RecoveryManager::grouped(100, 50, rearm);
+    assert_eq!(actions, [Action::Request(1, Step::Connect)]);
+    assert_eq!(
+        reply(&mut manager, 1, Reply::Connected),
+        [Action::CancelMarket, Action::Request(2, Step::Read)]
+    );
+    manager
+}
+
+fn account(position: Option<i128>, book_empty: bool) -> Reply {
+    Reply::Account { position, book_empty }
+}
+
+#[test]
+fn grouped_sweep_requires_matching_inventory_and_empty_book_in_one_pass() {
+    let mut m = grouped_sweep(true);
+    assert_eq!(
+        reply(&mut m, 30, Reply::Failed),
+        [Action::CancelMarket, Action::Request(3, Step::Read)]
+    );
+    assert_eq!(reply(&mut m, 52, Reply::Projection(-7)), [Action::Request(4, Step::Position)]);
+    assert_eq!(m.deadline(), 102);
+    assert_eq!(reply(&mut m, 60, account(Some(-7), false)), [Action::Request(5, Step::Position)]);
+    assert_eq!(reply(&mut m, 70, account(None, true)), [Action::Request(6, Step::Position)]);
+    assert_eq!(reply(&mut m, 80, account(Some(0), true)), [Action::Request(7, Step::Position)]);
+    assert_eq!(reply(&mut m, 102, account(Some(-7), true)), [Action::Request(8, Step::Arm)]);
+    assert_eq!(reply(&mut m, 103, Reply::Armed), [Action::Request(9, Step::Drain)]);
+    assert_eq!(reply(&mut m, 104, Reply::Drained), [Action::Resume]);
+}
+
+#[test]
+fn grouped_sweep_socket_loss_invalidates_projection_without_extending_budget() {
+    let mut m = grouped_sweep(false);
+    reply(&mut m, 2, Reply::Projection(1));
+    assert_eq!(m.apply(3, Input::Lost), [Action::Request(4, Step::Connect)]);
+    assert!(m.apply(4, Input::Reply(3, account(Some(1), true))).is_empty());
+    reply(&mut m, 5, Reply::Connected);
+    reply(&mut m, 6, Reply::Projection(2));
+    assert_eq!(m.deadline(), 52);
+    assert_eq!(reply(&mut m, 7, account(Some(1), true)), [Action::Request(7, Step::Position)]);
+    assert_eq!(reply(&mut m, 8, account(Some(2), true)), [Action::Request(8, Step::Drain)]);
+}
+
+#[test]
+fn grouped_sweep_stops_on_incomplete_final_evidence() {
+    for evidence in [account(None, true), account(Some(7), false), account(Some(0), true)] {
+        let mut m = grouped_sweep(true);
+        reply(&mut m, 2, Reply::Projection(7));
+        assert_eq!(
+            reply(&mut m, 52, evidence),
+            [Action::CancelMarket, Action::Stop("recovery deadline exceeded")]
+        );
+    }
+    let mut m = grouped_sweep(true);
+    reply(&mut m, 2, Reply::Failed);
+    m.apply(3, Input::Lost);
+    reply(&mut m, 4, Reply::Connected);
+    assert_eq!(m.deadline(), 51);
+    assert_eq!(
+        reply(&mut m, 51, Reply::Failed),
+        [Action::CancelMarket, Action::Stop("recovery deadline exceeded")]
+    );
+}
+
+#[test]
+fn accounting_sources_cannot_bypass_each_others_checks() {
+    let mut individual = connected(Policy::SweepMarket, vec![buy("a")]);
+    let mut grouped = grouped_sweep(false);
+    let mut checking = grouped_sweep(true);
+    reply(&mut checking, 2, Reply::Projection(0));
+    for actions in [
+        reply(&mut individual, 3, Reply::Projection(0)),
+        reply(&mut grouped, 3, Reply::Snapshot(snapshot(0, vec![]))),
+        reply(&mut checking, 3, Reply::Position(0)),
+    ] {
+        assert!(matches!(actions.as_slice(), [Action::CancelMarket, Action::Stop(_)]));
+    }
+}

@@ -1,10 +1,10 @@
-//! Synchronous request driver for venues that keep resting orders on reconnect.
+//! Synchronous request driver for live recovery episodes.
 //! The worker owns I/O, a hard deadline for hung requests, and fatal cleanup.
 use super::*;
 use monte_execution::ExecutionError;
 use tokio::time::Instant;
 
-pub(crate) struct KeepRecovery {
+pub(crate) struct RecoveryDriver {
     pub(crate) manager: RecoveryManager,
     venue: &'static str,
     start: Instant,
@@ -31,8 +31,8 @@ pub(crate) fn size(value: f64, step: f64) -> Result<u64, ExecutionError> {
         .map_err(|_| ExecutionError::new("negative recovery size"))
 }
 
-impl KeepRecovery {
-    pub(crate) fn start(
+impl RecoveryDriver {
+    pub(crate) fn keep(
         venue: &'static str,
         position: i128,
         orders: Vec<Order>,
@@ -49,6 +49,32 @@ impl KeepRecovery {
         };
         // Prior IDs stay in the session tracker, including startup history.
         let (manager, actions) = RecoveryManager::start(config, 0, position, orders, Vec::new());
+        Self::start(venue, start, manager, actions)
+    }
+
+    pub(crate) fn grouped(
+        venue: &'static str,
+        limits: crate::live_session::RecoveryLimits,
+        rearm: bool,
+    ) -> Result<Self, ExecutionError> {
+        let (manager, actions) = RecoveryManager::grouped(
+            limits.reconnect.as_nanos() as u64,
+            limits.settle.as_nanos() as u64,
+            rearm,
+        );
+        Self::start(venue, Instant::now(), manager, actions)
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        self.start + std::time::Duration::from_nanos(self.manager.deadline())
+    }
+
+    fn start(
+        venue: &'static str,
+        start: Instant,
+        manager: RecoveryManager,
+        actions: Vec<Action>,
+    ) -> Result<Self, ExecutionError> {
         let mut recovery = Self {
             manager,
             venue,
@@ -60,8 +86,7 @@ impl KeepRecovery {
         Ok(recovery)
     }
 
-    // Keep never sweeps on a successful reconnect. Errors propagate to the
-    // worker's single fatal path, which sweeps the market even on timeout.
+    // The worker sweeps on the fatal path, including timeouts.
     fn control(&mut self, mut actions: Vec<Action>) -> Result<Vec<Action>, ExecutionError> {
         match actions.pop() {
             Some(Action::Request(token, step)) => {

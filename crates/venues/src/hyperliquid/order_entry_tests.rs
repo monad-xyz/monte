@@ -3571,6 +3571,22 @@ fn position_throttle_does_not_skip_a_pending_sweep() {
 }
 
 #[test]
+fn idle_reconnect_sweeps_untracked_orders_and_requires_a_fresh_empty_book() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&socket, &api), Duration::from_secs(2)).unwrap();
+    api.expect_action("scheduleCancel");
+    let snapshots = api.route_count("openOrders");
+    api.replies("openOrders", vec![json!([{"coin":"BTC", "oid":900}]), json!([])]);
+    socket.close();
+    let cancel = api.expect_action("cancel");
+    assert_eq!(cancel["action"]["cancels"], json!([{"a": 1, "o": 900}]));
+    api.expect_action("scheduleCancel");
+    assert_eq!(api.route_count("openOrders") - snapshots, 2);
+    venue.check_health().unwrap();
+}
+
+#[test]
 fn persistent_position_rate_limit_still_stops_recovery() {
     let socket = MockSocket::start();
     let api = MockApi::start();

@@ -3,12 +3,12 @@
 use super::*;
 use crate::recovery::{
     Action, CancelOutcome, Fill, Order, OrderEnd, OrderState, Reply, Snapshot, Status, VenueFact,
-    keep::{KeepRecovery, size, units},
+    driver::{RecoveryDriver, size, units},
 };
 use tokio::time::Instant;
 
 pub(in crate::travix) struct Recovery {
-    pub(in crate::travix) episode: KeepRecovery,
+    pub(in crate::travix) episode: RecoveryDriver,
     step: f64,
     reports: Vec<(InternalOrderId, Status)>,
     history: Vec<WsOrderUpdate>,
@@ -59,7 +59,7 @@ impl Recovery {
                 ioc: order.ioc,
             });
         }
-        let mut episode = KeepRecovery::start(
+        let mut episode = RecoveryDriver::keep(
             "Travix",
             units(orders.expected_position, step)?,
             seeds,

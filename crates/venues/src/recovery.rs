@@ -13,12 +13,12 @@
 use monte_core::{InternalOrderId as Id, Side, Timestamp, VenueOrderId};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) mod keep;
+pub(crate) mod driver;
 mod ledger;
 mod progress;
-pub(crate) use progress::FillProgress;
 use ledger::Ledger;
 pub(crate) use ledger::{Order, OrderState};
+pub(crate) use progress::FillProgress;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Policy {
@@ -135,11 +135,19 @@ pub(crate) enum Reply {
     // Some workers obtain position only after settling the order read.
     Orders(Snapshot),
     Position(i128),
+    // A native tracker can prove a terminal group without assigning its
+    // trades to individual modify attempts. Supply the signed position only
+    // once every order and trade is accounted for.
+    Projection(i128),
+    // Both observations must come from this pass, after order settlement.
+    Account {
+        position: Option<i128>,
+        book_empty: bool,
+    },
     #[cfg(test)]
     Kuru2(Result<Option<Snapshot>, &'static str>),
     Armed,
     Drained,
-    #[cfg_attr(not(test), allow(dead_code))]
     Failed,
 }
 
@@ -183,7 +191,13 @@ pub(crate) enum CancelOutcome {
     PendingFill,
 }
 
+enum Accounting {
+    Individual,
+    Grouped { projected: Option<i128> },
+}
+
 pub(crate) struct RecoveryManager {
+    accounting: Accounting,
     config: Config,
     ledger: Ledger,
     unexpected_open: BTreeSet<VenueOrderId>,
@@ -197,16 +211,9 @@ pub(crate) struct RecoveryManager {
 }
 
 impl RecoveryManager {
-    /// Position and order totals already include the supplied prior fills.
-    /// Seed the entire replay window, even trades on already closed orders.
-    pub(crate) fn start(
-        config: Config,
-        now: Timestamp,
-        position: i128,
-        orders: Vec<Order>,
-        prior: Vec<Fill>,
-    ) -> (Self, Vec<Action>) {
-        let mut manager = Self {
+    fn new(config: Config, now: Timestamp, accounting: Accounting) -> Self {
+        Self {
+            accounting,
             reconnect_deadline: now.saturating_add(config.reconnect_ns),
             config,
             ledger: Ledger::default(),
@@ -217,7 +224,34 @@ impl RecoveryManager {
             sequence: 0,
             shutdown: false,
             done: false,
+        }
+    }
+
+    // Choose the accounting source once. A group projection must never
+    // bypass outstanding orders in an individually seeded ledger.
+    fn grouped(reconnect_ns: Timestamp, settle_ns: Timestamp, rearm: bool) -> (Self, Vec<Action>) {
+        let config = Config {
+            policy: Policy::SweepMarket,
+            reconnect_ns,
+            settle_ns,
+            rearm,
         };
+        let mut manager = Self::new(config, 0, Accounting::Grouped { projected: None });
+        let mut actions = vec![];
+        manager.request(Step::Connect, &mut actions);
+        (manager, actions)
+    }
+
+    /// Position and order totals already include the supplied prior fills.
+    /// Seed the entire replay window, even trades on already closed orders.
+    pub(crate) fn start(
+        config: Config,
+        now: Timestamp,
+        position: i128,
+        orders: Vec<Order>,
+        prior: Vec<Fill>,
+    ) -> (Self, Vec<Action>) {
+        let mut manager = Self::new(config, now, Accounting::Individual);
         let mut actions = vec![];
         match Ledger::start(position, &orders, prior) {
             Ok(ledger) => {
@@ -293,11 +327,7 @@ impl RecoveryManager {
         out.push(Action::Stop(why));
     }
 
-    pub(crate) fn apply(&mut self, now: Timestamp, input: Input) -> Vec<Action> {
-        let mut out = vec![];
-        if self.done {
-            return out;
-        }
+    fn deadline(&self) -> Timestamp {
         let mut deadline = self
             .position_deadline
             .or(self.settle_deadline)
@@ -305,14 +335,38 @@ impl RecoveryManager {
         if self.pending == Some(Step::Connect) {
             deadline = deadline.min(self.reconnect_deadline);
         }
-        // Hyperliquid processes the last settlement poll before checking
-        // expiry. Only a current snapshot can earn the fresh position budget.
-        let final_poll = self.config.policy == Policy::SweepMarket
-            && self.position_deadline.is_none()
-            && self.pending == Some(Step::Read)
-            && self.settle_deadline == Some(deadline)
-            && matches!(&input, Input::Reply(token, Reply::Snapshot(_)) if *token == self.sequence);
-        if now >= deadline && !final_poll {
+        deadline
+    }
+
+    // SweepMarket gives the last in-flight poll a chance to succeed.
+    // Only a current reply can advance past a retry deadline.
+    fn can_finish(&self, input: &Input) -> bool {
+        let Input::Reply(token, reply) = input else {
+            return false;
+        };
+        if self.config.policy != Policy::SweepMarket || *token != self.sequence {
+            return false;
+        }
+        match (self.pending, reply) {
+            (Some(Step::Read), Reply::Snapshot(_) | Reply::Projection(_)) => {
+                self.position_deadline.is_none() && self.settle_deadline.is_some()
+            }
+            (Some(Step::Position), Reply::Account { .. })
+            | (Some(Step::Arm), Reply::Armed)
+            | (Some(Step::Drain), Reply::Drained) => {
+                matches!(self.accounting, Accounting::Grouped { .. })
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn apply(&mut self, now: Timestamp, input: Input) -> Vec<Action> {
+        let mut out = vec![];
+        if self.done {
+            return out;
+        }
+        let deadline = self.deadline();
+        if now >= deadline && !self.can_finish(&input) {
             self.stop("recovery deadline exceeded", &mut out);
             return out;
         }
@@ -394,12 +448,8 @@ impl RecoveryManager {
                         }
                         self.request(Step::Read, &mut out);
                     }
-                    (Step::Position, Reply::Position(position)) => {
-                        if position == self.ledger.position {
-                            self.settled(&mut out);
-                        } else {
-                            self.request(Step::Read, &mut out);
-                        }
+                    (Step::Position, reply) if !matches!(reply, Reply::Failed) => {
+                        self.confirm_position(reply, now, &mut out);
                     }
                     (Step::Read, reply) if !matches!(reply, Reply::Failed) => {
                         if let Err(why) = self.reconcile(now, reply, &mut out) {
@@ -437,12 +487,49 @@ impl RecoveryManager {
         out
     }
 
+    fn confirm_position(&mut self, reply: Reply, now: Timestamp, out: &mut Vec<Action>) {
+        let (verified, retry) = match (&self.accounting, reply) {
+            (Accounting::Individual, Reply::Position(position)) => {
+                (position == self.ledger.position, Step::Read)
+            }
+            (
+                Accounting::Grouped {
+                    projected: Some(expected),
+                },
+                Reply::Account {
+                    position,
+                    book_empty,
+                },
+            ) => (book_empty && position == Some(*expected), Step::Position),
+            _ => return self.stop("unexpected position evidence", out),
+        };
+        if verified {
+            self.settled(out);
+        } else if now >= self.deadline() {
+            self.stop("recovery deadline exceeded", out);
+        } else {
+            self.request(retry, out);
+        }
+    }
+
     fn reconcile(
         &mut self,
         now: Timestamp,
         reply: Reply,
         out: &mut Vec<Action>,
     ) -> Result<(), &'static str> {
+        if let Accounting::Grouped { projected } = &mut self.accounting {
+            let Reply::Projection(position) = reply else {
+                return Err("missing group settlement evidence");
+            };
+            if !self.unexpected_open.is_empty() {
+                return Err("unresolved venue order");
+            }
+            *projected = Some(position);
+            self.begin_position(now);
+            self.request(Step::Position, out);
+            return Ok(());
+        }
         // Validate against this episode only after checking the request token.
         let separate_position = matches!(reply, Reply::Orders(_));
         let snapshot = match (self.config.policy, reply) {
@@ -473,8 +560,7 @@ impl RecoveryManager {
         }
         if settled && self.config.policy == Policy::SweepMarket {
             // Hyperliquid gives the final position check its own retry budget.
-            self.position_deadline
-                .get_or_insert(now.saturating_add(self.config.settle_ns));
+            self.begin_position(now);
         }
         let book_verified = snapshot.book_empty == Some(!(keep && has_active));
         if settled && book_verified && separate_position {
@@ -490,6 +576,11 @@ impl RecoveryManager {
             self.settled(out);
         }
         Ok(())
+    }
+
+    fn begin_position(&mut self, now: Timestamp) {
+        self.position_deadline
+            .get_or_insert(now.saturating_add(self.config.settle_ns));
     }
 
     fn settled(&mut self, out: &mut Vec<Action>) {
