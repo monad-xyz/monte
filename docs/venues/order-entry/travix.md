@@ -86,7 +86,10 @@ cancellation. The worker reconciles attributable trades and private updates
 before waiting for history. A full fill can settle an order on its own.
 If another trade on the same page needs an order ID lookup, the worker
 retains that trade across reconnects and blocks resumption until it can
-attribute the execution.
+attribute the execution. The ledger also keeps terminal reports without
+client IDs until it can match the venue order ID. A deferred cancellation
+keeps the original private update’s venue timestamp when history supplies
+the missing quantity.
 
 An empty book and a matching position cannot rule out offsetting fills.
 A lost cancel stays unresolved until the venue confirms a terminal outcome

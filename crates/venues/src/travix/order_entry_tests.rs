@@ -672,6 +672,7 @@ fn submit_fill_cancel_reject_and_every_request_is_timed_sent_or_not() {
     assert_eq!(events.len(), 2, "{events:?}");
     assert!(matches!(&events[0].event, OrderEvent::Filled { fill_id, .. } if fill_id == "late-sell"));
     assert!(matches!(&events[1].event, OrderEvent::CancelAccepted { .. }));
+    assert_eq!(events[1].timing.venue_ts, Some(1_765_490_001_000_000_000));
     assert!(server.state.lock().unwrap().history_reads > 0);
     let timings = venue.poll_action_lifecycle_timestamps();
     assert_eq!(timings.len(), 1);
@@ -1717,4 +1718,35 @@ fn mixed_trade_page_survives_socket_loss_before_identity_lookup() {
     assert!(matches!(&last[1].event, OrderEvent::Filled { fill_id, .. } if fill_id == "1"));
     assert_eq!(rec.episode.step, Some(Step::Position));
     orders.check_position(0.004).unwrap();
+}
+
+#[test]
+fn history_survives_until_a_stale_open_row_identifies_the_order() {
+    for repeat in [false, true] {
+        let mut orders = test_orders();
+        let body = orders.prepare_submit(&submit_req("late", Side::Buy, 50000.0, 0.002, true)).unwrap();
+        let mut rec = recovery(&orders);
+        let cancel = || serde_json::from_value(json!({
+            "order_id":"v1", "status":3, "filled_quantity":"0", "updated_at":1_765_490_001_000i64
+        })).unwrap();
+        assert!(read(&mut rec, &mut orders, &[], &[]).is_empty());
+        rec.remember_history(vec![cancel()]);
+        assert!(read(&mut rec, &mut orders, &[], &[]).is_empty());
+        rec.episode.lost().unwrap();
+        rec.episode.reply(crate::recovery::Reply::Connected).unwrap();
+        if repeat {
+            rec.remember_history(vec![cancel()]);
+        }
+        let stale = serde_json::from_value(json!({
+            "order_id":"v1", "client_order_id":body.client_order_id, "filledQuantity":"0"
+        })).unwrap();
+        let events = read(&mut rec, &mut orders, &[stale], &[]);
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0].event, OrderEvent::Accepted { .. }));
+        assert!(matches!(events[1].event, OrderEvent::Expired { .. }));
+        assert_eq!(events[1].venue_ts, Some(1_765_490_001_000_000_000));
+        assert_eq!(rec.episode.step, Some(Step::Read));
+        assert!(read(&mut rec, &mut orders, &[], &[]).is_empty());
+        assert_eq!(rec.episode.step, Some(Step::Position));
+    }
 }

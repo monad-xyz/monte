@@ -2,7 +2,7 @@
 //! fees and timestamps, and publish only the actions from a validated batch.
 use super::*;
 use crate::recovery::{
-    Action, CancelOutcome, Fill, Order, OrderState, Reply, Snapshot, Status, UnattributedFill,
+    Action, CancelOutcome, Fill, Order, OrderEnd, OrderState, Reply, Snapshot, Status, VenueFact,
     keep::{KeepRecovery, size, units},
 };
 use tokio::time::Instant;
@@ -12,7 +12,9 @@ pub(in crate::travix) struct Recovery {
     step: f64,
     reports: Vec<(InternalOrderId, Status)>,
     history: Vec<WsOrderUpdate>,
+    unbound: Vec<(VenueOrderId, VenueFact)>,
     pending_trades: HashMap<String, UserTradeRecord>,
+    terminal_times: HashMap<String, u64>,
     timestamps: HashMap<InternalOrderId, u64>,
 }
 
@@ -71,6 +73,8 @@ impl Recovery {
             step,
             reports: Vec::new(),
             history: Vec::new(),
+            unbound: Vec::new(),
+            terminal_times: HashMap::new(),
             pending_trades: HashMap::new(),
             timestamps: HashMap::new(),
         })
@@ -154,7 +158,10 @@ impl Recovery {
         }
         let resting: HashSet<_> = open.iter().map(OpenOrderRecord::order_id_str).collect();
         orders.active.values().any(|order| {
-            order.fills.total().is_none()
+            self.episode
+                .manager
+                .fill_progress(&order.internal_order_id)
+                .is_none_or(|fills| fills.total().is_none())
                 && order
                     .venue_order_id
                     .as_ref()
@@ -181,8 +188,41 @@ impl Recovery {
         let venue = update.order_id_str();
         let status = update.normalized_status();
         let Some(order) = orders.bind(&venue, update.client_order_id.as_deref())? else {
-            // REST history includes previous sessions. A fresh private fill
-            // notification must always be attributable.
+            if !venue.is_empty()
+                && update.client_order_id.as_deref().is_none_or(str::is_empty)
+                && orders.active.values().any(|o| o.venue_order_id.is_none())
+            {
+                let cumulative = update
+                    .filled_qty()?
+                    .map(|qty| size(qty, self.step))
+                    .transpose()?;
+                let end = match status {
+                    Some(OrderStatusCode::Filled) => Some(OrderEnd::Filled),
+                    Some(OrderStatusCode::Canceled) => Some(OrderEnd::Canceled),
+                    Some(OrderStatusCode::Partial) if cumulative.is_none_or(|qty| qty == 0) => {
+                        return Err(ExecutionError::new(
+                            "Travix partial report missing cumulative size",
+                        ));
+                    }
+                    _ => None,
+                };
+                if end.is_some()
+                    && let Some(ts) = update.updated_at_ms().or_else(|| update.created_at_ms())
+                {
+                    self.terminal_times.insert(venue.clone(), ts);
+                }
+                if end.is_some() || cumulative.is_some() {
+                    self.unbound.push((
+                        venue.into(),
+                        VenueFact::Report {
+                            cumulative,
+                            end,
+                            history,
+                        },
+                    ));
+                }
+                return Ok(());
+            }
             if !history
                 && matches!(
                     status,
@@ -238,8 +278,7 @@ impl Recovery {
     ) -> Result<Vec<VenueEvent>, ExecutionError> {
         // A trade may be the only link between a buffered report and an
         // uncertain submission. Resolve those IDs before interpreting status.
-        let pending = std::mem::take(&mut self.pending_trades);
-        let trades = orders.sorted_trades(pending.values().chain(trades));
+        let trades = orders.sorted_trades(trades);
         for trade in &trades {
             if !orders.seen_trade_ids.contains(&trade.trade_id_str())
                 && trade.client_order_id.is_some()
@@ -255,17 +294,10 @@ impl Recovery {
         for row in std::mem::take(&mut self.history) {
             self.report(orders, &row, true)?;
         }
-        for update in std::mem::take(updates) {
-            if awaiting_id
-                && orders.matches_market(&update)
-                && update.client_order_id.as_deref().is_none_or(str::is_empty)
-                && orders.bind(&update.order_id_str(), None)?.is_none()
-            {
-                updates.push(update);
-                continue;
-            }
+        for update in updates.drain(..) {
             self.report(orders, &update, false)?;
         }
+        snapshot.unattributed.append(&mut self.unbound);
         snapshot.orders.append(&mut self.reports);
         let mut wire = HashMap::new();
         for trade in trades {
@@ -281,11 +313,13 @@ impl Recovery {
             }
             let Some(order) = orders.bind(&venue, trade.client_order_id.as_deref())? else {
                 if awaiting_id && trade.client_order_id.as_deref().is_none_or(str::is_empty) {
-                    snapshot.unattributed.push(UnattributedFill {
-                        trade: key.clone(),
-                        venue: venue.into(),
-                        quantity: qty,
-                    });
+                    snapshot.unattributed.push((
+                        venue.into(),
+                        VenueFact::Trade {
+                            trade: key.clone(),
+                            quantity: qty,
+                        },
+                    ));
                     self.pending_trades
                         .entry(key)
                         .or_insert_with(|| trade.clone());
@@ -306,9 +340,15 @@ impl Recovery {
                 wire.entry(key).or_insert(trade);
             }
         }
-        snapshot.history_complete = updates.is_empty();
+        snapshot.history_complete = true;
         let actions = self.episode.reply(Reply::Orders(snapshot))?;
-        self.publish(orders, actions, wire, now)
+        for (key, trade) in &self.pending_trades {
+            wire.entry(key.clone()).or_insert(trade);
+        }
+        let events = self.publish(orders, actions, wire, now)?;
+        self.pending_trades
+            .retain(|key, _| !orders.seen_trade_ids.contains(key));
+        Ok(events)
     }
 
     pub(in crate::travix) fn position(&mut self, value: f64) -> Result<(), ExecutionError> {
@@ -357,7 +397,26 @@ impl Recovery {
                 }
                 _ => None,
             };
-            let stamp = Stamp::from_ms(inferred.or_else(|| self.timestamps.get(&id).copied()), now);
+            let terminal = if matches!(
+                action,
+                Action::Expired(_) | Action::Cancel(_, CancelOutcome::Accepted)
+            ) {
+                orders.active.get(&id).and_then(|order| {
+                    order.terminal_time_ms.or_else(|| {
+                        self.terminal_times
+                            .get(order.venue_order_id.as_ref()?)
+                            .copied()
+                    })
+                })
+            } else {
+                None
+            };
+            let stamp = Stamp::from_ms(
+                terminal
+                    .or(inferred)
+                    .or_else(|| self.timestamps.get(&id).copied()),
+                now,
+            );
             let timestamp = stamp.timestamp();
             let transaction_hash = None;
             let event = match action {
@@ -388,6 +447,13 @@ impl Recovery {
                 }
                 Action::Expired(_) | Action::Cancel(_, CancelOutcome::Accepted) => {
                     if let Some(order) = orders.active.get_mut(&id) {
+                        // Include any terminal history the ledger linked after
+                        // the adapter first received the report.
+                        order.fills = self
+                            .episode
+                            .manager
+                            .fill_progress(&id)
+                            .ok_or_else(|| ExecutionError::new("missing Travix close"))?;
                         order.closed = true;
                     }
                     orders.remove_order(&id);

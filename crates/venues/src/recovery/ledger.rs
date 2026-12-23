@@ -138,7 +138,7 @@ impl Bindings {
 pub(super) struct Ledger {
     pub(super) orders: BTreeMap<Id, Order>,
     pub(super) seen: BTreeMap<String, Fill>,
-    pending: BTreeMap<String, UnattributedFill>,
+    pending: BTreeMap<VenueOrderId, Vec<VenueFact>>,
     pub(super) position: i128,
     // Prior fills also reserve IDs for orders closed before the episode.
     bindings: Bindings,
@@ -179,7 +179,7 @@ impl Ledger {
         Ok(ledger)
     }
 
-    pub(super) fn acknowledge(
+    fn acknowledge(
         &mut self,
         id: &Id,
         venue: &VenueOrderId,
@@ -193,22 +193,13 @@ impl Ledger {
         order.accept(venue, out)
     }
 
-    pub(super) fn fill(
-        &mut self,
-        fill: &Fill,
-        out: &mut Vec<Action>,
-    ) -> Result<bool, &'static str> {
+    fn fill(&mut self, fill: &Fill, out: &mut Vec<Action>) -> Result<bool, &'static str> {
         if let Some(old) = self.seen.get(&fill.trade) {
             return if old == fill {
                 Ok(false)
             } else {
                 Err("conflicting trade ID")
             };
-        }
-        if let Some(prior) = self.pending.get(&fill.trade)
-            && (prior.venue != fill.venue || prior.quantity != fill.quantity)
-        {
-            return Err("conflicting trade ID");
         }
         let order = self
             .orders
@@ -228,7 +219,6 @@ impl Ledger {
         order.accept(&fill.venue, out)?;
         order.fills = fills;
         self.position = position;
-        self.pending.remove(&fill.trade);
         self.seen.insert(fill.trade.clone(), fill.clone());
         out.push(Action::Filled(fill.clone()));
         if order.fills.executed() == order.quantity {
@@ -237,6 +227,69 @@ impl Ledger {
             order.finish(out);
         }
         Ok(true)
+    }
+
+    // A trade ID is unique across venue orders. Resolve trades before
+    // reports so a closure never overtakes its last execution.
+    fn resolve(&mut self, events: &mut Vec<Action>) -> Result<bool, &'static str> {
+        let mut reserved = BTreeMap::new();
+        let mut complete = true;
+        for (venue, facts) in std::mem::take(&mut self.pending) {
+            let owner = self.bindings.owners.get(&venue).cloned();
+            for fact in &facts {
+                if let VenueFact::Trade { trade, quantity } = fact {
+                    if *quantity == 0 {
+                        return Err("invalid fill quantity");
+                    }
+                    if self
+                        .seen
+                        .get(trade)
+                        .is_some_and(|old| old.venue != venue || old.quantity != *quantity)
+                        || reserved
+                            .insert(trade.clone(), (venue.clone(), *quantity))
+                            .is_some_and(|old| old != (venue.clone(), *quantity))
+                    {
+                        return Err("conflicting trade ID");
+                    }
+                    if let Some(id) = &owner {
+                        self.fill(
+                            &Fill {
+                                order: id.clone(),
+                                venue: venue.clone(),
+                                trade: trade.clone(),
+                                quantity: *quantity,
+                            },
+                            events,
+                        )?;
+                    }
+                }
+            }
+            let Some(order) = owner.and_then(|id| self.orders.get_mut(&id)) else {
+                complete &= facts
+                    .iter()
+                    .all(|fact| matches!(fact, VenueFact::Report { history: true, .. }));
+                self.pending.insert(venue, facts);
+                continue;
+            };
+            for fact in facts {
+                if let VenueFact::Report {
+                    cumulative, end, ..
+                } = fact
+                {
+                    if let Some(qty) = cumulative {
+                        order.fills.observe(order.quantity, qty, false)?;
+                    }
+                    match end {
+                        Some(OrderEnd::Filled) => {
+                            order.close(&venue, Some(order.quantity), events)?
+                        }
+                        Some(OrderEnd::Canceled) => order.close(&venue, cumulative, events)?,
+                        None => {}
+                    }
+                }
+            }
+        }
+        Ok(complete)
     }
 
     // Stage the batch so contradictory evidence cannot publish a partial
@@ -249,20 +302,10 @@ impl Ledger {
     ) -> Result<bool, &'static str> {
         let mut next = self.clone();
         let mut events = vec![];
-        // Reserve trade IDs before committing any attributed fills. A later
-        // page omitting a trade cannot discharge its accounting obligation.
-        for partial in &snapshot.unattributed {
-            if partial.quantity == 0 {
-                return Err("invalid fill quantity");
-            }
-            if let Some(seen) = next.seen.get(&partial.trade) {
-                if seen.venue != partial.venue || seen.quantity != partial.quantity {
-                    return Err("conflicting trade ID");
-                }
-            } else if let Some(old) = next.pending.insert(partial.trade.clone(), partial.clone())
-                && old != *partial
-            {
-                return Err("conflicting trade ID");
+        for (venue, fact) in &snapshot.unattributed {
+            let facts = next.pending.entry(venue.clone()).or_default();
+            if !facts.contains(fact) {
+                facts.push(fact.clone());
             }
         }
         for fill in &snapshot.fills {
@@ -305,10 +348,11 @@ impl Ledger {
         }
         // A closure or fill can overtake an open-orders read in either
         // observation order. Require a fresh book before resuming.
+        let complete = next.resolve(&mut events)?;
         let settled = open
             .iter()
             .all(|id| next.orders.get(*id).is_some_and(Order::active))
-            && next.pending.is_empty()
+            && complete
             && snapshot.history_complete
             && next.orders.values().all(|order| {
                 !order.fills.missing()

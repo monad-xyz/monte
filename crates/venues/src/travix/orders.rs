@@ -31,6 +31,7 @@ pub(crate) struct TrackedOrder {
     ioc: bool,
     // The live stream may close an order before its last trade is visible.
     closed: bool,
+    terminal_time_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -201,6 +202,7 @@ impl TravixOrders {
             cancel_requested: false,
             ioc: request.time_in_force == TimeInForce::Ioc,
             closed: false,
+            terminal_time_ms: None,
         };
         self.by_client_id
             .insert(client_order_id.clone(), request.internal_order_id.clone());
@@ -393,6 +395,7 @@ impl TravixOrders {
                 if order.fills.total().is_none() {
                     // Keep the closure unpublished until recovery accounts for
                     // the final size, while the history row is still recent.
+                    order.terminal_time_ms = update.updated_at_ms().or_else(|| update.created_at_ms());
                     result.needs_recovery = true;
                     return Ok(result);
                 }

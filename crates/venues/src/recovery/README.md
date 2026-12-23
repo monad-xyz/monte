@@ -76,9 +76,17 @@ the replay window on every read.
 | Closed | No | Account for the exact final cumulative fill size. |
 | Rejected | No | The exact fill total is zero. An acceptance or positive fill report contradicts the rejection. |
 
-An unattributed execution reserves its trade ID, venue order ID and quantity
-in the ledger. Only an attributed fill matching those facts clears the
-reservation. A later page that omits the trade cannot allow trading to resume.
+The ledger groups pending executions, cumulative reports and terminal
+reports by venue order ID. A later acknowledgment, trade or open row can
+link these facts to an internal order. The ledger validates the combined
+evidence before publishing any actions. A repeated trade must agree on
+venue order ID and quantity. A pending trade can settle from the identity
+link alone, even if the next page omits the execution.
+
+Unresolved executions and private reports block resumption. History can
+include earlier sessions, so an unmatched historical report only constrains
+an order once the venue ID matches. A historical closure still takes effect
+if the first matching row is a stale open order several reads later.
 
 An order may have multiple observations in one batch. Acknowledgments
 establish identity, while only the current open-orders read can confirm
