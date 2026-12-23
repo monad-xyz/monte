@@ -58,6 +58,13 @@ across the transition. Read [Recording](../architecture/recording.md) first.
   Test a successful REST response ahead of buffered diffs followed by a
   diff that skips the required bridge. Document which sequence guarantees
   survive filtering when unchanged diffs advance the wire sequence.
+- While REST is pending, deliver the same bridging diff twice, then the
+  next linked diff. Verify the bridge applies at most once without a false
+  gap or another request. Test both startup and recovery after a gap.
+- Budget weighted REST requests across all markets sharing a quota. Test
+  simultaneous startup at the maximum market count followed by retries.
+  Honor `Retry-After` across the affected markets without blocking WebSocket
+  reads. Document headroom for other endpoints and processes on the same IP.
 - For order-by-order venues, update `SourceExchange::is_order_by_order`,
   implement `monte_feed::OrderKeyedBook` for the recorder's book, and call
   `remove_stale_orders` from `crates/market_data/src/stale_orders.rs`
@@ -104,8 +111,15 @@ across the transition. Read [Recording](../architecture/recording.md) first.
   accepts the recovery seed. See [Two kinds of snapshot](../architecture/market-data-feeds.md#two-kinds-of-snapshot).
 - For off-chain synthetic book images, archive the image creation time and
   use the last applied venue book receipt on the live envelope. Check that
-  a later trade or image cannot refresh a stale book. See
-  [Feed Validity](../architecture/feed-validity.md).
+  independent trades neither postpone the silence deadline nor clear a
+  stale hold. Test a late join where a fresh trade precedes an old image.
+  The consumer must still check the image's age and keep stale depth invalid.
+  See [Feed Validity](../architecture/feed-validity.md).
+- For incremental books that skip periodic live images when valid, drop
+  a deletion in transit to the consumer. Deliver unrelated deltas and
+  expire the publisher sequence gap hold. Verify the feed stays invalid
+  until a nonempty full image removes the obsolete level. Test this separately
+  from a gap on the venue connection.
 - Order-by-order venues must also write a full book snapshot every minute,
   in their own snapshot stream (so also one segment per window), so replay can
   seed close to any start time.

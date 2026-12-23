@@ -114,6 +114,14 @@ in order with its deltas. Off-chain synthetic images carry the receive time
 of the last venue book update applied to the book, so a timer cannot refresh
 a stale feed. See [Feed Validity](feed-validity.md).
 
+When trades arrive independently of depth, consumers should track book
+freshness separately. A trade can arrive just before the silence deadline
+or after the book has gone stale. Process the trade without resetting the
+deadline or clearing the stale hold. A late subscriber might see a fresh
+trade first, followed by a minute image of old depth. Check the age of that
+image against the wall clock using its last venue book receipt. Using
+the trade timestamp as the book watermark can bypass the age check.
+
 Archive layout and replay tagging depend on the venue. Order-by-order
 recorders write a separate snapshot stream with one segment per window.
 Level recorders can write periodic images in the events stream at image
@@ -147,6 +155,21 @@ no-op.
   created since it started: too thin (missing resting liquidity), and usually
   too wide (an artificially large bid-ask spread), because the levels nearest
   the touch (best bid and ask) are the ones already resting.
+
+### Joining REST snapshots to incremental depth
+
+When a recorder buffers diffs during a REST request, the first diff that
+links the snapshot to the stream establishes continuity. If it arrives
+twice, the second copy still refers to the same predecessor. Suppress the
+duplicate before checking the next link. Preserve the first bridge even
+when its final ID equals the snapshot ID if the venue requires that link.
+Use the same rules at startup and when rebuilding after a gap.
+
+Per-market backoff alone cannot enforce a shared REST quota. Budget the
+weight of all initial snapshots and retries together, reserve capacity for
+other endpoints, and account for other processes sharing the quota. On a
+throttle response, defer new requests across the affected markets for
+`Retry-After` while continuing to buffer WebSocket updates.
 
 ### How each venue seeds
 
@@ -231,6 +254,14 @@ forever: the add was applied and the cancel never was.
 - A **live strategy** skips periodic recorder images while it considers the
   feed valid. An undetected error can therefore persist. See
   [Feed Validity](feed-validity.md) for the checks that trigger recovery.
+
+For new incremental level feeds that skip periodic images while valid,
+require a nonempty full image after a publisher sequence gap. For example,
+if NATS loses a best-bid deletion, later ask updates leave the obsolete bid
+in place even after the hold timer expires. Keep the feed invalid so it
+accepts the next full image. The recorder may still have a correct book
+and a continuous venue sequence, so waiting for a venue reconnect can
+leave the consumer wrong indefinitely.
 
 ## Not implemented yet
 
