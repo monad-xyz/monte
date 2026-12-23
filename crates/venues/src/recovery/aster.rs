@@ -367,3 +367,68 @@ fn reject_off_grid_quantities_and_ambiguous_position_scope() {
     }
     assert!(a.position(json!([])).is_err());
 }
+
+#[test]
+fn generated_recovery_history() {
+    let a = adapter();
+    for schedule in super::generated::schedules() {
+        let mut m = connected(Policy::Keep, vec![buy("a")]);
+        let mut now = 2;
+        let mut events = vec![];
+        for page in schedule.pages() {
+            if page.reconnect {
+                m.apply(now, Input::Lost);
+                reply(&mut m, now + 1, Reply::Connected);
+                reply(&mut m, now + 2, Reply::Failed);
+                now += 3;
+            }
+            let trades = page
+                .trades()
+                .map(|id| {
+                    let mut t = trade();
+                    t["id"] = json!(id);
+                    t["qty"] = json!("0.001");
+                    t
+                })
+                .collect();
+            let history = page
+                .cancellations()
+                .map(|_| {
+                    let mut row = order("CANCELED");
+                    row["executedQty"] = json!("0.002");
+                    row
+                })
+                .collect();
+            let read = a
+                .read(
+                    &m,
+                    Some(json!([])),
+                    Value::Array(history),
+                    Value::Array(trades),
+                    vec![],
+                    true,
+                )
+                .unwrap();
+            let mut actions = reply(&mut m, now, read);
+            let step = if page.last {
+                Step::Position
+            } else {
+                Step::Read
+            };
+            assert_eq!(
+                actions.pop(),
+                Some(Action::Request(m.sequence, step)),
+                "{schedule:?}"
+            );
+            events.extend(actions);
+            now += 1;
+        }
+        assert!(
+            matches!(events.as_slice(),[Action::Accepted(..),Action::Filled(x),Action::Filled(y),Action::Expired(_)]
+            if x.trade!=y.trade && x.quantity==1 && y.quantity==1),
+            "{schedule:?}"
+        );
+        reply(&mut m, now, a.position(position("0.002")).unwrap());
+        assert_eq!(reply(&mut m, now + 1, Reply::Drained), [Action::Resume]);
+    }
+}

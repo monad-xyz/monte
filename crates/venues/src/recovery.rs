@@ -608,6 +608,8 @@ mod aster;
 #[cfg(test)]
 pub(crate) mod kuru2;
 #[cfg(test)]
+pub(crate) mod generated;
+#[cfg(test)]
 pub(crate) mod replay;
 
 #[cfg(test)]

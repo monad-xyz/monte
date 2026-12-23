@@ -6275,3 +6275,89 @@ fn shutdown_checks_the_account_even_without_local_orders() {
     assert_eq!(api.route_count("exchange:cancel"), 1);
     assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
 }
+
+#[test]
+fn generated_recovery_history() {
+    for schedule in crate::recovery::generated::schedules() {
+        let mut tracker = orders();
+        resting(&mut tracker, "a", 0.003, 77);
+        tracker.lose_connection(NOW);
+        let canceled = update(cloid(1), 77, "canceled", "0.003", "0.001");
+        schedule.replay("a", 0.001, true, |page| {
+            if page.reconnect {
+                tracker.lose_connection(NOW);
+            }
+            let trades: Vec<_> = page
+                .trades()
+                .map(|id| fill_json(77, id, "B", "0.001", false))
+                .collect();
+            let mut events = tracker.apply_fills(&trades, NOW).unwrap();
+            for () in page.cancellations() {
+                events.extend(
+                    tracker
+                        .settle(&json!({"status":"order","order":canceled["data"][0]}), NOW)
+                        .unwrap(),
+                );
+            }
+            (
+                events.into_iter().map(|e| e.event).collect(),
+                !tracker.has_open_orders(),
+            )
+        });
+        assert_eq!(tracker.position(), 200);
+        tracker.check_settled_fills().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "known Hyperliquid discrepancy before modify group attribution"]
+fn generated_counterexample_partial_before_group_binding() {
+    replay_ambiguous_partial(true);
+}
+
+#[test]
+#[ignore = "known Hyperliquid discrepancy after modify group settlement"]
+fn generated_counterexample_partial_after_group_commit() {
+    replay_ambiguous_partial(false);
+}
+
+fn replay_ambiguous_partial(before: bool) {
+    let mut orders = unanswered_requotes();
+    let trade = fill_json(80, 91, "B", "0.001", false);
+    let mut history = Value::Array((78..=81).map(|oid| requote_row(oid, "canceled")).collect());
+    history[2]["order"]["sz"] = json!("0.002");
+    let mut row = history[2].clone();
+    row["order"]["cloid"] = Value::Null;
+    if before {
+        orders.observe_resting(80, NOW / 1_000_000);
+        events(
+            &mut orders,
+            json!({"channel":"orderUpdates","data":[row.clone()]}),
+        );
+    }
+    orders.begin_history_read();
+    orders
+        .apply_fills(std::slice::from_ref(&trade), NOW)
+        .unwrap();
+    orders.finish_history_read();
+    let plan = orders.stage_history(&history, NOW, &mut vec![]).unwrap();
+    assert_eq!(plan.projected_position(&orders), Some(100));
+    assert!(plan.confirmed_by("BTC", std::slice::from_ref(&trade)));
+    assert!(!orders.reconcile_resting(Some(&plan)));
+    if !before {
+        orders.check_settled_fills().unwrap();
+        let _ = orders.commit_groups(plan, NOW);
+        orders.finish_recovery();
+        assert_eq!(orders.position(), 100);
+        orders.lose_connection(NOW + 1_000_000);
+        orders.observe_resting(80, NOW / 1_000_000);
+        assert!(orders.reconcile_resting(None));
+        orders.begin_history_read();
+        orders
+            .settle(&json!({"status":"order","order":row}), NOW)
+            .unwrap();
+        assert!(orders.apply_fills(&[trade], NOW).unwrap().is_empty());
+        orders.finish_history_read();
+    }
+    orders.check_settled_fills().unwrap();
+}

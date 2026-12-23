@@ -94,21 +94,30 @@ history window is complete. A matching position cannot establish either.
   Preserve its rule that uncertain exposure keeps protection armed on shutdown.
   A successful cancel request alone cannot justify disarming or resuming.
 
+## Generated replay results
+
+The [shared schedules](generated.rs) pass for the six individual-order
+examples. Three more specific traces fail when run explicitly with
+`cargo test -p monte-venues --lib generated_counterexample -- --ignored`.
+
+| Trace | Observed discrepancy | Required outcome |
+| --- | --- | --- |
+| Travix late binding | Moving the first execution onto its own page changes the order from 1, 2 to 2, 1. Execution 1 now carries `left_book`. | When both executions become attributable together, apply them in venue order so execution 2 removes the order. |
+| Hyperliquid before group binding | A partial cancellation without a client ID is classified as an untracked fill despite a matching group projection and confirmed history. | Reconcile the partial quantity against the proven group before deciding ownership. |
+| Hyperliquid after group commit | A stale open row, partial cancellation and duplicate trade trigger an unknown-order stop on the next reconnect. | Retain the exchange ID of the accounted partial fill and keep the original inventory. |
+
+These cases isolate accounting and publication. A slow network request
+starving a protective sweep still needs a worker-level timing test.
+
 ## Next shared change
 
-1. Extend the [replay harness](replay.rs) with a fixed exchange history and
-   varied delivery schedules. Start with the traces above. Drop a reply,
-   duplicate or delay a trade, truncate a page, interrupt a read, and reconnect
-   again after publication. Run the same cases through real adapter translations.
-   The [Lighter tests](../lighter/order_entry_tests.rs) exercise 16 combinations
-   of two partial reads followed by complete evidence and duplicate replay.
-2. Extend [Ledger](ledger.rs) to retain exchange facts independently of their
+1. Extend [Ledger](ledger.rs) to retain exchange facts independently of their
    owner. Record bindings separately from status. Resolve to one local order,
    a proven group, or an unresolved candidate. Validate retained and current
    trades together before publication. Keep venue-specific matching rules,
    wire timestamps, fees, nonces and signing in adapters. Never invent an
    individual assignment to make an ambiguous group fit.
-3. Make outstanding protection work visible between requests. Bound each
+2. Make outstanding protection work visible between requests. Bound each
    request by the next protection or shutdown obligation and the episode
    deadline. Retain the original budget across socket loss. Keep sweep scope
    explicit so a delayed split-key cancel cannot touch new quotes.

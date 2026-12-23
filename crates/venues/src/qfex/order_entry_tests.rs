@@ -1784,3 +1784,43 @@ fn missing_final_size_before_disconnect_needs_terminal_evidence_only_once() {
     let next = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
     assert!(!next.episode.manager.tracks_order(&"pending".into()));
 }
+
+#[test]
+fn generated_recovery_history() {
+    for schedule in crate::recovery::generated::schedules() {
+        let (mut tracker, cid) = recovery_order();
+        let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+        recovery.episode.reply(Reply::Connected).unwrap();
+        schedule.replay("pending", 0.5, false, |page| {
+            page.interrupt(&mut recovery.episode);
+            let trades = page
+                .trades()
+                .map(|id| {
+                    let mut trade = history_fill("BUY");
+                    trade.trade_id = id.to_string();
+                    trade
+                })
+                .collect();
+            let frames = page
+                .cancellations()
+                .map(|_| {
+                    json!({"order_response":{
+                        "client_order_id":cid, "order_id":"V", "status":"CANCELLED",
+                        "quantity":2.0, "quantity_remaining":1.0
+                    }})
+                    .to_string()
+                })
+                .collect();
+            let events = recovery
+                .reconcile(&mut tracker, Some(vec![]), Some(trades), frames, 2)
+                .unwrap();
+            (
+                events.into_iter().map(|e| e.event).collect(),
+                recovery.episode.step == Some(Step::Position),
+            )
+        });
+        assert_eq!(tracker.position_lots(), 1000);
+        recovery.episode.reply(Reply::Position(1000)).unwrap();
+        assert!(recovery.drain(&mut tracker, 3).unwrap().is_empty());
+    }
+}

@@ -3537,3 +3537,33 @@ fn reconnect_does_not_write_off_a_sent_order_on_timeout() {
     let error = wait_unhealthy(&mut venue);
     assert!(error.contains("recovery deadline exceeded"), "{error}");
 }
+
+#[test]
+fn generated_recovery_history() {
+    for schedule in crate::recovery::generated::schedules() {
+        let mut tracker = orders();
+        let index = resting(&mut tracker, "a", 700);
+        tracker.lose_connection(NOW);
+        let mut recovery = Recovery::start(&mut tracker, RecoveryLimits::default()).unwrap();
+        recovery.episode.reply(Reply::Connected).unwrap();
+        schedule.replay("a", 500., true, |page| {
+            page.interrupt(&mut recovery.episode);
+            let trades = page
+                .trades()
+                .map(|id| trade_json(id as i64, index, 700, Side::Buy, "500.0", true))
+                .collect();
+            let rows = page
+                .cancellations()
+                .map(|_| order_json(index, 700, "canceled", "2500.0", "1000.0"))
+                .collect();
+            let (events, _) = recovery
+                .reconcile(&mut tracker, Some(vec![]), Some(rows), Some(trades), NOW)
+                .unwrap();
+            (plain(events), recovery.episode.step == Some(Step::Position))
+        });
+        assert_eq!(tracker.position(), 10000);
+        recovery.episode.reply(Reply::Position(10000)).unwrap();
+        recovery.episode.reply(Reply::Drained).unwrap();
+        assert_eq!(recovery.episode.step, None);
+    }
+}

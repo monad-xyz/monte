@@ -14,6 +14,39 @@ Other workers still use their own recovery implementations. The worker owns
 network I/O, timers, credentials, order identity mapping, command refusals
 and the normal trading loop.
 
+## Generated histories
+
+Run `cargo test -p monte-venues --lib generated_` for the deterministic
+[recovery harness](generated.rs). These tests run in the workspace suite.
+They use exchange facts as the expected outcome. Changing the delivery
+schedule must preserve the outcome even if intermediate events differ.
+
+- Each venue replays two equal-sized executions and cancellation of the
+  remainder. The generator enumerates six delivery orders, four page
+  partitions, single or duplicate records and uninterrupted or interrupted
+  delivery. Within a page the adapter determines the processing order.
+  All 96 schedules per venue require exactly two distinct fills, one
+  closure and progress once all evidence arrives.
+- Extended, Travix, Lighter and QFEX exercise their recovery adapters,
+  including a failed read after reconnect. Hyperliquid exercises native
+  order settlement. Aster exercises its offline V3 translation and checks
+  ledger actions. No authenticated sessions or wall-clock sleeps are needed.
+- The model independently injects loss, shutdown, timeout and protection
+  loss at each request, plus new account evidence after connection.
+  Superseded replies must have no effect. Two offsetting executions leave
+  the position unchanged. Grouped accounting uses the projection boundary.
+  The 96 cases exercise the manager's transitions, including combinations
+  of re-arm and shutdown that a live worker may handle itself.
+- Another 144 cases vary buy and sell quantities and the subset of
+  executions and acknowledgments on a truncated first page. A surviving
+  bid, a rejected submission and a terminal ask exercise exact signed
+  position, duplicate replay and release of a lost cancel after the drain.
+
+The [venue comparison](venue-findings.md) lists three known failures.
+Run `cargo test -p monte-venues --lib generated_counterexample -- --ignored`
+to reproduce them. These tests assert the intended outcome and currently
+fail. Remove each ignore marker when fixing the corresponding behavior.
+
 ## Extended
 
 The adapter in `extended/orders/recovery.rs` seeds outstanding orders and

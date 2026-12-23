@@ -1750,3 +1750,60 @@ fn history_survives_until_a_stale_open_row_identifies_the_order() {
         assert_eq!(rec.episode.step, Some(Step::Position));
     }
 }
+
+#[test]
+fn generated_recovery_history() {
+    for schedule in crate::recovery::generated::schedules() {
+        let mut orders = test_orders();
+        let body = orders
+            .prepare_submit(&submit_req("a", Side::Buy, 50000., 0.003, true))
+            .unwrap();
+        let mut rec = recovery(&orders);
+        schedule.replay("a", 0.001, false, |page| {
+            page.interrupt(&mut rec.episode);
+            rec.remember_history(page.cancellations().map(|_| serde_json::from_value(json!({
+                "order_id":"v", "client_order_id":body.client_order_id, "status":3, "filled_quantity":"0.002"
+            })).unwrap()).collect());
+            let trades: Vec<_> = page.trades().map(|id| serde_json::from_value(json!({
+                "trade_id":id.to_string(), "order_id":"v", "price":"50000", "quantity":"0.001"
+            })).unwrap()).collect();
+            let events = read(&mut rec, &mut orders, &[], &trades);
+            (events.into_iter().map(|e| e.event).collect(), rec.episode.step == Some(Step::Position))
+        });
+        rec.position(0.002).unwrap();
+        assert!(rec.drain(&mut orders, 3).unwrap().is_empty());
+    }
+}
+
+// Both executions are available when the second one supplies the binding.
+// Their exchange timestamps determine which execution removed the order.
+#[test]
+#[ignore = "known Travix discrepancy when a later trade binds a retained execution"]
+fn generated_counterexample_late_binding_preserves_last_execution() {
+    for split in [false, true] {
+        let mut orders = test_orders();
+        let submit = orders
+            .prepare_submit(&submit_req("a", Side::Buy, 50000., 0.002, true))
+            .unwrap();
+        let mut rec = recovery(&orders);
+        let mut trades=serde_json::from_value::<Vec<_>>(json!([
+            {"trade_id":"1","order_id":"v","price":"50000","quantity":"0.001","created_at":1000},
+            {"trade_id":"2","order_id":"v","price":"50000","quantity":"0.001","created_at":2000,"client_order_id":submit.client_order_id}
+        ])).unwrap();
+        if split {
+            let first = trades.remove(0);
+            assert!(read(&mut rec, &mut orders, &[], &[first]).is_empty());
+        }
+        let events = read(&mut rec, &mut orders, &[], &trades);
+        let fills: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.event {
+                OrderEvent::Filled {
+                    fill_id, left_book, ..
+                } => Some((fill_id.as_str(), *left_book)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills, [("1", false), ("2", true)], "split={split}");
+    }
+}
