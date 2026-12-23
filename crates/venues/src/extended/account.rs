@@ -6,7 +6,6 @@ use futures_util::{FutureExt, StreamExt};
 use monte_execution::ExecutionError;
 use serde::Deserialize;
 use serde_json::Value;
-use std::cell::RefCell;
 use tokio_tungstenite::tungstenite::Message;
 
 #[derive(Deserialize)]
@@ -67,29 +66,81 @@ impl AccountUpdate {
     }
 }
 
-/// The monitor and REST poller run on the same task. Neither holds the
-/// buffer across an await.
+pub(super) struct Snapshot {
+    pub open: Vec<WsOrder>,
+    pub history: Vec<WsOrder>,
+    pub trades: Vec<WsTrade>,
+}
+
+/// One owner for both streams. Each poll consumes the trades and keeps
+/// order reports until their cumulative quantities have been reconciled.
 #[derive(Default)]
-pub(super) struct RecoveryUpdates(RefCell<Vec<AccountUpdate>>);
+pub(super) struct RecoveryUpdates {
+    orders: Vec<WsOrder>,
+    trades: Vec<WsTrade>,
+}
 
 impl RecoveryUpdates {
-    fn push(&self, text: &str) -> Result<(), ExecutionError> {
+    fn push(&mut self, text: &str) -> Result<(), ExecutionError> {
         let update = AccountUpdate::parse(text)?;
-        for order in update.orders.iter().flatten() {
+        for order in update.orders.into_iter().flatten() {
             order.check_account_status()?;
+            self.orders.push(order);
         }
-        for trade in update.trades.iter().flatten() {
+        for trade in update.trades.into_iter().flatten() {
             trade.check_account_status()?;
-        }
-        if update.orders.is_some() || update.trades.is_some() {
-            self.0.borrow_mut().push(update);
+            self.trades.push(trade);
         }
         Ok(())
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.orders.is_empty() && self.trades.is_empty()
+    }
+
+    /// Index order IDs before matching fills. Defer terminal reports until
+    /// all fills they imply have been emitted, regardless of the source.
+    pub(super) fn reconcile(
+        &mut self,
+        tracker: &mut OrderTracker,
+        snapshot: &mut Snapshot,
+        pending: Option<&str>,
+        output: &WorkerOutput,
+    ) -> Result<bool, ExecutionError> {
+        tracker.index_snapshot(&self.orders)?;
+        let trades = &mut snapshot.trades;
+        trades.append(&mut self.trades);
+        trades.sort_by_key(|trade| trade.id);
+        let now = now_timestamp_ns();
+        for trade in trades.iter() {
+            let events = tracker.on_trade_update(trade, now)?;
+            if !events.is_empty() {
+                output.emit_all(events);
+            }
+        }
+        if tracker.needs_fill_replay() {
+            return Ok(false);
+        }
+        for order in snapshot
+            .open
+            .iter()
+            .chain(&snapshot.history)
+            .chain(&self.orders)
+        {
+            let events = tracker.on_order_update(order, now)?;
+            if !events.is_empty() {
+                output.emit_all(events);
+            }
+        }
+        self.orders.clear();
+        Ok(pending.is_none_or(|id| {
+            tracker.is_terminal_external_id(id) || snapshot.open.iter().any(|o| o.external_id == id)
+        }))
+    }
+
     /// A REST failure can end a session with frames already queued on the
     /// original socket. Account-wide events may never appear in market REST.
-    pub(super) fn drain_original(&self, mut socket: Socket) -> Result<(), ExecutionError> {
+    pub(super) fn drain_original(&mut self, mut socket: Socket) -> Result<(), ExecutionError> {
         while let Some(Some(Ok(frame))) = socket.next().now_or_never() {
             match frame {
                 Message::Text(text) => self.push(&text)?,
@@ -105,47 +156,13 @@ impl RecoveryUpdates {
         Ok(())
     }
 
-    /// REST only returns the latest page. Include stream trades in each
-    /// deduplicated replay before checking cumulative fill quantities.
-    pub(super) fn merge_trades(
-        &self,
-        tracker: &mut OrderTracker,
-        trades: &mut Vec<WsTrade>,
-    ) -> Result<(), ExecutionError> {
-        let mut buffered = self.0.borrow_mut();
-        // A stream order may be the only mapping for a trade without an
-        // external ID when the order has already fallen off the REST page.
-        for orders in buffered
-            .iter()
-            .filter_map(|update| update.orders.as_deref())
-        {
-            tracker.index_snapshot(orders)?;
-        }
-        buffered.retain_mut(|update| {
-            if let Some(mut batch) = update.trades.take() {
-                trades.append(&mut batch);
-            }
-            update.orders.is_some()
-        });
-        Ok(())
-    }
-
-    pub(super) fn replay(
-        self,
-        tracker: &mut OrderTracker,
-        output: &WorkerOutput,
-    ) -> Result<(), ExecutionError> {
-        for update in self.0.into_inner() {
-            update.apply(tracker, output)?;
-        }
-        Ok(())
-    }
-
-    pub(super) async fn monitor(
-        &self,
+    /// Service the private stream while a REST read, poll delay or switch
+    /// refresh is pending. Fatal account events interrupt the operation.
+    pub(super) async fn monitor<T>(
+        &mut self,
         socket: &mut Socket,
-        settlement: impl Future<Output = Result<(), Interrupt>>,
-    ) -> Result<(), Interrupt> {
+        settlement: impl Future<Output = Result<T, Interrupt>>,
+    ) -> Result<T, Interrupt> {
         tokio::pin!(settlement);
         loop {
             let frame = tokio::select! {

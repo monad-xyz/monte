@@ -70,6 +70,7 @@ struct FakeState {
     delayed_trade: Option<Value>,
     hidden_order: Option<Value>,
     next_venue_id: u64,
+    failed_place_id: Option<String>,
     reject_next_place: Option<(u16, String)>,
     /// Paths whose next `GET` fails with a 503.
     fail_next_get: HashSet<&'static str>,
@@ -343,10 +344,11 @@ fn handle_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<FakeState
         return (200, json!({"status": "OK"}).to_string());
     }
     if method == "POST" && path == "/api/v1/user/order" {
+        let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
         if let Some((status, err_body)) = st.reject_next_place.take() {
+            st.failed_place_id = parsed["id"].as_str().map(str::to_owned);
             return (status, err_body);
         }
-        let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
         let ext_id = parsed["id"].as_str().unwrap_or("").to_owned();
         st.placed_bodies.push(parsed);
         st.next_venue_id += 1;
@@ -590,6 +592,42 @@ fn spot_recovery_merges_buffered_trades_beyond_first_rest_page() {
     assert_eq!(events.len(), 102);
     assert!(matches!(events.last(), Some(OrderEvent::Filled { left_book: true, .. })));
     venue.check_health().unwrap();
+}
+
+#[test]
+fn terminal_socket_report_resolves_submit_missing_from_rest() {
+    for status in ["CANCELLED", "REJECTED"] {
+        let server = FakeServer::start(FakeState {
+            reject_next_place: Some((503, String::new())),
+            ..Default::default()
+        });
+        let (mut venue, _) = connect_extended_live_venue(server.config()).unwrap();
+        venue
+            .submit(submit_req("unknown", Side::Buy, 46700.0, 0.001, true))
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while server.state.lock().unwrap().history_reads == 0 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ext = server
+            .state
+            .lock()
+            .unwrap()
+            .failed_place_id
+            .clone()
+            .unwrap();
+        server.push_ws(json!({"type":"ORDER", "data":{"orders":[{
+            "id": 77, "externalId": ext, "market":"BTC-USD", "status":status,
+            "statusReason":"POST_ONLY_FAILED"
+        }]}}));
+        let events = poll_events(&mut venue, 1);
+        assert!(
+            matches!(events.as_slice(), [OrderEvent::Rejected { .. }]),
+            "{events:?}"
+        );
+        venue.check_health().unwrap();
+    }
 }
 
 #[test]

@@ -68,7 +68,6 @@ pub(crate) fn map_status_reason(reason: Option<&str>, is_replace: bool) -> Rejec
 
 #[derive(Clone, Debug)]
 pub(crate) struct TrackedOrder {
-    pub internal_id: InternalOrderId,
     pub venue_id: Option<u64>,
     pub qty: f64,
     pub filled_qty: f64,
@@ -207,7 +206,6 @@ impl OrderTracker {
         self.orders.insert(
             req.internal_order_id.clone(),
             TrackedOrder {
-                internal_id: req.internal_order_id.clone(),
                 venue_id: None,
                 qty: req.quantity,
                 filled_qty: 0.0,
@@ -235,7 +233,6 @@ impl OrderTracker {
         self.orders.insert(
             req.submit.internal_order_id.clone(),
             TrackedOrder {
-                internal_id: req.submit.internal_order_id.clone(),
                 venue_id: None,
                 qty: req.submit.quantity,
                 filled_qty: 0.0,
@@ -253,16 +250,6 @@ impl OrderTracker {
         if let Some(order) = self.orders.get_mut(id) {
             order.cancel_requested = false;
         }
-    }
-
-    pub(crate) fn is_cancel_requested(&self, id: &InternalOrderId) -> bool {
-        self.orders
-            .get(id)
-            .is_some_and(|order| order.cancel_requested)
-    }
-
-    pub(crate) fn is_accepted(&self, id: &InternalOrderId) -> bool {
-        self.orders.get(id).is_some_and(|o| o.accepted)
     }
 
     pub(crate) fn mark_cancel_requested(&mut self, id: &InternalOrderId) -> bool {
@@ -348,12 +335,55 @@ impl OrderTracker {
         self.orders.values().any(|o| !o.terminal)
     }
 
-    pub(crate) fn live_order_ids(&self) -> Vec<InternalOrderId> {
-        self.orders
-            .values()
-            .filter(|o| !o.terminal)
-            .map(|o| o.internal_id.clone())
-            .collect()
+    /// Only infer outcomes for orders left live after explicit reports.
+    pub(super) fn finish_recovery(&mut self, open: &[WsOrder], now: Timestamp) -> Vec<VenueEvent> {
+        let resting: HashSet<_> = open.iter().map(|o| o.external_id.as_str()).collect();
+        let mut events = Vec::new();
+        for (id, order) in self.orders.iter_mut().filter(|(_, order)| !order.terminal) {
+            let internal_order_id = id.clone();
+            let timestamp = now;
+            let transaction_hash = None;
+            let event = if self
+                .internal_to_external
+                .get(id)
+                .is_some_and(|ext| resting.contains(ext.as_str()))
+            {
+                if !order.cancel_requested {
+                    continue;
+                }
+                order.cancel_requested = false;
+                OrderEvent::CancelRejected {
+                    timestamp,
+                    internal_order_id,
+                    transaction_hash,
+                    reason: RejectReason::VenueError("order still open after reconnect".to_owned()),
+                }
+            } else {
+                order.terminal = true;
+                if order.cancel_requested {
+                    OrderEvent::CancelAccepted {
+                        timestamp,
+                        internal_order_id,
+                        transaction_hash,
+                    }
+                } else if order.accepted {
+                    OrderEvent::Expired {
+                        timestamp,
+                        internal_order_id,
+                        transaction_hash,
+                    }
+                } else {
+                    OrderEvent::Rejected {
+                        timestamp,
+                        internal_order_id,
+                        transaction_hash,
+                        reason: RejectReason::NotSent("order absent after reconnect".to_owned()),
+                    }
+                }
+            };
+            events.push(Stamp::Local(now).event(event));
+        }
+        events
     }
 
     /// Process one `ORDER` update from Extended's account WebSocket or REST poll.

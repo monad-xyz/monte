@@ -6,8 +6,8 @@
 //! fills, fees, and cancellations arrive over Extended's private WebSocket
 //! (`GET /stream.extended.exchange/v1/account`).
 
+use super::account::{AccountUpdate, RecoveryUpdates, Snapshot};
 use super::orders::OrderTracker;
-use super::account::{AccountUpdate, RecoveryUpdates};
 use super::signing::{OrderSettlementInput, StarkSigner, parse_felt_hex, sign_order};
 use super::units::MarketUnits;
 use super::{MarketKind, USER_AGENT, instrument_id_for_market};
@@ -17,7 +17,7 @@ use crate::live_session::{
 };
 use crate::resting_at_startup::{RestingAtStartup, RestingOrders, cancel_resting_at_startup};
 use crate::worker::{
-    COMMAND_CAPACITY, Stamp, UntimedRequests, WorkerCommand, WorkerOutput, WorkerVenue,
+    COMMAND_CAPACITY, UntimedRequests, WorkerCommand, WorkerOutput, WorkerVenue,
     now_timestamp_ns,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -26,7 +26,6 @@ use monte_execution::{
     ExecutionError, OrderEvent, RejectReason, ReplaceOrderRequest, SubmitOrderRequest,
 };
 use serde_json::{Value, json};
-use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, interval, timeout};
@@ -628,11 +627,16 @@ impl SessionState {
         reason: &str,
         deadline: Instant,
     ) -> Result<crate::live_session::Socket, Interrupt> {
-        let updates = RecoveryUpdates::default();
-        updates.drain_original(original).map_err(Interrupt::Failed)?;
+        let mut updates = RecoveryUpdates::default();
+        updates
+            .drain_original(original)
+            .map_err(Interrupt::Failed)?;
         let rest = self.rest.clone();
         // An uncertain placement can land after the original countdown.
-        let mut refresh = self.pending_submit.as_ref().map(|_| interval(DMS_REFRESH_INTERVAL));
+        let mut refresh = self
+            .pending_submit
+            .as_ref()
+            .map(|_| interval(DMS_REFRESH_INTERVAL));
         if let Some(timer) = &mut refresh {
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         }
@@ -648,183 +652,132 @@ impl SessionState {
             .await
             .ok_or(Interrupt::Shutdown)?
             .map_err(|err| Interrupt::Lost(format!("Extended reconnect after {reason}: {err}")))
-        }).await?;
+        })
+        .await?;
 
-        updates.monitor(&mut socket, async {
-            with_switch_refresh(
-                &rest,
-                &mut refresh,
-                self.settle_after_reconnect(rx, output, deadline, &updates),
-            ).await?;
-            rest.set_deadmanswitch(DMS_COUNTDOWN_SECS)
-                .await
-                .map_err(|err| Interrupt::Lost(format!("Extended re-arm failed: {err}")))
-        }).await?;
-        updates.replay(&mut self.tracker, output).map_err(Interrupt::Failed)?;
-        Ok(socket)
+        // Every pass combines REST and socket evidence before deciding
+        // whether trading can resume. Never infer absence from a stale read.
+        loop {
+            let mut snapshot = updates
+                .monitor(
+                    &mut socket,
+                    with_switch_refresh(
+                        &rest,
+                        &mut refresh,
+                        self.read_snapshot(rx, output, deadline),
+                    ),
+                )
+                .await?;
+            let ready = updates
+                .reconcile(
+                    &mut self.tracker,
+                    &mut snapshot,
+                    self.pending_submit.as_deref(),
+                    output,
+                )
+                .map_err(Interrupt::Failed)?;
+            if !ready {
+                let delay = wait_poll_commands(Duration::from_millis(250), rx, output, "Extended");
+                updates.monitor(&mut socket, delay).await?;
+                continue;
+            }
+
+            // A report during either final read invalidates this pass. Process
+            // it before inferring any missing orders or releasing cancels.
+            if self.kind == MarketKind::Perp {
+                let position = self.read_position(rx, output, deadline);
+                let live = updates
+                    .monitor(
+                        &mut socket,
+                        with_switch_refresh(&rest, &mut refresh, position),
+                    )
+                    .await?;
+                if !updates.is_empty() {
+                    continue;
+                }
+                let expected = self.starting_position + self.tracker.filled_net_qty;
+                if (live - expected).abs() > self.units.size_step * 0.5 {
+                    return Err(Interrupt::Failed(ExecutionError::new(format!(
+                        "Extended position mismatch on {}: venue reports {live}, fills explain {expected}",
+                        self.config.market_name
+                    ))));
+                }
+            }
+            updates
+                .monitor(&mut socket, async {
+                    rest.set_deadmanswitch(DMS_COUNTDOWN_SECS)
+                        .await
+                        .map_err(|err| Interrupt::Lost(format!("Extended re-arm failed: {err}")))
+                })
+                .await?;
+            if !updates.is_empty() {
+                continue;
+            }
+            self.pending_submit = None;
+            for event in self
+                .tracker
+                .finish_recovery(&snapshot.open, now_timestamp_ns())
+            {
+                output.emit(event);
+            }
+            return Ok(socket);
+        }
     }
 
-    async fn settle_after_reconnect(
+    async fn read_snapshot(
         &mut self,
         rx: &mut mpsc::Receiver<WorkerCommand>,
         output: &WorkerOutput,
         deadline: Instant,
-        updates: &RecoveryUpdates,
-    ) -> Result<(), Interrupt> {
+    ) -> Result<Snapshot, Interrupt> {
         let rest = &self.rest;
         let market = self.config.market_name.as_str();
-        let (open, history, now) = loop {
-            let (open, history, mut trades) = retry_until_or_shutdown(
-                deadline,
-                "Extended order and trade reads",
-                rx,
-                output,
-                "Extended",
-                async || {
-                    // Check each snapshot immediately, including unknown orders.
-                    // Only transport/read errors should retry the sequence.
-                    let open = rest.fetch_open_orders(Some(market)).await?;
-                    if let Err(err) = self.tracker.index_snapshot(&open) {
-                        return Ok(Err(err));
-                    }
-                    let history = rest.fetch_order_history(market).await?;
-                    if let Err(err) = self.tracker.index_snapshot(&history) {
-                        return Ok(Err(err));
-                    }
-                    Ok(Ok((open, history, rest.fetch_trades(market).await?)))
-                },
-            )
-            .await
-            .ok_or(Interrupt::Shutdown)?
-            .map_err(Interrupt::Lost)?
-            .map_err(Interrupt::Failed)?;
-            let now = now_timestamp_ns();
-
-            // Both snapshots have indexed venue IDs for trades without externalOrderId.
-            updates.merge_trades(&mut self.tracker, &mut trades)
-                .map_err(Interrupt::Failed)?;
-            trades.sort_by_key(|t| t.id);
-            for t in &trades {
-                let events = self
-                    .tracker
-                    .on_trade_update(t, now)
-                    .map_err(Interrupt::Failed)?;
-                if !events.is_empty() {
-                    output.emit_all(events);
+        retry_until_or_shutdown(
+            deadline,
+            "Extended order and trade reads",
+            rx,
+            output,
+            "Extended",
+            async || {
+                // Validate each snapshot before another read can fail or retry.
+                let open = rest.fetch_open_orders(Some(market)).await?;
+                if let Err(err) = self.tracker.index_snapshot(&open) {
+                    return Ok(Err(err));
                 }
-            }
-
-            // Placement can finish after the first successful snapshot. Never
-            // infer rejection from absence while the submit is unresolved.
-            let unresolved = self.pending_submit.as_ref().is_some_and(|id| {
-                !self.tracker.is_terminal_external_id(id)
-                    && !open.iter().any(|o| &o.external_id == id)
-                    && !history.iter().any(|o| {
-                        &o.external_id == id
-                            && matches!(o.status.as_str(), "REJECTED" | "CANCELLED" | "EXPIRED")
-                    })
-            });
-            // Both open orders and history can lead the trade feed.
-            if unresolved || self.tracker.needs_fill_replay() {
-                wait_poll_commands(Duration::from_millis(250), rx, output, "Extended").await?;
-                continue;
-            }
-            self.pending_submit = None;
-            break (open, history, now);
-        };
-
-        // Apply open orders and order history to settle every tracked live order.
-        let open_ext_ids: HashSet<String> = open.iter().map(|o| o.external_id.clone()).collect();
-        for o in &open {
-            let events = self
-                .tracker
-                .on_order_update(o, now)
-                .map_err(Interrupt::Failed)?;
-            if !events.is_empty() {
-                output.emit_all(events);
-            }
-        }
-        for o in &history {
-            let events = self
-                .tracker
-                .on_order_update(o, now)
-                .map_err(Interrupt::Failed)?;
-            if !events.is_empty() {
-                output.emit_all(events);
-            }
-        }
-
-        // Settle every tracked live order against the live open-orders snapshot.
-        for id in self.tracker.live_order_ids() {
-            let still_open = self
-                .tracker
-                .external_id_for(&id)
-                .is_some_and(|ext| open_ext_ids.contains(ext));
-            let was_cancel_requested = self.tracker.is_cancel_requested(&id);
-            if still_open {
-                if was_cancel_requested {
-                    // The cancel/replace did not take effect before reconnect; return the order
-                    // to Resting so OrderManager does not stay stuck in PendingCancel.
-                    self.tracker.revert_cancel_requested(&id);
-                    output.emit(Stamp::Local(now).event(OrderEvent::CancelRejected {
-                        timestamp: now,
-                        internal_order_id: id,
-                        reason: RejectReason::VenueError(
-                            "order still open after reconnect".to_owned(),
-                        ),
-                        transaction_hash: None,
-                    }));
+                let history = rest.fetch_order_history(market).await?;
+                if let Err(err) = self.tracker.index_snapshot(&history) {
+                    return Ok(Err(err));
                 }
-            } else {
-                let was_accepted = self.tracker.is_accepted(&id);
-                self.tracker.mark_terminal(&id);
-                let event = if was_cancel_requested {
-                    OrderEvent::CancelAccepted {
-                        timestamp: now,
-                        internal_order_id: id,
-                        transaction_hash: None,
-                    }
-                } else if !was_accepted {
-                    OrderEvent::Rejected {
-                        timestamp: now,
-                        internal_order_id: id,
-                        reason: RejectReason::NotSent(
-                            "order absent after reconnect".to_owned(),
-                        ),
-                        transaction_hash: None,
-                    }
-                } else {
-                    OrderEvent::Expired {
-                        timestamp: now,
-                        internal_order_id: id,
-                        transaction_hash: None,
-                    }
-                };
-                output.emit(Stamp::Local(now).event(event));
-            }
-        }
+                Ok(Ok(Snapshot {
+                    open,
+                    history,
+                    trades: rest.fetch_trades(market).await?,
+                }))
+            },
+        )
+        .await
+        .ok_or(Interrupt::Shutdown)?
+        .map_err(Interrupt::Lost)?
+        .map_err(Interrupt::Failed)
+    }
 
-        // Reconcile perpetual position against starting_position + filled_net_qty.
-        if self.kind == MarketKind::Perp {
-            let live_pos = retry_until_or_shutdown(
-                deadline,
-                "Extended position read",
-                rx,
-                output,
-                "Extended",
-                async || rest.fetch_perp_position(market).await,
-            )
-            .await
-            .ok_or(Interrupt::Shutdown)?
-            .map_err(Interrupt::Lost)?;
-            let expected = self.starting_position + self.tracker.filled_net_qty;
-            if (live_pos - expected).abs() > self.units.size_step * 0.5 {
-                return Err(Interrupt::Failed(ExecutionError::new(format!(
-                    "Extended position mismatch on {market}: venue reports {live_pos}, fills explain {expected}"
-                ))));
-            }
-        }
-        Ok(())
+    async fn read_position(
+        &self,
+        rx: &mut mpsc::Receiver<WorkerCommand>,
+        output: &WorkerOutput,
+        deadline: Instant,
+    ) -> Result<f64, Interrupt> {
+        retry_until_or_shutdown(
+            deadline,
+            "Extended position read",
+            rx,
+            output,
+            "Extended",
+            || self.rest.fetch_perp_position(&self.config.market_name),
+        )
+        .await
+        .ok_or(Interrupt::Shutdown)?
+        .map_err(Interrupt::Lost)
     }
 }
 
