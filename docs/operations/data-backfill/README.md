@@ -359,7 +359,9 @@ cash flow. The archive cannot distinguish all missing observations.
 The collector withholds days with missing or overdue settlements. For Kalshi
 it uses the market asset class. Crypto settles every eight hours and other
 known asset classes settle daily, with an hour of tolerance for US clock
-changes. Missing or unknown asset classes block publication for that market.
+changes. The collector checks for overdue settlements at the same minute
+on the US Eastern clock, including when daylight saving starts or ends.
+Missing or unknown asset classes block publication for that market.
 
 For other venues the collector checks observed settlement intervals, allowing
 changes between one, two, four and eight hours. When the last interval

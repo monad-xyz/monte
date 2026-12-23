@@ -332,6 +332,24 @@ fn kalshi_interval(asset_class: Option<&str>) -> Result<u64> {
     }
 }
 
+// Advance the Eastern wall clock so half-hour settlements keep their minute
+// and a clock change adjusts the UTC deadline in either direction.
+fn next_kalshi_settlement(last_ns: u64, hours: u64) -> Result<u64> {
+    use chrono::{DateTime, TimeDelta, TimeZone};
+    use chrono_tz::America::New_York;
+
+    let last = DateTime::from_timestamp_nanos(last_ns.try_into()?).with_timezone(&New_York);
+    let next = last.naive_local() + TimeDelta::hours(hours.try_into()?);
+    let deadline = New_York
+        .from_local_datetime(&next)
+        .single()
+        .with_context(|| format!("invalid or ambiguous Kalshi settlement time {next}"))?;
+    Ok(deadline
+        .timestamp_nanos_opt()
+        .context("Kalshi deadline out of range")?
+        .try_into()?)
+}
+
 // Other venues can change cadence over time. Never extrapolate today's
 // observed interval over their history.
 fn uncovered_days(
@@ -387,8 +405,10 @@ fn uncovered_days(
             }
         }
     }
-    let interval = fixed_hours.unwrap_or_else(|| intervals.last().copied().unwrap_or(8).min(8));
-    let expected = (slot(last.timestamp_ns) + interval) * HOUR;
+    let expected = match fixed_hours {
+        Some(hours) => next_kalshi_settlement(last.timestamp_ns, hours)?,
+        None => (slot(last.timestamp_ns) + intervals.last().copied().unwrap_or(8).min(8)) * HOUR,
+    };
     if end > expected {
         let mut day = expected / DAY * DAY;
         while day < end {
@@ -884,6 +904,87 @@ mod tests {
                     "{ticker} at {now}h, day {day}"
                 );
             }
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn kalshi_open_snapshots_respect_eastern_settlement_deadlines() -> Result<()> {
+        let root = env::temp_dir().join(format!(
+            "monte-funding-{}",
+            crate::avro_files::spool_event_id()?
+        ));
+        let utc = |time: &str| {
+            time.parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap()
+                .timestamp_nanos_opt()
+                .unwrap() as u64
+        };
+        for (ticker, class, last, now, publish) in [
+            // Half-hour energy settlement, missing at 19:45 UTC.
+            (
+                "WTI",
+                "Energy",
+                "2026-12-21T19:30:00Z",
+                "2026-12-22T19:45:00Z",
+                false,
+            ),
+            // Spring forward shortens both daily and eight-hour intervals.
+            (
+                "AAPL",
+                "Equities",
+                "2026-03-07T21:00:00Z",
+                "2026-03-08T20:05:00Z",
+                false,
+            ),
+            (
+                "BTC",
+                "Crypto",
+                "2026-03-08T05:00:00Z",
+                "2026-03-08T12:05:00Z",
+                false,
+            ),
+            // Fall back delays the next rate until 21:00 UTC.
+            (
+                "MSFT",
+                "Equities",
+                "2026-10-31T20:00:00Z",
+                "2026-11-01T20:05:00Z",
+                true,
+            ),
+        ] {
+            let job = Job {
+                root: root.clone(),
+                http: Client::new(),
+                now: utc(now),
+                range: None,
+                spool: None,
+            };
+            let market = Market {
+                venue: "KALSHI".into(),
+                native: format!("KX{ticker}PERP"),
+            };
+            let definition = json!({"instrument": format!("KALSHI.PERP.{ticker}USDP")});
+            job.sync_history(
+                &market,
+                &definition,
+                Some(kalshi_interval(Some(class))?),
+                |_, _| {
+                    std::future::ready(Ok(vec![Settlement {
+                        timestamp_ns: utc(last),
+                        funding_rate: 0.001,
+                        reference_price: None,
+                    }]))
+                },
+            )
+            .await?;
+            let dir = root.join("kalshi/perp/funding").join(&market.native);
+            assert_eq!(
+                path(&dir, job.now / DAY * DAY, false).exists(),
+                publish,
+                "{ticker}"
+            );
         }
         fs::remove_dir_all(root)?;
         Ok(())
