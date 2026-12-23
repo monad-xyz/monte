@@ -1,5 +1,6 @@
 use super::*;
 use proptest::prelude::*;
+use std::collections::BTreeSet;
 
 fn config(policy: Policy) -> Config {
     Config {
@@ -16,7 +17,7 @@ pub(super) fn buy(id: &str) -> Order {
         side: Side::Buy,
         quantity: 10,
         filled: 0,
-        placement: Placement::Uncertain,
+        state: OrderState::Uncertain,
         cancel_pending: false,
         key: 0,
         ioc: false,
@@ -89,13 +90,13 @@ fn missed_fill_replays_once_while_a_second_submit_is_invisible() {
         ]
     );
     assert_eq!(reply(&mut m, 5, Reply::Drained), [Action::Resume]);
-    assert_eq!(m.position, 10);
+    assert_eq!(m.ledger.position, 10);
 }
 
 #[test]
 fn lost_cancel_releases_open_order_or_settles_after_the_final_fill() {
     let mut order = buy("a");
-    order.placement = Placement::Accepted("a".into());
+    order.state = OrderState::Accepted("a".into());
     order.cancel_pending = true;
     let mut m = connected(Policy::Keep, vec![order]);
     let read = snapshot(0, vec![("a", Status::Open("a".into()))]);
@@ -103,7 +104,7 @@ fn lost_cancel_releases_open_order_or_settles_after_the_final_fill() {
         reply(&mut m, 2, Reply::Snapshot(read)),
         [Action::Request(3, Step::Drain)]
     );
-    assert!(m.orders[&Id::from("a")].cancel_pending);
+    assert!(m.ledger.orders[&Id::from("a")].cancel_pending);
     assert_eq!(
         reply(&mut m, 3, Reply::Drained),
         [
@@ -111,7 +112,7 @@ fn lost_cancel_releases_open_order_or_settles_after_the_final_fill() {
             Action::Resume
         ]
     );
-    assert!(!m.orders[&Id::from("a")].cancel_pending);
+    assert!(!m.ledger.orders[&Id::from("a")].cancel_pending);
 
     let mut order = buy("b");
     order.cancel_pending = true;
@@ -139,7 +140,7 @@ fn lost_cancel_releases_open_order_or_settles_after_the_final_fill() {
         m.apply(4, Input::Acknowledged("b".into(), "b".into()))
             .is_empty()
     );
-    assert!(m.orders.is_empty());
+    assert!(!m.ledger.orders[&Id::from("b")].active());
 }
 
 #[test]
@@ -181,7 +182,7 @@ fn lighter_split_keys_exclude_unsent_and_ioc_but_still_account_for_ioc_fills() {
     let mut ioc = buy("ioc");
     ioc.ioc = true;
     let mut queued = buy("queued");
-    queued.placement = Placement::Queued;
+    queued.state = OrderState::Queued;
     let (mut m, actions) = RecoveryManager::start(
         config(Policy::SweepByKey),
         0,
@@ -216,7 +217,7 @@ fn lighter_split_keys_exclude_unsent_and_ioc_but_still_account_for_ioc_fills() {
     let actions = reply(&mut m, 2, Reply::Snapshot(read));
     assert!(actions.contains(&Action::Cancel("a".into(), CancelOutcome::Accepted)));
     assert!(actions.contains(&Action::Rejected("other".into())));
-    assert_eq!(m.position, 10);
+    assert_eq!(m.ledger.position, 10);
     assert_eq!(m.pending, Some(Step::Drain));
 }
 
@@ -322,7 +323,7 @@ proptest! {
             let actions = m.apply(now, input);
             let fresh = step < 10 && trades.insert(step);
             prop_assert_eq!(actions.iter().filter(|a| matches!(a, Action::Filled(_))).count(), usize::from(fresh));
-            prop_assert_eq!(m.position, trades.len() as i128);
+            prop_assert_eq!(m.ledger.position, trades.len() as i128);
             prop_assert!(!m.done);
         }
         let actions = m.apply(51, Input::Tick);
@@ -379,10 +380,17 @@ fn terminal_evidence_survives_stale_open_and_missing_history_on_the_next_poll() 
         [Action::Request(4, Step::Read)]
     );
     let trade = fill("a", "late", 3);
-    m.apply(4, Input::Trade(trade));
+    assert_eq!(
+        m.apply(4, Input::Trade(trade.clone())),
+        [
+            Action::Filled(trade),
+            Action::Expired("a".into()),
+            Action::Request(5, Step::Read)
+        ]
+    );
     assert_eq!(
         reply(&mut m, 5, Reply::Snapshot(snapshot(3, vec![]))),
-        [Action::Expired("a".into()), Action::Request(6, Step::Drain)]
+        [Action::Request(6, Step::Drain)]
     );
 }
 
@@ -459,7 +467,7 @@ proptest! {
         let can_keep = policy == Policy::Keep && !shutdown;
         prop_assert_eq!(actions.contains(&Action::Cancel("a".into(), CancelOutcome::Accepted)), canceled);
         prop_assert!(!actions.contains(&Action::Cancel("a".into(), CancelOutcome::Retryable)));
-        prop_assert_eq!(m.position, partial as i128);
+        prop_assert_eq!(m.ledger.position, partial as i128);
         let ready = (canceled || can_keep) && history_complete && position_matches && book_read;
         if !ready {
             prop_assert_eq!(m.pending, Some(Step::Read));
@@ -485,7 +493,7 @@ proptest! {
 fn cancellation_during_rearm_or_drain_supersedes_the_open_snapshot() {
     for during_drain in [false, true] {
         let mut order = buy("a");
-        order.placement = Placement::Accepted("v".into());
+        order.state = OrderState::Accepted("v".into());
         order.cancel_pending = true;
         let mut m = connected(Policy::Keep, vec![order]);
         m.config.rearm = true;
@@ -525,7 +533,7 @@ fn cancellation_during_rearm_or_drain_supersedes_the_open_snapshot() {
 #[test]
 fn fully_executed_cancel_waits_for_missing_trades_without_releasing_a_retry() {
     let mut order = buy("a");
-    order.placement = Placement::Accepted("a".into());
+    order.state = OrderState::Accepted("a".into());
     order.cancel_pending = true;
     let mut m = connected(Policy::Keep, vec![order]);
     let closed = || snapshot(10, vec![("a", Status::Closed("a".into(), 10))]);
@@ -580,7 +588,7 @@ fn full_fill_cannot_hide_contradictory_terminal_evidence() {
             reply(&mut m, 2, Reply::Snapshot(read)).as_slice(),
             [Action::CancelMarket, Action::Stop(_)]
         ));
-        assert_eq!(m.position, 0);
+        assert_eq!(m.ledger.position, 0);
     }
     let mut m = connected(Policy::Keep, vec![buy("a")]);
     let mut read = snapshot(10, vec![("a", Status::Closed("a".into(), 10))]);
@@ -613,7 +621,7 @@ fn prior_fills_reserve_both_order_ids_across_reconnects() {
 
     // Several trades and the original acceptance may all agree on one binding.
     let mut order = buy("a");
-    order.placement = Placement::Accepted("a".into());
+    order.state = OrderState::Accepted("a".into());
     order.filled = 3;
     let (mut m, actions) = RecoveryManager::start(
         config(Policy::Keep),
@@ -652,18 +660,18 @@ fn prior_fills_reserve_both_order_ids_across_reconnects() {
 fn split_key_startup_failure_sweeps_all_eligible_orders() {
     for bad_history in [true, false] {
         let mut first = buy("first");
-        first.placement = Placement::Accepted("v".into());
+        first.state = OrderState::Accepted("v".into());
         let mut second = buy("second");
         let mut last = buy("last");
         last.key = 1;
         let mut queued = buy("queued");
-        queued.placement = Placement::Queued;
+        queued.state = OrderState::Queued;
         let mut ioc = buy("ioc");
         ioc.ioc = true;
         let prior = if bad_history {
             vec![fill("a", "x", 1), fill("a", "x", 2)]
         } else {
-            second.placement = Placement::Accepted("v".into());
+            second.state = OrderState::Accepted("v".into());
             vec![]
         };
         let (m, actions) = RecoveryManager::start(
@@ -753,4 +761,147 @@ fn hyperliquid_deadline_does_not_extend_unsettled_or_hung_reads() {
         );
         assert_eq!(m.position_deadline, None);
     }
+}
+
+#[test]
+fn terminal_evidence_is_checked_across_polls_and_during_shutdown() {
+    for shutdown in [false, true] {
+        for status in [
+            Status::Closed("a".into(), 0),
+            Status::Closed("other".into(), 10),
+            Status::Rejected,
+        ] {
+            let mut m = connected(Policy::Keep, vec![buy("a")]);
+            m.apply(2, Input::Trade(fill("a", "t", 10)));
+            if shutdown {
+                m.apply(3, Input::Shutdown);
+            }
+            let read = snapshot(10, vec![("a", status)]);
+            assert!(matches!(
+                reply(&mut m, 4, Reply::Snapshot(read)).as_slice(),
+                [Action::CancelMarket, Action::Stop(_)]
+            ));
+            assert!(reply(&mut m, 5, Reply::Drained).is_empty());
+        }
+    }
+}
+
+#[test]
+fn acceptance_and_rejection_conflict_in_either_order() {
+    let ack = || Input::Acknowledged("a".into(), "v".into());
+    let rejection = || Reply::Snapshot(snapshot(0, vec![("a", Status::Rejected)]));
+    for accepted_first in [false, true] {
+        let mut m = connected(Policy::Keep, vec![buy("a")]);
+        let conflict = if accepted_first {
+            assert_eq!(
+                m.apply(2, ack()),
+                [Action::Accepted("a".into(), "v".into())]
+            );
+            reply(&mut m, 3, rejection())
+        } else {
+            assert_eq!(
+                reply(&mut m, 2, rejection()),
+                [
+                    Action::Rejected("a".into()),
+                    Action::Request(3, Step::Drain)
+                ]
+            );
+            m.apply(3, ack())
+        };
+        assert!(matches!(
+            conflict.as_slice(),
+            [Action::CancelMarket, Action::Stop(_)]
+        ));
+        assert!(reply(&mut m, 4, Reply::Drained).is_empty());
+    }
+}
+
+#[test]
+fn duplicate_reports_cannot_reopen_or_recancel_completed_orders() {
+    let mut m = connected(Policy::SweepByKey, vec![buy("a"), buy("b")]);
+    let read = || {
+        Reply::Snapshot(snapshot(
+            0,
+            vec![
+                ("a", Status::Closed("v".into(), 0)),
+                ("b", Status::Rejected),
+            ],
+        ))
+    };
+    assert_eq!(
+        reply(&mut m, 2, read()),
+        [
+            Action::Accepted("a".into(), "v".into()),
+            Action::Expired("a".into()),
+            Action::Rejected("b".into()),
+            Action::Request(3, Step::Drain)
+        ]
+    );
+    assert!(
+        m.apply(3, Input::Acknowledged("a".into(), "v".into()))
+            .is_empty()
+    );
+    assert_eq!(
+        m.apply(4, Input::Cancel("a".into())),
+        [Action::RefuseCancel("a".into())]
+    );
+    assert_eq!(
+        m.apply(5, Input::Shutdown),
+        [Action::Request(4, Step::Read)]
+    );
+    assert_eq!(reply(&mut m, 6, read()), [Action::ShutdownComplete]);
+}
+
+#[test]
+fn fill_and_closure_converge_across_stream_and_snapshot_boundaries() {
+    for quantity in 1..=10 {
+        let trade = fill("a", "t", quantity);
+        let closed = || {
+            snapshot(
+                i128::from(quantity),
+                vec![("a", Status::Closed("a".into(), quantity))],
+            )
+        };
+        let mut expected = vec![
+            Action::Accepted("a".into(), "a".into()),
+            Action::Filled(trade.clone()),
+        ];
+        if quantity < 10 {
+            expected.push(Action::Expired("a".into()));
+        }
+        expected.push(Action::Resume);
+        for first in [
+            None,
+            Some(Input::Trade(trade.clone())),
+            Some(Input::Reply(2, Reply::Snapshot(closed()))),
+        ] {
+            let mut m = connected(Policy::Keep, vec![buy("a")]);
+            let mut actions = first.map(|input| m.apply(2, input)).unwrap_or_default();
+            let mut read = closed();
+            read.fills.push(trade.clone());
+            actions.extend(reply(&mut m, 3, Reply::Snapshot(read)));
+            assert_eq!(m.pending, Some(Step::Drain));
+            actions.extend(reply(&mut m, 4, Reply::Drained));
+            actions.retain(|action| !matches!(action, Action::Request(..)));
+            assert_eq!(actions, expected);
+            assert_eq!(m.ledger.position, i128::from(quantity));
+        }
+    }
+}
+
+#[test]
+fn hyperliquid_in_flight_poll_can_finish_after_the_retry_budget() {
+    let mut m = connected(Policy::SweepMarket, vec![buy("a")]);
+    let mut read = snapshot(10, vec![]);
+    read.fills.push(fill("a", "t", 10));
+    read.position = None;
+    assert_eq!(
+        reply(&mut m, 55, Reply::Snapshot(read)).last(),
+        Some(&Action::Request(3, Step::Read))
+    );
+    assert_eq!(m.position_deadline, Some(105));
+    assert_eq!(
+        reply(&mut m, 56, Reply::Snapshot(snapshot(10, vec![]))),
+        [Action::Request(4, Step::Arm)]
+    );
 }

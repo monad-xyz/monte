@@ -7,6 +7,7 @@ use crate::kuru::KuruOrderEvent as Event;
 use crate::kuru::v2::{Kuru2Context, ReconcileObservation, slots::MAX_SLOTS};
 use crate::units::to_raw;
 use monte_execution::RejectReason;
+use std::collections::BTreeSet;
 
 /// The adapter must supply the finalized block it pinned the account read to.
 /// A block number from Multicall3 alone does not establish finality.
@@ -86,13 +87,13 @@ impl Read<'_> {
         };
         let mut accepted = BTreeMap::new();
         let mut totals = BTreeMap::new();
-        for order in manager.orders.values() {
-            if let Placement::Accepted(venue) = &order.placement {
+        for order in manager.ledger.orders.values() {
+            if let Some(venue) = order.venue() {
                 accepted.insert(order.id.clone(), venue.clone());
             }
             totals.insert(order.id.clone(), order.filled);
         }
-        let mut seen = manager.seen.clone();
+        let mut seen = manager.ledger.seen.clone();
         let mut closed = BTreeSet::new();
         for event in self.events {
             let id = event.internal_order_id();
@@ -119,7 +120,11 @@ impl Read<'_> {
                         }
                         continue;
                     }
-                    let order = manager.orders.get(id).ok_or("unattributed KURU2 fill")?;
+                    let order = manager
+                        .ledger
+                        .orders
+                        .get(id)
+                        .ok_or("unattributed KURU2 fill")?;
                     if order.side != *side {
                         return Err("wrong KURU2 fill side");
                     }
@@ -264,7 +269,7 @@ pub(crate) fn check_partial_ioc(ctx: &Kuru2Context, events: &[Event]) {
     ] if a.quantity == 600 && b.quantity == 400),
         "{actions:?}"
     );
-    assert_eq!(manager.position, 1000);
+    assert_eq!(manager.ledger.position, 1000);
     assert_eq!(
         manager.apply(3, Input::Reply(3, Reply::Drained)),
         [Action::Resume]
@@ -273,7 +278,7 @@ pub(crate) fn check_partial_ioc(ctx: &Kuru2Context, events: &[Event]) {
 
 pub(crate) fn check_batch(ctx: &Kuru2Context, events: &[Event], rolled_back: bool) {
     let mut parent = buy("cancel");
-    parent.placement = Placement::Accepted("100".into());
+    parent.state = OrderState::Accepted("100".into());
     parent.cancel_pending = true;
     let (children, occupant) = if rolled_back {
         (["replaces", "new"], 100)
@@ -293,7 +298,15 @@ pub(crate) fn check_batch(ctx: &Kuru2Context, events: &[Event], rolled_back: boo
         Some(&Action::Request(3, Step::Drain)),
         "{actions:?}"
     );
-    assert_eq!(manager.orders.len(), 1);
+    assert_eq!(
+        manager
+            .ledger
+            .orders
+            .values()
+            .filter(|o| o.active())
+            .count(),
+        1
+    );
     if rolled_back {
         assert_eq!(
             manager.apply(3, Input::Reply(3, Reply::Drained)),
@@ -302,7 +315,7 @@ pub(crate) fn check_batch(ctx: &Kuru2Context, events: &[Event], rolled_back: boo
                 Action::Resume
             ]
         );
-        assert!(manager.orders.contains_key(&Id::from("cancel")));
+        assert!(manager.ledger.orders[&Id::from("cancel")].active());
         assert!(
             children
                 .iter()
@@ -424,7 +437,7 @@ fn recovery_shutdown_requires_sweep_confirmation_and_balance() {
 fn recovery_replays_passive_fills_once_across_balance_retries() {
     let ctx = context(SlotBook::with_occupants(&[(0, 42)]));
     let mut order = buy("maker");
-    order.placement = Placement::Accepted("42".into());
+    order.state = OrderState::Accepted("42".into());
     let mut m = connected(Policy::Kuru2, vec![order]);
     let fill = Event::Filled {
         timestamp: 1,
@@ -458,5 +471,5 @@ fn recovery_replays_passive_fills_once_across_balance_retries() {
         m.kuru2_read(3, 3, &evidence),
         [Action::Request(4, Step::Drain)]
     );
-    assert_eq!(m.position, 3);
+    assert_eq!(m.ledger.position, 3);
 }

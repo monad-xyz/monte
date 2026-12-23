@@ -4,6 +4,29 @@ This module is compiled only in tests. No live worker calls it. It models
 one recovery episode on one instrument. The worker still owns the network,
 timers, credentials, order identity mapping and the normal trading loop.
 
+## Order evidence
+
+The ledger retains each order until the episode ends. Stream updates and
+snapshots use the same identity, fill and closure checks. A snapshot is
+applied to a copy of the ledger so a contradiction discards the whole batch
+before any actions escape. The prototype pays for that simplicity by copying
+the replay window on every read.
+
+| State | May still be live | Evidence required to settle |
+| --- | --- | --- |
+| Queued | No | Refuse locally because the request never went on the wire. |
+| Uncertain | Yes | Resolve placement. An empty read alone cannot do this. |
+| Accepted | Yes | Confirm it resting in this read under a keep policy, or establish closure. |
+| Closed | No | Account for the exact final cumulative fill size. |
+| Rejected | No | None. An acceptance or fill contradicts the rejection. |
+
+A full fill establishes closure. Replaying an identical trade, acknowledgment
+or terminal report emits no duplicate event. A mismatched venue ID or final
+size stops recovery, even if learned in a later read. An open-orders read
+can predate a fill, so a stale open blocks readiness until a fresh read.
+Only active orders are candidates for cancellation. An order can be closed
+and still block readiness while the worker waits for missing trades.
+
 ## Offline comparisons
 
 The Extended and Travix conformance tests also replay lost cancels (including
@@ -59,9 +82,14 @@ cancellation with all trades accounted for produces `Accepted`.
 
 Hyperliquid repeats the market sweep on failed reads or incomplete history.
 The worker owns the timing of sweeps during backoff. A current settlement
-snapshot at the deadline can still complete fill reconciliation and start
-the position budget. A timeout tick, stale reply or unsettled final poll
-at that deadline stops recovery.
+poll already in flight can finish at or after the retry deadline and start
+the position budget if it settles the orders. It cannot start another
+settlement retry. A timeout tick that arrives first still stops recovery.
+
+Lighter's split-key reconnect sweep targets eligible tracked orders only.
+On fatal exit the live worker also attempts account-wide cancellation.
+That fallback remains the worker's responsibility on `Stop`, including
+when there are no tracked targets.
 
 ## KURU2 Relay evidence
 

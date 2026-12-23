@@ -24,7 +24,7 @@ fn settle(m: &mut RecoveryManager, read: Snapshot, rearm: bool) -> Vec<Action> {
 pub(crate) fn cancel(account: &Account, id: &str, event: &OrderEvent, rearm: bool) {
     let venue = VenueOrderId::from(account.placements.last().unwrap().0.clone());
     let mut order = buy(id);
-    order.placement = Placement::Accepted(venue.clone());
+    order.state = OrderState::Accepted(venue.clone());
     order.cancel_pending = true;
     let mut m = connected(Policy::Keep, vec![order]);
     m.config.rearm = rearm;
@@ -61,7 +61,7 @@ pub(crate) fn missed_fill(
     // checks the wire quantity, price, side and terminal flag.
     let mut first = buy("first");
     let venue = VenueOrderId::from(account.placements[0].0.clone());
-    first.placement = Placement::Accepted(venue.clone());
+    first.state = OrderState::Accepted(venue.clone());
     let trade = Fill {
         order: first.id.clone(),
         venue,
