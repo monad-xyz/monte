@@ -26,7 +26,7 @@ pub(super) struct Execution {
 }
 
 impl Execution {
-    pub(super) fn check_replay(&self, other: &Self) -> Result<(), ExecutionError> {
+    pub(super) fn merge_replay(&mut self, other: &Self) -> Result<(), ExecutionError> {
         if self.index != other.index
             || self.side != other.side
             || self.lots != other.lots
@@ -43,6 +43,10 @@ impl Execution {
         {
             return Err(ExecutionError::new("conflicting trade ID on Lighter"));
         }
+        // A sparse first observation cannot mask conflicts between later ones.
+        self.order_id = self.order_id.or(other.order_id);
+        self.maker = self.maker.or(other.maker);
+        self.fee_rate = self.fee_rate.or(other.fee_rate);
         Ok(())
     }
 }
@@ -450,7 +454,7 @@ impl LighterOrders {
     }
 
     pub(super) fn check_trade(
-        &self,
+        &mut self,
         trade: &Value,
     ) -> Result<Option<(i64, Execution)>, ExecutionError> {
         let view = TradeView::from_value(trade);
@@ -491,13 +495,13 @@ impl LighterOrders {
     }
 
     fn check_trade_view(
-        &self,
+        &mut self,
         trade: &TradeView<'_>,
     ) -> Result<Option<(i64, Execution)>, ExecutionError> {
         if trade.market_id != Some(self.units.market_index) {
             return Ok(None);
         }
-        let previous = trade.trade_id.and_then(|id| self.seen_trades.get(&id));
+        let previous = trade.trade_id.and_then(|id| self.seen_trades.get_mut(&id));
         if matches!(previous, Some(None)) {
             return Ok(None);
         }
@@ -561,7 +565,7 @@ impl LighterOrders {
             },
         };
         if let Some(Some(old)) = previous {
-            old.check_replay(&execution)?;
+            old.merge_replay(&execution)?;
             return Ok(None);
         }
         Ok(Some((trade_id, execution)))

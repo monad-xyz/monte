@@ -249,8 +249,8 @@ impl Recovery {
                 .ok_or_else(|| ExecutionError::new("unattributed Lighter trade"))?;
             let at = Stamp::from_ms(row["timestamp"].as_u64(), now);
             identity.bind(execution.order_id, at)?;
-            if let Some((_, previous, _)) = executions.get(&trade) {
-                previous.check_replay(&execution)?;
+            if let Some((_, previous, _)) = executions.get_mut(&trade) {
+                previous.merge_replay(&execution)?;
                 continue;
             }
             snapshot.fills.push(Fill {

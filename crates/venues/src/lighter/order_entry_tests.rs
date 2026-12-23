@@ -3996,3 +3996,37 @@ fn lost_rest_sweep_does_not_block_sends_after_a_live_refusal() {
     venue.submit(submit("o3", Side::Buy, 0.0098, 2500.0)).unwrap();
     assert_eq!(socket.expect_send().txs()[0].1["Nonce"], 43);
 }
+
+#[test]
+fn optional_trade_facts_survive_sparse_replays() {
+    for field in ["is_maker_ask", "maker_fee"] {
+        for same_batch in [true, false] {
+            let mut orders = orders();
+            let index = resting(&mut orders, "maker", 700);
+            let full = trade_json(1, index, 700, Side::Buy, "500.0", true);
+            let mut sparse = full.clone();
+            sparse.as_object_mut().unwrap().remove(field);
+            let mut conflict = full.clone();
+            conflict[field] = if field == "maker_fee" {
+                json!(100)
+            } else {
+                json!(true)
+            };
+            let rows = if same_batch {
+                vec![sparse, full, conflict]
+            } else {
+                assert_eq!(events(&mut orders, trades(vec![sparse])).len(), 1);
+                assert!(events(&mut orders, trades(vec![full])).is_empty());
+                vec![conflict]
+            };
+            let before = orders.position();
+            let mut recovery = Recovery::start(&mut orders, RecoveryLimits::default()).unwrap();
+            recovery.episode.reply(Reply::Connected).unwrap();
+            let error = recovery
+                .reconcile(&mut orders, None, None, Some(rows), NOW)
+                .unwrap_err();
+            assert!(error.message().contains("conflicting trade ID"));
+            assert_eq!(orders.position(), before);
+        }
+    }
+}
