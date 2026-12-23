@@ -191,7 +191,10 @@ impl Read<'_> {
 
 impl RecoveryManager {
     fn kuru2_read(&mut self, now: Timestamp, token: u64, read: &Read<'_>) -> Vec<Action> {
-        self.apply(now, Input::Reply(token, Reply::Kuru2(read)))
+        if token != self.sequence || self.done {
+            return self.apply(now, Input::Tick);
+        }
+        self.apply(now, Input::Reply(token, Reply::Kuru2(read.snapshot(self))))
     }
 }
 

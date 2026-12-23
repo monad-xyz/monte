@@ -7,7 +7,8 @@
 //! (`GET /stream.extended.exchange/v1/account`).
 
 use super::account::{AccountUpdate, RecoveryUpdates, Snapshot};
-use super::orders::OrderTracker;
+use super::orders::{OrderTracker, recovery::Recovery};
+use crate::recovery::{Reply, Step};
 use super::signing::{OrderSettlementInput, StarkSigner, parse_felt_hex, sign_order};
 use super::units::MarketUnits;
 use super::{MarketKind, USER_AGENT, instrument_id_for_market};
@@ -640,88 +641,95 @@ impl SessionState {
         if let Some(timer) = &mut refresh {
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         }
-        let mut socket = with_switch_refresh(&rest, &mut refresh, async {
-            retry_until_or_shutdown(
-                deadline,
-                "Extended account WS reconnect",
-                rx,
-                output,
-                "Extended",
-                || connect_account_ws(self.config.ws_url(), &self.config.api_key),
-            )
-            .await
-            .ok_or(Interrupt::Shutdown)?
-            .map_err(|err| Interrupt::Lost(format!("Extended reconnect after {reason}: {err}")))
-        })
-        .await?;
-
-        // Every pass combines REST and socket evidence before deciding
-        // whether trading can resume. Never infer absence from a stale read.
-        loop {
-            let mut snapshot = updates
-                .monitor(
-                    &mut socket,
-                    with_switch_refresh(
-                        &rest,
-                        &mut refresh,
-                        self.read_snapshot(rx, output, deadline),
-                    ),
-                )
-                .await?;
-            let ready = updates
-                .reconcile(
-                    &mut self.tracker,
-                    &mut snapshot,
-                    self.pending_submit.as_deref(),
-                    output,
-                )
-                .map_err(Interrupt::Failed)?;
-            if !ready {
-                let delay = wait_poll_commands(Duration::from_millis(250), rx, output, "Extended");
-                updates.monitor(&mut socket, delay).await?;
-                continue;
-            }
-
-            // A report during either final read invalidates this pass. Process
-            // it before inferring any missing orders or releasing cancels.
-            if self.kind == MarketKind::Perp {
-                let position = self.read_position(rx, output, deadline);
-                let live = updates
-                    .monitor(
-                        &mut socket,
-                        with_switch_refresh(&rest, &mut refresh, position),
+        let mut recovery = Recovery::start(
+            &self.tracker, self.starting_position + self.tracker.filled_net_qty, deadline,
+        ).map_err(Interrupt::Failed)?;
+        let mut socket = None;
+        while let Some(step) = recovery.step {
+            if step == Step::Connect {
+                socket = Some(with_switch_refresh(&rest, &mut refresh, async {
+                    retry_until_or_shutdown(
+                        deadline,
+                        "Extended account WS reconnect",
+                        rx,
+                        output,
+                        "Extended",
+                        || connect_account_ws(self.config.ws_url(), &self.config.api_key),
                     )
-                    .await?;
-                if !updates.is_empty() {
-                    continue;
-                }
-                let expected = self.starting_position + self.tracker.filled_net_qty;
-                if (live - expected).abs() > self.units.size_step * 0.5 {
-                    return Err(Interrupt::Failed(ExecutionError::new(format!(
-                        "Extended position mismatch on {}: venue reports {live}, fills explain {expected}",
-                        self.config.market_name
-                    ))));
-                }
-            }
-            updates
-                .monitor(&mut socket, async {
-                    rest.set_deadmanswitch(DMS_COUNTDOWN_SECS)
-                        .await
-                        .map_err(|err| Interrupt::Lost(format!("Extended re-arm failed: {err}")))
-                })
-                .await?;
-            if !updates.is_empty() {
+                    .await
+                    .ok_or(Interrupt::Shutdown)?
+                    .map_err(|err| Interrupt::Lost(format!("Extended reconnect after {reason}: {err}")))
+                }).await?);
+                recovery.reply(Reply::Connected, &mut self.tracker, output).map_err(Interrupt::Failed)?;
                 continue;
             }
-            self.pending_submit = None;
-            for event in self
-                .tracker
-                .finish_recovery(&snapshot.open, now_timestamp_ns())
-            {
-                output.emit(event);
+
+            let ws = socket.as_mut().ok_or_else(|| Interrupt::Lost("missing recovery socket".into()))?;
+            match step {
+                Step::Connect => unreachable!(),
+                Step::Read => {
+                    let read = with_switch_refresh(
+                        &rest, &mut refresh, self.read_snapshot(rx, output, deadline),
+                    );
+                    let Some(snapshot) = updates.monitor(ws, read).await? else {
+                        recovery.lost().map_err(Interrupt::Failed)?;
+                        continue;
+                    };
+                    recovery.reconcile(&mut self.tracker, snapshot, &mut updates, output)
+                        .map_err(Interrupt::Failed)?;
+                }
+                Step::Position => {
+                    // Spot has no position endpoint. Cross-check the session's
+                    // signed fills against the integer ledger instead.
+                    let position = if self.kind == MarketKind::Perp {
+                        let read = with_switch_refresh(
+                            &rest, &mut refresh, self.read_position(rx, output, deadline),
+                        );
+                        let Some(position) = updates.monitor(ws, read).await? else {
+                            recovery.lost().map_err(Interrupt::Failed)?;
+                            continue;
+                        };
+                        position
+                    } else {
+                        self.starting_position + self.tracker.filled_net_qty
+                    };
+                    if !updates.is_empty() {
+                        recovery.invalidate().map_err(Interrupt::Failed)?;
+                        continue;
+                    }
+                    recovery.position(position, &mut self.tracker, output).map_err(Interrupt::Failed)?;
+                }
+                Step::Arm => {
+                    let arm = async {
+                        rest.set_deadmanswitch(DMS_COUNTDOWN_SECS).await
+                            .map_err(|err| Interrupt::Lost(format!("Extended re-arm failed: {err}")))
+                    };
+                    if updates.monitor(ws, arm).await?.is_none() {
+                        recovery.lost().map_err(Interrupt::Failed)?;
+                        continue;
+                    }
+                    if !updates.is_empty() {
+                        recovery.invalidate().map_err(Interrupt::Failed)?;
+                        continue;
+                    }
+                    recovery.reply(Reply::Armed, &mut self.tracker, output).map_err(Interrupt::Failed)?;
+                }
+                Step::Drain => {
+                    if drain_commands_during_recovery(rx, output, "Extended") {
+                        return Err(Interrupt::Shutdown);
+                    }
+                    recovery.reply(Reply::Drained, &mut self.tracker, output).map_err(Interrupt::Failed)?;
+                }
             }
-            return Ok(socket);
+            if recovery.step == Some(Step::Read) {
+                let delay = wait_poll_commands(Duration::from_millis(250), rx, output, "Extended");
+                if updates.monitor(ws, delay).await?.is_none() {
+                    recovery.lost().map_err(Interrupt::Failed)?;
+                }
+            }
         }
+        self.pending_submit = None;
+        socket.ok_or_else(|| Interrupt::Lost("missing recovery socket".into()))
     }
 
     async fn read_snapshot(
@@ -868,12 +876,6 @@ async fn run_worker(
                         return;
                     }
                 };
-                // Refuse anything queued during reconnect, settlement, or
-                // dead-man switch re-arm so stale orders never reach `run_session()`.
-                if drain_commands_during_recovery(&mut rx, &output, "Extended") {
-                    shutdown_cleanup(&state).await;
-                    return;
-                }
             }
         }
     }

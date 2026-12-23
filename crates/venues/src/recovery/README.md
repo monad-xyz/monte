@@ -1,15 +1,41 @@
-# RecoveryManager prototype
+# RecoveryManager
 
-This module is compiled only in tests. No live worker calls it. It models
-one recovery episode on one instrument. The worker still owns the network,
-timers, credentials, order identity mapping and the normal trading loop.
+Extended uses RecoveryManager for one reconnect episode on one instrument.
+Other workers still use their own recovery implementations. The worker owns
+network I/O, timers, credentials, order identity mapping, command refusals
+and the normal trading loop.
+
+## Extended
+
+The adapter in `extended/orders/recovery.rs` seeds outstanding orders and
+the starting position plus already published fills in size steps. The session
+tracker filters prior trade IDs, retains cumulative fill reports across
+failed REST reads and keeps the wire metadata needed to publish decisions.
+The manager applies attributed fills and terminal reports atomically.
+
+- A fresh open-orders read can confirm a resting order. Absence alone
+  cannot settle an uncertain submit or a lost cancel. A cancellation needs
+  terminal history or a stream report with the final cumulative quantity.
+  An explicit rejection or complete fill can also close an order.
+- `Reply::Orders` separates order settlement from the final position read.
+  Perpetuals use the venue position. Spot cross-checks the tracker's signed
+  fills against the ledger, with no independent position endpoint.
+- A position mismatch requests another order read. A buffered account report
+  invalidates an in-flight position check or re-arm. Losing the replacement
+  socket requests another connection within the original worker deadline.
+- After re-arm, drain queued commands before releasing retryable cancels
+  and resuming trading. An unresolved order or mismatch at the deadline
+  stops the session and triggers a market cancellation attempt.
+- The worker owns shutdown and fatal cleanup. On shutdown it leaves the
+  switch armed after a failed sweep, while a placement is uncertain or
+  when the account cannot be confirmed empty.
 
 ## Order evidence
 
 The ledger retains each order until the episode ends. Stream updates and
 snapshots use the same identity, fill and closure checks. A snapshot is
 applied to a copy of the ledger so a contradiction discards the whole batch
-before any actions escape. The prototype pays for that simplicity by copying
+before any actions escape. The manager pays for that simplicity by copying
 the replay window on every read.
 
 | State | May still be live | Evidence required to settle |
@@ -36,9 +62,9 @@ the ordered decisions with worker events and keep the original independent
 wire and quantity assertions. Each recovery episode starts fresh. These
 comparisons cover outcomes, not network timing or every intermediate read.
 
-## Policies to compare in shadow mode
+## Venue policies
 
-| Worker | Policy | What to compare |
+| Worker | Policy | Recovery behavior |
 | --- | --- | --- |
 | Extended | `Keep` with re-arm | Preserve an uncertain placement through empty reads, process other fills and re-arm protection before trading. |
 | Travix | `Keep` | Recover the venue order ID by client order ID and release an unsuccessful cancel when the order is confirmed resting. |
@@ -119,19 +145,18 @@ obtain those inputs from the worker and runtime. In particular, a periodic
   substitute for completion of that procedure. The reducer still needs
   terminal order evidence to finish accounting.
 
-## Limits before live integration
+## Other venue integrations
 
 The reducer uses conservative rules where the workers differ. Lighter can
-reject an unacknowledged placement at the settlement deadline. This prototype
+reject an unacknowledged placement at the settlement deadline. The manager
 stops on unresolved exposure unless the adapter supplies definitive rejection
 evidence. It also requires a final open-orders check for every policy and
 keeps the original settlement deadline across repeated disconnects.
 
 Native modify groups, Hyperliquid group fill attribution, transaction nonces,
 venue-specific history pagination and the conversion of decisions into timed
-order events remain outside this prototype. Compare decisions with the live
-worker before allowing the reducer to dispatch any actions. During shadow
-comparison the existing worker alone sends requests and emits events.
+order events are adapter responsibilities.
 
+Run `cargo test -p monte-venues --lib extended::` for Extended worker tests.
 Run `cargo test -p monte-venues --lib recovery::tests` for the pure model or
 `cargo test -p monte-venues --lib recovery` for the wider regression suite.

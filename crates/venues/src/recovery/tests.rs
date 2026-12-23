@@ -978,3 +978,34 @@ fn hyperliquid_shutdown_requires_confirmation_for_each_unexpected_order() {
         }
     }
 }
+
+#[test]
+fn separate_position_check_requires_fresh_settled_orders_and_current_token() {
+    let mut m = connected(Policy::Keep, vec![buy("order")]);
+    m.config.rearm = true;
+    let read = || Reply::Orders(Snapshot {
+        history_complete: true,
+        book_empty: Some(false),
+        orders: BTreeMap::from([("order".into(), Status::Open("42".into()))]),
+        ..Snapshot::default()
+    });
+    assert_eq!(
+        reply(&mut m, 2, Reply::Orders(snapshot(0, vec![]))),
+        [Action::Request(3, Step::Read)]
+    );
+    assert_eq!(
+        reply(&mut m, 3, read()),
+        [
+            Action::Accepted("order".into(), "42".into()),
+            Action::Request(4, Step::Position),
+        ]
+    );
+    assert_eq!(m.apply(4, Input::AccountChanged), [Action::Request(5, Step::Read)]);
+    assert!(m.apply(5, Input::Reply(4, Reply::Position(0))).is_empty());
+    assert_eq!(reply(&mut m, 6, read()), [Action::Request(6, Step::Position)]);
+    assert_eq!(reply(&mut m, 7, Reply::Position(1)), [Action::Request(7, Step::Read)]);
+    assert_eq!(reply(&mut m, 8, read()), [Action::Request(8, Step::Position)]);
+    assert_eq!(reply(&mut m, 9, Reply::Position(0)), [Action::Request(9, Step::Arm)]);
+    assert_eq!(reply(&mut m, 10, Reply::Armed), [Action::Request(10, Step::Drain)]);
+    assert_eq!(reply(&mut m, 11, Reply::Drained), [Action::Resume]);
+}

@@ -1,0 +1,405 @@
+//! Extended wire evidence and execution of RecoveryManager decisions.
+//! Keep the wire records for timestamps, rejection reasons, fees and liquidity.
+//! Only actions from a validated batch can publish events.
+use super::*;
+use crate::extended::account::{RecoveryUpdates, Snapshot as Read};
+use crate::recovery::{
+    Action, CancelOutcome, Config, Fill, Input, Order, OrderState, Policy, RecoveryManager, Reply,
+    Snapshot, Status, Step,
+};
+use crate::worker::{WorkerOutput, now_timestamp_ns};
+use tokio::time::Instant;
+
+pub(in crate::extended) struct Recovery {
+    manager: RecoveryManager,
+    start: Instant,
+    token: u64,
+    pub(in crate::extended) step: Option<Step>,
+}
+
+#[derive(Default)]
+struct Wire {
+    reports: HashMap<InternalOrderId, WsOrder>,
+    trades: HashMap<String, WsTrade>,
+}
+
+fn units(value: f64, step: f64) -> Result<i128, ExecutionError> {
+    let scaled = value / step;
+    if !scaled.is_finite()
+        || scaled.abs() >= (1_u64 << 53) as f64
+        || (scaled - scaled.round()).abs() > 1e-5
+    {
+        return Err(ExecutionError::new(format!(
+            "off-grid Extended size {value}"
+        )));
+    }
+    Ok(scaled.round() as i128)
+}
+
+fn size(value: f64, step: f64) -> Result<u64, ExecutionError> {
+    units(value, step)?
+        .try_into()
+        .map_err(|_| ExecutionError::new("negative Extended size"))
+}
+
+impl Recovery {
+    pub(in crate::extended) fn start(
+        tracker: &OrderTracker,
+        position: f64,
+        deadline: Instant,
+    ) -> Result<Self, ExecutionError> {
+        let mut orders = Vec::new();
+        for (id, order) in &tracker.orders {
+            if order.terminal && order.filled_through(order.reported_filled_qty, tracker.size_step)
+            {
+                continue;
+            }
+            let state = if order.accepted {
+                let venue = order
+                    .venue_id
+                    .ok_or_else(|| ExecutionError::new("missing Extended venue ID"))?;
+                let venue = venue.to_string().into();
+                if order.terminal {
+                    OrderState::Closed(venue, size(order.reported_filled_qty, tracker.size_step)?)
+                } else {
+                    OrderState::Accepted(venue)
+                }
+            } else {
+                OrderState::Uncertain
+            };
+            orders.push(Order {
+                id: id.clone(),
+                side: order.side,
+                quantity: size(order.qty, tracker.size_step)?,
+                filled: size(order.filled_qty, tracker.size_step)?,
+                state,
+                cancel_pending: order.cancel_requested,
+                key: 0,
+                ioc: order.ioc,
+            });
+        }
+        let start = Instant::now();
+        let limit = deadline.saturating_duration_since(start).as_nanos() as u64;
+        let config = Config {
+            policy: Policy::Keep,
+            rearm: true,
+            reconnect_ns: limit,
+            settle_ns: limit,
+        };
+        // Prior IDs stay in the session tracker, including startup history.
+        let (manager, actions) = RecoveryManager::start(
+            config,
+            0,
+            units(position, tracker.size_step)?,
+            orders,
+            Vec::new(),
+        );
+        let mut recovery = Self {
+            manager,
+            start,
+            token: 0,
+            step: None,
+        };
+        recovery.control(actions)?;
+        Ok(recovery)
+    }
+
+    // Keep never sweeps on a successful reconnect. Errors propagate to the
+    // worker's single fatal path, which attempts massCancel even on timeout.
+    fn control(&mut self, mut actions: Vec<Action>) -> Result<Vec<Action>, ExecutionError> {
+        match actions.pop() {
+            Some(Action::Request(token, step)) => {
+                self.token = token;
+                self.step = Some(step);
+            }
+            Some(Action::Resume) => self.step = None,
+            Some(Action::Stop(reason)) => {
+                return Err(ExecutionError::new(format!("Extended recovery: {reason}")));
+            }
+            other => {
+                return Err(ExecutionError::new(format!(
+                    "unexpected Extended recovery action: {other:?}"
+                )));
+            }
+        }
+        Ok(actions)
+    }
+
+    fn apply(&mut self, input: Input) -> Result<Vec<Action>, ExecutionError> {
+        let actions = self
+            .manager
+            .apply(self.start.elapsed().as_nanos() as u64, input);
+        self.control(actions)
+    }
+
+    pub(in crate::extended) fn lost(&mut self) -> Result<(), ExecutionError> {
+        self.apply(Input::Lost)?;
+        Ok(())
+    }
+
+    pub(in crate::extended) fn invalidate(&mut self) -> Result<(), ExecutionError> {
+        self.apply(Input::AccountChanged)?;
+        Ok(())
+    }
+
+    pub(in crate::extended) fn reply(
+        &mut self,
+        reply: Reply,
+        tracker: &mut OrderTracker,
+        output: &WorkerOutput,
+    ) -> Result<(), ExecutionError> {
+        let actions = self.apply(Input::Reply(self.token, reply))?;
+        tracker.publish(actions, Wire::default(), output)
+    }
+
+    pub(in crate::extended) fn position(
+        &mut self,
+        position: f64,
+        tracker: &mut OrderTracker,
+        output: &WorkerOutput,
+    ) -> Result<(), ExecutionError> {
+        self.reply(
+            Reply::Position(units(position, tracker.size_step)?),
+            tracker,
+            output,
+        )
+    }
+
+    pub(in crate::extended) fn reconcile(
+        &mut self,
+        tracker: &mut OrderTracker,
+        mut read: Read,
+        updates: &mut RecoveryUpdates,
+        output: &WorkerOutput,
+    ) -> Result<(), ExecutionError> {
+        tracker.index_history(std::mem::take(&mut updates.orders))?;
+        read.trades.append(&mut updates.trades);
+        let (snapshot, wire) = tracker.evidence(read, &self.manager)?;
+        let actions = self.apply(Input::Reply(self.token, Reply::Orders(snapshot)))?;
+        tracker.publish(actions, wire, output)
+    }
+}
+
+impl OrderTracker {
+    fn evidence(
+        &mut self,
+        mut read: Read,
+        manager: &RecoveryManager,
+    ) -> Result<(Snapshot, Wire), ExecutionError> {
+        let mut wire = Wire::default();
+        let mut snapshot = Snapshot {
+            book_empty: Some(read.open.is_empty()),
+            ..Snapshot::default()
+        };
+        let mut incoming = HashMap::new();
+        read.trades.sort_by_key(|t| t.id);
+        for trade in read.trades {
+            let key = trade.id.to_string();
+            let seen = self.seen_trade_ids.contains(&trade.id);
+            if seen && !manager.tracks_trade(&key) {
+                continue;
+            }
+            trade.check_account_status()?;
+            if trade.market != self.market {
+                continue;
+            }
+            let by_external = trade
+                .external_order_id
+                .as_ref()
+                .and_then(|id| self.external_to_internal.get(id));
+            let by_venue = self.by_venue_id.get(&trade.order_id);
+            let id = by_external.or(by_venue).ok_or_else(|| {
+                ExecutionError::new(format!(
+                    "Extended fill {} for unknown order_id {}",
+                    trade.id, trade.order_id
+                ))
+            })?;
+            let order = &self.orders[id];
+            let (_, qty, _, side) = trade.details()?;
+            if side != order.side
+                || by_venue.is_some_and(|owner| owner != id)
+                || order.venue_id.is_some_and(|v| v != trade.order_id)
+            {
+                return Err(ExecutionError::new(
+                    "conflicting Extended fill identity or side",
+                ));
+            }
+            snapshot.fills.push(Fill {
+                order: id.clone(),
+                venue: trade.order_id.to_string().into(),
+                trade: key.clone(),
+                quantity: size(qty, self.size_step)?,
+            });
+            if !seen
+                && let std::collections::hash_map::Entry::Vacant(entry) = wire.trades.entry(key)
+            {
+                *incoming.entry(id.clone()).or_insert(0.0) += qty;
+                entry.insert(trade);
+            }
+        }
+        snapshot.history_complete = !self.needs_fill_replay(&incoming);
+        for msg in read.open {
+            let id = self
+                .external_to_internal
+                .get(&msg.external_id)
+                .ok_or_else(|| ExecutionError::new("unmanaged Extended open order"))?;
+            if msg.market != self.market
+                || !manager.tracks_order(id)
+                || !matches!(
+                    msg.status.as_str(),
+                    "NEW" | "PARTIALLY_FILLED" | "UNTRIGGERED"
+                )
+            {
+                return Err(ExecutionError::new("unexpected Extended open order"));
+            }
+            snapshot
+                .orders
+                .insert(id.clone(), Status::Open(msg.id.to_string().into()));
+            wire.reports.insert(id.clone(), msg);
+        }
+        for msg in self.take_history().into_values() {
+            let id = &self.external_to_internal[&msg.external_id];
+            if !manager.tracks_order(id) {
+                continue;
+            }
+            let order = &self.orders[id];
+            let venue = msg.id.to_string().into();
+            let status = match msg.status.as_str() {
+                "REJECTED" => Status::Rejected,
+                "CANCELLED" if msg.status_reason.as_deref() == Some("POST_ONLY_FAILED") => {
+                    Status::Rejected
+                }
+                "FILLED" => Status::Closed(venue, size(order.qty, self.size_step)?),
+                "CANCELLED" | "EXPIRED" => {
+                    let Some(raw) = &msg.filled_qty else {
+                        // Without a final size, absence and a matching net
+                        // position cannot rule out a pair of offsetting fills.
+                        snapshot.history_complete = false;
+                        self.pending_history.insert(msg.id, msg);
+                        continue;
+                    };
+                    let qty = raw
+                        .parse()
+                        .map_err(|_| ExecutionError::new("invalid final Extended quantity"))?;
+                    if qty < order.reported_filled_qty {
+                        return Err(ExecutionError::new(
+                            "inconsistent Extended terminal quantity",
+                        ));
+                    }
+                    Status::Closed(venue, size(qty, self.size_step)?)
+                }
+                _ => return Err(ExecutionError::new("unknown Extended order status")),
+            };
+            if snapshot.orders.insert(id.clone(), status).is_some() {
+                // The terminal update overtook the open-orders read.
+                snapshot.history_complete = false;
+            }
+            wire.reports.insert(id.clone(), msg);
+        }
+        Ok((snapshot, wire))
+    }
+
+    fn publish(
+        &mut self,
+        actions: Vec<Action>,
+        mut wire: Wire,
+        output: &WorkerOutput,
+    ) -> Result<(), ExecutionError> {
+        let now = now_timestamp_ns();
+        let mut events = Vec::new();
+        for action in actions {
+            let id = match &action {
+                Action::Filled(fill) => {
+                    let trade = wire
+                        .trades
+                        .remove(&fill.trade)
+                        .ok_or_else(|| ExecutionError::new("missing Extended fill"))?;
+                    events.extend(self.on_trade_update(&trade, now)?);
+                    continue;
+                }
+                Action::Accepted(id, _)
+                | Action::Rejected(id)
+                | Action::Expired(id)
+                | Action::Cancel(id, _) => id.clone(),
+                other => {
+                    return Err(ExecutionError::new(format!(
+                        "unexpected Extended decision: {other:?}"
+                    )));
+                }
+            };
+            let order = self
+                .orders
+                .get_mut(&id)
+                .ok_or_else(|| ExecutionError::new("missing Extended recovery order"))?;
+            let report = wire.reports.get(&id);
+            let stamp = Stamp::from_ms(
+                report.and_then(|msg| msg.updated_time.or(msg.created_time)),
+                now,
+            );
+            let timestamp = stamp.timestamp();
+            let transaction_hash = None;
+            let event = match action {
+                Action::Accepted(internal_order_id, venue_order_id) => {
+                    order.accepted = true;
+                    OrderEvent::Accepted {
+                        timestamp,
+                        internal_order_id,
+                        venue_order_id,
+                        transaction_hash,
+                    }
+                }
+                Action::Rejected(internal_order_id) => {
+                    order.terminal = true;
+                    let reason = map_status_reason(
+                        report.and_then(|m| m.status_reason.as_deref()),
+                        order.is_replace,
+                    );
+                    OrderEvent::Rejected {
+                        timestamp,
+                        internal_order_id,
+                        reason,
+                        transaction_hash,
+                    }
+                }
+                Action::Expired(internal_order_id) => {
+                    order.terminal = true;
+                    OrderEvent::Expired {
+                        timestamp,
+                        internal_order_id,
+                        transaction_hash,
+                    }
+                }
+                Action::Cancel(internal_order_id, outcome) => {
+                    order.cancel_requested = false;
+                    match outcome {
+                        CancelOutcome::Accepted => {
+                            order.terminal = true;
+                            OrderEvent::CancelAccepted {
+                                timestamp,
+                                internal_order_id,
+                                transaction_hash,
+                            }
+                        }
+                        CancelOutcome::Retryable | CancelOutcome::PendingFill => {
+                            let reason = if outcome == CancelOutcome::PendingFill {
+                                RejectReason::OrderAlreadyFilled
+                            } else {
+                                RejectReason::VenueError("order still open after reconnect".into())
+                            };
+                            OrderEvent::CancelRejected {
+                                timestamp,
+                                internal_order_id,
+                                reason,
+                                transaction_hash,
+                            }
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            };
+            events.push(stamp.event(event));
+        }
+        output.emit_all(events);
+        Ok(())
+    }
+}

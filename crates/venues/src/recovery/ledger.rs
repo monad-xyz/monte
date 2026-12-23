@@ -4,19 +4,20 @@
 use super::*;
 
 #[derive(Clone, Debug)]
-pub(super) struct Order {
-    pub(super) id: Id,
-    pub(super) side: Side,
-    pub(super) quantity: u64,
-    pub(super) filled: u64,
-    pub(super) state: OrderState,
-    pub(super) cancel_pending: bool,
-    pub(super) key: usize,
-    pub(super) ioc: bool,
+pub(crate) struct Order {
+    pub(crate) id: Id,
+    pub(crate) side: Side,
+    pub(crate) quantity: u64,
+    pub(crate) filled: u64,
+    pub(crate) state: OrderState,
+    pub(crate) cancel_pending: bool,
+    pub(crate) key: usize,
+    pub(crate) ioc: bool,
 }
 
 #[derive(Clone, Debug)]
-pub(super) enum OrderState {
+pub(crate) enum OrderState {
+    #[cfg_attr(not(test), allow(dead_code))]
     Queued,
     Uncertain,
     Accepted(VenueOrderId),
