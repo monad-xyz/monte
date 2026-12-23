@@ -1,0 +1,89 @@
+# What four reconnect implementations teach us
+
+The most useful shared unit is an order observed at the exchange. We may know
+it traded before we know which local request owns it. We may know it closed
+before we know its final quantity. Treating either gap as a verdict creates
+both unsafe resumes and unnecessary stops.
+
+This comparison covers [Extended](https://github.com/monad-xyz/monte/pull/1080),
+[Travix](https://github.com/monad-xyz/monte/pull/1083),
+[Hyperliquid at 55fc6a22](https://github.com/monad-xyz/monte/pull/1100)
+and the Lighter experiment. It distinguishes regression coverage from open
+review findings. The workers still own shutdown and fatal cleanup.
+
+| Venue | Recovery decision | What the integration established | Remaining limit |
+| --- | --- | --- | --- |
+| Extended | Keep confirmed resting orders, re-arm protection | Closure, publication and fill completeness are independent. A stale open row requires another read. Interrupted requests must preserve evidence. | Spot checks two local accounts of fills. It has no independent position endpoint. Protection still depends on worker scheduling. |
+| Travix | Keep confirmed resting orders without re-arm | A later identity can unlock a trade or cancellation missing from the next page. Disappearance cannot settle a cancel. Cumulative quantities constrain fills across reads. | Identity, relevance and ordering are split across the adapter and ledger. Recent history and trades are bounded to 100 rows each. |
+| Hyperliquid | Sweep, then confirm an empty book and position together | Offset fills can hide behind a flat position. A REST-only sighting must survive cancellation and trigger a history check. Identical modifies may only be attributable as a group. | The native tracker decides when the group is complete. The manager sees only its projected position. Partial executions and sweep timing remain open below. |
+| Lighter | Sweep one key or target original client indexes per key | Stable client indexes allow individual accounting before exchange IDs arrive. IOC orders need accounting even when excluded from sweeps. A missing reply proves nothing about placement. | A dropped transaction with no order history now causes a stop. Recent inactive orders are bounded. A retry needs the right nonce even if only part of a batch landed. |
+
+## Open cases worth preserving
+
+### Identity, relevance and publication
+
+- In [Travix recovery](../travix/orders/recovery.rs), trade A may arrive
+  without a client ID. A later trade B supplies the identity. Sorting the
+  current page alone lets B publish before retained A. This can also change
+  acceptance time and which fill carries the final book transition.
+- An unrecognized Travix status can bind IDs in the tracker without forwarding
+  that binding to the ledger. Conversely, a client-less historical partial
+  report missing its cumulative size can fail validation before we know if
+  it belongs to the session. Test matching and unrelated histories separately.
+- In [Hyperliquid recovery](../hyperliquid/orders/recovery_book.rs), a REST
+  sighting followed by a partial cancellation without a client ID can be
+  classified as an untracked fill before history establishes a valid modify
+  group. In the reverse case, after [group settlement](../hyperliquid/orders/settle.rs),
+  replaying the stale open, partial cancellation and duplicate trade on a
+  second reconnect can produce the same false stop. Both traces reproduced
+  locally. Preserve every accounted exchange ID, including partial executions.
+  Full execution remains a separate fact for expiry.
+- The [Lighter experiment](../lighter/orders/recovery.rs) relies on client
+  indexes and the session's prior trade IDs. The manager checks contradictory
+  replays within an episode. Across episodes it only sees trades the session
+  has not already counted. It cannot validate a changed historical trade
+  from an ID alone. The worker also discards ordinary socket updates during
+  poll waits and relies on REST history. Test a terminal row rolling off the
+  page while a socket update is the only surviving evidence.
+
+### Protection and progress
+
+- In the [Hyperliquid worker](../hyperliquid/live/recovery.rs), after an
+  initial failed sweep, one slow status request exhausted a 250 ms budget.
+  The local probe observed nine more requests before cleanup retried the
+  cancellation. A manager deadline cannot interrupt an adapter's inner loop.
+- The [Lighter worker](../lighter/live/recovery.rs) bounds a read pass with
+  a timeout. A hung read can still use the remaining budget and delay another
+  sweep until fatal cleanup. Split-key sends are serial. Test one stalled key
+  while the other has live exposure. These are scheduling risks inferred from
+  the implementation, separate from the reproduced Hyperliquid trace.
+- Extended already tests disconnect during re-arm and a stalled switch refresh.
+  Preserve its rule that uncertain exposure keeps protection armed on shutdown.
+  A successful cancel request alone cannot justify disarming or resuming.
+
+## Next shared change
+
+1. Extend the [replay harness](replay.rs) with a fixed exchange history and
+   varied delivery schedules. Start with the traces above. Drop a reply,
+   duplicate or delay a trade, truncate a page, interrupt a read, and reconnect
+   again after publication. Run the same cases through real adapter translations.
+   The [Lighter tests](../lighter/order_entry_tests.rs) exercise 16 combinations
+   of two partial reads followed by complete evidence and duplicate replay.
+2. Extend [Ledger](ledger.rs) to retain exchange facts independently of their
+   owner. Record bindings separately from status. Resolve to one local order,
+   a proven group, or an unresolved candidate. Validate retained and current
+   trades together before publication. Keep venue-specific matching rules,
+   wire timestamps, fees, nonces and signing in adapters. Never invent an
+   individual assignment to make an ambiguous group fit.
+3. Make outstanding protection work visible between requests. Bound each
+   request by the next protection or shutdown obligation and the episode
+   deadline. Retain the original budget across socket loss. Keep sweep scope
+   explicit so a delayed split-key cancel cannot touch new quotes.
+
+For every prefix, require no duplicate fills or closures, no publication from
+a contradictory batch, no resume with unresolved session exposure, and no
+loss of protection while waiting. Once complete consistent evidence arrives
+within budget, require progress. Compare signed inventory, trade IDs, final
+quantities, live exposure and cancel outcomes across equivalent histories.
+Only require event ordering where it has a causal consequence, such as
+acceptance before a fill or a deferred expiry after the last missing fill.

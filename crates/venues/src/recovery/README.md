@@ -1,10 +1,15 @@
 # RecoveryManager
 
-Extended, Travix and Hyperliquid use RecoveryManager for one reconnect
+Extended, Travix, Hyperliquid and Lighter use RecoveryManager for one reconnect
 episode on one instrument. They share `RecoveryDriver` for request tokens,
 deadlines and step transitions. Extended and Travix use the shared ledger
 and convert wire quantities to integer size steps with the same checks.
-Hyperliquid uses its native tracker for order accounting.
+Lighter uses the same ledger with native integer quantities. Hyperliquid
+uses its native tracker for order accounting.
+
+See the [four-venue comparison](four-venue-findings.md) for known gaps
+and proposed regression cases.
+
 Other workers still use their own recovery implementations. The worker owns
 network I/O, timers, credentials, order identity mapping, command refusals
 and the normal trading loop.
@@ -92,6 +97,28 @@ book in the same pass. A replacement socket requires a new projection
 within the remaining budget. The worker commits staged groups only after
 confirmation, then re-arms protection if enabled and drains commands.
 Shutdown and fatal cleanup stay in the worker.
+
+## Lighter experiment
+
+After rejecting unsent placements, the worker seeds the ledger with every
+sent order, prior executions, pending cancellations and any terminal totals
+already received. The client index identifies an order across both keys.
+The adapter separately checks the exchange order index when present.
+The session tracker retains trade IDs from before the episode.
+
+Single-key recovery sweeps the market. Split-key recovery targets resting
+candidates on their original API keys, refreshes nonces after a failed send
+and omits IOC orders from cancellation. Both paths still account for IOC
+fills. The worker reads recent terminal orders, paginated trades and then
+active orders. Successful reads contribute facts even when another read
+fails. It requires an empty book, settled orders, a matching position and a
+command drain before returning. A second disconnect keeps the same ledger,
+history start and settlement budget.
+
+An unanswered placement can now stop the worker even when the account
+looks flat. The previous worker inferred rejection at timeout. The new
+worker needs definitive evidence. Shutdown and fatal cleanup still use
+the existing worker paths.
 
 ## Order evidence
 
@@ -243,16 +270,10 @@ obtain those inputs from the worker and runtime. In particular, a periodic
 
 ## Other venue integrations
 
-The reducer uses conservative rules where the workers differ. Lighter can
-reject an unacknowledged placement at the settlement deadline. The manager
-stops on unresolved exposure unless the adapter supplies definitive rejection
-evidence. It also requires a final open-orders check for every policy and
-keeps the original settlement deadline across repeated disconnects.
-
 Native modify groups, Hyperliquid group fill attribution, transaction nonces,
 venue-specific history pagination and the conversion of decisions into timed
 order events are adapter responsibilities.
 
-Run `cargo test -p monte-venues --lib -- extended:: travix:: hyperliquid::` for all three workers.
+Run `cargo test -p monte-venues --lib -- extended:: travix:: hyperliquid:: lighter::` for all four workers.
 Run `cargo test -p monte-venues --lib recovery::tests` for the pure model or
 `cargo test -p monte-venues --lib recovery` for the wider regression suite.
