@@ -92,8 +92,7 @@ struct Snapshot {
     book_empty: Option<bool>,
 }
 
-#[derive(Debug)]
-enum Input {
+enum Input<'a> {
     Tick,
     Lost,
     Submit(Id),
@@ -101,19 +100,22 @@ enum Input {
     Shutdown,
     // Stream fills can arrive while a snapshot or re-arm is in flight.
     Trade(Fill),
+    // A buffered order update invalidates the last open-orders read.
+    // The adapter includes its evidence in the next reconciliation.
+    AccountChanged,
     // A delayed acknowledgment is weaker than a fresh open-orders read.
     Acknowledged(Id, VenueOrderId),
     // An unexpected resting order on the managed market, distinct from
     // a delayed acceptance. Only market-wide sweeps may target it.
     UnexpectedOpen(VenueOrderId),
     ProtectionLost,
-    Reply(u64, Reply),
+    Reply(u64, Reply<'a>),
 }
 
-#[derive(Debug)]
-enum Reply {
+enum Reply<'a> {
     Connected,
     Snapshot(Snapshot),
+    Kuru2(&'a kuru2::Read<'a>),
     Armed,
     Drained,
     Failed,
@@ -142,12 +144,20 @@ enum Action {
     Accepted(Id, VenueOrderId),
     Rejected(Id),
     Filled(Fill),
-    CancelAccepted(Id),
-    CancelRejected(Id),
+    Cancel(Id, CancelOutcome),
     Expired(Id),
     Resume,
     ShutdownComplete,
     Stop(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CancelOutcome {
+    Accepted,
+    // Confirmed resting. OrderManager must allow another cancel.
+    Retryable,
+    // Fully executed, but the corresponding trades have not all arrived.
+    PendingFill,
 }
 
 struct RecoveryManager {
@@ -274,10 +284,16 @@ impl RecoveryManager {
         }
         match input {
             Input::Tick => {}
+            Input::AccountChanged => {
+                if self.pending != Some(Step::Connect) {
+                    self.request(Step::Read, &mut out);
+                }
+            }
             Input::Submit(id) => out.push(Action::RefuseSubmit(id)),
             Input::Cancel(id) => {
                 if let Some(order) = self.orders.get_mut(&id)
                     && (!self.config.policy.keeps_resting() || self.shutdown)
+                    && !self.final_sizes.contains_key(&id)
                     && !order.cancel_pending
                 {
                     order.cancel_pending = true;
@@ -338,13 +354,23 @@ impl RecoveryManager {
                         }
                         self.request(Step::Read, &mut out);
                     }
-                    (Step::Read, Reply::Snapshot(snapshot)) => {
-                        if let Err(why) = self.reconcile(now, snapshot, &mut out) {
+                    (Step::Read, reply @ (Reply::Snapshot(_) | Reply::Kuru2(_))) => {
+                        if let Err(why) = self.reconcile(now, reply, &mut out) {
                             self.stop(why, &mut out);
                         }
                     }
                     (Step::Arm, Reply::Armed) => self.request(Step::Drain, &mut out),
                     (Step::Drain, Reply::Drained) => {
+                        // Only confirmed resting orders survive settlement. A
+                        // newer update during re-arm or drain supersedes this token.
+                        for order in self.orders.values_mut() {
+                            if std::mem::take(&mut order.cancel_pending) {
+                                out.push(Action::Cancel(
+                                    order.id.clone(),
+                                    CancelOutcome::Retryable,
+                                ));
+                            }
+                        }
                         self.done = true;
                         out.push(Action::Resume);
                     }
@@ -420,9 +446,22 @@ impl RecoveryManager {
     fn reconcile(
         &mut self,
         now: Timestamp,
-        snapshot: Snapshot,
+        reply: Reply,
         out: &mut Vec<Action>,
     ) -> Result<(), &'static str> {
+        // Validate against this episode only after checking the request token.
+        let snapshot = match (self.config.policy, reply) {
+            (Policy::Kuru2, Reply::Kuru2(read)) => {
+                let Some(snapshot) = read.snapshot(self)? else {
+                    self.request(Step::Read, out);
+                    return Ok(());
+                };
+                snapshot
+            }
+            (Policy::Kuru2, _) => return Err("missing finalized KURU2 evidence"),
+            (_, Reply::Snapshot(snapshot)) => snapshot,
+            _ => return Err("unexpected recovery evidence"),
+        };
         // Check the whole batch before emitting even the first acceptance.
         // The order of equally plausible candidates must never break a tie.
         let mut bindings = BTreeMap::new();
@@ -467,9 +506,6 @@ impl RecoveryManager {
                         stale_open = true;
                     } else if keep && !order.ioc {
                         confirmed.insert(id.clone());
-                        if std::mem::take(&mut order.cancel_pending) {
-                            out.push(Action::CancelRejected(id));
-                        }
                     }
                 }
                 Status::Closed(venue, total) => {
@@ -494,14 +530,17 @@ impl RecoveryManager {
             }
         }
         self.final_sizes.retain(|id, total| {
-            let Some(order) = self.orders.get(id) else {
+            let Some(order) = self.orders.get_mut(id) else {
                 return false;
             };
             if order.filled != *total {
+                if *total == order.quantity && std::mem::take(&mut order.cancel_pending) {
+                    out.push(Action::Cancel(id.clone(), CancelOutcome::PendingFill));
+                }
                 return true;
             }
             out.push(if order.cancel_pending {
-                Action::CancelAccepted(id.clone())
+                Action::Cancel(id.clone(), CancelOutcome::Accepted)
             } else {
                 Action::Expired(id.clone())
             });
@@ -538,6 +577,7 @@ impl RecoveryManager {
 }
 
 pub(crate) mod kuru2;
+pub(crate) mod replay;
 
 #[cfg(test)]
 mod tests;

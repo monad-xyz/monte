@@ -4,6 +4,15 @@ This module is compiled only in tests. No live worker calls it. It models
 one recovery episode on one instrument. The worker still owns the network,
 timers, credentials, order identity mapping and the normal trading loop.
 
+## Offline comparisons
+
+The Extended and Travix conformance tests also replay lost cancels (including
+generated sequences) and the missed fill during an uncertain submit. The
+model takes order IDs and resting state from the fake account. Tests compare
+the ordered decisions with worker events and keep the original independent
+wire and quantity assertions. Each recovery episode starts fresh. These
+comparisons cover outcomes, not network timing or every intermediate read.
+
 ## Policies to compare in shadow mode
 
 | Worker | Policy | What to compare |
@@ -32,14 +41,23 @@ timers, credentials, order identity mapping and the normal trading loop.
    result from subsequent reads. For split keys, refresh nonces, map the
    internal order IDs to client indexes and batch separately on each key.
 5. Keep any required periodic protection running independently. Report loss
-   immediately. Drain queued commands through the reducer before replying
-   `Drained`. Only `Resume` authorizes trading. `Stop` requires escalation even
-   if the final cancellation attempt succeeds.
+   immediately. Drain queued commands and buffered account updates before
+   replying `Drained`. Report order status changes with `AccountChanged` and
+   include the new evidence in the next read. This invalidates any outstanding
+   read, re-arm or drain. Only `Resume` authorizes trading. `Stop` requires
+   escalation even if the final cancellation attempt succeeds.
+
+A pending cancel on a confirmed resting order becomes `Retryable` only at
+the final drain. Its rejection reason must return the order to resting.
+A terminal report for the entire quantity with missing trades produces
+`PendingFill` once and blocks readiness until the trades arrive. A confirmed
+cancellation with all trades accounted for produces `Accepted`.
 
 ## KURU2 Relay evidence
 
-The KURU2 tests pass decoded receipt events and real local slot snapshots
-to the shadow adapter. The tests supply the finalized anchor, account read,
+KURU2 accepts only `Reply::Kuru2`. A generic snapshot stops recovery, even
+during shutdown. The KURU2 tests pass decoded receipt events and real local
+slot snapshots to the shadow adapter. They supply the finalized anchor, account read,
 passive fills and sweep confirmation. A live integration would have to
 obtain those inputs from the worker and runtime. In particular, a periodic
 `ReconcileObservation` alone cannot establish finality.

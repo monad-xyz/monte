@@ -10,7 +10,7 @@ use monte_execution::RejectReason;
 
 /// The adapter must supply the finalized block it pinned the account read to.
 /// A block number from Multicall3 alone does not establish finality.
-struct Read<'a> {
+pub(super) struct Read<'a> {
     finalized_block: u64,
     finalized_seconds: u64,
     // Latest signed deadline for unresolved Relay intents, including all
@@ -39,7 +39,10 @@ impl Read<'_> {
             .ok_or("inexact KURU2 size")
     }
 
-    fn snapshot(&self, manager: &RecoveryManager) -> Result<Option<Snapshot>, &'static str> {
+    pub(super) fn snapshot(
+        &self,
+        manager: &RecoveryManager,
+    ) -> Result<Option<Snapshot>, &'static str> {
         if self.finalized_block != self.account.block_number
             || self.finalized_block < self.evidence_block
             || self
@@ -180,20 +183,7 @@ impl Read<'_> {
 
 impl RecoveryManager {
     fn kuru2_read(&mut self, now: Timestamp, token: u64, read: &Read<'_>) -> Vec<Action> {
-        assert_eq!(self.config.policy, Policy::Kuru2);
-        if self.done || token != self.sequence {
-            return self.apply(now, Input::Tick);
-        }
-        let reply = match read.snapshot(self) {
-            Ok(Some(snapshot)) => Reply::Snapshot(snapshot),
-            Ok(None) => Reply::Failed,
-            Err(reason) => {
-                let mut out = vec![];
-                self.stop(reason, &mut out);
-                return out;
-            }
-        };
-        self.apply(now, Input::Reply(token, reply))
+        self.apply(now, Input::Reply(token, Reply::Kuru2(read)))
     }
 }
 
@@ -305,7 +295,13 @@ pub(crate) fn check_batch(ctx: &Kuru2Context, events: &[Event], rolled_back: boo
     );
     assert_eq!(manager.orders.len(), 1);
     if rolled_back {
-        assert!(actions.contains(&Action::CancelRejected("cancel".into())));
+        assert_eq!(
+            manager.apply(3, Input::Reply(3, Reply::Drained)),
+            [
+                Action::Cancel("cancel".into(), CancelOutcome::Retryable),
+                Action::Resume
+            ]
+        );
         assert!(manager.orders.contains_key(&Id::from("cancel")));
         assert!(
             children
@@ -313,7 +309,7 @@ pub(crate) fn check_batch(ctx: &Kuru2Context, events: &[Event], rolled_back: boo
                 .all(|id| actions.contains(&Action::Rejected((*id).into())))
         );
     } else {
-        assert!(actions.contains(&Action::CancelAccepted("cancel".into())));
+        assert!(actions.contains(&Action::Cancel("cancel".into(), CancelOutcome::Accepted)));
         assert!(actions.contains(&Action::Accepted("rests".into(), "300".into())));
         assert!(actions.contains(&Action::Rejected("crosses".into())));
     }
