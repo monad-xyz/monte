@@ -1,6 +1,6 @@
 use crate::MarketDataEngine;
 use monte_core::SignalId;
-use monte_signals::{SignalNotification, SignalUpdate, SignalValue};
+use monte_signals::{SignalNotification, SignalSnapshot, SignalUpdate};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -18,10 +18,7 @@ pub struct ValuationBatch {
 #[derive(Clone)]
 struct Valuation {
     index: usize,
-    before: SignalValue,
-    value_changes: usize,
-    validity_changes: usize,
-    undo: SignalUpdate,
+    before: SignalSnapshot,
 }
 
 impl ValuationBatch {
@@ -33,10 +30,10 @@ impl ValuationBatch {
                 slots[index] = values.len();
                 values.push(Valuation {
                     index,
-                    before: SignalValue::default(),
-                    value_changes: 0,
-                    validity_changes: 0,
-                    undo: SignalUpdate::none(),
+                    before: data
+                        .signal_snapshot_by_index(index)
+                        .expect("valuation index")
+                        .clone(),
                 });
             }
         }
@@ -51,54 +48,39 @@ impl ValuationBatch {
             let snapshot = data
                 .signal_snapshot_by_index(value.index)
                 .expect("valuation index");
-            value.before.clone_from(&snapshot.value);
+            value.before.clone_from(snapshot);
         }
     }
 
     /// Keep the original notifications for PnL marks and cycle reporting.
-    /// A single dirty event (including a same-valued impulse) always wakes
-    /// the Actor. Only repeated changes can undo an earlier change.
+    /// Even a single impulse can be dirty without changing the valuation.
     pub fn actor_notifications<'a>(
-        &mut self,
+        &self,
         data: &MarketDataEngine,
         notifications: impl Into<Cow<'a, [SignalNotification]>>,
     ) -> Cow<'a, [SignalNotification]> {
         let mut result = notifications.into();
-        if result.len() < 2 || self.values.is_empty() {
+        if self.values.is_empty() {
             return result;
         }
-        // Use the graph's existing ID lookup. Count in one pass even when
-        // every case in a sweep has a different valuation.
-        let slot = |n: &SignalNotification| {
-            data.signal_index(&n.id)
-                .map_or(usize::MAX, |index| self.slots[index])
-        };
-        for value in &mut self.values {
-            value.value_changes = 0;
-            value.validity_changes = 0;
-        }
-        for n in result.iter() {
-            if let Some(value) = self.values.get_mut(slot(n)) {
-                value.value_changes += usize::from(n.update.value_dirty);
-                value.validity_changes += usize::from(n.update.validity_changed);
-            }
-        }
-        let mut changed = false;
-        for value in &mut self.values {
-            value.undo.value_dirty = value.value_changes > 1
-                && data
-                    .signal_snapshot_by_index(value.index)
-                    .is_some_and(|s| s.value == value.before);
-            value.undo.validity_changed =
-                value.validity_changes > 0 && value.validity_changes % 2 == 0;
-            changed |= value.undo.has_changes();
-        }
-        if changed {
-            for n in result.to_mut() {
-                if let Some(value) = self.values.get(slot(n)) {
-                    n.update.value_dirty &= !value.undo.value_dirty;
-                    n.update.validity_changed &= !value.undo.validity_changed;
-                }
+        for i in 0..result.len() {
+            let n = &result[i];
+            let Some(index) = data.signal_index(&n.id) else {
+                continue;
+            };
+            let Some(value) = self.values.get(self.slots[index]) else {
+                continue;
+            };
+            let after = data
+                .signal_snapshot_by_index(index)
+                .expect("valuation index");
+            let update = SignalUpdate {
+                value_dirty: n.update.value_dirty && value.before.value != after.value,
+                validity_changed: n.update.validity_changed
+                    && value.before.is_valid != after.is_valid,
+            };
+            if update != n.update {
+                result.to_mut()[i].update = update;
             }
         }
         result
@@ -112,7 +94,7 @@ mod tests {
     use monte_signals::SignalRegistry;
 
     #[test]
-    fn interleaved_changes_are_counted_by_valuation_and_batch() {
+    fn unchanged_valuations_leave_interleaved_mark_notifications_intact() {
         let ids = ["Constant:mark", "Constant:ask", "Constant:bid"].map(SignalId::from);
         let configs = ids.each_ref().map(|id| SignalConfig {
             id: Some(id.clone()),
@@ -123,33 +105,30 @@ mod tests {
             MarketDataEngine::from_signal_configs(&configs, [], &SignalRegistry::with_builtins())
                 .unwrap();
         let mut batch = ValuationBatch::new(&data, [&ids[1], &ids[2], &ids[1]].into_iter());
-        let event = |index: usize, value_dirty, validity_changed| SignalNotification {
+        let event = |index: usize, value_dirty| SignalNotification {
             id: ids[index].clone(),
             update: SignalUpdate {
                 value_dirty,
-                validity_changed,
+                validity_changed: false,
             },
         };
         let raw = [
-            event(1, true, true),
-            event(2, false, true),
-            event(0, true, false),
-            event(1, true, false),
-            event(2, true, true),
-            event(0, true, false),
+            event(1, true),
+            event(0, true),
+            event(2, true),
+            event(1, true),
         ];
         batch.capture(&data);
         let filtered = batch.actor_notifications(&data, raw.as_slice());
-        assert_eq!(filtered[0], event(1, false, true));
-        assert_eq!(filtered[1], event(2, false, false));
-        assert_eq!(filtered[2], raw[2]);
-        assert_eq!(filtered[3], event(1, false, false));
-        assert_eq!(filtered[4], event(2, true, false));
-        assert_eq!(filtered[5], raw[5]);
-        batch.capture(&data);
         assert_eq!(
-            batch.actor_notifications(&data, &raw[..2]).as_ref(),
-            &raw[..2]
+            filtered.as_ref(),
+            [
+                event(1, false),
+                raw[1].clone(),
+                event(2, false),
+                event(1, false)
+            ]
         );
+        assert!(raw.iter().all(|n| n.update.value_dirty));
     }
 }

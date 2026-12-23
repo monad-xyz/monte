@@ -1967,6 +1967,79 @@ fn a_new_executable_ask_wakes_the_aggressor_at_unchanged_fair_value() {
 }
 
 #[test]
+fn impulse_wakeups_compare_with_the_packet_start_after_cleanup() {
+    let mut config = quoter_with_reference_feed_config("");
+    let impulse = SignalId::from("TradeImpactImpulse:impact");
+    config.signals.push(SignalConfig {
+        id: Some(impulse.clone()),
+        signal_type: Some("TradeImpactImpulse".to_owned()),
+        params: Map::from_iter([
+            ("instrument".to_owned(), Value::from("REF.MONUSDC")),
+            ("metric".to_owned(), Value::from("impact_bps")),
+            ("power".to_owned(), Value::from(0.0)),
+        ]),
+    });
+    let mut engine = StrategyEngine::from_config(
+        &config,
+        &RuntimeBuildOptions::new(0.01),
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+    engine.strategy.add_actor(ActorSlot::new(
+        Box::new(ProbeActor::new("Actor:probe")),
+        impulse.clone(),
+        "KURU1.MONUSDC",
+        0.01,
+    ));
+    let books = ["KURU1.MONUSDC", "REF.MONUSDC"].map(|instrument| {
+        MarketDataUpdate::book_snapshot(BookSnapshot::new(
+            1,
+            instrument,
+            [FeedBookLevel::aggregate(99.0, 1000.0)],
+            [FeedBookLevel::aggregate(101.0, 1000.0)],
+        ))
+    });
+    engine
+        .on_market_data_packet(MarketDataPacket::new(books.into()))
+        .unwrap();
+    // Midpoint trades each emit a dirty zero. A nonzero impact resets to
+    // zero during cleanup, so the same impact can wake the next packet.
+    for (time, price, count, wakes) in [
+        (2, 100.0, 1, false),
+        (3, 100.0, 2, false),
+        (4, 100.5, 1, true),
+        (5, 100.5, 1, true),
+        (6, 100.0, 1, false),
+    ] {
+        let updates = (0..count)
+            .map(|_| {
+                MarketDataUpdate::trade_update(
+                    "REF.MONUSDC",
+                    TradeUpdate::new(time, Side::Buy, price, 1.0),
+                )
+            })
+            .collect();
+        let cycle = engine
+            .on_market_data_packet(MarketDataPacket::new(updates))
+            .unwrap();
+        assert_eq!(cycle.signal_notifications.len(), count);
+        assert!(
+            cycle
+                .signal_notifications
+                .iter()
+                .all(|n| n.id == impulse && n.update.value_dirty)
+        );
+        assert_eq!(cycle.order_intents.iter().any(|intent| {
+            matches!(intent, OrderIntent::Cancel { actor_id, .. } if actor_id.as_str() == "Actor:probe")
+        }), wakes, "packet {time}");
+        assert_eq!(
+            engine.market_data.signal_snapshot(&impulse),
+            Some(fair_value(0.0, true))
+        );
+    }
+}
+
+#[test]
 fn valuation_round_trips_skip_actor_callbacks_but_keep_signal_notifications() {
     let mut engine = StrategyEngine::from_config(
         &quoter_with_reference_feed_config(""),

@@ -235,6 +235,10 @@ Hyperliquid main-dex perps):
 
 The Strategy compares prices and valuations at packet boundaries. A move
 that reverses within a packet does not by itself wake the Actor.
+Downstream Signals still receive every impulse. An impulse that leaves the
+valuation's value and validity unchanged does not wake the Actor on its own.
+Packet cleanup resets impulses without waking Actors, so the same nonzero
+impulse in two consecutive packets can wake an Actor twice.
 
 A fill can change skew without fair value moving. A Quoter may then
 reprice, cancel a side that is no longer allowed, or refill a filled side.
