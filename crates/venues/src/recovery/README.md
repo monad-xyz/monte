@@ -48,7 +48,11 @@ re-arm step because the venue has no dead-man switch.
 
 An open order, a private update or a trade can bind a client ID to its venue ID.
 If an order disappears, `GET /api/v1/order/history` can supply a terminal
-status and cumulative size. The worker reads up to 100 recent history rows
+status and cumulative size. The worker submits attributable trades and
+private reports to the ledger before waiting for history. A complete fill
+can therefore avoid history entirely. When an uncertain placement has a
+trade or report without a client ID, history may be needed first to identify
+the order. The worker reads up to 100 recent history rows
 and 100 recent trades per pass. A missing row never proves cancellation.
 An unresolved order at the deadline triggers a best-effort sweep and stops
 the session. If a trade first establishes identity, the adapter emits acceptance
@@ -76,6 +80,14 @@ a resting order. If a read is interrupted after fetching open orders,
 those observations survive as acknowledgments. Rejection contradicts
 either observation. An open read and a closure can coexist when the closure overtakes the read. That batch
 can publish the closure, but resuming requires another read.
+
+The live trackers and the ledger share `FillProgress` in integer size steps.
+It records executions from distinct trades, the highest reported cumulative
+fill and the final total, if known. A lower cumulative report can be stale.
+A final total below an execution or a reported quantity is contradictory in
+either arrival order. The ledger waits for missing trades even when the
+order still rests and the net position matches. Adapters validate reports
+for previously settled session orders before filtering them out of a batch.
 
 A closed order records the final quantity, if known, and whether the
 worker already published the closure. This lets a late trade update

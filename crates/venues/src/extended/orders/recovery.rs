@@ -30,8 +30,8 @@ impl Recovery {
         let mut orders = Vec::new();
         for (id, order) in &tracker.orders {
             if order.terminal
-                && !order.awaiting_final_qty
-                && order.filled_through(order.reported_filled_qty, tracker.size_step)
+                && (!order.accepted || order.fills.total().is_some())
+                && !order.fills.missing()
             {
                 continue;
             }
@@ -43,11 +43,6 @@ impl Recovery {
                 if order.terminal {
                     OrderState::Closed {
                         venue,
-                        total: if order.awaiting_final_qty {
-                            None
-                        } else {
-                            Some(size(order.reported_filled_qty, tracker.size_step)?)
-                        },
                         published: true,
                     }
                 } else {
@@ -60,7 +55,7 @@ impl Recovery {
                 id: id.clone(),
                 side: order.side,
                 quantity: size(order.qty, tracker.size_step)?,
-                filled: size(order.filled_qty, tracker.size_step)?,
+                fills: order.fills,
                 state,
                 cancel_pending: order.cancel_requested,
                 key: 0,
@@ -155,9 +150,9 @@ impl OrderTracker {
     ) -> Result<Snapshot, ExecutionError> {
         let mut snapshot = Snapshot {
             book_empty: Some(read.open.is_empty()),
+            history_complete: true,
             ..Snapshot::default()
         };
-        let mut incoming = HashMap::new();
         read.trades.sort_by_key(|t| t.id);
         for trade in read.trades {
             let key = trade.id.to_string();
@@ -177,14 +172,10 @@ impl OrderTracker {
                 trade: key.clone(),
                 quantity: size(qty, self.size_step)?,
             });
-            if !seen
-                && let std::collections::hash_map::Entry::Vacant(entry) = wire.trades.entry(key)
-            {
-                *incoming.entry(id.clone()).or_insert(0.0) += qty;
-                entry.insert(trade);
+            if !seen {
+                wire.trades.entry(key).or_insert(trade);
             }
         }
-        snapshot.history_complete = !self.needs_fill_replay(&incoming);
         for id in read.open {
             if !manager.tracks_order(&id) {
                 // A validated, already accounted closure predates this episode.
@@ -203,6 +194,9 @@ impl OrderTracker {
                 continue;
             }
             let order = &self.orders[id];
+            snapshot
+                .orders
+                .push((id.clone(), Status::Reported(order.fills.reported())));
             let venue = msg.id.to_string().into();
             let status = match msg.status.as_str() {
                 "NEW" | "PARTIALLY_FILLED" | "UNTRIGGERED" => Status::Accepted(venue),
@@ -210,25 +204,7 @@ impl OrderTracker {
                 "CANCELLED" if msg.status_reason.as_deref() == Some("POST_ONLY_FAILED") => {
                     Status::Rejected
                 }
-                "FILLED" => Status::Closed(venue, Some(size(order.qty, self.size_step)?)),
-                "CANCELLED" | "EXPIRED" => {
-                    let total = msg
-                        .filled_qty
-                        .as_deref()
-                        .map(|raw| {
-                            let qty = raw.parse().map_err(|_| {
-                                ExecutionError::new("invalid final Extended quantity")
-                            })?;
-                            if qty < order.reported_filled_qty {
-                                return Err(ExecutionError::new(
-                                    "inconsistent Extended terminal quantity",
-                                ));
-                            }
-                            size(qty, self.size_step)
-                        })
-                        .transpose()?;
-                    Status::Closed(venue, total)
-                }
+                "FILLED" | "CANCELLED" | "EXPIRED" => Status::Closed(venue, order.fills.total()),
                 _ => return Err(ExecutionError::new("unknown Extended order status")),
             };
             // Wire metadata is only for publishing. Every observation reaches

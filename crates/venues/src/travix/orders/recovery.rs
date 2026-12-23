@@ -37,7 +37,6 @@ impl Recovery {
                 if order.closed {
                     OrderState::Closed {
                         venue,
-                        total: order.final_quantity.map(|v| size(v, step)).transpose()?,
                         published: !orders.active.contains_key(&order.internal_order_id),
                     }
                 } else {
@@ -50,7 +49,7 @@ impl Recovery {
                 id: order.internal_order_id.clone(),
                 side: order.side,
                 quantity: size(order.quantity, step)?,
-                filled: size(order.filled_quantity, step)?,
+                fills: order.fills,
                 state,
                 cancel_pending: order.cancel_requested,
                 key: 0,
@@ -84,6 +83,7 @@ impl Recovery {
     ) -> Result<Snapshot, ExecutionError> {
         let mut snapshot = Snapshot {
             book_empty: Some(open.is_empty()),
+            history_complete: true,
             ..Default::default()
         };
         for row in open {
@@ -106,14 +106,19 @@ impl Recovery {
                     ))
                 })?;
             let id = order.internal_order_id.clone();
+            if let Some(raw) = &row.filled_quantity {
+                let qty = size(parse_quantity(raw)?, self.step)?;
+                order
+                    .fills
+                    .observe(size(order.quantity, self.step)?, qty, false)
+                    .map_err(ExecutionError::new)?;
+            }
             if !self.episode.manager.tracks_order(&id) {
                 snapshot.book_empty = None;
                 continue;
             }
-            if let Some(raw) = &row.filled_quantity {
-                let qty = parse_quantity(raw)?;
-                order.reported_quantity = order.reported_quantity.max(qty);
-            }
+            self.reports
+                .push((id.clone(), Status::Reported(order.fills.reported())));
             self.reports
                 .push((id.clone(), Status::Accepted(venue.clone().into())));
             snapshot.orders.push((id, Status::Open(venue.into())));
@@ -121,17 +126,71 @@ impl Recovery {
         Ok(snapshot)
     }
 
+    // Only an unbound observation needs history before the first ledger
+    // pass. A client ID on either feed can identify all rows for that order.
+    pub(in crate::travix) fn needs_identity(
+        &self,
+        orders: &TravixOrders,
+        trades: &[UserTradeRecord],
+        updates: &[WsOrderUpdate],
+    ) -> bool {
+        if !orders.has_unresolved_submit() {
+            return false;
+        }
+        let known = |venue: &str| {
+            orders.by_venue_id.contains_key(venue) || orders.settled_orders.contains_key(venue)
+        };
+        let mut unbound = HashSet::new();
+        let mut identified = HashSet::new();
+        let mut consider = |venue: String, client: Option<&str>| {
+            if client.is_some_and(|id| !id.is_empty()) {
+                identified.insert(venue);
+            } else if !known(&venue) {
+                unbound.insert(venue);
+            }
+        };
+        for trade in trades {
+            if !orders.seen_trade_ids.contains(&trade.trade_id_str())
+                && (trade.pair_name.is_empty()
+                    || trade.pair_name.eq_ignore_ascii_case(&orders.venue_symbol))
+            {
+                consider(trade.order_id_str(), trade.client_order_id.as_deref());
+            }
+        }
+        for row in updates {
+            if orders.matches_market(row) {
+                consider(row.order_id_str(), row.client_order_id.as_deref());
+            }
+        }
+        for row in &self.history {
+            if orders.matches_market(row)
+                && row
+                    .client_order_id
+                    .as_ref()
+                    .is_some_and(|id| !id.is_empty())
+            {
+                identified.insert(row.order_id_str());
+            }
+        }
+        !unbound.is_subset(&identified)
+    }
+
     pub(in crate::travix) fn needs_history(
         &self,
-        snapshot: &Snapshot,
+        open: &[OpenOrderRecord],
         orders: &TravixOrders,
     ) -> bool {
-        let open: HashSet<_> = snapshot.orders.iter().map(|(id, _)| id).collect();
-        orders.active.keys().any(|id| !open.contains(id))
-            || orders
-                .settled_orders
-                .values()
-                .any(|o| o.needs_accounting() && o.final_quantity.is_none())
+        let resting: HashSet<_> = open.iter().map(OpenOrderRecord::order_id_str).collect();
+        orders.active.values().any(|order| {
+            order.fills.total().is_none()
+                && order
+                    .venue_order_id
+                    .as_ref()
+                    .is_none_or(|id| !resting.contains(id))
+        }) || orders
+            .settled_orders
+            .values()
+            .any(|order| order.closed && order.fills.total().is_none())
     }
 
     pub(in crate::travix) fn remember_history(&mut self, rows: Vec<WsOrderUpdate>) {
@@ -165,10 +224,12 @@ impl Recovery {
         let id = order.internal_order_id.clone();
         // Fill evidence also constrains previously settled session orders
         // and reports whose status cannot be translated into a ledger action.
-        order.observe_fills(update)?;
+        order.observe_fills(update, self.step)?;
         if !self.episode.manager.tracks_order(&id) {
             return Ok(());
         }
+        self.reports
+            .push((id.clone(), Status::Reported(order.fills.reported())));
         let Some(status) = status else { return Ok(()) };
         let qty = update.filled_qty()?;
         let status = match status {
@@ -180,11 +241,8 @@ impl Recovery {
                 }
                 Status::Accepted(venue.into())
             }
-            OrderStatusCode::Filled => {
-                Status::Closed(venue.into(), Some(size(order.quantity, self.step)?))
-            }
-            OrderStatusCode::Canceled => {
-                Status::Closed(venue.into(), qty.map(|v| size(v, self.step)).transpose()?)
+            OrderStatusCode::Filled | OrderStatusCode::Canceled => {
+                Status::Closed(venue.into(), order.fills.total())
             }
         };
         if let Some(ts) = update.updated_at_ms().or_else(|| update.created_at_ms()) {
@@ -231,7 +289,6 @@ impl Recovery {
         }
         snapshot.orders.append(&mut self.reports);
         let mut wire = HashMap::new();
-        let mut incoming = HashMap::<InternalOrderId, f64>::new();
         for trade in trades {
             let key = trade.trade_id_str();
             let seen = orders.seen_trade_ids.contains(&key);
@@ -257,24 +314,10 @@ impl Recovery {
                 venue: venue.into(),
                 quantity: size(qty, self.step)?,
             });
-            if !seen && let std::collections::hash_map::Entry::Vacant(entry) = wire.entry(key) {
-                *incoming.entry(id).or_default() += qty;
-                entry.insert(trade);
+            if !seen {
+                wire.entry(key).or_insert(trade);
             }
         }
-        snapshot.history_complete = orders
-            .active
-            .values()
-            .chain(orders.settled_orders.values())
-            .all(|o| {
-                o.filled_quantity
-                    + incoming
-                        .get(&o.internal_order_id)
-                        .copied()
-                        .unwrap_or_default()
-                    + QTY_EPS
-                    >= o.reported_quantity
-            });
         let actions = self.episode.reply(Reply::Orders(snapshot))?;
         self.publish(orders, actions, wire, now)
     }
@@ -357,7 +400,6 @@ impl Recovery {
                 Action::Expired(_) | Action::Cancel(_, CancelOutcome::Accepted) => {
                     if let Some(order) = orders.active.get_mut(&id) {
                         order.closed = true;
-                        order.final_quantity = Some(order.filled_quantity);
                     }
                     orders.remove_order(&id);
                     if matches!(action, Action::Expired(_)) {

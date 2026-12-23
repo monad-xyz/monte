@@ -15,6 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) mod keep;
 mod ledger;
+mod progress;
+pub(crate) use progress::FillProgress;
 use ledger::Ledger;
 pub(crate) use ledger::{Order, OrderState};
 
@@ -58,6 +60,8 @@ pub(crate) struct Fill {
 
 #[derive(Debug)]
 pub(crate) enum Status {
+    // A cumulative lower bound is independent of acceptance and book freshness.
+    Reported(u64),
     // An acknowledgment establishes identity but cannot prove current exposure.
     Accepted(VenueOrderId),
     Open(VenueOrderId),

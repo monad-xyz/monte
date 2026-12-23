@@ -78,11 +78,12 @@ Shutdown:
 
 RecoveryManager keeps confirmed resting orders. It checks open orders,
 recent trades, and queued private updates before verifying position. When
-an order disappears, the worker also queries `GET /api/v1/order/history`.
+an order disappears, the worker queries `GET /api/v1/order/history` if it
+still needs the order’s identity or terminal status.
 A live cancellation without a final cumulative quantity starts recovery
 immediately. The worker waits for outstanding fills before publishing that
-cancellation. If the history request fails, the worker still reconciles
-trades and private updates. A full fill can settle an order on its own.
+cancellation. The worker reconciles attributable trades and private updates
+before waiting for history. A full fill can settle an order on its own.
 
 An empty book and a matching position cannot rule out offsetting fills.
 A lost cancel stays unresolved until the venue confirms a terminal outcome

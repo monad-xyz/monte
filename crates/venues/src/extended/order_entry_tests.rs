@@ -792,7 +792,7 @@ fn cumulative_fills_allow_rounding_but_require_the_last_size_step() {
                 "tradeType": "TRADE", "createdTime": 1700000001000u64, "isTaker": false
             })).unwrap();
             tracker.on_trade_update(&trade, 1).unwrap();
-            assert_eq!(tracker.needs_fill_replay(&Default::default()), id == 1);
+            assert_eq!(tracker.needs_fill_replay(), id == 1);
         }
         assert_eq!(tracker.is_terminal_external_id(&ext), status == "FILLED");
         if status == "PARTIALLY_FILLED" {
@@ -801,7 +801,7 @@ fn cumulative_fills_allow_rounding_but_require_the_last_size_step() {
                 "status": status, "filledQty": "20000.8"
             })).unwrap();
             tracker.index_snapshot(&[next]).unwrap();
-            assert!(tracker.needs_fill_replay(&Default::default()));
+            assert!(tracker.needs_fill_replay());
         }
     }
 }
@@ -1854,4 +1854,21 @@ fn interrupted_open_read_retains_acceptance_across_socket_loss() {
     }
     assert!(venue.poll().is_empty());
     assert_eq!(server.state.lock().unwrap().mass_cancel_count, 1);
+}
+
+#[test]
+fn cumulative_fill_above_terminal_total_is_invalid_in_either_order() {
+    for reverse in [false, true] {
+        let mut tracker = super::orders::OrderTracker::new("BTC-USD".into(), 0.1);
+        let ext = tracker.register_submit(&submit_req("a", Side::Buy, 1.0, 2.0, true));
+        let row = |status: &str, qty: &str| serde_json::from_value(json!({
+            "id": 1, "externalId": ext, "market": "BTC-USD", "status": status, "filledQty": qty
+        })).unwrap();
+        let mut rows = [row("CANCELLED", "0"), row("PARTIALLY_FILLED", "0.1")];
+        if reverse {
+            rows.reverse();
+        }
+        tracker.index_snapshot(&rows[..1]).unwrap();
+        assert!(tracker.index_snapshot(&rows[1..]).is_err());
+    }
 }

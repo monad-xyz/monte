@@ -8,7 +8,7 @@ pub(crate) struct Order {
     pub(crate) id: Id,
     pub(crate) side: Side,
     pub(crate) quantity: u64,
-    pub(crate) filled: u64,
+    pub(crate) fills: FillProgress,
     pub(crate) state: OrderState,
     pub(crate) cancel_pending: bool,
     pub(crate) key: usize,
@@ -24,8 +24,6 @@ pub(crate) enum OrderState {
     // The final cumulative size can arrive before the corresponding trades.
     Closed {
         venue: VenueOrderId,
-        // A closure can be published live before its final quantity is known.
-        total: Option<u64>,
         published: bool,
     },
     Rejected,
@@ -46,7 +44,7 @@ impl Order {
     fn accounted(&self) -> bool {
         match self.state {
             OrderState::Queued | OrderState::Rejected => true,
-            OrderState::Closed { total, .. } => Some(self.filled) == total,
+            OrderState::Closed { .. } => Some(self.fills.executed()) == self.fills.total(),
             _ => false,
         }
     }
@@ -67,21 +65,12 @@ impl Order {
         total: Option<u64>,
         out: &mut Vec<Action>,
     ) -> Result<(), &'static str> {
-        if let Some(total) = total
-            && (total < self.filled || total > self.quantity)
-        {
-            return Err("inconsistent terminal quantity");
+        if let Some(total) = total {
+            self.fills.observe(self.quantity, total, true)?;
         }
-        if let OrderState::Closed { total: known, .. } = &mut self.state {
-            // A weaker repeat cannot erase the final quantity.
-            if known.is_some() && total.is_some() && *known != total {
-                return Err("inconsistent terminal quantity");
-            }
-            *known = known.or(total);
-        } else {
+        if !matches!(self.state, OrderState::Closed { .. }) {
             self.state = OrderState::Closed {
                 venue: venue.clone(),
-                total,
                 published: false,
             };
         }
@@ -92,23 +81,20 @@ impl Order {
     // Live trading may already have published the closure before disconnect.
     // In recovery, defer it until the last execution has been published.
     fn finish(&mut self, out: &mut Vec<Action>) {
-        let OrderState::Closed {
-            total: Some(total),
-            published,
-            ..
-        } = &mut self.state
-        else {
+        let OrderState::Closed { published, .. } = &mut self.state else {
+            return;
+        };
+        let Some(total) = self.fills.total() else {
             return;
         };
         if *published {
             return;
         }
-        let total = *total;
         if total == self.quantity {
-            if std::mem::take(&mut self.cancel_pending) && self.filled < total {
+            if std::mem::take(&mut self.cancel_pending) && self.fills.executed() < total {
                 out.push(Action::Cancel(self.id.clone(), CancelOutcome::PendingFill));
             }
-        } else if self.filled == total {
+        } else if self.fills.executed() == total {
             *published = true;
             out.push(if std::mem::take(&mut self.cancel_pending) {
                 Action::Cancel(self.id.clone(), CancelOutcome::Accepted)
@@ -176,9 +162,8 @@ impl Ledger {
             }
         }
         for order in orders {
-            if matches!(order.state, OrderState::Closed { total: Some(total), .. }
-                if total < order.filled || total > order.quantity)
-                || order.quantity <= order.filled
+            if order.quantity <= order.fills.executed()
+                || order.fills.reported() > order.quantity
                 || ledger
                     .orders
                     .insert(order.id.clone(), order.clone())
@@ -223,15 +208,8 @@ impl Ledger {
             .orders
             .get_mut(&fill.order)
             .ok_or("unattributed fill")?;
-        let limit = match order.state {
-            OrderState::Closed {
-                total: Some(total), ..
-            } => total,
-            _ => order.quantity,
-        };
-        if fill.quantity == 0 || fill.quantity > limit - order.filled {
-            return Err("invalid fill quantity");
-        }
+        let mut fills = order.fills;
+        fills.execute(order.quantity, fill.quantity)?;
         let delta = i128::from(fill.quantity);
         let position = self
             .position
@@ -242,11 +220,11 @@ impl Ledger {
             .ok_or("position overflow")?;
         self.bindings.bind(&fill.order, &fill.venue)?;
         order.accept(&fill.venue, out)?;
-        order.filled += fill.quantity;
+        order.fills = fills;
         self.position = position;
         self.seen.insert(fill.trade.clone(), fill.clone());
         out.push(Action::Filled(fill.clone()));
-        if order.filled == order.quantity {
+        if order.fills.executed() == order.quantity {
             order.close(&fill.venue, Some(order.quantity), out)?;
         } else {
             order.finish(out);
@@ -270,6 +248,10 @@ impl Ledger {
         let mut open = BTreeSet::new();
         for (id, status) in &snapshot.orders {
             match status {
+                Status::Reported(cumulative) => {
+                    let order = next.orders.get_mut(id).ok_or("unattributed fill report")?;
+                    order.fills.observe(order.quantity, *cumulative, false)?;
+                }
                 Status::Rejected => {
                     if next.bindings.venues.contains_key(id) {
                         return Err("rejection after acceptance");
@@ -299,13 +281,14 @@ impl Ledger {
         }
         // A closure or fill can overtake an open-orders read in either
         // observation order. Require a fresh book before resuming.
-        let settled =
-            open.iter()
-                .all(|id| next.orders.get(*id).is_some_and(Order::active))
-                && snapshot.history_complete
-                && next.orders.values().all(|order| {
-                    order.accounted() || (keep && !order.ioc && open.contains(&order.id))
-                });
+        let settled = open
+            .iter()
+            .all(|id| next.orders.get(*id).is_some_and(Order::active))
+            && snapshot.history_complete
+            && next.orders.values().all(|order| {
+                !order.fills.missing()
+                    && (order.accounted() || (keep && !order.ioc && open.contains(&order.id)))
+            });
         *self = next;
         out.extend(events);
         Ok(settled)

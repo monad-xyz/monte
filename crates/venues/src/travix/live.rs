@@ -740,21 +740,23 @@ impl Session {
                 let open = self.monitor(socket, updates, rest.open_orders(&token, Some(&pair))).await?;
                 let read = recovery.open(&mut self.orders, &open).map_err(Interrupt::Failed)?;
                 let trades = self.monitor(socket, updates, rest.recent_trades(&token, &pair, 100)).await?;
-                // History can supply identity for a client-less trade. Keep it
-                // in the same batch, but a failed history request must not
-                // discard trades or private reports that settle it on their own.
-                if recovery.needs_history(&read, &self.orders) {
-                    let history = self.monitor(socket, updates, async {
-                        Ok(rest.order_history(&token, &pair).await)
-                    }).await?;
-                    match history {
-                        Ok(rows) => recovery.remember_history(rows),
-                        Err(err) => eprintln!("Travix recovery history unavailable ({err})"),
-                    }
+                let lookup = recovery.needs_identity(&self.orders, &trades, updates);
+                if lookup {
+                    let rows = self.monitor(socket, updates, rest.order_history(&token, &pair)).await?;
+                    recovery.remember_history(rows);
                 }
                 let events = recovery.reconcile(&mut self.orders, read, &trades, updates, now_timestamp_ns())
                     .map_err(Interrupt::Failed)?;
                 self.output.emit_all(events);
+
+                // Publish attributable executions before waiting for additional
+                // evidence. Carry any terminal reports into the next fresh read.
+                if !lookup && recovery.episode.step == Some(Step::Read)
+                    && recovery.needs_history(&open, &self.orders)
+                {
+                    let rows = self.monitor(socket, updates, rest.order_history(&token, &pair)).await?;
+                    recovery.remember_history(rows);
+                }
             }
             Step::Position => {
                 let positions = self.monitor(socket, updates, rest.positions(&token)).await?;

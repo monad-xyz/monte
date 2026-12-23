@@ -4,6 +4,7 @@
 
 use super::rest::{OpenOrderRecord, OrderAck, PlaceOrderBody, UserTradeRecord, value_to_i64, value_to_string};
 use super::units::MarketUnits;
+use crate::recovery::{FillProgress, keep::size};
 use crate::worker::{Stamp, VenueEvent};
 use monte_core::{InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, Timestamp, VenueOrderId};
 use monte_execution::{
@@ -14,7 +15,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 pub(super) mod recovery;
 
-const QTY_EPS: f64 = 1e-9;
 const MAX_REMEMBERED_SETTLED: usize = 2048;
 
 #[derive(Clone, Debug)]
@@ -24,15 +24,13 @@ pub(crate) struct TrackedOrder {
     pub(crate) venue_order_id: Option<String>,
     pub(crate) side: Side,
     pub(crate) quantity: f64,
-    pub(crate) filled_quantity: f64,
+    fills: FillProgress,
     pub(crate) post_only: bool,
     pub(crate) accepted: bool,
     pub(crate) cancel_requested: bool,
-    pub(crate) reported_quantity: f64,
     ioc: bool,
     // The live stream may close an order before its last trade is visible.
     closed: bool,
-    final_quantity: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -46,37 +44,24 @@ pub(crate) struct WsOrderResult {
 }
 
 impl TrackedOrder {
-    fn observe_fills(&mut self, update: &WsOrderUpdate) -> Result<bool, ExecutionError> {
-        let qty = update.filled_qty()?;
+    fn observe_fills(&mut self, update: &WsOrderUpdate, step: f64) -> Result<bool, ExecutionError> {
         let status = update.normalized_status();
-        let total = match status {
-            Some(OrderStatusCode::Filled) => Some(self.quantity),
-            Some(OrderStatusCode::Canceled) => qty,
-            _ => None,
+        let terminal = matches!(status, Some(OrderStatusCode::Filled | OrderStatusCode::Canceled));
+        let qty = if status == Some(OrderStatusCode::Filled) {
+            Some(self.quantity)
+        } else {
+            update.filled_qty()?
         };
-        if matches!(status, Some(OrderStatusCode::Filled | OrderStatusCode::Canceled)) {
-            self.closed = true;
-            if let Some(total) = total {
-                if total + QTY_EPS < self.reported_quantity.max(self.filled_quantity)
-                    || total > self.quantity + QTY_EPS
-                    || self.final_quantity.is_some_and(|old| (old - total).abs() > QTY_EPS)
-                {
-                    return Err(ExecutionError::new("inconsistent Travix terminal quantity"));
-                }
-                self.final_quantity = Some(total);
-            }
+        if let Some(qty) = qty {
+            self.fills.observe(size(self.quantity, step)?, size(qty, step)?, terminal)
+                .map_err(ExecutionError::new)?;
         }
-        self.reported_quantity = self.reported_quantity.max(total.or(qty).unwrap_or_default());
-        Ok(self.needs_trades())
+        self.closed |= terminal;
+        Ok(self.fills.missing())
     }
 
     fn needs_accounting(&self) -> bool {
-        self.needs_trades() || (self.closed && self.final_quantity.is_none()
-            && self.filled_quantity + QTY_EPS < self.quantity)
-    }
-
-    fn needs_trades(&self) -> bool {
-        self.filled_quantity + QTY_EPS < self.reported_quantity
+        self.fills.missing() || (self.closed && self.fills.total().is_none())
     }
 }
 
@@ -210,14 +195,12 @@ impl TravixOrders {
             venue_order_id: None,
             side: request.side,
             quantity: request.quantity,
-            filled_quantity: 0.0,
+            fills: FillProgress::default(),
             post_only: request.post_only,
             accepted: false,
             cancel_requested: false,
-            reported_quantity: 0.0,
             ioc: request.time_in_force == TimeInForce::Ioc,
             closed: false,
-            final_quantity: None,
         };
         self.by_client_id
             .insert(client_order_id.clone(), request.internal_order_id.clone());
@@ -376,7 +359,7 @@ impl TravixOrders {
         let Some(internal_id) = internal_id else {
             if let Some(order) = self.settled_orders.get_mut(&venue_id) {
                 return Ok(WsOrderResult {
-                    needs_trade_sync: order.observe_fills(update)?,
+                    needs_trade_sync: order.observe_fills(update, self.units.quantity_step.value())?,
                     ..Default::default()
                 });
             }
@@ -392,7 +375,7 @@ impl TravixOrders {
         let mut result = WsOrderResult::default();
 
         if let Some(order) = self.active.get_mut(&internal_id) {
-            result.needs_trade_sync = order.observe_fills(update)?
+            result.needs_trade_sync = order.observe_fills(update, self.units.quantity_step.value())?
                 || matches!(status, Some(OrderStatusCode::Partial | OrderStatusCode::Filled));
             if !order.accepted && !matches!(status, Some(OrderStatusCode::Canceled)) {
                 return Ok(result);
@@ -407,7 +390,7 @@ impl TravixOrders {
                 }));
             }
             if matches!(status, Some(OrderStatusCode::Canceled)) {
-                if order.final_quantity.is_none() {
+                if order.fills.total().is_none() {
                     // Keep the closure unpublished until recovery accounts for
                     // the final size, while the history row is still recent.
                     result.needs_recovery = true;
@@ -510,7 +493,9 @@ impl TravixOrders {
             })?;
             self.seen_trade_ids.insert(trade_id.clone());
             let internal_id = order.internal_order_id.clone();
-            order.filled_quantity += quantity;
+            let step = self.units.quantity_step.value();
+            let requested = size(order.quantity, step)?;
+            order.fills.execute(requested, size(quantity, step)?).map_err(ExecutionError::new)?;
             let side = order.side;
             self.expected_position += match side {
                 Side::Buy => quantity,
@@ -523,7 +508,7 @@ impl TravixOrders {
                 None => FillLiquidity::Unknown,
             };
             let left_book =
-                active_internal.is_none() || order.filled_quantity + QTY_EPS >= order.quantity;
+                active_internal.is_none() || order.fills.executed() == requested;
             if left_book && active_internal.is_some() {
                 self.remove_order(&internal_id);
             }
@@ -554,7 +539,7 @@ impl TravixOrders {
         self.active
             .values()
             .chain(self.settled_orders.values())
-            .any(TrackedOrder::needs_trades)
+            .any(|order| order.fills.missing())
     }
 
     #[cfg(test)]
