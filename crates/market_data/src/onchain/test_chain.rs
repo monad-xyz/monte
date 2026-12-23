@@ -50,6 +50,23 @@ impl FakeChain {
         })
     }
 
+    fn resolve_block_param(&self, value: Option<&str>, default_block: u64) -> u64 {
+        match value {
+            None => default_block,
+            Some("finalized" | "latest" | "safe") => self.head,
+            Some("earliest") => 0,
+            Some(tag) => u64::from_str_radix(tag.trim_start_matches("0x"), 16).unwrap(),
+        }
+    }
+
+    fn mip16_block_ref(&self, number: u64) -> JsonValue {
+        json!({
+            "number": format!("0x{number:x}"),
+            "hash": format!("0x{number:064x}"),
+            "parentHash": format!("0x{:064x}", number.saturating_sub(1)),
+        })
+    }
+
     fn answer(&self, request: &JsonValue) -> JsonValue {
         let params = &request["params"];
         let result = match request["method"].as_str().unwrap_or_default() {
@@ -59,6 +76,31 @@ impl FakeChain {
                 tag => self.block(u64::from_str_radix(tag.trim_start_matches("0x"), 16).unwrap()),
             },
             "eth_getLogs" => json!([]),
+            "eth_queryBlocks" => {
+                let query = &params[0];
+                let from = self.resolve_block_param(query["fromBlock"].as_str(), 0);
+                let to = self.resolve_block_param(query["toBlock"].as_str(), self.head);
+                let cursor = from.saturating_add(49).min(to);
+                let blocks: Vec<JsonValue> = (from..=cursor).map(|n| self.block(n)).collect();
+                json!({
+                    "fromBlock": self.mip16_block_ref(from),
+                    "toBlock": self.mip16_block_ref(to),
+                    "cursorBlock": self.mip16_block_ref(cursor),
+                    "data": { "blocks": blocks },
+                })
+            }
+            "eth_queryLogs" => {
+                let query = &params[0];
+                let from = self.resolve_block_param(query["fromBlock"].as_str(), 0);
+                let to = self.resolve_block_param(query["toBlock"].as_str(), self.head);
+                let cursor = from.saturating_add(49).min(to);
+                json!({
+                    "fromBlock": self.mip16_block_ref(from),
+                    "toBlock": self.mip16_block_ref(to),
+                    "cursorBlock": self.mip16_block_ref(cursor),
+                    "data": { "logs": [] },
+                })
+            }
             // Monad mainnet.
             "eth_chainId" => json!("0x8f"),
             "eth_getCode" => json!("0x6000"),

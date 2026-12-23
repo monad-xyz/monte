@@ -12,10 +12,38 @@ use std::{
     time::Duration,
 };
 
+/// One contiguous batch of logs returned by [`LogSource::next_log_batch`].
+pub(crate) struct LogBatch {
+    /// Last block covered by this batch (inclusive, `from <= through <= max_to`).
+    pub through: u64,
+    /// Logs matching the requested filters in `from..=through`, in chain order.
+    pub logs: Vec<RpcLog>,
+}
+
 pub(crate) trait LogSource {
     /// Logs matching any of `filters` in `[from, to]`, in chain order.
     async fn logs(&self, filters: &[JsonValue], from: u64, to: u64) -> Result<Vec<RpcLog>>;
     async fn block(&self, number: u64) -> Result<BlockRef>;
+
+    /// Fetch the next contiguous batch of logs starting at `from` up to at most
+    /// `max_to` (inclusive).
+    ///
+    /// Fixed-span sources clamp the span to `batch` blocks and warm their
+    /// header cache first. Server-paginated sources (such as MIP-16) override
+    /// this to send the full `from..=max_to` range and advance by the server's
+    /// `cursorBlock` instead of imposing a client-side block cap.
+    async fn next_log_batch(
+        &self,
+        filters: &[JsonValue],
+        from: u64,
+        max_to: u64,
+        batch: u64,
+    ) -> Result<LogBatch> {
+        let to = max_to.min(from.saturating_add(batch.saturating_sub(1)));
+        self.prefetch_blocks(from, to).await?;
+        let logs = self.logs(filters, from, to).await?;
+        Ok(LogBatch { through: to, logs })
+    }
 
     /// Warm the header cache for `[from, to]`, which the engine is about to
     /// walk.
@@ -97,7 +125,7 @@ const BLOCK_CACHE_LIMIT: usize = 4_096;
 /// `eth_getLogs` requests one call to [`RpcLogSource::logs`] keeps in flight.
 /// Every production venue has at most a handful of filters; the cap only keeps
 /// a venue with many markets from bursting past an RPC rate limit.
-const MAX_CONCURRENT_LOG_REQUESTS: usize = 8;
+pub(super) const MAX_CONCURRENT_LOG_REQUESTS: usize = 8;
 /// Headers per batched request. Providers cap how many calls one JSON-RPC
 /// batch may carry, and `BATCH_BLOCKS` is 100 in production, so a batch is
 /// normally a single request.
