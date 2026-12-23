@@ -70,6 +70,17 @@ a grouped `SweepMarket` episode. It cancels by client ID during the
 handshake so a rejected chunk retries the whole handshake. The manager
 requests another market sweep while settlement is incomplete.
 
+Hyperliquid’s `RecoveryBook` records observations by venue order ID.
+A REST row can belong to an unanswered modify. The worker keeps targeting
+that ID during protective sweeps while history determines ownership.
+Terminal evidence ends cancellation retries. A partial cancellation for
+an untracked order blocks resumption, even when the net position matches.
+The tracker remembers recent completed fills across all time-in-force
+types so delayed opens cannot turn an accounted fill into an unknown one.
+
+The worker checks the same settlement conditions before projecting
+position, after each retry wait and before accepting an account check.
+New evidence invalidates the projection within the original budget.
 The tracker resolves individual orders, pages through fills and stages
 ambiguous groups. It supplies `Reply::Projection` in signed lots only once
 every order and fill is accounted for. An individually seeded episode

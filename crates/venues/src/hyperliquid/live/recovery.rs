@@ -27,7 +27,7 @@
 use super::{
     DEAD_MAN_SWITCH_TIMEOUT, HANDSHAKE_TIMEOUT, Session, VENUE, expect_post_reply, open_session,
 };
-use crate::hyperliquid::orders::{CancelAction, GroupPlan, HyperliquidOrders};
+use crate::hyperliquid::orders::{CancelAction, GroupPlan};
 use crate::live_session::{
     Interrupt, SessionEnd, Socket, fatal, position_confirmed, read_frame, retry_until, send_text,
 };
@@ -49,24 +49,6 @@ const FILL_PAGE: usize = 2_000;
 /// during the wait, and allow one last read at the deadline.
 const MAX_POLL: Duration = Duration::from_secs(8);
 
-/// Untracked venue IDs have no local submission time. Keep the original
-/// lower bound across reconnects and never advance past a failed read.
-struct FillWindow {
-    start_ms: u64,
-    retry: bool,
-}
-
-impl FillWindow {
-    fn include_resting(&mut self, orders: &mut HyperliquidOrders) -> bool {
-        if let Some(time) = orders.take_history_start() {
-            self.start_ms = self.start_ms.min(time);
-            self.retry = true;
-            return true;
-        }
-        false
-    }
-}
-
 fn connected_failure(error: ExecutionError) -> SessionEnd {
     SessionEnd::Fatal {
         error,
@@ -77,7 +59,6 @@ fn connected_failure(error: ExecutionError) -> SessionEnd {
 struct Staged {
     plan: GroupPlan,
     history: Value,
-    position: i128,
 }
 
 impl Session {
@@ -85,33 +66,24 @@ impl Session {
     pub(super) async fn recover(&mut self, reason: String) -> Result<(), SessionEnd> {
         eprintln!(
             "Hyperliquid connection lost ({reason}); reconnecting to settle {} open orders",
-            self.orders.open_orders().len() + self.orders.unexpected_oids().len()
+            self.orders.open_orders().len() + self.orders.unexpected_oids().count()
         );
         let lost = self.orders.lose_connection(now_timestamp_ns());
         self.untimed.drain(&self.output);
         self.output.emit_all(lost);
-        self.settling_orders = self.orders.has_open_orders();
-        let mut fills = FillWindow {
-            start_ms: self
-                .orders
-                .oldest_open_ms()
-                .unwrap_or_else(|| now_timestamp_ns() / 1_000_000),
-            retry: false,
-        };
+        self.settling_orders = self.orders.has_open_orders() || self.orders.history_required();
         let started = Instant::now();
         let mut episode =
             RecoveryDriver::grouped(VENUE, self.limits, self.dms_enabled).map_err(fatal)?;
         // A late order can arrive before REST lists it. Cancel by its known
         // venue ID without first waiting for a fresh WebSocket connection.
-        if !self.orders.unexpected_oids().is_empty() {
-            let oids: Vec<_> = self.orders.unexpected_oids().iter().copied().collect();
-            if let Err(error) = self.rest.cancel_oids(&mut self.orders, &oids).await {
-                eprintln!("Hyperliquid unexpected order cancel failed: {error}");
-            }
+        let oids: Vec<_> = self.orders.sweep_oids().collect();
+        if let Err(error) = self.rest.cancel_oids(&mut self.orders, &oids).await {
+            eprintln!("Hyperliquid unexpected order cancel failed: {error}");
         }
         loop {
             self.reconnect(episode.deadline()).await?;
-            let interrupt = match self.settle(&mut episode, &mut fills).await {
+            let interrupt = match self.settle(&mut episode).await {
                 Ok(()) => break,
                 Err(interrupt) => interrupt,
             };
@@ -225,19 +197,12 @@ impl Session {
 
     /// One pass through the native order tracker. A group can cover
     /// multiple requests without proving a one-to-one order ID mapping.
-    async fn read_orders(&mut self, window: &mut FillWindow) -> Result<Option<Staged>, Interrupt> {
-        window.include_resting(&mut self.orders);
-        if !self.orders.has_open_orders() && !window.retry {
+    async fn read_orders(&mut self) -> Result<Option<Staged>, Interrupt> {
+        // Capture the bound before status reads can retire orders.
+        let Some(oldest) = self.orders.begin_history_read() else {
             return Ok(None);
-        }
-        self.settling_orders = true;
-        // Capture the bound before REST status reads can retire orders.
-        // Opposing untracked fills can leave the net position unchanged.
-        let oldest = if window.retry || !self.orders.unexpected_oids().is_empty() {
-            window.start_ms
-        } else {
-            self.orders.oldest_open_ms().unwrap_or(window.start_ms)
         };
+        self.settling_orders = true;
         let since = oldest.saturating_sub(FILL_LOOKBACK_MS);
         let (queries, history) = self.orders.status_queries();
         let history = if history {
@@ -275,36 +240,47 @@ impl Session {
                     .map_err(Interrupt::Failed)?;
                 self.emit_venue_times();
                 self.output.emit_all(events);
-                window.retry = false;
+                self.orders.finish_history_read();
                 // Compare socket and REST trades in the same poll, even
                 // when the last missing fill arrives at the deadline.
                 if let Some(history) = history {
                     let plan = self.stage_history(&history)?;
                     if self.orders.has_open_orders()
-                        && let Some(position) = plan.projected_position(&self.orders)
+                        && plan.projected_position(&self.orders).is_some()
                         && plan.confirmed_by(&self.orders.units().coin, &fills)
                     {
-                        return Ok(Some(Staged {
-                            plan,
-                            history,
-                            position,
-                        }));
+                        return Ok(Some(Staged { plan, history }));
                     }
                 }
             }
             Err(error) => {
-                window.retry = true;
                 eprintln!("Hyperliquid fill history read failed: {error}");
             }
         }
         Ok(None)
     }
 
-    async fn settle(
-        &mut self,
-        episode: &mut RecoveryDriver,
-        window: &mut FillWindow,
-    ) -> Result<(), Interrupt> {
+    /// One settlement invariant for the initial projection and each
+    /// subsequent account check. New evidence invalidates the request.
+    fn projection(&mut self, staged: Option<&Staged>) -> Result<Option<i128>, Interrupt> {
+        let position = match staged {
+            Some(group) => group.plan.projected_position(&self.orders),
+            None if !self.orders.has_open_orders() => Some(self.orders.position()),
+            None => None,
+        };
+        if position.is_none()
+            || self.orders.reconcile_resting(staged.map(|s| &s.plan))
+            || self.orders.history_required()
+        {
+            return Ok(None);
+        }
+        self.orders
+            .check_settled_fills()
+            .map_err(Interrupt::Failed)?;
+        Ok(position)
+    }
+
+    async fn settle(&mut self, episode: &mut RecoveryDriver) -> Result<(), Interrupt> {
         // The initial cancel by cloid is part of the subscribed handshake.
         // A rejected chunk has already forced a handshake retry.
         let actions = episode.reply(Reply::Connected).map_err(Interrupt::Failed)?;
@@ -316,7 +292,7 @@ impl Session {
             self.heartbeat_interval,
         );
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        while !self.settle_pass(episode, window, &mut heartbeat).await? {
+        while !self.settle_pass(episode, &mut heartbeat).await? {
             self.settling_orders = true;
             episode.invalidate().map_err(Interrupt::Failed)?;
         }
@@ -327,28 +303,12 @@ impl Session {
     async fn settle_pass(
         &mut self,
         episode: &mut RecoveryDriver,
-        window: &mut FillWindow,
         heartbeat: &mut Interval,
     ) -> Result<bool, Interrupt> {
         let mut delay = self.limits.poll;
         let (staged, expected) = loop {
-            let staged = self.read_orders(window).await?;
-            let mut projected = match &staged {
-                Some(group) => Some(group.position),
-                None if !self.orders.has_open_orders() && !window.retry => {
-                    Some(self.orders.position())
-                }
-                None => None,
-            };
-            if projected.is_some() && self.orders.reconcile_resting(staged.as_ref().map(|s| &s.plan)) {
-                window.retry = true;
-                projected = None;
-            }
-            if projected.is_some() {
-                self.orders
-                    .check_settled_fills()
-                    .map_err(Interrupt::Failed)?;
-            }
+            let staged = self.read_orders().await?;
+            let projected = self.projection(staged.as_ref())?;
             let reply = projected.map_or(Reply::Failed, Reply::Projection);
             let actions = episode.reply(reply).map_err(|error| {
                 let error = if projected.is_some() {
@@ -391,8 +351,7 @@ impl Session {
                     false
                 }
             };
-            if window.include_resting(&mut self.orders) {
-                self.orders.reconcile_resting(staged.as_ref().map(|s| &s.plan));
+            if self.projection(staged.as_ref())? != Some(expected) {
                 return Ok(false);
             }
             let reply = Reply::Account {
@@ -424,24 +383,15 @@ impl Session {
             }
             self.wait_for_retry(&mut delay, episode.deadline(), heartbeat)
                 .await?;
-            if window.include_resting(&mut self.orders) {
-                self.orders.reconcile_resting(staged.as_ref().map(|s| &s.plan));
+            // Revalidate the plan against every socket update consumed
+            // during backoff, even if the batch left no open orders.
+            if let Some(group) = &staged
+                && self.stage_history(&group.history)? != group.plan
+            {
                 return Ok(false);
             }
-            // Socket updates can arrive during the retry wait.
-            if let Some(group) = &staged {
-                let refreshed = self.stage_history(&group.history)?;
-                if refreshed != group.plan
-                    || refreshed.projected_position(&self.orders) != Some(expected)
-                {
-                    return Err(Interrupt::Lost(
-                        "orders changed during position check".to_owned(),
-                    ));
-                }
-            } else if self.orders.has_open_orders() || self.orders.position() != expected {
-                return Err(Interrupt::Lost(
-                    "orders changed during position check".to_owned(),
-                ));
+            if self.projection(staged.as_ref())? != Some(expected) {
+                return Ok(false);
             }
         }
     }

@@ -1209,7 +1209,7 @@ fn recovery_checks_unmatched_socket_opens_before_retiring_groups() {
     let history = Value::Array((78..=81).map(|oid| requote_row(oid, "canceled")).collect());
     let plan = orders.stage_history(&history, NOW, &mut vec![]).unwrap();
     assert_eq!(plan.projected_position(&orders), None);
-    assert!(orders.unexpected_oids().contains(&82));
+    assert!(orders.unexpected_oids().any(|oid| oid == 82));
     orders
         .settle(
             &json!({"status":"order","order":requote_row(82,"canceled")}),
@@ -1228,8 +1228,12 @@ fn recovery_defers_rest_order_identity_until_modify_history_is_complete() {
     let history = Value::Array((78..=81).map(|oid| requote_row(oid, "canceled")).collect());
     let plan = orders.stage_history(&history, NOW, &mut vec![]).unwrap();
     assert!(orders.reconcile_resting(Some(&plan)));
-    assert_eq!(orders.unexpected_oids().iter().copied().collect::<Vec<_>>(), [82]);
+    assert_eq!(orders.unexpected_oids().collect::<Vec<_>>(), [82]);
     assert_eq!(plan.projected_position(&orders), None);
+    assert_eq!(orders.sweep_oids().collect::<Vec<_>>(), [82]);
+    // Replacing the staged plan must restore cancellation coverage.
+    assert!(orders.begin_history_read().is_some());
+    assert_eq!(orders.sweep_oids().collect::<Vec<_>>(), [78, 82]);
 }
 
 #[test]
@@ -1892,7 +1896,7 @@ fn a_late_open_after_a_full_fill_only_ignores_the_filled_oid() {
 
     // Even the same client order ID must not hide a different venue order.
     events(&mut orders, update(cloid(1), 78, "open", "0.003", "0.003"));
-    assert!(orders.unexpected_oids().contains(&78));
+    assert!(orders.unexpected_oids().any(|oid| oid == 78));
     let error = orders
         .on_message(&update(cloid(1), 78, "filled", "0.003", "0.0"), NOW)
         .unwrap_err();
@@ -2238,7 +2242,7 @@ fn a_completed_ioc_ignores_late_updates_only_for_its_own_oid() {
         assert_eq!(orders.position(), lots);
 
         events(&mut orders, update(cloid(1), 78, "open", "0.001", "0.001"));
-        assert!(orders.unexpected_oids().contains(&78));
+        assert!(orders.unexpected_oids().any(|oid| oid == 78));
         let error = orders
             .on_message(&update(cloid(1), 78, "filled", "0.001", "0"), NOW)
             .unwrap_err();
@@ -3611,6 +3615,138 @@ fn idle_reconnect_sweeps_untracked_orders_and_requires_a_fresh_empty_book() {
 }
 
 #[test]
+fn batched_offsetting_partial_cancels_invalidate_position_retry() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn_live_venue_with_heartbeat(
+        live_config(&socket, &api),
+        HyperliquidSigner::new(KEY, true).unwrap(),
+        RecoveryLimits {
+            reconnect: Duration::from_secs(2),
+            settle: Duration::from_secs(3),
+            poll: Duration::from_millis(350),
+        },
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    api.expect_action("scheduleCancel");
+    let before = api.route_count("openOrders");
+    let hold = api.hold_route("openOrders");
+    api.replies(
+        "clearinghouseState",
+        vec![json!("mock-429"), json!({"assetPositions":[]})],
+    );
+    socket.close();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while api.route_count("openOrders") == before {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
+    // Neither open IDs nor net inventory change across the whole frame.
+    let mut batch = Vec::new();
+    for (oid, side) in [(900, "B"), (901, "A")] {
+        for (state, left) in [("open", "0.003"), ("canceled", "0.002")] {
+            let mut row = update(cloid(oid), oid, state, "0.003", left)["data"][0].clone();
+            row["order"]["side"] = json!(side);
+            batch.push(row);
+        }
+    }
+    socket.send(json!({"channel":"orderUpdates","data":batch}));
+    drop(hold);
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("did not place"), "{error}");
+    assert_eq!(api.route_count("userFillsByTime"), 1);
+    assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
+}
+
+#[test]
+fn accounted_partial_gtc_cancel_survives_late_opens_in_either_order() {
+    for rest_first in [true, false] {
+        let mut orders = orders();
+        resting(&mut orders, "o1", 0.003, 77);
+        let trade = fill_json(77, 1, "B", "0.001", false);
+        events(&mut orders, fills(vec![trade.clone()]));
+        let canceled = update(cloid(1), 77, "canceled", "0.003", "0.002");
+        events(&mut orders, canceled.clone());
+        assert_eq!(orders.position(), 100);
+        assert!(!orders.has_open_orders());
+        orders.lose_connection(NOW);
+        for rest in [rest_first, !rest_first] {
+            if rest {
+                orders.observe_resting(77, NOW / 1_000_000);
+            } else {
+                events(&mut orders, update(cloid(1), 77, "open", "0.003", "0.003"));
+            }
+        }
+        assert!(!orders.reconcile_resting(None));
+        orders
+            .settle(&json!({"status":"order","order":canceled["data"][0]}), NOW)
+            .unwrap();
+        assert!(orders.apply_fills(&[trade], NOW).unwrap().is_empty());
+        assert_eq!(orders.position(), 100);
+        orders.check_settled_fills().unwrap();
+    }
+}
+
+#[test]
+fn pending_rest_cancel_retries_even_when_local_placement_never_resolves() {
+    let socket = MockSocket::missing_order();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&socket, &api), Duration::from_millis(300)).unwrap();
+    api.expect_action("scheduleCancel");
+    venue
+        .submit(submit("prior", Side::Buy, 60_000., 0.001))
+        .unwrap();
+    socket.expect("order");
+    api.replies(
+        "openOrders",
+        vec![json!([{"coin":"BTC","oid":900}]), json!([])],
+    );
+    api.reply("exchange:cancel", json!("mock-429"));
+    let before = api.route_count("openOrders");
+    socket.close();
+    socket.expect("cancelByCloid");
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("prior"), "{error}");
+    drop(venue);
+    // First sighting, a protective retry and the fatal sweep.
+    let sweeps = api.route_count("openOrders") - before;
+    assert!(sweeps >= 3);
+    assert_eq!(api.route_count("exchange:cancel"), sweeps);
+    for _ in 0..sweeps {
+        let cancel = api.expect_action("cancel");
+        assert_eq!(cancel["action"]["cancels"], json!([{"a":1, "o":900}]));
+    }
+}
+
+#[test]
+fn an_earlier_rest_timestamp_widens_history_regardless_of_source_order() {
+    for rest_first in [false, true] {
+        let mut orders = orders();
+        orders.lose_connection(NOW);
+        for rest in [rest_first, !rest_first] {
+            if rest {
+                orders.observe_resting(900, 100);
+            } else {
+                events(
+                    &mut orders,
+                    update(cloid(999), 900, "open", "0.003", "0.003"),
+                );
+            }
+            if !rest && !rest_first {
+                assert_eq!(orders.begin_history_read(), Some(NOW / 1_000_000));
+                orders.finish_history_read();
+            }
+        }
+        assert!(orders.history_required());
+        assert_eq!(orders.sweep_oids().collect::<Vec<_>>(), [900]);
+        assert_eq!(orders.begin_history_read(), Some(100));
+        orders.lose_connection(NOW + 10_000_000_000);
+        assert_eq!(orders.begin_history_read(), Some(100));
+    }
+}
+
+#[test]
 fn empty_book_cannot_clear_an_unresolved_rest_order() {
     let socket = MockSocket::start();
     let api = MockApi::start();
@@ -3633,7 +3769,7 @@ fn untracked_partial_cancellation_cannot_settle_from_lagging_fill_history() {
     orders.observe_resting(900, 100);
     events(&mut orders, update(cloid(999), 900, "canceled", "0.003", "0.002"));
     // A socket cancellation overtook the next REST poll.
-    assert_eq!(orders.take_history_start(), Some(100));
+    assert_eq!(orders.begin_history_read(), Some(100));
     assert!(!orders.has_open_orders());
     assert!(orders.check_settled_fills().unwrap_err().to_string().contains("oid 900"));
 }

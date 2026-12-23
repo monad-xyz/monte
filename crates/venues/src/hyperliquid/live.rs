@@ -343,7 +343,8 @@ impl Session {
         // Fatal errors and a dropped command channel can bypass recover().
         // An empty sweep cannot settle a placement that might still arrive.
         let unresolved = self.settling_orders
-            || !self.orders.unexpected_oids().is_empty()
+            || self.orders.history_required()
+            || self.orders.unexpected_oids().next().is_some()
             || self.orders.has_unresolved_transmission();
         if unresolved && self.orders.has_open_orders() {
             eprintln!(
@@ -389,10 +390,10 @@ impl Session {
         loop {
             // Check before flushing any strategy request, including on the first
             // iteration after startup or recovery.
-            if !self.orders.unexpected_oids().is_empty() {
+            if self.orders.history_required() || self.orders.unexpected_oids().next().is_some() {
                 return disconnected(format!(
                     "unexpected open orders {:?}",
-                    self.orders.unexpected_oids()
+                    self.orders.unexpected_oids().collect::<Vec<_>>()
                 ));
             }
             if let Err(end) = self.flush().await {
@@ -1124,13 +1125,11 @@ impl Rest {
                 _ => malformed = true,
             }
         }
-        // A failed or lagging snapshot must not prevent cancellation of an
-        // unexpected order reported on the WebSocket.
-        if !orders.unexpected_oids().is_empty() {
-            oids.extend(orders.unexpected_oids().iter().copied());
-            oids.sort_unstable();
-            oids.dedup();
-        }
+        // Ownership can remain unknown while a placement is unresolved.
+        // Keep targeting every potentially resting ID even on a failed read.
+        oids.extend(orders.sweep_oids());
+        oids.sort_unstable();
+        oids.dedup();
         self.cancel_oids(orders, &oids).await?;
         let visible = snapshot?.len();
         if malformed {

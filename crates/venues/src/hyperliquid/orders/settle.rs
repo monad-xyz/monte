@@ -6,7 +6,6 @@ use crate::worker::VenueEvent;
 use monte_core::{Side, Timestamp};
 use monte_execution::{ExecutionError, FillLiquidity, GroupFill, OrderEvent, RejectReason};
 use serde_json::Value;
-use std::collections::BTreeSet;
 
 #[derive(PartialEq)]
 struct RecoveredTrade {
@@ -34,6 +33,10 @@ pub(crate) struct GroupPlan {
 }
 
 impl GroupPlan {
+    pub(super) fn covers(&self, oid: u64) -> bool {
+        self.groups.iter().any(|(_, _, group)| group.oids.contains(&oid))
+    }
+
     pub(crate) fn confirmed_by(&self, coin: &str, fills: &[Value]) -> bool {
         let mut missing = self.tids.clone();
         for fill in fills {
@@ -51,7 +54,7 @@ impl GroupPlan {
     pub(crate) fn projected_position(&self, orders: &HyperliquidOrders) -> Option<i128> {
         let covered: usize = self.groups.iter().map(|(_, keys, _)| keys.len()).sum();
         if covered != orders.orders.len()
-            || !orders.unexpected_oids.is_empty()
+            || orders.unexpected_oids().next().is_some()
             || orders.parked_fills.iter().any(|f| {
                 !f["tid"]
                     .as_u64()
@@ -71,23 +74,6 @@ impl GroupPlan {
     }
 }
 
-/// REST observations survive replacement sockets for one episode. A
-/// lagging snapshot can require another cancel even after terminal proof.
-#[derive(Default)]
-pub(super) struct RecoveryBook {
-    pub(super) pending: BTreeSet<u64>,
-    closed: BTreeSet<u64>,
-    history_from: Option<u64>,
-    pub(super) untracked_fill: Option<u64>,
-}
-
-impl RecoveryBook {
-    pub(super) fn close(&mut self, oid: u64) {
-        self.pending.remove(&oid);
-        self.closed.insert(oid);
-    }
-}
-
 impl HyperliquidOrders {
     /// The connection is gone: what was queued never went out, and no reply
     /// to a post sent on it will come. Placements still queued, including the
@@ -96,7 +82,7 @@ impl HyperliquidOrders {
     /// orders as cancelled. Orders whose placement was sent stay open until
     /// the venue says what became of them.
     pub(crate) fn lose_connection(&mut self, now: Timestamp) -> Vec<OrderEvent> {
-        self.recovery_book.get_or_insert_default();
+        self.recovery_book.begin(self.oldest_open_ms().unwrap_or(now / 1_000_000));
         self.in_flight.clear();
         for order in self.orders.values_mut() {
             // Recovery cancels the whole group. Never restore a survivor.
@@ -155,41 +141,6 @@ impl HyperliquidOrders {
         Ok(posts)
     }
 
-    pub(crate) fn observe_resting(&mut self, oid: u64, time: u64) {
-        if let Some(book) = &mut self.recovery_book
-            && !self.oids.contains_key(&oid)
-            && !self.recently_filled_oids.contains(&oid)
-            && !book.closed.contains(&oid)
-            && book.pending.insert(oid)
-        {
-            // Keep the history obligation even if a socket cancellation
-            // arrives before the next poll.
-            book.history_from = Some(book.history_from.unwrap_or(time).min(time));
-        }
-    }
-
-    pub(crate) fn take_history_start(&mut self) -> Option<u64> {
-        self.recovery_book.as_mut()?.history_from.take()
-    }
-
-    /// Only after the local tracker accounts for every request can we
-    /// distinguish an unrelated order from an unanswered modify.
-    pub(crate) fn reconcile_resting(&mut self, plan: Option<&GroupPlan>) -> bool {
-        let Some(book) = &self.recovery_book else { return false };
-        // Staged groups can change before commitment. Recheck coverage
-        // against each new projection without retiring the observed IDs.
-        for &oid in &book.pending {
-            if !plan.is_some_and(|p| p.groups.iter().any(|(_, _, g)| g.oids.contains(&oid))) {
-                self.unexpected_oids.insert(oid);
-            }
-        }
-        !self.unexpected_oids.is_empty()
-    }
-
-    pub(crate) fn finish_recovery(&mut self) {
-        self.recovery_book = None;
-    }
-
     /// Every open order, oldest first.
     pub(crate) fn open_orders(&self) -> Vec<Cloid> {
         let mut cloids: Vec<Cloid> = self.orders.keys().copied().collect();
@@ -212,7 +163,7 @@ impl HyperliquidOrders {
                 history = true;
             }
         }
-        queries.extend(self.unexpected_oids.iter().copied().map(Value::from));
+        queries.extend(self.unexpected_oids().map(Value::from));
         (queries, history)
     }
 
@@ -348,6 +299,7 @@ impl HyperliquidOrders {
         }
         for (wire, oid, key, update) in matches {
             self.oids.insert(oid, key);
+            self.recovery_book.tracked(oid);
             self.orders.get_mut(&key).unwrap().oid = Some(oid);
             self.changed_groups.insert(wire);
             // A terminal row settles the order, but only the open row
@@ -383,13 +335,13 @@ impl HyperliquidOrders {
                     && !known.contains(&oid)
                     && !group.retired.contains(&oid)
                 {
-                    self.unexpected_oids.insert(oid);
+                    self.recovery_book.observe_untracked(oid);
                 }
             }
             group.waiting.retain(|u| {
                 !u["order"]["oid"]
                     .as_u64()
-                    .is_some_and(|oid| self.unexpected_oids.contains(&oid))
+                    .is_some_and(|oid| self.recovery_book.untracked(oid))
             });
         }
         trades.sort_by_key(|trade| (trade.timestamp, trade.tid));
@@ -431,7 +383,7 @@ impl HyperliquidOrders {
                 group.retire_oid(oid);
             }
             for &oid in &terminal.filled {
-                self.remember_completed_fill(oid);
+                self.recovery_book.close(oid, true);
             }
             // Trades were accounted for on the group. Each individual
             // request releases its reservation without claiming any fill.
@@ -660,8 +612,7 @@ impl HyperliquidOrders {
                 )
             })
             .chain(
-                self.unexpected_oids
-                    .iter()
+                self.unexpected_oids()
                     .map(|oid| format!("untracked oid {oid}")),
             )
             .collect::<Vec<_>>()
@@ -671,9 +622,7 @@ impl HyperliquidOrders {
     /// Fills that waited for an `oid` the venue never named are fills this
     /// strategy did not place.
     pub(crate) fn check_settled_fills(&self) -> Result<(), ExecutionError> {
-        if let Some(oid) = self.recovery_book.as_ref().and_then(|book| book.untracked_fill) {
-            return Err(fatal(format!("Hyperliquid filled an order this strategy did not place: oid {oid}")));
-        }
+        self.recovery_book.check_fills()?;
         self.check_parked_fills()
     }
 
