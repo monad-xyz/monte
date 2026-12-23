@@ -917,6 +917,31 @@ fn test_orders() -> super::orders::TravixOrders {
 }
 
 #[test]
+fn settled_order_still_reported_open_blocks_recovery_until_snapshot_catches_up() {
+    let mut orders = test_orders();
+    let req = submit_req("filled", Side::Buy, 50000.0, 0.002, true);
+    let body = orders.prepare_submit(&req).unwrap();
+    let open = [serde_json::from_value(json!({
+        "order_id": "v1", "client_order_id": body.client_order_id
+    })).unwrap()];
+    let trades = [serde_json::from_value(json!({
+        "trade_id": "fill", "order_id": "v1", "price": "50000", "quantity": "0.002"
+    })).unwrap()];
+    let events = orders.reconcile_open_orders_and_trades(&open, &trades, 100).unwrap();
+    assert!(matches!(events.last().unwrap().event, OrderEvent::Filled { left_book: true, .. }));
+    assert!(orders.check_position(0.0).is_err());
+    let events = orders.reconcile_open_orders_and_trades(&open, &trades, 200).unwrap();
+    assert!(events.is_empty());
+    orders.check_position(0.002).unwrap();
+    assert!(orders.has_stale_open_orders(&open));
+    assert!(!orders.has_stale_open_orders(&[]));
+
+    let unknown = [serde_json::from_value(json!({"order_id": "other"})).unwrap()];
+    let error = orders.reconcile_open_orders_and_trades(&unknown, &[], 300).unwrap_err();
+    assert!(error.to_string().contains("unmanaged open order"));
+}
+
+#[test]
 fn trade_only_recovery_remembers_venue_id_for_buffered_fill() {
     let mut orders = test_orders();
     let req = submit_req("unacked", Side::Buy, 50000.0, 0.002, true);
@@ -1228,29 +1253,4 @@ fn classify_reject_and_format_wallet_balances_match_standards() {
     assert_eq!(out[1].asset, "TRAVIX.BTCUSDCP");
     assert_eq!(out[1].kind, "position");
     assert!((out[1].amount.parse::<f64>().unwrap() - 0.003).abs() < 1e-12);
-}
-
-#[test]
-fn settled_order_still_reported_open_blocks_recovery_until_snapshot_catches_up() {
-    let mut orders = test_orders();
-    let req = submit_req("filled", Side::Buy, 50000.0, 0.002, true);
-    let body = orders.prepare_submit(&req).unwrap();
-    let open = [serde_json::from_value(json!({
-        "order_id": "v1", "client_order_id": body.client_order_id
-    })).unwrap()];
-    let trades = [serde_json::from_value(json!({
-        "trade_id": "fill", "order_id": "v1", "price": "50000", "quantity": "0.002"
-    })).unwrap()];
-    let events = orders.reconcile_open_orders_and_trades(&open, &trades, 100).unwrap();
-    assert!(matches!(events.last().unwrap().event, OrderEvent::Filled { left_book: true, .. }));
-    assert!(orders.check_position(0.0).is_err());
-    let events = orders.reconcile_open_orders_and_trades(&open, &trades, 200).unwrap();
-    assert!(events.is_empty());
-    orders.check_position(0.002).unwrap();
-    assert!(orders.has_stale_open_orders(&open));
-    assert!(!orders.has_stale_open_orders(&[]));
-
-    let unknown = [serde_json::from_value(json!({"order_id": "other"})).unwrap()];
-    let error = orders.reconcile_open_orders_and_trades(&unknown, &[], 300).unwrap_err();
-    assert!(error.to_string().contains("unmanaged open order"));
 }
