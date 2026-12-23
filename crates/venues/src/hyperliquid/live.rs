@@ -1021,22 +1021,27 @@ impl Rest {
     /// The account's position in the coin, in lots. Perps read `clearinghouseState`;
     /// HIP-4 outcomes read the `+<encoding>` share balance from `spotClearinghouseState`.
     pub(crate) async fn position(&self, orders: &HyperliquidOrders) -> Result<i128, String> {
+        let state = self.info(self.position_request(orders)).await?;
+        Self::parse_position(orders, &state)
+    }
+
+    fn position_request(&self, orders: &HyperliquidOrders) -> Value {
+        let kind = if orders.units().kind() == MarketKind::Outcome {
+            "spotClearinghouseState"
+        } else {
+            "clearinghouseState"
+        };
+        json!({"type": kind, "user": self.account})
+    }
+
+    fn parse_position(orders: &HyperliquidOrders, state: &Value) -> Result<i128, String> {
         if orders.units().kind() == MarketKind::Outcome {
             let balance_coin = orders.units().balance_coin().ok_or_else(|| {
-                format!(
-                    "Hyperliquid outcome {} has no balance token",
-                    orders.units().coin
-                )
+                format!("Hyperliquid outcome {} has no balance token", orders.units().coin)
             })?;
-            let state = self
-                .info(json!({"type": "spotClearinghouseState", "user": self.account}))
-                .await?;
-            orders.spot_balance_position(&state, &balance_coin)
+            orders.spot_balance_position(state, &balance_coin)
         } else {
-            let state = self
-                .info(json!({"type": "clearinghouseState", "user": self.account}))
-                .await?;
-            orders.state_position(&state)
+            orders.state_position(state)
         }
     }
 
@@ -1074,6 +1079,7 @@ impl Rest {
         &self,
         orders: &mut HyperliquidOrders,
         oids: &[u64],
+        per_chunk: Duration,
     ) -> Result<(), String> {
         if oids.is_empty() {
             return Ok(());
@@ -1089,8 +1095,7 @@ impl Rest {
                 ("type", Wire::str("cancel")),
                 ("cancels", Wire::Array(cancels)),
             ]);
-            if let Err(error) = self
-                .exchange(orders, action)
+            if let Err(error) = within(per_chunk, "Hyperliquid cancel", self.exchange(orders, action))
                 .await
                 .and_then(|response| check_cancel_statuses(&response, chunk.len()))
             {
@@ -1106,10 +1111,19 @@ impl Rest {
     /// Cancel orders observed on the coin through either stream. Count all
     /// visible rows so only a fresh, empty account snapshot can disarm.
     async fn cancel_resting(&self, orders: &mut HyperliquidOrders) -> Result<usize, String> {
+        self.cancel_snapshot(orders, self.open_orders().await, HANDSHAKE_TIMEOUT)
+            .await
+    }
+
+    async fn cancel_snapshot(
+        &self,
+        orders: &mut HyperliquidOrders,
+        snapshot: Result<Vec<Value>, String>,
+        per_chunk: Duration,
+    ) -> Result<usize, String> {
         let coin = orders.units().coin.clone();
         let mut oids = Vec::new();
         let mut malformed = false;
-        let snapshot = self.open_orders().await;
         for order in snapshot.iter().flatten() {
             match order["coin"].as_str() {
                 Some(name) if name == coin => match order["oid"].as_u64() {
@@ -1130,7 +1144,7 @@ impl Rest {
         oids.extend(orders.sweep_oids());
         oids.sort_unstable();
         oids.dedup();
-        self.cancel_oids(orders, &oids).await?;
+        self.cancel_oids(orders, &oids, per_chunk).await?;
         let visible = snapshot?.len();
         if malformed {
             return Err("Hyperliquid openOrders missing coin or venue order ID".to_owned());
@@ -1192,7 +1206,7 @@ impl RestingAtStartup for RestingHyperliquidOrders<'_> {
             .filter_map(|order| order.0["oid"].as_u64())
             .collect();
         self.runtime
-            .block_on(self.rest.cancel_oids(self.orders, &oids))
+            .block_on(self.rest.cancel_oids(self.orders, &oids, HANDSHAKE_TIMEOUT))
             .map_err(ExecutionError::new)?;
         if oids.len() != resting.len() {
             return Err(ExecutionError::new(

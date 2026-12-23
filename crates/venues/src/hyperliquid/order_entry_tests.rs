@@ -3025,13 +3025,6 @@ impl MockApi {
                     .unwrap()
                     .entry(route.clone())
                     .or_insert(0) += 1;
-                {
-                    let (lock, cvar) = &*shared_held;
-                    let mut held = lock.lock().unwrap();
-                    while held.as_deref() == Some(route.as_str()) {
-                        held = cvar.wait(held).unwrap();
-                    }
-                }
                 let reply = {
                     let mut replies = shared.lock().unwrap();
                     replies
@@ -3051,11 +3044,26 @@ impl MockApi {
                     Some(body) => ("200 OK", body.to_string()),
                     None => ("404 Not Found", format!("\"no reply for {route}\"")),
                 };
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
+                let mut respond = move || {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                };
+                // A held request must not stall unrelated connections.
+                if shared_held.0.lock().unwrap().as_deref() == Some(&route) {
+                    let gate = shared_held.clone();
+                    thread::spawn(move || {
+                        let (lock, cvar) = &*gate;
+                        let _released = cvar.wait_while(lock.lock().unwrap(), |held| {
+                            held.as_deref() == Some(&route)
+                        }).unwrap();
+                        respond();
+                    });
+                } else {
+                    respond();
+                }
             }
         });
         let api = Self {
@@ -6383,4 +6391,67 @@ fn group_projection_cannot_erase_conflicting_terminal_quantities() {
     );
     assert_eq!(orders.position(), 0);
     assert_eq!(orders.open_orders().len(), 4);
+}
+
+#[test]
+fn stalled_status_and_position_reads_keep_sweeping() {
+    for route in ["orderStatus", "clearinghouseState"] {
+        let socket = MockSocket::start();
+        let api = MockApi::start();
+        let (mut venue, o1) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(2));
+        api.expect_action("scheduleCancel");
+        let status = update(o1, 77, "canceled", "0.003", "0.002")["data"][0].clone();
+        api.replies(
+            "orderStatus",
+            vec![
+                json!({"status":"order", "order":status}),
+                canceled_untracked(900),
+            ],
+        );
+        api.reply(
+            "clearinghouseState",
+            json!({
+                "assetPositions": [{"position": {"coin": "BTC", "szi": "0.001"}}]
+            }),
+        );
+        api.replies(
+            "openOrders",
+            vec![json!([{"coin":"BTC","oid":900}]), json!([])],
+        );
+        api.replies(
+            "exchange:cancel",
+            vec![
+                json!("mock-429"),
+                json!({
+                    "status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}
+                }),
+            ],
+        );
+        let before = api.route_count(route);
+        let hold = api.hold_route(route);
+        socket.close();
+        socket.expect("cancelByCloid");
+        for _ in 0..2 {
+            let cancel = api.expect_action("cancel");
+            assert_eq!(cancel["action"]["cancels"], json!([{"a":1,"o":900}]));
+            assert_eq!(api.route_count(route), before + 1);
+        }
+        drop(hold);
+        api.expect_action("scheduleCancel");
+        venue.check_health().unwrap();
+    }
+}
+
+#[test]
+fn sweep_widening_in_flight_history_requires_another_read() {
+    let mut orders = orders();
+    orders.lose_connection(NOW);
+    orders.observe_resting(900, 200);
+    assert_eq!(orders.begin_history_read(), Some(200));
+    orders.observe_resting(900, 100);
+    orders.finish_history_read();
+    assert!(orders.history_required());
+    assert_eq!(orders.begin_history_read(), Some(100));
+    orders.finish_history_read();
+    assert!(!orders.history_required());
 }

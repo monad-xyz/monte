@@ -1132,6 +1132,8 @@ fn reads_the_position_from_the_account() {
 
 // --- The live venue, against local stand-ins for Lighter. ---
 
+type HeldReply = (String, std_mpsc::Receiver<()>);
+
 /// A local stand-in for Lighter's websocket: it greets, acknowledges
 /// subscriptions with empty snapshots, and hands every request to the test,
 /// which scripts the rest.
@@ -1502,6 +1504,7 @@ fn decode_form(text: &str) -> HashMap<String, String> {
 /// venue runs. `sendTx` and `sendTxBatch` accept by default, echoing the
 /// hashes the test cannot know ahead. Every request is handed to the test.
 struct MockApi {
+    hold_next: Arc<Mutex<Option<HeldReply>>>,
     url: String,
     replies: Arc<Mutex<HashMap<String, VecDeque<Value>>>>,
     requests: std_mpsc::Receiver<Request>,
@@ -1518,6 +1521,8 @@ impl MockApi {
         let shared = replies.clone();
         let (requests_tx, requests) = std_mpsc::channel();
         let sends_held = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let hold_next = Arc::new(Mutex::new(None::<HeldReply>));
+        let gate = hold_next.clone();
         let held = sends_held.clone();
         thread::spawn(move || {
             for stream in listener.incoming() {
@@ -1587,11 +1592,22 @@ impl MockApi {
                         format!("{{\"code\":404,\"message\":\"no reply for {path}\"}}"),
                     ),
                 };
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
+                let mut respond = move || {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                };
+                let mut pending = gate.lock().unwrap();
+                if let Some((_, release)) = pending.take_if(|(route, _)| route == &path) {
+                    thread::spawn(move || {
+                        let _ = release.recv();
+                        respond();
+                    });
+                } else {
+                    respond();
+                }
             }
         });
         let api = Self {
@@ -1599,6 +1615,7 @@ impl MockApi {
             replies,
             requests,
             sends_held,
+            hold_next,
         };
         api.reply("apikeys", json!({"code": 200, "api_keys": [
             {"account_index": ACCOUNT, "api_key_index": API_KEY, "nonce": 40, "public_key": format!("0x{TEST_PUBLIC_KEY}")},
@@ -1621,6 +1638,12 @@ impl MockApi {
             .lock()
             .unwrap()
             .insert(path.to_owned(), bodies.into());
+    }
+
+    fn hold_next(&self, path: &str) -> std_mpsc::Sender<()> {
+        let (release, rx) = std_mpsc::channel();
+        *self.hold_next.lock().unwrap() = Some((path.to_owned(), rx));
+        release
     }
 
     /// Hold every send's reply until [`Self::release_sends`].
@@ -3260,7 +3283,8 @@ fn recover_split_maker(refuse: bool) {
         .send(MockAction::Text(ws_order(index, 700, "open", "0.0")))
         .unwrap();
     wait_for_events(&mut venue, |events| !events.is_empty());
-    api.replies("nextNonce", vec![json!({"nonce":41}), json!({"nonce":80}), json!({"nonce":47})]);
+    // Only the maker key has an outstanding order.
+    api.replies("nextNonce", vec![json!({"nonce":41}), json!({"nonce":47})]);
     if refuse {
         api.replies("sendTx", vec![json!({"code":21104}), json!("accept")]);
     }
@@ -3566,4 +3590,97 @@ fn generated_recovery_history() {
         recovery.episode.reply(Reply::Drained).unwrap();
         assert_eq!(recovery.episode.step, None);
     }
+}
+
+#[test]
+fn stalled_inactive_orders_keeps_market_protected() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, index) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(2));
+    api.reply(
+        "accountInactiveOrders",
+        json!({"orders":[
+            order_json(index,700,"canceled","2500.0","1000.0")
+        ]}),
+    );
+    api.reply("account", account_reply("1000.0"));
+    let hold = api.hold_next("accountInactiveOrders");
+    socket.close();
+    assert_eq!(
+        api.expect_send().txs()[0].0,
+        super::tx::TX_TYPE_CANCEL_ALL_ORDERS
+    );
+    api.expect("accountInactiveOrders");
+    assert_eq!(
+        api.expect_send().txs()[0].0,
+        super::tx::TX_TYPE_CANCEL_ALL_ORDERS
+    );
+    drop(hold);
+    assert!(matches!(
+        wait_for_events(&mut venue, |events| !events.is_empty()).as_slice(),
+        [OrderEvent::Expired { .. }]
+    ));
+    venue.check_health().unwrap();
+}
+
+#[test]
+fn stalled_split_sweep_does_not_block_the_other_key() {
+    for route in ["nextNonce", "sendTx"] {
+        check_split_sweep(route);
+    }
+}
+
+fn check_split_sweep(route: &str) {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn(split_live_config(&socket, &api), Duration::from_secs(2)).unwrap();
+    socket.expect_subscription("account_tx");
+    let mut gtc = submit("take", Side::Buy, 0.0098, 2500.);
+    gtc.post_only = false;
+    venue.submit(gtc).unwrap();
+    let take = socket.expect_send().txs()[0].1["ClientOrderIndex"]
+        .as_i64()
+        .unwrap();
+    venue
+        .submit(submit("make", Side::Buy, 0.0098, 2500.))
+        .unwrap();
+    let make = socket.expect_send().txs()[0].1["ClientOrderIndex"]
+        .as_i64()
+        .unwrap();
+    for (index, oid) in [(take, 700), (make, 701)] {
+        socket.connections.lock().unwrap()[0]
+            .send(MockAction::Text(ws_order(index, oid, "open", "0.0")))
+            .unwrap();
+    }
+    wait_for_events(&mut venue, |events| events.len() == 2);
+    api.replies("nextNonce", vec![json!({"nonce":41}), json!({"nonce":81})]);
+    api.reply(
+        "accountInactiveOrders",
+        json!({"orders":[
+            order_json(take,700,"canceled","2500.0","0.0"),
+            order_json(make,701,"canceled","2500.0","0.0")
+        ]}),
+    );
+    let mut hold = Some(api.hold_next(route));
+    socket.close();
+    let mut cancels = vec![];
+    for _ in 0..2 {
+        let send = api
+            .try_expect("sendTx", Duration::from_secs(1))
+            .expect("other key stalled");
+        let (kind, tx) = &send.txs()[0];
+        assert_eq!(*kind, super::tx::TX_TYPE_CANCEL_ORDER);
+        cancels.push((
+            tx["ApiKeyIndex"].as_u64().unwrap(),
+            tx["Index"].as_i64().unwrap(),
+        ));
+        if route == "nextNonce" {
+            drop(hold.take());
+        }
+    }
+    cancels.sort();
+    assert_eq!(cancels, [(5, take), (6, make)]);
+    drop(hold);
+    wait_for_events(&mut venue, |events| events.len() == 2);
+    venue.check_health().unwrap();
 }

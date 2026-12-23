@@ -98,6 +98,20 @@ An unresolved order at the deadline triggers a best-effort sweep and stops
 the session. If a trade first establishes identity, the adapter emits acceptance
 before the fill. It waits for outstanding trades before publishing a new closure.
 
+## Protective sweeps during reads
+
+[`SweepSchedule`](driver.rs) keeps the same reconciliation read in flight
+while the worker retries cancellation. Its clock spans a read pass, including
+page boundaries. Each completed sweep starts the next interval. A slow sweep
+cannot build up a backlog of timers. The worker awaits the sweep before
+processing the read result. No task survives recovery to cancel new orders.
+
+Hyperliquid and Lighter use the worker's poll interval. A tick alone
+cannot advance settlement, replace the current request token or extend the
+episode deadline. Success still requires the usual account checks. The
+interval controls when to attempt another sweep. Network latency and signing
+time still determine when the exchange receives a cancel.
+
 ## Hyperliquid
 
 Hyperliquid can have several unresolved modify attempts with the same
@@ -117,6 +131,13 @@ Discarding a plan leaves the observation intact. Conflicting sizes or an
 unexplained partial execution block resumption even if net inventory matches.
 The tracker remembers recent completed fills across all time-in-force
 types so delayed opens cannot turn an accounted fill into an unknown one.
+
+The clock spans order status, history and all fill pages. Position reads
+also run with protection. Discovery and each cancel batch have separate
+timeouts of one poll interval. If openOrders stalls, the worker still
+attempts known IDs. A sweep that widens the history window during a read
+requires a new pass. The last order read pass may finish after the retry
+deadline, with a maximum overrun of one REST timeout.
 
 The worker checks the same settlement conditions before projecting
 position, after each retry wait and before accepting an account check.
@@ -142,9 +163,16 @@ The adapter separately checks the exchange order index when present.
 The session tracker retains trade IDs from before the episode.
 
 Single-key recovery sweeps the market. Split-key recovery targets resting
-candidates on their original API keys, refreshes nonces after a failed send
-and omits IOC orders from cancellation. Both paths still account for IOC
-fills. The worker reads recent terminal orders, paginated trades and then
+candidates on their original API keys and omits IOC orders from cancellation.
+Each targeted key independently reads its nonce on reconnect and refreshes
+it after a failed send. Batches on that key remain sequential. Other keys
+can send during a stalled nonce lookup or cancel. An idle key refreshes
+its nonce through the normal trading loop when it next has work.
+
+Both paths still account for IOC fills. During a slow read, the manager
+supplies another sweep only while an active order can rest. A pending
+sweep uses the same targets as an ordinary retry and the original settlement
+deadline. The worker reads recent terminal orders, paginated trades and then
 active orders. Successful reads contribute facts even when another read
 fails. It requires an empty book, settled orders, a matching position and a
 command drain before returning. A second disconnect keeps the same ledger,

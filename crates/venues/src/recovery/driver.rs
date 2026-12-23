@@ -141,3 +141,64 @@ impl RecoveryDriver {
         self.apply(Input::Reply(self.token, reply))
     }
 }
+
+/// A sweep clock spans the whole read pass, including pagination. Keep the
+/// read pinned so a slow response can still make progress across retries.
+/// The worker bounds the pass and owns signing, retry policy and cleanup.
+pub(crate) struct SweepSchedule {
+    next: Instant,
+    period: std::time::Duration,
+}
+
+impl SweepSchedule {
+    pub(crate) fn new(period: std::time::Duration) -> Self {
+        Self {
+            next: Instant::now() + period,
+            period,
+        }
+    }
+
+    pub(crate) async fn during<T, E>(
+        &mut self,
+        read: impl Future<Output = T>,
+        mut sweep: impl AsyncFnMut() -> Result<(), E>,
+    ) -> Result<T, E> {
+        tokio::pin!(read);
+        loop {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(self.next) => {
+                    sweep().await?;
+                    // Never replay a backlog of missed ticks.
+                    self.next = Instant::now() + self.period;
+                }
+                value = &mut read => return Ok(value),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::time::sleep;
+
+    #[tokio::test(start_paused = true)]
+    async fn sweep_clock_spans_pages_without_restarting_a_slow_read() {
+        let mut clock = SweepSchedule::new(Duration::from_secs(10));
+        let start = Instant::now();
+        let mut sweeps = vec![];
+        for seconds in [6, 6, 23] {
+            clock
+                .during(sleep(Duration::from_secs(seconds)), async || {
+                    sweeps.push(start.elapsed().as_secs());
+                    Ok::<_, ()>(())
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(sweeps, [10, 20, 30]);
+        assert_eq!(start.elapsed().as_secs(), 35);
+    }
+}

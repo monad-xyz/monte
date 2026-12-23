@@ -20,6 +20,16 @@ enum Evidence {
     Canceled(TerminalSize),
 }
 
+// A sweep can widen the required window while a read is in flight.
+// Only a read started after that observation can clear the obligation.
+#[derive(Default, PartialEq)]
+enum History {
+    #[default]
+    Current,
+    Required,
+    Reading,
+}
+
 #[derive(Default)]
 pub(super) struct RecoveryBook {
     ids: BTreeMap<u64, Evidence>,
@@ -27,7 +37,7 @@ pub(super) struct RecoveryBook {
     recent: VecDeque<u64>,
     // Preserve the earliest bound across socket loss and failed reads.
     start_ms: Option<u64>,
-    history_required: bool,
+    history: History,
 }
 
 impl RecoveryBook {
@@ -38,7 +48,7 @@ impl RecoveryBook {
     pub(super) fn finish(&mut self) {
         self.ids.clear();
         self.start_ms = None;
-        self.history_required = false;
+        self.history = History::Current;
     }
 
     // A delayed open cannot undo terminal evidence. Only an observation
@@ -53,7 +63,9 @@ impl RecoveryBook {
             _ => return false,
         }
         self.ids.insert(oid, state);
-        self.history_required |= state != Evidence::Tracked;
+        if state != Evidence::Tracked {
+            self.history = History::Required;
+        }
         true
     }
 
@@ -136,7 +148,7 @@ impl HyperliquidOrders {
             // on the socket. Re-read that interval even after a prior poll.
             if time < start && book.awaiting_terminal(oid) {
                 book.start_ms = Some(time);
-                book.history_required = true;
+                book.history = History::Required;
             }
         }
     }
@@ -159,7 +171,7 @@ impl HyperliquidOrders {
     }
 
     pub(crate) fn history_required(&self) -> bool {
-        self.recovery_book.history_required
+        self.recovery_book.history != History::Current
     }
 
     pub(crate) fn begin_history_read(&mut self) -> Option<u64> {
@@ -180,12 +192,14 @@ impl HyperliquidOrders {
             }
         }
         // Only a successful history read can clear this obligation.
-        self.recovery_book.history_required = true;
+        self.recovery_book.history = History::Reading;
         Some(oldest)
     }
 
     pub(crate) fn finish_history_read(&mut self) {
-        self.recovery_book.history_required = false;
+        if self.recovery_book.history == History::Reading {
+            self.recovery_book.history = History::Current;
+        }
     }
 
     /// Resolve ownership only once the native tracker covers every request.
@@ -195,7 +209,7 @@ impl HyperliquidOrders {
                 *state = if plan.and_then(|p| p.terminal(oid)).is_some() {
                     Evidence::Staged
                 } else {
-                    self.recovery_book.history_required = true;
+                    self.recovery_book.history = History::Required;
                     Evidence::Untracked
                 };
             }

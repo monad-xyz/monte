@@ -25,12 +25,12 @@
 //! so no quote goes out at a stale price, and its cancels are recorded as
 //! requested: the cancel-all already covers them.
 
-use super::super::orders::{CancelAction, MAX_BATCH, recovery::Recovery};
+use super::super::orders::{CancelAction, ClientIndex, MAX_BATCH, recovery::Recovery};
 use super::{Session, VENUE, open_session};
 use crate::live_session::{
     Interrupt, SessionEnd, fatal, next_recovery_command, position_confirmed, retry_until,
 };
-use crate::recovery::{Action, Reply, Step};
+use crate::recovery::{Action, Reply, Step, driver::SweepSchedule};
 use crate::worker::{WorkerCommand, now_timestamp_ns};
 use monte_execution::{ExecutionError, OrderEvent, RejectReason};
 use std::time::Duration;
@@ -82,17 +82,29 @@ impl Session {
                         .auth
                         .get(&mut self.orders)
                         .map_err(|e| fatal(ExecutionError::new(e)))?;
-                    let (inactive, trades, active) = timeout_at(deadline, async {
-                        let inactive = self.rest.inactive_orders(market, &token).await;
+                    let rest = self.rest.clone();
+                    let read = async {
+                        let inactive = rest.inactive_orders(market, &token).await;
                         let trades = match since {
-                            Some(since) => self.rest.trades_since(market, since, &token).await,
+                            Some(since) => rest.trades_since(market, since, &token).await,
                             None => Ok(Vec::new()),
                         };
-                        let active = self.rest.active_orders(Some(market), &token).await;
+                        let active = rest.active_orders(Some(market), &token).await;
                         (inactive, trades, active)
-                    })
+                    };
+                    let pending = recovery.episode.manager.pending_sweep();
+                    let mut schedule = SweepSchedule::new(self.limits.poll);
+                    let (inactive, trades, active) = timeout_at(
+                        deadline,
+                        schedule.during(read, async || {
+                            if let Some(action) = &pending {
+                                self.sweep(&recovery, action, false).await?;
+                            }
+                            Ok::<_, SessionEnd>(())
+                        }),
+                    )
                     .await
-                    .map_err(|_| expired())?;
+                    .map_err(|_| expired())??;
                     let read = |result: Result<Vec<serde_json::Value>, String>| {
                         result
                             .inspect_err(|e| eprintln!("Lighter recovery read failed: {e}"))
@@ -141,18 +153,8 @@ impl Session {
                 Step::Arm => return Err(fatal(ExecutionError::new("unexpected Lighter re-arm"))),
             };
             for action in actions {
-                let deadline = recovery.episode.deadline();
-                let mut retry = false;
-                timeout_at(
-                    deadline,
-                    retry_until(deadline, "Lighter sweep", async || {
-                        let refresh = std::mem::replace(&mut retry, true);
-                        self.sweep(&recovery, &action, refresh).await
-                    }),
-                )
-                .await
-                .map_err(|_| expired())?
-                .map_err(|e| fatal(ExecutionError::new(e)))?;
+                self.sweep(&recovery, &action, step == Step::Connect)
+                    .await?;
             }
             if matches!(
                 (step, recovery.episode.step),
@@ -189,8 +191,6 @@ impl Session {
         if let Some(taker) = &mut self.taker {
             taker.socket = super::connect(&self.websocket_url).await?;
             taker.last_frame = Instant::now();
-            self.orders.reset_nonce(0, self.rest.next_nonce().await?);
-            self.orders.reset_nonce(1, taker.rest.next_nonce().await?);
         }
         Ok(())
     }
@@ -199,36 +199,39 @@ impl Session {
         &mut self,
         recovery: &Recovery,
         action: &Action,
-        refresh: bool,
-    ) -> Result<(), String> {
-        match action {
-            Action::CancelMarket if self.taker.is_none() => self.sweep_key(0).await?,
-            Action::CancelByKey(targets) => {
-                for (&key, ids) in targets {
-                    let rest = if key == 0 {
-                        &self.rest
-                    } else {
-                        &self.taker.as_ref().ok_or("missing Lighter taker key")?.rest
-                    };
-                    // A failed send can consume any prefix of the batch.
-                    if refresh {
-                        self.orders.reset_nonce(key, rest.next_nonce().await?);
-                    }
-                    for chunk in recovery.targets(ids).chunks(MAX_BATCH) {
-                        let batch = self.orders.cancel_indexes(key, chunk, now_timestamp_ns())?;
-                        if let super::SendReply::Refused { code, message } =
-                            rest.send(&batch).await?
-                        {
-                            return Err(format!(
-                                "Lighter refused recovery cancels ({code:?}): {message}"
-                            ));
-                        }
-                    }
+        connected: bool,
+    ) -> Result<(), SessionEnd> {
+        let deadline = recovery.episode.deadline();
+        timeout_at(deadline, async {
+            match action {
+                Action::CancelMarket if self.taker.is_none() => {
+                    retry_until(deadline, "Lighter sweep", async || self.sweep_key(0).await).await
                 }
+                Action::CancelByKey(targets) => {
+                    // Serialize access to signing state only. Each key can send
+                    // and retry independently, preserving nonce order within it.
+                    let orders = tokio::sync::Mutex::new(&mut self.orders);
+                    let sends = targets.iter().map(|(&key, ids)| {
+                        let orders = &orders;
+                        let indexes = recovery.targets(ids);
+                        let rest = match key {
+                            0 => Some(&self.rest),
+                            1 => self.taker.as_ref().map(|taker| &taker.rest),
+                            _ => None,
+                        };
+                        sweep_indexes(orders, rest, key, indexes, connected, deadline)
+                    });
+                    futures_util::future::join_all(sends)
+                        .await
+                        .into_iter()
+                        .collect()
+                }
+                _ => Err("invalid Lighter recovery sweep".to_owned()),
             }
-            _ => return Err("invalid Lighter recovery sweep".to_owned()),
-        }
-        Ok(())
+        })
+        .await
+        .map_err(|_| fatal(ExecutionError::new("Lighter recovery deadline exceeded")))?
+        .map_err(|e| fatal(ExecutionError::new(e)))
     }
 
     /// Wait `duration`, answering the socket and the strategy's requests.
@@ -277,4 +280,35 @@ impl Session {
             }
         }
     }
+}
+
+async fn sweep_indexes(
+    orders: &tokio::sync::Mutex<&mut super::LighterOrders>,
+    rest: Option<&super::Rest>,
+    key: usize,
+    indexes: Vec<ClientIndex>,
+    mut refresh: bool,
+    deadline: Instant,
+) -> Result<(), String> {
+    let rest = rest.ok_or("missing Lighter recovery key")?;
+    retry_until(deadline, "Lighter key sweep", async || {
+        // A disconnect or failed send can consume any prefix of a batch.
+        if std::mem::replace(&mut refresh, true) {
+            let nonce = rest.next_nonce().await?;
+            orders.lock().await.reset_nonce(key, nonce);
+        }
+        for chunk in indexes.chunks(MAX_BATCH) {
+            let batch = orders
+                .lock()
+                .await
+                .cancel_indexes(key, chunk, now_timestamp_ns())?;
+            if let super::SendReply::Refused { code, message } = rest.send(&batch).await? {
+                return Err(format!(
+                    "Lighter refused recovery cancels ({code:?}): {message}"
+                ));
+            }
+        }
+        Ok(())
+    })
+    .await
 }

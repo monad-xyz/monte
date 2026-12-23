@@ -16,7 +16,7 @@ review findings. The workers still own shutdown and fatal cleanup.
 | --- | --- | --- | --- |
 | Extended | Keep confirmed resting orders, re-arm protection | Closure, publication and fill completeness are independent. A stale open row requires another read. Interrupted requests must preserve evidence. | Spot checks two local accounts of fills. It has no independent position endpoint. Protection still depends on worker scheduling. |
 | Travix | Keep confirmed resting orders without re-arm | A later identity can unlock a trade or cancellation missing from the next page. Disappearance cannot settle a cancel. Cumulative quantities constrain fills across reads. | Identity, relevance and ordering are split across the adapter and ledger. Recent history and trades are bounded to 100 rows each. |
-| Hyperliquid | Sweep, then confirm an empty book and position together | Offset fills can hide behind a flat position. A REST-only sighting must survive cancellation and trigger a history check. Identical modifies may only be attributable as a group. | The native tracker decides when the group is complete. The manager sees only its projected position. Sweep timing remains open below. |
+| Hyperliquid | Sweep, then confirm an empty book and position together | Offset fills can hide behind a flat position. A REST-only sighting must survive cancellation and trigger a history check. Identical modifies may only be attributable as a group. | The native tracker decides when the group is complete. The manager sees only its projected position. Sweep timing depends on the cost of discovery and each cancel batch. |
 | Lighter | Sweep one key or target original client indexes per key | Stable client indexes allow individual accounting before exchange IDs arrive. IOC orders need accounting even when excluded from sweeps. A missing reply proves nothing about placement. | A dropped transaction with no order history now causes a stop. Recent inactive orders are bounded. A retry needs the right nonce even if only part of a batch landed. |
 | Aster (offline) | Keep confirmed resting orders in one-way mode | A trade can supply side and exchange order ID before any client ID. Replaying the execution over REST and the stream must count once. | Synthetic V3 responses only. Market data is available, but there is no order-entry worker. Paging, session scope and shutdown remain unverified. |
 | QFEX | Keep confirmed resting orders with the configured cancel-on-disconnect setting | A trade can identify an exchange order before an active row links it to a client. A native modify changes the exchange ID while retaining the client ID. | A disconnected account can lose the terminal report. Active orders and trades alone may never prove why a partially executed order disappeared. |
@@ -66,21 +66,6 @@ history window is complete. A matching position cannot establish either.
   poll waits and relies on REST history. Test a terminal row rolling off the
   page while a socket update is the only surviving evidence.
 
-### Protection and progress
-
-- In the [Hyperliquid worker](../hyperliquid/live/recovery.rs), after an
-  initial failed sweep, one slow status request exhausted a 250 ms budget.
-  The local probe observed nine more requests before cleanup retried the
-  cancellation. A manager deadline cannot interrupt an adapter's inner loop.
-- The [Lighter worker](../lighter/live/recovery.rs) bounds a read pass with
-  a timeout. A hung read can still use the remaining budget and delay another
-  sweep until fatal cleanup. Split-key sends are serial. Test one stalled key
-  while the other has live exposure. These are scheduling risks inferred from
-  the implementation, separate from the reproduced Hyperliquid trace.
-- Extended already tests disconnect during re-arm and a stalled switch refresh.
-  Preserve its rule that uncertain exposure keeps protection armed on shutdown.
-  A successful cancel request alone cannot justify disarming or resuming.
-
 ## Generated replay results
 
 The [shared schedules](generated.rs) exercise six individual-order examples.
@@ -93,15 +78,27 @@ The following regressions run in the default suite. Run them separately with
 | Hyperliquid before group binding | A partial cancellation without a client ID triggered an untracked fill error. | The [recovery book](../hyperliquid/orders/recovery_book.rs) compares terminal quantities with the current group projection. Losing the projection restores the requirement to account for the execution. |
 | Hyperliquid after group commit | A stale open row, partial cancellation and duplicate trade triggered a stop on reconnect. | [Group settlement](../hyperliquid/orders/settle.rs) remembers IDs with any execution. Only full execution affects the choice between expiry and cancel acceptance. |
 
-These cases isolate accounting and publication. A slow network request
-starving a protective sweep still needs a worker-level timing test.
+## Protection and progress
 
-## Next shared change
+The [shared sweep clock](driver.rs) keeps cancellations running during
+reconciliation reads. Worker tests exercise the following cases with
+local HTTP and WebSocket servers.
 
-Make outstanding protection work visible between requests. Bound each
-request by the next protection or shutdown obligation and the episode
-deadline. Retain the original budget across socket loss. Keep sweep scope
-explicit so a delayed split-key cancel cannot touch new quotes.
+- [Hyperliquid](../hyperliquid/order_entry_tests.rs) previously started
+  more reads after a stalled status lookup exhausted the retry budget.
+  The tests hold status and position replies, reject the first cancellation
+  and require another attempt on the same order before releasing the reply.
+  An earlier timestamp discovered mid-read also requires a wider history read.
+- [Lighter](../lighter/order_entry_tests.rs) holds the inactive orders reply
+  and checks for a second market sweep. Split-key tests stall a nonce read
+  or a cancel send on one key and check that the other key targets its own
+  pre-disconnect order before the stalled reply is released.
+- Extended tests disconnect during re-arm and a stalled switch refresh.
+  Uncertain exposure keeps protection armed on shutdown.
+
+The sweep clock does not service socket frames or command queues during
+the protected read. Shutdown latency during network I/O remains a separate
+worker concern. Keep testing protection and progress together.
 
 For every prefix, require no duplicate fills or closures, no publication from
 a contradictory batch, no resume with unresolved session exposure, and no

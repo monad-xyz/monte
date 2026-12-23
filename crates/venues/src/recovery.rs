@@ -171,7 +171,7 @@ pub(crate) enum Step {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Request(u64, Step),
-    // Adapter refreshes nonces and sends in key order, batching as required.
+    // Each key has its own nonce sequence and ordered batches.
     CancelByKey(BTreeMap<usize, Vec<Id>>),
     CancelMarket,
     // Close the signing gate and run the existing finalized Relay sweep once.
@@ -274,7 +274,7 @@ impl RecoveryManager {
             Err(why) => {
                 // Even a failure on the first trade must cover the entire input.
                 manager.done = true;
-                manager.sweep_from(orders.iter(), &mut actions);
+                actions.extend(manager.sweep_from(orders.iter()));
                 actions.push(Action::Stop(why));
             }
         }
@@ -301,16 +301,26 @@ impl RecoveryManager {
         out.push(Action::Request(self.sequence, step));
     }
 
-    fn sweep(&self, out: &mut Vec<Action>) {
-        self.sweep_from(self.ledger.orders.values(), out);
+    // A slow read may require another sweep without superseding the read.
+    // Only orders that can still rest on the book need continued protection.
+    pub(crate) fn pending_sweep(&self) -> Option<Action> {
+        if self.done
+            || self.pending != Some(Step::Read)
+            || self.config.policy.keeps_resting()
+            || !self.ledger.orders.values().any(|o| o.active() && !o.ioc)
+        {
+            return None;
+        }
+        self.sweep_from(self.ledger.orders.values())
     }
 
-    fn sweep_from<'a>(&self, orders: impl Iterator<Item = &'a Order>, out: &mut Vec<Action>) {
+    fn sweep(&self, out: &mut Vec<Action>) {
+        out.extend(self.sweep_from(self.ledger.orders.values()));
+    }
+
+    fn sweep_from<'a>(&self, orders: impl Iterator<Item = &'a Order>) -> Option<Action> {
         if self.config.policy == Policy::Kuru2 {
-            if !self.shutdown {
-                out.push(Action::StartKuru2Sweep);
-            }
-            return;
+            return (!self.shutdown).then_some(Action::StartKuru2Sweep);
         }
         if self.config.policy == Policy::SweepByKey {
             let mut targets = BTreeMap::<usize, Vec<Id>>::new();
@@ -321,11 +331,9 @@ impl RecoveryManager {
                 ids.sort();
                 ids.dedup();
             }
-            if !targets.is_empty() {
-                out.push(Action::CancelByKey(targets));
-            }
+            (!targets.is_empty()).then_some(Action::CancelByKey(targets))
         } else {
-            out.push(Action::CancelMarket);
+            Some(Action::CancelMarket)
         }
     }
 

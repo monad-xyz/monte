@@ -202,11 +202,13 @@ fn lighter_split_keys_exclude_unsent_and_ioc_but_still_account_for_ioc_fills() {
         m.apply(0, Input::Cancel("a".into())),
         [Action::CoverCancel("a".into())]
     );
+    assert_eq!(m.pending_sweep(), None);
     let targets = BTreeMap::from([(0, vec!["a".into()]), (1, vec!["other".into()])]);
     assert_eq!(
         reply(&mut m, 1, Reply::Connected),
-        [Action::CancelByKey(targets), Action::Request(2, Step::Read)]
+        [Action::CancelByKey(targets.clone()), Action::Request(2, Step::Read)]
     );
+    assert_eq!(m.pending_sweep(), Some(Action::CancelByKey(targets)));
     let mut read = snapshot(
         10,
         vec![
@@ -218,6 +220,7 @@ fn lighter_split_keys_exclude_unsent_and_ioc_but_still_account_for_ioc_fills() {
     let actions = reply(&mut m, 2, Reply::Snapshot(read));
     assert!(actions.contains(&Action::Cancel("a".into(), CancelOutcome::Accepted)));
     assert!(actions.contains(&Action::Rejected("other".into())));
+    assert_eq!(m.pending_sweep(), None);
     assert_eq!(m.ledger.position, 10);
     assert_eq!(m.pending, Some(Step::Drain));
 }

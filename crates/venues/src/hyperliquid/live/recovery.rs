@@ -31,13 +31,18 @@ use crate::hyperliquid::orders::{CancelAction, GroupPlan};
 use crate::live_session::{
     Interrupt, SessionEnd, Socket, fatal, position_confirmed, read_frame, retry_until, send_text,
 };
-use crate::recovery::{Action, Reply, Step, driver::RecoveryDriver};
+use crate::recovery::{
+    Action, Reply, Step,
+    driver::{RecoveryDriver, SweepSchedule},
+};
 use crate::worker::{WorkerCommand, now_timestamp_ns};
 use futures_util::StreamExt;
 use monte_execution::{ExecutionError, OrderEvent, RejectReason};
 use serde_json::{Value, json};
 use std::time::Duration;
-use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, sleep, sleep_until};
+use tokio::time::{
+    Instant, Interval, MissedTickBehavior, interval_at, sleep, sleep_until, timeout, timeout_at,
+};
 /// Fills read back before the oldest open order's submission, for clock skew
 /// between this host and the venue.
 const FILL_LOOKBACK_MS: u64 = 5_000;
@@ -78,7 +83,11 @@ impl Session {
         // A late order can arrive before REST lists it. Cancel by its known
         // venue ID without first waiting for a fresh WebSocket connection.
         let oids: Vec<_> = self.orders.sweep_oids().collect();
-        if let Err(error) = self.rest.cancel_oids(&mut self.orders, &oids).await {
+        if let Err(error) = self
+            .rest
+            .cancel_oids(&mut self.orders, &oids, self.limits.poll)
+            .await
+        {
             eprintln!("Hyperliquid unexpected order cancel failed: {error}");
         }
         loop {
@@ -195,6 +204,33 @@ impl Session {
         result.map_err(Interrupt::Failed)
     }
 
+    // Bound discovery independently so even a stalled openOrders cannot
+    // suppress cancellation of IDs retained from earlier observations.
+    async fn recovery_sweep(&mut self) -> Result<usize, String> {
+        let snapshot = timeout(self.limits.poll, self.rest.open_orders())
+            .await
+            .unwrap_or_else(|_| Err("Hyperliquid openOrders timed out".to_owned()));
+        self.rest
+            .cancel_snapshot(&mut self.orders, snapshot, self.limits.poll)
+            .await
+    }
+
+    async fn protected_info(
+        &mut self,
+        schedule: &mut SweepSchedule,
+        request: Value,
+    ) -> Result<Value, String> {
+        let rest = self.rest.clone();
+        schedule
+            .during(rest.info(request), async || {
+                if let Err(error) = self.recovery_sweep().await {
+                    eprintln!("Hyperliquid recovery sweep failed: {error}");
+                }
+                Ok::<_, String>(())
+            })
+            .await?
+    }
+
     /// One pass through the native order tracker. A group can cover
     /// multiple requests without proving a one-to-one order ID mapping.
     async fn read_orders(&mut self) -> Result<Option<Staged>, Interrupt> {
@@ -204,11 +240,11 @@ impl Session {
         };
         self.settling_orders = true;
         let since = oldest.saturating_sub(FILL_LOOKBACK_MS);
+        let mut schedule = SweepSchedule::new(self.limits.poll);
         let (queries, history) = self.orders.status_queries();
         let history = if history {
             let request = json!({"type":"historicalOrders","user":self.rest.account});
-            self.rest
-                .info(request)
+            self.protected_info(&mut schedule, request)
                 .await
                 .map_err(|error| {
                     eprintln!("Hyperliquid order history read failed: {error}");
@@ -221,7 +257,7 @@ impl Session {
             let request = json!({
                 "type": "orderStatus", "user": self.rest.account, "oid": oid,
             });
-            match self.rest.info(request).await {
+            match self.protected_info(&mut schedule, request).await {
                 Ok(reply) => match self.orders.settle(&reply, now_timestamp_ns()) {
                     Ok(events) => {
                         self.emit_venue_times();
@@ -232,7 +268,7 @@ impl Session {
                 Err(error) => eprintln!("Hyperliquid order status read failed: {error}"),
             }
         }
-        match self.fills_since(since).await {
+        match self.fills_since(since, &mut schedule).await {
             Ok(fills) => {
                 let events = self
                     .orders
@@ -307,7 +343,13 @@ impl Session {
     ) -> Result<bool, Interrupt> {
         let mut delay = self.limits.poll;
         let (staged, expected) = loop {
-            let staged = self.read_orders().await?;
+            // The last in-flight poll can finish after the retry deadline,
+            // but the whole pass gets at most one REST timeout of grace.
+            let staged = timeout_at(episode.deadline() + HANDSHAKE_TIMEOUT, self.read_orders())
+                .await
+                .map_err(|_| {
+                    Interrupt::Failed(ExecutionError::new("Hyperliquid recovery read timed out"))
+                })??;
             let projected = self.projection(staged.as_ref())?;
             let reply = projected.map_or(Reply::Failed, Reply::Projection);
             let actions = episode.reply(reply).map_err(|error| {
@@ -328,7 +370,7 @@ impl Session {
                 break (staged, expected);
             }
             if actions.contains(&Action::CancelMarket)
-                && let Err(error) = self.rest.cancel_resting(&mut self.orders).await
+                && let Err(error) = self.recovery_sweep().await
             {
                 eprintln!("Hyperliquid recovery sweep failed: {error}");
             }
@@ -337,10 +379,15 @@ impl Session {
         };
         let mut delay = self.limits.poll;
         loop {
-            let read = self.rest.position(&self.orders).await;
+            let request = self.rest.position_request(&self.orders);
+            let mut schedule = SweepSchedule::new(self.limits.poll);
+            let read = self
+                .protected_info(&mut schedule, request)
+                .await
+                .and_then(|state| super::Rest::parse_position(&self.orders, &state));
             // Sweep even on a failed account read. An intermediate empty
             // book cannot replace this check, including on idle reconnects.
-            let book_empty = match self.rest.cancel_resting(&mut self.orders).await {
+            let book_empty = match self.recovery_sweep().await {
                 Ok(0) => true,
                 Ok(count) => {
                     eprintln!("Hyperliquid still showed {count} resting orders");
@@ -397,14 +444,18 @@ impl Session {
     }
 
     /// The account's fills from `since_ms` on, every page.
-    async fn fills_since(&self, since_ms: u64) -> Result<Vec<Value>, String> {
+    async fn fills_since(
+        &mut self,
+        since_ms: u64,
+        schedule: &mut SweepSchedule,
+    ) -> Result<Vec<Value>, String> {
         let mut fills: Vec<Value> = Vec::new();
         let mut start = since_ms;
         loop {
             let request = json!({
                 "type": "userFillsByTime", "user": self.rest.account, "startTime": start,
             });
-            let reply = self.rest.info(request).await?;
+            let reply = self.protected_info(schedule, request).await?;
             let page = reply
                 .as_array()
                 .ok_or_else(|| format!("Hyperliquid userFillsByTime: unexpected reply {reply}"))?;
@@ -446,7 +497,7 @@ impl Session {
                     }
                     // An empty intermediate snapshot cannot replace the final
                     // check after position confirmation.
-                    if let Err(error) = self.rest.cancel_resting(&mut self.orders).await {
+                    if let Err(error) = self.recovery_sweep().await {
                         eprintln!("Hyperliquid recovery sweep failed: {error}");
                     }
                     next_sweep.as_mut().reset(Instant::now() + self.limits.poll);
