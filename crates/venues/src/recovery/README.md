@@ -105,12 +105,14 @@ Run `cargo test -p monte-venues --lib generated_` for the deterministic
 They use exchange facts as the expected outcome. Changing the delivery
 schedule must preserve the outcome even if intermediate events differ.
 
-- Each venue replays two equal-sized executions and cancellation of the
-  remainder. The generator enumerates six delivery orders, four page
-  partitions, single or duplicate records and uninterrupted or interrupted
-  delivery. Within a page the adapter determines the processing order.
-  All 96 schedules per venue require exactly two distinct fills, one
-  closure and progress once all evidence arrives.
+- Each venue replays the same order history under 96 delivery schedules.
+  One buy order receives two equal-sized fills, then the venue cancels the
+  remainder. The generator varies the order of the three reports (6 ways),
+  page boundaries (4 ways), duplication (2 ways) and connection loss
+  (2 ways). Within a page the adapter determines the processing order.
+  Every schedule requires exactly two distinct fills, one closure and
+  progress once all evidence arrives. Separate worker tests exercise
+  socket timing and shutdown during network requests.
 - Extended, Travix, Lighter and QFEX exercise their recovery adapters,
   including a failed read after reconnect. Hyperliquid exercises native
   order settlement. Aster exercises its offline V3 translation and checks
@@ -212,7 +214,11 @@ operations. The shutdown signal interrupts recovery only. It does not
 guarantee that the exchange received or honored the closing cancels.
 
 - Hyperliquid keeps the dead-man switch armed on interruption, including
-  when a re-arm reply is outstanding. The closing socket attempt, REST
+  when a re-arm reply is outstanding. The session retains updates received
+  while subscribing or waiting for cancel replies. If shutdown interrupts
+  the handshake, the worker applies those updates before cleanup so it can
+  cancel an order by ID even when REST has yet to list it.
+  The closing socket attempt, REST
   discovery, each REST cancel batch and the empty-book confirmation each
   get one poll interval. The REST sweep still runs if the socket fails.
 - Lighter reads a fresh nonce before sweeping outstanding orders. When a
@@ -234,7 +240,9 @@ A REST row can belong to an unanswered modify. The worker keeps targeting
 that ID during protective sweeps while history determines ownership.
 Terminal evidence ends cancellation retries. The tracker compares the
 original and executed sizes of a cancellation with the current group plan
-by exchange ID. The plan uses the shared `FillProgress` checks for each ID.
+by exchange ID. It retains cancellation sizes even for orders that closed
+during the outage and appear only in history. The plan uses the shared
+`FillProgress` checks for each ID.
 Discarding a plan leaves the observation intact. Conflicting sizes or an
 unexplained partial execution block resumption even if net inventory matches.
 The tracker remembers recent completed fills across all time-in-force
@@ -258,11 +266,22 @@ rejects a projection. A grouped episode rejects individual snapshots.
 The manager gives the account check its own retry budget. Each
 `Reply::Account` must confirm the projected position and a fresh empty
 book in the same pass. A replacement socket requires a new projection
-within the remaining budget. The worker commits staged groups only after
-confirmation, then re-arms protection if enabled and drains commands.
-Shutdown and fatal cleanup stay in the worker.
+within the remaining budget.
 
-## Lighter experiment
+After account confirmation the [worker](../hyperliquid/live/recovery.rs)
+drains commands and re-arms protection if enabled. It processes queued
+socket updates and checks the group plan again. Even offsetting executions
+can invalidate the plan while leaving the projected position unchanged.
+The socket check can wait for a Pong write, so the worker drains commands
+again immediately before `Reply::Drained`. It refuses queued submissions and
+replacements with `Reconnecting`. Only after the manager authorizes resume
+does the worker commit staged groups and publish their events.
+
+**Known limitation.** A `filled` update without a client ID can stop recovery
+for an ambiguous modify even when history and trades already account for
+the full fill. The tracker currently treats that update as unexpected.
+
+## Lighter
 
 After rejecting unsent placements, the worker seeds the ledger with every
 sent order, prior executions, pending cancellations and any terminal totals
@@ -272,14 +291,21 @@ The session tracker remembers pre-session trade IDs and the executions it
 counted during this session. A replay must agree on client index, side,
 size and price, plus exchange index, liquidity and fee rate when both
 reports supply them. The tracker checks the same facts for live updates
-and recovery reads, including after the order leaves the book.
+and recovery reads, including after the order leaves the book. It retains
+optional fields as they arrive. For example, if a replay first supplies an
+exchange order index, the adapter checks it against the order’s identity
+without counting the fill again. A conflicting index stops recovery.
 
 Single-key recovery sweeps the market. Split-key recovery targets resting
 candidates on their original API keys and omits IOC orders from cancellation.
-Each targeted key independently reads its nonce on reconnect and refreshes
-it after a failed send. Batches on that key remain sequential. Other keys
-can send during a stalled nonce lookup or cancel. An idle key refreshes
-its nonce through the normal trading loop when it next has work.
+The [worker](../lighter/live/recovery.rs) starts the sweep once the primary
+socket connects and repeats it while the taker socket reconnects.
+Each targeted key independently reads its nonce on reconnect. If a REST
+sweep loses its reply, the worker removes that request from the in-flight
+list and refreshes the affected key’s nonce before retrying. It still needs
+evidence of each order’s outcome. Batches on that key remain sequential.
+Other keys can send during a stalled nonce lookup or cancel. An idle key
+refreshes its nonce through the normal trading loop when it next has work.
 
 Both paths still account for IOC fills. During a slow read, the manager
 supplies another sweep only while an active order can rest. A pending
@@ -293,17 +319,19 @@ history start and settlement budget.
 Order reports and trade updates received during subscription or between
 order reads join the next REST batch, even across another disconnect.
 The subscription trade snapshot can include prior sessions and is ignored.
-Only the active orders endpoint certifies the current book. Socket updates
-cannot substitute for a successful history read. New account evidence
-during the position check or final drain invalidates that request and
-requires another read within the original deadline.
+Only the active orders endpoint certifies the current book. An unknown
+socket open invalidates the current book check. A fresh empty read clears
+that concern. An unmanaged order still present in the active list stops
+recovery. Socket updates cannot substitute for a successful history read.
+New account evidence during the position check or final drain invalidates
+that request and requires another read within the original deadline.
 
 An unanswered placement can now stop the worker even when the account
 looks flat. The previous worker inferred rejection at timeout. The new
 worker needs definitive evidence. Shutdown and fatal cleanup still use
 the existing worker paths.
 
-## QFEX experiment
+## QFEX
 
 The [worker](../qfex/live/recovery.rs) uses the keep policy after a Trade
 WebSocket disconnect. It restores the configured cancel-on-disconnect
@@ -321,10 +349,28 @@ publishes the native replacement pair. Trades without client IDs wait for
 a binding and retain fees and timestamps. The ledger checks the trade side
 when the binding arrives.
 
+A definitive placement rejection can resolve an unanswered submission by
+client ID alone. For a post-only order with no acknowledgment or cancel
+request, the adapter interprets a zero-fill `CANCELLED` on entry as a
+rejection because the order would have crossed the book. It applies
+`SET_REDUCE_ONLY_ALL` conversions before translating a modify rejection,
+so the rejection reflects the state of the parent that remains on the book.
+
 An absent order, an unresolved modify or a missing final quantity can now
 cause a stop even with a matching position. Cleanup uses per-order cancels
 on the available socket. Pending modifies use the common client ID. The
 worker never issues an account-wide cancel.
+
+**Known limitations**
+
+- A queued cancellation carrying only an exchange ID can stop recovery if
+  the active-orders response first links that ID to a client in the same
+  batch. The adapter looks up the cancellation before the ledger receives
+  the new binding.
+- When executions from different reads become attributable together,
+  QFEX can publish them in discovery order. The total position is correct,
+  but the earlier execution can carry `left_book` because QFEX does not
+  supply the ledger with execution timestamps for sorting.
 
 ## Aster offline experiment
 
@@ -453,10 +499,11 @@ A terminal report for the entire quantity with missing trades produces
 `PendingFill` once and blocks readiness until the trades arrive. A confirmed
 cancellation with all trades accounted for produces `Accepted`.
 
-Hyperliquid tracks unexpected opens by venue ID until the adapter supplies
-explicit cancellation evidence in `canceled_untracked`. An empty book alone
-cannot clear those IDs. The worker must escalate unexpected executions.
-Hyperliquid repeats the market sweep on failed reads or incomplete history.
+The live Hyperliquid worker tracks unexpected opens by venue ID in its
+`RecoveryBook`. An empty book alone cannot clear those IDs. The worker
+requires terminal evidence and must account for any executions before it
+can report a projection. It repeats the market sweep on failed reads or
+incomplete history.
 The worker owns the timing of sweeps during backoff. A current settlement
 poll already in flight can finish at or after the retry deadline and start
 the position budget if it settles the orders. It cannot start another

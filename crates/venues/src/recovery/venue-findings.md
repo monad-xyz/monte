@@ -7,10 +7,10 @@ both unsafe resumes and unnecessary stops.
 
 This comparison covers [Extended](https://github.com/monad-xyz/monte/pull/1080),
 [Travix](https://github.com/monad-xyz/monte/pull/1083),
-[Hyperliquid at 55fc6a22](https://github.com/monad-xyz/monte/pull/1100),
-the Lighter and [QFEX](../qfex/recovery.rs) experiments and [offline Aster recovery](aster.rs).
-It distinguishes regression coverage from open
-review findings. The workers still own shutdown and fatal cleanup.
+[Hyperliquid, Lighter and QFEX](https://github.com/monad-xyz/monte/pull/1100)
+and [offline Aster recovery](aster.rs). The five live workers own shutdown
+and fatal cleanup. The [recovery guide](README.md) describes how each
+worker decides when it can resume trading.
 
 | Venue | Recovery decision | What the integration established | Remaining limit |
 | --- | --- | --- | --- |
@@ -35,6 +35,10 @@ The previous worker settled absent orders before replaying buffered
 reports. Tests now cover stale opens overtaken by cancellations, a lost
 placement reply with flat inventory, missing executions after a published
 closure, and a trade that survives socket loss before attribution.
+The [adapter](../qfex/recovery.rs) also recognizes definitive placement
+rejections without an exchange ID and applies reduce-only conversions
+before translating modify rejections.
+
 A live rollout still needs evidence of how to obtain final quantities
 after cancel-on-disconnect. Without it, an ordinary disconnect can stop
 the worker. Per-order cleanup also depends on having a usable socket.
@@ -57,15 +61,21 @@ The [session tracker](../lighter/orders/updates.rs) used to discard every
 previously seen trade ID, including contradictory replays after reconnect.
 It now retains the facts behind fills published during this session, even
 after the order is gone. Only pre-session trades retain ID-only filtering.
-Recovery validates the full trade batch before the ledger commits it.
+A replay can add an exchange order index, maker status or fee rate.
+The tracker retains these facts across sparse replays. The adapter checks
+a newly learned index against the order even if the fill was already
+counted. Recovery validates the full trade batch before the ledger commits it.
 The [regressions](../lighter/order_entry_tests.rs) cover changes across
 episodes, conflicting socket and REST prices, and a malformed second trade
 that previously left inventory changed.
 
 ## Generated replay results
 
-The [shared schedules](generated.rs) exercise six individual-order examples.
-The following regressions run in the default suite. Run them separately with
+The [shared schedules](generated.rs) replay one history across six venues.
+Each venue receives 96 variations of two fills and a cancellation. Run
+`cargo test -p monte-venues --lib generated_recovery_history` to exercise
+those schedules. The following additional regressions run in the default
+suite. Run them separately with
 `cargo test -p monte-venues --lib generated_counterexample`.
 
 | Trace | Previously observed | Current behavior |
@@ -92,6 +102,9 @@ local HTTP and WebSocket servers.
   The tests hold status and position replies, reject the first cancellation
   and require another attempt on the same order before releasing the reply.
   An earlier timestamp discovered mid-read also requires a wider history read.
+  Other tests queue offsetting partial cancellations during position checks
+  and re-arm. The worker rechecks the staged group before committing it and
+  drains stale commands after the last socket check.
 - [Lighter](../lighter/order_entry_tests.rs) retains a socket-only cancellation
   through a second disconnect. A duplicated execution on the replacement
   socket releases one fill and one expiry. Subscription evidence alone
@@ -99,17 +112,24 @@ local HTTP and WebSocket servers.
   queued when REST returns, the ledger rejects the batch before publishing
   an expiry. If it arrives during position confirmation, the worker drops
   that check and reconciles the new evidence within the same deadline.
+  An unknown socket open requires a new active-orders read. If the order
+  still rests, recovery stops.
 - Lighter holds the inactive orders reply
   and checks for a second market sweep. Split-key tests stall a nonce read
   or a cancel send on one key and check that the other key targets its own
-  pre-disconnect order before the stalled reply is released.
+  pre-disconnect order before the stalled reply is released. They also
+  hold the taker handshake while the maker cancellation proceeds and
+  verify that a lost REST sweep reply cannot block later submissions.
 - Extended tests disconnect during re-arm and a stalled switch refresh.
   Uncertain exposure keeps protection armed on shutdown.
 
 Hyperliquid and Lighter use the [queue shutdown signal](../live_session.rs)
 during recovery. Tests hold network replies through worker exit, including
 a Hyperliquid subscription, status lookup and re-arm, and a Lighter history
-lookup and cancellation send. The shared test fills the queue and closes it
+lookup and cancellation send. Hyperliquid also receives an open before
+the last subscription acknowledgment, then shuts down while the cancel
+reply is pending. Cleanup cancels that ID even though REST never lists it.
+The shared test fills the queue and closes it
 while a recovery result is ready. Other commands and socket frames still
 wait for the worker to service them during recovery.
 
@@ -120,3 +140,11 @@ within budget, require progress. Compare signed inventory, trade IDs, final
 quantities, live exposure and cancel outcomes across equivalent histories.
 Only require event ordering where it has a causal consequence, such as
 acceptance before a fill or a deferred expiry after the last missing fill.
+
+## Deferred findings
+
+| Venue | Remaining case | Consequence |
+| --- | --- | --- |
+| [Hyperliquid](README.md#hyperliquid) | A socket `filled` update omits the client ID for an ambiguous modify whose fills are already accounted for. | The tracker can stop recovery despite consistent history and trades. |
+| [QFEX](README.md#qfex) | A cancellation names only an exchange ID first linked to the client in the same batch. | The adapter can stop recovery before the ledger learns the link. |
+| [QFEX](README.md#qfex) | An earlier trade arrives in the read that identifies a later, previously unbound trade. | Both trades count, but discovery order can put `left_book` on the earlier execution. |
