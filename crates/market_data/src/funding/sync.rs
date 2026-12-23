@@ -328,12 +328,7 @@ fn longest_interval(venue: &str) -> u64 {
 
 // Check the observed settlement cadence, allowing changes in interval and
 // exchange timestamp jitter. Never extrapolate today's interval over history.
-fn uncovered_days(
-    venue: &str,
-    rows: &[Settlement],
-    start: u64,
-    end: u64,
-) -> Result<BTreeSet<u64>> {
+fn uncovered_days(venue: &str, rows: &[Settlement], start: u64, end: u64) -> Result<BTreeSet<u64>> {
     let longest = longest_interval(venue);
     let first = rows.first().context("no funding settlements returned")?;
     let last = rows.last().unwrap();
@@ -367,12 +362,19 @@ fn uncovered_days(
         // A longer final interval may hide a skipped settlement just before
         // midnight. Withhold the affected days until the next interval can
         // distinguish a cadence change from an isolated gap.
-        let missed_step = prev.filter(|&n| n < hours && (next.is_none() || next == prev));
+        let missed_step = match prev {
+            // A leading daily interval can hide two missing Kalshi settlements.
+            // Use the following interval when there is no earlier cadence.
+            None if venue == "KALSHI" && hours == 24 && next == Some(8) => Some(8),
+            Some(n) if n < hours && (next.is_none() || next == prev) => Some(n),
+            _ => None,
+        };
         let known = matches!(hours, 1 | 2 | 4 | 8) || hours == longest;
         if !known || missed_step.is_some() {
             let step = missed_step.unwrap_or(1);
             let left = slot(rows[i].timestamp_ns);
-            let right = slot(rows[i + 1].timestamp_ns);
+            // Use the normalized interval so a 25-hour day doesn't add a third gap.
+            let right = left + hours;
             for h in (left + step..right).step_by(step as usize) {
                 gaps.insert(h * HOUR / DAY * DAY);
             }
@@ -798,6 +800,10 @@ mod tests {
         // A skipped settlement still withholds its day.
         assert_eq!(kalshi(&[20, 44, 92], 93), BTreeSet::from([3 * DAY]));
         assert_eq!(kalshi(&[4, 12, 28, 36], 36), BTreeSet::from([DAY]));
+        assert_eq!(kalshi(&[4, 28, 36, 44], 44), BTreeSet::from([DAY]));
+        assert_eq!(kalshi(&[4, 27, 35], 35), BTreeSet::from([DAY]));
+        assert_eq!(kalshi(&[4, 29, 37], 37), BTreeSet::from([DAY]));
+        assert_eq!(kalshi(&[20, 44, 52], 52), BTreeSet::from([2 * DAY]));
     }
 
     #[test]
