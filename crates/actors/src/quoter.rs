@@ -243,13 +243,22 @@ impl Actor for Quoter {
     /// its side. Of several acknowledged together on one side, only the
     /// newest does: each would otherwise cancel the rest, newest included.
     fn on_order_events(&self, ctx: &ActorContext, events: &[&ActorOrderEvent]) -> Vec<OrderIntent> {
-        let superseded_ack = |index: usize, event: &ActorOrderEvent| {
-            self.num_levels == 1
-                && self.price_change_mode == QuoterPriceChangeMode::SubmitThenCancel
-                && event.event == ActorOrderEventKind::Accepted
-                && events[index + 1..].iter().any(|later| {
-                    later.event == ActorOrderEventKind::Accepted && later.side == event.side
-                })
+        let superseded = |index: usize, event: &ActorOrderEvent| {
+            if self.num_levels != 1
+                || self.price_change_mode != QuoterPriceChangeMode::SubmitThenCancel
+            {
+                return false;
+            }
+            // An acknowledgment already cancels the other orders on its side.
+            // A retry in the same group must not cancel the acknowledged order.
+            let candidates = match event.event {
+                ActorOrderEventKind::Accepted => &events[index + 1..],
+                ActorOrderEventKind::CancelRejected { .. } => events,
+                _ => return false,
+            };
+            candidates.iter().any(|other| {
+                other.event == ActorOrderEventKind::Accepted && other.side == event.side
+            })
         };
         order_event_intents(
             self,
@@ -257,7 +266,7 @@ impl Actor for Quoter {
             events
                 .iter()
                 .enumerate()
-                .filter(|(index, event)| !superseded_ack(*index, event))
+                .filter(|(index, event)| !superseded(*index, event))
                 .map(|(_, event)| *event),
         )
     }
@@ -297,6 +306,11 @@ impl Actor for Quoter {
             {
                 self.on_signal_update(ctx)
             }
+            ActorOrderEventKind::CancelRejected { .. }
+                if self.price_change_mode == QuoterPriceChangeMode::SubmitThenCancel =>
+            {
+                self.retry_refused_cancel(ctx, event)
+            }
             _ => Vec::new(),
         }
     }
@@ -320,21 +334,25 @@ impl Quoter {
                 return;
             }
         };
-        let raw_price = match side {
-            Side::Buy => fair_value * (1.0 - edge_bps / 10_000.0),
-            Side::Sell => fair_value * (1.0 + edge_bps / 10_000.0),
-        };
+        let raw_price = quote_price(side, fair_value, edge_bps);
         if self.num_levels > 1 {
             self.sync_levels(ctx, side, raw_price, edge_bps, intents);
             return;
         }
+        let Some((price, quantity)) = self.desired_limit(ctx, side, raw_price) else {
+            self.cancel_side(ctx, side, intents);
+            return;
+        };
+        self.sync_limit_side(ctx, side, price, quantity, edge_bps, intents);
+    }
+
+    fn desired_limit(&self, ctx: &ActorContext, side: Side, raw_price: f64) -> Option<(f64, f64)> {
         let price = match side {
             Side::Buy => round_down_to_tick(raw_price, self.price_grid(ctx)),
             Side::Sell => round_up_to_tick(raw_price, self.price_grid(ctx)),
         };
         if !(price > 0.0) {
-            self.cancel_side(ctx, side, intents);
-            return;
+            return None;
         }
         let quantity = tradable(
             order_quantity(
@@ -347,7 +365,7 @@ impl Quoter {
             price,
             &ctx.order_rules,
         );
-        self.sync_limit_side(ctx, side, price, quantity, edge_bps, intents);
+        Some((price, quantity))
     }
 
     fn cancel_all(&self) -> Vec<OrderIntent> {
@@ -595,6 +613,52 @@ impl Quoter {
             .collect()
     }
 
+    /// In `SubmitThenCancel`, a refused cancel leaves the old order resting
+    /// beside its replacement. Keep the original if it is the desired quote
+    /// again, otherwise retry its cancel.
+    fn retry_refused_cancel(
+        &self,
+        ctx: &ActorContext,
+        event: &ActorOrderEvent,
+    ) -> Vec<OrderIntent> {
+        let side = event.side;
+        let Some(newest) = side_orders(ctx, side)
+            .filter(|order| replacement_is_live(order.status))
+            .last()
+        else {
+            return self.on_signal_update(ctx);
+        };
+        if newest.internal_order_id == event.internal_order_id || !self.side_allowed(ctx, side) {
+            return self.on_signal_update(ctx);
+        }
+
+        // A fill or another event in the same group can also run on_signal_update.
+        // If fair value reversed, both handlers must keep the original quote.
+        let edges = skewed_edges(&self.params, ctx.instrument_position, ctx.global_position);
+        let edge = match side {
+            Side::Buy => edges.buy_edge_bps,
+            Side::Sell => edges.sell_edge_bps,
+        };
+        let mut intents = Vec::new();
+        if let Some(fair) = ctx.side_fair_value_number(side)
+            && let Some((price, quantity)) =
+                self.desired_limit(ctx, side, quote_price(side, fair, edge))
+            && !same_quote(newest, price, quantity)
+            && side_orders(ctx, side).any(|order| {
+                order.internal_order_id == event.internal_order_id
+                    && replacement_is_live(order.status)
+                    && same_quote(order, price, quantity)
+            })
+        {
+            self.cancel_stale_orders(ctx, side, price, quantity, &mut intents);
+            return intents;
+        }
+        let refused = side_orders(ctx, side)
+            .filter(|order| order.internal_order_id == event.internal_order_id);
+        self.cancel_orders(ctx, refused, &mut intents);
+        intents
+    }
+
     fn submit_limit_side(
         &self,
         ctx: &ActorContext,
@@ -614,6 +678,13 @@ impl Quoter {
             quantity,
             post_only: self.post_only,
         });
+    }
+}
+
+fn quote_price(side: Side, fair_value: f64, edge_bps: f64) -> f64 {
+    match side {
+        Side::Buy => fair_value * (1.0 - edge_bps / 10_000.0),
+        Side::Sell => fair_value * (1.0 + edge_bps / 10_000.0),
     }
 }
 

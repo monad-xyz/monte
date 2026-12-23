@@ -143,6 +143,17 @@ impl Quoter {
             {
                 self.on_signal_update(ctx)
             }
+            // As with one level: the stale level still rests beside its
+            // replacement.
+            ActorOrderEventKind::CancelRejected { .. }
+                if matches!(
+                    self.price_change_mode,
+                    QuoterPriceChangeMode::CancelAndSubmit
+                        | QuoterPriceChangeMode::SubmitThenCancel
+                ) =>
+            {
+                self.on_signal_update(ctx)
+            }
             _ => Vec::new(),
         }
     }
