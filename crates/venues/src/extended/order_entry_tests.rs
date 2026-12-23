@@ -1872,3 +1872,26 @@ fn cumulative_fill_above_terminal_total_is_invalid_in_either_order() {
         assert!(tracker.index_snapshot(&rows[1..]).is_err());
     }
 }
+
+#[test]
+fn rejection_before_reconnect_rules_out_later_fill_reports() {
+    for status in ["REST", "REJECTED", "CANCELLED"] {
+        let mut tracker = super::orders::OrderTracker::new("BTC-USD".into(), 0.1);
+        let req = submit_req("a", Side::Buy, 1.0, 2.0, true);
+        let ext = tracker.register_submit(&req);
+        if status == "REST" {
+            tracker.mark_rejected(&req.internal_order_id).unwrap();
+        } else {
+            let rejected = serde_json::from_value(json!({
+                "id": 1, "externalId": ext, "market": "BTC-USD", "status": status,
+                "statusReason": "POST_ONLY_FAILED"
+            })).unwrap();
+            tracker.on_order_update(&rejected, 1).unwrap();
+        }
+        let late = serde_json::from_value(json!({
+            "id": 1, "externalId": ext, "market": "BTC-USD", "status": "FILLED"
+        })).unwrap();
+        let err = tracker.remember_reports(vec![late]).unwrap_err();
+        assert!(err.to_string().contains("inconsistent terminal quantity"), "{err}");
+    }
+}

@@ -50,9 +50,11 @@ An open order, a private update or a trade can bind a client ID to its venue ID.
 If an order disappears, `GET /api/v1/order/history` can supply a terminal
 status and cumulative size. The worker submits attributable trades and
 private reports to the ledger before waiting for history. A complete fill
-can therefore avoid history entirely. When an uncertain placement has a
-trade or report without a client ID, history may be needed first to identify
-the order. The worker reads up to 100 recent history rows
+can therefore avoid history entirely. Before validating open orders the
+worker indexes buffered history and private reports. When an uncertain
+placement has a trade without a client ID, the worker keeps its wire record
+across socket loss and asks history for the missing identity. Other trades
+on the same page can publish immediately. The worker reads up to 100 recent history rows
 and 100 recent trades per pass. A missing row never proves cancellation.
 An unresolved order at the deadline triggers a best-effort sweep and stops
 the session. If a trade first establishes identity, the adapter emits acceptance
@@ -72,7 +74,11 @@ the replay window on every read.
 | Uncertain | Yes | Resolve placement. An empty read alone cannot do this. |
 | Accepted | Yes | Confirm it resting in this read under a keep policy, or establish closure. |
 | Closed | No | Account for the exact final cumulative fill size. |
-| Rejected | No | None. An acceptance or fill contradicts the rejection. |
+| Rejected | No | The exact fill total is zero. An acceptance or positive fill report contradicts the rejection. |
+
+An unattributed execution reserves its trade ID, venue order ID and quantity
+in the ledger. Only an attributed fill matching those facts clears the
+reservation. A later page that omits the trade cannot allow trading to resume.
 
 An order may have multiple observations in one batch. Acknowledgments
 establish identity, while only the current open-orders read can confirm

@@ -58,6 +58,15 @@ pub(crate) struct Fill {
     pub(crate) quantity: u64,
 }
 
+// A venue trade whose internal order ID is still being resolved. Adapters
+// retain its wire metadata and resubmit it as a Fill once attributed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnattributedFill {
+    pub(crate) trade: String,
+    pub(crate) venue: VenueOrderId,
+    pub(crate) quantity: u64,
+}
+
 #[derive(Debug)]
 pub(crate) enum Status {
     // A cumulative lower bound is independent of acceptance and book freshness.
@@ -77,6 +86,7 @@ pub(crate) struct Snapshot {
     // Preserve independent observations until the ledger validates the batch.
     pub(crate) orders: Vec<(Id, Status)>,
     pub(crate) fills: Vec<Fill>,
+    pub(crate) unattributed: Vec<UnattributedFill>,
     // Explicit cancellation evidence for orders without a local request.
     pub(crate) canceled_untracked: BTreeSet<VenueOrderId>,
     // False for incomplete pagination or unresolved attribution (including

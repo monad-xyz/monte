@@ -440,7 +440,9 @@ impl SessionState {
         let (child_ext, parent_ext) = self.tracker.register_replace(&req);
         let Some(parent_ext) = parent_ext else {
             let child_id = req.submit.internal_order_id.clone();
-            self.tracker.mark_terminal(&child_id);
+            if let Err(err) = self.tracker.mark_rejected(&child_id) {
+                return Some(fatal(err));
+            }
             self.untimed.not_sent(output, &child_id);
             let ts = now_timestamp_ns();
             output.emit(OrderEvent::Rejected {
@@ -465,9 +467,11 @@ impl SessionState {
         reason: RejectReason,
         replace_parent: Option<&monte_core::InternalOrderId>,
         output: &WorkerOutput,
-    ) {
+    ) -> Option<SessionEnd> {
         let ts = now_timestamp_ns();
-        self.tracker.mark_terminal(&id);
+        if let Err(err) = self.tracker.mark_rejected(&id) {
+            return Some(fatal(err));
+        }
         if let Some(parent_id) = replace_parent
             && !matches!(reason, RejectReason::ReplacedOrderGone)
         {
@@ -485,6 +489,7 @@ impl SessionState {
             reason,
             transaction_hash: None,
         });
+        None
     }
 
     async fn handle_submit(
@@ -504,16 +509,14 @@ impl SessionState {
             Ok(p) => p,
             Err(reason) => {
                 self.untimed.not_sent(output, &id);
-                self.emit_submit_reject(id, reason, parent_id.as_ref(), output);
-                return None;
+                return self.emit_submit_reject(id, reason, parent_id.as_ref(), output);
             }
         };
         let qty_str = match self.units.format_qty(req.quantity, req.price) {
             Ok(q) => q,
             Err(reason) => {
                 self.untimed.not_sent(output, &id);
-                self.emit_submit_reject(id, reason, parent_id.as_ref(), output);
-                return None;
+                return self.emit_submit_reject(id, reason, parent_id.as_ref(), output);
             }
         };
 
@@ -548,13 +551,12 @@ impl SessionState {
             Ok(s) => s,
             Err(err) => {
                 self.untimed.not_sent(output, &id);
-                self.emit_submit_reject(
+                return self.emit_submit_reject(
                     id,
                     RejectReason::InvalidOrder(format!("Extended signing failed: {err}")),
                     parent_id.as_ref(),
                     output,
                 );
-                return None;
             }
         };
 
@@ -599,8 +601,7 @@ impl SessionState {
             }
             Ok((status, text)) => {
                 if let Some(reason) = parse_rest_reject(status, &text, is_replace, false) {
-                    self.emit_submit_reject(id, reason, parent_id.as_ref(), output);
-                    return None;
+                    return self.emit_submit_reject(id, reason, parent_id.as_ref(), output);
                 }
                 if let Ok(env) = serde_json::from_str::<ApiEnvelope<PlaceOrderData>>(&text)
                     && let Some(data) = env.data

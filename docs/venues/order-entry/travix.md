@@ -84,6 +84,9 @@ A live cancellation without a final cumulative quantity starts recovery
 immediately. The worker waits for outstanding fills before publishing that
 cancellation. The worker reconciles attributable trades and private updates
 before waiting for history. A full fill can settle an order on its own.
+If another trade on the same page needs an order ID lookup, the worker
+retains that trade across reconnects and blocks resumption until it can
+attribute the execution.
 
 An empty book and a matching position cannot rule out offsetting fills.
 A lost cancel stays unresolved until the venue confirms a terminal outcome

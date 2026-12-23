@@ -738,20 +738,15 @@ impl Session {
         match step {
             Step::Read => {
                 let open = self.monitor(socket, updates, rest.open_orders(&token, Some(&pair))).await?;
-                let read = recovery.open(&mut self.orders, &open).map_err(Interrupt::Failed)?;
+                let read = recovery.open(&mut self.orders, &open, updates).map_err(Interrupt::Failed)?;
                 let trades = self.monitor(socket, updates, rest.recent_trades(&token, &pair, 100)).await?;
-                let lookup = recovery.needs_identity(&self.orders, &trades, updates);
-                if lookup {
-                    let rows = self.monitor(socket, updates, rest.order_history(&token, &pair)).await?;
-                    recovery.remember_history(rows);
-                }
                 let events = recovery.reconcile(&mut self.orders, read, &trades, updates, now_timestamp_ns())
                     .map_err(Interrupt::Failed)?;
                 self.output.emit_all(events);
 
                 // Publish attributable executions before waiting for additional
                 // evidence. Carry any terminal reports into the next fresh read.
-                if !lookup && recovery.episode.step == Some(Step::Read)
+                if recovery.episode.step == Some(Step::Read)
                     && recovery.needs_history(&open, &self.orders)
                 {
                     let rows = self.monitor(socket, updates, rest.order_history(&token, &pair)).await?;

@@ -42,6 +42,7 @@ pub(super) fn snapshot(position: i128, orders: Vec<(&str, Status)>) -> Snapshot 
             .map(|(id, status)| (id.into(), status))
             .collect(),
         fills: vec![],
+        unattributed: vec![],
         canceled_untracked: BTreeSet::new(),
     }
 }
@@ -1161,4 +1162,50 @@ fn stale_reports_and_duplicate_trades_cannot_erase_a_missing_fill() {
     last.fills.push(late.clone());
     assert_eq!(reply(&mut m, 4, Reply::Snapshot(last)),
         [Action::Filled(late), Action::Request(5, Step::Drain)]);
+}
+
+#[test]
+fn rejection_and_positive_cumulative_fills_conflict_before_publication() {
+    for reverse in [false, true] {
+        let mut m = connected(Policy::Keep, vec![buy("a")]);
+        let mut read = snapshot(0, vec![("a", Status::Rejected), ("a", Status::Reported(1))]);
+        if reverse {
+            read.orders.reverse();
+        }
+        assert_eq!(
+            reply(&mut m, 2, Reply::Snapshot(read)),
+            [Action::CancelMarket, Action::Stop("inconsistent terminal quantity")]
+        );
+    }
+}
+
+#[test]
+fn an_unattributed_trade_blocks_resume_until_the_same_execution_is_identified() {
+    for conflict in [false, true] {
+        let mut m = connected(Policy::Keep, vec![buy("a"), buy("b")]);
+        let open = || ("b", Status::Open("b".into()));
+        let mut page = snapshot(10, vec![open()]);
+        let known = fill("a", "known", 10);
+        page.fills.push(known.clone());
+        page.unattributed.push(UnattributedFill {
+            trade: "pending".into(), venue: "b".into(), quantity: 3,
+        });
+        assert_eq!(
+            reply(&mut m, 2, Reply::Snapshot(page)),
+            [Action::Accepted("a".into(), "a".into()), Action::Filled(known), Action::Accepted("b".into(), "b".into()), Action::Request(3, Step::Read)]
+        );
+        assert_eq!(
+            reply(&mut m, 3, Reply::Snapshot(snapshot(10, vec![open()]))),
+            [Action::Request(4, Step::Read)]
+        );
+        let mut resolved = snapshot(13, vec![open()]);
+        let late = fill("b", "pending", if conflict { 4 } else { 3 });
+        resolved.fills.push(late.clone());
+        let actions = reply(&mut m, 4, Reply::Snapshot(resolved));
+        if conflict {
+            assert_eq!(actions, [Action::CancelMarket, Action::Stop("conflicting trade ID")]);
+        } else {
+            assert_eq!(actions, [Action::Filled(late), Action::Request(5, Step::Drain)]);
+        }
+    }
 }

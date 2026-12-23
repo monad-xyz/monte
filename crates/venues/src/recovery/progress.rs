@@ -51,6 +51,12 @@ impl FillProgress {
         Ok(())
     }
 
+    // Definitive non-placement is a final total of zero. Apply the same
+    // constraint whether the fill evidence arrives before or after rejection.
+    pub(crate) fn reject(&mut self) -> Result<(), &'static str> {
+        self.observe(0, 0, true)
+    }
+
     pub(crate) fn execute(&mut self, quantity: u64, fill: u64) -> Result<(), &'static str> {
         if fill == 0 || fill > self.total.unwrap_or(quantity).saturating_sub(self.executed) {
             return Err("invalid fill quantity");

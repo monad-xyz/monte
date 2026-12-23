@@ -2,7 +2,7 @@
 //! fees and timestamps, and publish only the actions from a validated batch.
 use super::*;
 use crate::recovery::{
-    Action, CancelOutcome, Fill, Order, OrderState, Reply, Snapshot, Status,
+    Action, CancelOutcome, Fill, Order, OrderState, Reply, Snapshot, Status, UnattributedFill,
     keep::{KeepRecovery, size, units},
 };
 use tokio::time::Instant;
@@ -12,6 +12,7 @@ pub(in crate::travix) struct Recovery {
     step: f64,
     reports: Vec<(InternalOrderId, Status)>,
     history: Vec<WsOrderUpdate>,
+    pending_trades: HashMap<String, UserTradeRecord>,
     timestamps: HashMap<InternalOrderId, u64>,
 }
 
@@ -70,6 +71,7 @@ impl Recovery {
             step,
             reports: Vec::new(),
             history: Vec::new(),
+            pending_trades: HashMap::new(),
             timestamps: HashMap::new(),
         })
     }
@@ -80,10 +82,11 @@ impl Recovery {
         &mut self,
         orders: &mut TravixOrders,
         open: &[OpenOrderRecord],
+        updates: &[WsOrderUpdate],
     ) -> Result<Snapshot, ExecutionError> {
+        self.index_reports(orders, updates)?;
         let mut snapshot = Snapshot {
             book_empty: Some(open.is_empty()),
-            history_complete: true,
             ..Default::default()
         };
         for row in open {
@@ -126,53 +129,19 @@ impl Recovery {
         Ok(snapshot)
     }
 
-    // Only an unbound observation needs history before the first ledger
-    // pass. A client ID on either feed can identify all rows for that order.
-    pub(in crate::travix) fn needs_identity(
+    // Bind identities before checking exposure. A buffered report may be
+    // the only link between a client-less open row and a lost submit.
+    fn index_reports(
         &self,
-        orders: &TravixOrders,
-        trades: &[UserTradeRecord],
+        orders: &mut TravixOrders,
         updates: &[WsOrderUpdate],
-    ) -> bool {
-        if !orders.has_unresolved_submit() {
-            return false;
-        }
-        let known = |venue: &str| {
-            orders.by_venue_id.contains_key(venue) || orders.settled_orders.contains_key(venue)
-        };
-        let mut unbound = HashSet::new();
-        let mut identified = HashSet::new();
-        let mut consider = |venue: String, client: Option<&str>| {
-            if client.is_some_and(|id| !id.is_empty()) {
-                identified.insert(venue);
-            } else if !known(&venue) {
-                unbound.insert(venue);
-            }
-        };
-        for trade in trades {
-            if !orders.seen_trade_ids.contains(&trade.trade_id_str())
-                && (trade.pair_name.is_empty()
-                    || trade.pair_name.eq_ignore_ascii_case(&orders.venue_symbol))
-            {
-                consider(trade.order_id_str(), trade.client_order_id.as_deref());
+    ) -> Result<(), ExecutionError> {
+        for row in self.history.iter().chain(updates) {
+            if orders.matches_market(row) && row.client_order_id.is_some() {
+                orders.bind(&row.order_id_str(), row.client_order_id.as_deref())?;
             }
         }
-        for row in updates {
-            if orders.matches_market(row) {
-                consider(row.order_id_str(), row.client_order_id.as_deref());
-            }
-        }
-        for row in &self.history {
-            if orders.matches_market(row)
-                && row
-                    .client_order_id
-                    .as_ref()
-                    .is_some_and(|id| !id.is_empty())
-            {
-                identified.insert(row.order_id_str());
-            }
-        }
-        !unbound.is_subset(&identified)
+        Ok(())
     }
 
     pub(in crate::travix) fn needs_history(
@@ -180,6 +149,9 @@ impl Recovery {
         open: &[OpenOrderRecord],
         orders: &TravixOrders,
     ) -> bool {
+        if !self.pending_trades.is_empty() {
+            return true;
+        }
         let resting: HashSet<_> = open.iter().map(OpenOrderRecord::order_id_str).collect();
         orders.active.values().any(|order| {
             order.fills.total().is_none()
@@ -266,7 +238,8 @@ impl Recovery {
     ) -> Result<Vec<VenueEvent>, ExecutionError> {
         // A trade may be the only link between a buffered report and an
         // uncertain submission. Resolve those IDs before interpreting status.
-        let trades = orders.sorted_trades(trades);
+        let pending = std::mem::take(&mut self.pending_trades);
+        let trades = orders.sorted_trades(pending.values().chain(trades));
         for trade in &trades {
             if !orders.seen_trade_ids.contains(&trade.trade_id_str())
                 && trade.client_order_id.is_some()
@@ -274,17 +247,23 @@ impl Recovery {
                 orders.bind(&trade.order_id_str(), trade.client_order_id.as_deref())?;
             }
         }
-        // Either feed can supply the client ID missing from the other.
-        // Stage bindings first so the outcome is independent of row order.
-        for row in self.history.iter().chain(updates.iter()) {
-            if orders.matches_market(row) && row.client_order_id.is_some() {
-                orders.bind(&row.order_id_str(), row.client_order_id.as_deref())?;
-            }
-        }
+        self.index_reports(orders, updates)?;
+        // Only a placement without a venue ID can explain a client-less
+        // observation. Keep that evidence across retries, even if it rolls
+        // off the next page. The shared ledger can commit the rest now.
+        let awaiting_id = orders.active.values().any(|o| o.venue_order_id.is_none());
         for row in std::mem::take(&mut self.history) {
             self.report(orders, &row, true)?;
         }
-        for update in updates.drain(..) {
+        for update in std::mem::take(updates) {
+            if awaiting_id
+                && orders.matches_market(&update)
+                && update.client_order_id.as_deref().is_none_or(str::is_empty)
+                && orders.bind(&update.order_id_str(), None)?.is_none()
+            {
+                updates.push(update);
+                continue;
+            }
             self.report(orders, &update, false)?;
         }
         snapshot.orders.append(&mut self.reports);
@@ -296,28 +275,38 @@ impl Recovery {
                 continue;
             }
             let venue = trade.order_id_str();
-            let order = orders
-                .bind(&venue, trade.client_order_id.as_deref())?
-                .ok_or_else(|| {
-                    ExecutionError::new(format!(
-                        "Travix fill {key} belongs to unknown order {venue}"
-                    ))
-                })?;
-            let id = order.internal_order_id.clone();
-            let qty = parse_quantity(&trade.quantity)?;
-            if key.is_empty() {
-                return Err(ExecutionError::new("missing Travix trade ID"));
+            let qty = size(parse_quantity(&trade.quantity)?, self.step)?;
+            if key.is_empty() || venue.is_empty() || qty == 0 {
+                return Err(ExecutionError::new("invalid Travix trade identity or size"));
             }
+            let Some(order) = orders.bind(&venue, trade.client_order_id.as_deref())? else {
+                if awaiting_id && trade.client_order_id.as_deref().is_none_or(str::is_empty) {
+                    snapshot.unattributed.push(UnattributedFill {
+                        trade: key.clone(),
+                        venue: venue.into(),
+                        quantity: qty,
+                    });
+                    self.pending_trades
+                        .entry(key)
+                        .or_insert_with(|| trade.clone());
+                    continue;
+                }
+                return Err(ExecutionError::new(format!(
+                    "Travix fill {key} belongs to unknown order {venue}"
+                )));
+            };
+            let id = order.internal_order_id.clone();
             snapshot.fills.push(Fill {
                 order: id.clone(),
                 trade: key.clone(),
                 venue: venue.into(),
-                quantity: size(qty, self.step)?,
+                quantity: qty,
             });
             if !seen {
                 wire.entry(key).or_insert(trade);
             }
         }
+        snapshot.history_complete = updates.is_empty();
         let actions = self.episode.reply(Reply::Orders(snapshot))?;
         self.publish(orders, actions, wire, now)
     }

@@ -349,6 +349,11 @@ impl OrderTracker {
             }
             self.by_venue_id.insert(msg.id, id.clone());
             order.venue_id = Some(msg.id);
+            if msg.status == "REJECTED"
+                || (msg.status == "CANCELLED" && msg.status_reason.as_deref() == Some("POST_ONLY_FAILED"))
+            {
+                order.fills.reject().map_err(ExecutionError::new)?;
+            }
             let reported = match (msg.status.as_str(), msg.filled_qty.as_deref()) {
                 ("FILLED", _) => order.qty,
                 ("PARTIALLY_FILLED", None) => {
@@ -387,10 +392,12 @@ impl OrderTracker {
         self.orders.values().any(|order| order.fills.missing())
     }
 
-    pub(crate) fn mark_terminal(&mut self, id: &InternalOrderId) {
+    pub(crate) fn mark_rejected(&mut self, id: &InternalOrderId) -> Result<(), ExecutionError> {
         if let Some(order) = self.orders.get_mut(id) {
+            order.fills.reject().map_err(ExecutionError::new)?;
             order.terminal = true;
         }
+        Ok(())
     }
 
     pub(crate) fn has_live_orders(&self) -> bool {

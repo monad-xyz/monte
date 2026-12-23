@@ -433,9 +433,9 @@ impl TravixOrders {
         Ok(())
     }
 
-    fn sorted_trades<'a>(&self, trades: &'a [UserTradeRecord]) -> Vec<&'a UserTradeRecord> {
+    fn sorted_trades<'a>(&self, trades: impl IntoIterator<Item = &'a UserTradeRecord>) -> Vec<&'a UserTradeRecord> {
         let mut sorted: Vec<&UserTradeRecord> = trades
-            .iter()
+            .into_iter()
             .filter(|t| {
                 t.pair_name.is_empty() || t.pair_name.eq_ignore_ascii_case(&self.venue_symbol)
             })

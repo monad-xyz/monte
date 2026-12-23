@@ -138,6 +138,7 @@ impl Bindings {
 pub(super) struct Ledger {
     pub(super) orders: BTreeMap<Id, Order>,
     pub(super) seen: BTreeMap<String, Fill>,
+    pending: BTreeMap<String, UnattributedFill>,
     pub(super) position: i128,
     // Prior fills also reserve IDs for orders closed before the episode.
     bindings: Bindings,
@@ -161,18 +162,18 @@ impl Ledger {
                 return Err("conflicting prior fill");
             }
         }
-        for order in orders {
-            if order.quantity <= order.fills.executed()
-                || order.fills.reported() > order.quantity
-                || ledger
-                    .orders
-                    .insert(order.id.clone(), order.clone())
-                    .is_some()
-            {
+        for mut order in orders.iter().cloned() {
+            if matches!(order.state, OrderState::Rejected) {
+                order.fills.reject()?;
+            }
+            if order.quantity <= order.fills.executed() || order.fills.reported() > order.quantity {
                 return Err("invalid recovery order");
             }
             if let Some(venue) = order.venue() {
                 ledger.bindings.bind(&order.id, venue)?;
+            }
+            if ledger.orders.insert(order.id.clone(), order).is_some() {
+                return Err("invalid recovery order");
             }
         }
         Ok(ledger)
@@ -204,6 +205,11 @@ impl Ledger {
                 Err("conflicting trade ID")
             };
         }
+        if let Some(prior) = self.pending.get(&fill.trade)
+            && (prior.venue != fill.venue || prior.quantity != fill.quantity)
+        {
+            return Err("conflicting trade ID");
+        }
         let order = self
             .orders
             .get_mut(&fill.order)
@@ -222,6 +228,7 @@ impl Ledger {
         order.accept(&fill.venue, out)?;
         order.fills = fills;
         self.position = position;
+        self.pending.remove(&fill.trade);
         self.seen.insert(fill.trade.clone(), fill.clone());
         out.push(Action::Filled(fill.clone()));
         if order.fills.executed() == order.quantity {
@@ -242,6 +249,22 @@ impl Ledger {
     ) -> Result<bool, &'static str> {
         let mut next = self.clone();
         let mut events = vec![];
+        // Reserve trade IDs before committing any attributed fills. A later
+        // page omitting a trade cannot discharge its accounting obligation.
+        for partial in &snapshot.unattributed {
+            if partial.quantity == 0 {
+                return Err("invalid fill quantity");
+            }
+            if let Some(seen) = next.seen.get(&partial.trade) {
+                if seen.venue != partial.venue || seen.quantity != partial.quantity {
+                    return Err("conflicting trade ID");
+                }
+            } else if let Some(old) = next.pending.insert(partial.trade.clone(), partial.clone())
+                && old != *partial
+            {
+                return Err("conflicting trade ID");
+            }
+        }
         for fill in &snapshot.fills {
             next.fill(fill, &mut events)?;
         }
@@ -259,6 +282,7 @@ impl Ledger {
                     if let Some(order) = next.orders.get_mut(id)
                         && order.active()
                     {
+                        order.fills.reject()?;
                         order.state = OrderState::Rejected;
                         events.push(Action::Rejected(id.clone()));
                     }
@@ -284,6 +308,7 @@ impl Ledger {
         let settled = open
             .iter()
             .all(|id| next.orders.get(*id).is_some_and(Order::active))
+            && next.pending.is_empty()
             && snapshot.history_complete
             && next.orders.values().all(|order| {
                 !order.fills.missing()
