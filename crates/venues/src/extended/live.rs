@@ -645,7 +645,7 @@ impl SessionState {
             &self.tracker, self.starting_position + self.tracker.filled_net_qty, deadline,
         ).map_err(Interrupt::Failed)?;
         let mut socket = None;
-        while let Some(step) = recovery.step {
+        while let Some(step) = recovery.episode.step {
             if step == Step::Connect {
                 socket = with_switch_refresh(&rest, &mut refresh, None, async {
                     retry_until_or_shutdown(
@@ -672,7 +672,7 @@ impl SessionState {
                     let Some(snapshot) = with_switch_refresh(
                         &rest, &mut refresh, Some((&mut updates, ws)), read,
                     ).await? else {
-                        recovery.lost().map_err(Interrupt::Failed)?;
+                        recovery.episode.lost().map_err(Interrupt::Failed)?;
                         continue;
                     };
                     recovery.reconcile(&mut self.tracker, snapshot, &mut updates, output)
@@ -686,7 +686,7 @@ impl SessionState {
                         let Some(position) = with_switch_refresh(
                             &rest, &mut refresh, Some((&mut updates, ws)), read,
                         ).await? else {
-                            recovery.lost().map_err(Interrupt::Failed)?;
+                            recovery.episode.lost().map_err(Interrupt::Failed)?;
                             continue;
                         };
                         position
@@ -694,7 +694,7 @@ impl SessionState {
                         self.starting_position + self.tracker.filled_net_qty
                     };
                     if !updates.is_empty() {
-                        recovery.invalidate().map_err(Interrupt::Failed)?;
+                        recovery.episode.invalidate().map_err(Interrupt::Failed)?;
                         continue;
                     }
                     recovery.position(position, &mut self.tracker, output).map_err(Interrupt::Failed)?;
@@ -705,11 +705,11 @@ impl SessionState {
                             .map_err(|err| Interrupt::Lost(format!("Extended re-arm failed: {err}")))
                     };
                     if updates.monitor(ws, arm).await?.is_none() {
-                        recovery.lost().map_err(Interrupt::Failed)?;
+                        recovery.episode.lost().map_err(Interrupt::Failed)?;
                         continue;
                     }
                     if !updates.is_empty() {
-                        recovery.invalidate().map_err(Interrupt::Failed)?;
+                        recovery.episode.invalidate().map_err(Interrupt::Failed)?;
                         continue;
                     }
                     recovery.reply(Reply::Armed, &mut self.tracker, output).map_err(Interrupt::Failed)?;
@@ -721,10 +721,10 @@ impl SessionState {
                     recovery.reply(Reply::Drained, &mut self.tracker, output).map_err(Interrupt::Failed)?;
                 }
             }
-            if recovery.step == Some(Step::Read) {
+            if recovery.episode.step == Some(Step::Read) {
                 let delay = wait_poll_commands(Duration::from_millis(250), rx, output, "Extended");
                 if updates.monitor(ws, delay).await?.is_none() {
-                    recovery.lost().map_err(Interrupt::Failed)?;
+                    recovery.episode.lost().map_err(Interrupt::Failed)?;
                 }
             }
         }

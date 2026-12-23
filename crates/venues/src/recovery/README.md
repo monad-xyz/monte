@@ -1,6 +1,9 @@
 # RecoveryManager
 
-Extended uses RecoveryManager for one reconnect episode on one instrument.
+Extended and Travix use RecoveryManager for one reconnect episode on one
+instrument. Both use the `KeepRecovery` driver for request tokens, deadlines
+and step transitions. Their adapters convert wire quantities to integer size
+steps with the same checks.
 Other workers still use their own recovery implementations. The worker owns
 network I/O, timers, credentials, order identity mapping, command refusals
 and the normal trading loop.
@@ -35,6 +38,22 @@ venue time. A deferred closure retains its report across reads.
   switch armed after a failed sweep, while a placement is uncertain or
   when the account cannot be confirmed empty.
 
+## Travix
+
+The worker authenticates a replacement socket, then starts a single settlement
+budget. While reading REST it monitors the private stream for account events
+and refuses stale commands. It retains order observations across retries and
+checks position only after the ledger accounts for the orders. Travix skips the
+re-arm step because the venue has no dead-man switch.
+
+An open order, a private update or a trade can bind a client ID to its venue ID.
+If an order disappears, `GET /api/v1/order/history` can supply a terminal
+status and cumulative size. The worker reads up to 100 recent history rows
+and 100 recent trades per pass. A missing row never proves cancellation.
+An unresolved order at the deadline triggers a best-effort sweep and stops
+the session. If a trade first establishes identity, the adapter emits acceptance
+before the fill. It waits for outstanding trades before publishing a new closure.
+
 ## Order evidence
 
 The ledger retains each order until the episode ends. Stream updates and
@@ -55,8 +74,7 @@ An order may have multiple observations in one batch. Acknowledgments
 establish identity, while only the current open-orders read can confirm
 a resting order. If a read is interrupted after fetching open orders,
 those observations survive as acknowledgments. Rejection contradicts
-either observation. An open read
-and a closure can coexist when the closure overtakes the read. That batch
+either observation. An open read and a closure can coexist when the closure overtakes the read. That batch
 can publish the closure, but resuming requires another read.
 
 A closed order records the final quantity, if known, and whether the
@@ -176,6 +194,6 @@ Native modify groups, Hyperliquid group fill attribution, transaction nonces,
 venue-specific history pagination and the conversion of decisions into timed
 order events are adapter responsibilities.
 
-Run `cargo test -p monte-venues --lib extended::` for Extended worker tests.
+Run `cargo test -p monte-venues --lib -- extended:: travix::` for both workers.
 Run `cargo test -p monte-venues --lib recovery::tests` for the pure model or
 `cargo test -p monte-venues --lib recovery` for the wider regression suite.

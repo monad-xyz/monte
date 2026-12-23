@@ -59,7 +59,6 @@ struct FakeState {
     open_orders: Vec<Value>,
     order_history: Vec<Value>,
     history_reads: usize,
-    hide_history: bool,
     position_reads: usize,
     trades: Vec<Value>,
     positions: Vec<Value>,
@@ -338,7 +337,7 @@ fn handle_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<FakeState
     }
     if method == "GET" && path.starts_with("/api/v1/user/orders/history") {
         st.history_reads += 1;
-        if st.hide_history {
+        if st.account.as_mut().is_some_and(|a| a.hide_history()) {
             return (200, json!({"status": "OK", "data": []}).to_string());
         }
         return (200, json!({"status": "OK", "data": st.order_history}).to_string());
@@ -1451,49 +1450,6 @@ fn persistent_position_mismatch_sweeps_and_stops_at_the_deadline() {
     assert!(st.position_reads >= 3);
     assert_eq!(st.mass_cancel_count, 1);
     assert_eq!(st.dms_countdowns.len(), 1);
-}
-
-#[test]
-fn lost_cancel_waits_for_terminal_history_even_when_position_matches() {
-    use crate::recovery_conformance::{CancelFault, Fixture};
-    let (server, mut venue) = FakeServer::connect();
-    venue.submit(FakeServer::buy("resting")).unwrap();
-    assert!(matches!(poll_events(&mut venue, 1).as_slice(), [OrderEvent::Accepted { .. }]));
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let before = {
-        let mut st = server.state.lock().unwrap();
-        st.hide_history = true;
-        st.account.as_mut().unwrap().cancel_fault = Some(CancelFault::After);
-        st.history_reads
-    };
-    // Acceptance may precede re-arm. Retry only a local refusal.
-    loop {
-        venue.cancel(cancel_req("resting", Side::Buy)).unwrap();
-        while server.state.lock().unwrap().order_history.is_empty() {
-            venue.check_health().unwrap();
-            assert!(std::time::Instant::now() < deadline);
-            let events = venue.poll();
-            if !events.is_empty() {
-                assert!(matches!(events.as_slice(), [OrderEvent::CancelRejected {
-                    reason: RejectReason::Reconnecting(_), ..
-                }]));
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        if !server.state.lock().unwrap().order_history.is_empty() {
-            break;
-        }
-    }
-    while server.state.lock().unwrap().history_reads < before + 2 {
-        venue.check_health().unwrap();
-        assert!(venue.poll().is_empty(), "absence cannot settle a cancel");
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(venue.poll().is_empty());
-    server.state.lock().unwrap().hide_history = false;
-    assert!(matches!(poll_events(&mut venue, 1).as_slice(), [OrderEvent::CancelAccepted { .. }]));
 }
 
 #[test]

@@ -2,6 +2,8 @@ use super::live::{TravixLiveConfig, spawn_live_venue_with};
 use super::signing::TravixSigner;
 use super::{DEFINITION_SCHEMA_VERSION, MarketDefinition};
 use crate::live_session::RecoveryLimits;
+use crate::recovery::Step;
+use super::orders::recovery::Recovery;
 use futures_util::{SinkExt, StreamExt};
 use monte_core::{ActorId, InstrumentId, InternalOrderId, OrderType, Side, TimeInForce};
 use monte_execution::{
@@ -45,7 +47,9 @@ struct FakeState {
     delay_visible_order: Option<Duration>,
     fail_first_trade_read: bool,
     cancel_during_recovery: bool,
-    lag_until_position: bool,
+    lag_trade: bool,
+    history: Vec<Value>,
+    history_reads: usize,
     hidden_order: Option<(String, Value)>,
     open_orders: HashMap<String, Value>,
     trades: Vec<Value>,
@@ -335,7 +339,14 @@ async fn handle_http(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
         ("DELETE", p) if p.starts_with("/api/v1/order/") => {
             let oid = p.trim_start_matches("/api/v1/order/").to_string();
             let mut st = state.lock().unwrap();
-            if st.account.as_mut().is_some_and(|a| a.cancel(&oid, false)) {
+            if let Some(account) = &mut st.account
+                && account.cancel(&oid, false)
+            {
+                if !account.open {
+                    st.history.push(json!({
+                        "orderId": oid, "pairName": "BTC-USDC", "status": 3, "filledQuantity": "0"
+                    }));
+                }
                 return; // Drop the HTTP reply.
             }
             st.canceled_ids.push(oid.clone());
@@ -351,16 +362,27 @@ async fn handle_http(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
                 }),
             )
         }
+        ("GET", "/api/v1/order/history") => {
+            let mut st = state.lock().unwrap();
+            st.history_reads += 1;
+            ("200 OK", json!({
+                "error": {"code": 1, "message": ""},
+                "orders": if st.account.as_mut().is_some_and(|a| a.hide_history()) { &[][..] } else { &st.history[..] }
+            }))
+        }
         ("GET", "/api/v1/order/trades") => {
             let mut st = state.lock().unwrap();
-            if !st.open_orders.is_empty() && std::mem::take(&mut st.fail_first_trade_read) {
+            if std::mem::take(&mut st.lag_trade) {
+                st.positions.push(json!({"pair_name": "BTC-USDC", "side": 1, "quantity": "0.001"}));
+                ("200 OK", json!({"trades":[]}))
+            } else if !st.open_orders.is_empty() && std::mem::take(&mut st.fail_first_trade_read) {
                 ("503 Service Unavailable", json!({}))
             } else {
                 (
                     "200 OK",
                     json!({
                         "error": {"code": 1, "message": ""},
-                        "trades": if st.lag_until_position { &[][..] } else { &st.trades[..] }
+                        "trades": st.trades
                     }),
                 )
             }
@@ -369,10 +391,6 @@ async fn handle_http(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
             let mut st = state.lock().unwrap();
             st.position_reads += 1;
             let positions = st.positions.clone();
-            if std::mem::take(&mut st.lag_until_position) {
-                // Return the previous flat snapshot, then expose the trade and position.
-                st.positions.push(json!({"pair_name": "BTC-USDC", "side": 1, "quantity": "0.001"}));
-            }
             (
                 "200 OK",
                 json!({
@@ -764,7 +782,7 @@ fn recovery_waits_for_trades_after_cancel_even_when_position_matches() {
     assert!(matches!(wait_events(&mut venue, 1)[0].event, OrderEvent::Accepted { .. }));
     {
         let mut st = server.state.lock().unwrap();
-        st.lag_until_position = true;
+        st.lag_trade = true;
         st.trades.push(json!({
             "trade_id": "late-fill", "order_id": "9001", "pair_name": "BTC-USDC",
             "price": "50000", "quantity": "0.001", "actual_fee": "0.01", "actual_rebate": "0"
@@ -773,9 +791,9 @@ fn recovery_waits_for_trades_after_cancel_even_when_position_matches() {
     server.drop_ws();
     let events = wait_events(&mut venue, 2);
     assert_eq!(events.len(), 2, "{events:?}");
-    assert!(matches!(events[0].event, OrderEvent::Expired { .. }));
-    assert!(matches!(&events[1].event, OrderEvent::Filled { fill_id, fee_quote, .. }
+    assert!(matches!(&events[0].event, OrderEvent::Filled { fill_id, fee_quote, .. }
         if fill_id == "late-fill" && *fee_quote == 0.01));
+    assert!(matches!(events[1].event, OrderEvent::Expired { .. }));
     venue.check_health().unwrap();
 }
 
@@ -820,8 +838,8 @@ fn recovery_settles_partial_trade_and_buffered_cancel_without_submit_ack() {
     venue.submit(submit_req("partial", Side::Buy, 50000.0, 0.002, true)).unwrap();
     let events = wait_events(&mut venue, 3);
     assert_eq!(events.len(), 3, "{events:?}");
-    assert!(matches!(events[0].event, OrderEvent::Filled { left_book: false, .. }));
-    assert!(matches!(events[1].event, OrderEvent::Accepted { .. }));
+    assert!(matches!(events[0].event, OrderEvent::Accepted { .. }));
+    assert!(matches!(events[1].event, OrderEvent::Filled { left_book: false, .. }));
     assert!(matches!(events[2].event, OrderEvent::Expired { .. }));
     venue.check_health().unwrap();
 }
@@ -941,6 +959,21 @@ fn test_orders() -> super::orders::TravixOrders {
     )
 }
 
+fn recovery(orders: &super::orders::TravixOrders) -> Recovery {
+    Recovery::start(orders, tokio::time::Instant::now() + Duration::from_secs(30)).unwrap()
+}
+
+fn read(
+    recovery: &mut Recovery,
+    orders: &mut super::orders::TravixOrders,
+    open: &[super::rest::OpenOrderRecord],
+    trades: &[super::rest::UserTradeRecord],
+) -> Vec<crate::worker::VenueEvent> {
+    assert_eq!(recovery.episode.step, Some(Step::Read));
+    let snapshot = recovery.open(orders, open).unwrap();
+    recovery.reconcile(orders, snapshot, trades, &mut vec![], 100).unwrap()
+}
+
 #[test]
 fn settled_order_still_reported_open_blocks_recovery_until_snapshot_catches_up() {
     let mut orders = test_orders();
@@ -952,17 +985,19 @@ fn settled_order_still_reported_open_blocks_recovery_until_snapshot_catches_up()
     let trades = [serde_json::from_value(json!({
         "trade_id": "fill", "order_id": "v1", "price": "50000", "quantity": "0.002"
     })).unwrap()];
-    let events = orders.reconcile_open_orders_and_trades(&open, &trades, 100).unwrap();
+    let mut rec = recovery(&orders);
+    let events = read(&mut rec, &mut orders, &open, &trades);
     assert!(matches!(events.last().unwrap().event, OrderEvent::Filled { left_book: true, .. }));
     assert!(orders.check_position(0.0).is_err());
-    let events = orders.reconcile_open_orders_and_trades(&open, &trades, 200).unwrap();
+    let events = read(&mut rec, &mut orders, &open, &trades);
     assert!(events.is_empty());
     orders.check_position(0.002).unwrap();
-    assert!(orders.has_stale_open_orders(&open));
-    assert!(!orders.has_stale_open_orders(&[]));
+    assert_eq!(rec.episode.step, Some(Step::Read));
+    assert!(read(&mut rec, &mut orders, &[], &[]).is_empty());
+    assert_eq!(rec.episode.step, Some(Step::Position));
 
     let unknown = [serde_json::from_value(json!({"order_id": "other"})).unwrap()];
-    let error = orders.reconcile_open_orders_and_trades(&unknown, &[], 300).unwrap_err();
+    let error = rec.open(&mut orders, &unknown).unwrap_err();
     assert!(error.to_string().contains("unmanaged open order"));
 }
 
@@ -971,16 +1006,17 @@ fn trade_only_recovery_remembers_venue_id_for_buffered_fill() {
     let mut orders = test_orders();
     let req = submit_req("unacked", Side::Buy, 50000.0, 0.002, true);
     let body = orders.prepare_submit(&req).unwrap();
-    assert!(orders.reconcile_open_orders_and_trades(&[], &[], 100).unwrap().is_empty());
+    let mut rec = recovery(&orders);
+    assert!(read(&mut rec, &mut orders, &[], &[]).is_empty());
     for (id, complete) in [("first", false), ("second", true)] {
         let trade = serde_json::from_value(json!({
             "trade_id": id, "order_id": "v1",
             "client_order_id": (!complete).then_some(&body.client_order_id),
             "price": "50000.0", "quantity": "0.001"
         })).unwrap();
-        let events = orders.reconcile_open_orders_and_trades(&[], &[trade], 200).unwrap();
-        assert_eq!(events.len(), 1);
-        assert!(matches!(&events[0].event, OrderEvent::Filled { left_book, .. }
+        let events = read(&mut rec, &mut orders, &[], &[trade]);
+        assert_eq!(events.len(), if complete { 1 } else { 2 });
+        assert!(matches!(&events.last().unwrap().event, OrderEvent::Filled { left_book, .. }
             if *left_book == complete));
         if !complete {
             let ahead = serde_json::from_value(json!({
@@ -988,7 +1024,7 @@ fn trade_only_recovery_remembers_venue_id_for_buffered_fill() {
             })).unwrap();
             assert!(orders.on_ws_order_update(&ahead, 250).unwrap().needs_trade_sync);
         }
-        assert_eq!(orders.has_unresolved_submit(), !complete);
+        assert_eq!(rec.episode.step, Some(if complete { Step::Position } else { Step::Read }));
     }
     let update = serde_json::from_value(json!({
         "order_id": "v1", "status": "FILLED", "filled_quantity": "0.002"
@@ -1008,10 +1044,12 @@ fn partial_trade_before_open_snapshot_keeps_the_remainder_live() {
         "trade_id": "partial", "order_id": "v1", "client_order_id": body.client_order_id,
         "price": "50000.0", "quantity": "0.001"
     })).unwrap();
-    orders.reconcile_open_orders_and_trades(&[], &[trade], 100).unwrap();
-    assert!(orders.has_unresolved_submit());
+    let mut rec = recovery(&orders);
+    let events = read(&mut rec, &mut orders, &[], &[trade]);
+    assert_eq!(rec.episode.step, Some(Step::Read));
     let open = serde_json::from_value(json!({"order_id": "v1"})).unwrap();
-    let events = orders.reconcile_open_orders_and_trades(&[open], &[], 200).unwrap();
+    assert!(read(&mut rec, &mut orders, &[open], &[]).is_empty());
+    assert_eq!(rec.episode.step, Some(Step::Position));
     assert!(matches!(&events[0].event, OrderEvent::Accepted { venue_order_id, .. }
         if venue_order_id.as_str() == "v1"));
     assert!(!orders.has_unresolved_submit());
@@ -1027,26 +1065,23 @@ fn filled_report_waits_for_the_last_trade_across_rest_pages() {
         "order_id": "v1", "client_order_id": body.client_order_id
     }))
     .unwrap();
-    orders
-        .reconcile_open_orders_and_trades(&[open], &[], 100)
-        .unwrap();
+    read(&mut recovery(&orders), &mut orders, &[open], &[]);
     let filled = serde_json::from_value(json!({"order_id": "v1", "status": "FILLED"})).unwrap();
     orders.on_ws_order_update(&filled, 200).unwrap();
+    let mut rec = recovery(&orders);
     for (id, last) in [("first", false), ("last", true)] {
         let trade = serde_json::from_value(json!({
             "trade_id": id, "order_id": "v1", "price": "50000", "quantity": "0.001"
         }))
         .unwrap();
-        let events = orders
-            .reconcile_open_orders_and_trades(&[], &[trade], 300)
-            .unwrap();
+        let events = read(&mut rec, &mut orders, &[], &[trade]);
         assert_eq!(events.len(), 1);
         assert!(
             matches!(events[0].event, OrderEvent::Filled { left_book, .. } if left_book == last)
         );
         assert_eq!(orders.has_missing_fills(), !last);
     }
-    assert!(orders.finish_recovery(&[], 400).is_empty());
+    assert_eq!(rec.episode.step, Some(Step::Position));
     orders.check_position(0.002).unwrap();
 }
 
@@ -1209,9 +1244,7 @@ fn multi_fill_order_and_partial_fill_then_cancel_do_not_drop_fills() {
         "created_at": 1_765_490_000_600i64
     }]))
     .unwrap();
-    let rec_events = orders
-        .reconcile_open_orders_and_trades(&open_orders, &unacked_trade, 600)
-        .unwrap();
+    let rec_events = read(&mut recovery(&orders), &mut orders, &open_orders, &unacked_trade);
     assert!(matches!(&rec_events[0].event, OrderEvent::Accepted { .. }));
     assert!(matches!(
         &rec_events[1].event,
@@ -1231,12 +1264,14 @@ fn multi_fill_order_and_partial_fill_then_cancel_do_not_drop_fills() {
         side: Side::Buy,
         timestamp: 650,
     }).unwrap();
-    assert!(orders.reconcile_open_orders_and_trades(&open_orders, &[], 700).unwrap().is_empty());
-    let events = orders.finish_recovery(&open_orders, 700);
+    let mut rec = recovery(&orders);
+    assert!(read(&mut rec, &mut orders, &open_orders, &[]).is_empty());
+    rec.position(0.003).unwrap();
+    let events = rec.drain(&mut orders, 700).unwrap();
     assert_eq!(events.len(), 1);
     assert!(matches!(&events[0].event, OrderEvent::CancelRejected { internal_order_id, .. }
         if internal_order_id == &req3.internal_order_id));
-    assert!(orders.finish_recovery(&open_orders, 800).is_empty());
+    assert_eq!(rec.episode.step, None);
 }
 
 #[test]
@@ -1325,6 +1360,7 @@ impl crate::recovery_conformance::Fixture for FakeTravixServer {
                 "order_id": venue_id, "client_order_id": client_id,
                 "pair_id": 1, "pair_name": "BTC-USDC",
                 "status": if canceled { 3 } else { 0 },
+                "filled_quantity": "0",
                 "updated_at": 1_765_490_001_000i64
             }
         }));
@@ -1340,3 +1376,90 @@ impl crate::recovery_conformance::Fixture for FakeTravixServer {
 }
 
 crate::recovery_conformance::recovery_suite!(FakeTravixServer, preserve_resting);
+
+#[test]
+fn missing_terminal_quantity_cannot_settle_a_disappeared_order() {
+    let mut orders = test_orders();
+    let request = submit_req("gone", Side::Buy, 50000.0, 0.002, true);
+    let body = orders.prepare_submit(&request).unwrap();
+    let mut rec = recovery(&orders);
+    let cancelled = |qty: Option<&str>| serde_json::from_value(json!({
+        "orderId": "v1", "clientOrderId": body.client_order_id, "status": 3,
+        "filledQuantity": qty, "updatedAt": 1_765_490_002_000i64
+    })).unwrap();
+    rec.report(&mut orders, &cancelled(None), true).unwrap();
+    let events = read(&mut rec, &mut orders, &[], &[]);
+    assert!(matches!(events[0].event, OrderEvent::Accepted { .. }));
+    assert_eq!(events.len(), 1);
+    assert_eq!(rec.episode.step, Some(Step::Read));
+    rec.report(&mut orders, &cancelled(Some("0.001")), true).unwrap();
+    assert!(read(&mut rec, &mut orders, &[], &[]).is_empty());
+    rec.report(&mut orders, &cancelled(None), false).unwrap();
+    let trade = serde_json::from_value(json!({
+        "tradeId": "late", "orderId": "v1", "price": "50000", "quantity": "0.001",
+        "actualFee": "0.01", "createdAt": 1_765_490_001_000i64
+    })).unwrap();
+    let events = read(&mut rec, &mut orders, &[], &[trade]);
+    assert_eq!(events.len(), 2);
+    assert!(matches!(events[0].event, OrderEvent::Filled { fee_quote: 0.01, left_book: false, .. }));
+    assert!(matches!(events[1].event, OrderEvent::Expired { .. }));
+    assert_eq!(events[1].venue_ts, Some(1_765_490_002_000_000_000));
+    assert_eq!(rec.episode.step, Some(Step::Position));
+}
+
+#[test]
+fn recovery_rejects_conflicting_order_ids_without_rebinding() {
+    let mut orders = test_orders();
+    let a = orders.prepare_submit(&submit_req("a", Side::Buy, 50000.0, 0.002, true)).unwrap();
+    let b = orders.prepare_submit(&submit_req("b", Side::Buy, 50000.0, 0.002, true)).unwrap();
+    let mut rec = recovery(&orders);
+    let row = |client: &str| serde_json::from_value(json!({
+        "order_id": "v1", "client_order_id": client
+    })).unwrap();
+    // The trade read on the first socket fails after the open read.
+    rec.open(&mut orders, &[row(&a.client_order_id)]).unwrap();
+    rec.episode.lost().unwrap();
+    rec.episode.reply(crate::recovery::Reply::Connected).unwrap();
+    assert!(rec.open(&mut orders, &[row(&b.client_order_id)]).is_err());
+    assert_eq!(orders.active_venue_order_ids(), [(InternalOrderId::from("a"), "v1".to_owned())]);
+}
+
+#[test]
+fn recovery_does_not_publish_a_trade_from_a_contradictory_batch() {
+    let mut orders = test_orders();
+    let a = orders.prepare_submit(&submit_req("a", Side::Buy, 50000.0, 0.002, true)).unwrap();
+    let mut rec = recovery(&orders);
+    let snapshot = rec.open(&mut orders, &[]).unwrap();
+    let trade = serde_json::from_value(json!({
+        "trade_id": "late", "order_id": "v1", "client_order_id": a.client_order_id,
+        "price": "50000", "quantity": "0.001"
+    })).unwrap();
+    let cancel = serde_json::from_value(json!({
+        "order_id": "v1", "status": "CANCELED", "filled_quantity": "0"
+    })).unwrap();
+    let err = rec.reconcile(&mut orders, snapshot, &[trade], &mut vec![cancel], 10).unwrap_err();
+    assert!(err.to_string().contains("inconsistent terminal quantity"), "{err}");
+    orders.check_position(0.0).unwrap();
+}
+
+#[test]
+fn history_without_client_id_can_be_attributed_by_a_trade_in_the_same_batch() {
+    let mut orders = test_orders();
+    let req = submit_req("lost", Side::Buy, 50000.0, 0.002, true);
+    let body = orders.prepare_submit(&req).unwrap();
+    let mut rec = recovery(&orders);
+    rec.remember_history(vec![serde_json::from_value(json!({
+        "orderId": "v1", "status": 3, "filledQuantity": "0.001"
+    })).unwrap()]);
+    let trade = serde_json::from_value(json!({
+        "tradeId": "one", "orderId": "v1", "clientOrderId": body.client_order_id,
+        "price": "50000", "quantity": "0.001", "createdAt": 1_765_490_001_000i64
+    })).unwrap();
+    let events = read(&mut rec, &mut orders, &[], &[trade]);
+    assert_eq!(events.len(), 3);
+    assert!(matches!(events[0].event, OrderEvent::Accepted { .. }));
+    assert_eq!(events[0].venue_ts, events[1].venue_ts);
+    assert!(matches!(events[1].event, OrderEvent::Filled { left_book: false, .. }));
+    assert!(matches!(events[2].event, OrderEvent::Expired { .. }));
+    assert_eq!(rec.episode.step, Some(Step::Position));
+}
