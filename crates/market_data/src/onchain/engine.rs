@@ -508,17 +508,14 @@ impl<V: OnchainVenue> Engine<V> {
                     }
                 }
             }
-            let from = self.next_block;
-            let batch = source
-                .next_log_batch(&filters, from, end, settings.batch)
-                .await?;
-            ensure!(
-                batch.through >= from && batch.through <= end,
-                "log source returned batch through block {}, outside requested {from}..={end}",
-                batch.through
+            let (from, to) = (
+                self.next_block,
+                end.min(self.next_block + source.batch_blocks(settings.batch) - 1),
             );
-            let to = batch.through;
-            let mut blocks = group_by_block(batch.logs);
+            // Warm the headers this batch will ask for (e.g., boundary
+            // search) so they cost one request rather than one each.
+            source.prefetch_blocks(from, to).await?;
+            let mut blocks = group_by_block(source.logs(&filters, from, to).await?);
             let to_block = source.block(to).await?;
             let mut lo = from;
             while self.next_boundary_ns <= to_block.timestamp_ns {
