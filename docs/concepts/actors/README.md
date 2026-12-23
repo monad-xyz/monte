@@ -223,14 +223,20 @@ Hyperliquid main-dex perps):
 
 ## When Actors Reevaluate
 
-- When their fair value changes or becomes invalid.
+- When their fair value or its validity changes.
+- When the best bid or ask price on the instrument they trade changes,
+  including when a side appears or disappears. A change in quantity alone
+  does not trigger reevaluation unless it changes the valuation.
 - On any fill in the Strategy. The Strategy updates instrument positions and
   global position projectors, then wakes every Actor as for a fair-value
   update. The Actor that owns the order also gets its order-event callback.
 - On events applied to their own orders; see
   [Order Management](../order-management.md#what-actors-see).
 
-So a fill can change skew without fair value moving. A Quoter may then
+The Strategy compares prices and valuations at packet boundaries. A move
+that reverses within a packet does not by itself wake the Actor.
+
+A fill can change skew without fair value moving. A Quoter may then
 reprice, cancel a side that is no longer allowed, or refill a filled side.
 Partial fills wake Actors too.
 
