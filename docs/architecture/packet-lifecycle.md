@@ -234,11 +234,12 @@ notifications, so it gets no cycles at all.
 ## Strategy Consumer
 
 The Strategy reads the packet's notifications through
-`MarketDataEngine::on_packet_signal_notifications`. Single-case simulation
-can evaluate a `LinearCombination` and its downstream `Expression` Signals
-once at the end of a multi-update packet when all consumers need only the
-final valuation. A stateful dependent or a PnL mark keeps its inputs eager.
-Live trading, shared replay and Signal sampling still process every update.
+`MarketDataEngine::on_packet_signal_notifications`. Live trading, live simulation
+and single-case simulation can evaluate a `LinearCombination` and its
+downstream `Expression` Signals once at the end of a multi-update packet
+when all consumers need only the final valuation.
+A stateful dependent or a PnL mark keeps its inputs eager.
+Shadow live, shared replay and Signal sampling still process every update.
 
 If a deferred result is invalid, its stored number can come from an earlier
 update in the packet. The graph replays the deferred formulas on the saved

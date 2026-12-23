@@ -74,17 +74,7 @@ impl SimulationReplayHandler {
         let mut profile = SimulationHandlerProfile::default();
         #[cfg(feature = "profiling")]
         profile.set_enabled(profile_enabled);
-        // This private single-case replay consumes orders and marks, never
-        // the sequence of raw Signal notifications. Keep mark inputs eager.
-        let engine = &mut runner.engine;
-        engine.market_data.signal_graph.configure_packet_valuations(
-            engine
-                .strategy
-                .actors()
-                .iter()
-                .flat_map(|actor| actor.valuations()),
-            engine.pnl_mark_signals.values(),
-        );
+        crate::configure_packet_valuations(&mut runner.engine);
         Self {
             runner,
             funding: Schedule::new(),

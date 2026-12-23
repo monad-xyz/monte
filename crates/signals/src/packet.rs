@@ -31,7 +31,7 @@ pub(super) struct PacketPlan {
 }
 
 impl SignalGraph {
-    /// Only for a private replay graph with no raw notification observers.
+    /// Only for a private strategy graph with no raw notification observers.
     /// Supply all Actor valuations and all signals requiring eager delivery.
     /// Unlisted leaves and their inputs remain eager.
     pub fn configure_packet_valuations<'a>(
