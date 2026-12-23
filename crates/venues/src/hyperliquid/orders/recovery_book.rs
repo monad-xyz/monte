@@ -107,6 +107,12 @@ impl RecoveryBook {
         total: Option<u64>,
         left: Option<u64>,
     ) -> Result<(), ExecutionError> {
+        // An order may close during the outage and appear only in history.
+        // Keep its size for comparison without creating a sweep obligation.
+        let observed = self.accepts_terminal(oid);
+        if !observed && (self.start_ms.is_none() || self.ids.contains_key(&oid)) {
+            return Ok(());
+        }
         if let (Some(quantity), Some(left)) = (total, left)
             && left <= quantity
         {
@@ -119,8 +125,10 @@ impl RecoveryBook {
                     "conflicting Hyperliquid terminal sizes for oid {oid}"
                 )));
             }
-            self.ids.insert(oid, Evidence::Canceled);
-        } else if !self.cancellations.contains_key(&oid) {
+            if observed {
+                self.ids.insert(oid, Evidence::Canceled);
+            }
+        } else if observed && !self.cancellations.contains_key(&oid) {
             self.ids.insert(oid, Evidence::Untracked);
         }
         Ok(())
@@ -152,7 +160,7 @@ impl RecoveryBook {
                         "conflicting Hyperliquid terminal sizes for oid {oid}"
                     )));
                 }
-            } else if observed.executed > 0 {
+            } else if observed.executed > 0 && self.ids.contains_key(&oid) {
                 return Err(fatal(format!(
                     "Hyperliquid filled an order this strategy did not place: oid {oid}"
                 )));

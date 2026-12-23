@@ -6409,17 +6409,21 @@ fn replay_ambiguous_partial(before: bool) {
 
 #[test]
 fn group_projection_cannot_erase_conflicting_terminal_quantities() {
-    check_conflicting_terminal(false);
+    check_conflicting_terminal(false, true);
+    check_conflicting_terminal(false, false);
 }
 
 #[test]
 fn staged_group_cannot_ignore_a_late_conflicting_terminal() {
-    check_conflicting_terminal(true);
+    check_conflicting_terminal(true, true);
+    check_conflicting_terminal(true, false);
 }
 
-fn check_conflicting_terminal(late: bool) {
+fn check_conflicting_terminal(late: bool, seen_resting: bool) {
     let mut orders = unanswered_requotes();
-    orders.observe_resting(80, NOW / 1_000_000);
+    if seen_resting {
+        orders.observe_resting(80, NOW / 1_000_000);
+    }
     let mut row = requote_row(80, "canceled");
     row["order"]["cloid"] = Value::Null;
     row["order"]["sz"] = json!("0.002");

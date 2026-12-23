@@ -1037,15 +1037,15 @@ impl HyperliquidOrders {
                     self.units.coin
                 );
             }
-        } else if let Some(oid) = update.oid
-            && self.recovery_book.accepts_terminal(oid)
-        {
+        } else if let Some(oid) = update.oid {
             match update.status {
                 "filled" | "liquidatedCanceled" => {
-                    return Err(fatal(format!(
-                        "Hyperliquid unexpected order {oid} ended as {}",
-                        update.status
-                    )));
+                    if self.recovery_book.accepts_terminal(oid) {
+                        return Err(fatal(format!(
+                            "Hyperliquid unexpected order {oid} ended as {}",
+                            update.status
+                        )));
+                    }
                 }
                 status
                     if matches!(status, "canceled" | "scheduledCancel")
