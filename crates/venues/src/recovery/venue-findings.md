@@ -1,4 +1,4 @@
-# Order recovery findings across five venues
+# Order recovery findings across six venues
 
 The most useful shared unit is an order observed at the exchange. We may know
 it traded before we know which local request owns it. We may know it closed
@@ -8,7 +8,8 @@ both unsafe resumes and unnecessary stops.
 This comparison covers [Extended](https://github.com/monad-xyz/monte/pull/1080),
 [Travix](https://github.com/monad-xyz/monte/pull/1083),
 [Hyperliquid at 55fc6a22](https://github.com/monad-xyz/monte/pull/1100),
-the Lighter experiment and [offline Aster recovery](aster.rs). It distinguishes regression coverage from open
+the Lighter and [QFEX](../qfex/recovery.rs) experiments and [offline Aster recovery](aster.rs).
+It distinguishes regression coverage from open
 review findings. The workers still own shutdown and fatal cleanup.
 
 | Venue | Recovery decision | What the integration established | Remaining limit |
@@ -18,6 +19,25 @@ review findings. The workers still own shutdown and fatal cleanup.
 | Hyperliquid | Sweep, then confirm an empty book and position together | Offset fills can hide behind a flat position. A REST-only sighting must survive cancellation and trigger a history check. Identical modifies may only be attributable as a group. | The native tracker decides when the group is complete. The manager sees only its projected position. Partial executions and sweep timing remain open below. |
 | Lighter | Sweep one key or target original client indexes per key | Stable client indexes allow individual accounting before exchange IDs arrive. IOC orders need accounting even when excluded from sweeps. A missing reply proves nothing about placement. | A dropped transaction with no order history now causes a stop. Recent inactive orders are bounded. A retry needs the right nonce even if only part of a batch landed. |
 | Aster (offline) | Keep confirmed resting orders in one-way mode | A trade can supply side and exchange order ID before any client ID. Replaying the execution over REST and the stream must count once. | Synthetic V3 responses only. Market data is available, but there is no order-entry worker. Paging, session scope and shutdown remain unverified. |
+| QFEX | Keep confirmed resting orders with the configured cancel-on-disconnect setting | A trade can identify an exchange order before an active row links it to a client. A native modify changes the exchange ID while retaining the client ID. | A disconnected account can lose the terminal report. Active orders and trades alone may never prove why a partially executed order disappeared. |
+
+## What QFEX adds
+
+QFEX exercises the same delayed side check as Aster in a worker with a
+fake authenticated socket and REST server. It also separates two cases
+that look similar on Hyperliquid. QFEX allows only one outstanding modify
+per parent. A confirmed new exchange ID under the same client ID can
+identify that child uniquely. Seeing only the parent or an empty snapshot
+does not establish the fate of a delayed modify. The ledger keeps both
+requests until the adapter can establish their relationship.
+
+The previous worker settled absent orders before replaying buffered
+reports. Tests now cover stale opens overtaken by cancellations, a lost
+placement reply with flat inventory, missing executions after a published
+closure, and a trade that survives socket loss before attribution.
+A live rollout still needs evidence of how to obtain final quantities
+after cancel-on-disconnect. Without it, an ordinary disconnect can stop
+the worker. Per-order cleanup also depends on having a usable socket.
 
 ## What Aster adds
 

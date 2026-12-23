@@ -1,13 +1,13 @@
 # RecoveryManager
 
-Extended, Travix, Hyperliquid and Lighter use RecoveryManager for one reconnect
+Extended, Travix, Hyperliquid, Lighter and QFEX use RecoveryManager for one reconnect
 episode on one instrument. They share `RecoveryDriver` for request tokens,
 deadlines and step transitions. Extended and Travix use the shared ledger
 and convert wire quantities to integer size steps with the same checks.
-Lighter uses the same ledger with native integer quantities. Hyperliquid
+Lighter and QFEX use the same ledger with integer lots. Hyperliquid
 uses its native tracker for order accounting.
 
-See the [five-venue comparison](venue-findings.md) for known gaps
+See the [six-venue comparison](venue-findings.md) for known gaps
 and proposed regression cases.
 
 Other workers still use their own recovery implementations. The worker owns
@@ -119,6 +119,29 @@ An unanswered placement can now stop the worker even when the account
 looks flat. The previous worker inferred rejection at timeout. The new
 worker needs definitive evidence. Shutdown and fatal cleanup still use
 the existing worker paths.
+
+## QFEX experiment
+
+The [worker](../qfex/live/recovery.rs) uses the keep policy after a Trade
+WebSocket disconnect. It restores the configured cancel-on-disconnect
+setting while authenticating. A single ledger and settlement deadline
+survive further disconnects. Account frames received during queries join
+the order and trade observations. A later frame invalidates position or
+drain and requires another read. Only a confirmed resting order can
+release a pending cancel for retry.
+
+The [adapter](../qfex/recovery.rs) seeds each unresolved native modify as
+a separate child. A new exchange ID with the same client ID can establish
+the child. QFEX disallows modifying partially filled orders, so a successful
+modify also establishes a zero-fill closure for its parent. The worker
+publishes the native replacement pair. Trades without client IDs wait for
+a binding and retain fees and timestamps. The ledger checks the trade side
+when the binding arrives.
+
+An absent order, an unresolved modify or a missing final quantity can now
+cause a stop even with a matching position. Cleanup uses per-order cancels
+on the available socket. Pending modifies use the common client ID. The
+worker never issues an account-wide cancel.
 
 ## Aster offline experiment
 
@@ -291,6 +314,6 @@ Native modify groups, Hyperliquid group fill attribution, transaction nonces,
 venue-specific history pagination and the conversion of decisions into timed
 order events are adapter responsibilities.
 
-Run `cargo test -p monte-venues --lib -- extended:: travix:: hyperliquid:: lighter::` for all four workers.
+Run `cargo test -p monte-venues --lib -- extended:: travix:: hyperliquid:: lighter:: qfex::` for all five workers.
 Run `cargo test -p monte-venues --lib recovery::tests` for the pure model or
 `cargo test -p monte-venues --lib recovery` for the wider regression suite.

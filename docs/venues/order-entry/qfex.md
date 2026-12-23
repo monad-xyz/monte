@@ -74,10 +74,16 @@ Shutdown:
 | Condition | Severity | Behavior |
 | --- | --- | --- |
 | **`RATE_LIMITED` / `RateLimited`** | Backoff | `RejectReason::RateLimited` → strategy rate-limit backoff |
-| **WS disconnect or silence (>60 s)** | Recoverable | Reconnects, re-authenticates, queries `get_user_trades` + `get_user_orders`, settles open orders/modifies, and confirms account position via `GET /user/positions`. After each position read, replays queued fills and cancel confirmations, including frames following the trade response. Confirms the position before emitting `CancelRejected` for pending cancels on orders still open. Starts over if the new connection drops too |
+| **WS disconnect or silence (>60 s)** | Recoverable | RecoveryManager reconciles active orders, trades and buffered account updates. Another disconnect retains the evidence and the settlement deadline. Only after a fresh book and matching position does the worker release pending cancels on confirmed resting orders for retry. |
 | **Unknown order fill or other-symbol fill** | Fatal | Cancels open orders and stops |
 | **Liquidation (`execution_type: "LIQUIDATION"` or `USER_IN_LIQUIDATION`)** | Fatal | Cancels open orders and stops |
-| **Post-reconnect position mismatch** | Fatal | Cancels open orders and stops |
+| **Unresolved placement, modify, missing executions or position mismatch** | Fatal at the deadline | Attempts per-order cancellation on the available socket and stops |
+
+The exchange can cancel orders on disconnect while the worker is offline.
+An empty active list cannot tell the worker how much traded first. If no
+terminal report or complete set of fills resolves the order, recovery
+times out even when the position matches. A pending modify keeps its
+client ID as the cleanup target because either exchange ID may be live.
 
 ## Configuration
 
@@ -135,7 +141,8 @@ Shutdown:
 | HMAC-SHA256 signing | `crates/venues/src/qfex/signing.rs` |
 | Wire types, rules & reject classification | `crates/venues/src/qfex/wire.rs` |
 | Order state & native modify tracking | `crates/venues/src/qfex/orders.rs` |
-| Fill handling, `err` frames & reconnect settlement | `crates/venues/src/qfex/reconcile.rs` |
+| Fill handling and `err` frames | `crates/venues/src/qfex/reconcile.rs` |
+| Reconnect settlement | `crates/venues/src/qfex/recovery.rs` and `crates/venues/src/qfex/live/recovery.rs` |
 | Authenticated REST (`/user/positions`) | `crates/venues/src/qfex/rest.rs` |
 | Runtime & config wiring | `crates/runtime/src/qfex.rs`, `crates/config/src/venues/qfex.rs` |
 | Tests | `crates/venues/src/qfex/order_entry_tests.rs` (fake QFEX Trade WS + REST server; live funded-account trading not yet run) |

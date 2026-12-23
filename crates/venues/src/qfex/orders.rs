@@ -24,6 +24,10 @@ pub(super) struct TrackedOrder {
     pub(super) order_type: &'static str,
     pub(super) qty_lots: u64,
     pub(super) filled_lots: u64,
+    pub(super) ioc: bool,
+    // A report may precede the corresponding trades and the disconnect.
+    pub(super) reported_lots: u64,
+    pub(super) missing_final_size: bool,
     pub(super) reduce_only: bool,
     pub(super) cancel_requested: bool,
     pub(super) acked: bool,
@@ -40,6 +44,27 @@ pub(super) struct PendingModify {
     pub(super) order_type: &'static str,
     pub(super) new_qty_lots: u64,
     pub(super) reduce_only: bool,
+}
+
+impl QfexOrderResponse {
+    pub(super) fn executed_lots(
+        &self,
+        rules: &QfexMarketRules,
+        quantity: u64,
+    ) -> Result<Option<u64>, String> {
+        if self.status == "FILLED" {
+            return Ok(Some(quantity));
+        }
+        self.quantity_remaining
+            .map(|left| {
+                let left = rules.signed_position_to_lots(left)?;
+                u64::try_from(left)
+                    .ok()
+                    .and_then(|n| quantity.checked_sub(n))
+                    .ok_or_else(|| "invalid QFEX remaining quantity".to_string())
+            })
+            .transpose()
+    }
 }
 
 /// Pure order-tracking state machine for one QFEX instrument.
@@ -93,24 +118,28 @@ impl QfexOrderTracker {
     pub fn open_orders(&self) -> Vec<(InternalOrderId, Option<String>, String)> {
         self.orders
             .values()
-            .filter(|o| !o.terminal)
-            .map(|o| {
+            .filter_map(|o| {
                 let has_pending_modify = o
                     .venue_order_id
                     .as_deref()
                     .is_some_and(|vid| self.pending_modifies.contains_key(vid));
+                // The parent can leave the book before we learn whether
+                // its replacement landed. Keep the shared cancel target.
+                if o.terminal && !has_pending_modify {
+                    return None;
+                }
                 let venue_id = if has_pending_modify {
                     None
                 } else {
                     o.venue_order_id.clone()
                 };
-                (o.internal_id.clone(), venue_id, o.client_order_id.clone())
+                Some((o.internal_id.clone(), venue_id, o.client_order_id.clone()))
             })
             .collect()
     }
 
     pub fn has_open_orders(&self) -> bool {
-        self.orders.values().any(|o| !o.terminal)
+        !self.pending_modifies.is_empty() || self.orders.values().any(|o| !o.terminal)
     }
 
     fn next_client_order_id(&mut self) -> String {
@@ -206,6 +235,9 @@ impl QfexOrderTracker {
             order_type: order_type_wire,
             qty_lots,
             filled_lots: 0,
+            reported_lots: 0,
+            missing_final_size: false,
+            ioc: req.time_in_force == TimeInForce::Ioc,
             reduce_only: false,
             cancel_requested: false,
             acked: false,
@@ -441,6 +473,9 @@ impl QfexOrderTracker {
                     order_type: pending.order_type,
                     qty_lots: pending.new_qty_lots,
                     filled_lots: 0,
+                    reported_lots: 0,
+                    missing_final_size: false,
+                    ioc: false,
                     reduce_only: resp.reduce_only.unwrap_or(pending.reduce_only),
                     cancel_requested: false,
                     acked: true,
@@ -510,6 +545,29 @@ impl QfexOrderTracker {
                 && order.venue_order_id.is_none()
             {
                 order.venue_order_id = Some(vid.to_string());
+            }
+        }
+
+        if let Some(order) = self.orders.get_mut(&internal_id) {
+            let reported = resp
+                .executed_lots(&self.rules, order.qty_lots)
+                .ok()
+                .flatten();
+            if let Some(executed) = reported {
+                order.reported_lots = order.reported_lots.max(executed);
+            }
+            if matches!(
+                status,
+                "CANCELLED"
+                    | "CANCELLED_STP"
+                    | "IOC_CANCELLED"
+                    | "IOC_PARTIALLY_FILLED"
+                    | "EXPIRED"
+                    | "FILLED"
+            ) && (!order.terminal || reported.is_some())
+            {
+                // A later incomplete duplicate cannot erase a known total.
+                order.missing_final_size = reported.is_none();
             }
         }
 
