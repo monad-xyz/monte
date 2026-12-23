@@ -1337,4 +1337,4 @@ impl crate::recovery_conformance::Fixture for FakeTravixServer {
     }
 }
 
-crate::recovery_conformance::recovery_suite!(FakeTravixServer);
+crate::recovery_conformance::recovery_suite!(FakeTravixServer, preserve_resting);

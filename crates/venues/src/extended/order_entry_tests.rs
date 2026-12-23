@@ -1499,4 +1499,4 @@ impl crate::recovery_conformance::Fixture for FakeServer {
     }
 }
 
-crate::recovery_conformance::recovery_suite!(FakeServer);
+crate::recovery_conformance::recovery_suite!(FakeServer, preserve_resting);

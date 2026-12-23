@@ -1,5 +1,11 @@
-//! Black-box recovery contract for live workers. The fake account changes only
-//! on wire requests and explicit fills. Worker events never update its state.
+//! Recovery scenarios for workers that preserve confirmed resting orders.
+//! Every venue must avoid duplicate placements, account for fills once and
+//! resolve outstanding exposure. The fake account derives its state from
+//! wire requests and explicit fills, independently of worker events.
+//!
+//! These scenarios also expect a recovered order to remain cancellable and
+//! a cancel during recovery to be refused locally. Workers that sweep orders
+//! on reconnect can cover cancels in that sweep and need different assertions.
 
 use crate::WorkerVenue;
 use monte_core::Side;
@@ -349,7 +355,7 @@ pub(crate) fn cancel_sequence<F: Fixture>(committed: &[bool]) {
 }
 
 macro_rules! recovery_suite {
-    ($fake:ty) => {
+    ($fake:ty, preserve_resting) => {
         proptest::proptest! {
             // Each case boots real HTTP and WebSocket servers and a live worker.
             #![proptest_config(proptest::test_runner::Config::with_cases(8))]
