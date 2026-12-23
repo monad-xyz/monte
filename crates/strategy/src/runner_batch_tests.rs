@@ -13,6 +13,8 @@ use monte_signals::SignalRegistry;
 
 #[derive(Default)]
 struct PartialVenue {
+    received: Option<Instant>,
+    return_timings: bool,
     separate_timestamps: bool,
     fail_on_poll: bool,
     batches: usize,
@@ -53,6 +55,12 @@ impl ExecutionVenue for PartialVenue {
         Ok(())
     }
     fn send_batch(&mut self, requests: &[OrderRequest]) -> Result<(), BatchSendError> {
+        self.received = Some(Instant::now());
+        if self.return_timings {
+            self.timings.extend(requests.iter().map(|request| {
+                TimedActionLifecycle::new(request.internal_order_id().clone(), Default::default())
+            }));
+        }
         self.batches += 1;
         if self.accepts {
             return Ok(());
@@ -120,6 +128,9 @@ fn engine() -> StrategyEngine {
     )
     .unwrap()
 }
+
+#[path = "runner_handoff_bench.rs"]
+mod handoff_bench;
 
 /// The record a Quoter on `KURU1.MONUSDC` writes for `request`.
 fn action_record(request: &OrderRequest) -> ActionRecord {
