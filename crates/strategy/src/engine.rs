@@ -1939,7 +1939,7 @@ impl StrategyEngine {
                     slot.valuation.clone(),
                     &snapshot.fair,
                 )]);
-                context.bbo = snapshot.bbo.clone();
+                context.bbo = snapshot.bbo;
                 Some(
                     ActionRecord::from_order_request_with_live_order_and_trigger(
                         request,
