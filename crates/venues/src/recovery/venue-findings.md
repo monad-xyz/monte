@@ -95,7 +95,10 @@ local HTTP and WebSocket servers.
 - [Lighter](../lighter/order_entry_tests.rs) retains a socket-only cancellation
   through a second disconnect. A duplicated execution on the replacement
   socket releases one fill and one expiry. Subscription evidence alone
-  cannot certify a complete REST read.
+  cannot certify a complete REST read. If a conflicting socket report is
+  queued when REST returns, the ledger rejects the batch before publishing
+  an expiry. If it arrives during position confirmation, the worker drops
+  that check and reconciles the new evidence within the same deadline.
 - Lighter holds the inactive orders reply
   and checks for a second market sweep. Split-key tests stall a nonce read
   or a cancel send on one key and check that the other key targets its own

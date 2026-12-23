@@ -30,6 +30,7 @@ use super::{Session, VENUE, open_session};
 use crate::live_session::{SessionEnd, fatal, next_json, position_confirmed, retry_until};
 use crate::recovery::{Action, Reply, Step, driver::SweepSchedule};
 use crate::worker::{WorkerCommand, now_timestamp_ns};
+use futures_util::FutureExt;
 use monte_execution::{ExecutionError, OrderEvent, RejectReason};
 use std::future::{pending, ready};
 use tokio::time::{Instant, sleep_until, timeout_at};
@@ -107,6 +108,9 @@ impl Session {
                             .inspect_err(|e| eprintln!("Lighter recovery read failed: {e}"))
                             .ok()
                     };
+                    // Validate frames already queued during the REST pass in
+                    // the same batch, even if the socket subsequently closed.
+                    let connection = self.collect_ready(&mut recovery);
                     let (events, actions) = recovery
                         .reconcile(
                             &mut self.orders,
@@ -126,6 +130,10 @@ impl Session {
                             }
                         })?;
                     self.output.emit_all(events);
+                    if let Err(reason) = connection {
+                        self.lost_again(&mut recovery, reason)?;
+                        continue;
+                    }
                     actions
                 }
                 Step::Position => {
@@ -250,6 +258,30 @@ impl Session {
         .map_err(|e| fatal(ExecutionError::new(e)))
     }
 
+    async fn next_update(socket: &mut super::Socket) -> Result<serde_json::Value, String> {
+        let message = next_json(socket, VENUE).await?;
+        if let Some(error) = super::error_frame(&message) {
+            return Err(format!("Lighter recovery socket error: {error}"));
+        }
+        Ok(message)
+    }
+
+    fn collect_ready(&mut self, recovery: &mut Recovery) -> Result<(), String> {
+        let deadline = recovery.episode.deadline();
+        while Instant::now() < deadline
+            && let Some(frame) = Self::next_update(&mut self.socket).now_or_never()
+        {
+            recovery.observe(frame?, self.orders.units().market_index);
+        }
+        Ok(())
+    }
+
+    fn lost_again(&mut self, recovery: &mut Recovery, reason: String) -> Result<(), SessionEnd> {
+        eprintln!("Lighter connection lost again ({reason})");
+        self.orders.lose_connection(now_timestamp_ns());
+        recovery.episode.lost().map_err(fatal)
+    }
+
     /// A new observation supersedes a position check or final drain. During
     /// a poll wait for another read, retain it for the already scheduled batch.
     async fn monitor<T>(
@@ -265,17 +297,11 @@ impl Session {
                 biased;
                 // Return to the deadline check even on a continuously busy socket.
                 _ = &mut timer => return Ok(None),
-                frame = next_json(&mut self.socket, VENUE) => {
-                    let message = frame.and_then(|message| match super::error_frame(&message) {
-                        Some(error) => Err(format!("Lighter recovery socket error: {error}")),
-                        None => Ok(message),
-                    });
-                    let message = match message {
+                frame = Self::next_update(&mut self.socket) => {
+                    let message = match frame {
                         Ok(message) => message,
                         Err(reason) => {
-                            eprintln!("Lighter connection lost again ({reason})");
-                            self.orders.lose_connection(now_timestamp_ns());
-                            recovery.episode.lost().map_err(fatal)?;
+                            self.lost_again(recovery, reason)?;
                             return Ok(None);
                         }
                     };

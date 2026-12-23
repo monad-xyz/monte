@@ -1139,6 +1139,7 @@ type HeldReply = (String, std_mpsc::Receiver<()>);
 /// which scripts the rest.
 enum MockAction {
     Text(Value),
+    TextAndConfirm(Value, std_mpsc::Sender<()>),
     Ping(Vec<u8>),
     Close,
     CloseAndWait,
@@ -1416,6 +1417,10 @@ async fn serve(
             scripted = from_test.recv() => match scripted {
                 Some(MockAction::Text(message)) => {
                     socket.send(Message::Text(message.to_string().into())).await.unwrap();
+                }
+                Some(MockAction::TextAndConfirm(message, sent)) => {
+                    socket.send(Message::Text(message.to_string().into())).await.unwrap();
+                    sent.send(()).unwrap();
                 }
                 Some(MockAction::Ping(payload)) => {
                     socket.send(Message::Ping(payload.into())).await.unwrap();
@@ -3898,4 +3903,54 @@ fn socket_update_supersedes_a_stalled_recovery_position_check() {
     let error = wait_unhealthy(&mut venue);
     assert!(error.contains("inconsistent terminal quantity"), "{error}");
     drop(hold);
+}
+
+#[test]
+fn queued_report_contradicting_rest_prevents_expiry() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, index) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(3));
+    api.reply(
+        "accountInactiveOrders",
+        json!({"orders": [
+            order_json(index, 700, "canceled", "2500.0", "1000.0")
+        ]}),
+    );
+    let hold = api.hold_next("accountInactiveOrders");
+    socket.close();
+    api.expect_send();
+    api.expect("accountInactiveOrders");
+    // Flush the socket update before releasing the blocked REST read.
+    let (sent, flushed) = std_mpsc::channel();
+    socket
+        .connections
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .send(MockAction::TextAndConfirm(
+            ws_order(index, 700, "canceled", "1500.0"),
+            sent,
+        ))
+        .unwrap();
+    flushed.recv_timeout(Duration::from_secs(2)).unwrap();
+    drop(hold);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = venue.poll();
+        assert!(
+            events.is_empty(),
+            "published a disputed closure: {events:?}"
+        );
+        if let Err(error) = venue.check_health() {
+            assert!(
+                error.to_string().contains("inconsistent terminal quantity"),
+                "{error}"
+            );
+            assert!(venue.poll().is_empty());
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
 }
