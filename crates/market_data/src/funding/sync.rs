@@ -51,13 +51,13 @@ impl Market {
         })
     }
 
-    async fn definition(&self, http: &Client) -> Result<Value> {
+    async fn definition(&self, http: &Client) -> Result<(Value, Option<u64>)> {
         let symbol = self.native.clone();
         ensure!(
             !symbol.is_empty() && !symbol.contains('/') && symbol != "." && symbol != "..",
             "invalid native ID"
         );
-        match self.venue.as_str() {
+        let definition = match self.venue.as_str() {
             "BINANCE" => one_definition(
                 binance::fetch_definitions(
                     http,
@@ -182,16 +182,18 @@ impl Market {
                     .await
                     .map_err(anyhow::Error::msg)?,
             )?),
-            "KALSHI" => Ok(serde_json::to_value(
-                kalshi::KalshiRestClient::new(kalshi::DEFAULT_REST_URL, None)
+            "KALSHI" => {
+                let info = kalshi::KalshiRestClient::new(kalshi::DEFAULT_REST_URL, None)
                     .map_err(anyhow::Error::msg)?
                     .fetch_market(kalshi::KalshiCategory::Perp, &symbol)
                     .await
-                    .map_err(anyhow::Error::msg)?
-                    .definition,
-            )?),
+                    .map_err(anyhow::Error::msg)?;
+                let hours = kalshi_interval(info.asset_class.as_deref())?;
+                return Ok((serde_json::to_value(info.definition)?, Some(hours)));
+            }
             _ => bail!("unsupported funding venue"),
-        }
+        }?;
+        Ok((definition, None))
     }
 
     fn parse_bounded(&self, data: &Value) -> Result<Vec<Settlement>> {
@@ -320,16 +322,24 @@ impl Market {
     }
 }
 
-// The longest settlement interval in hours. Kalshi settles its crypto
-// perpetuals every eight hours and the rest once a day.
-fn longest_interval(venue: &str) -> u64 {
-    if venue == "KALSHI" { 24 } else { 8 }
+// A daily gap alone cannot distinguish a daily market from two missed
+// crypto settlements. Fail closed if Kalshi adds an unfamiliar asset class.
+fn kalshi_interval(asset_class: Option<&str>) -> Result<u64> {
+    match asset_class {
+        Some("Crypto") => Ok(8),
+        Some("Equities" | "FX" | "Metals" | "Energy" | "Indices") => Ok(24),
+        _ => bail!("unknown Kalshi funding asset class {asset_class:?}"),
+    }
 }
 
-// Check the observed settlement cadence, allowing changes in interval and
-// exchange timestamp jitter. Never extrapolate today's interval over history.
-fn uncovered_days(venue: &str, rows: &[Settlement], start: u64, end: u64) -> Result<BTreeSet<u64>> {
-    let longest = longest_interval(venue);
+// Other venues can change cadence over time. Never extrapolate today's
+// observed interval over their history.
+fn uncovered_days(
+    fixed_hours: Option<u64>,
+    rows: &[Settlement],
+    start: u64,
+    end: u64,
+) -> Result<BTreeSet<u64>> {
     let first = rows.first().context("no funding settlements returned")?;
     let last = rows.last().unwrap();
     let slot = |ts: u64| (ts + HOUR / 2) / HOUR;
@@ -340,16 +350,7 @@ fn uncovered_days(venue: &str, rows: &[Settlement], start: u64, end: u64) -> Res
     let mut gaps = BTreeSet::new();
     let intervals = rows
         .windows(2)
-        .map(|pair| {
-            let hours = slot(pair[1].timestamp_ns).saturating_sub(slot(pair[0].timestamp_ns));
-            // Kalshi settles at fixed US Eastern times, so the step across a
-            // clock change is an hour shorter or longer.
-            match hours {
-                7 | 9 if venue == "KALSHI" => 8,
-                23 | 25 if venue == "KALSHI" => 24,
-                _ => hours,
-            }
-        })
+        .map(|pair| slot(pair[1].timestamp_ns).saturating_sub(slot(pair[0].timestamp_ns)))
         .collect::<Vec<_>>();
     for (i, &hours) in intervals.iter().enumerate() {
         ensure!(
@@ -357,31 +358,37 @@ fn uncovered_days(venue: &str, rows: &[Settlement], start: u64, end: u64) -> Res
             "duplicate or unordered funding at {}",
             rows[i].timestamp_ns
         );
+        if let Some(step) = fixed_hours {
+            // Kalshi settles on US Eastern time. A clock change shifts the
+            // elapsed time by one hour, even across multiple missing rates.
+            let count = (hours + step / 2) / step;
+            ensure!(
+                count > 0 && hours.abs_diff(count * step) <= 1,
+                "unexpected Kalshi funding interval of {hours} hours"
+            );
+            let left = slot(rows[i].timestamp_ns);
+            for n in 1..count {
+                gaps.insert((left + n * step) * HOUR / DAY * DAY);
+            }
+            continue;
+        }
         let prev = i.checked_sub(1).and_then(|j| intervals.get(j)).copied();
         let next = intervals.get(i + 1).copied();
         // A longer final interval may hide a skipped settlement just before
         // midnight. Withhold the affected days until the next interval can
         // distinguish a cadence change from an isolated gap.
-        let missed_step = match prev {
-            // A leading daily interval can hide two missing Kalshi settlements.
-            // Use the following interval when there is no earlier cadence.
-            None if venue == "KALSHI" && hours == 24 && next == Some(8) => Some(8),
-            Some(n) if n < hours && (next.is_none() || next == prev) => Some(n),
-            _ => None,
-        };
-        let known = matches!(hours, 1 | 2 | 4 | 8) || hours == longest;
-        if !known || missed_step.is_some() {
+        let missed_step = prev.filter(|&n| n < hours && (next.is_none() || next == prev));
+        if !matches!(hours, 1 | 2 | 4 | 8) || missed_step.is_some() {
             let step = missed_step.unwrap_or(1);
             let left = slot(rows[i].timestamp_ns);
-            // Use the normalized interval so a 25-hour day doesn't add a third gap.
-            let right = left + hours;
+            let right = slot(rows[i + 1].timestamp_ns);
             for h in (left + step..right).step_by(step as usize) {
                 gaps.insert(h * HOUR / DAY * DAY);
             }
         }
     }
-    let interval = intervals.last().copied().unwrap_or(8);
-    let expected = (slot(last.timestamp_ns) + interval.min(longest)) * HOUR;
+    let interval = fixed_hours.unwrap_or_else(|| intervals.last().copied().unwrap_or(8).min(8));
+    let expected = (slot(last.timestamp_ns) + interval) * HOUR;
     if end > expected {
         let mut day = expected / DAY * DAY;
         while day < end {
@@ -464,7 +471,20 @@ struct Job {
 
 impl Job {
     async fn sync(&self, market: &Market) -> Result<()> {
-        let definition = market.definition(&self.http).await?;
+        let (definition, fixed_hours) = market.definition(&self.http).await?;
+        self.sync_history(market, &definition, fixed_hours, |from, until| {
+            market.history(&self.http, &definition, from, until)
+        })
+        .await
+    }
+
+    async fn sync_history<F: Future<Output = Result<Vec<Settlement>>>>(
+        &self,
+        market: &Market,
+        definition: &Value,
+        fixed_hours: Option<u64>,
+        history: impl Fn(u64, u64) -> F,
+    ) -> Result<()> {
         // Lighter recorder entries contain only a numeric ID. Both spot
         // and perpetual IDs can be above 2048, so use the resolved kind.
         if self.range.is_none() && market.venue == "LIGHTER" && definition["kind"] == "spot" {
@@ -527,7 +547,7 @@ impl Job {
             to = if day == 0 { stop } else { to.min(stop) };
             let from = day.saturating_sub(DAY).max(MS);
             let until = (to + DAY).min(self.now);
-            let rows = market.history(&self.http, &definition, from, until).await?;
+            let rows = history(from, until).await?;
             // An expired retention window must not block later days forever.
             if day != 0
                 && self.range.is_none()
@@ -547,7 +567,7 @@ impl Job {
             if day == 0 {
                 day = first / DAY * DAY;
             }
-            let mut gaps = uncovered_days(&market.venue, &rows, day, until)?;
+            let mut gaps = uncovered_days(fixed_hours, &rows, day, until)?;
             if market.venue == "QFEX" {
                 withhold_forward_fills(&rows, &mut gaps);
             }
@@ -557,11 +577,12 @@ impl Job {
                 && first / DAY == day / DAY
                 && !matches!(market.venue.as_str(), "BINANCE" | "BYBIT" | "HYPERLIQUID")
             {
-                let hours = rows
-                    .get(1)
-                    .map(|r| (r.timestamp_ns - first + HOUR / 2) / HOUR)
-                    .unwrap_or(1)
-                    .clamp(1, longest_interval(&market.venue));
+                let hours = fixed_hours.unwrap_or_else(|| {
+                    rows.get(1)
+                        .map(|r| (r.timestamp_ns - first + HOUR / 2) / HOUR)
+                        .unwrap_or(1)
+                        .clamp(1, 8)
+                });
                 if first - day >= hours * HOUR {
                     gaps.insert(day);
                 }
@@ -588,7 +609,7 @@ impl Job {
                 } else {
                     publish(
                         &dir,
-                        &definition,
+                        definition,
                         day,
                         end,
                         &rows[range],
@@ -763,7 +784,7 @@ mod tests {
 
     #[test]
     fn history_can_change_interval_but_cannot_skip_settlements() {
-        let check_venue = |venue: &str, hours: &[u64], end: u64| {
+        let check_interval = |fixed_hours, hours: &[u64], end: u64| {
             let rows = hours
                 .iter()
                 .map(|h| Settlement {
@@ -772,9 +793,9 @@ mod tests {
                     reference_price: None,
                 })
                 .collect::<Vec<_>>();
-            uncovered_days(venue, &rows, DAY, DAY + end * HOUR + 300 * SECOND)
+            uncovered_days(fixed_hours, &rows, DAY, DAY + end * HOUR + 300 * SECOND)
         };
-        let check = |hours: &[u64], end| check_venue("BINANCE", hours, end);
+        let check = |hours: &[u64], end| check_interval(None, hours, end);
         assert!(check(&[0, 8, 16, 20, 24, 25, 26], 26).unwrap().is_empty());
         assert!(check(&[16, 24, 32], 36).unwrap().is_empty());
         assert_eq!(check(&[0, 1, 3, 4], 4).unwrap(), BTreeSet::from([DAY]));
@@ -793,17 +814,79 @@ mod tests {
 
         // Kalshi settles once a day or every eight hours on US Eastern time.
         // Both steps are an hour longer when daylight saving ends.
-        let kalshi = |hours: &[u64], end| check_venue("KALSHI", hours, end).unwrap();
-        assert!(kalshi(&[20, 44, 69, 93], 94).is_empty());
+        let kalshi = |hours: &[u64], end| check_interval(Some(8), hours, end).unwrap();
+        let daily = |hours: &[u64], end| check_interval(Some(24), hours, end).unwrap();
+        assert!(daily(&[20, 44, 69, 93], 94).is_empty());
         assert!(kalshi(&[4, 13, 21, 29], 29).is_empty());
         assert!(!check(&[20, 44, 68], 69).unwrap().is_empty());
         // A skipped settlement still withholds its day.
-        assert_eq!(kalshi(&[20, 44, 92], 93), BTreeSet::from([3 * DAY]));
+        assert_eq!(daily(&[20, 44, 92], 93), BTreeSet::from([3 * DAY]));
         assert_eq!(kalshi(&[4, 12, 28, 36], 36), BTreeSet::from([DAY]));
         assert_eq!(kalshi(&[4, 28, 36, 44], 44), BTreeSet::from([DAY]));
         assert_eq!(kalshi(&[4, 27, 35], 35), BTreeSet::from([DAY]));
         assert_eq!(kalshi(&[4, 29, 37], 37), BTreeSet::from([DAY]));
         assert_eq!(kalshi(&[20, 44, 52], 52), BTreeSet::from([2 * DAY]));
+    }
+
+    #[tokio::test]
+    async fn kalshi_closes_only_days_covered_by_the_market_schedule() -> Result<()> {
+        assert!(kalshi_interval(None).is_err());
+        assert!(kalshi_interval(Some("Unknown")).is_err());
+        let root = env::temp_dir().join(format!(
+            "monte-funding-{}",
+            crate::avro_files::spool_event_id()?
+        ));
+        let mut job = Job {
+            root: root.clone(),
+            http: Client::new(),
+            now: 0,
+            range: None,
+            spool: None,
+        };
+        // Reuse the same archive for the first three runs. The first day
+        // must stay open until the venue returns both missing settlements.
+        for (ticker, class, hours, now, closed) in [
+            ("BTC", "Crypto", &[4, 28][..], 29, false),
+            ("BTC", "Crypto", &[4, 28, 36], 37, false),
+            ("BTC", "Crypto", &[4, 12, 20, 28, 36], 37, true),
+            ("ETH", "Crypto", &[20, 44, 52], 53, false),
+            ("XRP", "Crypto", &[4, 28, 52, 60], 61, false),
+            ("AAPL", "Equities", &[20, 44], 49, true),
+        ] {
+            job.now = DAY + now * HOUR;
+            let market = Market {
+                venue: "KALSHI".into(),
+                native: format!("KX{ticker}PERP"),
+            };
+            let definition = json!({"instrument": format!("KALSHI.PERP.{ticker}USDP")});
+            job.sync_history(
+                &market,
+                &definition,
+                Some(kalshi_interval(Some(class))?),
+                |from, until| {
+                    std::future::ready(Ok(hours
+                        .iter()
+                        .map(|h| Settlement {
+                            timestamp_ns: DAY + h * HOUR,
+                            funding_rate: 0.001,
+                            reference_price: None,
+                        })
+                        .filter(|row| (from..until).contains(&row.timestamp_ns))
+                        .collect()))
+                },
+            )
+            .await?;
+            let dir = root.join("kalshi/perp/funding").join(&market.native);
+            for day in 1..=now / 24 {
+                assert_eq!(
+                    path(&dir, day * DAY, true).exists(),
+                    closed,
+                    "{ticker} at {now}h, day {day}"
+                );
+            }
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
