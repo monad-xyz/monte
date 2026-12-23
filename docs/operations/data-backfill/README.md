@@ -279,6 +279,7 @@ path and native ID. Numeric IDs come from the recorder configuration.
 | Crypto.com | `cdc/funding/<instrument_name>` | Hourly `funding_hist` valuation |
 | Extended | `extended/perp/funding/<market>` | Settled rate |
 | Gate | `gate/perp/funding/<symbol>` | USDT futures history |
+| HelloTrade | `hellotrade/funding/<native_id>` | Settled rate and mark price from [market funding history](https://docs.hello.trade/developer-tools/rest-api/public-endpoints#get-api-historic-funding-rates) |
 | Hyperliquid | `hyperliquid/funding/<coin>` | Per-coin history including builder-deployed perpetuals |
 | Kalshi | `kalshi/perp/funding/<ticker>` | Margin funding history, with the replay mark because the reported price is per contract |
 | KuCoin | `kucoin/perp/funding/<symbol>` | Linear contract history |
@@ -287,8 +288,12 @@ path and native ID. Numeric IDs come from the recorder configuration.
 | QFEX | `qfex/funding/<symbol>` | Hourly historical buckets, subject to the coverage limitation below |
 | Travix | `travix/funding/<symbol>` | Hourly settlement rate and oracle price |
 
-HelloTrade exposes wallet payments and is outside this collector. Aftermath
-uses the public market funding history in `univ`. Its separate on-chain
+For HelloTrade, use `--instrument HELLOTRADE.BTCUSDCP` or
+`--venue HELLOTRADE --native BTC`. The collector looks up the numeric market
+ID and reads 30 days at a time. HelloTrade caches responses for up to 15
+minutes, so the newest settlement may appear on the next sync.
+
+Aftermath uses the public market funding history in `univ`. Its separate on-chain
 recorder stream contains cumulative indices and account settlements and
 cannot be substituted for these files.
 

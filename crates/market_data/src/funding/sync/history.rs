@@ -31,6 +31,78 @@ fn parse_iso(v: &Value) -> Result<u64> {
     )
 }
 
+fn hellotrade_page(data: &Value, market: u64, end: u64) -> Result<(u64, Vec<Settlement>)> {
+    let start = parse_iso(&data["dateFrom"])?;
+    let stop = parse_iso(&data["dateTo"])?;
+    let rates = data["rates"]
+        .as_array()
+        .context("missing HelloTrade rates")?;
+    ensure!(
+        data["market"] == market && data["count"] == rates.len() && start < stop && stop == end,
+        "invalid HelloTrade funding window"
+    );
+    let mut rows = Vec::with_capacity(rates.len());
+    for rate in rates {
+        let ts = rate["timestamp"]
+            .as_u64()
+            .context("missing HelloTrade timestamp")?;
+        let row = Settlement {
+            timestamp_ns: ts
+                .checked_mul(SECOND)
+                .context("invalid funding timestamp")?,
+            funding_rate: decimal(&rate["fundingRate"])?,
+            reference_price: Some(decimal(&rate["markPrice"])?),
+        };
+        row.validate()?;
+        ensure!(
+            (start..stop).contains(&(row.timestamp_ns / MS)),
+            "HelloTrade settlement outside window"
+        );
+        rows.push(row);
+    }
+    Ok((start, rows))
+}
+
+async fn hellotrade_history(
+    http: &Client,
+    market: u64,
+    from: u64,
+    to: u64,
+) -> Result<Vec<Settlement>> {
+    let url = format!(
+        "{}/historic/funding-rates",
+        HelloTradeNetwork::Mainnet.api_url()
+    );
+    // HelloTrade rounds dateTo up to a UTC hour. Page by the returned
+    // window boundary since settlement timestamps include a few extra seconds.
+    let mut end = to.div_ceil(HOUR) * (HOUR / MS);
+    let mut rows = Vec::new();
+    while end > from / MS {
+        let data = fetch(
+            http.get(&url)
+                .query(&[("market", market)])
+                .query(&[("dateTo", iso(end))]),
+        )
+        .await?;
+        let (start, batch) = hellotrade_page(&data, market, end)?;
+        // An initial sync has no lower bound. Stop at the first empty 30 days.
+        if batch.is_empty() && from == MS {
+            break;
+        }
+        rows.extend(
+            batch
+                .into_iter()
+                .filter(|r| (from..to).contains(&r.timestamp_ns)),
+        );
+        end = start;
+        if end > from / MS {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+    rows.sort_by_key(|row| row.timestamp_ns);
+    Ok(rows)
+}
+
 impl Market {
     fn request(&self, http: &Client, start: u64, end: u64, page: u64) -> Result<RequestBuilder> {
         // end is exclusive. Page-number endpoints have no time filter.
@@ -284,6 +356,12 @@ impl Market {
         ) {
             return self.bounded_history(http, from, to).await;
         }
+        if self.venue == "HELLOTRADE" {
+            let market = definition["id"]
+                .as_u64()
+                .context("missing HelloTrade market ID")?;
+            return hellotrade_history(http, market, from, to).await;
+        }
         if self.venue == "TRAVIX" {
             let pair = definition["pair_id"]
                 .as_u64()
@@ -348,11 +426,13 @@ pub(super) async fn fetch(request: RequestBuilder) -> Result<Value> {
             .context("unrepeatable funding request")?
             .send()
             .await?;
-        if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS || retries == 3 {
-            return Ok(response.error_for_status()?.json().await?);
-        }
+        let delay = match response.status() {
+            reqwest::StatusCode::TOO_MANY_REQUESTS if retries < 3 => 60,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE if retries < 3 => 2,
+            _ => return Ok(response.error_for_status()?.json().await?),
+        };
         retries += 1;
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        tokio::time::sleep(Duration::from_secs(delay)).await;
     }
 }
 
@@ -365,6 +445,31 @@ mod tests {
             venue: venue.into(),
             native: native.into(),
         }
+    }
+
+    #[test]
+    fn hellotrade_uses_market_settlements_and_window_cursor() -> Result<()> {
+        assert_eq!(Market::explicit("HELLOTRADE.BTCUSDCP")?.native, "BTC");
+        let mut data = json!({
+            "market":4,"dateFrom":"2026-11-23T00:00:00Z","dateTo":"2026-12-23T00:00:00Z",
+            "count":1,"rates":[{"timestamp":1797980403,"fundingRate":"-0.0000125","markPrice":"46000.5"}]
+        });
+        let end = parse_iso(&data["dateTo"])?;
+        let (cursor, rows) = hellotrade_page(&data, 4, end)?;
+        assert_eq!(cursor, end - 30 * DAY / MS);
+        assert_eq!(
+            rows,
+            vec![Settlement {
+                timestamp_ns: 1797980403 * SECOND,
+                funding_rate: -0.0000125,
+                reference_price: Some(46000.5),
+            }]
+        );
+        assert!(hellotrade_page(&data, 5, end).is_err());
+        assert!(hellotrade_page(&data, 4, cursor).is_err());
+        data["count"] = json!(2);
+        assert!(hellotrade_page(&data, 4, end).is_err());
+        Ok(())
     }
 
     #[test]
@@ -431,7 +536,11 @@ mod tests {
     #[test]
     fn kucoin_ends_its_history_with_a_null_page() -> Result<()> {
         let kucoin = market("KUCOIN", "XBTUSDTM");
-        assert!(kucoin.decode(&json!({"code":"200000","data":null}))?.is_empty());
+        assert!(
+            kucoin
+                .decode(&json!({"code":"200000","data":null}))?
+                .is_empty()
+        );
         for error in [
             json!({"code":"400100","data":null}),
             json!({"code":"200000"}),

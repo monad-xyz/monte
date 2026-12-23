@@ -55,6 +55,8 @@ def registered_markets(sources: list[tuple[str, Path]]) -> str:
 def _perp_native(venue: str, item: dict) -> str | None:
     if venue == "AFPERPS":
         return item["clearing_house_id"].lower()
+    if venue == "HELLOTRADE":
+        return item["native_id"]
     if venue == "HYPERLIQUID":
         coin = item["coin"]
         return coin if not coin.startswith(("@", "#")) and "/" not in coin else None

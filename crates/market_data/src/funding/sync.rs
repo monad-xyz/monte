@@ -3,7 +3,9 @@ use crate::avro_files::{require_segment_spool, write_segment_spool_event};
 use anyhow::{anyhow, bail};
 use apache_avro::{Schema, Writer};
 use monte_venues::{
-    aftermath_perps::definition as af, atlas, based, binance, bitget, bybit, cdc, extended, gate,
+    aftermath_perps::definition as af,
+    atlas, based, binance, bitget, bybit, cdc, extended, gate,
+    hellotrade::{self, HelloTradeNetwork},
     hyperliquid, kalshi, kucoin, lighter, okx, qfex, travix,
 };
 mod history;
@@ -33,7 +35,7 @@ impl Market {
         ensure!(is_perp_instrument(id), "expected a perpetual instrument");
         let suffix = match venue {
             "BINANCE" | "BYBIT" | "BASED" | "BITGET" => ("P", ""),
-            "HYPERLIQUID" if !symbol.contains('.') => ("USDCP", ""),
+            "HELLOTRADE" | "HYPERLIQUID" if !symbol.contains('.') => ("USDCP", ""),
             "OKX" => ("USDTP", "-USDT-SWAP"),
             "GATE" => ("USDTP", "_USDT"),
             "QFEX" => ("USDP", "-USD"),
@@ -78,6 +80,13 @@ impl Market {
                         category: bybit::Category::Linear,
                         symbol,
                     }],
+                )
+                .await,
+            ),
+            "HELLOTRADE" => one_definition(
+                hellotrade::market::fetch_definitions(
+                    HelloTradeNetwork::Mainnet.market_data_url(),
+                    &[symbol],
                 )
                 .await,
             ),
