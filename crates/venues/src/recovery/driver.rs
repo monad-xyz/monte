@@ -62,6 +62,21 @@ impl RecoveryDriver {
         Self::start(venue, start, manager, actions)
     }
 
+    pub(crate) fn symbol(
+        venue: &'static str,
+        limits: crate::live_session::RecoveryLimits,
+        rearm: bool,
+    ) -> Result<Self, ExecutionError> {
+        let config = Config {
+            policy: Policy::SweepSymbol,
+            reconnect_ns: limits.reconnect.as_nanos() as u64,
+            settle_ns: limits.settle.as_nanos() as u64,
+            rearm,
+        };
+        let (manager, actions) = RecoveryManager::projected(config);
+        Self::start(venue, Instant::now(), manager, actions)
+    }
+
     pub(crate) fn grouped(
         venue: &'static str,
         limits: crate::live_session::RecoveryLimits,

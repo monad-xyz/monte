@@ -26,6 +26,8 @@ pub(crate) enum Policy {
     Keep,
     // Hyperliquid cancels again if a late order surfaces.
     SweepMarket,
+    // Native order tracker, one deadline for settlement and account checks.
+    SweepSymbol,
     // Lighter with one key sweeps the market without a separate position budget.
     SweepSingleKey,
     // Lighter with split keys must target only pre-disconnect resting orders.
@@ -149,6 +151,15 @@ pub(crate) enum Reply {
     // trades to individual modify attempts. Supply the signed position only
     // once every order and trade is accounted for.
     Projection(i128),
+    // Spot balances include fees that need not be whole order size steps.
+    SpotProjection {
+        balance: f64,
+        tolerance: f64,
+    },
+    SpotAccount {
+        balance: f64,
+        book_empty: bool,
+    },
     // Both observations must come from this pass, after order settlement.
     Account {
         position: Option<i128>,
@@ -201,9 +212,14 @@ pub(crate) enum CancelOutcome {
     PendingFill,
 }
 
+enum Expected {
+    Position(i128),
+    Spot { balance: f64, tolerance: f64 },
+}
+
 enum Accounting {
     Individual,
-    Grouped { projected: Option<i128> },
+    Grouped { projected: Option<Expected> },
 }
 
 pub(crate) struct RecoveryManager {
@@ -246,6 +262,10 @@ impl RecoveryManager {
             settle_ns,
             rearm,
         };
+        Self::projected(config)
+    }
+
+    fn projected(config: Config) -> (Self, Vec<Action>) {
         let mut manager = Self::new(config, 0, Accounting::Grouped { projected: None });
         let mut actions = vec![];
         manager.request(Step::Connect, &mut actions);
@@ -424,7 +444,7 @@ impl RecoveryManager {
             Input::UnexpectedOpen(venue) => {
                 if matches!(
                     self.config.policy,
-                    Policy::SweepMarket | Policy::SweepSingleKey
+                    Policy::SweepMarket | Policy::SweepSymbol | Policy::SweepSingleKey
                 ) {
                     if self.config.policy == Policy::SweepMarket {
                         self.unexpected_open.insert(venue.clone());
@@ -443,7 +463,9 @@ impl RecoveryManager {
                 // the entire transition before emitting any of its actions.
                 let mut batch = Snapshot::default();
                 match input {
-                    Input::Acknowledged(id, venue) => batch.orders.push((id, Status::Accepted(venue))),
+                    Input::Acknowledged(id, venue) => {
+                        batch.orders.push((id, Status::Accepted(venue)))
+                    }
                     Input::Trade(fill) => batch.fills.push(fill),
                     _ => unreachable!(),
                 }
@@ -489,13 +511,17 @@ impl RecoveryManager {
                         self.done = true;
                         out.push(Action::Resume);
                     }
-                    (Step::Arm, Reply::Failed) => self.stop("protection re-arm failed", &mut out),
-                    (Step::Read, Reply::Failed) if self.config.policy == Policy::SweepMarket => {
+                    (step, Reply::Failed)
+                        if (step == Step::Read && self.config.policy == Policy::SweepMarket)
+                            || (matches!(step, Step::Read | Step::Position | Step::Arm)
+                                && self.config.policy == Policy::SweepSymbol) =>
+                    {
                         // A late placement can miss the initial sweep even if
                         // history stays unavailable for the entire retry window.
                         self.sweep(&mut out);
                         self.request(Step::Read, &mut out);
                     }
+                    (Step::Arm, Reply::Failed) => self.stop("protection re-arm failed", &mut out),
                     (_, Reply::Failed) => self.request(step, &mut out),
                     _ => self.stop("unexpected recovery reply", &mut out),
                 }
@@ -512,19 +538,38 @@ impl RecoveryManager {
             }
             (
                 Accounting::Grouped {
-                    projected: Some(expected),
+                    projected: Some(Expected::Position(expected)),
                 },
                 Reply::Account {
                     position,
                     book_empty,
                 },
             ) => (book_empty && position == Some(*expected), Step::Position),
+            (
+                Accounting::Grouped {
+                    projected: Some(Expected::Spot { balance, tolerance }),
+                },
+                Reply::SpotAccount {
+                    balance: actual,
+                    book_empty,
+                },
+            ) => (
+                book_empty
+                    && actual.is_finite()
+                    && balance.is_finite()
+                    && tolerance.is_finite()
+                    && (actual - balance).abs() <= *tolerance,
+                Step::Read,
+            ),
             _ => return self.stop("unexpected position evidence", out),
         };
         if verified {
             self.settled(out);
         } else if now >= self.deadline() {
             self.stop("recovery deadline exceeded", out);
+        } else if self.config.policy == Policy::SweepSymbol {
+            self.sweep(out);
+            self.request(Step::Read, out);
         } else {
             self.request(retry, out);
         }
@@ -537,14 +582,22 @@ impl RecoveryManager {
         out: &mut Vec<Action>,
     ) -> Result<(), &'static str> {
         if let Accounting::Grouped { projected } = &mut self.accounting {
-            let Reply::Projection(position) = reply else {
-                return Err("missing group settlement evidence");
+            let expected = match reply {
+                Reply::Projection(position) => Expected::Position(position),
+                Reply::SpotProjection { balance, tolerance }
+                    if self.config.policy == Policy::SweepSymbol =>
+                {
+                    Expected::Spot { balance, tolerance }
+                }
+                _ => return Err("missing group settlement evidence"),
             };
             if !self.unexpected_open.is_empty() {
                 return Err("unresolved venue order");
             }
-            *projected = Some(position);
-            self.begin_position(now);
+            *projected = Some(expected);
+            if self.config.policy == Policy::SweepMarket {
+                self.begin_position(now);
+            }
             self.request(Step::Position, out);
             return Ok(());
         }
@@ -620,9 +673,9 @@ impl RecoveryManager {
 #[cfg(test)]
 mod aster;
 #[cfg(test)]
-pub(crate) mod kuru2;
-#[cfg(test)]
 pub(crate) mod generated;
+#[cfg(test)]
+pub(crate) mod kuru2;
 #[cfg(test)]
 pub(crate) mod replay;
 

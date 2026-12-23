@@ -51,6 +51,7 @@ struct FakeState {
     open_orders: Vec<FakeOrder>,
     all_orders: HashMap<String, FakeOrder>,
     trades: Vec<Value>,
+    delayed_trade_reads: usize,
     perp_position: String,
     spot_base_balance: String,
     spot_quote_balance: String,
@@ -361,8 +362,13 @@ async fn handle_rest(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
             }
         }
         ("GET", "/api/v3/myTrades") | ("GET", "/fapi/v1/userTrades") => {
-            let trades = state.lock().unwrap().trades.clone();
-            ("200 OK", Value::Array(trades))
+            let mut s = state.lock().unwrap();
+            if s.delayed_trade_reads > 0 {
+                s.delayed_trade_reads -= 1;
+                ("503 Service Unavailable", json!({"code": -1007, "msg":"timeout"}))
+            } else {
+                ("200 OK", Value::Array(s.trades.clone()))
+            }
         }
         ("POST", "/fapi/v1/listenKey") => ("200 OK", json!({"listenKey": "test_listen_key_123"})),
         ("PUT", "/fapi/v1/listenKey") => ("200 OK", json!({})),
@@ -1370,12 +1376,14 @@ fn perp_in_flight_modify_during_recovery_queries_parent_only_and_rejects_child()
 
     let settled = orders.settle_order(
         &InternalOrderId::from("p1"),
-        Some(&RestOrderStatus {
+        &RestOrderStatus {
+            price: None,
+            executed: 0,
             order_id: 600,
             status: "CANCELED".into(),
             update_time_ms: Some(1_700_000_000_020),
             orig_qty: Some("0.010".into()),
-        }),
+        },
         4_000,
     );
     assert_eq!(settled.len(), 2);
@@ -2055,8 +2063,10 @@ fn rest_trade(trade_id: u64, qty: &str) -> super::orders::RestTrade {
     }
 }
 
-fn rest_status(status: &str, orig_qty: &str) -> super::orders::RestOrderStatus {
+fn rest_status(status: &str, orig_qty: &str, executed: u64) -> super::orders::RestOrderStatus {
     super::orders::RestOrderStatus {
+        price: None,
+        executed,
         order_id: 500,
         status: status.into(),
         update_time_ms: Some(1_700_000_000_030),
@@ -2072,12 +2082,12 @@ fn rest_status(status: &str, orig_qty: &str) -> super::orders::RestOrderStatus {
 fn recovery_ends_an_order_a_hidden_modify_shrank_and_filled() {
     let (mut orders, _, _) = perp_orders_with_modify_in_flight(0.010, 0.004);
     let (settle_as, events) =
-        orders.resolve_rest_status(&InternalOrderId::from("p1"), &rest_status("FILLED", "0.004"), 4_000);
+        orders.resolve_rest_status(&InternalOrderId::from("p1"), &rest_status("FILLED", "0.004", 4), 4_000);
     assert_eq!(settle_as.as_str(), "p1");
     assert!(events.is_empty());
     let fills = orders.settle_trades(&[rest_trade(301, "0.004")], 5_000).unwrap();
     assert_eq!(summary(&fills), ["Filled p1 0.004 left_book=false"]);
-    let settled = orders.settle_order(&settle_as, Some(&rest_status("FILLED", "0.004")), 6_000);
+    let settled = orders.settle_order(&settle_as, &rest_status("FILLED", "0.004", 4), 6_000);
     assert_eq!(
         summary(&settled),
         [
@@ -2096,14 +2106,14 @@ fn recovery_hands_an_order_a_hidden_modify_grew_to_the_child() {
     let (mut orders, _, _) = perp_orders_with_modify_in_flight(0.004, 0.010);
     let (settle_as, events) = orders.resolve_rest_status(
         &InternalOrderId::from("p1"),
-        &rest_status("CANCELED", "0.010"),
+        &rest_status("CANCELED", "0.010", 6),
         4_000,
     );
     assert_eq!(settle_as.as_str(), "p2");
     assert_eq!(summary(&events), ["CancelAccepted p1", "Accepted p2"]);
     let fills = orders.settle_trades(&[rest_trade(302, "0.006")], 5_000).unwrap();
     assert_eq!(summary(&fills), ["Filled p2 0.006 left_book=false"]);
-    let settled = orders.settle_order(&settle_as, Some(&rest_status("CANCELED", "0.010")), 6_000);
+    let settled = orders.settle_order(&settle_as, &rest_status("CANCELED", "0.010", 6), 6_000);
     assert_eq!(summary(&settled), ["Expired p2"]);
     assert!(!orders.has_open_orders());
 }
@@ -2268,10 +2278,14 @@ fn ambiguous_place_reply_reconciles_open_order() {
 }
 
 #[test]
-fn ambiguous_place_reply_reconciles_missing_order() {
-    let (fake, mut venue) = ambiguous_place_session();
-    // Binance did NOT accept the order and returned -1006. Recovery
-    // queries origClientOrderId (-2013) and settles it as Rejected(NotSent).
+fn ambiguous_place_missing_through_deadline_stops_without_guessing_rejection() {
+    let fake = FakeBinance::start(Category::Spot);
+    let limits = RecoveryLimits {
+        reconnect: Duration::from_secs(5),
+        settle: Duration::from_millis(500),
+        poll: Duration::from_millis(20),
+    };
+    let (mut venue, _) = spawn_live_venue_with(fake.config(Category::Spot), limits).unwrap();
     fake.state.lock().unwrap().next_place_ambiguous = Some((
         400,
         -1006,
@@ -2288,18 +2302,14 @@ fn ambiguous_place_reply_reconciles_missing_order() {
             false,
         ))
         .unwrap();
-    let events = wait_for_events(&mut venue, 1);
-    assert!(
-        matches!(
-            events.as_slice(),
-            [OrderEvent::Rejected {
-                internal_order_id,
-                reason: RejectReason::NotSent(_),
-                ..
-            }] if internal_order_id.as_str() == "amb_missing"
-        ),
-        "expected Rejected(NotSent) after recovery found -2013, got {events:?}"
-    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while venue.check_health().is_ok() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let error = venue.check_health().unwrap_err();
+    assert!(error.message().contains("deadline"), "{error}");
+    assert!(venue.poll().is_empty());
+    assert!(fake.state.lock().unwrap().cancel_all_calls >= 2);
 }
 
 #[test]
@@ -2873,5 +2883,87 @@ fn a_strategy_ioc_is_sent_as_ioc() {
         let place = orders.prepare_submit(&ioc, 1_000, 1_700_000_000_000).unwrap();
         let place: Value = serde_json::from_str(&place.payload).unwrap();
         assert_eq!(place["params"]["timeInForce"], "IOC", "{instrument}");
+    }
+}
+
+#[test]
+fn recovery_waits_for_history_before_expiring_a_partially_filled_order() {
+    let fake = FakeBinance::start(Category::Perp);
+    let limits = RecoveryLimits {
+        reconnect: Duration::from_secs(5),
+        settle: Duration::from_secs(5),
+        poll: Duration::from_millis(20),
+    };
+    let (mut venue, _) = spawn_live_venue_with(fake.config(Category::Perp), limits).unwrap();
+    venue
+        .submit(submit(
+            "late",
+            "BINANCE.BTCUSDTP",
+            Side::Buy,
+            80000.0,
+            0.01,
+            false,
+        ))
+        .unwrap();
+    assert!(matches!(
+        wait_for_events(&mut venue, 1).as_slice(),
+        [OrderEvent::Accepted { .. }]
+    ));
+    let before = {
+        let mut state = fake.state.lock().unwrap();
+        let mut order = state.open_orders.remove(0);
+        order.executed_qty = "0.002".into();
+        order.status = "CANCELED".into();
+        state.trades.push(json!({
+            "id": 9100u64, "orderId": order.order_id,
+            "price": order.price, "qty": "0.002", "commission": "0.0144",
+            "commissionAsset": "USDT", "maker": true, "time": 1_793_585_075_000u64
+        }));
+        state
+            .all_orders
+            .insert(order.client_order_id.clone(), order);
+        state.perp_position = "0.002".into();
+        state.delayed_trade_reads = 1;
+        state.cancel_all_calls
+    };
+    fake.drop_ws_api();
+    let events = wait_for_events(&mut venue, 2);
+    assert!(
+        matches!(events.as_slice(),
+            [OrderEvent::Filled { quantity, .. }, OrderEvent::Expired { .. }] if *quantity == 0.002
+        ),
+        "{events:?}"
+    );
+    assert!(fake.state.lock().unwrap().cancel_all_calls >= before + 2);
+    assert!(venue.check_health().is_ok());
+}
+
+#[test]
+fn generated_binance_sweep_histories() {
+    for schedule in crate::recovery::generated::schedules() {
+        let (mut orders, place) = perp_orders_with_submit_in_flight(0.010);
+        orders.on_ws_reply(
+            &json!({"id": place["id"], "status": 200, "result": {"orderId": 500, "updateTime": 100}}),
+            2_000,
+        ).unwrap();
+        crate::binance_compat::sweep::replay(&schedule, "Binance", false, |trades, report| {
+            let mut events = orders.settle_trades(trades, 3_000).unwrap();
+            if let Some(report) = report {
+                events.extend(orders.settle_order(&InternalOrderId::from("p1"), report, 4_000));
+            }
+            let projection =
+                (!orders.has_open_orders()).then(|| orders.expected_perp_position_steps());
+            let events = events
+                .into_iter()
+                .map(|event| {
+                    let mut event = event.event;
+                    if let OrderEvent::Filled { fill_id, .. } = &mut event {
+                        *fill_id = fill_id.strip_prefix("binance-").unwrap().to_owned();
+                    }
+                    event
+                })
+                .collect();
+            (events, projection)
+        });
     }
 }

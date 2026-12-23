@@ -6,6 +6,45 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 
+pub(crate) mod sweep;
+
+#[derive(Clone, Debug)]
+pub(crate) struct RestOrderStatus {
+    pub(crate) order_id: u64,
+    pub(crate) status: String,
+    pub(crate) update_time_ms: Option<u64>,
+    pub(crate) orig_qty: Option<String>,
+    pub(crate) price: Option<String>,
+    pub(crate) executed: u64,
+}
+
+impl RestOrderStatus {
+    pub(crate) fn parse(row: &Value, client: &str, step: f64) -> Result<Self, String> {
+        if row["clientOrderId"].as_str() != Some(client) {
+            return Err("order query returned a different client order ID".into());
+        }
+        // Rounding an off-grid quantity down could hide a missing fill.
+        let value = row["executedQty"]
+            .as_str()
+            .and_then(|text| text.parse().ok())
+            .ok_or_else(|| format!("invalid executedQty: {row}"))?;
+        Ok(Self {
+            order_id: row["orderId"].as_u64().ok_or("missing orderId")?,
+            status: row["status"].as_str().ok_or("missing status")?.to_owned(),
+            update_time_ms: row["updateTime"].as_u64().or_else(|| row["time"].as_u64()),
+            orig_qty: row["origQty"].as_str().map(str::to_owned),
+            price: row["price"].as_str().map(str::to_owned),
+            executed: crate::recovery::driver::size(value, step)
+                .map_err(|error| error.to_string())?,
+        })
+    }
+
+    /// A stale REST report must not override a larger terminal stream total.
+    pub(crate) fn reconciled(&self, filled: u64, stream_total: Option<u64>) -> bool {
+        self.executed == filled && stream_total.is_none_or(|total| filled >= total)
+    }
+}
+
 pub(crate) enum Listing {
     Spot,
     BasedSpot,
@@ -169,6 +208,21 @@ impl RestTrade {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn recovery_rejects_bad_identity_or_quantity_and_respects_stream_totals() {
+        let mut row =
+            json!({"clientOrderId":"a","orderId":1,"status":"CANCELED","executedQty":"0.002"});
+        let status = RestOrderStatus::parse(&row, "a", 0.001).unwrap();
+        assert!(status.reconciled(2, None));
+        assert!(!status.reconciled(2, Some(3)));
+        assert!(!status.reconciled(1, None));
+        assert!(RestOrderStatus::parse(&row, "b", 0.001).is_err());
+        for invalid in [json!(null), json!("NaN"), json!("-0.001"), json!("0.0001")] {
+            row["executedQty"] = invalid;
+            assert!(RestOrderStatus::parse(&row, "a", 0.001).is_err());
+        }
+    }
 
     #[test]
     fn only_based_spot_accepts_the_perp_notional_fallback_on_spot() {

@@ -42,6 +42,8 @@ struct FakeState {
     open_orders: Vec<FakeOrder>,
     all_orders: HashMap<String, FakeOrder>,
     trades: Vec<Value>,
+    delayed_trade_reads: usize,
+    late_open: bool,
     perp_position: String,
     next_oid: u64,
     next_place_error: Option<(u16, i64, String)>,
@@ -283,6 +285,10 @@ fn dispatch_rest(
             }),
         ),
         ("GET", "/fapi/v1/openOrders") => {
+            if std::mem::take(&mut st.late_open) {
+                assert_eq!(params.get("symbol").map(String::as_str), Some("BTCUSDT"));
+                return (200, json!([{"symbol": "BTCUSDT", "orderId": 9123}]));
+            }
             let arr: Vec<Value> = st
                 .open_orders
                 .iter()
@@ -485,6 +491,10 @@ fn dispatch_rest(
             (400, json!({"code": -2013, "msg": "Order does not exist."}))
         }
         ("GET", "/fapi/v1/userTrades") => {
+            if st.delayed_trade_reads > 0 {
+                st.delayed_trade_reads -= 1;
+                return (200, json!([]));
+            }
             let from_id: Option<u64> = params.get("fromId").and_then(|s| s.parse().ok());
             let filtered: Vec<Value> = st
                 .trades
@@ -1198,6 +1208,7 @@ fn price_only_modify_detected_in_recovery_and_after_dropped_amendment() {
         )
         .unwrap();
     let status = RestOrderStatus {
+        executed: 2,
         order_id: 1001,
         status: "FILLED".to_owned(),
         update_time_ms: Some(200),
@@ -1769,4 +1780,88 @@ fn a_strategy_ioc_is_sent_as_ioc() {
     };
     let sent = test_based_orders().submit(&ioc, 10).unwrap();
     assert!(sent.params.contains(&("timeInForce", "IOC".to_owned())), "{sent:?}");
+}
+
+#[test]
+fn recovery_waits_for_history_before_expiring_a_partially_filled_order() {
+    let fake = FakeBased::start();
+    let (mut venue, _) = spawn_live_venue_with(fake.config(), fast_limits()).unwrap();
+    venue
+        .submit(submit_req("late", Side::Buy, 48000.0, 0.01, true))
+        .unwrap();
+    assert!(matches!(
+        wait_events(&mut venue, 1).as_slice(),
+        [OrderEvent::Accepted { .. }]
+    ));
+    let before = {
+        let mut state = fake.state.lock().unwrap();
+        let mut order = state.open_orders.remove(0);
+        order.executed_qty = "0.002".into();
+        order.status = "CANCELED".into();
+        state.trades.push(json!({
+            "id": 9100u64, "orderId": order.order_id,
+            "price": order.price, "qty": "0.002", "commission": "0.0144",
+            "commissionAsset": "USDT", "maker": true, "time": 1_793_585_075_000u64
+        }));
+        state
+            .all_orders
+            .insert(order.client_order_id.clone(), order);
+        state.perp_position = "0.002".into();
+        state.delayed_trade_reads = 1;
+        state.late_open = true;
+        (state.cancel_all_calls, state.countdown_calls.len())
+    };
+    fake.drop_ws();
+    let events = wait_events(&mut venue, 2);
+    assert!(
+        matches!(events.as_slice(),
+            [OrderEvent::Filled { quantity, .. }, OrderEvent::Expired { .. }] if *quantity == 0.002
+        ),
+        "{events:?}"
+    );
+    // Reconnect arms once. A late open after trade settlement requires
+    // another sweep before the final re-arm.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fake.state.lock().unwrap().countdown_calls.len() < before.1 + 2
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let state = fake.state.lock().unwrap();
+    assert!(state.countdown_calls.len() >= before.1 + 2);
+    assert!(state.cancel_all_calls >= before.0 + 3);
+    drop(state);
+    assert!(venue.poll().is_empty());
+    assert!(venue.check_health().is_ok());
+}
+
+#[test]
+fn generated_based_sweep_histories() {
+    use super::orders::RestCallResult;
+    for schedule in crate::recovery::generated::schedules() {
+        let mut orders = test_based_orders();
+        let id = InternalOrderId::from("p1");
+        orders
+            .submit(&submit_req("p1", Side::Buy, 48000., 0.010, true), 10)
+            .unwrap();
+        orders
+            .on_submit_reply(
+                &id,
+                RestCallResult::Ok(json!({"orderId": 500, "updateTime": 100})),
+                12,
+            )
+            .unwrap();
+        crate::binance_compat::sweep::replay(&schedule, "Based", true, |trades, report| {
+            let mut events = orders.settle_trades(trades, 3_000).unwrap();
+            if let Some(report) = report {
+                events.extend(orders.settle_order(&id, report, 4_000));
+            }
+            let projection =
+                (!orders.has_open_orders()).then(|| orders.expected_perp_position_steps());
+            (
+                events.into_iter().map(|event| event.event).collect(),
+                projection,
+            )
+        });
+    }
 }

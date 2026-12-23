@@ -2,19 +2,10 @@
 //! max 500 rows per page on Based) and order status reads (`GET /fapi/v1/order`)
 //! to reconcile any fills or cancellations missed while disconnected.
 
-use super::{BasedOrders, CancelState, EventResult, RestTrade};
+use super::{BasedOrders, CancelState, EventResult, RestOrderStatus, RestTrade};
 use crate::worker::{Stamp, VenueEvent};
 use monte_core::{InternalOrderId, Timestamp};
 use monte_execution::{OrderEvent, RejectReason};
-
-#[derive(Clone, Debug)]
-pub(crate) struct RestOrderStatus {
-    pub(crate) order_id: u64,
-    pub(crate) status: String,
-    pub(crate) update_time_ms: Option<u64>,
-    pub(crate) orig_qty: Option<String>,
-    pub(crate) price: Option<String>,
-}
 
 impl BasedOrders {
     pub(crate) fn settle_trades(&mut self, trades: &[RestTrade], now_ns: Timestamp) -> EventResult {
@@ -79,7 +70,7 @@ impl BasedOrders {
     pub(crate) fn settle_order(
         &mut self,
         internal_order_id: &InternalOrderId,
-        rest_status: Option<&RestOrderStatus>,
+        info: &RestOrderStatus,
         now_ns: Timestamp,
     ) -> Vec<VenueEvent> {
         let mut events = Vec::new();
@@ -87,6 +78,12 @@ impl BasedOrders {
             let Some(order) = self.orders.get(internal_order_id) else {
                 return events;
             };
+            if !info.reconciled(
+                self.cum_filled_for(&order.client_order_id),
+                order.ending.map(|ending| ending.venue_filled),
+            ) {
+                return events;
+            }
             (
                 order.client_order_id.clone(),
                 order.terminal,
@@ -104,75 +101,59 @@ impl BasedOrders {
                 .orders
                 .get_mut(internal_order_id)
                 .expect("checked above");
-            match rest_status {
-                None => {
+            let stamp = Stamp::from_ms(info.update_time_ms, now_ns);
+            match info.status.as_str() {
+                "FILLED" | "CANCELED" => {
+                    order.terminal = true;
+                    order.ending = None;
+                    let had_cancel = order.cancel != CancelState::None
+                        || order.pending_replace.is_some();
+                    order.pending_replace = None;
+                    let event = if had_cancel {
+                        OrderEvent::CancelAccepted {
+                            timestamp: stamp.timestamp(),
+                            internal_order_id: internal_order_id.clone(),
+                            transaction_hash: None,
+                        }
+                    } else {
+                        OrderEvent::Expired {
+                            timestamp: stamp.timestamp(),
+                            internal_order_id: internal_order_id.clone(),
+                            transaction_hash: None,
+                        }
+                    };
+                    events.push(stamp.event(event));
+                    child_reject_reason = Some(RejectReason::NotSent(
+                        "modify interrupted by reconnect".to_owned(),
+                    ));
+                }
+                "EXPIRED" | "EXPIRED_IN_MATCH" => {
+                    order.terminal = true;
+                    order.pending_replace = None;
+                    events.push(stamp.event(OrderEvent::Expired {
+                        timestamp: stamp.timestamp(),
+                        internal_order_id: internal_order_id.clone(),
+                        transaction_hash: None,
+                    }));
+                    child_reject_reason = Some(RejectReason::NotSent(
+                        "modify interrupted by reconnect".to_owned(),
+                    ));
+                }
+                "REJECTED" => {
                     order.terminal = true;
                     order.rejected = true;
                     order.pending_replace = None;
-                    events.push(VenueEvent::local(OrderEvent::Rejected {
-                        timestamp: now_ns,
+                    events.push(stamp.event(OrderEvent::Rejected {
+                        timestamp: stamp.timestamp(),
                         internal_order_id: internal_order_id.clone(),
-                        reason: RejectReason::NotSent("order not found after reconnect".to_owned()),
+                        reason: RejectReason::VenueError(
+                            "order rejected by Based".to_owned(),
+                        ),
                         transaction_hash: None,
                     }));
                     child_reject_reason = Some(RejectReason::ReplacedOrderGone);
                 }
-                Some(info) => {
-                    let stamp = Stamp::from_ms(info.update_time_ms, now_ns);
-                    match info.status.as_str() {
-                        "FILLED" | "CANCELED" => {
-                            order.terminal = true;
-                            order.ending = None;
-                            let had_cancel = order.cancel != CancelState::None
-                                || order.pending_replace.is_some();
-                            order.pending_replace = None;
-                            let event = if had_cancel {
-                                OrderEvent::CancelAccepted {
-                                    timestamp: stamp.timestamp(),
-                                    internal_order_id: internal_order_id.clone(),
-                                    transaction_hash: None,
-                                }
-                            } else {
-                                OrderEvent::Expired {
-                                    timestamp: stamp.timestamp(),
-                                    internal_order_id: internal_order_id.clone(),
-                                    transaction_hash: None,
-                                }
-                            };
-                            events.push(stamp.event(event));
-                            child_reject_reason = Some(RejectReason::NotSent(
-                                "modify interrupted by reconnect".to_owned(),
-                            ));
-                        }
-                        "EXPIRED" | "EXPIRED_IN_MATCH" => {
-                            order.terminal = true;
-                            order.pending_replace = None;
-                            events.push(stamp.event(OrderEvent::Expired {
-                                timestamp: stamp.timestamp(),
-                                internal_order_id: internal_order_id.clone(),
-                                transaction_hash: None,
-                            }));
-                            child_reject_reason = Some(RejectReason::NotSent(
-                                "modify interrupted by reconnect".to_owned(),
-                            ));
-                        }
-                        "REJECTED" => {
-                            order.terminal = true;
-                            order.rejected = true;
-                            order.pending_replace = None;
-                            events.push(stamp.event(OrderEvent::Rejected {
-                                timestamp: stamp.timestamp(),
-                                internal_order_id: internal_order_id.clone(),
-                                reason: RejectReason::VenueError(
-                                    "order rejected by Based".to_owned(),
-                                ),
-                                transaction_hash: None,
-                            }));
-                            child_reject_reason = Some(RejectReason::ReplacedOrderGone);
-                        }
-                        _ => {}
-                    }
-                }
+                _ => {}
             }
         }
 

@@ -25,8 +25,7 @@ mod settle;
 
 pub(crate) use events::{UserStreamFrame, parse_user_frame};
 pub(crate) use replies::RestCallResult;
-pub(crate) use settle::RestOrderStatus;
-pub(crate) use crate::binance_compat::{FillInput, RestTrade};
+pub(crate) use crate::binance_compat::{FillInput, RestOrderStatus, RestTrade};
 
 use super::Category;
 use super::units::OrderUnits;

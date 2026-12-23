@@ -189,9 +189,14 @@ enum Fault {
 
 fn run_interruption(policy: Policy, target: Step, fault: Fault) {
     use super::tests::buy;
-    let grouped = policy == Policy::SweepMarket;
+    let grouped = matches!(policy, Policy::SweepMarket | Policy::SweepSymbol);
     let (mut m, mut actions) = if grouped {
-        RecoveryManager::grouped(100, 100, true)
+        RecoveryManager::projected(Config {
+            policy,
+            rearm: true,
+            reconnect_ns: 100,
+            settle_ns: 100,
+        })
     } else {
         let mut sell = buy("sell");
         sell.side = Side::Sell;
@@ -370,6 +375,7 @@ fn generated_interruptions_at_each_request() {
         Policy::SweepByKey,
         Policy::SweepSingleKey,
         Policy::SweepMarket,
+        Policy::SweepSymbol,
     ] {
         for step in [
             Step::Connect,
