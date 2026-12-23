@@ -59,9 +59,7 @@ history window is complete. A matching position cannot establish either.
   indexes and the session's prior trade IDs. The manager checks contradictory
   replays within an episode. Across episodes it only sees trades the session
   has not already counted. It cannot validate a changed historical trade
-  from an ID alone. The worker also discards ordinary socket updates during
-  poll waits and relies on REST history. Test a terminal row rolling off the
-  page while a socket update is the only surviving evidence.
+  from an ID alone.
 
 ## Generated replay results
 
@@ -93,7 +91,11 @@ local HTTP and WebSocket servers.
   The tests hold status and position replies, reject the first cancellation
   and require another attempt on the same order before releasing the reply.
   An earlier timestamp discovered mid-read also requires a wider history read.
-- [Lighter](../lighter/order_entry_tests.rs) holds the inactive orders reply
+- [Lighter](../lighter/order_entry_tests.rs) retains a socket-only cancellation
+  through a second disconnect. A duplicated execution on the replacement
+  socket releases one fill and one expiry. Subscription evidence alone
+  cannot certify a complete REST read.
+- Lighter holds the inactive orders reply
   and checks for a second market sweep. Split-key tests stall a nonce read
   or a cancel send on one key and check that the other key targets its own
   pre-disconnect order before the stalled reply is released.

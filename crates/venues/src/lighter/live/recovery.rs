@@ -28,7 +28,7 @@
 use super::super::orders::{CancelAction, ClientIndex, MAX_BATCH, recovery::Recovery};
 use super::{Session, VENUE, open_session};
 use crate::live_session::{
-    Interrupt, SessionEnd, fatal, next_recovery_command, position_confirmed, retry_until,
+    Interrupt, SessionEnd, fatal, next_json, position_confirmed, retry_until,
 };
 use crate::recovery::{Action, Reply, Step, driver::SweepSchedule};
 use crate::worker::{WorkerCommand, now_timestamp_ns};
@@ -68,7 +68,7 @@ impl Session {
                     timeout_at(
                         deadline,
                         retry_until(deadline, "Lighter reconnect", async || {
-                            self.reconnect().await
+                            self.reconnect(&mut recovery).await
                         }),
                     )
                     .await
@@ -170,7 +170,7 @@ impl Session {
                 (Step::Read, Some(Step::Read))
                     | (Step::Position, Some(Step::Position | Step::Read))
             ) {
-                match timeout_at(deadline, self.idle(self.limits.poll)).await {
+                match timeout_at(deadline, self.idle(self.limits.poll, &mut recovery)).await {
                     Ok(Ok(())) => {}
                     Err(_) => return Err(mismatch.map(fatal).unwrap_or_else(expired)),
                     Ok(Err(Interrupt::Shutdown)) => return Err(SessionEnd::Shutdown),
@@ -193,10 +193,13 @@ impl Session {
         Ok(())
     }
 
-    async fn reconnect(&mut self) -> Result<(), String> {
+    async fn reconnect(&mut self, recovery: &mut Recovery) -> Result<(), String> {
         let token = self.auth.fresh(&mut self.orders)?;
         let market = self.orders.units().market_index;
-        self.socket = open_session(&self.websocket_url, &self.rest, market, &token).await?;
+        self.socket = open_session(&self.websocket_url, &self.rest, market, &token, |message| {
+            recovery.observe(message, market)
+        })
+        .await?;
         if let Some(taker) = &mut self.taker {
             taker.socket = super::connect(&self.websocket_url).await?;
             taker.last_frame = Instant::now();
@@ -248,17 +251,28 @@ impl Session {
     }
 
     /// Wait `duration`, answering the socket and the strategy's requests.
-    async fn idle(&mut self, duration: Duration) -> Result<(), Interrupt> {
+    async fn idle(&mut self, duration: Duration, recovery: &mut Recovery) -> Result<(), Interrupt> {
         let until = sleep(duration);
         tokio::pin!(until);
-        while let Some(command) =
-            next_recovery_command(&mut self.socket, &mut self.commands, VENUE, until.as_mut())
-                .await?
-        {
-            self.output.answered_locally(&command);
-            self.on_recovery_command(command);
+        loop {
+            tokio::select! {
+                _ = &mut until => return Ok(()),
+                // Only consume evidence when another ledger read is pending.
+                // A position-only retry leaves frames for the live worker.
+                frame = next_json(&mut self.socket, VENUE), if recovery.episode.step == Some(Step::Read) => {
+                    let message = frame.map_err(Interrupt::Lost)?;
+                    if let Some(error) = super::error_frame(&message) {
+                        return Err(Interrupt::Lost(format!("Lighter recovery socket error: {error}")));
+                    }
+                    recovery.observe(message, self.orders.units().market_index);
+                }
+                command = self.commands.recv() => {
+                    let command = command.ok_or(Interrupt::Shutdown)?;
+                    self.output.answered_locally(&command);
+                    self.on_recovery_command(command);
+                }
+            }
         }
-        Ok(())
     }
 
     fn on_recovery_command(&mut self, command: WorkerCommand) {

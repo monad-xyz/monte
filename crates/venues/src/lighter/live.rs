@@ -287,6 +287,7 @@ fn start(
             &rest,
             orders.units().market_index,
             &token,
+            |_| {},
         )
         .await
     })?;
@@ -829,7 +830,7 @@ impl Session {
         let market = self.orders.units().market_index;
         // Only the primary has expiring subscriptions. The unauthenticated
         // taker socket stays connected across primary token renewals.
-        match open_session(&self.websocket_url, &self.rest, market, &token).await {
+        match open_session(&self.websocket_url, &self.rest, market, &token, |_| {}).await {
             Ok(socket) => {
                 let old = std::mem::replace(&mut self.socket, socket);
                 self.opened = Instant::now();
@@ -1056,6 +1057,7 @@ async fn open_session(
     rest: &Rest,
     market_index: i64,
     auth: &str,
+    mut observe: impl FnMut(Value),
 ) -> Result<Socket, String> {
     let mut socket = connect(url).await?;
     let account = rest.account_index;
@@ -1082,6 +1084,7 @@ async fn open_session(
                 .or_else(|| kind.strip_prefix("update/"))
             {
                 pending.retain(|pending| *pending != channel);
+                observe(message);
             }
         }
         Ok(())

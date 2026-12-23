@@ -3760,3 +3760,55 @@ fn stalled_retry_read_preserves_the_position_mismatch() {
     assert!(error.contains("but the fills add up to 1000.0"), "{error}");
     drop(hold);
 }
+
+#[test]
+fn recovery_keeps_socket_only_closure_across_another_disconnect() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, index) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(3));
+    socket.close();
+    api.expect_send();
+    socket.expect_subscription("account_tx");
+    // Neither REST page contains the cancellation or the last execution.
+    socket.send(ws_order(index, 700, "canceled", "1500.0"));
+    socket.send_ping(vec![42]);
+    assert_eq!(socket.expect_pong(), [42]);
+    socket.close();
+    socket.expect_subscription("account_tx");
+    api.reply("account", account_reply("1500.0"));
+    let trade = trade_json(2, index, 700, Side::Buy, "500.0", true);
+    socket.send(trades(vec![trade.clone(), trade]));
+    let events = wait_for_events(&mut venue, |events| events.len() >= 2);
+    assert!(matches!(
+        events.as_slice(),
+        [OrderEvent::Filled { quantity, .. }, OrderEvent::Expired { .. }] if *quantity == 500.0
+    ), "{events:?}");
+    assert!(venue.check_health().is_ok());
+}
+
+#[test]
+fn recovery_subscription_evidence_cannot_certify_rest_coverage() {
+    let mut orders = orders();
+    let index = resting(&mut orders, "maker", 700);
+    orders.lose_connection(NOW);
+    let mut recovery = Recovery::start(&mut orders, RecoveryLimits::default()).unwrap();
+    let mut prior = trades(vec![trade_json(9, 99, 123, Side::Sell, "500.0", true)]);
+    prior["type"] = json!("subscribed/account_all_trades");
+    recovery.observe(prior, MARKET);
+    let mut end = ws_order(index, 700, "canceled", "500.0");
+    end["type"] = json!("subscribed/account_orders");
+    recovery.observe(end, MARKET);
+    let trade = trade_json(1, index, 700, Side::Buy, "500.0", true);
+    recovery.observe(trades(vec![trade.clone()]), MARKET);
+    recovery.episode.reply(Reply::Connected).unwrap();
+    let (events, _) = recovery
+        .reconcile(&mut orders, Some(vec![]), None, None, NOW)
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(recovery.episode.step, Some(Step::Read));
+    let (events, _) = recovery
+        .reconcile(&mut orders, Some(vec![]), Some(vec![]), Some(vec![trade]), NOW)
+        .unwrap();
+    assert!(events.is_empty());
+    assert_eq!(recovery.episode.step, Some(Step::Position));
+}

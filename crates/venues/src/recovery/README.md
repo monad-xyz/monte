@@ -202,6 +202,12 @@ fails. It requires an empty book, settled orders, a matching position and a
 command drain before returning. A second disconnect keeps the same ledger,
 history start and settlement budget.
 
+Order reports and trade updates received during subscription or between
+order reads join the next REST batch, even across another disconnect.
+The subscription trade snapshot can include prior sessions and is ignored.
+Only the active orders endpoint certifies the current book. Socket updates
+cannot substitute for a successful history read.
+
 An unanswered placement can now stop the worker even when the account
 looks flat. The previous worker inferred rejection at timeout. The new
 worker needs definitive evidence. Shutdown and fatal cleanup still use

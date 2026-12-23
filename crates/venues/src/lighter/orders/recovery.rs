@@ -36,6 +36,8 @@ impl Identity {
 pub(in crate::lighter) struct Recovery {
     pub(in crate::lighter) episode: RecoveryDriver,
     identities: HashMap<ClientIndex, Identity>,
+    socket_orders: Vec<Value>,
+    socket_trades: Vec<Value>,
     terminal: HashMap<InternalOrderId, (Stamp, String)>,
     indexes: HashMap<InternalOrderId, ClientIndex>,
 }
@@ -113,6 +115,8 @@ impl Recovery {
         Ok(Self {
             episode,
             identities,
+            socket_orders: Vec::new(),
+            socket_trades: Vec::new(),
             terminal,
             indexes: orders.indexes.clone(),
         })
@@ -122,6 +126,26 @@ impl Recovery {
         let mut indexes: Vec<_> = ids.iter().map(|id| self.indexes[id]).collect();
         indexes.sort_unstable();
         indexes
+    }
+
+    /// Retain updates even if the handshake or the next REST read fails.
+    /// Subscription trade snapshots include executions from prior sessions.
+    pub(in crate::lighter) fn observe(&mut self, mut message: Value, market: i64) {
+        let kind = message["type"].as_str().unwrap_or_default();
+        let (field, pending) = match kind {
+            "update/account_orders" | "subscribed/account_orders" => {
+                ("orders", &mut self.socket_orders)
+            }
+            "update/account_all_trades" => ("trades", &mut self.socket_trades),
+            _ => return,
+        };
+        if let Some(rows) = message
+            .get_mut(field)
+            .and_then(|markets| markets.get_mut(market.to_string()))
+            .and_then(Value::as_array_mut)
+        {
+            pending.append(rows);
+        }
     }
 
     pub(in crate::lighter) fn reconcile(
@@ -137,7 +161,9 @@ impl Recovery {
             history_complete: inactive.is_some() && trades.is_some(),
             ..Default::default()
         };
-        for (current, rows) in [(true, active), (false, inactive)] {
+        // Only REST can certify the current book and history coverage.
+        let updates = std::mem::take(&mut self.socket_orders);
+        for (current, rows) in [(true, active), (false, inactive), (false, Some(updates))] {
             for row in rows.into_iter().flatten() {
                 if row["market_index"].as_i64() != Some(orders.units.market_index) {
                     return Err(ExecutionError::new("unexpected Lighter market in recovery"));
@@ -173,6 +199,7 @@ impl Recovery {
                 let status = row["status"].as_str().unwrap_or_default();
                 let observation = match status {
                     "open" if current => Status::Open(venue),
+                    "open" => Status::Accepted(venue),
                     "canceled-liquidation" => {
                         return Err(ExecutionError::new("Lighter liquidation during recovery"));
                     }
@@ -202,7 +229,11 @@ impl Recovery {
         }
         let mut wire = HashMap::new();
         let account = orders.keys[0].context.account_index;
-        for row in trades.into_iter().flatten() {
+        for row in trades
+            .into_iter()
+            .flatten()
+            .chain(self.socket_trades.drain(..))
+        {
             if row["market_id"].as_i64() != Some(orders.units.market_index) {
                 continue;
             }
