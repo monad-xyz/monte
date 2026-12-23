@@ -169,13 +169,25 @@ impl BasedOrders {
                     order.cancel_all_followup = false;
                     return Ok(Vec::new());
                 }
+                // An accepted order the venue no longer has usually just
+                // filled. Wait for the stream to say how it ended. A cancel
+                // sent before placement was acknowledged may have arrived
+                // first, so that order can be live.
+                let reason = match classify_reject(code, &msg, true) {
+                    RejectReason::OrderNotLive(_)
+                        if order.live.accepted() && !order.cancel_early =>
+                    {
+                        RejectReason::OrderAlreadyFilled
+                    }
+                    reason => reason,
+                };
                 order.cancel = CancelState::None;
                 order.cancel_early = false;
                 order.cancel_all_followup = false;
                 Ok(vec![VenueEvent::local(OrderEvent::CancelRejected {
                     timestamp: now_ns,
                     internal_order_id: internal_order_id.clone(),
-                    reason: classify_reject(code, &msg, true),
+                    reason,
                     transaction_hash: None,
                 })])
             }

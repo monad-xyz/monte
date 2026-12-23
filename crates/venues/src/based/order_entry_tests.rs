@@ -895,6 +895,38 @@ fn early_cancel_2011_after_submit_accepted_defers_and_drains() {
     assert_eq!(deferred[0].internal_order_id, o1);
 }
 
+/// Fills arrive on another socket, so the refusal can come first. The order
+/// must wait for its fill: three `OrderNotLive` stop the strategy.
+#[test]
+fn a_cancel_refused_after_a_fill_waits_for_the_fill() {
+    use super::orders::RestCallResult;
+    let mut orders = test_based_orders();
+    let o1 = InternalOrderId::from("o1");
+    orders
+        .submit(&submit_req("o1", Side::Buy, 48000.0, 0.002, true), 10)
+        .unwrap();
+    let accepted = RestCallResult::Ok(json!({"orderId": 42, "updateTime": 100}));
+    orders.on_submit_reply(&o1, accepted, 11).unwrap();
+    orders.cancel(&cancel_req("o1", Side::Buy), 12).unwrap();
+    let missing = RestCallResult::ApiError {
+        status: Some(400),
+        code: -2011,
+        msg: "Unknown order sent".into(),
+    };
+    let events = orders.on_cancel_reply(&o1, missing, 13).unwrap();
+    assert!(
+        matches!(
+            &events[0].event,
+            OrderEvent::CancelRejected {
+                reason: RejectReason::OrderAlreadyFilled,
+                ..
+            }
+        ),
+        "{:?}",
+        events[0].event
+    );
+}
+
 #[test]
 fn modify_http_200_terminal_statuses_close_orders() {
     use super::orders::RestCallResult;
