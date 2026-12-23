@@ -6,7 +6,7 @@ use crate::live_session::Interrupt;
 use crate::recovery::{Action, Reply, Step, driver::RecoveryDriver};
 use monte_core::InternalOrderId;
 use monte_execution::ExecutionError;
-
+use std::collections::HashMap;
 use tokio::time::timeout_at;
 
 pub(crate) trait SweepSession {
@@ -25,7 +25,11 @@ pub(crate) trait SweepSession {
     fn drain(&mut self) -> Result<(), Interrupt>;
 }
 
-async fn read<S: SweepSession>(session: &mut S, from: Option<u64>) -> Result<Reply, Interrupt> {
+async fn read<S: SweepSession>(
+    session: &mut S,
+    from: Option<u64>,
+    totals: &mut HashMap<u64, u64>,
+) -> Result<Reply, Interrupt> {
     if let Err(error) = session.cancel_symbol().await {
         eprintln!("{} recovery sweep failed: {error}", S::VENUE);
         return Ok(Reply::Failed);
@@ -36,6 +40,13 @@ async fn read<S: SweepSession>(session: &mut S, from: Option<u64>) -> Result<Rep
     for (id, client, known) in session.open_orders() {
         match session.query(&client).await {
             Ok(Some(report)) if known.is_none_or(|oid| oid == report.order_id) => {
+                // An older replica can lag behind a previous query. A modify
+                // retains the venue ID and its cumulative executions.
+                let previous = totals.entry(report.order_id).or_default();
+                if report.executed < *previous {
+                    return Ok(Reply::Failed);
+                }
+                *previous = report.executed;
                 let owner = session.resolve(&id, &report);
                 reports.push((owner, report));
             }
@@ -69,6 +80,7 @@ pub(crate) async fn settle<S: SweepSession>(
         // Keep the cursor fixed. A later trade can be visible before a
         // missing earlier one. Both trackers deduplicate by trade ID.
         let from = session.trade_cursor();
+        let mut totals = HashMap::new();
         while let Some(step) = episode.step {
             session.drain()?;
             let reply = match step {
@@ -78,7 +90,7 @@ pub(crate) async fn settle<S: SweepSession>(
                             "missing recovery sweep",
                         )));
                     }
-                    read(session, from).await?
+                    read(session, from, &mut totals).await?
                 }
                 Step::Position => match session.account().await {
                     Ok(reply) => reply,

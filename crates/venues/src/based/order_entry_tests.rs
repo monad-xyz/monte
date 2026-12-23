@@ -44,6 +44,7 @@ struct FakeState {
     trades: Vec<Value>,
     delayed_trade_reads: usize,
     late_open: bool,
+    stale_after_history: bool,
     perp_position: String,
     next_oid: u64,
     next_place_error: Option<(u16, i64, String)>,
@@ -474,7 +475,9 @@ fn dispatch_rest(
         }
         ("GET", "/fapi/v1/order") => {
             let cloid = params.get("origClientOrderId").cloned().unwrap_or_default();
+            let stale = st.delayed_trade_reads == 1 && std::mem::take(&mut st.stale_after_history);
             if let Some(o) = st.all_orders.get(&cloid) {
+                let executed = if stale { "0" } else { o.executed_qty.as_str() };
                 return (
                     200,
                     json!({
@@ -483,7 +486,7 @@ fn dispatch_rest(
                         "clientOrderId": o.client_order_id,
                         "status": o.status,
                         "origQty": o.qty,
-                        "executedQty": o.executed_qty,
+                        "executedQty": executed,
                         "updateTime": 1_793_585_075_000u64,
                     }),
                 );
@@ -1807,7 +1810,10 @@ fn recovery_waits_for_history_before_expiring_a_partially_filled_order() {
             .all_orders
             .insert(order.client_order_id.clone(), order);
         state.perp_position = "0.002".into();
-        state.delayed_trade_reads = 1;
+        // The first query reports a partial execution. A stale replica
+        // then returns zero while the trade is still missing.
+        state.delayed_trade_reads = 2;
+        state.stale_after_history = true;
         state.late_open = true;
         (state.cancel_all_calls, state.countdown_calls.len())
     };
@@ -1829,7 +1835,8 @@ fn recovery_waits_for_history_before_expiring_a_partially_filled_order() {
     }
     let state = fake.state.lock().unwrap();
     assert!(state.countdown_calls.len() >= before.1 + 2);
-    assert!(state.cancel_all_calls >= before.0 + 3);
+    assert!(!state.stale_after_history);
+    assert!(state.cancel_all_calls >= before.0 + 5);
     drop(state);
     assert!(venue.poll().is_empty());
     assert!(venue.check_health().is_ok());
