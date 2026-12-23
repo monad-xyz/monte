@@ -113,8 +113,12 @@ During recovery the worker retries cancels by venue order ID for resting
 orders on the coin. Trading resumes only after terminal outcomes and fills
 agree, the position matches and a fresh read shows no orders resting on the coin.
 Even when the worker has no local orders, it checks `openOrders` after
-reading the position. If it finds a resting order, it cancels it and
-repeats both checks.
+reading the position. It requests cancellation of any resting orders on
+the coin and retains their venue IDs. A newly discovered ID invalidates
+the position check. Recovery must account for it through local order
+history or verify its terminal status and check fill history before
+repeating both account checks. An untracked fill stops trading even if
+another fill offsets it.
 
 If several unanswered requests under one `cloid` share a price and size,
 recovery waits for one distinct canceled or filled venue order per request. Each

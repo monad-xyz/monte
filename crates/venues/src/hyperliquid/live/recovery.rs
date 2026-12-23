@@ -27,7 +27,7 @@
 use super::{
     DEAD_MAN_SWITCH_TIMEOUT, HANDSHAKE_TIMEOUT, Session, VENUE, expect_post_reply, open_session,
 };
-use crate::hyperliquid::orders::{CancelAction, GroupPlan};
+use crate::hyperliquid::orders::{CancelAction, GroupPlan, HyperliquidOrders};
 use crate::live_session::{
     Interrupt, SessionEnd, Socket, fatal, position_confirmed, read_frame, retry_until, send_text,
 };
@@ -54,6 +54,17 @@ const MAX_POLL: Duration = Duration::from_secs(8);
 struct FillWindow {
     start_ms: u64,
     retry: bool,
+}
+
+impl FillWindow {
+    fn include_resting(&mut self, orders: &mut HyperliquidOrders) -> bool {
+        if let Some(time) = orders.take_history_start() {
+            self.start_ms = self.start_ms.min(time);
+            self.retry = true;
+            return true;
+        }
+        false
+    }
 }
 
 fn connected_failure(error: ExecutionError) -> SessionEnd {
@@ -114,6 +125,7 @@ impl Session {
                 }
             }
         }
+        self.orders.finish_recovery();
         self.settling_orders = false;
         // Refuse what queued while reconnecting, as settling refused the rest.
         self.drain_recovery_commands()?;
@@ -214,6 +226,7 @@ impl Session {
     /// One pass through the native order tracker. A group can cover
     /// multiple requests without proving a one-to-one order ID mapping.
     async fn read_orders(&mut self, window: &mut FillWindow) -> Result<Option<Staged>, Interrupt> {
+        window.include_resting(&mut self.orders);
         if !self.orders.has_open_orders() && !window.retry {
             return Ok(None);
         }
@@ -303,16 +316,34 @@ impl Session {
             self.heartbeat_interval,
         );
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        while !self.settle_pass(episode, window, &mut heartbeat).await? {
+            self.settling_orders = true;
+            episode.invalidate().map_err(Interrupt::Failed)?;
+        }
+        Ok(())
+    }
+
+    /// Return false when a sweep invalidates the projected position.
+    async fn settle_pass(
+        &mut self,
+        episode: &mut RecoveryDriver,
+        window: &mut FillWindow,
+        heartbeat: &mut Interval,
+    ) -> Result<bool, Interrupt> {
         let mut delay = self.limits.poll;
         let (staged, expected) = loop {
             let staged = self.read_orders(window).await?;
-            let projected = match &staged {
+            let mut projected = match &staged {
                 Some(group) => Some(group.position),
                 None if !self.orders.has_open_orders() && !window.retry => {
                     Some(self.orders.position())
                 }
                 None => None,
             };
+            if projected.is_some() && self.orders.reconcile_resting(staged.as_ref().map(|s| &s.plan)) {
+                window.retry = true;
+                projected = None;
+            }
             if projected.is_some() {
                 self.orders
                     .check_settled_fills()
@@ -341,7 +372,7 @@ impl Session {
             {
                 eprintln!("Hyperliquid recovery sweep failed: {error}");
             }
-            self.wait_for_retry(&mut delay, episode.deadline(), &mut heartbeat)
+            self.wait_for_retry(&mut delay, episode.deadline(), heartbeat)
                 .await?;
         };
         let mut delay = self.limits.poll;
@@ -360,6 +391,10 @@ impl Session {
                     false
                 }
             };
+            if window.include_resting(&mut self.orders) {
+                self.orders.reconcile_resting(staged.as_ref().map(|s| &s.plan));
+                return Ok(false);
+            }
             let reply = Reply::Account {
                 position: read.as_ref().ok().copied(),
                 book_empty,
@@ -382,13 +417,17 @@ impl Session {
                     let events = self.orders.commit_groups(group.plan, now_timestamp_ns());
                     self.output.emit_all(events);
                 }
-                return Ok(());
+                return Ok(true);
             }
             if let Err(error) = read {
                 eprintln!("Hyperliquid account read failed: {error}");
             }
-            self.wait_for_retry(&mut delay, episode.deadline(), &mut heartbeat)
+            self.wait_for_retry(&mut delay, episode.deadline(), heartbeat)
                 .await?;
+            if window.include_resting(&mut self.orders) {
+                self.orders.reconcile_resting(staged.as_ref().map(|s| &s.plan));
+                return Ok(false);
+            }
             // Socket updates can arrive during the retry wait.
             if let Some(group) = &staged {
                 let refreshed = self.stage_history(&group.history)?;

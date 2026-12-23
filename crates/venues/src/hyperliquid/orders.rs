@@ -245,6 +245,9 @@ pub(crate) struct HyperliquidOrders {
     /// Live orders on this coin with no local request, e.g. from a previous run.
     /// Reconcile by venue ID without creating a strategy order or emitting an ack.
     unexpected_oids: BTreeSet<u64>,
+    /// REST lists venue IDs without reliable client IDs. Let local orders
+    /// and modify history claim them before treating them as untracked.
+    recovery_book: Option<settle::RecoveryBook>,
     queued_places: Vec<Cloid>,
     /// Wire cloid and local target. The target may end before a slot opens.
     queued_cancels: Vec<CancelTarget>,
@@ -289,6 +292,7 @@ impl HyperliquidOrders {
             oids: HashMap::new(),
             recently_filled_oids: VecDeque::new(),
             unexpected_oids: Default::default(),
+            recovery_book: None,
             queued_places: Vec::new(),
             queued_cancels: Vec::new(),
             queued_modifies: Vec::new(),
@@ -1049,7 +1053,8 @@ impl HyperliquidOrders {
                 );
             }
         } else if let Some(oid) = update.oid
-            && self.unexpected_oids.contains(&oid)
+            && (self.unexpected_oids.contains(&oid)
+                || self.recovery_book.as_ref().is_some_and(|book| book.pending.contains(&oid)))
         {
             match update.status {
                 "filled" | "liquidatedCanceled" => {
@@ -1062,6 +1067,24 @@ impl HyperliquidOrders {
                     if matches!(status, "canceled" | "scheduledCancel")
                         || status.ends_with("Canceled") =>
                 {
+                    // A partial cancellation still requires a trade. An
+                    // untracked execution is fatal even if inventory nets to zero.
+                    if let Some(book) = &mut self.recovery_book {
+                        let lots = |size: Option<&str>| {
+                            size.and_then(|s| self.units.reported_quantity(s).ok())
+                        };
+                        match (lots(update.orig_sz), lots(update.sz)) {
+                            (Some(total), Some(left)) if left == total => {}
+                            (Some(total), Some(left)) if left < total => {
+                                book.untracked_fill = Some(oid);
+                            }
+                            _ => {
+                                self.unexpected_oids.insert(oid);
+                                return Ok(());
+                            }
+                        }
+                        book.close(oid);
+                    }
                     self.unexpected_oids.remove(&oid);
                 }
                 _ => {}
@@ -1433,6 +1456,9 @@ impl HyperliquidOrders {
         self.cloids.remove(&order.internal_order_id);
         if let Some(oid) = order.oid {
             self.oids.remove(&oid);
+            if let Some(book) = &mut self.recovery_book {
+                book.close(oid);
+            }
         }
         order
     }

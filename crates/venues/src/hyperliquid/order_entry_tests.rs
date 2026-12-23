@@ -1221,6 +1221,18 @@ fn recovery_checks_unmatched_socket_opens_before_retiring_groups() {
 }
 
 #[test]
+fn recovery_defers_rest_order_identity_until_modify_history_is_complete() {
+    let mut orders = unanswered_requotes();
+    orders.observe_resting(78, 1);
+    orders.observe_resting(82, 1);
+    let history = Value::Array((78..=81).map(|oid| requote_row(oid, "canceled")).collect());
+    let plan = orders.stage_history(&history, NOW, &mut vec![]).unwrap();
+    assert!(orders.reconcile_resting(Some(&plan)));
+    assert_eq!(orders.unexpected_oids().iter().copied().collect::<Vec<_>>(), [82]);
+    assert_eq!(plan.projected_position(&orders), None);
+}
+
+#[test]
 fn recovery_waits_for_rest_confirmation_of_a_buffered_trade() {
     let mut orders = unanswered_requotes();
     let trade = fill_json(80, 91, "B", "0.001", false);
@@ -3555,7 +3567,10 @@ fn position_throttle_does_not_skip_a_pending_sweep() {
     let (mut venue, o1) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(2));
     api.expect_action("scheduleCancel");
     let status = update(o1, 77, "canceled", "0.003", "0.002")["data"][0].clone();
-    api.reply("orderStatus", json!({"status": "order", "order": status}));
+    api.replies("orderStatus", vec![
+        json!({"status":"order", "order":status}),
+        canceled_untracked(900),
+    ]);
     let position = json!({"assetPositions": [{"position": {"coin": "BTC", "szi": "0.001"}}]});
     let reads = api.route_count("clearinghouseState");
     api.replies("clearinghouseState", vec![json!("mock-429"), position]);
@@ -3570,6 +3585,12 @@ fn position_throttle_does_not_skip_a_pending_sweep() {
     venue.check_health().unwrap();
 }
 
+fn canceled_untracked(oid: u64) -> Value {
+    let mut row = update(cloid(999), oid, "canceled", "0.003", "0.003")["data"][0].clone();
+    row["order"]["cloid"] = Value::Null;
+    json!({"status":"order","order":row})
+}
+
 #[test]
 fn idle_reconnect_sweeps_untracked_orders_and_requires_a_fresh_empty_book() {
     let socket = MockSocket::start();
@@ -3578,12 +3599,83 @@ fn idle_reconnect_sweeps_untracked_orders_and_requires_a_fresh_empty_book() {
     api.expect_action("scheduleCancel");
     let snapshots = api.route_count("openOrders");
     api.replies("openOrders", vec![json!([{"coin":"BTC", "oid":900}]), json!([])]);
+    api.reply("orderStatus", canceled_untracked(900));
     socket.close();
     let cancel = api.expect_action("cancel");
     assert_eq!(cancel["action"]["cancels"], json!([{"a": 1, "o": 900}]));
     api.expect_action("scheduleCancel");
     assert_eq!(api.route_count("openOrders") - snapshots, 2);
+    assert_eq!(api.route_count("orderStatus"), 1);
+    assert_eq!(api.route_count("userFillsByTime"), 1);
     venue.check_health().unwrap();
+}
+
+#[test]
+fn empty_book_cannot_clear_an_unresolved_rest_order() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&socket, &api), Duration::from_millis(250)).unwrap();
+    api.expect_action("scheduleCancel");
+    api.replies("openOrders", vec![json!([{"coin":"BTC", "oid":900}]), json!([])]);
+    // A failed cancel must not discard the observation. Status stays unknown.
+    api.reply("exchange:cancel", json!("mock-429"));
+    socket.close();
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("untracked oid 900"), "{error}");
+    assert!(api.route_count("orderStatus") > 1);
+    assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
+}
+
+#[test]
+fn untracked_partial_cancellation_cannot_settle_from_lagging_fill_history() {
+    let mut orders = orders();
+    orders.lose_connection(NOW);
+    orders.observe_resting(900, 100);
+    events(&mut orders, update(cloid(999), 900, "canceled", "0.003", "0.002"));
+    // A socket cancellation overtook the next REST poll.
+    assert_eq!(orders.take_history_start(), Some(100));
+    assert!(!orders.has_open_orders());
+    assert!(orders.check_settled_fills().unwrap_err().to_string().contains("oid 900"));
+}
+
+#[test]
+fn idle_reconnect_checks_history_for_offsetting_rest_only_fills() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&socket, &api), Duration::from_secs(2)).unwrap();
+    api.expect_action("scheduleCancel");
+    let placed = crate::worker::now_timestamp_ns() / 1_000_000 - 30_000;
+    api.replies("openOrders", vec![json!([
+        {"coin":"BTC","oid":900,"side":"B","origSz":"0.003","sz":"0.002","timestamp":placed},
+        {"coin":"BTC","oid":901,"side":"A","origSz":"0.003","sz":"0.002","timestamp":placed}
+    ]), json!([])]);
+    api.reply("exchange:cancel", json!({"status":"ok","response":{
+        "type":"cancel","data":{"statuses":["success","success"]}
+    }}));
+    let mut statuses = vec![canceled_untracked(900), canceled_untracked(901)];
+    for status in &mut statuses {
+        status["order"]["order"]["sz"] = json!("0.002");
+    }
+    statuses[1]["order"]["order"]["side"] = json!("A");
+    api.replies("orderStatus", statuses);
+    let mut missed = [
+        fill_json(900, 2, "B", "0.001", false),
+        fill_json(901, 3, "A", "0.001", false),
+    ];
+    for fill in &mut missed {
+        fill["time"] = json!(placed + 1);
+    }
+    // Both orders end before the first successful history read.
+    api.replies("userFillsByTime", vec![json!("mock-429"), json!(missed)]);
+    socket.close();
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("did not place"), "{error}");
+    assert_eq!(api.route_count("orderStatus"), 2);
+    let starts = api.fill_starts.lock().unwrap().clone();
+    assert_eq!(starts.len(), 2);
+    assert!(starts[0] <= placed);
+    assert_eq!(starts[0], starts[1]);
+    assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
 }
 
 #[test]
@@ -3705,7 +3797,9 @@ fn rest_cancel_oids_attempts_remaining_chunks_after_chunk_error() {
     );
     socket.close();
     let error = wait_unhealthy(&mut venue);
-    assert!(error.contains("position is 0.02"), "{error}");
+    // The newly observed IDs block recovery before the position check.
+    assert!(error.contains("untracked oid 1,"), "{error}");
+    assert!(error.contains(&format!("untracked oid {total}")), "{error}");
     let chunk1 = api.expect_action("cancel");
     let chunk2 = api.expect_action("cancel");
     assert_eq!(

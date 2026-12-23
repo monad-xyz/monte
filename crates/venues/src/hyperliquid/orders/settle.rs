@@ -6,6 +6,7 @@ use crate::worker::VenueEvent;
 use monte_core::{Side, Timestamp};
 use monte_execution::{ExecutionError, FillLiquidity, GroupFill, OrderEvent, RejectReason};
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 #[derive(PartialEq)]
 struct RecoveredTrade {
@@ -70,6 +71,23 @@ impl GroupPlan {
     }
 }
 
+/// REST observations survive replacement sockets for one episode. A
+/// lagging snapshot can require another cancel even after terminal proof.
+#[derive(Default)]
+pub(super) struct RecoveryBook {
+    pub(super) pending: BTreeSet<u64>,
+    closed: BTreeSet<u64>,
+    history_from: Option<u64>,
+    pub(super) untracked_fill: Option<u64>,
+}
+
+impl RecoveryBook {
+    pub(super) fn close(&mut self, oid: u64) {
+        self.pending.remove(&oid);
+        self.closed.insert(oid);
+    }
+}
+
 impl HyperliquidOrders {
     /// The connection is gone: what was queued never went out, and no reply
     /// to a post sent on it will come. Placements still queued, including the
@@ -78,6 +96,7 @@ impl HyperliquidOrders {
     /// orders as cancelled. Orders whose placement was sent stay open until
     /// the venue says what became of them.
     pub(crate) fn lose_connection(&mut self, now: Timestamp) -> Vec<OrderEvent> {
+        self.recovery_book.get_or_insert_default();
         self.in_flight.clear();
         for order in self.orders.values_mut() {
             // Recovery cancels the whole group. Never restore a survivor.
@@ -134,6 +153,41 @@ impl HyperliquidOrders {
             posts.push((id, self.post(action, None, now)?.text, chunk.len()));
         }
         Ok(posts)
+    }
+
+    pub(crate) fn observe_resting(&mut self, oid: u64, time: u64) {
+        if let Some(book) = &mut self.recovery_book
+            && !self.oids.contains_key(&oid)
+            && !self.recently_filled_oids.contains(&oid)
+            && !book.closed.contains(&oid)
+            && book.pending.insert(oid)
+        {
+            // Keep the history obligation even if a socket cancellation
+            // arrives before the next poll.
+            book.history_from = Some(book.history_from.unwrap_or(time).min(time));
+        }
+    }
+
+    pub(crate) fn take_history_start(&mut self) -> Option<u64> {
+        self.recovery_book.as_mut()?.history_from.take()
+    }
+
+    /// Only after the local tracker accounts for every request can we
+    /// distinguish an unrelated order from an unanswered modify.
+    pub(crate) fn reconcile_resting(&mut self, plan: Option<&GroupPlan>) -> bool {
+        let Some(book) = &self.recovery_book else { return false };
+        // Staged groups can change before commitment. Recheck coverage
+        // against each new projection without retiring the observed IDs.
+        for &oid in &book.pending {
+            if !plan.is_some_and(|p| p.groups.iter().any(|(_, _, g)| g.oids.contains(&oid))) {
+                self.unexpected_oids.insert(oid);
+            }
+        }
+        !self.unexpected_oids.is_empty()
+    }
+
+    pub(crate) fn finish_recovery(&mut self) {
+        self.recovery_book = None;
     }
 
     /// Every open order, oldest first.
@@ -617,6 +671,9 @@ impl HyperliquidOrders {
     /// Fills that waited for an `oid` the venue never named are fills this
     /// strategy did not place.
     pub(crate) fn check_settled_fills(&self) -> Result<(), ExecutionError> {
+        if let Some(oid) = self.recovery_book.as_ref().and_then(|book| book.untracked_fill) {
+            return Err(fatal(format!("Hyperliquid filled an order this strategy did not place: oid {oid}")));
+        }
         self.check_parked_fills()
     }
 

@@ -1112,7 +1112,12 @@ impl Rest {
         for order in snapshot.iter().flatten() {
             match order["coin"].as_str() {
                 Some(name) if name == coin => match order["oid"].as_u64() {
-                    Some(oid) => oids.push(oid),
+                    Some(oid) => {
+                        // Keep evidence even if cancellation or another row fails.
+                        let time = order["timestamp"].as_u64().unwrap_or_else(|| now_timestamp_ns() / 1_000_000);
+                        orders.observe_resting(oid, time);
+                        oids.push(oid);
+                    }
                     None => malformed = true,
                 },
                 Some(name) if !name.trim().is_empty() => {}
