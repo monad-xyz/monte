@@ -92,7 +92,7 @@ fn empty_or_off_book_trades_emit_no_updates() {
     }
 }
 
-fn empty_archived_trade(side: ArchivedSide, trade_type: Option<ArchivedTradeType>) -> ArchivedPayload {
+fn empty_archived_trade(side: ArchivedSide, trade_type: Option<String>) -> ArchivedPayload {
     ArchivedPayload::Trade {
         side,
         price: 101.0,
@@ -116,7 +116,7 @@ fn empty_archived_trade(side: ArchivedSide, trade_type: Option<ArchivedTradeType
 #[test]
 fn an_archived_trade_type_decides_whether_a_trade_printed() {
     let book_trade = |kind: Option<&str>| {
-        let payload = empty_archived_trade(ArchivedSide::Buy, kind.map(archived_trade_type));
+        let payload = empty_archived_trade(ArchivedSide::Buy, kind.map(str::to_owned));
         match event_kind(&archive(ArchivedTradeSide::Aggressor), &payload) {
             LevelEventKind::Trade { book_trade, .. } => book_trade,
             _ => panic!("expected a trade"),
@@ -136,7 +136,7 @@ fn a_venue_with_no_book_trade_type_keeps_every_trade() {
     // as Binance's would drop the trade.
     let payload = empty_archived_trade(
         ArchivedSide::Buy,
-        Some(archived_trade_type("liquidation")),
+        Some("liquidation".to_owned()),
     );
     match event_kind(&archive_without_a_book_trade_type(), &payload) {
         LevelEventKind::Trade { book_trade, .. } => assert!(book_trade),

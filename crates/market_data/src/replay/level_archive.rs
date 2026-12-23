@@ -249,8 +249,9 @@ pub(crate) struct LevelEvent {
     pub(crate) kind: LevelEventKind,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct LevelTradeExtra {
+    trade_type: Option<String>,
     pub(crate) taker_order_id: Option<u128>,
     pub(crate) maker_order_id: Option<u128>,
     pub(crate) block_trade: Option<bool>,
@@ -418,6 +419,8 @@ impl LevelEvent {
                         count: extra.count,
                     }),
                     SourceExchange::Lighter => PublicTradeUpdate::Lighter(LighterTradeUpdate {
+                        trade_id: self.source_sequence,
+                        trade_type: extra.trade_type,
                         trade_update,
                         tx_hash: extra.tx_hash,
                         is_maker_ask: extra.is_maker_ask,
@@ -477,7 +480,7 @@ pub(super) enum ArchivedPayload {
         /// The venue's own trade type, which only
         /// [`LevelArchive::book_trade_type`] gives a meaning.
         #[serde(rename = "tradeType", default)]
-        trade_type: Option<ArchivedTradeType>,
+        trade_type: Option<String>,
         #[serde(rename = "takerOrderId", default)]
         taker_order_id: Option<ArchivedUuidU128>,
         #[serde(rename = "makerOrderId", default)]
@@ -724,10 +727,11 @@ fn event_kind(archive: &LevelArchive, payload: &ArchivedPayload) -> LevelEventKi
             price: *price,
             size: *size,
             book_trade: match archive.book_trade_type {
-                Some(expected) => trade_type.is_none_or(|kind| kind.matches(expected)),
+                Some(expected) => trade_type.as_deref().is_none_or(|kind| kind == expected),
                 None => true,
             },
             extra: LevelTradeExtra {
+                trade_type: trade_type.clone(),
                 taker_order_id: taker_order_id.and_then(|v| v.0),
                 maker_order_id: maker_order_id.and_then(|v| v.0),
                 block_trade: *block_trade,

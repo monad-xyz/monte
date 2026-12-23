@@ -560,7 +560,7 @@ impl LevelArchivePlan {
                         }
                         LevelTradeFieldOp::TradeType(kind) => {
                             trade_type = read_nullable(*kind, input, |i| {
-                                Ok(ArchivedTradeType::from_str_inline(read_str(i)?))
+                                Ok(read_str(i)?.to_owned())
                             })?;
                         }
                         LevelTradeFieldOp::TakerOrderId(kind) => {
