@@ -30,7 +30,7 @@ pub(crate) struct Account {
     failed_reads: usize,
     fail_reads_until_cancel: bool,
     pub empty_reads: usize,
-    pub cancels: Vec<String>,
+    cancels: Vec<(String, String)>, // wire ID, expected ID at request time
     pub cancel_fault: Option<CancelFault>,
 }
 
@@ -61,10 +61,10 @@ impl Account {
     }
 
     pub fn cancel(&mut self, id: &str, by_client_id: bool) -> bool {
-        self.cancels.push(id.to_owned());
         let fault = self.cancel_fault.take();
         let (venue, client) = self.placements.last().unwrap();
         let expected = if by_client_id { client } else { venue };
+        self.cancels.push((id.to_owned(), expected.clone()));
         if fault != Some(CancelFault::Before) && id == expected {
             self.open = false;
         }
@@ -190,18 +190,27 @@ fn cancel<F: Fixture>(fake: &F, venue: &mut WorkerVenue, id: &str, fault: Cancel
     let request = cancel_request::<F>(id, venue_id);
     let event = when_ready(venue, |v| v.cancel(request.clone()).unwrap());
     assert_eq!(event.internal_order_id().as_str(), id);
-    assert!(
-        matches!(
-            (fault, &event),
-            (CancelFault::Before, OrderEvent::CancelRejected { .. })
-                | (CancelFault::After, OrderEvent::CancelAccepted { .. })
-        ),
-        "{fault:?}: {event:?}"
-    );
-    fake.account(|a| {
+    match (fault, &event) {
+        (CancelFault::Before, OrderEvent::CancelRejected { reason, .. }) => {
+            // The worker retry bypasses OrderManager. These reasons would
+            // leave the strategy waiting for a fill instead of able to retry.
+            assert!(
+                !matches!(
+                    reason,
+                    RejectReason::OrderAlreadyFilled | RejectReason::ModifyFillPending
+                ),
+                "still-open order {id} would enter PendingFill: {reason:?}"
+            );
+        }
+        (CancelFault::After, OrderEvent::CancelAccepted { .. }) => {}
+        _ => panic!("{fault:?}: {event:?}"),
+    }
+    let (wire, expected) = fake.account(|a| {
         assert_eq!(a.cancels.len(), count + 1, "{a:?}");
         assert_eq!(a.open, fault == CancelFault::Before);
+        a.cancels[count].clone()
     });
+    assert_eq!(wire, expected, "wrong cancel target for {id} ({fault:?})");
 }
 
 pub(crate) fn lost_cancel<F: Fixture>() {
