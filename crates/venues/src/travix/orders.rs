@@ -518,6 +518,11 @@ impl TravixOrders {
                 continue;
             }
             let vid = open.order_id_str();
+            // A previous poll may have settled this order from newer trades.
+            // Wait for the open-order snapshot to catch up before resuming.
+            if self.settled_orders.contains_key(&vid) {
+                continue;
+            }
             let cid = open.client_order_id.as_deref().unwrap_or("");
             let Some(internal_id) = self.by_venue_id.get(&vid)
                 .or_else(|| self.by_client_id.get(cid))
@@ -546,6 +551,13 @@ impl TravixOrders {
         events.extend(self.apply_trades(recent_trades, now)?);
 
         Ok(events)
+    }
+
+    pub(crate) fn has_stale_open_orders(&self, open: &[OpenOrderRecord]) -> bool {
+        open.iter().any(|order| {
+            (order.pair_name.is_empty() || order.pair_name.eq_ignore_ascii_case(&self.venue_symbol))
+                && self.settled_orders.contains_key(&order.order_id_str())
+        })
     }
 
     /// Only infer absence or a failed cancel after replaying socket updates,

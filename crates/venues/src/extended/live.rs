@@ -745,12 +745,11 @@ impl SessionState {
                     return Ok(Err(err));
                 }
                 let history = rest.fetch_order_history(market).await?;
-                if let Err(err) = self.tracker.index_snapshot(&history) {
+                if let Err(err) = self.tracker.index_history(history) {
                     return Ok(Err(err));
                 }
                 Ok(Ok(Snapshot {
                     open,
-                    history,
                     trades: rest.fetch_trades(market).await?,
                 }))
             },

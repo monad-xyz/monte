@@ -67,6 +67,7 @@ struct FakeState {
     fail_after_placement: bool,
     delayed_placement: bool,
     spot_status_before_trade: Option<&'static str>,
+    roll_history_before_trade: bool,
     delayed_trade: Option<Value>,
     hidden_order: Option<Value>,
     next_venue_id: u64,
@@ -312,6 +313,9 @@ fn handle_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<FakeState
         let response = json!({"status": "OK", "data": st.trades}).to_string();
         if let Some(trade) = st.delayed_trade.take() {
             st.trades.push(trade);
+            if st.roll_history_before_trade {
+                st.order_history.clear();
+            }
         }
         return (200, response);
     }
@@ -481,9 +485,15 @@ fn unresolved_submit_replays_other_fills_once_and_refreshes_switch() {
     assert!(st.dms_countdowns.iter().all(|&secs| secs == 30));
 }
 
-fn recover_spot_fill(status: &'static str, qty: f64, expected: usize) -> Vec<OrderEvent> {
+fn recover_spot_fill(
+    status: &'static str,
+    qty: f64,
+    expected: usize,
+    roll_history_before_trade: bool,
+) -> Vec<OrderEvent> {
     let server = FakeServer::start(FakeState {
         spot_status_before_trade: Some(status),
+        roll_history_before_trade,
         ..Default::default()
     });
     let mut config = server.config();
@@ -501,7 +511,7 @@ fn recover_spot_fill(status: &'static str, qty: f64, expected: usize) -> Vec<Ord
 
 #[test]
 fn spot_filled_history_waits_for_the_trade_before_resuming() {
-    let events = recover_spot_fill("FILLED", 0.001, 2);
+    let events = recover_spot_fill("FILLED", 0.001, 2, false);
     assert!(matches!(
         events.as_slice(),
         [OrderEvent::Accepted { .. }, OrderEvent::Filled { left_book: true, .. }]
@@ -510,17 +520,27 @@ fn spot_filled_history_waits_for_the_trade_before_resuming() {
 
 #[test]
 fn spot_partial_fill_waits_for_trade_in_open_orders_and_cancelled_history() {
-    let open = recover_spot_fill("PARTIALLY_FILLED", 0.002, 2);
+    let open = recover_spot_fill("PARTIALLY_FILLED", 0.002, 2, false);
     assert!(matches!(
         open.as_slice(),
         [OrderEvent::Accepted { .. }, OrderEvent::Filled { left_book: false, .. }]
     ), "{open:?}");
-    let cancelled = recover_spot_fill("CANCELLED", 0.002, 3);
+    let cancelled = recover_spot_fill("CANCELLED", 0.002, 3, false);
     assert!(matches!(
         cancelled.as_slice(),
         [OrderEvent::Accepted { .. }, OrderEvent::Filled { left_book: false, .. },
          OrderEvent::Expired { .. }]
     ), "{cancelled:?}");
+}
+
+#[test]
+fn cancelled_history_survives_rolling_off_the_page_before_the_trade() {
+    let events = recover_spot_fill("CANCELLED", 0.002, 3, true);
+    assert!(matches!(
+        events.as_slice(),
+        [OrderEvent::Accepted { .. }, OrderEvent::Filled { left_book: false, .. },
+         OrderEvent::Expired { .. }]
+    ), "{events:?}");
 }
 
 fn push_liquidation(server: &FakeServer) {

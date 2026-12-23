@@ -40,6 +40,7 @@ struct FakeState {
     drop_after_next_add: bool,
     drop_after_next_cancel: bool,
     delayed_cancel: Option<String>,
+    cancel_after_trade_response: bool,
     /// If set, auto-fill the order when `drop_after_next_add` fires (simulating missed fill across disconnect)
     fill_on_drop_qty: Option<(f64, f64)>,
     /// Drop this many connections that ask for open orders
@@ -273,19 +274,19 @@ impl FakeServer {
                                         let mut g = st.lock().unwrap();
                                         g.delayed_cancel.take().and_then(|id| g.active_orders.remove(&id))
                                     };
+                                    let trades = st.lock().unwrap().user_trades.clone();
+                                    let mut frames = vec![json!({ "user_trades_response": trades })];
                                     if let Some(mut order) = cancelled {
                                         order["status"] = json!("CANCELLED");
-                                        let frame = json!({ "order_response": order });
-                                        ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+                                        frames.push(json!({ "order_response": order }));
+                                        if !st.lock().unwrap().cancel_after_trade_response {
+                                            frames.reverse();
+                                        }
                                     }
-                                    let trades = st.lock().unwrap().user_trades.clone();
-                                    let _ = ws
-                                        .send(Message::Text(
-                                            json!({ "user_trades_response": trades })
-                                                .to_string()
-                                                .into(),
-                                        ))
-                                        .await;
+                                    for frame in frames {
+                                        ws.feed(Message::Text(frame.to_string().into())).await.unwrap();
+                                    }
+                                    ws.flush().await.unwrap();
                                 }
                                 "add_order" => {
                                     let p = &val["params"];
@@ -693,8 +694,18 @@ fn submit_native_modify_reject_and_cancel_lifecycle() {
 
 #[test]
 fn buffered_cancel_confirmation_precedes_inferred_rejection() {
+    check_cancel_confirmation(false);
+}
+
+#[test]
+fn cancel_confirmation_queued_after_trade_response_precedes_inferred_rejection() {
+    check_cancel_confirmation(true);
+}
+
+fn check_cancel_confirmation(cancel_after_trade_response: bool) {
     let server = FakeServer::start(FakeState {
         drop_after_next_cancel: true,
+        cancel_after_trade_response,
         ..Default::default()
     });
     let (mut venue, _) =

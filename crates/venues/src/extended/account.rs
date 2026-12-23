@@ -68,7 +68,6 @@ impl AccountUpdate {
 
 pub(super) struct Snapshot {
     pub open: Vec<WsOrder>,
-    pub history: Vec<WsOrder>,
     pub trades: Vec<WsTrade>,
 }
 
@@ -121,10 +120,11 @@ impl RecoveryUpdates {
         if tracker.needs_fill_replay() {
             return Ok(false);
         }
+        let history = tracker.take_history();
         for order in snapshot
             .open
             .iter()
-            .chain(&snapshot.history)
+            .chain(history.values())
             .chain(&self.orders)
         {
             let events = tracker.on_order_update(order, now)?;

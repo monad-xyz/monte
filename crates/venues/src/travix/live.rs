@@ -780,7 +780,9 @@ impl Session {
                 let position = net_position_for_pair(&positions, self.orders.venue_symbol())
                     .map_err(RecoveryAttemptError::Transient)?;
                 self.replay_recovery_frames(&mut socket).await?;
-                if self.orders.check_position(position).is_ok() {
+                if self.orders.check_position(position).is_ok()
+                    && !self.orders.has_stale_open_orders(&open_orders)
+                {
                     for event in self
                         .orders
                         .finish_recovery(&open_orders, now_timestamp_ns())

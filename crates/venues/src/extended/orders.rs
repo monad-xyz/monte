@@ -9,7 +9,7 @@ use monte_execution::{
     SubmitOrderRequest,
 };
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Map an Extended REST error `(http_status, error_code, message)` to a specific [`RejectReason`].
 pub(crate) fn map_rest_error(
@@ -163,6 +163,7 @@ pub(crate) struct OrderTracker {
     external_to_internal: HashMap<String, InternalOrderId>,
     by_venue_id: HashMap<u64, InternalOrderId>,
     seen_trade_ids: HashSet<u64>,
+    pending_history: BTreeMap<u64, WsOrder>,
     /// Net signed base-quantity change from fills we have emitted since startup.
     pub filled_net_qty: f64,
 }
@@ -183,6 +184,7 @@ impl OrderTracker {
             external_to_internal: HashMap::new(),
             by_venue_id: HashMap::new(),
             seen_trade_ids: HashSet::new(),
+            pending_history: BTreeMap::new(),
             filled_net_qty: 0.0,
         }
     }
@@ -274,6 +276,24 @@ impl OrderTracker {
         for trade in trades {
             self.seen_trade_ids.insert(trade.id);
         }
+    }
+
+    /// History can roll off the REST page while a trade read retries or
+    /// fills catch up. Keep one report per tracked order until replay.
+    pub(super) fn index_history(&mut self, history: Vec<WsOrder>) -> Result<(), ExecutionError> {
+        self.index_snapshot(&history)?;
+        for msg in history {
+            if self.external_to_internal.contains_key(&msg.external_id)
+                && !self.is_terminal_external_id(&msg.external_id)
+            {
+                self.pending_history.insert(msg.id, msg);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn take_history(&mut self) -> BTreeMap<u64, WsOrder> {
+        std::mem::take(&mut self.pending_history)
     }
 
     /// Index IDs before replaying trades that may omit externalOrderId.
