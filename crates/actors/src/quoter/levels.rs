@@ -18,7 +18,10 @@
 
 use monte_core::Side;
 
-use super::{QuoterPriceChangeMode, active_replacement_status, improves_quote, nearly_equal};
+use super::{
+    QuoterPriceChangeMode, active_replacement_status, improves_quote, nearly_equal,
+    own_open_quantity,
+};
 use crate::helpers::{edge_bps, grid_index_to_price, order_quantity, snap_to_grid_index};
 use crate::{
     Actor, ActorContext, ActorOrderEvent, ActorOrderEventKind, ActorOrderStatus, OrderIntent,
@@ -133,14 +136,7 @@ impl Quoter {
         event: &ActorOrderEvent,
     ) -> Vec<OrderIntent> {
         match event.event {
-            ActorOrderEventKind::Accepted => self.on_signal_update(ctx),
-            ActorOrderEventKind::CancelAccepted
-                if matches!(
-                    self.price_change_mode,
-                    QuoterPriceChangeMode::CancelThenSubmit
-                        | QuoterPriceChangeMode::SubmitThenCancel
-                ) =>
-            {
+            ActorOrderEventKind::Accepted | ActorOrderEventKind::CancelAccepted => {
                 self.on_signal_update(ctx)
             }
             _ => Vec::new(),
@@ -157,8 +153,16 @@ impl Quoter {
         intents: &mut Vec<OrderIntent>,
     ) -> usize {
         let before = intents.len();
+        let mut already_open = ctx.other_open_quantity.on_side(side) + own_open_quantity(ctx, side);
         for level in missing {
+            if !self.can_submit_with_open(ctx, side, already_open, level.quantity) {
+                break;
+            }
+            let len_before = intents.len();
             self.submit_limit_side(ctx, side, level.price, level.quantity, intents);
+            if intents.len() > len_before {
+                already_open += level.quantity;
+            }
         }
         intents.len() - before
     }
@@ -176,11 +180,13 @@ impl Quoter {
         raw_price: f64,
         submit_edge_bps: f64,
     ) -> Vec<Level> {
+        let effective_position =
+            ctx.instrument_position + ctx.other_open_quantity.signed_on_side(side);
         let base_quantity = order_quantity(
             side,
             self.params.quantity,
             ctx.mode,
-            ctx.instrument_position,
+            effective_position,
             &ctx.order_rules,
         );
         if base_quantity <= 0.0 {
@@ -197,7 +203,7 @@ impl Quoter {
             .unwrap_or(submit_index);
 
         if ctx.mode == StrategyMode::ReducePosition {
-            let total_reducible = ctx.instrument_position.abs();
+            let total_reducible = effective_position.abs();
             let dust_tolerance = total_reducible * 1e-12;
             let mut placed = 0.0;
             let mut levels = Vec::with_capacity(self.num_levels);

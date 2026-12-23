@@ -112,6 +112,57 @@ pub struct InFlightIoc {
     pub sell_limit: Option<f64>,
 }
 
+/// Open unfilled quantity on `side`. Orders sharing a `ModifyGroup::Shared`
+/// venue order ID (pipelined in-place modifies) count once as their largest
+/// remaining version; `ModifyGroup::AwaitingFill` and ungrouped orders each
+/// count their full remaining quantity.
+pub fn open_quantity_of(orders: &[RestingOrder], side: Side) -> f64 {
+    let side_orders = || orders.iter().filter(|order| order.side == side);
+    if side_orders().any(|order| order.modify_group.is_some()) {
+        let mut groups = std::collections::BTreeMap::new();
+        let mut pending = 0.0;
+        for order in side_orders() {
+            let id = match &order.modify_group {
+                Some(ModifyGroup::Shared(root)) => root.as_str(),
+                Some(ModifyGroup::AwaitingFill) => {
+                    pending += order.remaining_quantity;
+                    continue;
+                }
+                None => order.internal_order_id.as_str(),
+            };
+            let largest = groups.entry(id).or_insert(0.0_f64);
+            *largest = largest.max(order.remaining_quantity);
+        }
+        return pending + groups.values().sum::<f64>();
+    }
+    side_orders().map(|order| order.remaining_quantity).sum()
+}
+
+/// Unfilled quantity of open (resting and in-flight) orders per side from other
+/// actors on the same instrument, including intents already accepted earlier in
+/// the current cycle.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct InstrumentOpenQuantity {
+    pub buy: f64,
+    pub sell: f64,
+}
+
+impl InstrumentOpenQuantity {
+    pub fn on_side(self, side: Side) -> f64 {
+        match side {
+            Side::Buy => self.buy,
+            Side::Sell => self.sell,
+        }
+    }
+
+    pub fn signed_on_side(self, side: Side) -> f64 {
+        match side {
+            Side::Buy => self.buy,
+            Side::Sell => -self.sell,
+        }
+    }
+}
+
 /// What an Actor sees on one cycle. It borrows the book and the resting
 /// orders from the strategy rather than copying them: the strategy builds a
 /// context for every Actor on most replayed packets, and copying them cost an
@@ -135,6 +186,9 @@ pub struct ActorContext<'a> {
     pub resting_orders: Cow<'a, [RestingOrder]>,
     /// IOC orders are never resting, so `resting_orders` leaves them out.
     pub in_flight_ioc: InFlightIoc,
+    /// Open resting and in-flight quantity per side from sibling actors on this
+    /// instrument, including intents already emitted earlier in this cycle.
+    pub other_open_quantity: InstrumentOpenQuantity,
     /// The venue refused a request over its rate limit and new orders on it
     /// are muted for now. An order the Actor would reprice is cancelled
     /// instead, so it does not rest at a price the strategy moved away from.
@@ -2953,6 +3007,101 @@ mod tests {
         assert!(aggressor.on_signal_valid_update(&context).is_empty());
     }
 
+    #[test]
+    fn quoter_respects_sibling_open_quantity_and_reduce_position_overlap() {
+        let params = ActorParams::new(
+            "Quoter:q1",
+            "KURU1.MONUSDC",
+            10.0,
+            IterationLimits::quoter(1.0, 2.0, 0.0),
+            10.0,
+            0.0,
+            0.0,
+        );
+        let quoter = Quoter::with_price_change_mode(
+            params.clone(),
+            0.1,
+            QuoterPriceChangeMode::SubmitThenCancel,
+        );
+
+        // At position +10 (cap 20), sibling open buy 10 reaches cap so Quoter
+        // cancels its resting buy instead of keeping or replacing it.
+        let resting_buy = resting_order(Side::Buy, 99.9, 10.0);
+        let mut context = ctx(10.0, StrategyMode::Normal, true, vec![resting_buy.clone()]);
+        context.other_open_quantity.buy = 10.0;
+        let intents = quoter.on_signal_update(&context);
+        assert!(intents.contains(&cancel_order(&resting_buy)));
+        assert!(!intents.iter().any(|intent| matches!(
+            intent,
+            OrderIntent::SubmitLimit {
+                side: Side::Buy,
+                ..
+            }
+        )));
+
+        // In ReducePosition at position +10, sibling open sell 4 clamps Quoter's
+        // sell to 6, and repricing a resting sell of 10 degrades to Cancel.
+        let mut reduce_ctx = ctx(10.0, StrategyMode::ReducePosition, true, vec![]);
+        reduce_ctx.other_open_quantity.sell = 4.0;
+        assert_eq!(
+            quoter.on_signal_update(&reduce_ctx),
+            vec![OrderIntent::SubmitLimit {
+                actor_id: ActorId::from("Quoter:q1"),
+                instrument: InstrumentId::from("KURU1.MONUSDC"),
+                side: Side::Sell,
+                price: 100.1,
+                quantity: 6.0,
+                post_only: false,
+            }]
+        );
+
+        let stale_sell = resting_order(Side::Sell, 100.0, 10.0);
+        let reduce_reprice_ctx = ctx(10.0, StrategyMode::ReducePosition, true, vec![stale_sell]);
+        assert_eq!(
+            quoter.on_signal_update(&reduce_reprice_ctx),
+            vec![OrderIntent::Cancel {
+                actor_id: ActorId::from("Quoter:q1"),
+                instrument: InstrumentId::from("KURU1.MONUSDC"),
+                side: Side::Sell,
+            }]
+        );
+    }
+
+    #[test]
+    fn aggressor_respects_sibling_open_quantity_in_normal_and_reduce_position() {
+        let aggressor = Aggressor::new(ActorParams::new(
+            "Aggressor:a1",
+            "KURU1.MONUSDC",
+            10.0,
+            IterationLimits::aggressor(2.0),
+            1.0,
+            0.0,
+            0.0,
+        ));
+        let mut context = ctx(10.0, StrategyMode::Normal, true, vec![]);
+        context.book = Cow::Owned(crossed_book());
+        context.other_open_quantity.buy = 10.0;
+        assert_eq!(
+            ioc_sides(aggressor.on_signal_update(&context)),
+            [Side::Sell]
+        );
+
+        let mut reduce_ctx = ctx(10.0, StrategyMode::ReducePosition, true, vec![]);
+        reduce_ctx.book = Cow::Owned(crossed_book());
+        reduce_ctx.other_open_quantity.sell = 6.0;
+        assert!(matches!(
+            aggressor.on_signal_update(&reduce_ctx).as_slice(),
+            [OrderIntent::SubmitIoc {
+                side: Side::Sell,
+                quantity,
+                ..
+            }] if (*quantity - 4.0).abs() < 1e-9
+        ));
+
+        reduce_ctx.other_open_quantity.sell = 10.0;
+        assert!(aggressor.on_signal_update(&reduce_ctx).is_empty());
+    }
+
     fn number_snapshot(value: f64, is_valid: bool) -> SignalSnapshot {
         SignalSnapshot {
             value: SignalValue::Number(value),
@@ -3128,8 +3277,103 @@ mod tests {
             can_cancel_pending_submit: true,
             resting_orders: Cow::Owned(resting_orders),
             in_flight_ioc: InFlightIoc::default(),
+            other_open_quantity: InstrumentOpenQuantity::default(),
             submits_muted: false,
             side_submits_muted: [false, false],
         }
+    }
+
+    #[test]
+    fn quoter_wakes_on_cancel_accepted_in_cancel_and_submit_and_modify_modes() {
+        let cancel_event = ActorOrderEvent {
+            timestamp: 100,
+            internal_order_id: InternalOrderId::from("ord-1"),
+            actor_id: ActorId::from("Quoter:q1"),
+            instrument: InstrumentId::from("KURU1.MONUSDC"),
+            side: Side::Buy,
+            status: ActorOrderStatus::Canceled,
+            remaining_quantity: 0.0,
+            filled_quantity: 0.0,
+            event: ActorOrderEventKind::CancelAccepted,
+        };
+        for mode in [
+            QuoterPriceChangeMode::CancelAndSubmit,
+            QuoterPriceChangeMode::Modify,
+        ] {
+            let quoter = Quoter::with_price_change_mode(sample_actor_params("Quoter:q1"), 0.5, mode);
+            let context = ctx(0.0, StrategyMode::Normal, true, vec![]);
+            let intents = quoter.on_order_event(&context, &cancel_event);
+            assert!(
+                intents
+                    .iter()
+                    .any(|intent| matches!(intent, OrderIntent::SubmitLimit { side: Side::Buy, .. })),
+                "expected Buy replacement submit on CancelAccepted in {mode:?}, got {intents:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multilevel_quoter_caps_ladder_against_sibling_and_own_open_and_wakes_on_cancel_accepted() {
+        let params = ActorParams::new(
+            "Quoter:ladder",
+            "KURU1.MONUSDC",
+            10.0,
+            IterationLimits::quoter(2.0, 3.0, 0.0),
+            5.0,
+            0.0,
+            0.0,
+        );
+        let quoter = Quoter::with_price_change_mode(
+            params,
+            0.5,
+            QuoterPriceChangeMode::CancelAndSubmit,
+        )
+        .with_levels(3, Some(0.05));
+
+        // Position 10 + sibling open buy 10 = 20 against cap 30: ladder submits only 1 buy level (10).
+        let mut context = ctx(10.0, StrategyMode::Normal, true, vec![]);
+        context.other_open_quantity = InstrumentOpenQuantity {
+            buy: 10.0,
+            sell: 0.0,
+        };
+        let intents = quoter.on_signal_update(&context);
+        let buy_submits: Vec<_> = intents
+            .iter()
+            .filter(|i| matches!(i, OrderIntent::SubmitLimit { side: Side::Buy, .. }))
+            .collect();
+        assert_eq!(buy_submits.len(), 1, "expected 1 buy level, got {intents:?}");
+
+        // PendingCancel own order at 20 + position 10 = 30 blocks immediate replacement,
+        // and CancelAccepted immediately wakes the ladder to repopulate.
+        let mut pending = resting_order(Side::Buy, 99.0, 10.0);
+        pending.status = ActorOrderStatus::PendingCancel;
+        let mut pending_ctx = ctx(20.0, StrategyMode::Normal, true, vec![pending]);
+        pending_ctx.other_open_quantity = InstrumentOpenQuantity::default();
+        let blocked = quoter.on_signal_update(&pending_ctx);
+        assert!(
+            !blocked
+                .iter()
+                .any(|i| matches!(i, OrderIntent::SubmitLimit { side: Side::Buy, .. })),
+            "expected no buy submit while own PendingCancel saturates cap, got {blocked:?}"
+        );
+
+        let cleared_ctx = ctx(20.0, StrategyMode::Normal, true, vec![]);
+        let cancel_event = ActorOrderEvent {
+            timestamp: 100,
+            internal_order_id: InternalOrderId::from("resting-Buy-99"),
+            actor_id: ActorId::from("Quoter:ladder"),
+            instrument: InstrumentId::from("KURU1.MONUSDC"),
+            side: Side::Buy,
+            status: ActorOrderStatus::Canceled,
+            remaining_quantity: 0.0,
+            filled_quantity: 0.0,
+            event: ActorOrderEventKind::CancelAccepted,
+        };
+        let woke = quoter.on_order_event(&cleared_ctx, &cancel_event);
+        assert!(
+            woke.iter()
+                .any(|i| matches!(i, OrderIntent::SubmitLimit { side: Side::Buy, .. })),
+            "expected ladder to submit replacement on CancelAccepted, got {woke:?}"
+        );
     }
 }

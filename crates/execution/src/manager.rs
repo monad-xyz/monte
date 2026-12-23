@@ -1317,9 +1317,7 @@ fn resting_order_from_live_order(order: &LiveOrder) -> RestingOrder {
         filled_quantity: order.filled_quantity,
         status: actor_order_status(order.status),
         parent_internal_order_id: order.parent_internal_order_id.clone(),
-        modify_group: if order.status == OrderStatus::PendingFill
-            && venue_capabilities_for_instrument(&order.instrument).pipelines_modifies()
-        {
+        modify_group: if order.status == OrderStatus::PendingFill {
             Some(monte_actors::ModifyGroup::AwaitingFill)
         } else {
             order

@@ -1525,7 +1525,7 @@ fn cancel_rejected_as_already_filled_waits_for_the_fill() {
             filled_quantity: 0.0,
             status: ActorOrderStatus::PendingCancel,
             parent_internal_order_id: None,
-            modify_group: None,
+            modify_group: Some(monte_actors::ModifyGroup::AwaitingFill),
         }]
     );
 

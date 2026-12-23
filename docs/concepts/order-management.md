@@ -278,13 +278,15 @@ side targets the oldest eligible order on that side.
 
 While a modify is in flight, an Actor sees both orders: the parent in
 `PendingCancel` and the new order in `PendingSubmit`. A Quoter treats the new
-order as its quote. Short-position limits count the pair once, as the larger of
-the two, since at most one ends up resting. For pipelined Hyperliquid
-modifies, the limit uses the largest remaining sell quantity per shared
-client order ID, even when an intermediate order has already ended.
-Independent orders still count separately. Each canceled version waiting for
-fills reserves its full remaining quantity separately until those fills and
-the final cancellation or expiry arrive.
+order as its quote. Short-position limits count both orders in full until the
+parent reaches a confirmed terminal state, because the parent can still fill
+before the venue processes the replace. For pipelined Hyperliquid modifies
+that reuse one venue order ID (`ModifyGroup::Shared`), the limit uses the
+largest remaining sell quantity per shared venue order ID, even when an
+intermediate order has already ended. Independent orders still count
+separately. Each canceled version waiting for fills reserves its full remaining
+quantity separately until those fills and the final cancellation or expiry
+arrive.
 
 `max_short_position` counts every open sell, whatever its status: an order in
 `PendingCancel` still counts until the venue confirms the cancel, and an IOC
@@ -292,8 +294,7 @@ until its fill, expiry, or reject. See
 [Short limit](strategies/README.md#short-limit).
 
 An Actor is woken by the events applied to its orders. A Quoter requotes when an
-order is accepted, and in [`cancel_then_submit` and `submit_then_cancel`
-modes](actors/quoter.md#price-change-modes) when a cancel is accepted.
+order or cancel is accepted.
 
 The events the strategy takes from a venue at once are all applied before any
 Actor runs, and then the Actors run once. A receipt that both acknowledges and

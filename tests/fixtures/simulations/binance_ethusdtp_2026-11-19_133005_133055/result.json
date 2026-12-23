@@ -1,23 +1,23 @@
 {
-  "closed_usd": -18.151045419999996,
-  "num_actions": 499,
+  "closed_usd": -0.09533500000000217,
   "instr_stats": {
     "BINANCE.ETHUSDTP": {
       "aggr_volume": 0.0,
       "ending_mark_price": 1805.245,
-      "ending_position": 0.009999999999999997,
-      "max_position": 0.05,
+      "ending_position": -3.469446951953614e-18,
+      "max_position": 0.04,
       "min_position": -0.020000000000000004,
-      "num_cancel_attempts": 244,
+      "num_cancel_attempts": 185,
       "num_cancel_rejects": 0,
-      "num_cancel_successes": 230,
-      "num_fills": 17,
-      "num_submit_attempts": 255,
-      "num_submit_rejects": 9,
-      "num_submit_successes": 246,
-      "pass_volume": 0.15,
-      "volume": 0.15
+      "num_cancel_successes": 170,
+      "num_fills": 15,
+      "num_submit_attempts": 194,
+      "num_submit_rejects": 10,
+      "num_submit_successes": 184,
+      "pass_volume": 0.13999999999999999,
+      "volume": 0.13999999999999999
     }
   },
-  "pnl": -0.09859542000000232
+  "num_actions": 379,
+  "pnl": -0.09533500000000843
 }

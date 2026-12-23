@@ -369,7 +369,7 @@ impl StrategyState {
         self.set_mode(mode, "PnL marks valid again");
     }
 
-    fn enter_reduce_position(&mut self, drawdown: f64) {
+    pub fn enter_reduce_position_with_reason(&mut self, reason: impl FnOnce() -> String) {
         let mode = match self.mode {
             StrategyMode::NormalPaused | StrategyMode::ReducePositionPaused => {
                 StrategyMode::ReducePositionPaused
@@ -381,8 +381,12 @@ impl StrategyState {
             StrategyMode::Stopped => StrategyMode::Stopped,
             _ => StrategyMode::ReducePosition,
         };
+        self.set_mode_with(mode, reason);
+    }
+
+    fn enter_reduce_position(&mut self, drawdown: f64) {
         let threshold = self.drawdown_params.drawdown_reduce;
-        self.set_mode_with(mode, || {
+        self.enter_reduce_position_with_reason(|| {
             format!("drawdown {drawdown:.4} reached drawdown_reduce {threshold}")
         });
     }

@@ -31,13 +31,10 @@ impl Actor for Aggressor {
         };
 
         let edges = skewed_edges(&self.params, ctx.instrument_position, ctx.global_position);
-        // An IOC the venue has not answered can still fill. Entering stops at
-        // iterations_max_with_inflights of the position plus that side's
-        // in-flight quantity (local and global), and a reduce-only size counts
-        // it in full, so a burst of IOCs sent before the first fill arrives
-        // cannot carry the position past the limit, or past flat.
-        let buy_in_flight = ctx.in_flight_ioc.buy;
-        let sell_in_flight = -ctx.in_flight_ioc.sell;
+        // Unanswered IOCs and sibling actors' open orders on this instrument can
+        // still fill, so include both in the exposure and reduce-only checks.
+        let buy_in_flight = ctx.in_flight_ioc.buy + ctx.other_open_quantity.buy;
+        let sell_in_flight = -(ctx.in_flight_ioc.sell + ctx.other_open_quantity.sell);
         let buy_limit = fair_value * (1.0 - edges.buy_edge_bps / 10_000.0);
         let sell_limit = fair_value * (1.0 + edges.sell_edge_bps / 10_000.0);
         let mut intents = Vec::new();

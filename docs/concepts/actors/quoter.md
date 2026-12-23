@@ -142,7 +142,7 @@ entry side, but wider:
 | Mode | Behavior | Tradeoff |
 | --- | --- | --- |
 | `cancel_then_submit` | Cancel the old order; submit the new one once the cancel is accepted. | Zero double-fill risk, but leaves an unquoted gap during the cancel round trip. |
-| `cancel_and_submit` | Send the cancel and the new order together. | Fast repricing without waiting a round trip, but both orders can briefly rest and double-fill if the submit lands before the cancel. |
+| `cancel_and_submit` | Send the cancel and submit the new order together when position plus open orders stay within `iterations_max`; otherwise cancel first and submit once the cancel is accepted. | Fast repricing without waiting a round trip, but both orders can briefly rest and double-fill if the submit lands before the cancel. |
 | `submit_then_cancel` | Submit the new order first. The old one stays resting, and no other replacement is sent while the new one is pending. Once it is accepted, cancel stale same-side orders by internal order ID. | Continuous quoting with no gap even if the new order rejects, at the cost of higher double-fill risk while both orders rest. |
 | `modify` | One request cancels the old order and submits the new price and size as a new order. Until the venue answers, the old order cannot be canceled or modified again. | Atomic single request with no double-fill gap, saving venue rate-limit budget and on-chain gas where supported. |
 

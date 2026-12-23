@@ -389,12 +389,14 @@ telemetry, and accepting control commands, but not trading.
   - Replaces: the `Live` variant of `OrderStatus` and `ActorOrderStatus`.
 - **Iterations**: a position measured in orders: `abs(position) / quantity`. An
   Actor's position limits are in iterations: `iterations_max` stops the side
-  that grows the position, and a Quoter's `iterations_widen` is where its skew
-  is full and its position-increasing (entry) side starts to widen
-  (`prop_skew_entry_widen`). An
+  that grows the position once the position plus open same-side orders (across
+  sibling Actors and, on submit, the Actor's own open or pending-cancel orders)
+  reaches that many iterations, and a Quoter's `iterations_widen` is where its
+  skew is full and its entry side starts to widen (`prop_skew_entry_widen`). An
   Aggressor's `iterations_max_with_inflights` stops that side once the position
-  plus its unanswered IOCs on it would reach that many iterations. The `global_`
-  versions measure the global position in this Actor's quantity.
+  plus sibling open orders and its unanswered IOCs on that side would reach
+  that many iterations. The `global_` versions measure the global position in
+  this Actor's quantity.
   - Replaces: `max_position` and `max_global_position`.
 - **Pending fill**: an order whose cancel the venue refused because it already
   filled (`order already filled`), off the book and waiting for that fill

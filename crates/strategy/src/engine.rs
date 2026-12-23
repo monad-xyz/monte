@@ -1269,6 +1269,25 @@ impl StrategyEngine {
                 !matches!(applied_order_event, OrderEvent::Filled { .. }) || fill_record.is_some(),
                 "every applied fill must produce a fill record"
             );
+            if matches!(
+                applied_order_event,
+                OrderEvent::Filled {
+                    side: monte_core::Side::Sell,
+                    ..
+                }
+            ) && let Some(max_short) = self.strategy.state.max_short_position
+            {
+                let short_position = -self.strategy.position_for_instrument(&order.instrument);
+                let slack = 1e-9 * max_short.abs().max(1.0);
+                if short_position > max_short + slack {
+                    self.strategy.state.enter_reduce_position_with_reason(|| {
+                        format!(
+                            "{} short position {short_position:.6} exceeded max_short_position {max_short}",
+                            order.instrument
+                        )
+                    });
+                }
+            }
             // Marked before the Actors run, so a fill that takes drawdown past
             // a limit changes the mode they see.
             metrics = Some(self.mark_to_fair_value_from(fair_values, timestamp));
