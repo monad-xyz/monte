@@ -26,7 +26,7 @@ use crate::resting_at_startup::{RestingAtStartup, RestingOrders, cancel_resting_
 use crate::worker::{
     COMMAND_CAPACITY, WorkerCommand, WorkerOutput, WorkerVenue, now_timestamp_ns,
 };
-use futures_util::{FutureExt, SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt};
 use monte_core::{ActionLifecycleTimestamps, InstrumentId};
 use monte_execution::{ExecutionError, RejectReason};
 use serde_json::{Value, json};

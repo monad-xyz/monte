@@ -15,9 +15,9 @@ enum Evidence {
     Staged,
     // No matching request. Require a terminal update by venue ID.
     Untracked,
-    Closed,
+    Closed(TerminalSize),
     // Terminal status alone cannot decide who owns the executions.
-    Canceled(TerminalSize),
+    Canceled,
 }
 
 // A sweep can widen the required window while a read is in flight.
@@ -33,6 +33,8 @@ enum History {
 #[derive(Default)]
 pub(super) struct RecoveryBook {
     ids: BTreeMap<u64, Evidence>,
+    // Ownership can change as history arrives. An observed final size cannot.
+    cancellations: BTreeMap<u64, TerminalSize>,
     // Bounded session memory for delayed opens after an accounted fill.
     recent: VecDeque<u64>,
     // Preserve the earliest bound across socket loss and failed reads.
@@ -47,6 +49,7 @@ impl RecoveryBook {
 
     pub(super) fn finish(&mut self) {
         self.ids.clear();
+        self.cancellations.clear();
         self.start_ms = None;
         self.history = History::Current;
     }
@@ -90,22 +93,44 @@ impl RecoveryBook {
         )
     }
 
-    pub(super) fn cancel_untracked(&mut self, oid: u64, total: Option<u64>, left: Option<u64>) {
-        let state = match (total, left) {
-            (Some(quantity), Some(left)) if left <= quantity => Evidence::Canceled(TerminalSize {
-                quantity,
-                executed: quantity - left,
-            }),
-            _ => Evidence::Untracked,
-        };
-        self.ids.insert(oid, state);
+    pub(super) fn accepts_terminal(&self, oid: u64) -> bool {
+        self.awaiting_terminal(oid)
+            || matches!(
+                self.ids.get(&oid),
+                Some(Evidence::Staged | Evidence::Canceled)
+            )
     }
 
-    pub(super) fn close(&mut self, oid: u64, filled: bool) {
-        if self.start_ms.is_some() {
-            self.ids.insert(oid, Evidence::Closed);
+    pub(super) fn cancel_untracked(
+        &mut self,
+        oid: u64,
+        total: Option<u64>,
+        left: Option<u64>,
+    ) -> Result<(), ExecutionError> {
+        if let (Some(quantity), Some(left)) = (total, left)
+            && left <= quantity
+        {
+            let size = TerminalSize {
+                quantity,
+                executed: quantity - left,
+            };
+            if *self.cancellations.entry(oid).or_insert(size) != size {
+                return Err(fatal(format!(
+                    "conflicting Hyperliquid terminal sizes for oid {oid}"
+                )));
+            }
+            self.ids.insert(oid, Evidence::Canceled);
+        } else if !self.cancellations.contains_key(&oid) {
+            self.ids.insert(oid, Evidence::Untracked);
         }
-        if filled {
+        Ok(())
+    }
+
+    pub(super) fn close(&mut self, oid: u64, size: TerminalSize) {
+        if self.start_ms.is_some() {
+            self.ids.insert(oid, Evidence::Closed(size));
+        }
+        if size.executed > 0 {
             if self.recent.len() == super::RECENTLY_FILLED_OID_LIMIT {
                 self.recent.pop_front();
             }
@@ -116,11 +141,12 @@ impl RecoveryBook {
     pub(super) fn check_fills(&self, plan: Option<&GroupPlan>) -> Result<(), ExecutionError> {
         // Consult the current projection without consuming the observation.
         // A retry can discard the plan before any trades are committed.
-        for (&oid, state) in &self.ids {
-            let Evidence::Canceled(observed) = state else {
-                continue;
+        for (&oid, observed) in &self.cancellations {
+            let accounted = match self.ids.get(&oid) {
+                Some(Evidence::Closed(size)) => Some(*size),
+                _ => plan.and_then(|p| p.terminal(oid)),
             };
-            if let Some(size) = plan.and_then(|p| p.terminal(oid)) {
+            if let Some(size) = accounted {
                 if size != *observed {
                     return Err(fatal(format!(
                         "conflicting Hyperliquid terminal sizes for oid {oid}"

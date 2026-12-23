@@ -2778,13 +2778,15 @@ fn reads_the_position_from_the_account_state() {
 
 // --- The live venue, against local stand-ins for Hyperliquid. ---
 
+type ScriptedFrame = Option<(Value, Option<std_mpsc::Sender<()>>)>;
+
 /// A local stand-in for Hyperliquid's websocket. It acknowledges
 /// subscriptions, answers pings, and accepts every cancel itself, and hands
 /// every request to the test, which scripts the rest.
 struct MockSocket {
     url: String,
     received: std_mpsc::Receiver<Value>,
-    connections: Arc<Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Option<Value>>>>>,
+    connections: Arc<Mutex<Vec<tokio::sync::mpsc::UnboundedSender<ScriptedFrame>>>>,
     /// How many cancels to come it refuses, as the exchange refuses an action.
     refused_cancels: Arc<AtomicUsize>,
     hold_replies: tokio::sync::watch::Sender<bool>,
@@ -2855,7 +2857,14 @@ impl MockSocket {
     /// Send `message` on the newest connection.
     fn send(&self, message: Value) {
         let connections = self.connections.lock().unwrap();
-        connections.last().unwrap().send(Some(message)).unwrap();
+        connections.last().unwrap().send(Some((message, None))).unwrap();
+    }
+
+    fn send_and_flush(&self, message: Value) {
+        let (sent, flushed) = std_mpsc::channel();
+        self.connections.lock().unwrap().last().unwrap()
+            .send(Some((message, Some(sent)))).unwrap();
+        flushed.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 
     fn close(&self) {
@@ -2887,13 +2896,14 @@ impl MockSocket {
 async fn serve(
     stream: tokio::net::TcpStream,
     received: std_mpsc::Sender<Value>,
-    mut from_test: tokio::sync::mpsc::UnboundedReceiver<Option<Value>>,
+    mut from_test: tokio::sync::mpsc::UnboundedReceiver<ScriptedFrame>,
     refused_cancels: Arc<AtomicUsize>,
     mut held: tokio::sync::watch::Receiver<bool>,
     cancel_error: Option<&'static str>,
 ) {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
+    stream.set_nodelay(true).unwrap();
     let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
     loop {
         tokio::select! {
@@ -2945,8 +2955,11 @@ async fn serve(
                 }
             }
             scripted = from_test.recv() => match scripted {
-                Some(Some(message)) => {
+                Some(Some((message, sent))) => {
                     socket.send(Message::Text(message.to_string().into())).await.unwrap();
+                    if let Some(sent) = sent {
+                        sent.send(()).unwrap();
+                    }
                 }
                 _ => {
                     let _ = socket.close(None).await;
@@ -3624,6 +3637,20 @@ fn idle_reconnect_sweeps_untracked_orders_and_requires_a_fresh_empty_book() {
 
 #[test]
 fn batched_offsetting_partial_cancels_invalidate_position_retry() {
+    check_offsetting_cancels(true, "openOrders");
+}
+
+#[test]
+fn queued_offsetting_partial_cancels_invalidate_successful_position() {
+    check_offsetting_cancels(false, "openOrders");
+}
+
+#[test]
+fn queued_offsetting_partial_cancels_invalidate_rearm() {
+    check_offsetting_cancels(false, "exchange:scheduleCancel");
+}
+
+fn check_offsetting_cancels(retry: bool, route: &str) {
     let socket = MockSocket::start();
     let api = MockApi::start();
     let mut venue = spawn_live_venue_with_heartbeat(
@@ -3638,15 +3665,19 @@ fn batched_offsetting_partial_cancels_invalidate_position_retry() {
     )
     .unwrap();
     api.expect_action("scheduleCancel");
-    let before = api.route_count("openOrders");
-    let hold = api.hold_route("openOrders");
+    let before = api.route_count(route);
+    let hold = api.hold_route(route);
     api.replies(
         "clearinghouseState",
-        vec![json!("mock-429"), json!({"assetPositions":[]})],
+        if retry {
+            vec![json!("mock-429"), json!({"assetPositions":[]})]
+        } else {
+            vec![json!({"assetPositions":[]})]
+        },
     );
     socket.close();
     let deadline = Instant::now() + Duration::from_secs(3);
-    while api.route_count("openOrders") == before {
+    while api.route_count(route) == before {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(2));
     }
@@ -3659,12 +3690,12 @@ fn batched_offsetting_partial_cancels_invalidate_position_retry() {
             batch.push(row);
         }
     }
-    socket.send(json!({"channel":"orderUpdates","data":batch}));
+    socket.send_and_flush(json!({"channel":"orderUpdates","data":batch}));
     drop(hold);
     let error = wait_unhealthy(&mut venue);
     assert!(error.contains("did not place"), "{error}");
     assert_eq!(api.route_count("userFillsByTime"), 1);
-    assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
+    assert_eq!(api.route_count("exchange:scheduleCancel"), if route == "openOrders" { 1 } else { 2 });
 }
 
 #[test]
@@ -5789,7 +5820,8 @@ fn recover_repeated_prices(case: &str) {
     for (route, count) in checks.into_iter().zip(before) {
         assert!(api.route_count(route) > count, "missing {route}");
     }
-    let recovered = venue.poll();
+    // Group events commit after the re-arm reply and final socket drain.
+    let recovered = wait_for_events(&mut venue, |events| events.len() >= 5 + usize::from(traded));
     assert_eq!(recovered.len(), 5 + usize::from(traded));
     assert_eq!(
         recovered
@@ -6377,15 +6409,30 @@ fn replay_ambiguous_partial(before: bool) {
 
 #[test]
 fn group_projection_cannot_erase_conflicting_terminal_quantities() {
+    check_conflicting_terminal(false);
+}
+
+#[test]
+fn staged_group_cannot_ignore_a_late_conflicting_terminal() {
+    check_conflicting_terminal(true);
+}
+
+fn check_conflicting_terminal(late: bool) {
     let mut orders = unanswered_requotes();
     orders.observe_resting(80, NOW / 1_000_000);
     let mut row = requote_row(80, "canceled");
     row["order"]["cloid"] = Value::Null;
     row["order"]["sz"] = json!("0.002");
-    events(&mut orders, json!({"channel":"orderUpdates","data":[row]}));
+    let update = json!({"channel":"orderUpdates","data":[row]});
+    if !late {
+        events(&mut orders, update.clone());
+    }
     let history = Value::Array((78..=81).map(|oid| requote_row(oid, "canceled")).collect());
     let plan = orders.stage_history(&history, NOW, &mut vec![]).unwrap();
     assert!(!orders.reconcile_resting(Some(&plan)));
+    if late {
+        events(&mut orders, update);
+    }
     let error = orders.check_settled_fills(Some(&plan)).unwrap_err();
     assert!(
         error

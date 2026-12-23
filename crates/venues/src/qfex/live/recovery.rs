@@ -133,21 +133,17 @@ impl QfexSession {
                 // A terminal update may follow the last query response in
                 // the same socket read. It supersedes either success token.
                 let socket = self.socket.as_mut().expect("connected QFEX session");
-                while let Some(frame) = socket.next().now_or_never() {
-                    if Instant::now() >= recovery.episode.deadline() {
-                        return Err(expired());
-                    }
-                    if let Some(text) = read_frame(socket, frame, VENUE_NAME)
-                        .await
-                        .map_err(Interrupt::Lost)?
-                    {
-                        let msg = serde_json::from_str(&text).map_err(|e| {
-                            Interrupt::Failed(ExecutionError::new(format!(
-                                "invalid QFEX frame: {e}"
-                            )))
-                        })?;
-                        maybe_buffer_live_frame(&msg, &mut Some(frames));
-                    }
+                while let Some(text) = crate::live_session::next_ready_text(
+                    socket,
+                    VENUE_NAME,
+                    recovery.episode.deadline(),
+                )
+                .await?
+                {
+                    let msg = serde_json::from_str(&text).map_err(|e| {
+                        Interrupt::Failed(ExecutionError::new(format!("invalid QFEX frame: {e}")))
+                    })?;
+                    maybe_buffer_live_frame(&msg, &mut Some(frames));
                 }
                 if !frames.is_empty() {
                     recovery.episode.invalidate().map_err(Interrupt::Failed)?;

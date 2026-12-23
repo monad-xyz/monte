@@ -9,7 +9,7 @@
 
 use crate::worker::{CommandQueue, WorkerCommand, WorkerOutput, WorkerVenue, now_timestamp_ns};
 use monte_execution::{ExecutionError, RejectReason};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::Value;
 use std::future::Future;
 use std::sync::mpsc as std_mpsc;
@@ -466,6 +466,30 @@ pub(crate) async fn read_frame(
         Some(Err(error)) => Err(format!("{venue} connection failed: {error}")),
         None => Err(format!("{venue} connection ended")),
     }
+}
+
+/// Drain already available recovery evidence before accepting a REST result
+/// or resuming. A ping must not hide an account update queued behind it.
+pub(crate) async fn next_ready_text(
+    socket: &mut Socket,
+    venue: &str,
+    deadline: Instant,
+) -> Result<Option<Utf8Bytes>, Interrupt> {
+    while let Some(frame) = socket.next().now_or_never() {
+        if Instant::now() >= deadline {
+            return Err(Interrupt::Failed(ExecutionError::new(format!(
+                "{venue} recovery deadline exceeded"
+            ))));
+        }
+        if let Some(text) = tokio::time::timeout_at(deadline, read_frame(socket, frame, venue))
+            .await
+            .map_err(|_| Interrupt::Lost(format!("{venue} recovery socket stalled")))?
+            .map_err(Interrupt::Lost)?
+        {
+            return Ok(Some(text));
+        }
+    }
+    Ok(None)
 }
 
 /// The next text frame, as JSON.

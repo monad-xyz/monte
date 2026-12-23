@@ -108,28 +108,6 @@ impl Session {
         }
         self.orders.finish_recovery();
         self.settling_orders = false;
-        // Refuse what queued while reconnecting, as settling refused the rest.
-        self.drain_recovery_commands()?;
-        self.drain_dead_man_refresh().await;
-        if episode.step == Some(Step::Arm) {
-            if let Err(error) = self
-                .rest
-                .schedule_cancel(&mut self.orders, Some(DEAD_MAN_SWITCH_TIMEOUT))
-                .await
-            {
-                return Err(SessionEnd::Fatal {
-                    error: ExecutionError::new(format!(
-                        "Hyperliquid could not re-arm dead-man switch after recovery: {error}"
-                    )),
-                    connected: true,
-                });
-            }
-            episode.reply(Reply::Armed).map_err(connected_failure)?;
-        }
-        // Refuse anything queued while waiting for the dead-man switch refresh
-        // or re-arm so stale pre-recovery quotes never reach `trade()`.
-        self.drain_recovery_commands()?;
-        episode.reply(Reply::Drained).map_err(connected_failure)?;
         debug_assert_eq!(episode.step, None);
         self.last_frame = Instant::now();
         eprintln!(
@@ -140,7 +118,7 @@ impl Session {
         Ok(())
     }
 
-    fn drain_recovery_commands(&mut self) -> Result<(), SessionEnd> {
+    fn drain_recovery_commands(&mut self) -> Result<(), Interrupt> {
         loop {
             match self.commands.try_recv() {
                 Ok(command) => {
@@ -149,7 +127,7 @@ impl Session {
                 }
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return Ok(()),
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                    return Err(SessionEnd::Shutdown);
+                    return Err(Interrupt::Shutdown);
                 }
             }
         }
@@ -311,6 +289,27 @@ impl Session {
         Ok(position)
     }
 
+    /// Socket evidence can invalidate a group without changing net position.
+    async fn still_confirmed(
+        &mut self,
+        episode: &RecoveryDriver,
+        staged: Option<&Staged>,
+        expected: i128,
+    ) -> Result<bool, Interrupt> {
+        while let Some(text) =
+            crate::live_session::next_ready_text(&mut self.socket, VENUE, episode.deadline())
+                .await?
+        {
+            self.apply_update(&text).map_err(Interrupt::Failed)?;
+        }
+        if let Some(group) = staged
+            && self.stage_history(&group.history)? != group.plan
+        {
+            return Ok(false);
+        }
+        Ok(self.projection(staged)? == Some(expected))
+    }
+
     async fn settle(&mut self, episode: &mut RecoveryDriver) -> Result<(), Interrupt> {
         // The initial cancel by cloid is part of the subscribed handshake.
         // A rejected chunk has already forced a handshake retry.
@@ -393,7 +392,10 @@ impl Session {
                     false
                 }
             };
-            if self.projection(staged.as_ref())? != Some(expected) {
+            if !self
+                .still_confirmed(episode, staged.as_ref(), expected)
+                .await?
+            {
                 return Ok(false);
             }
             let reply = Reply::Account {
@@ -414,6 +416,23 @@ impl Session {
                 }));
             }
             if matches!(episode.step, Some(Step::Arm | Step::Drain)) {
+                self.drain_recovery_commands()?;
+                self.drain_dead_man_refresh().await;
+                if episode.step == Some(Step::Arm) {
+                    self.rest.schedule_cancel(&mut self.orders, Some(DEAD_MAN_SWITCH_TIMEOUT))
+                        .await.map_err(|error| Interrupt::Failed(ExecutionError::new(format!(
+                            "Hyperliquid could not re-arm dead-man switch after recovery: {error}"
+                        ))))?;
+                    episode.reply(Reply::Armed).map_err(Interrupt::Failed)?;
+                }
+                self.drain_recovery_commands()?;
+                if !self
+                    .still_confirmed(episode, staged.as_ref(), expected)
+                    .await?
+                {
+                    return Ok(false);
+                }
+                episode.reply(Reply::Drained).map_err(Interrupt::Failed)?;
                 if let Some(group) = staged {
                     let events = self.orders.commit_groups(group.plan, now_timestamp_ns());
                     self.output.emit_all(events);
@@ -425,14 +444,10 @@ impl Session {
             }
             self.wait_for_retry(&mut delay, episode.deadline(), heartbeat)
                 .await?;
-            // Revalidate the plan against every socket update consumed
-            // during backoff, even if the batch left no open orders.
-            if let Some(group) = &staged
-                && self.stage_history(&group.history)? != group.plan
+            if !self
+                .still_confirmed(episode, staged.as_ref(), expected)
+                .await?
             {
-                return Ok(false);
-            }
-            if self.projection(staged.as_ref())? != Some(expected) {
                 return Ok(false);
             }
         }

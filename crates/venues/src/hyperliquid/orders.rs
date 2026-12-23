@@ -1038,7 +1038,7 @@ impl HyperliquidOrders {
                 );
             }
         } else if let Some(oid) = update.oid
-            && self.recovery_book.awaiting_terminal(oid)
+            && self.recovery_book.accepts_terminal(oid)
         {
             match update.status {
                 "filled" | "liquidatedCanceled" => {
@@ -1054,7 +1054,7 @@ impl HyperliquidOrders {
                     let lots = |size: Option<&str>| {
                         size.and_then(|s| self.units.reported_quantity(s).ok())
                     };
-                    self.recovery_book.cancel_untracked(oid, lots(update.orig_sz), lots(update.sz));
+                    self.recovery_book.cancel_untracked(oid, lots(update.orig_sz), lots(update.sz))?;
                 }
                 _ => {}
             }
@@ -1409,7 +1409,10 @@ impl HyperliquidOrders {
         self.cloids.remove(&order.internal_order_id);
         if let Some(oid) = order.oid {
             self.oids.remove(&oid);
-            self.recovery_book.close(oid, order.filled > 0);
+            self.recovery_book.close(oid, settle::TerminalSize {
+                quantity: order.quantity,
+                executed: order.filled,
+            });
         }
         order
     }

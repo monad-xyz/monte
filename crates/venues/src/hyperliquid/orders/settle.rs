@@ -391,7 +391,7 @@ impl HyperliquidOrders {
             let mut fully_filled = false;
             for (oid, size) in terminal.orders {
                 group.retire_oid(oid);
-                self.recovery_book.close(oid, size.executed > 0);
+                self.recovery_book.close(oid, size);
                 fully_filled |= size.executed == size.quantity;
             }
             // Trades were accounted for on the group. Each individual
