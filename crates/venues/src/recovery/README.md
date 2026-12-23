@@ -12,9 +12,11 @@ the same evidence leads to the same order events even when venues use
 different protocols.
 
 Extended, Travix, Lighter and QFEX use the shared ledger for individual
-orders. Hyperliquid, Binance and Based use native trackers to account for
+orders. Twelve other workers register outstanding orders with the ledger
+and publish events through their own trackers. Hyperliquid, Binance and
+Based account for
 modifies and report the projected position or balance to the manager.
-Nine other workers pass their reconciled book and account read through
+The remaining nine workers pass their reconciled book and account read through
 the [native tracker interface](native.rs). See the
 [venue policies](#venue-policies) and [six-venue comparison](venue-findings.md)
 for coverage and known limits.
@@ -151,7 +153,26 @@ The ledger keeps the four executions. If a listing instead reports six,
 the worker must account for two more before resuming. A later empty listing
 cannot erase those missing executions.
 
-These workers enter RecoveryManager at the reconciliation step. They own
+At the beginning of settlement the tracker registers each outstanding order
+with the [ledger](exposure.rs), including pending cancellations and both
+requests in a replacement. During recovery the ledger observes events sent
+through [WorkerOutput](../worker.rs). If a tracker forgets an order,
+an empty local order list and a matching balance still cannot clear it.
+The final drain requires evidence of closure or a confirmed resting order
+for every registered ID.
+
+Hyperliquid can sometimes identify trades for a group of replacements
+without attributing each trade to an individual request. Once the worker
+reconciles the group by exchange order ID and verifies the account, it
+passes the member IDs to the ledger before committing the group.
+
+Bitget, Bybit, HelloTrade and OKX use the shared [polling loop](native.rs).
+The manager requests account verification after all orders settle.
+The loop checks for socket updates between history reads. Bybit uses one
+deadline from the cancellation sweep through account verification.
+Other workers retain their protocol-specific polling sequences.
+
+The nine workers using the native tracker interface own
 reconnection, cancellation, history pagination, attribution and publication
 of order events. The shared code makes the following decisions.
 
@@ -162,8 +183,7 @@ of order events. The shared code makes the following decisions.
   again after cancellation. A missing listing or an order that arrived late
   requires another read. Polymarket also verifies the token listing.
 - The manager checks the account against the tracker's projection. A retry
-  requires a new observation. Workers retain their existing polling budgets
-  and may finish the last read already in flight.
+  requires a new observation. Workers may finish the last read already in flight.
 - Only after any required protection refresh and refusal of stale commands
   can the manager authorize trading.
 
@@ -186,7 +206,8 @@ Run `cargo test -p monte-venues --lib generated_` for the deterministic
 They use exchange facts as the expected outcome. Changing the delivery
 schedule must preserve the outcome even if intermediate events differ.
 
-- Each of the eight adapters listed below replays the same order history under 96 delivery schedules.
+- The harness generates 96 delivery schedules for each of the 16 live
+  workers and the offline Aster adapter.
   One buy order receives two equal-sized fills, then the venue cancels the
   remainder. The generator varies the order of the three reports (6 ways),
   page boundaries (4 ways), duplication (2 ways) and connection loss
@@ -200,6 +221,12 @@ schedule must preserve the outcome even if intermediate events differ.
   trackers and the shared manager, including delayed trade history.
   Aster exercises its offline V3 translation and checks
   ledger actions. No authenticated sessions or wall-clock sleeps are needed.
+- Bybit and Bitget feed the schedules through their order and fill handlers.
+  Atlas, Coinbase, HelloTrade, Kalshi, Kraken spot, OKX and Polymarket
+  start from a submitted order in the venue tracker and replay normalized
+  reports and events through the ledger. These seven tests cover missing
+  rows and delayed executions. Their fixtures deduplicate trades before
+  publication, so they do not test protocol parsing or native deduplication.
 - The model independently injects loss, shutdown, timeout and protection
   loss at each request, plus new account evidence after connection.
   Superseded replies must have no effect. Two offsetting executions leave
