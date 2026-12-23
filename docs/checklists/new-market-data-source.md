@@ -51,6 +51,9 @@ across the transition. Read [Recording](../architecture/recording.md) first.
 - When trades have an independent sequence, keep archiving and publishing
   valid prints during startup and book recovery. Preserve deduplication
   across book resets and verify a trade cannot seed an invalid book.
+  Test a restart with a previously valid book and a trade before the new
+  seed. Clear the old book before applying the trade in live and replay,
+  even if the previous recorder crashed without sending an invalidation.
 - Apply recovery backoff and retry limits until the book actually seeds.
   Test a successful REST response ahead of buffered diffs followed by a
   diff that skips the required bridge. Document which sequence guarantees
@@ -92,6 +95,13 @@ across the transition. Read [Recording](../architecture/recording.md) first.
   active. For continuous depth streams, track progress per market. Pongs,
   trades and duplicate depth IDs cannot establish book freshness. For
   markets that can legitimately go quiet, document how to verify freshness.
+- Publish periodic live images of a recorder's local level book with
+  `MarketDataUpdate::recorder_book_snapshot` (`RecorderBookSnapshot`).
+  Use `MarketDataUpdate::book_snapshot` (`BookSnapshot`) for venue snapshots,
+  initial and recovery seeds from the venue, and empty invalidation markers.
+  Decode the live envelope and check `is_recorder_book_snapshot()`. Verify
+  that a valid feed skips the periodic image, applies the invalidation and
+  accepts the recovery seed. See [Two kinds of snapshot](../architecture/market-data-feeds.md#two-kinds-of-snapshot).
 - For off-chain synthetic book images, archive the image creation time and
   use the last applied venue book receipt on the live envelope. Check that
   a later trade or image cannot refresh a stale book. See
@@ -206,7 +216,8 @@ across the transition. Read [Recording](../architecture/recording.md) first.
 - Decode a real live envelope and compare update headers and payloads
   with replay. Include two same-side prints with different venue timestamps
   in one socket read. Both timestamps must survive batching. Account for
-  the different live and archive clocks on synthetic images.
+  the expected clock and source event type differences on synthetic images.
+  Replay can retain the ordinary `BookSnapshot` type for archived images.
 - Add the recorder's on-disk layout of market directories to
   `classify_partition` in `src/monte/market_data/catalog.py`. It, like
   replay, names a market from its segments' headers, then from its market
