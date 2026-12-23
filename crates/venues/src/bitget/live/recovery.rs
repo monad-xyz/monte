@@ -10,9 +10,10 @@
 use super::rest::{CATEGORY, name, with_backoff};
 use super::{DEAD_MAN_SWITCH_SECS, Rotation, Session, VENUE, open_session};
 use crate::live_session::{
-    SessionEnd, drain_commands_during_recovery, fatal, position_confirmed,
-    reject_command_during_recovery, retry_until_or_shutdown,
+    SessionEnd, drain_commands_during_recovery, fatal, reject_command_during_recovery,
+    retry_until_or_shutdown,
 };
+use crate::recovery::native::{Book, Recovery};
 use futures_util::stream::FuturesUnordered;
 use monte_execution::ExecutionError;
 use std::time::Duration;
@@ -57,7 +58,6 @@ impl Session {
         timeout_at(deadline, self.reconcile(deadline))
             .await
             .map_err(|_| give_up("recovery deadline exceeded".to_owned()))??;
-        self.reject_ready_commands()?;
         eprintln!("{VENUE} recovered");
         Ok(())
     }
@@ -65,14 +65,18 @@ impl Session {
     async fn reconcile(&mut self, deadline: Instant) -> Result<(), SessionEnd> {
         self.sweep(deadline).await.map_err(give_up)?;
         self.settle_tracked(deadline).await?;
-        self.confirm_position(deadline).await?;
+        let mut recovery =
+            Recovery::new(VENUE, deadline, self.config.dead_man_switch).map_err(fatal)?;
+        self.confirm_position(deadline, &mut recovery).await?;
         if self.config.dead_man_switch {
             let rest = self.rest.clone();
             let arm = async || rest.countdown_cancel_all(DEAD_MAN_SWITCH_SECS).await;
             let armed = with_backoff(deadline, true, arm).await;
             armed.map_err(|error| give_up(format!("dead-man switch: {}", error.text)))?;
+            recovery.armed().map_err(fatal)?;
         }
-        Ok(())
+        self.reject_ready_commands()?;
+        recovery.drained().map_err(fatal)
     }
 
     fn reject_ready_commands(&mut self) -> Result<(), SessionEnd> {
@@ -158,15 +162,32 @@ impl Session {
         }
     }
 
-    async fn confirm_position(&mut self, deadline: Instant) -> Result<(), SessionEnd> {
+    async fn confirm_position(
+        &mut self,
+        deadline: Instant,
+        recovery: &mut Recovery,
+    ) -> Result<(), SessionEnd> {
         let units = self.orders.units.clone();
         loop {
             self.reject_ready_commands()?;
+            let book = Book::after_sweep(
+                VENUE,
+                self.orders.has_open_orders(),
+                self.rest
+                    .open_orders(CATEGORY, Some(&units.symbol))
+                    .await
+                    .map_err(|error| error.text),
+                async |open| self.rest.cancel_orders(&open, deadline).await,
+            )
+            .await;
             let read = self.rest.position_steps(&units).await;
             let late = Instant::now() + self.limits.poll >= deadline;
             let expected = self.orders.position_steps;
             let text = |steps| units.steps_to_base(steps).to_string();
-            if position_confirmed(VENUE, read, expected, late, text).map_err(fatal)? {
+            if recovery
+                .position(book, read, expected, late, text)
+                .map_err(fatal)?
+            {
                 return Ok(());
             }
             self.wait_poll().await?;

@@ -36,9 +36,11 @@ impl HelloTradeOrders {
             .orders
             .get_mut(&trader_order_id)
             .expect("settled orders are open");
-        let Some(missed) = venue_filled.checked_sub(order.filled) else {
+        let Ok(missed) =
+            crate::recovery::FillProgress::outstanding(order.quantity, order.filled, venue_filled)
+        else {
             return Err(fatal(format!(
-                "HelloTrade order history shows order {} filled less than its reports did: {record}",
+                "HelloTrade order history shows order {} with inconsistent filled quantity: {record}",
                 order.internal_order_id
             )));
         };
@@ -130,11 +132,7 @@ impl HelloTradeOrders {
         Ok(Some(events))
     }
 
-    /// End an order the venue's order history never showed. One whose
-    /// placement went unacknowledged when the connection was lost is taken
-    /// never to have reached the venue; recovery's position check catches it
-    /// if it did and filled. An acknowledged order must be there, so its
-    /// absence is fatal.
+    /// Only an unsent placement still in the local outbox can be rejected here.
     pub(crate) fn lose(
         &mut self,
         trader_order_id: u64,

@@ -6,7 +6,7 @@ use tokio::time::Instant;
 
 pub(crate) struct RecoveryDriver {
     pub(crate) manager: RecoveryManager,
-    venue: &'static str,
+    pub(super) venue: &'static str,
     start: Instant,
     token: u64,
     pub(crate) step: Option<Step>,
@@ -94,7 +94,7 @@ impl RecoveryDriver {
         self.start + std::time::Duration::from_nanos(self.manager.deadline())
     }
 
-    fn start(
+    pub(super) fn start(
         venue: &'static str,
         start: Instant,
         manager: RecoveryManager,

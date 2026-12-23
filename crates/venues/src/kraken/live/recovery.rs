@@ -8,9 +8,7 @@
 //! 3. Any open orders are cancelled by `cl_ord_id` / REST `OpenOrders` (and
 //!    retried in the settlement loop if `QueryOrders` still reports them open).
 //! 4. Every tracked order is settled from REST `QueryOrders` and
-//!    `TradesHistory` (deduped by `exec_id`), retrying transient REST errors
-//!    and waiting until `settle_deadline` before rejecting missing unacked
-//!    orders.
+//!    `TradesHistory`, retrying missing rows and stopping if still unresolved.
 //! 5. While waiting between polls, recovery keeps servicing the new socket
 //!    (detecting a second disconnect) and the command channel (detecting
 //!    graceful shutdown immediately).
@@ -20,12 +18,13 @@
 
 use super::{Session, VENUE, open_session};
 use crate::live_session::{
-    SessionEnd, disconnected, drain_commands_during_recovery, fatal, position_confirmed,
-    read_frame, reject_command_during_recovery, retry_until_or_shutdown,
+    SessionEnd, disconnected, drain_commands_during_recovery, fatal, read_frame,
+    reject_command_during_recovery, retry_until_or_shutdown,
 };
+use crate::recovery::native::{Book, Recovery};
 use crate::worker::now_timestamp_ns;
-use monte_execution::ExecutionError;
 use futures_util::StreamExt;
+use monte_execution::ExecutionError;
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::{Instant, sleep};
@@ -101,6 +100,7 @@ impl Session {
 
         // Settle tracked orders from TradesHistory and QueryOrders.
         let settle_deadline = Instant::now() + self.limits.settle;
+        let mut recovery = Recovery::new(VENUE, settle_deadline, false).map_err(fatal)?;
         let mut unresolved = open_orders;
         loop {
             self.reject_pending_commands()?;
@@ -218,7 +218,7 @@ impl Session {
                             }
                             let (settled, events) = self
                                 .orders
-                                .settle_from_rest(&cl_ord_id, oid, info, past_deadline, now)
+                                .settle_from_rest(&cl_ord_id, oid, info, now)
                                 .map_err(fatal)?;
                             if !events.is_empty() {
                                 self.output.emit_all(events);
@@ -234,6 +234,18 @@ impl Session {
 
             let past_deadline = Instant::now() >= settle_deadline;
             if unresolved.is_empty() {
+                let book = Book::after_sweep(
+                    VENUE,
+                    self.orders.has_open_orders(),
+                    self.rest.open_orders(self.orders.units(), false).await,
+                    async |open| {
+                        for order in open {
+                            self.rest.cancel_order_by_txid(&order.order_id).await?;
+                        }
+                        Ok(())
+                    },
+                )
+                .await;
                 let read = self
                     .rest
                     .balances(&self.orders.units().base, &self.orders.units().quote)
@@ -241,13 +253,14 @@ impl Session {
                     .and_then(|(base, _)| self.orders.units().signed_quantity_to_lots(base));
                 let expected = self.orders.base_balance_lots();
                 let units = self.orders.units().clone();
-                match position_confirmed(VENUE, read, expected, past_deadline, |lots| {
+                match recovery.position(book, read, expected, past_deadline, |lots| {
                     units.format_signed_lots(lots)
                 }) {
                     Ok(true) => {
                         // Drain any commands that arrived while `balances()` was awaiting
                         // so stale pre-recovery orders never enter `trade()`.
                         self.reject_pending_commands()?;
+                        recovery.drained().map_err(fatal)?;
                         eprintln!("Kraken recovered; base balance confirmed");
                         return Ok(());
                     }

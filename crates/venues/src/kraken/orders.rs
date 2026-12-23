@@ -928,13 +928,15 @@ impl KrakenOrders {
             let Some(ending) = order.ending else {
                 return Ok(Vec::new());
             };
-            if order.filled > ending.venue_filled {
-                return Err(ExecutionError::new(format!(
-                    "Kraken order {} filled {} lots, exceeding venue_filled {}",
-                    order.internal_order_id, order.filled, ending.venue_filled
-                )));
-            }
-            if order.filled < ending.venue_filled {
+            let missing = crate::recovery::FillProgress::outstanding(
+                order.quantity,
+                order.filled,
+                ending.venue_filled,
+            )
+            .map_err(|why| {
+                ExecutionError::new(format!("Kraken order {}: {why}", order.internal_order_id))
+            })?;
+            if missing != 0 {
                 return Ok(Vec::new());
             }
             ending
@@ -1106,15 +1108,12 @@ impl KrakenOrders {
 
     /// Settle one tracked order from its REST `QueryOrders` result during
     /// reconnect recovery. Returns `Ok(true)` if settled, `Ok(false)` if still
-    /// open or waiting for fills. Missing unacked orders are only rejected once
-    /// `past_deadline` is true so transient REST indexing delays do not drop a
-    /// live order.
+    /// open or waiting for fills. Absence is inconclusive.
     pub(crate) fn settle_from_rest(
         &mut self,
         cl_ord_id: &str,
         order_id: Option<&str>,
         info: Option<&RestOrderInfo>,
-        past_deadline: bool,
         now: Timestamp,
     ) -> Result<(bool, Vec<VenueEvent>), ExecutionError> {
         if !self.orders.contains_key(cl_ord_id) {
@@ -1124,24 +1123,6 @@ impl KrakenOrders {
             self.bind_order_id(cl_ord_id, oid);
         }
         let Some(info) = info else {
-            let unacked = self
-                .orders
-                .get(cl_ord_id)
-                .is_some_and(|o| !o.accepted && o.filled == 0);
-            if unacked && past_deadline {
-                let order = self.remove_order(cl_ord_id).expect("checked present");
-                return Ok((
-                    true,
-                    vec![VenueEvent::local(OrderEvent::Rejected {
-                        timestamp: now,
-                        internal_order_id: order.internal_order_id,
-                        reason: RejectReason::NotSent(
-                            "order not found on Kraken after reconnect".to_owned(),
-                        ),
-                        transaction_hash: None,
-                    })],
-                ));
-            }
             return Ok((false, Vec::new()));
         };
         let vol_lots = if info.vol_exec > 0.0 {

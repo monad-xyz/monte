@@ -147,23 +147,7 @@ impl OkxOrders {
             return Ok(true);
         };
         let Some(item) = status else {
-            if !order.accepted && order.filled == 0 {
-                let id = order.internal_order_id.clone();
-                self.remove(cl_ord_id);
-                events.push(VenueEvent::local(OrderEvent::Rejected {
-                    timestamp: now,
-                    internal_order_id: id,
-                    reason: RejectReason::NotSent(
-                        "OKX order not found after reconnect".to_owned(),
-                    ),
-                    transaction_hash: None,
-                }));
-                return Ok(true);
-            }
-            return Err(fatal(format!(
-                "OKX acknowledged order {} ({cl_ord_id}) vanished during recovery",
-                order.internal_order_id
-            )));
+            return Ok(false);
         };
 
         let state = item["state"].as_str().unwrap_or("");

@@ -793,6 +793,28 @@ impl AtlasOrders {
         self.by_client_order_id.get(id).cloned()
     }
 
+    pub(super) fn recovery_book(&self) -> Result<crate::recovery::native::Book, ExecutionError> {
+        let mut book = crate::recovery::native::Book::default();
+        if self.awaiting_fills() || self.has_in_flight() {
+            book.pending();
+        }
+        for order in self.orders.values().filter(|o| o.ending.is_none()) {
+            match order.placement {
+                Placement::Queued => continue,
+                Placement::Sent { .. } => book.pending(),
+                Placement::Placed => book.resting(
+                    &order.internal_order_id,
+                    order.venue_order_id.as_deref(),
+                    order.side,
+                    order.command.quantity as u64,
+                    order.filled as u64,
+                    order.command.time_in_force == AtlasTif::Ioc,
+                )?,
+            }
+        }
+        Ok(book)
+    }
+
     /// The client order IDs of every order sent and not ended, with the
     /// order's ID.
     pub(crate) fn open_client_order_ids(&self) -> Vec<(InternalOrderId, ClientOrderId)> {

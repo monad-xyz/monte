@@ -828,11 +828,12 @@ async fn recover_session(
     let Some(reconnected_res) = new_socket else {
         return Ok(false);
     };
-    let reconnected = reconnected_res.map_err(|msg| {
-        ExecutionError::new(format!("Kalshi reconnect timed out: {msg}"))
-    })?;
+    let reconnected = reconnected_res
+        .map_err(|msg| ExecutionError::new(format!("Kalshi reconnect timed out: {msg}")))?;
     *socket = reconnected;
 
+    let mut recovery =
+        crate::recovery::native::Recovery::new(VENUE_NAME, Instant::now() + limits.settle, false)?;
     let mut last_venue_pos = 0.0_f64;
     let mut last_expected_pos = 0.0_f64;
     let uncertain = state.tracker.uncertain_write();
@@ -960,10 +961,21 @@ async fn recover_session(
                     continue;
                 }
             };
+            let mut book = state.tracker.recovery_book(&resting)?;
             if uncertain
                 .as_ref()
-                .is_none_or(|write| state.tracker.write_confirmed(write, &resting))
+                .is_some_and(|write| !state.tracker.write_confirmed(write, &resting))
             {
+                book.pending();
+            }
+            if recovery.balance(
+                book,
+                "contracts",
+                Ok(venue_pos),
+                expected_pos,
+                POSITION_TOLERANCE,
+                false,
+            )? {
                 confirmed_resting = Some(resting);
                 break;
             }
@@ -994,6 +1006,7 @@ async fn recover_session(
         return Ok(false);
     }
 
+    recovery.drained()?;
     Ok(true)
 }
 

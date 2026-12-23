@@ -401,32 +401,6 @@ impl BybitOrders {
         }
     }
 
-    /// Settle an unacknowledged order that Bybit has no record of during
-    /// reconnect recovery: its placement never landed.
-    pub(crate) fn settle_never_landed(
-        &mut self,
-        internal_order_id: &InternalOrderId,
-        now: Timestamp,
-        events: &mut Vec<VenueEvent>,
-    ) -> Result<(), ExecutionError> {
-        let Some(order) = self.orders.get(internal_order_id) else {
-            return Ok(());
-        };
-        if order.accepted || order.filled_qty > qty_eps(order.qty) {
-            return Err(ExecutionError::new(format!(
-                "Bybit recovery cannot find acknowledged order {internal_order_id}"
-            )));
-        }
-        self.close_order(internal_order_id);
-        events.push(VenueEvent::local(OrderEvent::Rejected {
-            timestamp: now,
-            internal_order_id: internal_order_id.clone(),
-            reason: RejectReason::NotSent("order not found on Bybit after reconnect".to_owned()),
-            transaction_hash: None,
-        }));
-        Ok(())
-    }
-
     fn matches_market(&self, item: &Value) -> bool {
         let symbol_ok = item["symbol"]
             .as_str()

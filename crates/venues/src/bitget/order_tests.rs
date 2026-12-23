@@ -458,11 +458,12 @@ scenarios! {
         gtc; ack = accepted
         order triggered 0 2; recovers; is Resting";
 
-    /// Recovery gives Bitget's reads the same grace: an order never answered
-    /// was then not placed.
-    recovery_refuses_an_unanswered_placement_past_the_grace: "
+    /// An unanswered placement can still surface after the indexing grace.
+    recovery_keeps_an_unanswered_placement_past_the_grace: "
         gtc; send; lost; tick 100; recovery none
-        tick 4800; recovery none; tick 200; recovery none = rejected NotSent";
+        tick 4800; recovery none; tick 200; recovery none
+        recovery live 0 1 = accepted
+        recovery cancelled 0 2 = expired";
 
     /// One accepted may show up within it, and is fatal past it.
     recovery_settles_an_accepted_order_or_calls_it_vanished: "
@@ -486,7 +487,7 @@ fn pushes_this_strategy_cannot_explain_are_fatal() {
         r#"fill e2 0.01 0.01 {"side": "sell"} ! side"#,
         r#"fill e2 0.01 0.01 {"feeDetail": [{"feeCoin": "BGB", "fee": "1"}]} ! BGB"#,
         "fill e2 0.03 0.01 ! past its size",
-        "order cancelled 0 1 ! more than",
+        "order cancelled 0 1 ! inconsistent terminal quantity",
     ] {
         let resting = "gtc; ack = accepted; fill e1 0.01 0.01 = *";
         Harness::new().run(resting).run(step);

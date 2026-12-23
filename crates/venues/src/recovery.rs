@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) mod driver;
 mod ledger;
+pub(crate) mod native;
 mod progress;
 use ledger::Ledger;
 pub(crate) use ledger::{Order, OrderState};
@@ -147,6 +148,7 @@ pub(crate) enum Reply {
     // Some workers obtain position only after settling the order read.
     Orders(Snapshot),
     Position(i128),
+    Native(native::Book, native::Account),
     // A native tracker can prove a terminal group without assigning its
     // trades to individual modify attempts. Supply the signed position only
     // once every order and trade is accounted for.
@@ -219,6 +221,7 @@ enum Expected {
 
 enum Accounting {
     Individual,
+    Native,
     Grouped { projected: Option<Expected> },
 }
 
@@ -382,6 +385,17 @@ impl RecoveryManager {
         let Input::Reply(token, reply) = input else {
             return false;
         };
+        // Native workers bound polling and may complete the last in-flight
+        // read. A failed or incomplete pass cannot extend the deadline.
+        if matches!(self.accounting, Accounting::Native) {
+            return *token == self.sequence
+                && matches!(
+                    (self.pending, reply),
+                    (Some(Step::Read), Reply::Native(..))
+                        | (Some(Step::Arm), Reply::Armed)
+                        | (Some(Step::Drain), Reply::Drained)
+                );
+        }
         if self.config.policy != Policy::SweepMarket || *token != self.sequence {
             return false;
         }
@@ -554,11 +568,7 @@ impl RecoveryManager {
                     book_empty,
                 },
             ) => (
-                book_empty
-                    && actual.is_finite()
-                    && balance.is_finite()
-                    && tolerance.is_finite()
-                    && (actual - balance).abs() <= *tolerance,
+                book_empty && native::balance_matches(actual, *balance, *tolerance),
                 Step::Read,
             ),
             _ => return self.stop("unexpected position evidence", out),
@@ -581,6 +591,19 @@ impl RecoveryManager {
         reply: Reply,
         out: &mut Vec<Action>,
     ) -> Result<(), &'static str> {
+        if matches!(self.accounting, Accounting::Native) {
+            let Reply::Native(book, account) = reply else {
+                return Err("missing native order evidence");
+            };
+            if book.verify(&mut self.ledger)? && account.matches() {
+                self.settled(out);
+            } else if now >= self.deadline() {
+                return Err("recovery deadline exceeded with unresolved orders or account");
+            } else {
+                self.request(Step::Read, out);
+            }
+            return Ok(());
+        }
         if let Accounting::Grouped { projected } = &mut self.accounting {
             let expected = match reply {
                 Reply::Projection(position) => Expected::Position(position),

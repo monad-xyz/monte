@@ -885,6 +885,67 @@ impl KalshiOrderTracker {
         events
     }
 
+    /// Check the listing before publishing any closures. An amend may
+    /// retain its parent's venue ID and cumulative executions.
+    pub(super) fn recovery_book(
+        &self,
+        resting: &[KalshiRestOrder],
+    ) -> Result<crate::recovery::native::Book, monte_execution::ExecutionError> {
+        use monte_execution::ExecutionError;
+        let mut book = crate::recovery::native::Book::default();
+        for row in resting {
+            let Some(order) = self
+                .cleanup_order_id(row)
+                .and_then(|id| self.orders.get(&id))
+            else {
+                return Err(ExecutionError::new(
+                    "Kalshi untracked resting order during recovery",
+                ));
+            };
+            let amend = self
+                .pending_amend
+                .as_ref()
+                .filter(|a| row.client_order_id.as_deref() == Some(&a.new_client_order_id));
+            let (id, quantity) = amend.map_or((&order.internal_id, order.qty_lots), |a| {
+                (&a.replacement.child, a.total_lots)
+            });
+            if order.terminal_at.is_some()
+                || order
+                    .venue_order_id
+                    .as_ref()
+                    .is_some_and(|v| v != &row.order_id && amend.is_none())
+            {
+                book.pending();
+                continue;
+            }
+            // A resting row can lag a fill or an in-place amend. It gives
+            // a lower bound, unlike a terminal execution report.
+            book.reported(
+                id,
+                parse_qty_lots(&row.fill_count).map_err(ExecutionError::new)?,
+            );
+            book.resting(
+                id,
+                Some(&row.order_id),
+                order.side,
+                quantity,
+                order.filled_lots,
+                order.is_ioc,
+            )?;
+        }
+        for order in self.orders.values() {
+            book.executed(&order.internal_id, order.filled_lots);
+            if order.terminal_at.is_none()
+                && order
+                    .final_filled_lots
+                    .is_some_and(|total| total > order.filled_lots)
+            {
+                book.pending();
+            }
+        }
+        Ok(book)
+    }
+
     /// Reconcile tracked open orders against the venue's live resting orders
     /// list after a reconnect: settles any in-flight amend, binds venue IDs and
     /// emits `Accepted` for newly-confirmed resting orders, and settles absent

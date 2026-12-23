@@ -149,6 +149,48 @@ pub(super) struct Ledger {
 }
 
 impl Ledger {
+    // Native trackers own closures. Validate the complete set of survivors
+    // on each read while retaining identity and fill evidence across retries.
+    pub(super) fn resting(
+        &mut self,
+        orders: Vec<Order>,
+        reported: BTreeMap<Id, u64>,
+        executed: BTreeMap<Id, u64>,
+    ) -> Result<bool, &'static str> {
+        let mut next = Self::start(0, &orders, vec![])?;
+        for (id, previous) in &self.orders {
+            if previous.fills.missing()
+                && !next.orders.contains_key(id)
+                && executed.get(id).copied().unwrap_or_default() < previous.fills.reported()
+            {
+                next.orders.insert(id.clone(), previous.clone());
+            }
+        }
+        for order in next.orders.values_mut() {
+            let venue = order.venue().ok_or("unidentified resting order")?;
+            self.bindings.bind(&order.id, venue)?;
+            let old = self
+                .orders
+                .get(&order.id)
+                .map(|o| o.fills)
+                .unwrap_or_default();
+            if old.executed() > order.fills.executed() {
+                return Err("resting order lost executions");
+            }
+            let total = reported
+                .get(&order.id)
+                .copied()
+                .unwrap_or_default()
+                .max(old.reported());
+            order.fills.observe(order.quantity, total, false)?;
+        }
+        self.orders = next.orders;
+        Ok(self
+            .orders
+            .values()
+            .all(|order| !order.ioc && !order.fills.missing()))
+    }
+
     pub(super) fn start(
         position: i128,
         orders: &[Order],
@@ -323,7 +365,11 @@ impl Ledger {
                 for fact in &facts {
                     match fact {
                         VenueFact::Report { history: true, .. } if owner.is_none() => continue,
-                        VenueFact::Report { cumulative, history, .. } => {
+                        VenueFact::Report {
+                            cumulative,
+                            history,
+                            ..
+                        } => {
                             (*cumulative)?;
                             complete &= *history;
                         }

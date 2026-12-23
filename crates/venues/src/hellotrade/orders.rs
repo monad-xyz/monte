@@ -76,6 +76,7 @@ struct Order {
     accepted: bool,
     cancel: CancelState,
     /// Filled so far, in quantity units, and its quote notional.
+    quantity: u64,
     filled: u64,
     filled_notional: f64,
 }
@@ -318,6 +319,7 @@ impl HelloTradeOrders {
                 placing: true,
                 accepted: false,
                 cancel: CancelState::None,
+                quantity,
                 filled: 0,
                 filled_notional: 0.0,
             },

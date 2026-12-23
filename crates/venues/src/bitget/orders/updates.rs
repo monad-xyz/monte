@@ -662,11 +662,8 @@ impl BitgetOrders {
             Ok(_) if !believed => watch.back_off(now),
             Ok(_) if !recovery => self.recover(format!("Bitget has no order {cloid}")),
             Ok(_) if was_placed => bail!("Bitget's acknowledged order {cloid} vanished"),
-            Ok(_) => {
-                let reason = "Bitget order not found after reconnect".to_owned();
-                let reason = RejectReason::NotSent(reason);
-                self.reject(cloid, reason, Stamp::Local(now.wall), None);
-            }
+            // A missing row cannot settle a placement with an unknown outcome.
+            Ok(_) => {}
             // Read again next round.
             Err(_) if recovery => {}
             Err(error) if failures >= MAX_READ_FAILURES => {

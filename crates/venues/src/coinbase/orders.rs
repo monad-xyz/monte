@@ -759,26 +759,6 @@ impl CoinbaseOrders {
         Ok(events)
     }
 
-    /// End any still-open unacknowledged order that recovery did not find on
-    /// Coinbase as `NotSent`.
-    pub(crate) fn reject_unfound_unacknowledged(&mut self, now: Timestamp) -> Vec<VenueEvent> {
-        let mut events = Vec::new();
-        for order in self.orders.values_mut() {
-            if !order.terminal && !order.accepted && order.venue_order_id.is_none() {
-                order.terminal = true;
-                order.rejected = true;
-                events.push(VenueEvent::local(OrderEvent::Rejected {
-                    timestamp: now,
-                    internal_order_id: order.internal_order_id.clone(),
-                    reason: RejectReason::NotSent(
-                        "order was not found on Coinbase after reconnect".to_owned(),
-                    ),
-                    transaction_hash: None,
-                }));
-            }
-        }
-        events
-    }
 }
 
 /// Classify a Coinbase `CreateOrder` error response (`error` /

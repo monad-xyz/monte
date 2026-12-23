@@ -784,14 +784,14 @@ impl OkxOrders {
         let Some(ending) = order.ending else {
             return Ok(());
         };
-        if order.filled < ending.venue_filled {
+        let missing = crate::recovery::FillProgress::outstanding(
+            order.quantity,
+            order.filled,
+            ending.venue_filled,
+        )
+        .map_err(|why| fatal(format!("OKX order {}: {why}", order.internal_order_id)))?;
+        if missing != 0 {
             return Ok(());
-        }
-        if order.filled > ending.venue_filled {
-            return Err(fatal(format!(
-                "OKX order {} filled {} lots, more than venue reported {}",
-                order.internal_order_id, order.filled, ending.venue_filled
-            )));
         }
         let internal_order_id = order.internal_order_id.clone();
         let cancel_requested = order.cancel != CancelState::None;

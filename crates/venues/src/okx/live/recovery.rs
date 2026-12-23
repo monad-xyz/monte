@@ -13,14 +13,14 @@
 
 use super::{DEAD_MAN_SWITCH_TIMEOUT_SECS, Session, VENUE, open_session};
 use crate::live_session::{
-    SessionEnd, balance_confirmed, disconnected, drain_commands_during_recovery,
-    fatal as session_fatal, position_confirmed, read_frame, reject_command_during_recovery,
-    retry_until_or_shutdown,
+    SessionEnd, disconnected, drain_commands_during_recovery, fatal as session_fatal, read_frame,
+    reject_command_during_recovery, retry_until_or_shutdown,
 };
 use crate::okx::MarketKind;
+use crate::recovery::native::{Book, Recovery};
 use crate::worker::now_timestamp_ns;
-use monte_execution::ExecutionError;
 use futures_util::StreamExt;
+use monte_execution::ExecutionError;
 use tokio::time::{Instant, sleep};
 
 /// Base tolerance for spot base balance reconciliation (scaled with balance
@@ -64,7 +64,9 @@ impl Session {
 
         let settle_deadline = Instant::now() + self.limits.settle;
         self.settle_open_orders(&inst_id, settle_deadline).await?;
-        self.confirm_account_state(settle_deadline).await?;
+        let mut recovery = Recovery::new(VENUE, settle_deadline, true).map_err(session_fatal)?;
+        self.confirm_account_state(settle_deadline, &mut recovery)
+            .await?;
 
         self.drain_dead_man_refresh().await;
         if let Err(error) = self
@@ -80,9 +82,11 @@ impl Session {
             });
         }
 
+        recovery.armed().map_err(session_fatal)?;
         // Refuse anything queued during settlement, position confirmation, or
         // dead-man switch re-arm so stale pre-recovery orders never enter `trade()`.
         self.reject_ready_commands()?;
+        recovery.drained().map_err(session_fatal)?;
         eprintln!("{VENUE} recovered");
         Ok(())
     }
@@ -233,7 +237,22 @@ impl Session {
         }
     }
 
-    async fn confirm_account_state(&mut self, deadline: Instant) -> Result<(), SessionEnd> {
+    async fn recovery_book(&self) -> Book {
+        let inst_id = self.orders.units().inst_id();
+        Book::after_sweep(
+            VENUE,
+            self.orders.has_open_orders(),
+            self.rest.pending_orders_for(inst_id).await,
+            async |ids| self.rest.cancel_batch_by_ord_id(inst_id, &ids).await,
+        )
+        .await
+    }
+
+    async fn confirm_account_state(
+        &mut self,
+        deadline: Instant,
+        recovery: &mut Recovery,
+    ) -> Result<(), SessionEnd> {
         let units = self.orders.units().clone();
         match units.kind() {
             MarketKind::Perp => {
@@ -242,9 +261,13 @@ impl Session {
                     self.reject_ready_commands()?;
                     let read = self.rest.position_lots(&units).await;
                     let past_deadline = Instant::now() >= deadline;
-                    match position_confirmed(VENUE, read, expected, past_deadline, |lots| {
-                        format!("{}", units.signed_lots_to_base(lots))
-                    }) {
+                    match recovery.position(
+                        self.recovery_book().await,
+                        read,
+                        expected,
+                        past_deadline,
+                        |lots| format!("{}", units.signed_lots_to_base(lots)),
+                    ) {
                         Ok(true) => return Ok(()),
                         Ok(false) => self.wait_poll().await?,
                         Err(error) => {
@@ -264,7 +287,14 @@ impl Session {
                     self.reject_ready_commands()?;
                     let read = self.rest.base_balance(&base).await;
                     let past_deadline = Instant::now() >= deadline;
-                    match balance_confirmed(VENUE, &base, read, expected, tol, past_deadline) {
+                    match recovery.balance(
+                        self.recovery_book().await,
+                        &base,
+                        read,
+                        expected,
+                        tol,
+                        past_deadline,
+                    ) {
                         Ok(true) => return Ok(()),
                         Ok(false) => self.wait_poll().await?,
                         Err(error) => {

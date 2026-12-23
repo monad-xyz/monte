@@ -561,10 +561,10 @@ impl BitgetOrders {
         };
         let id = &order.internal_order_id;
         let (counted, reported) = (order.counted_steps(), order.reported_steps);
-        if counted > reported {
-            bail!("Bitget order {id} filled {counted} steps, more than the {reported} reported");
-        }
-        if order.filled_steps < reported {
+        let missing =
+            crate::recovery::FillProgress::outstanding(order.quantity_steps, counted, reported)
+                .map_err(|why| ExecutionError::new(format!("Bitget order {id}: {why}")))?;
+        if missing != 0 || !order.unpriced.is_empty() {
             return Ok(());
         }
         if order.filled_steps < order.quantity_steps {
