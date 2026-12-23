@@ -233,8 +233,12 @@ Hyperliquid main-dex perps):
 - On events applied to their own orders; see
   [Order Management](../order-management.md#what-actors-see).
 
-The Strategy compares prices and valuations at packet boundaries. A move
-that reverses within a packet does not by itself wake the Actor.
+The Strategy compares best prices and valuations before and after the
+packet’s main updates. It then compares valuations again around the
+end-of-packet Signal updates. A move that reverses within either phase
+does not by itself wake the Actor. A move in the main updates that reverses
+during the end-of-packet updates can trigger both callbacks.
+
 Downstream Signals still receive every impulse. An impulse that leaves the
 valuation's value and validity unchanged does not wake the Actor on its own.
 Packet cleanup resets impulses without waking Actors, so the same nonzero
