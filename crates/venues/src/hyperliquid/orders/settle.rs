@@ -91,8 +91,9 @@ impl HyperliquidOrders {
     /// orders as cancelled. Orders whose placement was sent stay open until
     /// the venue says what became of them.
     pub(crate) fn lose_connection(&mut self, now: Timestamp) -> Vec<OrderEvent> {
-        self.recovery_book.begin(self.oldest_open_ms().unwrap_or(now / 1_000_000));
-        self.in_flight.clear();
+        self.recovery_book
+            .begin(self.oldest_open_ms().unwrap_or(now / 1_000_000));
+        self.capture_lost_placements();
         for order in self.orders.values_mut() {
             // Recovery cancels the whole group. Never restore a survivor.
             order.replacing = false;

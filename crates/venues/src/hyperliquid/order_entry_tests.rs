@@ -3214,6 +3214,7 @@ fn live_config(socket: &MockSocket, api: &MockApi) -> HyperliquidLiveConfig {
         account: None,
         vault_address: None,
         leverage: Some(5),
+        testnet_placement_invalidation: false,
         skip_dead_man_arm: false,
         dms_refusal_policy: Some(DmsRefusalPolicy::Strict),
     }
@@ -3256,9 +3257,10 @@ fn spawn(
     config: HyperliquidLiveConfig,
     settle: Duration,
 ) -> Result<crate::worker::WorkerVenue, monte_execution::ExecutionError> {
+    let signer = HyperliquidSigner::new(KEY, config.mainnet).unwrap();
     spawn_live_venue_with(
         config,
-        HyperliquidSigner::new(KEY, true).unwrap(),
+        signer,
         RecoveryLimits {
             reconnect: Duration::from_secs(2),
             settle,
@@ -4221,6 +4223,7 @@ fn hyperliquid_testnet_takes_our_signed_orders_and_cancels() {
         account: std::env::var("HYPERLIQUID_TESTNET_ACCOUNT").ok(),
         vault_address: None,
         leverage: Some(2),
+        testnet_placement_invalidation: false,
         skip_dead_man_arm: false,
         dms_refusal_policy: None,
     };
@@ -4268,6 +4271,7 @@ fn hyperliquid_testnet_takes_our_modifies() {
         account: std::env::var("HYPERLIQUID_TESTNET_ACCOUNT").ok(),
         vault_address: None,
         leverage: Some(2),
+        testnet_placement_invalidation: false,
         skip_dead_man_arm: false,
         dms_refusal_policy: None,
     };
@@ -4390,6 +4394,7 @@ fn hyperliquid_live_hip4_outcome_orders_modifies_and_cancels() {
         account,
         vault_address: None,
         leverage: None,
+        testnet_placement_invalidation: false,
         skip_dead_man_arm: false,
         dms_refusal_policy: None,
     };
@@ -5277,6 +5282,7 @@ fn hip4_live_config(socket: &MockSocket, api: &MockApi) -> HyperliquidLiveConfig
         account: None,
         vault_address: None,
         leverage: None,
+        testnet_placement_invalidation: false,
         skip_dead_man_arm: false,
         dms_refusal_policy: Some(DmsRefusalPolicy::Strict),
     }
@@ -5639,6 +5645,142 @@ fn hip4_outcome_startup_refusals_and_recovery_position_mismatch() {
         }
         assert!(Instant::now() < deadline, "venue did not stop fatally on position mismatch");
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn invalidation_requires_the_whole_fresh_batch_and_rechecks_evidence() {
+    for conflict in ["none", "accepted", "fill", "sweep"] {
+        let mut book = orders();
+        book.invalidate_placements = true;
+        for id in ["one", "two"] {
+            book.submit(&submit(id, Side::Buy, 60_000.0, 0.003), NOW)
+                .unwrap();
+        }
+        let placement = posts(&mut book).remove(0);
+        let payload = &placement["request"]["payload"];
+        assert_eq!(payload["expiresAfter"], NOW / 1_000_000 + 10_000);
+        assert!(book.lose_connection(NOW).is_empty());
+        let mut unknown = std::collections::HashSet::from([cloid_text(cloid(1))]);
+        assert!(book.take_invalidations(&unknown).is_empty());
+        unknown.insert(cloid_text(cloid(2)));
+        let batches = book.take_invalidations(&unknown);
+        assert_eq!(batches.len(), 1);
+        let (nonce, keys) = &batches[0];
+        assert_eq!(payload["nonce"], *nonce);
+        assert_eq!(keys, &[cloid(1), cloid(2)]);
+        assert!(book.take_invalidations(&unknown).is_empty());
+        match conflict {
+            "accepted" => {
+                events(&mut book, update(cloid(1), 77, "open", "0.003", "0.003"));
+            }
+            "fill" => {
+                events(
+                    &mut book,
+                    fills(vec![fill_json(77, 1, "B", "0.001", false)]),
+                );
+            }
+            "sweep" => book.observe_resting(77, NOW / 1_000_000),
+            _ => {}
+        }
+        book.record_invalidation(keys.clone());
+        let released = book.release_invalidations(NOW);
+        assert_eq!(released.len(), if conflict == "none" { 2 } else { 0 });
+        assert_eq!(book.has_open_orders(), conflict != "none");
+    }
+}
+
+#[test]
+fn invalidation_excludes_modifies_and_unwritten_posts() {
+    let mut book = orders();
+    book.invalidate_placements = true;
+    resting(&mut book, "parent", 0.003, 77);
+    book.replace(&replace("parent", "child", 60_100.0), NOW)
+        .unwrap();
+    let modify = posts(&mut book).remove(0);
+    assert!(modify["request"]["payload"]["expiresAfter"].is_null());
+    book.submit(&submit("local", Side::Buy, 60_000.0, 0.003), NOW)
+        .unwrap();
+    assert_eq!(book.take_posts(NOW).unwrap().len(), 1);
+    assert_eq!(book.lose_connection(NOW).len(), 1);
+    let unknown = (1..=3).map(|n| cloid_text(cloid(n))).collect();
+    assert!(book.take_invalidations(&unknown).is_empty());
+}
+
+#[test]
+fn placement_invalidation_requires_explicit_testnet_success_and_reconciliation() {
+    for case in [
+        "success",
+        "duplicate",
+        "missing",
+        "malformed",
+        "mainnet",
+        "failed_fills",
+        "retry_fills",
+    ] {
+        let socket = MockSocket::missing_order();
+        let api = MockApi::start();
+        let mut config = live_config(&socket, &api);
+        config.mainnet = case == "mainnet";
+        config.testnet_placement_invalidation = true;
+        let mut venue = spawn(config, Duration::from_millis(600)).unwrap();
+        api.expect_action("scheduleCancel");
+        let positions = api.route_count("clearinghouseState");
+        let books = api.route_count("openOrders");
+        match case {
+            "duplicate" => api.reply(
+                "exchange:noop",
+                json!({"status":"err","response":"nonce already used"}),
+            ),
+            "missing" => {}
+            "malformed" => api.reply("exchange:noop", json!({"status":"ok","response":{}})),
+            _ => api.reply(
+                "exchange:noop",
+                json!({"status":"ok","response":{"type":"default"}}),
+            ),
+        }
+        if case == "failed_fills" {
+            api.replies("userFillsByTime", vec![]);
+        } else if case == "retry_fills" {
+            api.replies("userFillsByTime", vec![json!("mock-429"), json!([])]);
+        }
+        venue
+            .submit(submit("lost", Side::Buy, 60_000.0, 0.001))
+            .unwrap();
+        let post = socket.expect("order");
+        let payload = &post["request"]["payload"];
+        assert_eq!(payload["expiresAfter"].is_null(), case == "mainnet");
+        socket.close();
+        let cancel = socket.expect("cancelByCloid");
+        assert!(cancel["request"]["payload"]["expiresAfter"].is_null());
+        if case != "mainnet" {
+            let noop = api.expect_action("noop");
+            assert_eq!(noop["nonce"], payload["nonce"]);
+            assert!(noop["expiresAfter"].is_null());
+        }
+        if matches!(case, "success" | "retry_fills") {
+            api.expect_action("scheduleCancel");
+            let events = wait_for_events(&mut venue, |events| !events.is_empty());
+            assert!(matches!(
+                events.as_slice(),
+                [OrderEvent::Rejected {
+                    reason: RejectReason::NotSent(_),
+                    ..
+                }]
+            ));
+            assert!(api.route_count("userFillsByTime") > 0);
+            assert!(api.route_count("clearinghouseState") > positions);
+            assert!(api.route_count("openOrders") > books);
+            venue.check_health().unwrap();
+        } else {
+            assert!(wait_unhealthy(&mut venue).contains("lost"), "{case}");
+            assert!(venue.poll().is_empty());
+            assert_eq!(api.route_count("clearinghouseState"), positions);
+        }
+        assert_eq!(
+            api.route_count("exchange:noop"),
+            usize::from(case != "mainnet")
+        );
     }
 }
 
@@ -6619,4 +6761,72 @@ fn shutdown_sweeps_an_open_seen_only_during_the_handshake() {
             .any(|row| row["o"] == 905)
     );
     assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
+}
+
+/// Exercise both arrival orders with an isolated funded testnet signer.
+/// The immediate-or-cancel buy may fill on testnet but cannot rest.
+#[test]
+#[ignore = "submits BTC immediate-or-cancel orders to Hyperliquid testnet"]
+fn hyperliquid_testnet_placement_invalidation_race() {
+    let key = std::env::var("HYPERLIQUID_TESTNET_KEY").expect("HYPERLIQUID_TESTNET_KEY");
+    let signer = HyperliquidSigner::new(&key, false).unwrap();
+    let account =
+        std::env::var("HYPERLIQUID_TESTNET_ACCOUNT").unwrap_or_else(|_| signer.address_hex());
+    let mut book = HyperliquidOrders::new(
+        instrument(),
+        OrderUnits::new(0, "BTC", 5),
+        signer,
+        &account,
+        crate::worker::now_timestamp_ns(),
+    );
+    book.invalidate_placements = true;
+    let client = reqwest::blocking::Client::new();
+    let exchange = |body: &Value| -> Value {
+        client
+            .post("https://api.hyperliquid-testnet.xyz/exchange")
+            .json(body)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    for noop_first in [true, false] {
+        let now = crate::worker::now_timestamp_ns();
+        let mut order = submit(
+            if noop_first { "first" } else { "second" },
+            Side::Buy,
+            20_000.0,
+            0.0006,
+        );
+        order.time_in_force = TimeInForce::Ioc;
+        order.post_only = false;
+        order.timestamp = now;
+        book.submit(&order, now).unwrap();
+        let post = book.take_posts(now).unwrap().remove(0);
+        let envelope: Value = serde_json::from_str(&post.text).unwrap();
+        let placement = &envelope["request"]["payload"];
+        let nonce = placement["nonce"].as_u64().unwrap();
+        let noop: Value = serde_json::from_str(&book.noop_body(nonce).unwrap()).unwrap();
+        let (winner, loser) = if noop_first {
+            (&noop, placement)
+        } else {
+            (placement, &noop)
+        };
+        let accepted = exchange(winner);
+        assert_eq!(accepted["status"], "ok", "{accepted}");
+        if noop_first {
+            assert_eq!(accepted["response"], json!({"type":"default"}));
+        } else {
+            assert_eq!(accepted["response"]["type"], "order", "{accepted}");
+        }
+        let refused = exchange(loser);
+        assert_eq!(refused["status"], "err", "{refused}");
+        let reason = refused["response"].as_str().unwrap().to_ascii_lowercase();
+        assert!(
+            reason.contains("nonce") && reason.contains(&nonce.to_string()),
+            "{refused}"
+        );
+    }
 }

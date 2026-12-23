@@ -101,6 +101,9 @@ pub fn build_hyperliquid_live_venue(
         account: Some(account),
         vault_address: venue.vault_address.clone(),
         leverage,
+        testnet_placement_invalidation: std::env::var("MONTE_HL_TESTNET_PLACEMENT_INVALIDATION")
+            .as_deref()
+            == Ok("1"),
         skip_dead_man_arm: false,
         dms_refusal_policy: None,
     })
