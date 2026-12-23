@@ -32,7 +32,7 @@ use super::rest::{AuthSession, RestClient, net_position_for_pair};
 use super::signing::TravixSigner;
 use super::units::MarketUnits;
 use crate::live_session::{
-    Interrupt, RecoveryLimits, SessionEnd, Socket, connect, disconnected,
+    RecoveryLimits, SessionEnd, Socket, connect, disconnected,
     drain_commands_during_recovery, fatal, next_json, read_frame, retry_until_or_shutdown,
     send_json, spawn_session, wait_poll_commands, within,
 };
@@ -390,9 +390,6 @@ impl Session {
                             if let Some(end) = self.handle_ws_text(&text).await {
                                 return end;
                             }
-                            if self.orders.has_missing_fills() {
-                                return disconnected("Travix trades behind reported fills".to_owned());
-                            }
                         }
                         Ok(None) => continue,
                         Err(reason) => return disconnected(reason),
@@ -586,10 +583,14 @@ impl Session {
                     for ev in res.events {
                         self.output.emit(ev);
                     }
-                    if res.needs_trade_sync
-                        && let Some(end) = self.sync_trades().await
-                    {
-                        return Some(end);
+                    if res.needs_trade_sync {
+                        if let Some(end) = self.sync_trades().await {
+                            return Some(end);
+                        }
+                        // During recovery the settlement loop already polls trades.
+                        if self.socket.is_some() && self.orders.has_missing_fills() {
+                            return Some(disconnected("Travix trades behind reported fills".to_owned()));
+                        }
                     }
                 }
                 Err(error) => return Some(fatal(error)),
@@ -771,58 +772,29 @@ impl Session {
             // the terminal cancellation for the remaining quantity.
             self.replay_recovery_frames(&mut socket).await?;
             if !self.orders.has_unresolved_submit() {
-                break;
+                let positions = self
+                    .rest
+                    .positions(&self.auth.token)
+                    .await
+                    .map_err(RecoveryAttemptError::Transient)?;
+                let position = net_position_for_pair(&positions, self.orders.venue_symbol())
+                    .map_err(RecoveryAttemptError::Transient)?;
+                self.replay_recovery_frames(&mut socket).await?;
+                if self.orders.check_position(position).is_ok() {
+                    for event in self
+                        .orders
+                        .finish_recovery(&open_orders, now_timestamp_ns())
+                    {
+                        self.output.emit(event);
+                    }
+                    return Ok(Some(socket));
+                }
             }
             if wait_poll_commands(self.limits.poll, &mut self.commands, &self.output, VENUE)
                 .await
                 .is_err()
             {
                 return Ok(None);
-            }
-        }
-
-        // Poll trades + position up to `limits.settle` to tolerate brief
-        // eventual consistency between `/api/v1/order/trades` and `/api/v1/position`.
-        loop {
-            let positions = self
-                .rest
-                .positions(&self.auth.token)
-                .await
-                .map_err(RecoveryAttemptError::Transient)?;
-            let actual_position = net_position_for_pair(&positions, self.orders.venue_symbol())
-                .map_err(RecoveryAttemptError::Transient)?;
-            self.replay_recovery_frames(&mut socket).await?;
-            match self.orders.check_position(actual_position) {
-                Ok(()) => {
-                    for event in self.orders.release_pending_cancels(now_timestamp_ns()) {
-                        self.output.emit(event);
-                    }
-                    return Ok(Some(socket));
-                }
-                Err(mismatch) => {
-                    if Instant::now() >= settle_deadline {
-                        return Err(RecoveryAttemptError::Fatal(mismatch));
-                    }
-                    if matches!(
-                        wait_poll_commands(self.limits.poll, &mut self.commands, &self.output, VENUE)
-                            .await,
-                        Err(Interrupt::Shutdown)
-                    ) {
-                        return Ok(None);
-                    }
-                    let more_trades = self
-                        .rest
-                        .recent_trades(&self.auth.token, self.orders.venue_symbol(), 100)
-                        .await
-                        .map_err(RecoveryAttemptError::Transient)?;
-                    let more_events = self
-                        .orders
-                        .apply_trades(&more_trades, now_timestamp_ns())
-                        .map_err(RecoveryAttemptError::Fatal)?;
-                    for ev in more_events {
-                        self.output.emit(ev);
-                    }
-                }
             }
         }
     }

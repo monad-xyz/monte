@@ -969,6 +969,38 @@ fn partial_trade_before_open_snapshot_keeps_the_remainder_live() {
 }
 
 #[test]
+fn filled_report_waits_for_the_last_trade_across_rest_pages() {
+    let mut orders = test_orders();
+    let req = submit_req("split", Side::Buy, 50000.0, 0.002, true);
+    let body = orders.prepare_submit(&req).unwrap();
+    let open = serde_json::from_value(json!({
+        "order_id": "v1", "client_order_id": body.client_order_id
+    }))
+    .unwrap();
+    orders
+        .reconcile_open_orders_and_trades(&[open], &[], 100)
+        .unwrap();
+    let filled = serde_json::from_value(json!({"order_id": "v1", "status": "FILLED"})).unwrap();
+    orders.on_ws_order_update(&filled, 200).unwrap();
+    for (id, last) in [("first", false), ("last", true)] {
+        let trade = serde_json::from_value(json!({
+            "trade_id": id, "order_id": "v1", "price": "50000", "quantity": "0.001"
+        }))
+        .unwrap();
+        let events = orders
+            .reconcile_open_orders_and_trades(&[], &[trade], 300)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(
+            matches!(events[0].event, OrderEvent::Filled { left_book, .. } if left_book == last)
+        );
+        assert_eq!(orders.has_missing_fills(), !last);
+    }
+    assert!(orders.finish_recovery(&[], 400).is_empty());
+    orders.check_position(0.002).unwrap();
+}
+
+#[test]
 fn multi_fill_order_and_partial_fill_then_cancel_do_not_drop_fills() {
     use super::orders::WsOrderUpdate;
     use super::rest::{OpenOrderRecord, OrderAck, UserTradeRecord};
@@ -1150,11 +1182,11 @@ fn multi_fill_order_and_partial_fill_then_cancel_do_not_drop_fills() {
         timestamp: 650,
     }).unwrap();
     assert!(orders.reconcile_open_orders_and_trades(&open_orders, &[], 700).unwrap().is_empty());
-    let events = orders.release_pending_cancels(700);
+    let events = orders.finish_recovery(&open_orders, 700);
     assert_eq!(events.len(), 1);
     assert!(matches!(&events[0].event, OrderEvent::CancelRejected { internal_order_id, .. }
         if internal_order_id == &req3.internal_order_id));
-    assert!(orders.release_pending_cancels(800).is_empty());
+    assert!(orders.finish_recovery(&open_orders, 800).is_empty());
 }
 
 #[test]
