@@ -54,6 +54,10 @@ terminal status. On perpetuals the position read completes a separate
 check after order reconciliation. On spot the replay derives the position
 from trades, so there is no independent position check.
 
+A buffered account update invalidates an in-flight position check or
+re-arm. Replay filters trades from other markets and previously seen
+trade IDs only when accounting for fills on the next poll.
+
 The comparison checks order events per poll, command refusals, readiness,
 re-arming and the final decision. A failed switch refresh signals lost
 protection. If the next backoff would exceed the deadline, replay records
@@ -62,7 +66,9 @@ three policy differences.
 
 - When the only outstanding order is acknowledged with a pending cancel
   and disappears from a complete empty read, Extended accepts the cancel
-  after its final checks. The model still requests evidence of closure.
+  after its final checks, before draining commands. If the queue is closed
+  at that point, Extended skips the sweep for the resolved order. The model
+  still requests evidence of closure.
 - On a position mismatch Extended stops and attempts a market sweep.
   The model requests another read within its deadline.
 - When the replacement socket disconnects during recovery, Extended

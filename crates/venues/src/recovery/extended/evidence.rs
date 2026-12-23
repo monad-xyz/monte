@@ -137,9 +137,9 @@ impl Evidence {
             ) {
                 return Err("account fault");
             }
-            if trade.market == self.market && !self.prior.contains(&trade.id) {
-                self.trades.push(trade.clone());
-            }
+            // Every buffered trade invalidates an in-flight position read or
+            // re-arm, even if it contributes nothing to this market's fills.
+            self.trades.push(trade.clone());
         }
         Ok(())
     }
@@ -158,6 +158,9 @@ impl Evidence {
         let mut fresh = BTreeSet::new();
         self.trades.sort_by_key(|trade| trade.id);
         for trade in std::mem::take(&mut self.trades) {
+            if trade.market != self.market || self.prior.contains(&trade.id) {
+                continue;
+            }
             let id = trade
                 .external_order_id
                 .as_ref()

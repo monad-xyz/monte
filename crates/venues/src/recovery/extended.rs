@@ -329,9 +329,15 @@ impl Trace {
                     continue;
                 }
                 Record::Armed => {
-                    armed = true;
                     let request = arm.take().expect("unrequested re-arm");
-                    if absent_cancel.is_some() {
+                    armed = !evidence.buffered();
+                    if let Some(id) = &absent_cancel {
+                        // Extended resolves this cancel before draining commands.
+                        // The model still requires explicit closure evidence.
+                        assert_eq!(model.pending, Some(Step::Read));
+                        if armed {
+                            expected.push(Action::Cancel(id.clone(), CancelOutcome::Accepted));
+                        }
                         continue;
                     }
                     model.apply(0, Input::Reply(request, Reply::Armed))
@@ -356,6 +362,19 @@ impl Trace {
                     continue;
                 }
                 Record::ShutdownRequested { pending_submit } => {
+                    // A closed command queue can interrupt the final drain.
+                    // Extended has already released cancels on resting orders.
+                    if model.pending == Some(Step::Drain) {
+                        for order in model
+                            .ledger
+                            .orders
+                            .values()
+                            .filter(|o| o.active() && o.cancel_pending)
+                        {
+                            expected
+                                .push(Action::Cancel(order.id.clone(), CancelOutcome::Retryable));
+                        }
+                    }
                     let actions = model.apply(0, Input::Shutdown);
                     assert!(matches!(
                         actions.as_slice(),
@@ -363,7 +382,9 @@ impl Trace {
                     ));
                     verify_shutdown(
                         &records[index + 1..],
-                        model.ledger.orders.values().any(Order::active),
+                        model.ledger.orders.values().any(|order| {
+                            order.active() && !(armed && absent_cancel.as_ref() == Some(&order.id))
+                        }),
                         *pending_submit,
                     );
                     break;
@@ -392,18 +413,12 @@ impl Trace {
                     continue;
                 }
                 Record::Resumed => {
-                    assert!(armed && arm.is_none(), "re-arm has not completed");
                     assert!(
                         !evidence.buffered(),
                         "resumed with buffered account updates"
                     );
-                    if let Some(id) = absent_cancel.take() {
-                        assert_eq!(model.pending, Some(Step::Read));
-                        assert!(
-                            matches!(actual.as_slice(), [OrderEvent::CancelAccepted {internal_order_id, ..}] if internal_order_id == &id),
-                            "expected Extended's absence-based cancel, got {actual:?}"
-                        );
-                        actual.clear();
+                    assert!(armed && arm.is_none(), "re-arm has not completed");
+                    if absent_cancel.is_some() {
                         continue;
                     }
                     let mut actions = model.apply(0, Input::Reply(token, Reply::Drained));
@@ -484,15 +499,81 @@ mod tests {
     use Record::*;
 
     fn replay(records: Vec<Record>) {
+        replay_with_orders(vec![], records);
+    }
+
+    fn replay_with_orders(orders: Vec<Order>, records: Vec<Record>) {
         let market = "BTC-USD";
         let tracker = OrderTracker::new(market.into(), 0.001);
-        let (evidence, orders) = Evidence::seed(&tracker, market, 0.001, 0.0, MarketKind::Perp);
+        let (evidence, _) = Evidence::seed(&tracker, market, 0.001, 0.0, MarketKind::Perp);
         Trace {
             evidence,
             orders,
             records,
         }
         .verify();
+    }
+
+    #[test]
+    fn shutdown_during_drain_keeps_the_resolved_cancel_out_of_the_sweep() {
+        let mut order = super::super::tests::buy("resting");
+        order.state = OrderState::Accepted("1".into());
+        order.cancel_pending = true;
+        let event = OrderEvent::CancelAccepted {
+            timestamp: 0,
+            internal_order_id: order.id.clone(),
+            transaction_hash: None,
+        };
+        replay_with_orders(
+            vec![order],
+            vec![
+                Connected,
+                Poll,
+                Ready(true),
+                Position(0.0),
+                Arm,
+                Armed,
+                Event(event),
+                ShutdownRequested {
+                    pending_submit: false,
+                },
+                Remaining(Some(0)),
+                Disarmed,
+                Shutdown,
+            ],
+        );
+    }
+
+    #[test]
+    fn unrelated_trade_during_rearm_requires_a_fresh_read_without_a_fill() {
+        let trade = WsTrade {
+            id: 777,
+            market: "ETH-USD".into(),
+            order_id: 1,
+            external_order_id: None,
+            side: "BUY".into(),
+            price: "3000".into(),
+            qty: "0.001".into(),
+            fee: "0".into(),
+            trade_type: "TRADE".into(),
+            created_time: 1,
+            is_taker: false,
+        };
+        replay(vec![
+            Connected,
+            Poll,
+            Ready(true),
+            Position(0.0),
+            Arm,
+            Socket(vec![], vec![trade]),
+            Armed,
+            Poll,
+            Ready(true),
+            Position(0.0),
+            Arm,
+            Armed,
+            Resumed,
+        ]);
     }
 
     #[test]
