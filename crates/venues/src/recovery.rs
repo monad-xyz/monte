@@ -160,13 +160,38 @@ enum CancelOutcome {
     PendingFill,
 }
 
+// Keep both directions for the entire replay window, including closed orders.
+#[derive(Default)]
+struct Bindings {
+    owners: BTreeMap<VenueOrderId, Id>,
+    venues: BTreeMap<Id, VenueOrderId>,
+}
+
+impl Bindings {
+    fn bind(&mut self, id: &Id, venue: &VenueOrderId) -> Result<(), &'static str> {
+        if self.owners.get(venue).is_some_and(|owner| owner != id) {
+            return Err("ambiguous venue order ID");
+        }
+        if let Some(old) = self.venues.get(id) {
+            return if old == venue {
+                Ok(())
+            } else {
+                Err("conflicting venue order ID")
+            };
+        }
+        self.owners.insert(venue.clone(), id.clone());
+        self.venues.insert(id.clone(), venue.clone());
+        Ok(())
+    }
+}
+
 struct RecoveryManager {
     config: Config,
     orders: BTreeMap<Id, Order>,
     seen: BTreeMap<String, Fill>,
     // Terminal status may arrive several polls before the corresponding trades.
     final_sizes: BTreeMap<Id, u64>,
-    owners: BTreeMap<VenueOrderId, Id>,
+    bindings: Bindings,
     position: i128,
     reconnect_deadline: Timestamp,
     settle_deadline: Option<Timestamp>,
@@ -193,7 +218,7 @@ impl RecoveryManager {
             orders: BTreeMap::new(),
             seen: BTreeMap::new(),
             final_sizes: BTreeMap::new(),
-            owners: BTreeMap::new(),
+            bindings: Bindings::default(),
             position,
             settle_deadline: None,
             position_deadline: None,
@@ -203,35 +228,43 @@ impl RecoveryManager {
             done: false,
         };
         let mut actions = vec![];
-        for fill in prior {
-            if let Some(old) = manager.seen.insert(fill.trade.clone(), fill.clone())
-                && old != fill
-            {
-                manager.stop("conflicting prior fill", &mut actions);
-                return (manager, actions);
-            }
+        if let Err(why) = manager.seed(&orders, prior) {
+            // Even a failure on the first trade must cover the entire input.
+            manager.done = true;
+            manager.sweep_from(orders.iter(), &mut actions);
+            actions.push(Action::Stop(why));
+            return (manager, actions);
         }
         for order in orders {
-            if let Placement::Accepted(venue) = &order.placement
-                && manager
-                    .owners
-                    .insert(venue.clone(), order.id.clone())
-                    .is_some()
-            {
-                manager.stop("ambiguous venue order ID", &mut actions);
-                return (manager, actions);
-            }
             if matches!(order.placement, Placement::Queued) {
                 actions.push(Action::RefuseSubmit(order.id));
-            } else if order.quantity <= order.filled
-                || manager.orders.insert(order.id.clone(), order).is_some()
-            {
-                manager.stop("invalid recovery order", &mut actions);
-                return (manager, actions);
+            } else {
+                manager.orders.insert(order.id.clone(), order);
             }
         }
         manager.request(Step::Connect, &mut actions);
         (manager, actions)
+    }
+
+    fn seed(&mut self, orders: &[Order], prior: Vec<Fill>) -> Result<(), &'static str> {
+        for fill in prior {
+            self.bindings.bind(&fill.order, &fill.venue)?;
+            if let Some(old) = self.seen.insert(fill.trade.clone(), fill.clone())
+                && old != fill
+            {
+                return Err("conflicting prior fill");
+            }
+        }
+        let mut ids = BTreeSet::new();
+        for order in orders {
+            if !ids.insert(&order.id) || order.quantity <= order.filled {
+                return Err("invalid recovery order");
+            }
+            if let Placement::Accepted(venue) = &order.placement {
+                self.bindings.bind(&order.id, venue)?;
+            }
+        }
+        Ok(())
     }
 
     fn request(&mut self, step: Step, out: &mut Vec<Action>) {
@@ -241,6 +274,10 @@ impl RecoveryManager {
     }
 
     fn sweep(&self, out: &mut Vec<Action>) {
+        self.sweep_from(self.orders.values(), out);
+    }
+
+    fn sweep_from<'a>(&self, orders: impl Iterator<Item = &'a Order>, out: &mut Vec<Action>) {
         if self.config.policy == Policy::Kuru2 {
             if !self.shutdown {
                 out.push(Action::StartKuru2Sweep);
@@ -249,8 +286,12 @@ impl RecoveryManager {
         }
         if self.config.policy == Policy::SweepByKey {
             let mut targets = BTreeMap::<usize, Vec<Id>>::new();
-            for order in self.orders.values().filter(|o| !o.ioc) {
+            for order in orders.filter(|o| !o.ioc && !matches!(o.placement, Placement::Queued)) {
                 targets.entry(order.key).or_default().push(order.id.clone());
+            }
+            for ids in targets.values_mut() {
+                ids.sort();
+                ids.dedup();
             }
             if !targets.is_empty() {
                 out.push(Action::CancelByKey(targets));
@@ -278,7 +319,15 @@ impl RecoveryManager {
         if self.pending == Some(Step::Connect) {
             deadline = deadline.min(self.reconnect_deadline);
         }
-        if now >= deadline {
+        // Hyperliquid processes the last settlement poll before checking
+        // expiry. Only a current snapshot can earn the fresh position budget.
+        let final_poll = now == deadline
+            && self.config.policy == Policy::SweepMarket
+            && self.position_deadline.is_none()
+            && self.pending == Some(Step::Read)
+            && self.settle_deadline == Some(deadline)
+            && matches!(&input, Input::Reply(token, Reply::Snapshot(_)) if *token == self.sequence);
+        if now >= deadline && !final_poll {
             self.stop("recovery deadline exceeded", &mut out);
             return out;
         }
@@ -331,7 +380,7 @@ impl RecoveryManager {
             Input::ProtectionLost => self.stop("cancellation protection lost", &mut out),
             Input::Acknowledged(id, venue) => {
                 if let Some(order) = self.orders.get_mut(&id)
-                    && let Err(why) = Self::accept(&mut self.owners, order, &venue, &mut out)
+                    && let Err(why) = Self::accept(&mut self.bindings, order, &venue, &mut out)
                 {
                     self.stop(why, &mut out);
                 }
@@ -375,6 +424,12 @@ impl RecoveryManager {
                         out.push(Action::Resume);
                     }
                     (Step::Arm, Reply::Failed) => self.stop("protection re-arm failed", &mut out),
+                    (Step::Read, Reply::Failed) if self.config.policy == Policy::SweepMarket => {
+                        // A late placement can miss the initial sweep even if
+                        // history stays unavailable for the entire retry window.
+                        self.sweep(&mut out);
+                        self.request(Step::Read, &mut out);
+                    }
                     (_, Reply::Failed) => self.request(step, &mut out),
                     _ => self.stop("unexpected recovery reply", &mut out),
                 }
@@ -385,7 +440,7 @@ impl RecoveryManager {
     }
 
     fn accept(
-        owners: &mut BTreeMap<VenueOrderId, Id>,
+        bindings: &mut Bindings,
         order: &mut Order,
         venue: &VenueOrderId,
         out: &mut Vec<Action>,
@@ -393,10 +448,7 @@ impl RecoveryManager {
         match &order.placement {
             Placement::Accepted(old) if old == venue => {}
             Placement::Uncertain => {
-                if owners.contains_key(venue) {
-                    return Err("ambiguous venue order ID");
-                }
-                owners.insert(venue.clone(), order.id.clone());
+                bindings.bind(&order.id, venue)?;
                 order.placement = Placement::Accepted(venue.clone());
                 out.push(Action::Accepted(order.id.clone(), venue.clone()));
             }
@@ -425,7 +477,7 @@ impl RecoveryManager {
         if fill.quantity == 0 || fill.quantity > limit - order.filled {
             return Err("invalid fill quantity");
         }
-        Self::accept(&mut self.owners, order, &fill.venue, out)?;
+        Self::accept(&mut self.bindings, order, &fill.venue, out)?;
         let delta = i128::from(fill.quantity);
         self.position = self
             .position
@@ -441,6 +493,67 @@ impl RecoveryManager {
         self.seen.insert(fill.trade.clone(), fill.clone());
         out.push(Action::Filled(fill));
         Ok(true)
+    }
+
+    // A full fill removes its order. Validate the entire batch before that
+    // can hide a conflicting rejection, terminal quantity or venue ID.
+    fn validate_snapshot(&mut self, snapshot: &Snapshot) -> Result<(), &'static str> {
+        let mut trades = BTreeMap::new();
+        let mut totals = BTreeMap::new();
+        for fill in &snapshot.fills {
+            if let Some(old) = self
+                .seen
+                .get(&fill.trade)
+                .or_else(|| trades.insert(&fill.trade, fill))
+            {
+                if old != fill {
+                    return Err("conflicting trade ID");
+                }
+                continue;
+            }
+            let order = self.orders.get(&fill.order).ok_or("unattributed fill")?;
+            self.bindings.bind(&fill.order, &fill.venue)?;
+            let total = totals.entry(&fill.order).or_insert(order.filled);
+            let limit = self
+                .final_sizes
+                .get(&fill.order)
+                .copied()
+                .unwrap_or(order.quantity);
+            if fill.quantity == 0 || fill.quantity > limit - *total {
+                return Err("invalid fill quantity");
+            }
+            *total += fill.quantity;
+        }
+        for (id, status) in &snapshot.orders {
+            if matches!(status, Status::Rejected) && self.bindings.venues.contains_key(id) {
+                return Err("rejection after acceptance");
+            }
+            let Some(order) = self.orders.get(id) else {
+                if let Status::Open(venue) = status
+                    && self.bindings.owners.get(venue) != Some(id)
+                {
+                    return Err("unmanaged open order");
+                }
+                continue;
+            };
+            match status {
+                Status::Open(venue) => self.bindings.bind(id, venue)?,
+                Status::Closed(venue, total) => {
+                    self.bindings.bind(id, venue)?;
+                    if *total > order.quantity
+                        || *total < totals.get(id).copied().unwrap_or(order.filled)
+                        || self
+                            .final_sizes
+                            .insert(id.clone(), *total)
+                            .is_some_and(|old| old != *total)
+                    {
+                        return Err("inconsistent terminal quantity");
+                    }
+                }
+                Status::Rejected => {}
+            }
+        }
+        Ok(())
     }
 
     fn reconcile(
@@ -462,23 +575,7 @@ impl RecoveryManager {
             (_, Reply::Snapshot(snapshot)) => snapshot,
             _ => return Err("unexpected recovery evidence"),
         };
-        // Check the whole batch before emitting even the first acceptance.
-        // The order of equally plausible candidates must never break a tie.
-        let mut bindings = BTreeMap::new();
-        let statuses = snapshot
-            .orders
-            .iter()
-            .filter_map(|(id, status)| match status {
-                Status::Open(venue) | Status::Closed(venue, _) => Some((venue, id)),
-                Status::Rejected => None,
-            });
-        for (venue, id) in statuses.chain(snapshot.fills.iter().map(|f| (&f.venue, &f.order))) {
-            if self.owners.get(venue).is_some_and(|owner| owner != id)
-                || bindings.insert(venue, id).is_some_and(|owner| owner != id)
-            {
-                return Err("ambiguous venue order ID");
-            }
-        }
+        self.validate_snapshot(&snapshot)?;
         for fill in snapshot.fills {
             self.fill(fill, out)?;
         }
@@ -487,43 +584,24 @@ impl RecoveryManager {
         let mut stale_open = false;
         for (id, status) in snapshot.orders {
             let Some(order) = self.orders.get_mut(&id) else {
-                // Adapters filter historical records. A still-open order that
-                // cannot be attributed must never be silently adopted.
-                if let Status::Open(venue) = status {
-                    if self.owners.get(&venue) == Some(&id) {
-                        // A fill can overtake the earlier open-orders read.
-                        stale_open = true;
-                        continue;
-                    }
-                    return Err("unmanaged open order");
-                }
+                // Ownership was validated above. A fill can overtake
+                // the earlier open-orders read, requiring a fresh snapshot.
+                stale_open |= matches!(status, Status::Open(_));
                 continue;
             };
             match status {
                 Status::Open(venue) => {
-                    Self::accept(&mut self.owners, order, &venue, out)?;
+                    Self::accept(&mut self.bindings, order, &venue, out)?;
                     if self.final_sizes.contains_key(&id) {
                         stale_open = true;
                     } else if keep && !order.ioc {
                         confirmed.insert(id.clone());
                     }
                 }
-                Status::Closed(venue, total) => {
-                    Self::accept(&mut self.owners, order, &venue, out)?;
-                    if total > order.quantity
-                        || total < order.filled
-                        || self
-                            .final_sizes
-                            .insert(id.clone(), total)
-                            .is_some_and(|old| old != total)
-                    {
-                        return Err("inconsistent terminal quantity");
-                    }
+                Status::Closed(venue, _) => {
+                    Self::accept(&mut self.bindings, order, &venue, out)?;
                 }
                 Status::Rejected => {
-                    if !matches!(order.placement, Placement::Uncertain) {
-                        return Err("rejection after acceptance");
-                    }
                     self.orders.remove(&id);
                     out.push(Action::Rejected(id));
                 }
@@ -549,6 +627,9 @@ impl RecoveryManager {
         });
         let settled =
             !stale_open && self.orders.len() == confirmed.len() && snapshot.history_complete;
+        if !settled && self.settle_deadline == Some(now) && self.position_deadline.is_none() {
+            return Err("recovery deadline exceeded");
+        }
         if settled && self.config.policy == Policy::SweepMarket {
             // Hyperliquid gives the final position check its own retry budget.
             self.position_deadline
@@ -560,7 +641,13 @@ impl RecoveryManager {
             snapshot.book_empty == Some(true)
         };
         if !settled || !book_verified || snapshot.position != Some(self.position) {
-            if !keep && (!self.orders.is_empty() || snapshot.book_empty == Some(false)) {
+            let missing_history =
+                self.config.policy == Policy::SweepMarket && !snapshot.history_complete;
+            if !keep
+                && (missing_history
+                    || !self.orders.is_empty()
+                    || snapshot.book_empty == Some(false))
+            {
                 self.sweep(out);
             }
             self.request(Step::Read, out);

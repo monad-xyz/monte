@@ -35,11 +35,15 @@ comparisons cover outcomes, not network timing or every intermediate read.
    in for a successful read returning no orders.
 3. Supply complete, scoped evidence. Retain trade IDs across reconnects.
    Keep ambiguous trades out of the attributed fill list and mark history
-   incomplete until attribution is resolved. Supply a terminal cumulative
-   size only when authoritative. Missing evidence keeps the order pending.
+   incomplete until attribution is resolved. Prior fills reserve both order
+   IDs through the replay window. Supply a terminal cumulative size only
+   when authoritative. A full fill and a conflicting terminal report in
+   the same read stop recovery before the model emits either outcome.
 4. A sweep action asks the worker to attempt cancellation. Confirm the
    result from subsequent reads. For split keys, refresh nonces, map the
    internal order IDs to client indexes and batch separately on each key.
+   If startup validation fails, use the entire input to target submitted
+   orders eligible to rest, including those after the invalid record.
 5. Keep any required periodic protection running independently. Report loss
    immediately. Drain queued commands and buffered account updates before
    replying `Drained`. Report order status changes with `AccountChanged` and
@@ -52,6 +56,12 @@ the final drain. Its rejection reason must return the order to resting.
 A terminal report for the entire quantity with missing trades produces
 `PendingFill` once and blocks readiness until the trades arrive. A confirmed
 cancellation with all trades accounted for produces `Accepted`.
+
+Hyperliquid repeats the market sweep on failed reads or incomplete history.
+The worker owns the timing of sweeps during backoff. A current settlement
+snapshot at the deadline can still complete fill reconciliation and start
+the position budget. A timeout tick, stale reply or unsettled final poll
+at that deadline stops recovery.
 
 ## KURU2 Relay evidence
 

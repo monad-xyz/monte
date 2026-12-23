@@ -228,8 +228,8 @@ fn hyperliquid_flat_position_does_not_replace_history_or_final_sweep() {
     let mut read = snapshot(0, vec![]);
     read.fills = vec![fill("buy", "x", 10), fill("sell", "y", 10)];
     read.history_complete = false;
-    reply(&mut m, 49, Reply::Snapshot(read));
-    assert_eq!(m.pending, Some(Step::Read));
+    let actions = reply(&mut m, 49, Reply::Snapshot(read));
+    assert!(actions.ends_with(&[Action::CancelMarket, Action::Request(3, Step::Read)]));
     let mut read = snapshot(0, vec![]);
     read.position = None;
     read.book_empty = Some(false);
@@ -563,5 +563,194 @@ fn generic_snapshot_cannot_resume_or_finish_kuru2_shutdown() {
             Some(&Action::Stop("missing finalized KURU2 evidence"))
         );
         assert!(m.done);
+    }
+}
+
+#[test]
+fn full_fill_cannot_hide_contradictory_terminal_evidence() {
+    for status in [
+        Status::Closed("a".into(), 0),
+        Status::Closed("other".into(), 10),
+        Status::Rejected,
+    ] {
+        let mut m = connected(Policy::Keep, vec![buy("a")]);
+        let mut read = snapshot(10, vec![("a", status)]);
+        read.fills = vec![fill("a", "first", 4), fill("a", "last", 6)];
+        assert!(matches!(
+            reply(&mut m, 2, Reply::Snapshot(read)).as_slice(),
+            [Action::CancelMarket, Action::Stop(_)]
+        ));
+        assert_eq!(m.position, 0);
+    }
+    let mut m = connected(Policy::Keep, vec![buy("a")]);
+    let mut read = snapshot(10, vec![("a", Status::Closed("a".into(), 10))]);
+    let trade = fill("a", "t", 10);
+    read.fills = vec![trade.clone(), trade.clone()];
+    assert_eq!(
+        reply(&mut m, 2, Reply::Snapshot(read)),
+        [
+            Action::Accepted("a".into(), "a".into()),
+            Action::Filled(trade),
+            Action::Request(3, Step::Drain)
+        ]
+    );
+}
+
+#[test]
+fn prior_fills_reserve_both_order_ids_across_reconnects() {
+    let prior = fill("a", "t", 10);
+    let (mut m, _) =
+        RecoveryManager::start(config(Policy::Keep), 0, 10, vec![buy("b")], vec![prior]);
+    reply(&mut m, 1, Reply::Connected);
+    let stale = snapshot(10, vec![("b", Status::Open("a".into()))]);
+    assert_eq!(
+        reply(&mut m, 2, Reply::Snapshot(stale)),
+        [
+            Action::CancelMarket,
+            Action::Stop("ambiguous venue order ID")
+        ]
+    );
+
+    // Several trades and the original acceptance may all agree on one binding.
+    let mut order = buy("a");
+    order.placement = Placement::Accepted("a".into());
+    order.filled = 3;
+    let (mut m, actions) = RecoveryManager::start(
+        config(Policy::Keep),
+        0,
+        3,
+        vec![order],
+        vec![fill("a", "x", 1), fill("a", "y", 2)],
+    );
+    assert_eq!(actions, [Action::Request(1, Step::Connect)]);
+    reply(&mut m, 1, Reply::Connected);
+    let open = snapshot(3, vec![("a", Status::Open("a".into()))]);
+    assert_eq!(
+        reply(&mut m, 2, Reply::Snapshot(open)),
+        [Action::Request(3, Step::Drain)]
+    );
+
+    let mut order = buy("a");
+    order.filled = 1;
+    let (mut m, _) = RecoveryManager::start(
+        config(Policy::Keep),
+        0,
+        1,
+        vec![order],
+        vec![fill("a", "x", 1)],
+    );
+    assert_eq!(
+        m.apply(1, Input::Acknowledged("a".into(), "other".into())),
+        [
+            Action::CancelMarket,
+            Action::Stop("conflicting venue order ID")
+        ]
+    );
+}
+
+#[test]
+fn split_key_startup_failure_sweeps_all_eligible_orders() {
+    for bad_history in [true, false] {
+        let mut first = buy("first");
+        first.placement = Placement::Accepted("v".into());
+        let mut second = buy("second");
+        let mut last = buy("last");
+        last.key = 1;
+        let mut queued = buy("queued");
+        queued.placement = Placement::Queued;
+        let mut ioc = buy("ioc");
+        ioc.ioc = true;
+        let prior = if bad_history {
+            vec![fill("a", "x", 1), fill("a", "x", 2)]
+        } else {
+            second.placement = Placement::Accepted("v".into());
+            vec![]
+        };
+        let (m, actions) = RecoveryManager::start(
+            config(Policy::SweepByKey),
+            0,
+            0,
+            vec![first, second, queued, ioc, last],
+            prior,
+        );
+        assert!(m.done);
+        assert_eq!(
+            actions,
+            [
+                Action::CancelByKey(BTreeMap::from([
+                    (0, vec!["first".into(), "second".into()]),
+                    (1, vec!["last".into()]),
+                ])),
+                Action::Stop(if bad_history {
+                    "conflicting prior fill"
+                } else {
+                    "ambiguous venue order ID"
+                })
+            ]
+        );
+    }
+}
+
+#[test]
+fn hyperliquid_repeats_sweeps_while_reads_fail() {
+    let mut m = connected(Policy::SweepMarket, vec![buy("late")]);
+    for now in 2..=4 {
+        assert_eq!(
+            reply(&mut m, now, Reply::Failed),
+            [Action::CancelMarket, Action::Request(now + 1, Step::Read)]
+        );
+    }
+    let read = snapshot(0, vec![("late", Status::Closed("v".into(), 0))]);
+    assert_eq!(
+        reply(&mut m, 5, Reply::Snapshot(read)),
+        [
+            Action::Accepted("late".into(), "v".into()),
+            Action::Expired("late".into()),
+            Action::Request(6, Step::Arm)
+        ]
+    );
+}
+
+#[test]
+fn hyperliquid_final_poll_can_settle_before_position_confirmation() {
+    let mut m = connected(Policy::SweepMarket, vec![buy("a")]);
+    let mut read = snapshot(10, vec![]);
+    read.position = None;
+    let trade = fill("a", "t", 10);
+    read.fills.push(trade.clone());
+    assert_eq!(
+        reply(&mut m, 51, Reply::Snapshot(read)),
+        [
+            Action::Accepted("a".into(), "a".into()),
+            Action::Filled(trade),
+            Action::Request(3, Step::Read)
+        ]
+    );
+    assert_eq!(m.position_deadline, Some(101));
+    assert_eq!(
+        reply(&mut m, 98, Reply::Snapshot(snapshot(10, vec![]))),
+        [Action::Request(4, Step::Arm)]
+    );
+    reply(&mut m, 99, Reply::Armed);
+    assert_eq!(reply(&mut m, 100, Reply::Drained), [Action::Resume]);
+}
+
+#[test]
+fn hyperliquid_deadline_does_not_extend_unsettled_or_hung_reads() {
+    for (now, input) in [
+        (51, Input::Tick),
+        (51, Input::Reply(2, Reply::Snapshot(snapshot(0, vec![])))),
+        (51, Input::Reply(1, Reply::Snapshot(snapshot(0, vec![])))),
+        (52, Input::Reply(2, Reply::Snapshot(snapshot(0, vec![])))),
+    ] {
+        let mut m = connected(Policy::SweepMarket, vec![buy("a")]);
+        assert_eq!(
+            m.apply(now, input),
+            [
+                Action::CancelMarket,
+                Action::Stop("recovery deadline exceeded")
+            ]
+        );
+        assert_eq!(m.position_deadline, None);
     }
 }
