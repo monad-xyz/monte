@@ -2780,6 +2780,13 @@ fn reads_the_position_from_the_account_state() {
 
 type ScriptedFrame = Option<(Value, Option<std_mpsc::Sender<()>>)>;
 
+#[derive(Clone)]
+enum Hold {
+    None,
+    All,
+    CancelAfterUpdate(Value),
+}
+
 /// A local stand-in for Hyperliquid's websocket. It acknowledges
 /// subscriptions, answers pings, and accepts every cancel itself, and hands
 /// every request to the test, which scripts the rest.
@@ -2789,7 +2796,7 @@ struct MockSocket {
     connections: Arc<Mutex<Vec<tokio::sync::mpsc::UnboundedSender<ScriptedFrame>>>>,
     /// How many cancels to come it refuses, as the exchange refuses an action.
     refused_cancels: Arc<AtomicUsize>,
-    hold_replies: tokio::sync::watch::Sender<bool>,
+    hold_replies: tokio::sync::watch::Sender<Hold>,
 }
 
 impl MockSocket {
@@ -2810,7 +2817,7 @@ impl MockSocket {
         let shared = connections.clone();
         let refused_cancels = Arc::new(AtomicUsize::new(0));
         let refusals = refused_cancels.clone();
-        let (hold_replies, held) = tokio::sync::watch::channel(false);
+        let (hold_replies, held) = tokio::sync::watch::channel(Hold::None);
         thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -2843,11 +2850,11 @@ impl MockSocket {
 
     /// Hold automatic replies after recording each request, until [`Self::release_replies`].
     fn hold_replies(&self) {
-        let _ = self.hold_replies.send(true);
+        let _ = self.hold_replies.send(Hold::All);
     }
 
     fn release_replies(&self) {
-        let _ = self.hold_replies.send(false);
+        let _ = self.hold_replies.send(Hold::None);
     }
 
     fn refuse_cancels(&self, count: usize) {
@@ -2898,7 +2905,7 @@ async fn serve(
     received: std_mpsc::Sender<Value>,
     mut from_test: tokio::sync::mpsc::UnboundedReceiver<ScriptedFrame>,
     refused_cancels: Arc<AtomicUsize>,
-    mut held: tokio::sync::watch::Receiver<bool>,
+    mut held: tokio::sync::watch::Receiver<Hold>,
     cancel_error: Option<&'static str>,
 ) {
     use futures_util::{SinkExt, StreamExt};
@@ -2941,9 +2948,18 @@ async fn serve(
                     }
                     _ => None,
                 };
-                if *held.borrow() {
+                let hold = held.borrow().clone();
+                if let Hold::CancelAfterUpdate(update) = &hold
+                    && request["subscription"]["type"] == "userFills"
+                {
+                    socket.send(Message::Text(update.to_string().into())).await.unwrap();
+                }
+                if matches!(hold, Hold::All)
+                    || (matches!(hold, Hold::CancelAfterUpdate(_))
+                        && action(&request)["type"] == "cancelByCloid")
+                {
                     let _ = received.send(request);
-                    let _ = held.wait_for(|held| !*held).await;
+                    let _ = held.wait_for(|held| matches!(held, Hold::None)).await;
                     if let Some(reply) = reply {
                         socket.send(Message::Text(reply.to_string().into())).await.unwrap();
                     }
@@ -6573,5 +6589,34 @@ fn shutdown_interrupts_reconnect_before_subscription_completes() {
     socket.release_replies();
     assert_eq!(api.expect_action("cancel")["action"]["cancels"][0]["o"], 77);
     assert_eq!(api.route_count("openOrders"), reads + 2);
+    assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
+}
+
+#[test]
+fn shutdown_sweeps_an_open_seen_only_during_the_handshake() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (venue, _) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(10));
+    api.expect_action("scheduleCancel");
+    let mut open = update(cloid(1), 905, "open", "0.003", "0.003");
+    open["data"][0]["order"]["cloid"] = Value::Null;
+    socket
+        .hold_replies
+        .send(Hold::CancelAfterUpdate(open))
+        .unwrap();
+    socket.close();
+    // The cancel request proves the worker read the update that preceded
+    // the last subscription acknowledgment. REST never lists that order.
+    socket.expect("cancelByCloid");
+    crate::live_session::drop_during_recovery(venue);
+    socket.release_replies();
+    let cancel = api.expect_action("cancel");
+    assert!(
+        cancel["action"]["cancels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["o"] == 905)
+    );
     assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
 }

@@ -137,14 +137,11 @@ impl Session {
     /// backoff until `deadline`.
     async fn reconnect(&mut self, deadline: Instant) -> Result<(), SessionEnd> {
         // Preserve updates even if a later step of the handshake fails.
-        let mut updates = Vec::new();
         let socket = retry_until(deadline, "Hyperliquid reconnect", async || {
-            self.open_and_cancel_all(&mut updates).await
+            self.open_and_cancel_all().await
         })
         .await;
-        for update in updates {
-            self.apply_update(&update.to_string()).map_err(fatal)?;
-        }
+        self.apply_handshake_updates().map_err(fatal)?;
         self.socket = socket.map_err(|error| {
             fatal(ExecutionError::new(format!(
                 "Hyperliquid could not reconnect: {error}"
@@ -153,7 +150,17 @@ impl Session {
         Ok(())
     }
 
-    async fn open_and_cancel_all(&mut self, updates: &mut Vec<Value>) -> Result<Socket, String> {
+    pub(super) fn apply_handshake_updates(&mut self) -> Result<(), ExecutionError> {
+        // A malformed earlier frame must not hide a later open from cleanup.
+        let mut result = Ok(());
+        for update in std::mem::take(&mut self.handshake_updates) {
+            result = result.and(self.apply_update(&update.to_string()));
+        }
+        result
+    }
+
+    async fn open_and_cancel_all(&mut self) -> Result<Socket, String> {
+        let updates = &mut self.handshake_updates;
         let mut socket =
             open_session(&self.websocket_url, &self.rest.account, |v| updates.push(v)).await?;
         let mut first_error = None;
@@ -425,13 +432,15 @@ impl Session {
                         ))))?;
                     episode.reply(Reply::Armed).map_err(Interrupt::Failed)?;
                 }
-                self.drain_recovery_commands()?;
                 if !self
                     .still_confirmed(episode, staged.as_ref(), expected)
                     .await?
                 {
                     return Ok(false);
                 }
+                // The socket drain can await a Pong write. Refuse commands
+                // queued during it with no further await before resuming.
+                self.drain_recovery_commands()?;
                 episode.reply(Reply::Drained).map_err(Interrupt::Failed)?;
                 if let Some(group) = staged {
                     let events = self.orders.commit_groups(group.plan, now_timestamp_ns());

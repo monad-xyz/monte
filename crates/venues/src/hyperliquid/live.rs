@@ -294,6 +294,7 @@ fn start(
     })?;
     Ok(Session {
         settling_orders: false,
+        handshake_updates: Vec::new(),
         websocket_url: config.websocket_url,
         rest,
         limits,
@@ -312,6 +313,9 @@ fn start(
 struct Session {
     /// Keep the dead-man switch armed if settlement is interrupted.
     settling_orders: bool,
+    // Shutdown can drop the reconnect future while its socket is still
+    // waiting for a subscription or cancellation acknowledgment.
+    handshake_updates: Vec<Value>,
     websocket_url: String,
     rest: Rest,
     limits: RecoveryLimits,
@@ -337,6 +341,9 @@ impl Session {
                 Ok(()) => self.trade().await,
                 Err(SessionEnd::Shutdown) => {
                     interrupted = true;
+                    if let Err(error) = self.apply_handshake_updates() {
+                        eprintln!("Hyperliquid update during shutdown: {error}");
+                    }
                     SessionEnd::Shutdown
                 }
                 Err(end) => end,
