@@ -43,6 +43,18 @@ across the transition. Read [Recording](../architecture/recording.md) first.
   and apply only later updates. Handle reconnects, duplicates, sequence gaps
   and resynchronization explicitly. Keep incomplete books invalid. Test
   supported creates, changes, cancels, partial and full fills, and resets.
+- For a truncated snapshot, track the range known to be complete on each
+  side. An isolated update beyond that range leaves intervening levels
+  unknown. Exclude sparse tails from published depth, including buffered
+  updates and periodic images. Test a depth walk past the boundary and
+  invalidate the book if a side runs out of known levels.
+- When trades have an independent sequence, keep archiving and publishing
+  valid prints during startup and book recovery. Preserve deduplication
+  across book resets and verify a trade cannot seed an invalid book.
+- Apply recovery backoff and retry limits until the book actually seeds.
+  Test a successful REST response ahead of buffered diffs followed by a
+  diff that skips the required bridge. Document which sequence guarantees
+  survive filtering when unchanged diffs advance the wire sequence.
 - For order-by-order venues, update `SourceExchange::is_order_by_order`,
   implement `monte_feed::OrderKeyedBook` for the recorder's book, and call
   `remove_stale_orders` from `crates/market_data/src/stale_orders.rs`
@@ -76,6 +88,14 @@ across the transition. Read [Recording](../architecture/recording.md) first.
   remains healthy ends the process and finalizes all open segments. Use
   separate units when independent restarts matter. See
   [Connections](../architecture/recording.md#connections).
+- On multiplexed streams, test one stalled market while another remains
+  active. For continuous depth streams, track progress per market. Pongs,
+  trades and duplicate depth IDs cannot establish book freshness. For
+  markets that can legitimately go quiet, document how to verify freshness.
+- For off-chain synthetic book images, archive the image creation time and
+  use the last applied venue book receipt on the live envelope. Check that
+  a later trade or image cannot refresh a stale book. See
+  [Feed Validity](../architecture/feed-validity.md).
 - Order-by-order venues must also write a full book snapshot every minute,
   in their own snapshot stream (so also one segment per window), so replay can
   seed close to any start time.
@@ -183,6 +203,10 @@ across the transition. Read [Recording](../architecture/recording.md) first.
   stream section of `docs/architecture/market-data-correctness.md`. The one
   exception is the on-chain proposed channel, which can publish an abandoned
   proposal's updates before resyncing; keep it to the shared engine.
+- Decode a real live envelope and compare update headers and payloads
+  with replay. Include two same-side prints with different venue timestamps
+  in one socket read. Both timestamps must survive batching. Account for
+  the different live and archive clocks on synthetic images.
 - Add the recorder's on-disk layout of market directories to
   `classify_partition` in `src/monte/market_data/catalog.py`. It, like
   replay, names a market from its segments' headers, then from its market
