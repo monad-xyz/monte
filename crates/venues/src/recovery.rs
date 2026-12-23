@@ -60,8 +60,9 @@ pub(crate) enum Status {
     // An acknowledgment establishes identity but cannot prove current exposure.
     Accepted(VenueOrderId),
     Open(VenueOrderId),
-    // Authoritative terminal evidence, with the final cumulative fill size.
-    Closed(VenueOrderId, u64),
+    // A closure proves the order left the book. Only an explicit cumulative
+    // size or a full fill can establish how many executions to expect.
+    Closed(VenueOrderId, Option<u64>),
     // Definitive non-placement. Never synthesized from an empty read.
     Rejected,
 }

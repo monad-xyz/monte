@@ -67,7 +67,7 @@ impl AccountUpdate {
 }
 
 pub(super) struct Snapshot {
-    pub open: Vec<WsOrder>,
+    pub open: Vec<monte_core::InternalOrderId>,
     pub trades: Vec<WsTrade>,
 }
 

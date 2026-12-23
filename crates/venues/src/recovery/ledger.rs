@@ -64,21 +64,24 @@ impl Order {
     fn close(
         &mut self,
         venue: &VenueOrderId,
-        total: u64,
+        total: Option<u64>,
         out: &mut Vec<Action>,
     ) -> Result<(), &'static str> {
-        if total < self.filled
-            || total > self.quantity
-            || matches!(self.state, OrderState::Closed { total: Some(old), .. } if old != total)
+        if let Some(total) = total
+            && (total < self.filled || total > self.quantity)
         {
             return Err("inconsistent terminal quantity");
         }
         if let OrderState::Closed { total: known, .. } = &mut self.state {
-            *known = Some(total);
+            // A weaker repeat cannot erase the final quantity.
+            if known.is_some() && total.is_some() && *known != total {
+                return Err("inconsistent terminal quantity");
+            }
+            *known = known.or(total);
         } else {
             self.state = OrderState::Closed {
                 venue: venue.clone(),
-                total: Some(total),
+                total,
                 published: false,
             };
         }
@@ -244,7 +247,7 @@ impl Ledger {
         self.seen.insert(fill.trade.clone(), fill.clone());
         out.push(Action::Filled(fill.clone()));
         if order.filled == order.quantity {
-            order.close(&fill.venue, order.quantity, out)?;
+            order.close(&fill.venue, Some(order.quantity), out)?;
         } else {
             order.finish(out);
         }

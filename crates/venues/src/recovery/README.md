@@ -26,6 +26,8 @@ venue time. A deferred closure retains its report across reads.
   invalidates an in-flight position check or re-arm. Losing the replacement
   socket requests another connection within the original worker deadline.
   A socket loss cannot interrupt a periodic dead-man switch refresh.
+  The worker keeps polling the socket for fatal account events during the
+  refresh. A liquidation interrupts it immediately.
 - After re-arm, drain queued commands before releasing retryable cancels
   and resuming trading. An unresolved order or mismatch at the deadline
   stops the session and triggers a market cancellation attempt.
@@ -51,7 +53,9 @@ the replay window on every read.
 
 An order may have multiple observations in one batch. Acknowledgments
 establish identity, while only the current open-orders read can confirm
-a resting order. Rejection contradicts either observation. An open read
+a resting order. If a read is interrupted after fetching open orders,
+those observations survive as acknowledgments. Rejection contradicts
+either observation. An open read
 and a closure can coexist when the closure overtakes the read. That batch
 can publish the closure, but resuming requires another read.
 
@@ -59,6 +63,7 @@ A closed order records the final quantity, if known, and whether the
 worker already published the closure. This lets a late trade update
 position without issuing a second cancellation or expiry. A missing
 final quantity stays unknown until a terminal report or full fill proves it.
+Once established, a later report without a quantity cannot erase it.
 
 A full fill establishes closure. Replaying an identical trade, acknowledgment
 or terminal report emits no duplicate event. A mismatched venue ID or final

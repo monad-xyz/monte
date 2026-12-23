@@ -184,7 +184,7 @@ impl Recovery {
         updates: &mut RecoveryUpdates,
         output: &WorkerOutput,
     ) -> Result<(), ExecutionError> {
-        tracker.index_history(std::mem::take(&mut updates.orders))?;
+        tracker.remember_reports(std::mem::take(&mut updates.orders))?;
         read.trades.append(&mut updates.trades);
         let snapshot = tracker.evidence(read, &self.manager, &mut self.wire)?;
         let actions = self.apply(Input::Reply(self.token, Reply::Orders(snapshot)))?;
@@ -193,6 +193,35 @@ impl Recovery {
 }
 
 impl OrderTracker {
+    // Save acceptance before awaiting history/trades. The returned list is
+    // fresh only if this entire read completes on the same socket.
+    pub(in crate::extended) fn remember_open(
+        &mut self,
+        reports: Vec<WsOrder>,
+    ) -> Result<Vec<InternalOrderId>, ExecutionError> {
+        let mut open = Vec::with_capacity(reports.len());
+        for msg in &reports {
+            msg.check_account_status()?;
+            let id = self
+                .external_to_internal
+                .get(&msg.external_id)
+                .ok_or_else(|| ExecutionError::new("unmanaged Extended open order"))?;
+            let order = &self.orders[id];
+            if msg.market != self.market
+                || !matches!(
+                    msg.status.as_str(),
+                    "NEW" | "PARTIALLY_FILLED" | "UNTRIGGERED"
+                )
+                || (order.terminal && (!order.accepted || order.venue_id != Some(msg.id)))
+            {
+                return Err(ExecutionError::new("unexpected Extended open order"));
+            }
+            open.push(id.clone());
+        }
+        self.remember_reports(reports)?;
+        Ok(open)
+    }
+
     fn evidence(
         &mut self,
         mut read: Read,
@@ -215,27 +244,8 @@ impl OrderTracker {
             if trade.market != self.market {
                 continue;
             }
-            let by_external = trade
-                .external_order_id
-                .as_ref()
-                .and_then(|id| self.external_to_internal.get(id));
-            let by_venue = self.by_venue_id.get(&trade.order_id);
-            let id = by_external.or(by_venue).ok_or_else(|| {
-                ExecutionError::new(format!(
-                    "Extended fill {} for unknown order_id {}",
-                    trade.id, trade.order_id
-                ))
-            })?;
-            let order = &self.orders[id];
             let (_, qty, _, side) = trade.details()?;
-            if side != order.side
-                || by_venue.is_some_and(|owner| owner != id)
-                || order.venue_id.is_some_and(|v| v != trade.order_id)
-            {
-                return Err(ExecutionError::new(
-                    "conflicting Extended fill identity or side",
-                ));
-            }
+            let id = self.trade_owner(&trade, side)?;
             snapshot.fills.push(Fill {
                 order: id.clone(),
                 venue: trade.order_id.to_string().into(),
@@ -250,36 +260,19 @@ impl OrderTracker {
             }
         }
         snapshot.history_complete = !self.needs_fill_replay(&incoming);
-        for msg in read.open {
-            let id = self
-                .external_to_internal
-                .get(&msg.external_id)
-                .ok_or_else(|| ExecutionError::new("unmanaged Extended open order"))?;
-            if msg.market != self.market
-                || !manager.tracks_order(id)
-                || !matches!(
-                    msg.status.as_str(),
-                    "NEW" | "PARTIALLY_FILLED" | "UNTRIGGERED"
-                )
-            {
-                return Err(ExecutionError::new("unexpected Extended open order"));
+        for id in read.open {
+            if !manager.tracks_order(&id) {
+                // A validated, already accounted closure predates this episode.
+                // The book is stale even if other orders are genuinely resting.
+                snapshot.book_empty = None;
+                continue;
             }
+            let venue = self.orders[&id].venue_id.expect("indexed open order");
             snapshot
                 .orders
-                .push((id.clone(), Status::Open(msg.id.to_string().into())));
-            // A stale open read must not replace a deferred closure's stamp.
-            wire.reports.entry(id.clone()).or_insert(msg);
+                .push((id, Status::Open(venue.to_string().into())));
         }
-        for msg in std::mem::take(&mut self.pending_acks).into_values() {
-            let id = &self.external_to_internal[&msg.external_id];
-            if manager.tracks_order(id) {
-                snapshot
-                    .orders
-                    .push((id.clone(), Status::Accepted(msg.id.to_string().into())));
-                wire.reports.entry(id.clone()).or_insert(msg);
-            }
-        }
-        for msg in std::mem::take(&mut self.pending_history).into_values() {
+        for msg in std::mem::take(&mut self.pending_reports) {
             let id = &self.external_to_internal[&msg.external_id];
             if !manager.tracks_order(id) {
                 continue;
@@ -287,33 +280,40 @@ impl OrderTracker {
             let order = &self.orders[id];
             let venue = msg.id.to_string().into();
             let status = match msg.status.as_str() {
+                "NEW" | "PARTIALLY_FILLED" | "UNTRIGGERED" => Status::Accepted(venue),
                 "REJECTED" => Status::Rejected,
                 "CANCELLED" if msg.status_reason.as_deref() == Some("POST_ONLY_FAILED") => {
                     Status::Rejected
                 }
-                "FILLED" => Status::Closed(venue, size(order.qty, self.size_step)?),
+                "FILLED" => Status::Closed(venue, Some(size(order.qty, self.size_step)?)),
                 "CANCELLED" | "EXPIRED" => {
-                    let Some(raw) = &msg.filled_qty else {
-                        // Without a final size, absence and a matching net
-                        // position cannot rule out a pair of offsetting fills.
-                        snapshot.history_complete = false;
-                        self.pending_history.insert(msg.id, msg);
-                        continue;
-                    };
-                    let qty = raw
-                        .parse()
-                        .map_err(|_| ExecutionError::new("invalid final Extended quantity"))?;
-                    if qty < order.reported_filled_qty {
-                        return Err(ExecutionError::new(
-                            "inconsistent Extended terminal quantity",
-                        ));
-                    }
-                    Status::Closed(venue, size(qty, self.size_step)?)
+                    let total = msg
+                        .filled_qty
+                        .as_deref()
+                        .map(|raw| {
+                            let qty = raw.parse().map_err(|_| {
+                                ExecutionError::new("invalid final Extended quantity")
+                            })?;
+                            if qty < order.reported_filled_qty {
+                                return Err(ExecutionError::new(
+                                    "inconsistent Extended terminal quantity",
+                                ));
+                            }
+                            size(qty, self.size_step)
+                        })
+                        .transpose()?;
+                    Status::Closed(venue, total)
                 }
                 _ => return Err(ExecutionError::new("unknown Extended order status")),
             };
+            // Wire metadata is only for publishing. Every observation reaches
+            // the ledger, including contradictory outcomes for the same ID.
+            if matches!(status, Status::Accepted(_)) {
+                wire.reports.entry(id.clone()).or_insert(msg);
+            } else {
+                wire.reports.insert(id.clone(), msg);
+            }
             snapshot.orders.push((id.clone(), status));
-            wire.reports.insert(id.clone(), msg);
         }
         Ok(snapshot)
     }

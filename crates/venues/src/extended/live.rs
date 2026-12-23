@@ -644,12 +644,10 @@ impl SessionState {
         let mut recovery = Recovery::start(
             &self.tracker, self.starting_position + self.tracker.filled_net_qty, deadline,
         ).map_err(Interrupt::Failed)?;
-        // Monitor the socket inside the refresh loop. Losing the replacement
-        // socket must not cancel a refresh after consuming its timer tick.
         let mut socket = None;
         while let Some(step) = recovery.step {
             if step == Step::Connect {
-                socket = Some(with_switch_refresh(&rest, &mut refresh, async {
+                socket = with_switch_refresh(&rest, &mut refresh, None, async {
                     retry_until_or_shutdown(
                         deadline,
                         "Extended account WS reconnect",
@@ -661,7 +659,7 @@ impl SessionState {
                     .await
                     .ok_or(Interrupt::Shutdown)?
                     .map_err(|err| Interrupt::Lost(format!("Extended reconnect after {reason}: {err}")))
-                }).await?);
+                }).await?;
                 recovery.reply(Reply::Connected, &mut self.tracker, output).map_err(Interrupt::Failed)?;
                 continue;
             }
@@ -670,8 +668,10 @@ impl SessionState {
             match step {
                 Step::Connect => unreachable!(),
                 Step::Read => {
-                    let read = updates.monitor(ws, self.read_snapshot(rx, output, deadline));
-                    let Some(snapshot) = with_switch_refresh(&rest, &mut refresh, read).await? else {
+                    let read = self.read_snapshot(rx, output, deadline);
+                    let Some(snapshot) = with_switch_refresh(
+                        &rest, &mut refresh, Some((&mut updates, ws)), read,
+                    ).await? else {
                         recovery.lost().map_err(Interrupt::Failed)?;
                         continue;
                     };
@@ -682,8 +682,10 @@ impl SessionState {
                     // Spot has no position endpoint. Cross-check the session's
                     // signed fills against the integer ledger instead.
                     let position = if self.kind == MarketKind::Perp {
-                        let read = updates.monitor(ws, self.read_position(rx, output, deadline));
-                        let Some(position) = with_switch_refresh(&rest, &mut refresh, read).await? else {
+                        let read = self.read_position(rx, output, deadline);
+                        let Some(position) = with_switch_refresh(
+                            &rest, &mut refresh, Some((&mut updates, ws)), read,
+                        ).await? else {
                             recovery.lost().map_err(Interrupt::Failed)?;
                             continue;
                         };
@@ -747,11 +749,12 @@ impl SessionState {
             async || {
                 // Validate each snapshot before another read can fail or retry.
                 let open = rest.fetch_open_orders(Some(market)).await?;
-                if let Err(err) = self.tracker.index_snapshot(&open) {
-                    return Ok(Err(err));
-                }
+                let open = match self.tracker.remember_open(open) {
+                    Ok(open) => open,
+                    Err(err) => return Ok(Err(err)),
+                };
                 let history = rest.fetch_order_history(market).await?;
-                if let Err(err) = self.tracker.index_history(history) {
+                if let Err(err) = self.tracker.remember_reports(history) {
                     return Ok(Err(err));
                 }
                 Ok(Ok(Snapshot {
@@ -786,26 +789,46 @@ impl SessionState {
     }
 }
 
+async fn refresh_switch(rest: &RestClient) -> Result<(), Interrupt> {
+    rest.set_deadmanswitch(DMS_COUNTDOWN_SECS).await.map_err(|err| {
+        Interrupt::Lost(format!("Extended recovery switch refresh failed: {err}"))
+    })
+}
+
 async fn with_switch_refresh<T>(
     rest: &RestClient,
     refresh: &mut Option<tokio::time::Interval>,
+    stream: Option<(&mut RecoveryUpdates, &mut crate::live_session::Socket)>,
     operation: impl Future<Output = Result<T, Interrupt>>,
-) -> Result<T, Interrupt> {
-    let Some(timer) = refresh else {
-        return operation.await;
-    };
-    tokio::pin!(operation);
-    loop {
-        tokio::select! {
-            biased;
-            result = &mut operation => return result,
-            _ = timer.tick() => {
-                rest.set_deadmanswitch(DMS_COUNTDOWN_SECS).await.map_err(|err| {
-                    Interrupt::Lost(format!("Extended recovery switch refresh failed: {err}"))
-                })?;
+) -> Result<Option<T>, Interrupt> {
+    // Monitor account events throughout the HTTP request. Fatal events can
+    // interrupt it, but ordinary socket loss must not consume a refresh tick
+    // without checking the result. Keep ownership outside the monitored read.
+    let mut in_flight = None;
+    let read = async {
+        let Some(timer) = refresh else {
+            return operation.await;
+        };
+        tokio::pin!(operation);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut operation => return result,
+                _ = timer.tick() => {
+                    in_flight.insert(Box::pin(refresh_switch(rest))).await?;
+                    in_flight = None;
+                }
             }
         }
+    };
+    let Some((updates, socket)) = stream else {
+        return read.await.map(Some);
+    };
+    let result = updates.monitor(socket, read).await?;
+    if let Some(request) = in_flight {
+        request.await?;
     }
+    Ok(result)
 }
 
 async fn before_recovery_deadline<T>(
@@ -855,7 +878,8 @@ async fn run_worker(
                 // The retry helpers bound retry starts. Also bound in-flight
                 // reads, switch refreshes and the final re-arm.
                 let deadline = Instant::now() + reconnect_limit;
-                let recovery = state.recover(ws, &mut rx, &output, &reason, deadline);
+                // Keep the nested socket and HTTP futures off the worker stack.
+                let recovery = Box::pin(state.recover(ws, &mut rx, &output, &reason, deadline));
                 let result = before_recovery_deadline(deadline, &reason, recovery).await;
                 ws = match result {
                     Ok(socket) => socket,

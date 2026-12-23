@@ -11,7 +11,7 @@ use monte_execution::{
     SubmitOrderRequest,
 };
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 /// Map an Extended REST error `(http_status, error_code, message)` to a specific [`RejectReason`].
 pub(crate) fn map_rest_error(
@@ -209,8 +209,7 @@ pub(crate) struct OrderTracker {
     external_to_internal: HashMap<String, InternalOrderId>,
     by_venue_id: HashMap<u64, InternalOrderId>,
     seen_trade_ids: HashSet<u64>,
-    pending_acks: BTreeMap<u64, WsOrder>,
-    pending_history: BTreeMap<u64, WsOrder>,
+    pending_reports: Vec<WsOrder>,
     /// Net signed base-quantity change from fills we have emitted since startup.
     pub filled_net_qty: f64,
 }
@@ -231,8 +230,7 @@ impl OrderTracker {
             external_to_internal: HashMap::new(),
             by_venue_id: HashMap::new(),
             seen_trade_ids: HashSet::new(),
-            pending_acks: BTreeMap::new(),
-            pending_history: BTreeMap::new(),
+            pending_reports: Vec::new(),
             filled_net_qty: 0.0,
         }
     }
@@ -332,32 +330,13 @@ impl OrderTracker {
         }
     }
 
-    /// History can roll off the REST page while a trade read retries or
-    /// fills catch up. Keep acknowledgments separate from terminal reports
-    /// so the ledger can detect contradictory evidence in one batch.
-    pub(super) fn index_history(&mut self, history: Vec<WsOrder>) -> Result<(), ExecutionError> {
-        self.index_snapshot(&history)?;
-        for msg in history {
-            if msg.market != self.market || !self.external_to_internal.contains_key(&msg.external_id) {
-                continue;
-            }
-            if matches!(msg.status.as_str(), "NEW" | "PARTIALLY_FILLED" | "UNTRIGGERED") {
-                self.pending_acks.insert(msg.id, msg);
-                continue;
-            }
-            if let Some(old) = self.pending_history.get(&msg.id) {
-                if old.status != msg.status
-                    || matches!((&old.filled_qty, &msg.filled_qty), (Some(a), Some(b))
-                        if a.parse::<f64>().ok() != b.parse::<f64>().ok())
-                {
-                    return Err(ExecutionError::new("conflicting Extended terminal reports"));
-                }
-                if old.filled_qty.is_some() && msg.filled_qty.is_none() {
-                    continue;
-                }
-            }
-            self.pending_history.insert(msg.id, msg);
-        }
+    /// Preserve each observation until the next complete batch, even if a
+    /// later request fails or the socket drops. Only a fresh read proves open.
+    pub(super) fn remember_reports(&mut self, reports: Vec<WsOrder>) -> Result<(), ExecutionError> {
+        self.index_snapshot(&reports)?;
+        self.pending_reports.extend(reports.into_iter().filter(|msg| {
+            msg.market == self.market && self.external_to_internal.contains_key(&msg.external_id)
+        }));
         Ok(())
     }
 
@@ -499,6 +478,7 @@ impl OrderTracker {
             "CANCELLED" => {
                 order.terminal = true;
                 let rejected = !order.accepted && msg.status_reason.as_deref() == Some("POST_ONLY_FAILED");
+                order.accepted = !rejected;
                 order.awaiting_final_qty = !rejected && msg.filled_qty.is_none();
                 if rejected {
                     out.push(stamp.event(OrderEvent::Rejected {
@@ -523,6 +503,7 @@ impl OrderTracker {
             }
             "EXPIRED" => {
                 order.terminal = true;
+                order.accepted = true;
                 order.awaiting_final_qty = msg.filled_qty.is_none();
                 out.push(stamp.event(OrderEvent::Expired {
                     timestamp: ts,
@@ -535,6 +516,24 @@ impl OrderTracker {
         Ok(out)
     }
 
+    fn trade_owner(&self, trade: &WsTrade, side: Side) -> Result<&InternalOrderId, ExecutionError> {
+        let by_external = trade.external_order_id.as_ref()
+            .and_then(|ext| self.external_to_internal.get(ext));
+        let by_venue = self.by_venue_id.get(&trade.order_id);
+        let id = by_external.or(by_venue).ok_or_else(|| ExecutionError::new(format!(
+            "Extended fill {} for unknown order_id {} on {}",
+            trade.id, trade.order_id, trade.market
+        )))?;
+        let order = &self.orders[id];
+        if side != order.side
+            || by_venue.is_some_and(|owner| owner != id)
+            || order.venue_id.is_some_and(|venue| venue != trade.order_id)
+        {
+            return Err(ExecutionError::new("conflicting Extended fill identity or side"));
+        }
+        Ok(id)
+    }
+
     /// Process one `TRADE` update from Extended's account WebSocket or REST history.
     /// Returns fatal on liquidation/ADL/force-close (any market) or a fill for an unknown order.
     pub(crate) fn on_trade_update(
@@ -542,38 +541,17 @@ impl OrderTracker {
         trade: &WsTrade,
         now: Timestamp,
     ) -> Result<Vec<VenueEvent>, ExecutionError> {
-        if !self.seen_trade_ids.insert(trade.id) {
+        if self.seen_trade_ids.contains(&trade.id) {
             return Ok(Vec::new());
         }
         trade.check_account_status()?;
         if trade.market != self.market {
             return Ok(Vec::new());
         }
-
-        let internal_id = trade
-            .external_order_id
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .and_then(|ext| self.external_to_internal.get(ext).cloned())
-            .or_else(|| self.by_venue_id.get(&trade.order_id).cloned());
-
-        let Some(internal_id) = internal_id else {
-            return Err(ExecutionError::new(format!(
-                "Extended fill {} for unknown order_id {} (external {:?}) on {}",
-                trade.id, trade.order_id, trade.external_order_id, trade.market
-            )));
-        };
-
-        let Some(order) = self.orders.get_mut(&internal_id) else {
-            return Err(ExecutionError::new(format!(
-                "Extended fill {} for untracked external order {} on {}",
-                trade.id,
-                internal_id.as_str(),
-                trade.market
-            )));
-        };
-
         let (price, qty, fee_quote, side) = trade.details()?;
+        let internal_id = self.trade_owner(trade, side)?.clone();
+        self.seen_trade_ids.insert(trade.id);
+        let order = self.orders.get_mut(&internal_id).expect("validated trade owner");
         order.venue_id = Some(trade.order_id);
         self.by_venue_id.insert(trade.order_id, internal_id.clone());
 
