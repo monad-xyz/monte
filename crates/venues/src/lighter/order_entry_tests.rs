@@ -1,4 +1,5 @@
 use super::live::{LighterKeyMode, LighterLiveConfig, RecoveryLimits, Rest, spawn_live_venue_with};
+use super::orders::recovery::Recovery;
 use super::orders::{
     CancelAction, ClientIndex, LighterOrders, MAX_BATCH, OutgoingBatch, SendReply,
 };
@@ -7,6 +8,7 @@ use super::signing::tests::{TEST_KEY, TEST_PUBLIC_KEY};
 use super::tx::TxContext;
 use super::units::MarketUnits;
 use super::units::tests::mon;
+use crate::recovery::{Action, Reply, Step};
 use crate::worker::{VenueEvent, now_timestamp_ns, wait_for_events};
 use monte_core::{ActorId, InstrumentId, OrderType, Side, TimeInForce, Timestamp};
 use monte_execution::{
@@ -1069,36 +1071,18 @@ fn a_lost_connection_rejects_what_never_went_out_and_settles_the_rest() {
     assert_eq!(*kind, 16);
     assert_eq!(info["L2TxAttributes"], json!({"5": MARKET}));
     send(&mut orders, &cancel_all);
-    let settled = plain(
-        orders
-            .apply_orders(
-                &[order_json(
-                    first,
-                    281_474_976_710_700,
-                    "canceled",
-                    "2500.0",
-                    "500.0",
-                )],
-                NOW,
-            )
-            .unwrap(),
-    );
-    assert_eq!(settled, vec![]);
-    let settled = plain(
-        orders
-            .apply_trades(
-                &[trade_json(
-                    8,
-                    first,
-                    281_474_976_710_700,
-                    Side::Buy,
-                    "500.0",
-                    true,
-                )],
-                NOW,
-            )
-            .unwrap(),
-    );
+    let mut recovery = Recovery::start(&mut orders, RecoveryLimits::default()).unwrap();
+    recovery.episode.reply(Reply::Connected).unwrap();
+    let history = vec![order_json(first, 281_474_976_710_700, "canceled", "2500.0", "500.0")];
+    let (events, _) = recovery
+        .reconcile(&mut orders, Some(vec![]), Some(history), Some(vec![]), NOW)
+        .unwrap();
+    assert!(events.is_empty());
+    let trades = vec![trade_json(8, first, 281_474_976_710_700, Side::Buy, "500.0", true)];
+    let (events, _) = recovery
+        .reconcile(&mut orders, Some(vec![]), Some(vec![]), Some(trades), NOW)
+        .unwrap();
+    let settled = plain(events);
     assert!(
         matches!(
             settled.as_slice(),
@@ -1109,25 +1093,28 @@ fn a_lost_connection_rejects_what_never_went_out_and_settles_the_rest() {
     assert!(!orders.has_open_orders());
 }
 
-/// An order the venue never showed after the cancel-all is rejected; one it
-/// acknowledged cannot be written off.
 #[test]
-fn an_acknowledged_order_cannot_be_written_off() {
+fn sent_orders_require_evidence_even_if_the_book_and_position_are_flat() {
     let mut orders = orders();
-    let first = resting(&mut orders, "o1", 281_474_976_710_700);
-    assert!(orders.lose(first, NOW).is_err());
+    resting(&mut orders, "o1", 281_474_976_710_700);
     orders
         .submit(&submit("o2", Side::Buy, 0.0097, 2500.0), NOW)
         .unwrap();
     let batch = take(&mut orders);
     send(&mut orders, &batch);
-    assert!(matches!(
-        orders.lose(index(2), NOW).unwrap(),
-        OrderEvent::Rejected {
-            reason: RejectReason::NotSent(_),
-            ..
-        }
-    ));
+    orders.lose_connection(NOW);
+    let mut recovery = Recovery::start(&mut orders, RecoveryLimits::default()).unwrap();
+    assert_eq!(
+        recovery.episode.reply(Reply::Connected).unwrap(),
+        [Action::CancelMarket]
+    );
+    let (events, actions) = recovery
+        .reconcile(&mut orders, Some(vec![]), Some(vec![]), Some(vec![]), NOW)
+        .unwrap();
+    assert!(events.is_empty());
+    assert_eq!(actions, [Action::CancelMarket]);
+    assert_eq!(recovery.episode.step, Some(Step::Read));
+    assert_eq!(orders.open_orders().len(), 2);
 }
 
 #[test]
@@ -3251,6 +3238,15 @@ fn split_keys_cancel_all_cannot_overtake_a_taker_gtc() {
 
 #[test]
 fn lost_taker_socket_reconciles_open_maker_order() {
+    recover_split_maker(false);
+}
+
+#[test]
+fn refused_split_sweep_refreshes_the_originating_nonce_before_retry() {
+    recover_split_maker(true);
+}
+
+fn recover_split_maker(refuse: bool) {
     let socket = MockSocket::start();
     let api = MockApi::start();
     let mut venue = spawn(split_live_config(&socket, &api), Duration::from_secs(2)).unwrap();
@@ -3264,7 +3260,10 @@ fn lost_taker_socket_reconciles_open_maker_order() {
         .send(MockAction::Text(ws_order(index, 700, "open", "0.0")))
         .unwrap();
     wait_for_events(&mut venue, |events| !events.is_empty());
-    api.replies("nextNonce", vec![json!({"nonce":41}), json!({"nonce":80})]);
+    api.replies("nextNonce", vec![json!({"nonce":41}), json!({"nonce":80}), json!({"nonce":47})]);
+    if refuse {
+        api.replies("sendTx", vec![json!({"code":21104}), json!("accept")]);
+    }
     api.reply(
         "accountInactiveOrders",
         json!({"code":200,"orders":[
@@ -3277,6 +3276,12 @@ fn lost_taker_socket_reconciles_open_maker_order() {
     assert_eq!(sweep[0].1["ApiKeyIndex"], 6);
     assert_eq!(sweep[0].0, super::tx::TX_TYPE_CANCEL_ORDER);
     assert_eq!(sweep[0].1["Index"], index);
+    if refuse {
+        let retry = api.expect_send().txs();
+        assert_eq!(retry[0].1["ApiKeyIndex"], 6);
+        assert_eq!(retry[0].1["Index"], index);
+        assert_eq!(retry[0].1["Nonce"], 47);
+    }
     assert!(matches!(
         wait_for_events(&mut venue, |events| !events.is_empty()).as_slice(),
         [OrderEvent::Expired { .. }]
@@ -3404,9 +3409,14 @@ fn split_keys_recovery_targets_only_old_orders_on_each_key() {
     take(&mut o);
     o.take_for(1, NOW).unwrap().unwrap();
     o.lose_connection(NOW);
+    let mut recovery = Recovery::start(&mut o, RecoveryLimits::default()).unwrap();
+    let actions = recovery.episode.reply(Reply::Connected).unwrap();
+    let [Action::CancelByKey(targets)] = actions.as_slice() else {
+        panic!("{actions:?}")
+    };
     for (key, expected) in [(0, index(2)), (1, index(1))] {
         o.reset_nonce(key, 91);
-        let indexes = o.recovery_indexes(key);
+        let indexes = recovery.targets(&targets[&key]);
         assert_eq!(indexes, [expected]);
         let batch = o.cancel_indexes(key, &indexes, NOW).unwrap();
         let tx = &txs(&batch)[0];
@@ -3415,4 +3425,115 @@ fn split_keys_recovery_targets_only_old_orders_on_each_key() {
         assert_eq!(tx.1["Nonce"], 91);
         assert_eq!(tx.1["ApiKeyIndex"], if key == 0 { API_KEY } else { 5 });
     }
+}
+#[test]
+fn recovery_converges_across_trade_terminal_and_reconnect_schedules() {
+    // Each pass can deliver either fact, both or neither. Replay both at
+    // the end, including after publication, on a fresh connection.
+    for schedule in 0..16 {
+        let mut orders = orders();
+        let index = resting(&mut orders, "maker", 700);
+        orders.lose_connection(NOW);
+        let mut recovery = Recovery::start(&mut orders, RecoveryLimits::default()).unwrap();
+        recovery.episode.reply(Reply::Connected).unwrap();
+        let end = order_json(index, 700, "canceled", "2500.0", "500.0");
+        let fill = trade_json(1, index, 700, Side::Buy, "500.0", true);
+        let mut published = Vec::new();
+        for mask in [schedule & 3, schedule >> 2, 3] {
+            let history = if mask & 1 != 0 {
+                vec![end.clone()]
+            } else {
+                vec![]
+            };
+            let trades = if mask & 2 != 0 {
+                vec![fill.clone(), fill.clone()]
+            } else {
+                vec![]
+            };
+            let (events, _) = recovery
+                .reconcile(&mut orders, Some(vec![]), Some(history), Some(trades), NOW)
+                .unwrap();
+            published.extend(plain(events));
+            if published.len() < 2 {
+                assert_eq!(recovery.episode.step, Some(Step::Read));
+            }
+            if recovery.episode.step == Some(Step::Position) && published.len() == 2 {
+                // Reconnect below even if only the position read is pending.
+                assert!(!orders.has_open_orders());
+            }
+            recovery.episode.lost().unwrap();
+            recovery.episode.reply(Reply::Connected).unwrap();
+        }
+        assert!(
+            matches!(
+                published.as_slice(),
+                [
+                    OrderEvent::Filled {
+                        quantity: 500.0,
+                        ..
+                    },
+                    OrderEvent::Expired { .. }
+                ]
+            ),
+            "schedule {schedule}: {published:?}"
+        );
+        recovery
+            .reconcile(&mut orders, Some(vec![]), Some(vec![]), Some(vec![]), NOW)
+            .unwrap();
+        assert_eq!(recovery.episode.step, Some(Step::Position));
+        recovery
+            .episode
+            .reply(Reply::Position(orders.position()))
+            .unwrap();
+        assert_eq!(recovery.episode.step, Some(Step::Drain));
+        recovery.episode.reply(Reply::Drained).unwrap();
+        assert_eq!(recovery.episode.step, None);
+    }
+}
+
+#[test]
+fn recovery_retains_a_terminal_report_across_failed_reads_and_checks_replays() {
+    let mut orders = orders();
+    let index = resting(&mut orders, "maker", 700);
+    orders.lose_connection(NOW);
+    let mut recovery = Recovery::start(&mut orders, RecoveryLimits::default()).unwrap();
+    recovery.episode.reply(Reply::Connected).unwrap();
+    let history = vec![order_json(index, 700, "canceled", "2500.0", "500.0")];
+    let (events, _) = recovery
+        .reconcile(&mut orders, None, Some(history), None, NOW)
+        .unwrap();
+    assert!(events.is_empty());
+    let trade = trade_json(1, index, 700, Side::Buy, "500.0", true);
+    let (events, _) = recovery
+        .reconcile(&mut orders, None, Some(vec![]), Some(vec![trade]), NOW)
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(recovery.episode.step, Some(Step::Read));
+    let changed = trade_json(1, index, 700, Side::Buy, "600.0", true);
+    let error = recovery
+        .reconcile(
+            &mut orders,
+            Some(vec![]),
+            Some(vec![]),
+            Some(vec![changed]),
+            NOW,
+        )
+        .unwrap_err();
+    assert!(error.message().contains("conflicting trade ID"), "{error}");
+}
+
+#[test]
+fn reconnect_does_not_write_off_a_sent_order_on_timeout() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&socket, &api), Duration::from_millis(200)).unwrap();
+    socket.expect_subscription("account_tx");
+    venue
+        .submit(submit("unknown", Side::Buy, 0.0098, 2500.))
+        .unwrap();
+    socket.expect_send();
+    socket.close();
+    api.expect_send();
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("recovery deadline exceeded"), "{error}");
 }

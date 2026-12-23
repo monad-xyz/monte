@@ -213,7 +213,7 @@ impl LighterOrders {
         }
     }
 
-    /// One `Order` from `account_orders`, or an order read during recovery.
+    #[cfg(test)]
     pub(super) fn on_order(
         &mut self,
         update: &Value,

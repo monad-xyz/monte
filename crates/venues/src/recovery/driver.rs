@@ -47,6 +47,16 @@ impl RecoveryDriver {
             reconnect_ns: limit,
             settle_ns: limit,
         };
+        Self::individual(venue, config, position, orders, start)
+    }
+
+    pub(crate) fn individual(
+        venue: &'static str,
+        config: Config,
+        position: i128,
+        orders: Vec<Order>,
+        start: Instant,
+    ) -> Result<Self, ExecutionError> {
         // Prior IDs stay in the session tracker, including startup history.
         let (manager, actions) = RecoveryManager::start(config, 0, position, orders, Vec::new());
         Self::start(venue, start, manager, actions)

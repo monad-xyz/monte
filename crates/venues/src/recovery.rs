@@ -27,7 +27,6 @@ pub(crate) enum Policy {
     // Hyperliquid cancels again if a late order surfaces.
     SweepMarket,
     // Lighter with one key sweeps the market without a separate position budget.
-    #[cfg_attr(not(test), allow(dead_code))]
     SweepSingleKey,
     // Lighter with split keys must target only pre-disconnect resting orders.
     SweepByKey,
@@ -542,7 +541,11 @@ impl RecoveryManager {
                 snapshot
             }
             (Policy::Kuru2, _) => return Err("missing finalized KURU2 evidence"),
-            (Policy::Keep, Reply::Orders(snapshot)) | (_, Reply::Snapshot(snapshot)) => snapshot,
+            (
+                Policy::Keep | Policy::SweepSingleKey | Policy::SweepByKey,
+                Reply::Orders(snapshot),
+            )
+            | (_, Reply::Snapshot(snapshot)) => snapshot,
             _ => return Err("unexpected recovery evidence"),
         };
         let keep = self.config.policy.keeps_resting() && !self.shutdown;

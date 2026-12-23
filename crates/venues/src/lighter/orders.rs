@@ -38,6 +38,7 @@
 //! (`canceled-post-only`): a rejection. An IOC that matched nothing, or only
 //! in part, expires.
 
+pub(super) mod recovery;
 mod settle;
 mod updates;
 
@@ -759,18 +760,6 @@ impl LighterOrders {
         now: Timestamp,
     ) -> Result<OutgoingBatch, String> {
         self.cancel_indexes(0, order_indexes, now)
-    }
-
-    // Use the originating nonce sequence and only pre-disconnect client IDs.
-    // IOC orders never rest, so they only need fill reconciliation.
-    pub(crate) fn recovery_indexes(&self, key: usize) -> Vec<ClientIndex> {
-        self.open_orders()
-            .into_iter()
-            .filter(|index| {
-                let order = &self.orders[index];
-                order.key == key && order.time_in_force != TimeInForce::ImmediateOrCancel
-            })
-            .collect()
     }
 
     pub(crate) fn cancel_indexes(
