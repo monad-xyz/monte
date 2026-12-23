@@ -165,6 +165,8 @@ pub(crate) async fn retry_until<T>(
         match attempt().await {
             Ok(value) => return Ok(value),
             Err(error) if Instant::now() + retry < deadline => {
+                #[cfg(test)]
+                crate::recovery::extended::record(crate::recovery::extended::Record::Retry);
                 eprintln!("{what} failed ({error}); retrying in {retry:?}");
                 sleep(retry).await;
                 retry = (retry * 2).min(LAST_RETRY);
@@ -462,6 +464,8 @@ pub(crate) fn reject_command_during_recovery(
     venue: &str,
 ) {
     let now = now_timestamp_ns();
+    #[cfg(test)]
+    crate::recovery::extended::command(&command);
     let reason = RejectReason::Reconnecting(format!("{venue} is recovering its connection"));
     output.emit_all(command.rejected(now, reason));
     output.answered_locally(&command);

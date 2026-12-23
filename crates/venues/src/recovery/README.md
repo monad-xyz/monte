@@ -36,6 +36,39 @@ the ordered decisions with worker events and keep the original independent
 wire and quantity assertions. Each recovery episode starts fresh. These
 comparisons cover outcomes, not network timing or every intermediate read.
 
+### Extended worker replay
+
+Run `cargo test -p monte-venues --lib extended::` to exercise the worker
+against the fake exchange and run the replay tests. In test builds each
+Extended worker records one trace per disconnect on its own thread. The
+trace starts with outstanding orders, previously seen trade IDs and the
+position implied by earlier fills. It captures decoded REST responses and
+account stream updates before reconciliation, including partial reads that
+survive a retry. Replay runs after the worker decides to resume, stop or
+shut down. Only the worker can send requests or publish events.
+
+`extended/evidence.rs` maps venue reports to order evidence in size steps.
+An order's cumulative fill quantity can arrive before its trades. Retain
+that lower bound across polls and wait for the trades before publishing
+terminal status. On perpetuals the position read completes a separate
+check after order reconciliation. On spot the replay derives the position
+from trades, so there is no independent position check.
+
+The comparison checks order events per poll, command refusals, readiness,
+re-arming and the final decision. It pins two differences in the fixtures.
+
+- When the only outstanding order is acknowledged with a pending cancel
+  and disappears from a complete empty read, Extended accepts the cancel
+  after its final checks. The model still requests evidence of closure.
+- On a position mismatch Extended stops and attempts a market sweep.
+  The model requests another read within its deadline.
+
+If shutdown interrupts recovery, the model requests a sweep and a read.
+Extended skips the sweep when it tracks no outstanding orders. Replay
+checks that the worker only attempts to disarm the dead man's switch
+after confirming the whole account is empty. That read alone cannot prove
+final fills, so replay does not assert model `ShutdownComplete`.
+
 ## Policies to compare in shadow mode
 
 | Worker | Policy | What to compare |

@@ -70,6 +70,10 @@ pub(crate) fn map_status_reason(reason: Option<&str>, is_replace: bool) -> Rejec
 pub(crate) struct TrackedOrder {
     pub venue_id: Option<u64>,
     pub qty: f64,
+    #[cfg(test)]
+    pub side: Side,
+    #[cfg(test)]
+    pub ioc: bool,
     pub filled_qty: f64,
     reported_filled_qty: f64,
     pub accepted: bool,
@@ -189,6 +193,21 @@ impl OrderTracker {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn recovery_orders(
+        &self,
+    ) -> impl Iterator<Item = (&InternalOrderId, &str, &TrackedOrder)> {
+        self.orders
+            .iter()
+            .filter(|(_, order)| !order.terminal)
+            .map(|(id, order)| (id, self.internal_to_external[id].as_str(), order))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prior_trades(&self) -> &HashSet<u64> {
+        &self.seen_trade_ids
+    }
+
     fn alloc_external_id(&mut self, internal_id: &InternalOrderId) -> String {
         self.next_seq += 1;
         let ext_id = format!("{}{}", self.session_prefix, self.next_seq);
@@ -210,6 +229,10 @@ impl OrderTracker {
             TrackedOrder {
                 venue_id: None,
                 qty: req.quantity,
+                #[cfg(test)]
+                side: req.side,
+                #[cfg(test)]
+                ioc: req.time_in_force == monte_core::TimeInForce::Ioc,
                 filled_qty: 0.0,
                 reported_filled_qty: 0.0,
                 accepted: false,
@@ -237,6 +260,10 @@ impl OrderTracker {
             TrackedOrder {
                 venue_id: None,
                 qty: req.submit.quantity,
+                #[cfg(test)]
+                side: req.submit.side,
+                #[cfg(test)]
+                ioc: req.submit.time_in_force == monte_core::TimeInForce::Ioc,
                 filled_qty: 0.0,
                 reported_filled_qty: 0.0,
                 accepted: false,

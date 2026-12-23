@@ -239,7 +239,6 @@ impl Ledger {
         for fill in &snapshot.fills {
             next.fill(fill, &mut events)?;
         }
-        let mut fresh = true;
         for (id, status) in &snapshot.orders {
             match status {
                 Status::Rejected => {
@@ -258,8 +257,6 @@ impl Ledger {
                     if next.bindings.owners.get(venue) != Some(id) {
                         return Err("unmanaged open order");
                     }
-                    // A terminal trade can overtake the open-orders read.
-                    fresh &= next.orders.get(id).is_some_and(Order::active);
                 }
                 Status::Closed(venue, total) => {
                     next.acknowledge(id, venue, &mut events)?;
@@ -269,16 +266,24 @@ impl Ledger {
                 }
             }
         }
-        let settled = fresh
+        *self = next;
+        out.extend(events);
+        Ok(self.settled(snapshot, keep))
+    }
+
+    // The order phase can finish before a venue's position read succeeds.
+    pub(super) fn settled(&self, snapshot: &Snapshot, keep: bool) -> bool {
+        // A terminal trade can overtake the open-orders read.
+        let fresh = snapshot.orders.iter().all(|(id, status)| {
+            !matches!(status, Status::Open(_)) || self.orders.get(id).is_some_and(Order::active)
+        });
+        fresh
             && snapshot.history_complete
-            && next.orders.values().all(|order| {
+            && self.orders.values().all(|order| {
                 order.accounted()
                     || (keep
                         && !order.ioc
                         && matches!(snapshot.orders.get(&order.id), Some(Status::Open(_))))
-            });
-        *self = next;
-        out.extend(events);
-        Ok(settled)
+            })
     }
 }

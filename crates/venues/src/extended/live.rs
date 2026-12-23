@@ -15,6 +15,8 @@ use crate::live_session::{
     Interrupt, SessionEnd, disconnected, drain_commands_during_recovery, fatal,
     retry_until_or_shutdown, spawn_session_with, wait_poll_commands,
 };
+#[cfg(test)]
+use crate::recovery::extended::{self as replay, Record, record};
 use crate::resting_at_startup::{RestingAtStartup, RestingOrders, cancel_resting_at_startup};
 use crate::worker::{
     COMMAND_CAPACITY, UntimedRequests, WorkerCommand, WorkerOutput, WorkerVenue,
@@ -655,6 +657,8 @@ impl SessionState {
         })
         .await?;
 
+        #[cfg(test)]
+        record(Record::Connected);
         // Every pass combines REST and socket evidence before deciding
         // whether trading can resume. Never infer absence from a stale read.
         loop {
@@ -668,6 +672,10 @@ impl SessionState {
                     ),
                 )
                 .await?;
+            #[cfg(test)]
+            record(Record::Trades(snapshot.trades.clone()));
+            #[cfg(test)]
+            record(Record::Poll);
             let ready = updates
                 .reconcile(
                     &mut self.tracker,
@@ -676,6 +684,8 @@ impl SessionState {
                     output,
                 )
                 .map_err(Interrupt::Failed)?;
+            #[cfg(test)]
+            record(Record::Ready(ready));
             if !ready {
                 let delay = wait_poll_commands(Duration::from_millis(250), rx, output, "Extended");
                 updates.monitor(&mut socket, delay).await?;
@@ -692,6 +702,8 @@ impl SessionState {
                         with_switch_refresh(&rest, &mut refresh, position),
                     )
                     .await?;
+                #[cfg(test)]
+                record(Record::Position(live));
                 if !updates.is_empty() {
                     continue;
                 }
@@ -705,11 +717,15 @@ impl SessionState {
             }
             updates
                 .monitor(&mut socket, async {
+                    #[cfg(test)]
+                    record(Record::Arm);
                     rest.set_deadmanswitch(DMS_COUNTDOWN_SECS)
                         .await
                         .map_err(|err| Interrupt::Lost(format!("Extended re-arm failed: {err}")))
                 })
                 .await?;
+            #[cfg(test)]
+            record(Record::Armed);
             if !updates.is_empty() {
                 continue;
             }
@@ -741,10 +757,14 @@ impl SessionState {
             async || {
                 // Validate each snapshot before another read can fail or retry.
                 let open = rest.fetch_open_orders(Some(market)).await?;
+                #[cfg(test)]
+                record(Record::Open(open.clone()));
                 if let Err(err) = self.tracker.index_snapshot(&open) {
                     return Ok(Err(err));
                 }
                 let history = rest.fetch_order_history(market).await?;
+                #[cfg(test)]
+                record(Record::History(history.clone()));
                 if let Err(err) = self.tracker.index_history(history) {
                     return Ok(Err(err));
                 }
@@ -849,6 +869,14 @@ async fn run_worker(
                 // The retry helpers bound retry starts. Also bound in-flight
                 // reads, switch refreshes and the final re-arm.
                 let deadline = Instant::now() + reconnect_limit;
+                #[cfg(test)]
+                replay::begin(
+                    &state.tracker,
+                    &state.config.market_name,
+                    state.units.size_step,
+                    state.starting_position,
+                    state.kind,
+                );
                 let recovery = state.recover(ws, &mut rx, &output, &reason, deadline);
                 let result = before_recovery_deadline(deadline, &reason, recovery).await;
                 ws = match result {
@@ -859,10 +887,16 @@ async fn run_worker(
                             Interrupt::Failed(err) => err,
                             Interrupt::Shutdown => {
                                 shutdown_cleanup(&state).await;
+                                #[cfg(test)]
+                                replay::finish(Record::Shutdown);
                                 return;
                             }
                         };
+                        #[cfg(test)]
+                        let expired = Instant::now() >= deadline;
                         let _ = state.rest.mass_cancel_market(&state.config.market_name).await;
+                        #[cfg(test)]
+                        replay::finish(Record::Fatal { error: error.to_string(), expired });
                         output.stop(error);
                         drain_after_fatal(&mut rx, &output).await;
                         return;
@@ -872,14 +906,20 @@ async fn run_worker(
                 // dead-man switch re-arm so stale orders never reach `run_session()`.
                 if drain_commands_during_recovery(&mut rx, &output, "Extended") {
                     shutdown_cleanup(&state).await;
+                    #[cfg(test)]
+                    replay::finish(Record::Shutdown);
                     return;
                 }
+                #[cfg(test)]
+                replay::finish(Record::Resumed);
             }
         }
     }
 }
 
 async fn shutdown_cleanup(state: &SessionState) {
+    #[cfg(test)]
+    record(Record::ShutdownRequested);
     if state.tracker.has_live_orders()
         && let Err(err) = state.rest.mass_cancel_market(&state.config.market_name).await
     {
@@ -890,7 +930,10 @@ async fn shutdown_cleanup(state: &SessionState) {
         return;
     }
     // The switch covers the account. Only disarm on a confirmed empty account.
-    match state.rest.fetch_open_orders(None).await {
+    let remaining = state.rest.fetch_open_orders(None).await;
+    #[cfg(test)]
+    record(Record::Remaining(remaining.as_ref().ok().map(Vec::len)));
+    match remaining {
         Ok(open) if open.is_empty() => {
             if let Err(err) = state.rest.set_deadmanswitch(0).await {
                 eprintln!("Extended switch disarm failed: {err}");

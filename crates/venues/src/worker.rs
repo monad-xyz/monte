@@ -273,6 +273,8 @@ impl WorkerOutput {
     }
 
     fn send_event(&self, event: VenueEvent, observed: Timestamp) {
+        #[cfg(test)]
+        crate::recovery::extended::event(&event.event);
         let timing = ResponseLifecycleTimestamps {
             answer_observed_ts: Some(observed),
             venue_ts: event.venue_ts,
@@ -673,7 +675,16 @@ impl Drop for WorkerVenue {
     fn drop(&mut self) {
         self.commands = None;
         if let Some(worker) = self.worker.take() {
+            #[cfg(not(test))]
             let _ = worker.join();
+            // A test must see assertions made on the worker thread, including
+            // those run after the last event was delivered.
+            #[cfg(test)]
+            if let Err(payload) = worker.join()
+                && !thread::panicking()
+            {
+                std::panic::resume_unwind(payload);
+            }
         }
     }
 }

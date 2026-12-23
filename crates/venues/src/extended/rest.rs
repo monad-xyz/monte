@@ -219,6 +219,8 @@ impl RestClient {
     }
 
     pub(super) async fn mass_cancel_market(&self, market: &str) -> Result<(), String> {
+        #[cfg(test)]
+        crate::recovery::extended::record(crate::recovery::extended::Record::Sweep);
         let (status, text) = self
             .post_raw("/api/v1/user/order/massCancel", &json!({ "markets": [market] }))
             .await?;
@@ -229,6 +231,8 @@ impl RestClient {
     }
 
     pub(super) async fn set_deadmanswitch(&self, countdown_secs: u64) -> Result<(), String> {
+        #[cfg(test)]
+        crate::recovery::extended::record(crate::recovery::extended::Record::Switch(countdown_secs));
         let url = self.url(&format!(
             "/api/v1/user/deadmanswitch?countdownTime={countdown_secs}"
         ));

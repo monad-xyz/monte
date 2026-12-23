@@ -82,6 +82,8 @@ pub(super) struct RecoveryUpdates {
 impl RecoveryUpdates {
     fn push(&mut self, text: &str) -> Result<(), ExecutionError> {
         let update = AccountUpdate::parse(text)?;
+        #[cfg(test)]
+        crate::recovery::extended::socket(update.orders.as_deref(), update.trades.as_deref());
         for order in update.orders.into_iter().flatten() {
             order.check_account_status()?;
             self.orders.push(order);

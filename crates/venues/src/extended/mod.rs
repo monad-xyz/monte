@@ -23,6 +23,8 @@ mod live;
 #[cfg(test)]
 mod order_entry_tests;
 mod orders;
+#[cfg(test)]
+pub(crate) use orders::{OrderTracker, WsOrder, WsTrade};
 mod rest;
 pub mod signing;
 pub mod units;

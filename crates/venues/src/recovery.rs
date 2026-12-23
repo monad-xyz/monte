@@ -55,7 +55,7 @@ struct Fill {
     quantity: u64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Status {
     Open(VenueOrderId),
     // Authoritative terminal evidence, with the final cumulative fill size.
@@ -64,7 +64,7 @@ enum Status {
     Rejected,
 }
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 struct Snapshot {
     orders: BTreeMap<Id, Status>,
     fills: Vec<Fill>,
@@ -94,6 +94,7 @@ enum Input<'a> {
     // An unexpected resting order on the managed market, distinct from
     // a delayed acceptance. Only market-wide sweeps may target it.
     UnexpectedOpen(VenueOrderId),
+    AccountFault,
     ProtectionLost,
     Reply(u64, Reply<'a>),
 }
@@ -314,6 +315,7 @@ impl RecoveryManager {
                     self.stop("unmanaged open order", &mut out);
                 }
             }
+            Input::AccountFault => self.stop("account fault", &mut out),
             Input::ProtectionLost => self.stop("cancellation protection lost", &mut out),
             Input::Acknowledged(id, venue) => {
                 if let Err(why) = self.ledger.acknowledge(&id, &venue, &mut out) {
@@ -431,6 +433,7 @@ impl RecoveryManager {
     }
 }
 
+pub(crate) mod extended;
 pub(crate) mod kuru2;
 pub(crate) mod replay;
 
