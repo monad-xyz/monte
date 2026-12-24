@@ -58,6 +58,7 @@ use crate::extended_merger::{ExtendedBookMerger, MergeOutcome};
 
 #[derive(Clone, Debug)]
 struct ExtendedTradeExtra {
+    batch_event_ts_ns: i64,
     batch_start: bool,
     trade_type: String,
 }
@@ -566,7 +567,7 @@ impl App {
                     .map(|ts| timestamp_ms_to_ns(VENUE_LABEL, ts))
                     .transpose()?;
                 let seq = msg.seq;
-                let mut first = true;
+                let mut latest = None;
                 let mut trades = msg.data;
                 retain_fresh_trades(&mut trades, &mut market.last_trade_id);
                 for trade in trades {
@@ -584,6 +585,12 @@ impl App {
                         continue;
                     }
                     let trade_ts_ns = timestamp_ms_to_ns(VENUE_LABEL, trade.t_ms)?;
+                    // Even non-book trades set the envelope time. They are absent
+                    // from NATS updates, so the parser cannot recover it from prints.
+                    let batch_start = latest.is_none();
+                    let newest = (trade.id, trade_ts_ns);
+                    let highest = latest.unwrap_or(newest).max(newest);
+                    latest = Some(highest);
                     record_event(
                         market,
                         kind,
@@ -597,7 +604,8 @@ impl App {
                             size,
                             trade_id: trade.id.to_string(),
                             extra: ExtendedTradeExtra {
-                                batch_start: std::mem::take(&mut first),
+                                batch_start,
+                                batch_event_ts_ns: highest.1,
                                 trade_type: trade.trade_type,
                             },
                         },
@@ -672,10 +680,14 @@ fn record_event(
     if payload.starts_trade_batch() {
         market.live.mark_raw_trade_batch(received_ns);
     }
+    let live_event_ts_ns = match &payload {
+        LevelPayload::Trade { extra, .. } => extra.batch_event_ts_ns,
+        _ => timestamp_ns,
+    };
     let live_updates = payload.live_batch_updates(timestamp_ns);
     let seq = market
         .live
-        .add(timestamp_ns, received_ns, source_sequence, live_updates);
+        .add(live_event_ts_ns, received_ns, source_sequence, live_updates);
     market.sequence_number = seq;
 
     let market_type = market.definition.kind.as_str().to_owned();
@@ -846,7 +858,9 @@ mod tests {
         use crate::test_env::{archived_rows, replay_recent, segment_files, with_recorder_env};
         use serde_json::json;
 
-        with_recorder_env::<serde_json::Value>("extended_trade_batches", &[], &[], |root| {
+        let (nats_url, payloads) = crate::test_env::capturing_nats();
+        let env = [("MARKET_DATA_NATS_URL", Some(nats_url.as_str()))];
+        with_recorder_env::<serde_json::Value>("extended_trade_batches", &[], &env, |root| {
             let schema = Box::leak(Box::new(
                 Schema::parse_str(include_str!("../schemas/extended_market_event.avsc")).unwrap(),
             ));
@@ -874,9 +888,10 @@ mod tests {
             };
             let mut app = App::from_config(config, schema).unwrap();
             let now = now_timestamp_ns().unwrap();
+            let base_ms = now / 1_000_000 - 100;
             let trade = |i: u64, kind: &str| {
                 json!({
-                    "i": i, "p": i.to_string(), "q": "1", "S": "BUY", "tT": kind, "T": now / 1_000_000
+                    "i": i, "p": i.to_string(), "q": "1", "S": "BUY", "tT": kind, "T": base_ms + i as i64
                 })
             };
             for message in [
@@ -903,11 +918,24 @@ mod tests {
                     Some("13")
                 ]
             );
-            let decoded =
-                crate::live_consume::decode_wire_updates(&wire, live.instrument_id(), now as u64)
+            app.flush_live().unwrap();
+
+            // A final message containing only filtered rows also sets the time.
+            for message in [
+                json!({"seq":3,"data":[trade(16,"TRADE")]}),
+                json!({"seq":4,"data":[trade(18,"LIQUIDATION"),trade(17,"LIQUIDATION")]}),
+            ] {
+                app.handle_text_message(0, StreamKind::Trades, &message.to_string(), now + 1)
                     .unwrap();
+            }
             app.flush_live().unwrap();
             app.close_writers().unwrap();
+            let published = crate::test_env::captured_envelopes(&payloads, "EXTENDED.BTCUSDCP", 2);
+            for (envelope, id) in published.iter().zip([15, 18]) {
+                let expected = Some(((base_ms + id) * 1_000_000) as u64);
+                assert_eq!(envelope.meta.event_ts_ns, expected);
+                assert_eq!(envelope.meta.normalized_ts_ns, expected);
+            }
 
             let files = segment_files(&root.join("extended/perp/events/BTCUSDCP"));
             let raw = archived_rows(&files[0]);
@@ -915,15 +943,23 @@ mod tests {
                 .iter()
                 .map(|row| row["payload"]["tradeId"].as_str().unwrap())
                 .collect();
-            assert_eq!(ids, ["12", "9", "11", "15", "14", "13"]);
+            assert_eq!(ids, ["12", "9", "11", "15", "14", "13", "16", "18", "17"]);
             let packets = replay_recent(root, "EXTENDED.BTCUSDCP").unwrap();
-            assert_eq!(packets.len(), 1);
-            for updates in [decoded.as_slice(), packets[0].updates()] {
-                let prices: Vec<_> = updates
-                    .iter()
-                    .map(|u| u.as_trade_update().unwrap().price)
-                    .collect();
-                assert_eq!(prices, [9.0, 11.0, 12.0, 13.0, 14.0]);
+            assert_eq!(packets.len(), 2);
+            for (i, expected) in [vec![9.0, 11.0, 12.0, 13.0, 14.0], vec![16.0]]
+                .iter()
+                .enumerate()
+            {
+                for updates in [
+                    published[i].packet.as_ref().unwrap().updates(),
+                    packets[i].updates(),
+                ] {
+                    let prices: Vec<_> = updates
+                        .iter()
+                        .map(|u| u.as_trade_update().unwrap().price)
+                        .collect();
+                    assert_eq!(&prices, expected);
+                }
             }
         });
     }

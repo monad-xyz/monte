@@ -916,7 +916,9 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
     // Strategies use the final normalized event's time, which can differ
     // from the last raw row when the exchange sends newest first.
     let instrument = InstrumentId::from(instrument.as_str());
-    let event_ts_ns = order_raw_trade_batches(&instrument, &mut updates).or(event_ts_ns);
+    let ordered_ts_ns = order_raw_trade_batches(&instrument, &mut updates);
+    let event_ts_ns = ordered_ts_ns.or(event_ts_ns);
+    let normalized_ts_ns = ordered_ts_ns.or(normalized_ts_ns);
     let meta = EnvelopeMeta {
         feed_id,
         exchange,
@@ -1011,7 +1013,9 @@ fn order_raw_trade_batches(instrument: &InstrumentId, updates: &mut [WireUpdate]
             }
         }
         crate::trade_order::order_batch(&source, &mut rows[..count], key);
-        last_ts = if count == rows.len() {
+        // Extended already reports the highest retained ID's time, including
+        // non-book trades that are intentionally absent from these rows.
+        last_ts = if source != SourceExchange::Extended && count == rows.len() {
             rows.last().and_then(|row| u64::try_from(key(row).0).ok())
         } else {
             None

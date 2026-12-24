@@ -721,7 +721,7 @@ fn trade_batches_are_ordered_independently_and_legacy_streams_are_untouched() {
 }
 
 #[test]
-fn crypto_com_orders_by_execution_time_then_by_trade_id() {
+fn ordered_batches_correct_both_envelope_times() {
     let trade = |id: &str, ts: i64, price| LiveMarketDataUpdate::TimedTrade {
         side: LiveSide::Buy,
         price,
@@ -729,21 +729,23 @@ fn crypto_com_orders_by_execution_time_then_by_trade_id() {
         trade_id: id.into(),
         trade_ts_ns: ts,
     };
-    for (a, b, expected) in [
-        (trade("9", 8, 1.0), trade("42", 7, 2.0), [2.0, 1.0]),
-        (trade("42", 7, 1.0), trade("9", 8, 2.0), [1.0, 2.0]),
-        (trade("10", 8, 1.0), trade("9", 8, 2.0), [2.0, 1.0]),
-        (trade("b", 8, 1.0), trade("a", 8, 2.0), [2.0, 1.0]),
+    for (venue, a, b, expected) in [
+        ("BITGET", trade("9", 8, 1.0), trade("42", 7, 2.0), [2.0, 1.0]),
+        ("CDC", trade("9", 8, 1.0), trade("42", 7, 2.0), [2.0, 1.0]),
+        ("CDC", trade("42", 7, 1.0), trade("9", 8, 2.0), [1.0, 2.0]),
+        ("CDC", trade("10", 8, 1.0), trade("9", 8, 2.0), [2.0, 1.0]),
+        ("CDC", trade("b", 8, 1.0), trade("a", 8, 2.0), [2.0, 1.0]),
     ] {
         let wire =
             crate::live_publish::encode_live_updates(&[LiveMarketDataUpdate::RowBoundary, a, b])
                 .unwrap();
         let bytes = String::from_utf8(envelope(&wire[1..wire.len() - 1]))
             .unwrap()
-            .replace("BINANCE", "CDC");
+            .replace("BINANCE", venue);
         assert!(hand_read_matches_serde(bytes.as_bytes()));
         let parsed = parse_venue_envelope(bytes.as_bytes()).unwrap().unwrap();
         assert_eq!(parsed.meta.event_ts_ns, Some(8));
+        assert_eq!(parsed.meta.normalized_ts_ns, Some(8));
         let packet = parsed.packet.unwrap();
         let prices: Vec<_> = packet
             .updates()
