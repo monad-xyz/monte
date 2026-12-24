@@ -1,6 +1,46 @@
 //! Compact final evidence retained under the adapter's existing ID retention
 //! policy. Only exchange timestamps can establish ordering across connections.
 use super::LiveOrder;
+use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
+
+/// Retain final evidence in insertion order. Duplicate reports never extend
+/// the retention window. Each worker chooses the keys used by its protocol.
+pub(crate) struct Recent<K, V> {
+    entries: HashMap<K, V>,
+    keys: VecDeque<K>,
+}
+
+impl<K, V> Default for Recent<K, V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            keys: VecDeque::new(),
+        }
+    }
+}
+
+impl<K: Clone + Hash + Eq, V> Recent<K, V> {
+    pub(crate) fn remember(&mut self, key: K, value: V) {
+        if self.entries.insert(key.clone(), value).is_none() {
+            self.keys.push_back(key);
+            if self.keys.len() > 2048 {
+                let old = self.keys.pop_front().unwrap();
+                self.entries.remove(&old);
+            }
+        }
+    }
+    pub(crate) fn get<Q: ?Sized + Eq + Hash>(&self, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        self.entries.get(key)
+    }
+    pub(crate) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.entries.get_mut(key)
+    }
+}
+
 use crate::worker::Stamp;
 use monte_execution::ExecutionError;
 
@@ -30,6 +70,15 @@ impl LiveOrder {
 }
 
 impl ClosedOrder {
+    /// History may have published an aggregate fill without individual IDs.
+    /// Late executions can identify those steps but cannot increase the total.
+    pub(crate) fn check_executed(&self, identified: u64) -> Result<(), ExecutionError> {
+        if identified > self.total {
+            return Err(ExecutionError::new("execution exceeds closed order total"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn classify(
         &self,
         active: bool,

@@ -3,7 +3,7 @@
 //! settling orders across reconnects.
 
 mod updates;
-use crate::recovery::live::{ClosedOrder, Completion, LiveLedger, LiveOrder};
+use crate::recovery::live::{ClosedOrder, Completion, LiveLedger, LiveOrder, Recent};
 
 use updates::{
     bybit_side, classify_cancel_code, classify_submit_code, is_order_not_found_code,
@@ -29,9 +29,6 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Maximum Trade WS frames waiting for a reply at once.
 const MAX_IN_FLIGHT_REQUESTS: usize = 64;
-/// Recently closed order IDs kept so late duplicate order updates are ignored
-/// without unbounded memory growth.
-const MAX_RECENTLY_CLOSED: usize = 2_048;
 /// Seen execution IDs kept for fill deduplication.
 const MAX_SEEN_EXEC_IDS: usize = 10_000;
 
@@ -112,8 +109,7 @@ pub(crate) struct BybitOrders {
     pub(super) by_order_id: HashMap<String, InternalOrderId>,
     /// Bounded history of closed `orderLinkId` / `orderId` strings so late
     /// duplicate Private WS order updates are ignored rather than fatal.
-    recently_closed: HashMap<String, ClosedOrder>,
-    recently_closed_ring: VecDeque<String>,
+    recently_closed: Recent<String, ClosedOrder>,
     queued_submits: VecDeque<QueuedSubmit>,
     pub(super) queued_cancels: VecDeque<QueuedCancel>,
     in_flight: HashMap<String, InFlightKind>,
@@ -142,8 +138,7 @@ impl BybitOrders {
             orders: HashMap::new(),
             by_link_id: HashMap::new(),
             by_order_id: HashMap::new(),
-            recently_closed: HashMap::new(),
-            recently_closed_ring: VecDeque::new(),
+            recently_closed: Recent::default(),
             queued_submits: VecDeque::new(),
             queued_cancels: VecDeque::new(),
             in_flight: HashMap::new(),
@@ -221,14 +216,7 @@ impl BybitOrders {
         .into_iter()
         .flatten()
         {
-            if self.recently_closed.insert(key.clone(), closed).is_none() {
-                self.recently_closed_ring.push_back(key);
-            }
-            if self.recently_closed_ring.len() > MAX_RECENTLY_CLOSED
-                && let Some(old) = self.recently_closed_ring.pop_front()
-            {
-                self.recently_closed.remove(&old);
-            }
+            self.recently_closed.remember(key, closed);
         }
     }
 
