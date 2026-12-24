@@ -233,6 +233,15 @@ enum BookRecovery {
     AnyBookUpdate,
 }
 
+impl FeedSequence {
+    fn awaiting_book_for(&self, instrument: &InstrumentId, meta: &EnvelopeMeta) -> bool {
+        self.awaiting_book
+            && &meta.instrument == instrument
+            && meta.publisher_sequence == Some(self.last_sequence)
+            && meta.publisher_session_id == self.session
+    }
+}
+
 impl FeedSequences {
     /// Account for `envelope` on its own feed, holding it invalid for
     /// `gap_hold_ns` when its sequence skipped.
@@ -312,17 +321,34 @@ impl FeedSequences {
         })
     }
 
+    // A Bitget minute image carries the last depth receive time. On the
+    // gap envelope it can replace invalidated levels even if a more recent
+    // trade advanced the packet clock. Never rewind the book itself.
+    fn bitget_gap_image(
+        &self,
+        packet: &MarketDataPacket,
+        envelope: Option<&EnvelopeMeta>,
+        feed: &monte_feed::Feed,
+    ) -> bool {
+        let instrument = packet.instrument();
+        matches!(packet.updates(), [update] if update.as_book_snapshot().is_some())
+            && SourceExchange::from_instrument(instrument) == SourceExchange::Bitget
+            && feed
+                .last_book_timestamp()
+                .is_some_and(|ts| packet.timestamp() >= ts)
+            && self.feeds.get(instrument).is_some_and(|tracked| {
+                matches!(tracked.recovery, BookRecovery::SnapshotOnly)
+                    && envelope.is_some_and(|meta| tracked.awaiting_book_for(instrument, meta))
+            })
+    }
+
     /// Only updates that survive packet filtering can satisfy a gap hold.
     fn note_packet(&mut self, packet: &MarketDataPacket, envelope: &EnvelopeMeta) {
         let instrument = packet.instrument();
         let Some(tracked) = self.feeds.get_mut(instrument) else {
             return;
         };
-        if !tracked.awaiting_book
-            || &envelope.instrument != instrument
-            || envelope.publisher_sequence != Some(tracked.last_sequence)
-            || envelope.publisher_session_id != tracked.session
-        {
+        if !tracked.awaiting_book_for(instrument, envelope) {
             return;
         }
         if self.reseeding.contains(instrument)
@@ -580,7 +606,11 @@ impl FeedSilence {
             .filter(|_| !without_depth && !SourceExchange::from_instrument(instrument).is_onchain())
             .map(MarketDataPacket::timestamp);
         if let Some(feed) = self.feeds.get_mut(instrument) {
-            if without_depth {
+            // Bitget numbers every raw depth message. A stale or redundant
+            // row advances publisher continuity but says nothing about freshness.
+            let empty_bitget = envelope.packet.is_none()
+                && SourceExchange::from_instrument(instrument) == SourceExchange::Bitget;
+            if without_depth || empty_bitget {
                 feed.last_packet_order = PacketTimeOrder::New;
                 return;
             }
@@ -831,12 +861,11 @@ pub(crate) fn prepare_packet(
     sequences: &mut FeedSequences,
     silence: &mut FeedSilence,
 ) -> PreparePacketOutcome {
-    let feed_is_seeded = market_data
-        .feeds
-        .get(packet.instrument())
-        .is_some_and(monte_feed::Feed::is_valid);
-    if let PacketOrderDecision::DropOutOfOrder(report) =
-        silence.check_packet_order(&packet, feed_is_seeded)
+    let feed = market_data.feeds.get(packet.instrument());
+    let recovering = feed.is_some_and(|feed| sequences.bitget_gap_image(&packet, envelope, feed));
+    if !recovering
+        && let PacketOrderDecision::DropOutOfOrder(report) =
+            silence.check_packet_order(&packet, feed.is_some_and(monte_feed::Feed::is_valid))
     {
         return PreparePacketOutcome::DroppedOutOfOrder(report);
     }
@@ -862,7 +891,8 @@ pub(crate) fn prepare_packet(
     {
         market_data.set_feed_gapped(&instrument, sequences.reseeding.contains(&instrument));
     }
-    // Older deltas still apply, but cannot establish post-gap book freshness.
+    // Older deltas and Bitget recovery images can repair levels without
+    // establishing post-gap book freshness.
     if let (Some(kept), Some(meta)) = (&packet, envelope)
         && !silence.last_envelope_was_strictly_older(kept.instrument())
     {
