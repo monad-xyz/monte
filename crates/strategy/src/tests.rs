@@ -641,6 +641,147 @@ fn runtime_price_collar_excludes_own_resting_orders_from_book_reference() {
 }
 
 #[test]
+fn configured_reference_is_required_even_without_a_collar() {
+    let mut runtime = StrategyRuntime::new(flat_state(DrawdownParams::new(500.0, 1500.0)));
+    let mut slot = ActorSlot::new(
+        Box::new(sample_quoter()),
+        "Midpoint:fair",
+        "KURU1.MONUSDC",
+        0.01,
+    );
+    let id = SignalId::from("Midpoint:risk");
+    slot.order_reference_price = Some(id.clone());
+    runtime.add_actor(slot);
+    let mut values = BTreeMap::from([(SignalId::from("Midpoint:fair"), fair_value(100.0, true))]);
+    let orders =
+        |values: &BTreeMap<_, _>| runtime.collect_actor_intents_from_snapshots(values, &books());
+    assert!(
+        runtime
+            .gate_intent(quoter_submit(Side::Buy, 99.0), None)
+            .is_none()
+    );
+    assert!(orders(&values).is_empty());
+    for invalid in [
+        fair_value(100.0, false),
+        fair_value(0.0, true),
+        fair_value(-1.0, true),
+        fair_value(f64::INFINITY, true),
+        fair_value(f64::NAN, true),
+    ] {
+        values.insert(id.clone(), invalid);
+        assert!(orders(&values).is_empty());
+    }
+    values.insert(id, fair_value(100.0, true));
+    assert_eq!(orders(&values).len(), 2);
+}
+
+#[test]
+fn order_reference_controls_collar_and_notional_independently_of_valuation() {
+    let config = StrategyConfig::from_json(r#"{
+        "actors": [{"type":"Quoter","id":"Quoter:q","instrument":"KURU2.MONUSDC",
+            "valuation":"Midpoint:fair","quantity":10,"baseline_edge_bps":100,
+            "prop_skew_entry":0,"prop_skew_exit":0,"iterations_widen":1,
+            "iterations_max":2,"prop_maintain":0.5,"post_only":true,"price_change_mode":"modify"}],
+        "signals": [
+            {"type":"Midpoint","id":"Midpoint:fair","instrument":"COINBASE.MONUSD"},
+            {"type":"Midpoint","id":"Midpoint:risk","instrument":"OKX.MONUSDT"}
+        ],
+        "feeds":[{"instrument":"KURU2.MONUSDC"},{"instrument":"COINBASE.MONUSD"},{"instrument":"OKX.MONUSDT"}],
+        "order_reference_price":{"KURU2.MONUSDC":"Midpoint:risk"},
+        "max_order_price_deviation_bps":{"KURU2.MONUSDC":500},
+        "pnl_monitor_params":{"drawdown_reduce":500,"drawdown_shutdown":1500,"pnl_mark_resume_delay_seconds":0}
+    }"#).unwrap();
+    let mut engine = StrategyEngine::from_config(
+        &config,
+        &RuntimeBuildOptions::new(0.01),
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+    let packet = |ts, instrument: &str, bid, ask: Option<f64>| {
+        MarketDataPacket::book_snapshot(BookSnapshot::new(
+            ts,
+            instrument,
+            vec![FeedBookLevel::aggregate(bid, 10.0)],
+            ask.into_iter().map(|p| FeedBookLevel::aggregate(p, 10.0)),
+        ))
+    };
+    // The traded book would put both quotes far outside the collar.
+    engine
+        .on_market_data_packet(packet(1, "KURU2.MONUSDC", 98., Some(900.)))
+        .unwrap();
+    engine
+        .on_market_data_packet(packet(2, "COINBASE.MONUSD", 99., Some(101.)))
+        .unwrap();
+    let risk = |ts, ask| packet(ts, "OKX.MONUSDT", 100., ask);
+    let blocked = engine.on_market_data_packet(risk(3, Some(300.))).unwrap();
+    assert!(blocked.order_requests.is_empty());
+    // A change to the reference alone wakes the Quoter.
+    let cycle = engine.on_market_data_packet(risk(4, Some(102.))).unwrap();
+    assert_eq!(cycle.order_requests.len(), 2);
+    let mut acks = vec![];
+    for (idx, request) in cycle.order_requests.iter().enumerate() {
+        let OrderRequest::Submit(submit) = request else {
+            panic!("{request:?}")
+        };
+        assert_eq!(submit.reference_price, Some(101.));
+        assert_eq!(
+            submit.price,
+            if submit.side == Side::Buy { 99. } else { 101. }
+        );
+        acks.push(OrderEvent::Accepted {
+            timestamp: 5,
+            internal_order_id: submit.internal_order_id.clone(),
+            venue_order_id: VenueOrderId::from(format!("v{idx}")),
+            transaction_hash: None,
+        });
+    }
+    engine.on_order_events(acks).unwrap();
+    let invalid = engine.on_market_data_packet(risk(6, None)).unwrap();
+    assert_eq!(invalid.order_requests.len(), 2);
+    let cancels = invalid
+        .order_requests
+        .iter()
+        .map(|request| {
+            let OrderRequest::Cancel(cancel) = request else {
+                panic!("{request:?}")
+            };
+            OrderEvent::CancelAccepted {
+                timestamp: 7,
+                internal_order_id: cancel.internal_order_id.clone(),
+                transaction_hash: None,
+            }
+        })
+        .collect::<Vec<_>>();
+    for cycle in engine.on_order_events(cancels).unwrap() {
+        assert!(cycle.order_requests.is_empty());
+    }
+    let resumed = engine.on_market_data_packet(risk(8, Some(102.))).unwrap();
+    assert_eq!(resumed.order_requests.len(), 2);
+    let accepted = resumed
+        .order_requests
+        .iter()
+        .enumerate()
+        .map(|(i, request)| OrderEvent::Accepted {
+            timestamp: 9,
+            internal_order_id: request.internal_order_id().clone(),
+            venue_order_id: VenueOrderId::from(format!("resumed{i}")),
+            transaction_hash: None,
+        })
+        .collect();
+    engine.on_order_events(accepted).unwrap();
+    let moved = engine
+        .on_market_data_packet(packet(10, "COINBASE.MONUSD", 101., Some(103.)))
+        .unwrap();
+    assert!(!moved.order_requests.is_empty());
+    for request in &moved.order_requests {
+        let OrderRequest::Replace(replace) = request else {
+            panic!("{request:?}")
+        };
+        assert_eq!(replace.submit.reference_price, Some(101.));
+    }
+}
+
+#[test]
 fn strategy_engine_annotates_submit_and_replace_and_cancels_out_of_collar_modify() {
     let config = StrategyConfig::from_json(
         r#"{

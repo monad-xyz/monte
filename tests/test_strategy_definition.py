@@ -212,6 +212,22 @@ class StrategyDefinitionTests(unittest.TestCase):
 
         plain = Strategy(actors=[quoter], pnl_monitor_params={}).to_dict()
         self.assertNotIn("max_order_price_deviation_bps", plain)
+        self.assertNotIn("order_reference_price", plain)
+
+        reference = Midpoint("OKX.MONUSDT")
+        for price, expected in (
+            (reference, reference.id),
+            ({"KURU.MONUSDC": reference}, {"KURU1.MONUSDC": reference.id}),
+        ):
+            payload = Strategy(
+                actors=[quoter],
+                pnl_monitor_params={},
+                order_reference_price=price,
+            ).to_dict()
+            self.assertEqual(payload["order_reference_price"], expected)
+            self.assertNotIn("pnl_mark_signal", payload)
+            self.assertIn(reference.id, {s["id"] for s in payload["signals"]})
+            self.assertIn({"instrument": "OKX.MONUSDT"}, payload["feeds"])
 
         configured = Strategy(
             actors=[quoter],

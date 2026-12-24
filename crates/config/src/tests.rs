@@ -857,6 +857,33 @@ fn strategy_with(field: &str) -> String {
 }
 
 #[test]
+fn validates_order_reference_price() {
+    for value in [r#""Midpoint:okx""#, r#"{"KURU2.MONUSDC":"Midpoint:okx"}"#] {
+        let config = StrategyConfig::from_json(&strategy_with(&format!(
+            r#""order_reference_price": {value}"#
+        )))
+        .unwrap();
+        assert!(config.order_reference_price.is_some());
+        assert!(config.pnl_mark_signal.is_none());
+    }
+    for value in [
+        r#""Midpoint:unknown""#,
+        r#"{"OKX.MONUSDT":"Midpoint:okx"}"#,
+        "{}",
+        r#"{"KURU2.MONUSDC":"Midpoint:unknown"}"#,
+    ] {
+        let error = StrategyConfig::from_json(&strategy_with(&format!(
+            r#""order_reference_price": {value}"#
+        )))
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("order_reference_price"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn parses_and_validates_max_order_price_deviation_bps() {
     let config = StrategyConfig::from_json(&strategy_with(
         r#""max_order_price_deviation_bps": {"KURU2.MONUSDC": 500}"#,

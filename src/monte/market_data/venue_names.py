@@ -41,6 +41,7 @@ INSTRUMENT_KEYED_FIELDS = frozenset(
         "feed_overrides",
         "max_order_price_deviation_bps",
         "pnl_mark_signal",
+        "order_reference_price",
     }
 )
 

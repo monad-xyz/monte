@@ -24,6 +24,7 @@ pub struct ActorSlot {
     /// A Quoter's per-side valuations; see `ActorContext::bid_fair_value`.
     pub bid_valuation: Option<SignalId>,
     pub ask_valuation: Option<SignalId>,
+    pub order_reference_price: Option<SignalId>,
     pub instrument: InstrumentId,
     pub tick_size: f64,
     pub order_rules: OrderSizeRules,
@@ -60,6 +61,7 @@ impl ActorSlot {
             valuation: valuation.into(),
             bid_valuation: None,
             ask_valuation: None,
+            order_reference_price: None,
             instrument: instrument.into(),
             tick_size,
             order_rules: OrderSizeRules::default(),
@@ -93,16 +95,16 @@ impl ActorSlot {
         self
     }
 
-    /// Every signal the Actor prices against: `valuation`, then any per-side
-    /// valuations.
+    /// Signals that must wake the Actor, including its order checks.
     pub fn valuations(&self) -> impl Iterator<Item = &SignalId> {
-        std::iter::once(&self.valuation)
-            .chain(self.bid_valuation.iter())
-            .chain(self.ask_valuation.iter())
+        std::iter::once(&self.valuation).chain(self.additional_signals())
     }
 
-    fn side_valuations(&self) -> impl Iterator<Item = &SignalId> {
-        self.bid_valuation.iter().chain(self.ask_valuation.iter())
+    fn additional_signals(&self) -> impl Iterator<Item = &SignalId> {
+        self.bid_valuation
+            .iter()
+            .chain(self.ask_valuation.iter())
+            .chain(self.order_reference_price.iter())
     }
 
     pub fn with_order_rules(mut self, order_rules: OrderSizeRules) -> Self {
@@ -392,12 +394,28 @@ impl StrategyRuntime {
         runtime.max_order_price_deviation_bps = config.max_order_price_deviation_bps.clone();
         runtime.feeds_show_own_orders = options.feeds_show_own_orders;
         for actor in &config.actors {
-            runtime.add_actor(build_actor_slot(
+            let mut slot = build_actor_slot(
                 actor,
                 &signal_ids,
                 &runtime.global_position_projectors,
                 options,
-            )?);
+            )?;
+            slot.order_reference_price = match &config.order_reference_price {
+                Some(monte_config::PriceSignalConfig::Single(id)) => Some(id.clone()),
+                Some(monte_config::PriceSignalConfig::ByInstrument(ids)) => {
+                    ids.get(&slot.instrument).cloned()
+                }
+                None => None,
+            };
+            if let Some(id) = &slot.order_reference_price
+                && !signal_ids.contains(id)
+            {
+                return Err(StrategyBuildError::UnknownValuationSignal {
+                    owner: "order_reference_price".into(),
+                    valuation: id.clone(),
+                });
+            }
+            runtime.add_actor(slot);
         }
         runtime.positions_by_instrument = starting_positions(options)?;
         runtime.starting_positions_by_instrument = runtime.positions_by_instrument.clone();
@@ -521,6 +539,7 @@ impl StrategyRuntime {
         if self.effective_mode() != StrategyMode::Normal
             || slot.bid_valuation.is_some()
             || slot.ask_valuation.is_some()
+            || slot.order_reference_price.is_some()
             || slot.global_position_projector.is_some()
         {
             return false;
@@ -629,7 +648,10 @@ impl StrategyRuntime {
         let [slot] = self.actors.as_slice() else {
             return None;
         };
-        if slot.bid_valuation.is_some() || slot.ask_valuation.is_some() {
+        if slot.bid_valuation.is_some()
+            || slot.ask_valuation.is_some()
+            || slot.order_reference_price.is_some()
+        {
             return None;
         }
         Some(valuation_update(notifications, &slot.valuation))
@@ -658,7 +680,7 @@ impl StrategyRuntime {
                     || book_wakeups.contains(&slot.instrument)
                     || update.value_dirty
                     || slot
-                        .side_valuations()
+                        .additional_signals()
                         .any(|signal_id| signal_changed_for(signal_notifications, signal_id));
                 // A per-side valuation turning invalid cancels only its side,
                 // which `on_signal_update` does, so its validity changes are
@@ -848,6 +870,23 @@ impl StrategyRuntime {
         // `gate_intent` ensures only cancel intents can pass in these modes.
         let allow_missing = deliver_only || self.effective_mode().allows_only_cancels();
         for slot in &self.actors {
+            // A configured reference must be usable even without a price collar:
+            // the execution limit also depends on it. Never substitute the book.
+            let reference = if let Some(id) = &slot.order_reference_price {
+                let Some(price) = crate::price_collar::valid_reference(snapshot_for(id).as_ref())
+                else {
+                    if !slot.resting_orders.is_empty() {
+                        intents.push(OrderIntent::CancelAllForActor {
+                            actor_id: slot.actor.id().clone(),
+                            instrument: slot.instrument.clone(),
+                        });
+                    }
+                    continue;
+                };
+                Some(price)
+            } else {
+                None
+            };
             let book = match books.get(&slot.instrument) {
                 Some(book) => Cow::Borrowed(book),
                 None if allow_missing => Cow::Owned(BookEvent::new(
@@ -902,7 +941,7 @@ impl StrategyRuntime {
             };
 
             let gated = actor_intents(slot, &ctx).into_iter().filter_map(|intent| {
-                let intent = self.gate_intent(intent, Some(&ctx.book))?;
+                let intent = self.gate_intent_with_reference(intent, Some(&ctx.book), reference)?;
                 self.gate_short_capacity(intent, slot, &mut projected_sell_quantities)
             });
             // Collecting an owning iterator lets Vec reuse the Actor's buffer.
@@ -936,6 +975,26 @@ impl StrategyRuntime {
         &self,
         intent: OrderIntent,
         book: Option<&BookEvent>,
+    ) -> Option<OrderIntent> {
+        // Direct callers have no Signal snapshot. They can always cancel, but
+        // cannot submit against a configured reference without its value.
+        if let OrderIntent::SubmitLimit { instrument, .. }
+        | OrderIntent::SubmitIoc { instrument, .. }
+        | OrderIntent::ModifyLimit { instrument, .. } = &intent
+            && self.actors.iter().any(|slot| {
+                &slot.instrument == instrument && slot.order_reference_price.is_some()
+            })
+        {
+            return self.cancel_blocked_replacement(intent);
+        }
+        self.gate_intent_with_reference(intent, book, None)
+    }
+
+    fn gate_intent_with_reference(
+        &self,
+        intent: OrderIntent,
+        book: Option<&BookEvent>,
+        reference: Option<f64>,
     ) -> Option<OrderIntent> {
         let intent = match self.effective_mode() {
             StrategyMode::Normal => intent,
@@ -980,7 +1039,7 @@ impl StrategyRuntime {
                 | OrderIntent::CancelAllForActor { .. } => return Some(intent),
             },
         };
-        crate::price_collar::gate_price_collar(self, intent, book)
+        crate::price_collar::gate_price_collar(self, intent, book, reference)
     }
 
     /// A blocked replacement never gets the acknowledgement that would

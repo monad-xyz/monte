@@ -1115,11 +1115,15 @@ impl StrategyEngine {
             record_profile_counter(&mut self.profile.actor_intents, actor_start);
             #[cfg(feature = "profiling")]
             let order_manager_start = profile_start(self.profile.enabled());
-            let order_requests =
-                match self.apply_intents_with_books(&order_intents, timestamp, books) {
-                    Ok(requests) => requests,
-                    Err(error) => return Err(OrderEventGroupFailure { error, cycles }),
-                };
+            let order_requests = match self.apply_intents_with_books(
+                &order_intents,
+                timestamp,
+                books,
+                fair_values,
+            ) {
+                Ok(requests) => requests,
+                Err(error) => return Err(OrderEventGroupFailure { error, cycles }),
+            };
             #[cfg(feature = "profiling")]
             record_profile_counter(
                 &mut self.profile.order_manager_apply_intents,
@@ -1522,7 +1526,7 @@ impl StrategyEngine {
         }
         #[cfg(feature = "profiling")]
         let order_manager_start = profile_start(self.profile.enabled());
-        let order_requests = self.apply_intents_with_books(&order_intents, timestamp, books)?;
+        let order_requests = self.apply_intents_with_books(&order_intents, timestamp, books, fair_values)?;
         #[cfg(feature = "profiling")]
         record_profile_counter(
             &mut self.profile.order_manager_apply_intents,
@@ -1691,7 +1695,8 @@ impl StrategyEngine {
         record_profile_counter(&mut self.profile.actor_intents, actor_start);
         #[cfg(feature = "profiling")]
         let order_manager_start = profile_start(self.profile.enabled());
-        let order_requests = self.apply_intents_with_books(&order_intents, timestamp, books)?;
+        let order_requests =
+            self.apply_intents_with_books(&order_intents, timestamp, books, fair_values)?;
         #[cfg(feature = "profiling")]
         record_profile_counter(
             &mut self.profile.order_manager_apply_intents,
