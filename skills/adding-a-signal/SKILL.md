@@ -5,9 +5,10 @@ description: Add a built-in Signal to Monte, including Rust implementation, Pyth
 
 # Adding a Signal
 
-Before writing code, read [Writing a New Signal](../../docs/core-workflow/writing-a-new-signal.md).
-Use its checklist as the source of truth. For private Signals, follow the
-extension repo link in the guide.
+Before starting, read [Writing a New Signal](../../docs/core-workflow/writing-a-new-signal.md)
+in full. The guide is the source of truth. Follow every applicable requirement
+in all sections of the guide and in the checklists it links to. For private
+Signals, follow the extension repo link in the guide.
 
 Start with a concrete input sequence and the expected values and validity
 at each relevant event. Use it to choose between composition and custom Rust,
@@ -23,6 +24,9 @@ coding and repeat after the change. Follow the guide's
 [efficiency checks](../../docs/core-workflow/writing-a-new-signal.md#measuring-efficiency)
 and report Callgrind instruction counts, wall time, and profiling results.
 
-Follow the guide's documentation and testing sections before finishing.
-Report what you verified and any remaining gaps. Keep empirical claims
-separate from implementation checks.
+Before finishing, check the work against each applicable requirement in the
+guide and its linked checklists. Report what you verified and the evidence
+for it. List each skipped or unmet requirement, explain why, and distinguish
+inapplicable items from unfinished work. Do not claim completion while any
+applicable requirement remains unmet. Keep empirical claims separate from
+implementation checks.
