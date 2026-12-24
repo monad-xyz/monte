@@ -557,7 +557,7 @@ impl CategoryApp {
         trades: Vec<ParsedTrade>,
         received_timestamp_ns: i64,
     ) -> Result<()> {
-        let mut first = true;
+        let mut batch_time = None;
         for trade in trades {
             if trade.timestamp_ns < self.min_event_timestamp_ns {
                 continue;
@@ -565,9 +565,15 @@ impl CategoryApp {
             let Some(market) = self.markets.get_mut(&trade.venue_symbol) else {
                 continue;
             };
-            market.append_event(
+            // Bitget sends the newest row first. Its time belongs to the
+            // envelope even when a non-positive print is omitted from NATS.
+            let first = batch_time.is_none();
+            let live_time = *batch_time.get_or_insert(trade.timestamp_ns);
+            market.append_event_with_live_time(
                 trade.timestamp_ns,
                 trade.event_timestamp_ns,
+                received_timestamp_ns,
+                live_time,
                 received_timestamp_ns,
                 None,
                 None,
@@ -576,7 +582,7 @@ impl CategoryApp {
                     price: trade.price,
                     size: trade.size,
                     trade_id: trade.trade_id,
-                    extra: crate::level_events::TradeBatchStart(std::mem::take(&mut first)),
+                    extra: crate::level_events::TradeBatchStart(first),
                 },
             )?;
         }
