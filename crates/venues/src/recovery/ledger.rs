@@ -2,6 +2,7 @@
 //! evidence goes through the same transitions, including duplicate reports.
 
 use super::*;
+mod keep;
 pub(crate) mod live;
 
 #[derive(Clone, Debug)]
@@ -31,18 +32,18 @@ pub(crate) enum OrderState {
 }
 
 impl Order {
-    pub(super) fn venue(&self) -> Option<&VenueOrderId> {
+    pub(crate) fn venue(&self) -> Option<&VenueOrderId> {
         match &self.state {
             OrderState::Accepted(venue) | OrderState::Closed { venue, .. } => Some(venue),
             _ => None,
         }
     }
 
-    pub(super) fn active(&self) -> bool {
+    pub(crate) fn active(&self) -> bool {
         matches!(self.state, OrderState::Uncertain | OrderState::Accepted(_))
     }
 
-    fn accounted(&self) -> bool {
+    pub(crate) fn accounted(&self) -> bool {
         match self.state {
             OrderState::Queued | OrderState::Rejected => true,
             OrderState::Closed { .. } => Some(self.fills.executed()) == self.fills.total(),
@@ -50,7 +51,11 @@ impl Order {
         }
     }
 
-    fn accept(&mut self, venue: &VenueOrderId, out: &mut Vec<Action>) -> Result<(), &'static str> {
+    pub(crate) fn accept(
+        &mut self,
+        venue: &VenueOrderId,
+        out: &mut Vec<Action>,
+    ) -> Result<(), &'static str> {
         if matches!(self.state, OrderState::Uncertain) {
             self.state = OrderState::Accepted(venue.clone());
             out.push(Action::Accepted(self.id.clone(), venue.clone()));
@@ -60,7 +65,7 @@ impl Order {
         Ok(())
     }
 
-    fn close(
+    pub(crate) fn close(
         &mut self,
         venue: &VenueOrderId,
         total: Option<u64>,
@@ -255,8 +260,6 @@ impl Ledger {
             .orders
             .get_mut(&fill.order)
             .ok_or("unattributed fill")?;
-        let mut fills = order.fills;
-        fills.execute(order.quantity, fill.quantity)?;
         let delta = i128::from(fill.quantity);
         let position = self
             .position
@@ -265,16 +268,9 @@ impl Ledger {
                 Side::Sell => -delta,
             })
             .ok_or("position overflow")?;
-        order.accept(&fill.venue, out)?;
-        order.fills = fills;
+        order.execute(fill, out)?;
         self.position = position;
         self.seen.insert(fill.trade.clone(), fill.clone());
-        out.push(Action::Filled(fill.clone()));
-        if order.fills.executed() == order.quantity {
-            order.close(&fill.venue, Some(order.quantity), out)?;
-        } else {
-            order.finish(out);
-        }
         Ok(true)
     }
 

@@ -1,0 +1,114 @@
+//! Workers that preserve resting orders use the same order records before,
+//! during and after a disconnect. Recovery stages a batch before publishing it.
+use super::*;
+use crate::worker::{Stamp, VenueEvent};
+use monte_execution::{ExecutionError, OrderEvent, RejectReason, SubmitOrderRequest};
+
+impl Order {
+    pub(crate) fn submitted(req: &SubmitOrderRequest, step: f64) -> Result<Self, RejectReason> {
+        let quantity = driver::size(req.quantity, step)
+            .map_err(|e| RejectReason::InvalidSize(e.to_string()))?;
+        Ok(Self {
+            id: req.internal_order_id.clone(),
+            side: req.side,
+            quantity,
+            fills: FillProgress::default(),
+            state: OrderState::Uncertain,
+            cancel_pending: false,
+            key: 0,
+            ioc: req.time_in_force == monte_core::TimeInForce::Ioc,
+        })
+    }
+
+    pub(crate) fn execute(
+        &mut self,
+        fill: &Fill,
+        out: &mut Vec<Action>,
+    ) -> Result<(), &'static str> {
+        let mut fills = self.fills;
+        fills.execute(self.quantity, fill.quantity)?;
+        self.accept(&fill.venue, out)?;
+        self.fills = fills;
+        out.push(Action::Filled(fill.clone()));
+        if self.fills.executed() == self.quantity {
+            self.close(&fill.venue, Some(self.quantity), out)?;
+        } else {
+            self.finish(out);
+        }
+        Ok(())
+    }
+}
+
+impl RecoveryManager {
+    /// Commit even records with no public event. A higher cumulative report
+    /// must survive a second disconnect while its executions are outstanding.
+    /// Only the last execution of a fully filled order leaves the book.
+    pub(crate) fn commit_orders(
+        &self,
+        actions: &[Action],
+        mut install: impl FnMut(&Order),
+    ) -> BTreeSet<String> {
+        for order in self.ledger.orders.values() {
+            install(order);
+        }
+        let mut done = BTreeSet::new();
+        actions
+            .iter()
+            .rev()
+            .filter_map(|a| {
+                let Action::Filled(fill) = a else { return None };
+                let order = self.ledger.orders.get(&fill.order)?;
+                (order.fills.executed() == order.quantity && done.insert(&fill.order))
+                    .then(|| fill.trade.clone())
+            })
+            .collect()
+    }
+}
+
+impl Action {
+    /// Protocol-specific rejection reasons and execution details are supplied
+    /// by the worker. The ledger determines the ordering and cancellation outcome.
+    pub(crate) fn order_event(
+        self,
+        at: Stamp,
+        retry: impl FnOnce() -> RejectReason,
+    ) -> Result<VenueEvent, ExecutionError> {
+        let timestamp = at.timestamp();
+        let transaction_hash = None;
+        Ok(at.event(match self {
+            Action::Accepted(internal_order_id, venue_order_id) => OrderEvent::Accepted {
+                timestamp,
+                internal_order_id,
+                venue_order_id,
+                transaction_hash,
+            },
+            Action::Expired(internal_order_id) => OrderEvent::Expired {
+                timestamp,
+                internal_order_id,
+                transaction_hash,
+            },
+            Action::Cancel(internal_order_id, CancelOutcome::Accepted) => {
+                OrderEvent::CancelAccepted {
+                    timestamp,
+                    internal_order_id,
+                    transaction_hash,
+                }
+            }
+            Action::Cancel(internal_order_id, outcome) => OrderEvent::CancelRejected {
+                timestamp,
+                internal_order_id,
+                reason: if outcome == CancelOutcome::PendingFill {
+                    RejectReason::OrderAlreadyFilled
+                } else {
+                    retry()
+                },
+                transaction_hash,
+            },
+            other => {
+                return Err(ExecutionError::new(format!(
+                    "unexpected order action: {other:?}"
+                )));
+            }
+        }))
+    }
+}
