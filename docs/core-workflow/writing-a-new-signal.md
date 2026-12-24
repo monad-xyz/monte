@@ -125,11 +125,25 @@ that exercises the relevant callbacks and runs past any warm-up.
    - Collect the profile breakdown in a separate run with
      `--features profiling` and the built-in counters enabled.
 
-3. **Report** the fixture, baseline, commands, before-and-after instruction
-   counts, wall times, and profile breakdown. Explain the main costs and
-   whether any callbacks repeat work unnecessarily. For a new Signal, the
-   difference includes any extra output work. Identify that overhead when
-   interpreting the result.
+3. **Report in the PR** the fixture, baseline, commands, and before-and-after
+   replay totals for Callgrind instructions and wall time. Include the
+   profile breakdown and the Signal's update count for each version.
+   Count one update per callback invocation on that Signal, including early
+   returns. Sum the relevant counts in the `signals` profile and list which
+   callbacks you included. A new Signal has zero updates in the baseline.
+
+4. **Report the change in instructions per Signal update and nanoseconds
+   per Signal update.** Subtract the baseline replay totals from the new
+   totals, then divide each difference by the new Signal update count.
+   For example, 2 million extra instructions and 3 ms of extra wall time
+   over 10,000 updates add 200 instructions and 300 ns per update.
+   If the new count is zero, use a fixture that exercises the Signal or
+   explain why the change eliminates all callbacks and report the totals
+   alone.
+
+   These estimates include changes in dispatch, downstream work, and output.
+   Explain the main costs, any change in callback frequency, and whether
+   callbacks repeat work unnecessarily.
 
 ## Rust Shape
 

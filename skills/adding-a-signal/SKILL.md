@@ -22,7 +22,9 @@ explain when and why they reset and how to handle upstream resets.
 For every new or changed Signal implementation, measure a baseline before
 coding and repeat after the change. Follow the guide's
 [efficiency checks](../../docs/core-workflow/writing-a-new-signal.md#measuring-efficiency)
-and report Callgrind instruction counts, wall time, and profiling results.
+and include before-and-after Callgrind instruction counts, wall times,
+Signal update counts, and profiling results in the PR. Report the change
+in instructions and nanoseconds per Signal update as defined in the guide.
 
 Before finishing, check the work against each applicable requirement in the
 guide and its linked checklists. Report what you verified and the evidence
