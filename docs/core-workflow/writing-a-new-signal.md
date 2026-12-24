@@ -113,11 +113,18 @@ that exercises the relevant callbacks and runs past any warm-up.
    omitted. Keep the sampler independent of the new Signal so both runs
    sample the same events.
 2. **After implementation**, repeat on the same data, time window, sampler,
-   and build settings. For both runs, follow the
-   [offline measurement steps](../checklists/performance-optimization.md).
-   Count instructions with Callgrind on a release binary and inspect
-   `callgrind_annotate` for expensive functions. Measure wall time separately
-   outside Callgrind with the built-in profiling counters enabled.
+   and build settings. Follow the
+   [offline measurement steps](../checklists/performance-optimization.md)
+   with three separate release runs for each version, as described in
+   [Profiling](profiling.md).
+
+   - Count instructions with Callgrind without `--features profiling` and
+     use `callgrind_annotate` to identify expensive functions.
+   - Measure wall time outside Callgrind without `--features profiling`
+     so the timing excludes the cost of collecting counters.
+   - Collect the profile breakdown in a separate run with
+     `--features profiling` and the built-in counters enabled.
+
 3. **Report** the fixture, baseline, commands, before-and-after instruction
    counts, wall times, and profile breakdown. Explain the main costs and
    whether any callbacks repeat work unnecessarily. For a new Signal, the
