@@ -1235,3 +1235,29 @@ fn scalar_only_channels_on_depth_venues_refresh_and_recover_after_silence() {
         }
     }
 }
+
+#[test]
+fn gum_markets_on_one_connection_have_independent_silence_deadlines() {
+    let btc = "GUM.BTCUSDCP";
+    let eth = "GUM.ETHUSDCP";
+    let ids = [btc, eth].map(InstrumentId::from);
+    let mut md = MarketDataEngine::from_signal_configs(
+        &[], ids.clone(), &SignalRegistry::with_builtins(),
+    ).unwrap();
+    let mut health = LiveFeedHealth::new(Default::default(), &BTreeMap::new(), 10 * SECOND);
+    for (symbol, seq, at) in [(btc, 0, 1), (eth, 0, 1), (eth, 1, 25)] {
+        let ts = at * SECOND;
+        deliver_envelope(
+            &mut health, &mut md, make_meta(symbol, ts, seq, "shared"),
+            Some(snapshot_packet(symbol, ts, 0.50, 0.60)), ts,
+        );
+    }
+    health.hold_silent_feeds(&mut md, 32 * SECOND);
+    assert!(md.feed_is_stale(&ids[0]));
+    assert!(md.feed_is_valid(&ids[1]));
+    deliver_envelope(
+        &mut health, &mut md, make_meta(btc, 33 * SECOND, 1, "shared"),
+        Some(snapshot_packet(btc, 33 * SECOND, 0.51, 0.61)), 33 * SECOND,
+    );
+    assert!(ids.iter().all(|id| md.feed_is_valid(id)));
+}

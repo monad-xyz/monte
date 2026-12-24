@@ -152,14 +152,21 @@ mod tests {
     use serde_json::{Value, json};
 
     /// `(symbol, baseLotSize, quoteLotSize, tickSize, stepSize)` as served by
-    /// `GET /markets` on 2026-12-23. Every market has six base decimals.
-    const LISTED: [(&str, u64, u64, f64, f64); 6] = [
+    /// `GET /markets` on 2026-12-24. Every market has six base decimals.
+    const LISTED: [(&str, u64, u64, f64, f64); 13] = [
         ("BTC", 100, 100, 1.0, 0.0001),
         ("ETH", 1_000, 10, 0.01, 0.001),
         ("SOL", 10_000, 10, 0.001, 0.01),
         ("JUP", 100_000, 1, 1e-05, 0.1),
         ("NVDA", 10_000, 100, 0.01, 0.01),
         ("SKHYNIX", 10_000, 100, 0.01, 0.01),
+        ("ANT", 10_000, 100, 0.01, 0.01),
+        ("BNB", 10_000, 100, 0.01, 0.01),
+        ("HYPE", 10_000, 10, 0.001, 0.01),
+        ("NEAR", 100_000, 100, 0.001, 0.1),
+        ("SNDK", 10_000, 100, 0.01, 0.01),
+        ("SPCX", 10_000, 100, 0.01, 0.01),
+        ("ZEC", 1_000, 10, 0.01, 0.001),
     ];
 
     fn row((symbol, base_lot, quote_lot, tick, step): (&str, u64, u64, f64, f64)) -> Value {
@@ -211,6 +218,13 @@ mod tests {
             ("GUM.JUPUSDCP", "0.00001", "0.1"),
             ("GUM.NVDAUSDCP", "0.01", "0.01"),
             ("GUM.SKHYNIXUSDCP", "0.01", "0.01"),
+            ("GUM.ANTUSDCP", "0.01", "0.01"),
+            ("GUM.BNBUSDCP", "0.01", "0.01"),
+            ("GUM.HYPEUSDCP", "0.001", "0.01"),
+            ("GUM.NEARUSDCP", "0.001", "0.1"),
+            ("GUM.SNDKUSDCP", "0.01", "0.01"),
+            ("GUM.SPCXUSDCP", "0.01", "0.01"),
+            ("GUM.ZECUSDCP", "0.01", "0.001"),
         ]
         .map(|(name, tick, step)| {
             (

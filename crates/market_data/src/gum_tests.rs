@@ -126,10 +126,10 @@ fn live_and_replay_agree_and_a_print_leaves_the_book_alone() {
         json!({"type": "orderbook", "ts": ms, "data": {"symbol": "BTC",
         "bids": bids, "asks": [[101.0, 2.0]], "timestamp": seconds, "lastUpdatedMs": 0}})
     };
-    // Two fills of one transaction share its signature.
-    let fill = |size: &str| {
+    // Two same-side fills in one read can come from different chain seconds.
+    let fill = |size: &str, time: i64| {
         json!({"type": "trades", "ts": ms, "data": {"symbol": "BTC",
-        "side": "Ask", "price": "100", "size": size, "txid": "tx", "time": seconds,
+        "side": "Ask", "price": "100", "size": size, "txid": format!("tx{time}"), "time": time,
         "tradingAccounts": ["maker", "taker"]}})
     };
     let socket = runtime.block_on(batched_socket(
@@ -137,7 +137,7 @@ fn live_and_replay_agree_and_a_print_leaves_the_book_alone() {
         vec![
             vec![book(json!([[100.0, 3.0], [99.0, 1.0]]))],
             // The image that shows the fills comes first, in the same read.
-            vec![book(json!([[100.0, 2.0]])), fill("0.4"), fill("0.6")],
+            vec![book(json!([[100.0, 2.0]])), fill("0.4", seconds - 1), fill("0.6", seconds)],
         ],
     ));
     with_recorder_env(
@@ -170,10 +170,15 @@ fn live_and_replay_agree_and_a_print_leaves_the_book_alone() {
                 .unwrap();
             let kinds: Vec<usize> = replay.iter().map(|packet| packet.updates().len()).collect();
             assert_eq!(kinds, [1, 3]);
-            for update in replay.iter().flat_map(|packet| packet.updates()) {
-                let venue_ns = seconds as u64 * 1_000_000_000;
-                assert_eq!(update.header.venue_timestamp_ns, Some(venue_ns));
-            }
+            let clocks: Vec<_> = replay.iter().flat_map(|packet| packet.updates())
+                .map(|update| update.header.venue_timestamp_ns).collect();
+            let ns = seconds as u64 * 1_000_000_000;
+            assert_eq!(clocks, [Some(ns), Some(ns), Some(ns - 1_000_000_000), Some(ns)]);
+
+            let live_clocks: Vec<_> = live.iter()
+                .flat_map(|env| env.packet.as_ref().unwrap().updates())
+                .map(|update| update.header.venue_timestamp_ns).collect();
+            assert_eq!(live_clocks, clocks);
 
             let mut engine = monte_engine::MarketDataEngine::from_signal_configs(
                 &[],
