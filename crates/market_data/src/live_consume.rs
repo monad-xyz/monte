@@ -1013,9 +1013,9 @@ fn order_raw_trade_batches(instrument: &InstrumentId, updates: &mut [WireUpdate]
             }
         }
         crate::trade_order::order_batch(&source, &mut rows[..count], key);
-        // Extended already reports the highest retained ID's time, including
-        // non-book trades that are intentionally absent from these rows.
-        last_ts = if source != SourceExchange::Extended && count == rows.len() {
+        // Only Crypto.com needs its time inferred from the ordered prints.
+        // Bitget and Extended include filtered trades in the envelope time.
+        last_ts = if source == SourceExchange::Cdc && count == rows.len() {
             rows.last().and_then(|row| u64::try_from(key(row).0).ok())
         } else {
             None
