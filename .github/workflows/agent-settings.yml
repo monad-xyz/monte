@@ -1,13 +1,16 @@
 name: Agent settings
 
+# This workflow is loaded from the default branch, not the fork's merge commit.
+# Never check out or execute the pull request's code in this job.
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled, ready_for_review]
 
 permissions:
   contents: read
+  pull-requests: read
 
-# A label change can supersede this check without cancelling the test suite.
+# Label changes supersede this check without cancelling the regular test suite.
 concurrency:
   group: agent-settings-${{ github.event.pull_request.number }}
   cancel-in-progress: true
@@ -15,22 +18,17 @@ concurrency:
 jobs:
   agent-settings:
     name: Review agent settings from forks
-    if: github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 0
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       - name: Require review of agent settings at this revision
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          REVIEWED: ${{ contains(github.event.pull_request.labels.*.name, format('agent-ok-{0}', github.event.pull_request.head.sha)) }}
-        run: |
-          if [ "$REVIEWED" != true ]; then
-            git diff --quiet "$BASE...$HEAD_SHA" -- .claude AGENTS.md CLAUDE.md skills .devcontainer examples/maintainer-hooks || {
-              echo "Review these changes in isolation before applying agent-ok-$HEAD_SHA."
-              exit 1
-            }
-          fi
+        run: python3 -I scripts/check_agent_settings.py
