@@ -200,7 +200,7 @@ impl OkxOrders {
         self.orders.values().any(|order| {
             order.pending_amend.as_ref().is_some_and(|amend| {
                 &amend.change.child_id == internal_order_id
-                    && (amend.change.total().is_none() || amend.change.cancel_requested)
+                    && (order.live.amend_total().is_none() || amend.change.cancel_requested)
             })
         })
     }
@@ -438,11 +438,11 @@ impl OkxOrders {
             // flight, because an amend refusal keeps the parent resting.
             let order = self.orders.get_mut(&cl_ord_id).unwrap();
             if let Some(amend) = order.pending_amend.as_mut() {
-                if amend.change.total().is_none() {
+                if order.live.amend_total().is_none() {
                     let amend = order.pending_amend.take().unwrap();
                     self.queued_amends.retain(|id| id != &cl_ord_id);
                     self.ledger.reject_amend(
-                        order.live.id(),
+                        &mut order.live,
                         amend.change,
                         RejectReason::NotSent("amend cancelled before send".to_owned()),
                         Stamp::Local(now),
@@ -456,8 +456,8 @@ impl OkxOrders {
         }
         // Drop any unsent queued amend on this order before cancelling it.
         if let Some(order) = self.orders.get_mut(&cl_ord_id) {
-            if let Some(amend) = order.pending_amend.as_ref() {
-                if amend.change.total().is_none() {
+            if order.pending_amend.is_some() {
+                if order.live.amend_total().is_none() {
                     let amend = order.pending_amend.take().unwrap();
                     self.queued_amends.retain(|id| id != &cl_ord_id);
                     events.push(VenueEvent::local(OrderEvent::Rejected {
@@ -542,11 +542,12 @@ impl OkxOrders {
             let Some(amend) = order.pending_amend.as_mut() else {
                 continue;
             };
-            if amend.change.total().is_some() {
+            if order.live.amend_total().is_some() {
                 continue;
             }
             let total_lots = order.live.executed().saturating_add(amend.new_remaining);
-            self.ledger.sent_amend(&mut amend.change, total_lots);
+            self.ledger
+                .sent_amend(&mut order.live, &amend.change, total_lots);
             let new_sz = self.units.format_lots(total_lots);
             args.push(json!({
                 "instId": self.units.inst_id(),
@@ -669,14 +670,10 @@ impl OkxOrders {
         let amends = std::mem::take(&mut self.queued_amends);
         for cl_ord_id in amends {
             if let Some(order) = self.orders.get_mut(&cl_ord_id) {
-                if order
-                    .pending_amend
-                    .as_ref()
-                    .is_some_and(|a| a.change.total().is_none())
-                {
+                if order.pending_amend.is_some() && order.live.amend_total().is_none() {
                     let amend = order.pending_amend.take().unwrap();
                     self.ledger.reject_amend(
-                        order.live.id(),
+                        &mut order.live,
                         amend.change,
                         reason(),
                         Stamp::Local(now),
@@ -698,28 +695,29 @@ impl OkxOrders {
         events
     }
 
-    fn remove(&mut self, cl_ord_id: &str) -> Option<PendingAmend> {
-        let order = self.orders.remove(cl_ord_id)?;
+    fn remove(&mut self, cl_ord_id: &str) {
+        let Some(order) = self.orders.remove(cl_ord_id) else {
+            return;
+        };
         self.ledger.retire(&order.live);
         self.cl_ord_ids.remove(order.live.id());
         self.finished_cl_ord_ids.insert(cl_ord_id.to_owned());
-        order.pending_amend
     }
 
     fn finish(&mut self, cl_ord_id: &str, at: Stamp, events: &mut Vec<VenueEvent>) {
-        let Some(order) = self.orders.get(cl_ord_id).filter(|o| o.live.complete()) else {
+        let Some(order) = self.orders.get_mut(cl_ord_id).filter(|o| o.live.complete()) else {
             return;
         };
-        let parent = order.live.id().clone();
-        if let Some(amend) = self.remove(cl_ord_id) {
+        if let Some(amend) = order.pending_amend.take() {
             self.ledger.reject_amend(
-                &parent,
+                &mut order.live,
                 amend.change,
                 RejectReason::ReplacedOrderGone,
                 at,
                 events,
             );
         }
+        self.remove(cl_ord_id);
     }
 
     fn retry_deferred_cancel(&mut self, cl_ord_id: &str) {

@@ -28,6 +28,7 @@ pub(crate) struct Execution {
 pub(crate) struct LiveOrder {
     order: Order,
     completion: Completion,
+    amend_total: Option<u64>,
     ending: Option<Stamp>,
     venue: Option<String>,
 }
@@ -52,6 +53,7 @@ impl LiveOrder {
                 ioc,
             },
             completion,
+            amend_total: None,
             ending: None,
             venue: None,
         }
@@ -65,6 +67,9 @@ impl LiveOrder {
     }
     pub(crate) fn quantity(&self) -> u64 {
         self.order.quantity
+    }
+    pub(crate) fn amend_total(&self) -> Option<u64> {
+        self.amend_total
     }
     pub(crate) fn executed(&self) -> u64 {
         self.order.fills.executed()
@@ -167,17 +172,20 @@ impl LiveOrder {
         if self.queued() {
             return Err(ExecutionError::new("report for an unsent order"));
         }
+        // The exchange can report the amended size before confirming which
+        // strategy ID owns the fills. Retain evidence under either possible size.
+        let limit = self.quantity().max(self.amend_total.unwrap_or(0));
         self.order
             .fills
-            .observe(self.quantity(), cumulative, terminal.is_some())
+            .observe(limit, cumulative, terminal.is_some())
             .map_err(ExecutionError::new)?;
         if let Some(at) = acceptance {
             self.accept(client, at, events);
         }
         if let Some(at) = terminal {
             self.ending.get_or_insert(at);
-            self.finish(client, events);
         }
+        self.finish(client, events);
         Ok(())
     }
 
@@ -187,6 +195,11 @@ impl LiveOrder {
         fill: Execution,
         events: &mut Vec<VenueEvent>,
     ) -> Result<(), ExecutionError> {
+        if self.amend_total.is_some() {
+            return Err(ExecutionError::new(
+                "execution ownership unresolved during amendment",
+            ));
+        }
         if self.queued()
             || fill.side != self.side()
             || !fill.fee_quote.is_finite()
@@ -233,7 +246,7 @@ impl LiveOrder {
 
     fn finish(&mut self, client: &str, events: &mut Vec<VenueEvent>) {
         let Some(at) = self.ending else { return };
-        if self.order.fills.missing() || self.complete() {
+        if self.amend_total.is_some() || self.order.fills.missing() || self.complete() {
             return;
         }
         let venue = self

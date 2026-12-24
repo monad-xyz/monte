@@ -1970,3 +1970,67 @@ fn a_terminal_total_bounds_the_fill_on_the_same_push() {
     assert_eq!(orders.base_balance(), 0.);
     assert!(!orders.ledger.settled());
 }
+
+#[test]
+fn filling_the_old_size_cannot_resolve_a_sent_amendment() {
+    let (mut orders, client) = sent_spot();
+    let mut events = vec![];
+    orders
+        .apply_status(
+            &client,
+            &json!({"state":"live","ordId":"oid","accFillSz":"0"}),
+            Source::Push,
+            1,
+            &mut events,
+        )
+        .unwrap();
+    orders
+        .queue_replace(
+            ReplaceOrderRequest {
+                cancel: cancel_req("OKX.BTCUSDT", "test", Side::Buy),
+                submit: submit_req(
+                    "OKX.BTCUSDT",
+                    "child",
+                    Side::Buy,
+                    94000.,
+                    0.004,
+                    true,
+                    TimeInForce::Gtc,
+                ),
+            },
+            2,
+        )
+        .unwrap();
+    orders.next_post().unwrap();
+    let row = json!({"instId":"BTC-USDT","clOrdId":client,"ordId":"oid","state":"partially_filled","side":"buy",
+        "tradeId":"1","fillSz":"0.003","fillPx":"95000","accFillSz":"0.003"});
+    assert!(
+        orders
+            .on_message(&json!({"arg":{"channel":"orders"},"data":[row]}), 3)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(orders.take_needs_recovery().is_some());
+    assert_eq!(orders.base_balance(), 0.);
+    assert!(!orders.ledger.settled());
+    events.clear();
+    let mut status = json!({"ordId":"oid","state":"canceled","accFillSz":"0.003"});
+    orders
+        .apply_status(&client, &status, Source::Snapshot, 4, &mut events)
+        .unwrap();
+    assert!(events.is_empty());
+    assert!(!orders.ledger.settled());
+    status["sz"] = json!("0.004");
+    orders
+        .apply_status(&client, &status, Source::Snapshot, 5, &mut events)
+        .unwrap();
+    orders
+        .settle_fills(&client, &[row], 6, &mut events)
+        .unwrap();
+    assert!(
+        matches!(&events[2].event, OrderEvent::Filled {internal_order_id,left_book:false,..} if internal_order_id.as_str()=="child")
+    );
+    assert!(matches!(&events[3].event, OrderEvent::Expired { .. }));
+    assert!(orders.ledger.settled());
+    assert_eq!(orders.base_balance(), 0.003);
+}

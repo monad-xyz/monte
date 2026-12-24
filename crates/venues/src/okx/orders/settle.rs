@@ -5,7 +5,7 @@ use super::replies::{classify_async_amend_failure, post_only_cancel_reason};
 use super::{OkxOrders, fatal, parse_ms, parse_side};
 use crate::worker::{Stamp, VenueEvent};
 use monte_core::Timestamp;
-use monte_execution::ExecutionError;
+use monte_execution::{ExecutionError, RejectReason};
 use serde_json::Value;
 
 #[derive(PartialEq)]
@@ -15,6 +15,12 @@ pub(crate) enum Source {
 }
 
 impl OkxOrders {
+    pub(crate) fn awaiting_amend(&self, client: &str) -> bool {
+        self.orders
+            .get(client)
+            .is_some_and(|order| order.live.amend_total().is_some())
+    }
+
     pub(crate) fn apply_status(
         &mut self,
         cl_ord_id: &str,
@@ -62,7 +68,7 @@ impl OkxOrders {
         // After reconnect the status can omit the request ID. Only a
         // distinct size matching the transmitted amendment proves success.
         if let Some(amend) = &order.pending_amend
-            && let Some(total) = amend.change.total()
+            && let Some(total) = order.live.amend_total()
         {
             let request = item["reqId"].as_str().filter(|id| !id.is_empty());
             let ours = request == Some(amend.req_id.as_str());
@@ -99,6 +105,15 @@ impl OkxOrders {
                 _ if changed && source == Source::Snapshot && request.is_none() => {
                     self.accept_amend(cl_ord_id, at, events)?;
                 }
+                _ if terminal
+                    && source == Source::Snapshot
+                    && request.is_none()
+                    && size == Some(order.live.quantity())
+                    && total != order.live.quantity() =>
+                {
+                    let req = amend.req_id.clone();
+                    self.reject_amend(cl_ord_id, &req, RejectReason::ReplacedOrderGone, at, events);
+                }
                 _ => {}
             }
         }
@@ -119,6 +134,12 @@ impl OkxOrders {
                 accepted.then_some(created),
                 events,
             )?;
+        }
+        if source == Source::Push
+            && order.live.amend_total().is_some()
+            && (terminal || cumulative > order.live.executed())
+        {
+            self.needs_recovery = Some(format!("OKX unresolved amendment {cl_ord_id}"));
         }
         self.finish(cl_ord_id, at, events);
         Ok(())

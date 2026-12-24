@@ -393,7 +393,7 @@ impl OkxOrders {
         }
         let amend = order.pending_amend.take().unwrap();
         self.ledger
-            .reject_amend(order.live.id(), amend.change, reason, at, events);
+            .reject_amend(&mut order.live, amend.change, reason, at, events);
     }
 
     fn on_order_push(
@@ -451,6 +451,14 @@ impl OkxOrders {
         }
 
         self.apply_status(cl_ord_id, item, super::Source::Push, now, events)?;
+        if self.awaiting_amend(cl_ord_id) {
+            let trade = item["tradeId"].as_str().unwrap_or("");
+            if !trade.is_empty() && !self.seen_fills.contains(trade) {
+                self.needs_recovery =
+                    Some(format!("OKX fill during unresolved amendment {cl_ord_id}"));
+            }
+            return Ok(());
+        }
         self.retry_deferred_cancel(cl_ord_id);
 
         // Apply any incremental fill carried on this push.

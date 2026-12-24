@@ -168,6 +168,10 @@ impl Session {
                         error: e,
                         connected: true,
                     })?;
+                if self.orders.awaiting_amend(&cl_ord_id) {
+                    self.output.emit_all(order_events);
+                    continue;
+                }
                 if let Some(ord_id) = item["ordId"].as_str().filter(|s| !s.is_empty()) {
                     let fills = match self.rest.fills_for_order(inst_id, ord_id).await {
                         Ok(fills) => fills,

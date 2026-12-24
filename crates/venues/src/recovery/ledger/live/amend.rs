@@ -9,7 +9,6 @@ use monte_execution::{ExecutionError, OrderEvent, RejectReason};
 pub(crate) struct Amend {
     pub(crate) child_id: Id,
     pub(crate) cancel_requested: bool,
-    total: Option<u64>,
 }
 
 impl Amend {
@@ -17,18 +16,14 @@ impl Amend {
         Self {
             child_id,
             cancel_requested: false,
-            total: None,
         }
     }
 
-    pub(crate) fn total(&self) -> Option<u64> {
-        self.total
-    }
 }
 
 impl LiveLedger {
-    pub(crate) fn sent_amend(&mut self, amend: &mut Amend, total: u64) {
-        amend.total = Some(total);
+    pub(crate) fn sent_amend(&mut self, parent: &mut LiveOrder, amend: &Amend, total: u64) {
+        parent.amend_total = Some(total);
         self.sent.insert(amend.child_id.clone());
     }
 
@@ -40,18 +35,15 @@ impl LiveLedger {
         at: Stamp,
         events: &mut Vec<VenueEvent>,
     ) -> Result<(), ExecutionError> {
-        let total = amend
-            .total
+        let total = parent
+            .amend_total
             .ok_or_else(|| ExecutionError::new("unsent amendment accepted"))?;
-        if parent.ending()
-            || parent.queued()
-            || total <= parent.executed()
-            || total < parent.reported()
-        {
+        if parent.queued() || total <= parent.executed() || total < parent.reported() {
             return Err(ExecutionError::new(
                 "amendment conflicts with order history",
             ));
         }
+        parent.amend_total = None;
         self.sent.remove(parent.id());
         events.push(at.event(OrderEvent::CancelAccepted {
             timestamp: at.timestamp(),
@@ -68,13 +60,13 @@ impl LiveLedger {
 
     pub(crate) fn reject_amend(
         &mut self,
-        parent: &Id,
+        parent: &mut LiveOrder,
         amend: Amend,
         reason: RejectReason,
         at: Stamp,
         events: &mut Vec<VenueEvent>,
     ) {
-        if amend.total.is_some() {
+        if parent.amend_total.take().is_some() {
             self.sent.remove(&amend.child_id);
         }
         let gone = matches!(
@@ -84,7 +76,7 @@ impl LiveLedger {
         if !gone {
             events.push(at.event(OrderEvent::CancelRejected {
                 timestamp: at.timestamp(),
-                internal_order_id: parent.clone(),
+                internal_order_id: parent.id().clone(),
                 reason: RejectReason::BatchRolledBack,
                 transaction_hash: None,
             }));
@@ -124,8 +116,8 @@ mod tests {
         order
             .report("client", 5, None, Some(at), &mut events)
             .unwrap();
-        let mut amend = Amend::new(Id::from("child"));
-        ledger.sent_amend(&mut amend, 4);
+        let amend = Amend::new(Id::from("child"));
+        ledger.sent_amend(&mut order, &amend, 4);
         events.clear();
         assert!(
             ledger
@@ -136,7 +128,7 @@ mod tests {
         assert_eq!(ledger.sent.len(), 2);
         assert_eq!(order.id().as_str(), "parent");
         ledger.reject_amend(
-            order.id(),
+            &mut order,
             amend,
             RejectReason::BatchRolledBack,
             at,
