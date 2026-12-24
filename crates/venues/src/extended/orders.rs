@@ -452,20 +452,8 @@ impl OrderTracker {
                 let total = order.core.fills.total();
                 order
                     .core
-                    .close(&venue, total, &mut actions)
+                    .close_live(&venue, total, &mut actions)
                     .map_err(ExecutionError::new)?;
-                // Extended may omit the final size. Notify the strategy that
-                // the order left the book, retaining the history obligation.
-                if total.is_none()
-                    && let OrderState::Closed { published, .. } = &mut order.core.state
-                {
-                    *published = true;
-                    actions.push(if std::mem::take(&mut order.core.cancel_pending) {
-                        Action::Cancel(internal_id, crate::recovery::CancelOutcome::Accepted)
-                    } else {
-                        Action::Expired(internal_id)
-                    });
-                }
             }
             _ => {}
         }

@@ -108,7 +108,16 @@ impl Order {
         if self.fills.executed() != total {
             return None;
         }
-        *published = true;
+        self.publish_closure()
+    }
+
+    fn publish_closure(&mut self) -> Option<Action> {
+        let OrderState::Closed { published, .. } = &mut self.state else {
+            return None;
+        };
+        if std::mem::replace(published, true) {
+            return None;
+        }
         Some(if std::mem::take(&mut self.cancel_pending) {
             Action::Cancel(self.id.clone(), CancelOutcome::Accepted)
         } else {

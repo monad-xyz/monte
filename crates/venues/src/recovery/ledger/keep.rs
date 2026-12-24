@@ -8,16 +8,41 @@ impl Order {
     pub(crate) fn submitted(req: &SubmitOrderRequest, step: f64) -> Result<Self, RejectReason> {
         let quantity = driver::size(req.quantity, step)
             .map_err(|e| RejectReason::InvalidSize(e.to_string()))?;
-        Ok(Self {
-            id: req.internal_order_id.clone(),
-            side: req.side,
+        Ok(Self::submitted_lots(
+            req.internal_order_id.clone(),
+            req.side,
+            quantity,
+            req.time_in_force == monte_core::TimeInForce::Ioc,
+        ))
+    }
+
+    pub(crate) fn submitted_lots(id: Id, side: Side, quantity: u64, ioc: bool) -> Self {
+        Self {
+            id,
+            side,
             quantity,
             fills: FillProgress::default(),
             state: OrderState::Uncertain,
             cancel_pending: false,
             key: 0,
-            ioc: req.time_in_force == monte_core::TimeInForce::Ioc,
-        })
+            ioc,
+        }
+    }
+
+    // Some live feeds confirm removal without a final quantity. Notify the
+    // strategy once, but keep the order unaccounted until recovery learns the
+    // total. When a total is known, defer closure until its trades arrive.
+    pub(crate) fn close_live(
+        &mut self,
+        venue: &VenueOrderId,
+        total: Option<u64>,
+        out: &mut Vec<Action>,
+    ) -> Result<(), &'static str> {
+        self.close(venue, total, out)?;
+        if self.fills.total().is_none() {
+            out.extend(self.publish_closure());
+        }
+        Ok(())
     }
 
     pub(crate) fn execute(
