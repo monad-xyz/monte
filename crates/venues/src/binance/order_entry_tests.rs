@@ -2941,7 +2941,7 @@ fn recovery_waits_for_history_before_expiring_a_partially_filled_order() {
 #[test]
 fn generated_binance_sweep_histories() {
     for schedule in crate::recovery::generated::schedules() {
-        let (mut orders, place) = perp_orders_with_submit_in_flight(0.010);
+        let (mut orders, place) = perp_orders_with_submit_in_flight(0.010, false, 42);
         orders.on_ws_reply(
             &json!({"id": place["id"], "status": 200, "result": {"orderId": 500, "updateTime": 100}}),
             2_000,
