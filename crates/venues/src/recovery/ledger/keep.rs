@@ -61,6 +61,51 @@ impl Order {
         }
     }
 
+    /// Retire an amended order while keeping its identity for delayed trades.
+    /// The replacement shares its cumulative fill history.
+    pub(crate) fn successor(
+        &mut self,
+        id: Id,
+        venue: VenueOrderId,
+        quantity: u64,
+        reported: Option<u64>,
+    ) -> Result<Self, &'static str> {
+        let OrderState::Accepted(previous) = &self.state else {
+            return Err("amendment requires a live parent");
+        };
+        if venue.as_str().is_empty() || quantity <= self.fills.executed() {
+            return Err("invalid amendment identity or quantity");
+        }
+        let mut child = Self::submitted_lots(id, self.side, quantity, false);
+        child.fills = self.fills;
+        child
+            .fills
+            .observe(quantity, reported.unwrap_or_default(), false)?;
+        child.state = OrderState::Accepted(venue);
+        self.state = OrderState::Closed {
+            venue: previous.clone(),
+            published: true,
+        };
+        Ok(child)
+    }
+
+    /// A trade published on a predecessor consumes the successor's capacity
+    /// without producing a second fill or position change.
+    pub(crate) fn inherit_execution(&mut self, lots: u64) -> Result<Option<Action>, &'static str> {
+        let venue = self.venue().cloned().ok_or("unbound successor")?;
+        self.fills.execute(self.quantity, lots)?;
+        if self.fills.executed() == self.quantity {
+            if !matches!(self.state, OrderState::Closed { .. }) {
+                self.state = OrderState::Closed {
+                    venue,
+                    published: false,
+                };
+            }
+            return Ok(self.publish_closure());
+        }
+        Ok(self.closure())
+    }
+
     pub(crate) fn execute(
         &mut self,
         fill: &Fill,

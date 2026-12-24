@@ -533,13 +533,19 @@ async fn handle_command(
             };
             match res {
                 Ok(resp) => {
-                    let events = state.tracker.on_submit_accepted(
-                        &internal_id,
-                        &resp,
-                        is_ioc,
-                        event_ts,
-                    );
-                    output.emit_all(events);
+                    let events =
+                        state
+                            .tracker
+                            .on_submit_accepted(&internal_id, &resp, is_ioc, event_ts);
+                    match events {
+                        Ok(events) => output.emit_all(events),
+                        Err(error) => {
+                            return Some(SessionEnd::Fatal {
+                                error,
+                                connected: true,
+                            });
+                        }
+                    }
                 }
                 Err(err) if err.is_ambiguous() => {
                     return Some(SessionEnd::Disconnected(format!(
@@ -602,10 +608,16 @@ async fn handle_command(
             };
             match res {
                 Ok(resp) => {
-                    let events = state
-                        .tracker
-                        .on_amend_accepted(&prepared, &resp, event_ts);
-                    output.emit_all(events);
+                    let events = state.tracker.on_amend_accepted(&prepared, &resp, event_ts);
+                    match events {
+                        Ok(events) => output.emit_all(events),
+                        Err(error) => {
+                            return Some(SessionEnd::Fatal {
+                                error,
+                                connected: true,
+                            });
+                        }
+                    }
                 }
                 Err(err) if err.is_ambiguous() => {
                     return Some(SessionEnd::Disconnected(format!(
@@ -696,7 +708,15 @@ async fn handle_single_cancel(
             let events = state
                 .tracker
                 .on_cancel_accepted(&internal_id, &resp, event_ts);
-            output.emit_all(events);
+            match events {
+                Ok(events) => output.emit_all(events),
+                Err(error) => {
+                    return Some(SessionEnd::Fatal {
+                        error,
+                        connected: true,
+                    });
+                }
+            }
         }
         Err(err) if err.is_ambiguous() => {
             return Some(SessionEnd::Disconnected(format!(
@@ -793,7 +813,10 @@ async fn handle_ws_text(
                     return None;
                 }
                 let events = state.tracker.on_ws_user_order(&msg, now);
-                output.emit_all(events);
+                match events {
+                    Ok(events) => output.emit_all(events),
+                    Err(error) => return Some(error),
+                }
             }
         }
         _ => {}
@@ -1000,7 +1023,7 @@ async fn recover_session(
 
     // 3. Reconcile open orders now that fills and position have converged.
     let now = now_timestamp_ns();
-    let settled = state.tracker.reconcile_open_orders(&resting, now);
+    let settled = state.tracker.reconcile_open_orders(&resting, now)?;
     output.emit_all(settled);
 
     if drain_commands_during_recovery(commands, output, VENUE_NAME) {
