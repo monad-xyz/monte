@@ -30,6 +30,12 @@
       "default": null
     },
     {
+      "name": "lastUpdatedMs",
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "Age of the venue book cache at send time. Absent for trades and disconnects."
+    },
+    {
       "name": "eventTimestampNs",
       "type": [
         "null",

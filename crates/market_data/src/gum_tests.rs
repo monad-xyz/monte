@@ -19,7 +19,7 @@ fn parse(text: &str) -> Result<ParsedMessage<Accounts>> {
 
 #[test]
 fn an_image_keeps_the_chain_and_server_clocks() {
-    let ParsedMessage::Obu(book) = parse(BOOK).unwrap() else {
+    let ParsedMessage::CachedImage(book, Some(0)) = parse(BOOK).unwrap() else {
         panic!("not a book")
     };
     assert!(book.full);
@@ -69,6 +69,7 @@ fn malformed_market_data_is_refused() {
         (BOOK, "[47001.0,0.0002]", "[47001.0,0.0]"),
         (BOOK, "[47001.0,0.0002]", "[-1.0,0.0002]"),
         (BOOK, "1798054112", "0"),
+        (BOOK, "\"lastUpdatedMs\":0", "\"lastUpdatedMs\":-1"),
     ] {
         assert!(frame.contains(from), "{from}");
         assert!(parse(&frame.replacen(from, to, 1)).is_err(), "{to}");
@@ -124,7 +125,7 @@ fn live_and_replay_agree_and_a_print_leaves_the_book_alone() {
     let seconds = ms / 1000;
     let book = |bids: Value| {
         json!({"type": "orderbook", "ts": ms, "data": {"symbol": "BTC",
-        "bids": bids, "asks": [[101.0, 2.0]], "timestamp": seconds, "lastUpdatedMs": 0}})
+        "bids": bids, "asks": [[101.0, 2.0]], "timestamp": seconds, "lastUpdatedMs": 557}})
     };
     // Two same-side fills in one read can come from different chain seconds.
     let fill = |size: &str, time: i64| {
@@ -137,7 +138,7 @@ fn live_and_replay_agree_and_a_print_leaves_the_book_alone() {
         vec![
             vec![book(json!([[100.0, 3.0], [99.0, 1.0]]))],
             // The image that shows the fills comes first, in the same read.
-            vec![book(json!([[100.0, 2.0]])), fill("0.4", seconds - 1), fill("0.6", seconds)],
+            vec![book(json!([[100.0, 2.0]])), fill("0.4", seconds - 10), fill("0.6", seconds)],
         ],
     ));
     with_recorder_env(
@@ -147,6 +148,7 @@ fn live_and_replay_agree_and_a_print_leaves_the_book_alone() {
             ("GUM_REST_URL", Some(&rest)),
             ("GUM_WS_URL", Some(&socket)),
             ("MARKET_DATA_NATS_URL", Some(&nats)),
+            ("INITIAL_LOOKBACK_SECONDS", Some("5")),
         ],
         |root| {
             let error = run_until_done(&runtime, run_from_env).expect_err("closed");
@@ -160,6 +162,9 @@ fn live_and_replay_agree_and_a_print_leaves_the_book_alone() {
             let segments = segment_files(&market_data.join("gum/perp/events/BTC"));
             let definition: gum::MarketDefinition = segment_definition(&segments[0]);
             assert_eq!(definition.instrument, name);
+            let rows = crate::test_env::archived_rows(&segments[0]);
+            assert_eq!(rows[0]["lastUpdatedMs"], 557);
+            assert!(rows[2]["lastUpdatedMs"].is_null());
 
             let live = captured_envelopes(&payloads, name, 2);
             let instrument = monte_core::InstrumentId::from(name);
@@ -173,12 +178,20 @@ fn live_and_replay_agree_and_a_print_leaves_the_book_alone() {
             let clocks: Vec<_> = replay.iter().flat_map(|packet| packet.updates())
                 .map(|update| update.header.venue_timestamp_ns).collect();
             let ns = seconds as u64 * 1_000_000_000;
-            assert_eq!(clocks, [Some(ns), Some(ns), Some(ns - 1_000_000_000), Some(ns)]);
+            assert_eq!(clocks, [Some(ns), Some(ns), Some(ns - 10_000_000_000), Some(ns)]);
 
             let live_clocks: Vec<_> = live.iter()
                 .flat_map(|env| env.packet.as_ref().unwrap().updates())
                 .map(|update| update.header.venue_timestamp_ns).collect();
             assert_eq!(live_clocks, clocks);
+            for (update, time) in replay[1].updates()[1..].iter().zip([seconds - 10, seconds]) {
+                let monte_feed::MarketDataUpdatePayload::PublicTrade(
+                    monte_feed::PublicTradeUpdate::Gum(fill)
+                ) = &update.payload else { panic!("missing Gum metadata") };
+                assert_eq!(fill.trade_id, format!("tx{time}"));
+                assert_eq!(fill.buyer, "maker");
+                assert_eq!(fill.seller, "taker");
+            }
 
             let mut engine = monte_engine::MarketDataEngine::from_signal_configs(
                 &[],

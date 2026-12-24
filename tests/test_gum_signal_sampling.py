@@ -1,11 +1,17 @@
 """Live Gum Perps images and trades replay together, and only images move the book."""
 
 import csv
+from datetime import date
 import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from monte.market_stats.hourly_market_stats import (
+    hourly_row,
+    market_stats_signal_sampling_spec,
+    market_stats_signals,
+)
 from monte.signal_sampling import (
     BookSampler,
     ClockSampler,
@@ -138,6 +144,31 @@ class GumSignalSamplingTests(unittest.TestCase):
                 # The image that shows the fill has already arrived.
                 self.assertEqual(after, before)
         self.assertEqual(traded, [fill for fills in FILLS for fill in fills])
+
+    def test_market_stats_count_every_fill_after_warmup(self) -> None:
+        # Warm up the book until 20:05:08 UTC, before the first trade.
+        start = 1_798_056_308_000_000_000
+        signals = market_stats_signals(
+            instrument=INSTRUMENT, start_ns=start, sample_interval_ms=60_000
+        )
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "stats.csv"
+            spec = market_stats_signal_sampling_spec(
+                start_ns=start, end_ns=END_TS, warmup_ns=start - START_TS,
+                output_path=path, signals=signals,
+            )
+            SignalSampling.run(spec, env={"MARKET_DATA_ROOT": str(FIXTURES / "market_data")})
+            row = hourly_row(
+                path, instrument=INSTRUMENT, day=date(2026, 12, 23), hour=20, signals=signals
+            )
+        fills = [fill for packet in FILLS for fill in packet]
+        self.assertEqual(row.trade_count, len(fills))
+        self.assertAlmostEqual(row.base_volume, sum(abs(q) for q, _ in fills))
+        self.assertAlmostEqual(row.buy_notional, sum(q * p for q, p in fills if q > 0))
+        self.assertAlmostEqual(row.sell_notional, sum(-q * p for q, p in fills if q < 0))
+        self.assertAlmostEqual(row.notional, row.buy_notional + row.sell_notional)
+        self.assertEqual(row.min_trade_price, min(p for _, p in fills))
+        self.assertEqual(row.max_trade_price, max(p for _, p in fills))
 
     def test_replay_can_start_between_images(self) -> None:
         start_ts = START_TS + 5_050_000_000

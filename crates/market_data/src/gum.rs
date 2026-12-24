@@ -75,6 +75,8 @@ struct Book<'a> {
     asks: Vec<[f64; 2]>,
     /// Chain time of the book, in whole Unix seconds.
     timestamp: i64,
+    #[serde(rename = "lastUpdatedMs")]
+    cache_age_ms: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -126,6 +128,10 @@ struct Accounts {
 }
 
 impl TradeExtra for Accounts {
+    fn level_trade_extra(&self, trade_id: &str) -> crate::replay::level_archive::LevelTradeExtra {
+        crate::replay::level_archive::LevelTradeExtra::gum(trade_id, &self.buyer, &self.seller)
+    }
+
     fn avro_fields(self) -> Vec<(String, Avro)> {
         vec![
             ("buyer".into(), Avro::String(self.buyer)),
@@ -139,6 +145,10 @@ struct Gum;
 impl SequencedObuVenue for Gum {
     const IMAGES_ONLY: bool = true;
     const BOOK_HAS_SEQUENCE: bool = false;
+    const BOOK_SILENCE_WARNING: Option<Duration> = Some(Duration::from_secs(30));
+    // No trade history on subscribe. A restart can deliver late fills whose
+    // whole-second execution time predates the recorder's initial lookback.
+    const FILTER_SUBSCRIPTION_HISTORY: bool = false;
     const LABEL: &'static str = "Gum Perps";
     const VENUE_ID: &'static str = gum::VENUE;
     const EXCHANGE_KEY: &'static str = "gum";
@@ -195,7 +205,8 @@ impl SequencedObuVenue for Gum {
         match frame.r#type {
             "orderbook" => {
                 let book: Book = serde_json::from_str(data)?;
-                Ok(ParsedMessage::Obu(ObuUpdate {
+                ensure!(book.cache_age_ms.is_none_or(|age| age >= 0), "negative Gum cache age");
+                Ok(ParsedMessage::CachedImage(ObuUpdate {
                     pair: book.symbol.into(),
                     depth: DEPTH,
                     incremental: false,
@@ -207,7 +218,7 @@ impl SequencedObuVenue for Gum {
                     event_timestamp_ns: Some(ns(frame.ts, 1_000_000)?),
                     bids: levels(book.bids)?,
                     asks: levels(book.asks)?,
-                }))
+                }, book.cache_age_ms))
             }
             "trades" => {
                 let trade: Trade = serde_json::from_str(data)?;
