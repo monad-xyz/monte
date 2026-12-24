@@ -1334,3 +1334,89 @@ fn bitget_gap_clears_depth_before_a_trade_can_make_the_recovery_image_look_old()
     assert_eq!(books[&id].bids[0].price, 99.0);
     assert_eq!(books[&id].bids[0].quantity, 2.0);
 }
+
+#[test]
+fn bitget_image_on_a_gap_repairs_depth_even_when_a_trade_was_newer() {
+    let id = InstrumentId::from("BITGET.ETHUSDTP");
+    for raw in [true, false] {
+        let mut md = MarketDataEngine::from_signal_configs(
+            &[],
+            [id.clone()],
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+        let mut health =
+            LiveFeedHealth::new(FeedAgePolicy::default(), &BTreeMap::new(), 10 * SECOND);
+        let mut parser = monte_market_data::live_consume::MarketDataParser::default();
+        let snapshot = |bid, qty| {
+            json!({
+                "type":"BookSnapshot","bids":[{"price":bid,"quantity":qty}],
+                "asks":[{"price":101,"quantity":1}]
+            })
+        };
+        let trade = json!({"type":"Trade","price":101,"quantity":1,"side":"buy"});
+        let change = if raw {
+            snapshot(99, 2)
+        } else {
+            json!({"type":"BookDelta","price":99,"qty_after":2,"side":"buy"})
+        };
+        // Publisher sequence 3 invalidated books50. The surviving books1
+        // image carries the last accepted depth time, before the trade.
+        for (publisher, received, now, mode, channel, seq, update) in [
+            (0, 1000, 1000, "start", "books1", 10, snapshot(99, 1)),
+            (1, 1001, 1001, "feed", "books50", 11, snapshot(100, 1)),
+            (2, 1002, 1002, "", "", 0, trade),
+            (4, 1001, 1004, "image_only", "books1", 10, snapshot(99, 1)),
+            (5, 1005, 1005, "feed", "books1", 15, change),
+        ] {
+            let mut msg = json!({
+                "exchange":"BITGET","instrument":"ETHUSDTP","channel":"default",
+                "publisher_sequence":publisher,"publisher_session_id":"s1",
+                "received_ts_ns":received*SECOND,"event_ts_ns":received*SECOND,
+                "updates":[update]
+            });
+            if raw && !mode.is_empty() {
+                msg["source"] = json!({"book_rows":[{
+                    "book_mode":mode,"source_channel":channel,"source_sequence":seq,
+                    "update_index":0,"update_count":1
+                }]});
+            }
+            let env = parser.parse(msg.to_string().as_bytes()).unwrap().unwrap();
+            deliver_envelope(&mut health, &mut md, env.meta, env.packet, now * SECOND);
+            if publisher == 4 {
+                assert!(md.feed_is_gapped(&id));
+                assert_eq!(health.next_hold_expiry_ns(), None);
+                assert_eq!(health.silence.last_packet_ts_ns(&id), Some(1002 * SECOND));
+                assert_eq!(md.aggregate_books()[&id].bids[0].price, 99.0);
+            }
+        }
+        health.release_expired_holds(&mut md, 1015 * SECOND);
+        assert!(md.feed_is_valid(&id));
+        let books = md.aggregate_books();
+        assert_eq!(books[&id].bids.len(), 1);
+        assert_eq!(books[&id].bids[0].price, 99.0);
+        assert_eq!(books[&id].bids[0].quantity, 2.0);
+    }
+}
+
+#[test]
+fn bitget_gap_does_not_allow_a_snapshot_to_rewind_depth() {
+    let name = "BITGET.ETHUSDTP";
+    let id = InstrumentId::from(name);
+    let mut md =
+        MarketDataEngine::from_signal_configs(&[], [id.clone()], &SignalRegistry::with_builtins())
+            .unwrap();
+    let mut health = LiveFeedHealth::new(FeedAgePolicy::default(), &BTreeMap::new(), 10 * SECOND);
+    for (seq, ts, bid) in [(0, 1000, 99.0), (2, 999, 100.0)] {
+        deliver_envelope(
+            &mut health,
+            &mut md,
+            make_meta(name, ts * SECOND, seq, "s1"),
+            Some(snapshot_packet(name, ts * SECOND, bid, 101.0)),
+            (1000 + seq) * SECOND,
+        );
+    }
+    assert_eq!(md.aggregate_books()[&id].bids[0].price, 99.0);
+    assert!(md.feed_is_gapped(&id));
+    assert_eq!(health.next_hold_expiry_ns(), None);
+}
