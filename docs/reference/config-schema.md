@@ -56,7 +56,7 @@ strategy simulation.
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `actors` | no | Actor configs. Each Actor has `type`, usually `instrument`, usually `valuation`, and actor-specific parameters. |
-| `signals` | no | Signal graph definitions used by Actors, PnL mark, and any composed Signals. |
+| `signals` | no | Signal graph definitions for Actor valuations, the PnL mark and the order reference price, including their dependencies. |
 | `feeds` | no | Feed subscriptions. Python `Strategy` normally infers these from Actors and Signals. |
 | `feed_settings` | no | Instrument-to-settings map: per-instrument Engine book depth and feed policies (`max_book_depth_bps`, `seeding_mode`, `trades_lead_the_book`, `caps_book_depth`), applied uniformly across `signal_sampling`, `strategy_simulation`, and `monte_bot`. Also whether the strategy needs each feed's book (`requires_book`). See [Feed settings](../concepts/strategies/config.md#feed-settings). |
 | `global_position_projectors` | no | Projectors that convert instrument positions into equivalent positions for actors, combining exposure across correlated or multi-venue instruments into one common unit so actors can skew and cap aggregate risk. |

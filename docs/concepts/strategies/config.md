@@ -85,7 +85,10 @@ book. A configured Signal never falls back to that book.
 
 ## Example: Two Instruments
 
-One Quoter per instrument, sharing a reference price and a
+Both Quoters use the Coinbase midpoint for valuation, the PnL mark and the
+order reference price. A single `order_reference_price` applies to both
+instruments. Each has a 500 basis point (5%) price collar. This example
+assumes USD and USDC trade at parity. The Quoters also share a
 [global position projector](../actors/global-position.md).
 
 - Simulate it with one `SimulatorConfig` per instrument.
@@ -140,6 +143,11 @@ crystal_quoter = Quoter(
 
 strategy = Strategy(
     actors=[kuru2_quoter, crystal_quoter],
+    order_reference_price=fair_value,
+    max_order_price_deviation_bps={
+        KURU2_INSTRUMENT: 500,
+        CRYSTAL_INSTRUMENT: 500,
+    },
     pnl_mark_signal={
         KURU2_INSTRUMENT: fair_value,
         CRYSTAL_INSTRUMENT: fair_value,
