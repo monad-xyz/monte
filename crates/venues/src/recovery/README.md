@@ -11,8 +11,9 @@ signed position across repeated reads. Workers share these checks so that
 the same evidence leads to the same order events even when venues use
 different protocols.
 
-Atlas, Extended, Kalshi, Travix and QFEX use shared order records during live trading
-and recovery. Lighter submits snapshots to the ledger during recovery.
+Atlas, Extended, Hyperliquid, Kalshi, Polymarket, Travix and QFEX use shared
+records for individual orders during live trading and recovery. Lighter
+submits snapshots to the ledger during recovery.
 Binance, Based, Bitget, Bybit, Coinbase, HelloTrade, Kraken spot and OKX
 use the ledger continuously for live updates and history. Binance and Based
 also register outstanding orders at disconnect, along with Atlas, Kalshi,
@@ -276,6 +277,14 @@ belongs to and which reports establish a final quantity.
   and expires the replacement because it has no capacity left. It checks
   the entire chain before recording the trade ID or changing the position.
 
+Polymarket counts shares in millionths. An order with 2.000001 matched
+shares and trades for 2 shares still owes one unit. Cancellation waits for
+that unit and any outstanding trade IDs. A single trade can fill several
+orders. The worker checks every local leg before recording any fills,
+changing the position or marking the trade confirmed. The venue can report
+a failed settlement after a match, so the worker tracks confirmations
+separately from executed size.
+
 Atlas, Kalshi and Polymarket use the native tracker interface to publish
 order events themselves. They share the following recovery checks with
 workers using the streaming ledger.
@@ -460,6 +469,14 @@ guarantee that the exchange received or honored the closing cancels.
   for its nonce read and send together.
 
 ## Hyperliquid
+
+When an execution belongs to one order, the shared record checks its size
+against both the submitted size and any final quantity. For example, if
+a cancellation reports two filled lots out of three, a trade for three
+lots conflicts with that report. The worker validates the price, fee and
+size before recording the trade ID or changing the position. An acceptance
+can release trades buffered before the exchange order ID was known, so
+the worker records any accompanying fill total first.
 
 Hyperliquid can have several unresolved modify attempts with the same
 client ID, price and size. The tracker can prove the total fills for that
