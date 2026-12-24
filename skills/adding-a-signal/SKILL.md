@@ -14,6 +14,15 @@ at each relevant event. Use it to choose between composition and custom Rust,
 explain the calculation on the Signal page, and check the implementation
 independently of the replay fixture.
 
+Before coding, justify each Signal dependency, feed subscription, and callback
+in terms of which events require work and which can be skipped. For impulses,
+explain when and why they reset and how to handle upstream resets.
+
+For every new or changed Signal implementation, measure a baseline before
+coding and repeat after the change. Follow the guide's
+[efficiency checks](../../docs/core-workflow/writing-a-new-signal.md#measuring-efficiency)
+and report Callgrind instruction counts, wall time, and profiling results.
+
 Follow the guide's documentation and testing sections before finishing.
 Report what you verified and any remaining gaps. Keep empirical claims
 separate from implementation checks.

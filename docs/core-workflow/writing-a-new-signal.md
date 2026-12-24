@@ -43,7 +43,8 @@ Key rules:
   Python wrapper with deterministic IDs, a dedicated page in
   `docs/signals/<name>.md` linked from [Signal Library](../signals/README.md),
   a sidebar entry, Rust and Python unit tests, and a signal sampling test of at least 200 rows with market
-  context columns.
+  context columns. Include the [efficiency comparison](#measuring-efficiency)
+  in your report.
 
 Read [Signals](../concepts/signals.md) first. Callback rules:
 [Signal Callbacks](../concepts/signal-callbacks.md). Samplers and specs:
@@ -53,6 +54,7 @@ Read [Signals](../concepts/signals.md) first. Callback rules:
 
 - [Setup](#setup)
 - [When To Write One](#when-to-write-one)
+- [Measuring Efficiency](#measuring-efficiency)
 - [Rust Shape](#rust-shape)
 - [Sharing Computation Across Outputs](#sharing-computation-across-outputs)
 - [Dependencies](#dependencies)
@@ -99,6 +101,28 @@ Whatever you write must have deterministic configuration, explicit
 dependencies, and clear validity behavior. Its Python wrapper must produce
 deterministic IDs from its parameters, so research and production configs
 refer to the same component graph.
+
+## Measuring Efficiency
+
+For every new or changed Signal implementation, measure how much work it
+adds or saves on a representative signal sampling replay. Choose a fixture
+that exercises the relevant callbacks and runs past any warm-up.
+
+1. **Before coding**, measure the existing implementation. For a new Signal,
+   replay the same inputs with its dependencies in place and the new Signal
+   omitted. Keep the sampler independent of the new Signal so both runs
+   sample the same events.
+2. **After implementation**, repeat on the same data, time window, sampler,
+   and build settings. For both runs, follow the
+   [offline measurement steps](../checklists/performance-optimization.md).
+   Count instructions with Callgrind on a release binary and inspect
+   `callgrind_annotate` for expensive functions. Measure wall time separately
+   outside Callgrind with the built-in profiling counters enabled.
+3. **Report** the fixture, baseline, commands, before-and-after instruction
+   counts, wall times, and profile breakdown. Explain the main costs and
+   whether any callbacks repeat work unnecessarily. For a new Signal, the
+   difference includes any extra output work. Identify that overhead when
+   interpreting the result.
 
 ## Rust Shape
 
@@ -388,7 +412,11 @@ See [Now](../signals/now.md) for a simple source and
 
 - **Overview.** Explain what the Signal measures, when to use it, and how to
   interpret the result. List dependencies, feed subscriptions, and whether
-  the output is an impulse.
+  the output is an impulse. Explain why each dependency, feed subscription,
+  and packet callback is needed, which events trigger computation, and
+  which can skip it. For an impulse, explain when consumers see it and why
+  it resets in `on_after_packet`. If the Signal reads an impulse, explain
+  whether it should recompute or retain its state when that input resets.
 - **Calculation.** Give the formula or precise algorithm for each output.
   Define variables, units, sign conventions, range, and any rounding or
   clamping that affects the result. For a direct field lookup, name the
@@ -419,6 +447,9 @@ Python example with `PYTHONPATH=src`, build with
 
 ## Checklist
 
+Before coding, justify the dependencies, subscriptions, and reset timing
+using your example event sequence. [Measure the baseline](#measuring-efficiency).
+
 1. Add the implementation under `crates/signals/src/signals/<name>.rs`, and
    declare it in `crates/signals/src/signals/mod.rs`:
    `mod <name>;` and `pub(crate) use <name>::build_<name>_signal;`.
@@ -439,6 +470,7 @@ Python example with `PYTHONPATH=src`, build with
 7. [Document the Signal](#documenting-the-signal), link it from the library
    and sidebar, and verify the example and docs build.
 8. Add tests (below).
+9. [Measure and report the implementation cost](#measuring-efficiency).
 
 ## Testing
 
