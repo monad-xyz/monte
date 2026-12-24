@@ -104,7 +104,13 @@ impl QfexSession {
                         }
                     }
                 }
-                let lost = active.as_ref().err().or(trades.as_ref().err()).cloned();
+                let lost = match active.as_ref().err().or(trades.as_ref().err()) {
+                    Some(QueryError::Liquidation(reason)) => {
+                        return Err(Interrupt::Failed(ExecutionError::new(*reason)));
+                    }
+                    Some(QueryError::Retry(reason)) => Some(reason.clone()),
+                    None => None,
+                };
                 let trades = if active.is_ok() { trades.ok() } else { None };
                 let events = recovery
                     .reconcile(

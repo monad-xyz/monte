@@ -47,6 +47,8 @@ struct FakeState {
     fill_on_drop_qty: Option<(f64, f64)>,
     /// Drop this many connections that ask for open orders
     drop_order_queries: usize,
+    // Send a live notice instead of answering one query, then optionally disconnect.
+    query_notice: Option<(&'static str, Value, bool)>,
     /// If true, next modify_order returns CANNOT_MODIFY_ALO_WOULD_CROSS
     reject_next_modify_cross: bool,
     /// Counter for synthetic order IDs
@@ -185,8 +187,18 @@ impl FakeServer {
                                 continue;
                             };
                             let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
-                            {
-                                st.lock().unwrap().received_commands.push(val.clone());
+                            let notice = {
+                                let mut state = st.lock().unwrap();
+                                state.received_commands.push(val.clone());
+                                state.query_notice.take_if(|(query, _, _)| *query == kind)
+                            };
+                            if let Some((_, frame, close)) = notice {
+                                ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+                                if close {
+                                    let _ = ws.close(None).await;
+                                    break;
+                                }
+                                continue;
                             }
                             match kind {
                                 "auth" => {
@@ -795,6 +807,61 @@ fn reconnect_recovery_survives_losing_the_new_connection() {
         "{evs:?}"
     );
     assert_eq!(server.state.lock().unwrap().ws_connections, 3);
+}
+
+#[test]
+fn liquidation_before_recovery_socket_loss_stops_the_worker() {
+    for query in ["get_user_orders", "get_user_trades"] {
+        assert_liquidation_stops_recovery(query, true, order_liquidation());
+    }
+}
+
+#[test]
+fn liquidation_stops_recovery_without_waiting_for_a_query_reply() {
+    for query in ["get_user_orders", "get_user_trades"] {
+        assert_liquidation_stops_recovery(query, false, order_liquidation());
+        assert_liquidation_stops_recovery(
+            query,
+            false,
+            json!({"fill_response": {
+                "execution_type": "LIQUIDATION", "trade_id": "liq",
+                "price": 200.0, "quantity": 1.25, "side": "SELL"
+            }}),
+        );
+    }
+}
+
+fn order_liquidation() -> Value {
+    json!({"order_response": {"status": "USER_IN_LIQUIDATION"}})
+}
+
+fn assert_liquidation_stops_recovery(query: &'static str, close: bool, frame: Value) {
+    let server = FakeServer::start(FakeState {
+        drop_after_next_add: true,
+        // Without the notice, the next connection could reconcile this fill.
+        fill_on_drop_qty: Some((200.0, 1.25)),
+        ..Default::default()
+    });
+    let (mut venue, _) =
+        connect_qfex_live_venue_with_limits(server.config(), RecoveryLimits::default()).unwrap();
+    server.state.lock().unwrap().query_notice = Some((query, frame, close));
+    venue
+        .submit(submit_req("ord-drop", Side::Buy, 200.0, 1.25, true))
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Err(error) = venue.check_health() {
+            assert!(error.message().contains("LIQUIDATION"), "{error}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "still healthy during {query}, close={close}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(server.state.lock().unwrap().ws_connections, 2);
 }
 
 #[test]

@@ -157,8 +157,9 @@ fn startup_session(
     // 5. Seed `seen_trade_ids` with any pre-session trades inside the 60 s
     //    clock-skew cushion (already included in `starting_position`) so the
     //    first reconnect does not treat them as unknown-order fills.
-    let pre_session_trades =
-        runtime.block_on(query_user_trades(&mut socket, session_start_unix_ts, None))?;
+    let pre_session_trades = runtime
+        .block_on(query_user_trades(&mut socket, session_start_unix_ts, None))
+        .map_err(QueryError::message)?;
     tracker.seed_seen_trade_ids(pre_session_trades.into_iter().map(|t| t.trade_id));
 
     let info = QfexStartupInfo {
@@ -193,7 +194,7 @@ impl RestingAtStartup for QfexStartupOrders<'_> {
         let orders = self
             .runtime
             .block_on(query_user_orders(self.socket, None, None))
-            .map_err(ExecutionError::new)?;
+            .map_err(|err| ExecutionError::new(err.message()))?;
         let mut own = Vec::new();
         let mut foreign = Vec::new();
         for o in orders {
@@ -341,11 +342,60 @@ fn maybe_buffer_live_frame(msg: &Value, buffered: &mut Option<&mut Vec<String>>)
     }
 }
 
+enum QueryError {
+    Retry(String),
+    Liquidation(&'static str),
+}
+
+impl QueryError {
+    fn message(self) -> String {
+        match self {
+            Self::Retry(reason) => reason,
+            Self::Liquidation(reason) => reason.to_owned(),
+        }
+    }
+}
+
+// A liquidation notice must stop the worker even if the query never completes.
+async fn query_page(
+    socket: &mut Socket,
+    query: &str,
+    response: &str,
+    buffered: &mut Option<&mut Vec<String>>,
+) -> Result<Value, QueryError> {
+    tokio::time::timeout(QUERY_TIMEOUT, async {
+        loop {
+            let mut msg = next_json(socket, VENUE_NAME)
+                .await
+                .map_err(QueryError::Retry)?;
+            if msg["order_response"]["status"] == "USER_IN_LIQUIDATION" {
+                return Err(QueryError::Liquidation(
+                    "QFEX reported USER_IN_LIQUIDATION on order_response",
+                ));
+            }
+            if msg["fill_response"]["execution_type"] == "LIQUIDATION" {
+                return Err(QueryError::Liquidation(
+                    "QFEX reported LIQUIDATION on fill_response",
+                ));
+            }
+            if let Some(err) = msg.get("err") {
+                return Err(QueryError::Retry(format!("QFEX {query} failed: {err}")));
+            }
+            if let Some(page) = msg.get_mut(response) {
+                return Ok(page.take());
+            }
+            maybe_buffer_live_frame(&msg, buffered);
+        }
+    })
+    .await
+    .map_err(|_| QueryError::Retry(format!("timed out waiting for QFEX {query}")))?
+}
+
 async fn query_user_orders(
     socket: &mut Socket,
     symbol: Option<&str>,
     mut buffered_live: Option<&mut Vec<String>>,
-) -> Result<Vec<QfexOrderResponse>, String> {
+) -> Result<Vec<QfexOrderResponse>, QueryError> {
     let mut all_orders = Vec::new();
     let mut offset: usize = 0;
     loop {
@@ -359,26 +409,23 @@ async fn query_user_orders(
             "type": "get_user_orders",
             "params": Value::Object(params),
         });
-        send_text(socket, req.to_string()).await?;
-        let page = within(QUERY_TIMEOUT, "QFEX get_user_orders", async {
-            loop {
-                let msg = next_json(socket, VENUE_NAME).await?;
-                if let Some(err) = msg.get("err") {
-                    return Err(format!("QFEX get_user_orders failed: {err}"));
-                }
-                if let Some(all) = msg.get("all_orders_response") {
-                    let orders_val = all
-                        .get("orders")
-                        .cloned()
-                        .ok_or("QFEX response missing orders")?;
-                    let orders: Vec<QfexOrderResponse> = serde_json::from_value(orders_val)
-                        .map_err(|err| format!("bad QFEX all_orders_response.orders: {err}"))?;
-                    return Ok(orders);
-                }
-                maybe_buffer_live_frame(&msg, &mut buffered_live);
-            }
-        })
+        send_text(socket, req.to_string())
+            .await
+            .map_err(QueryError::Retry)?;
+        let mut value = query_page(
+            socket,
+            "get_user_orders",
+            "all_orders_response",
+            &mut buffered_live,
+        )
         .await?;
+        let orders = value
+            .get_mut("orders")
+            .ok_or_else(|| QueryError::Retry("QFEX response missing orders".to_owned()))?;
+        let page: Vec<QfexOrderResponse> =
+            serde_json::from_value(orders.take()).map_err(|err| {
+                QueryError::Retry(format!("bad QFEX all_orders_response.orders: {err}"))
+            })?;
         let count = page.len();
         all_orders.extend(page);
         if count < QUERY_PAGE_LIMIT {
@@ -393,7 +440,7 @@ async fn query_user_trades(
     socket: &mut Socket,
     start_ts: u64,
     mut buffered_live: Option<&mut Vec<String>>,
-) -> Result<Vec<QfexUserTrade>, String> {
+) -> Result<Vec<QfexUserTrade>, QueryError> {
     let mut all_trades = Vec::new();
     let mut offset: usize = 0;
     loop {
@@ -405,22 +452,18 @@ async fn query_user_trades(
                 "start_ts": start_ts,
             }
         });
-        send_text(socket, req.to_string()).await?;
-        let page = within(QUERY_TIMEOUT, "QFEX get_user_trades", async {
-            loop {
-                let msg = next_json(socket, VENUE_NAME).await?;
-                if let Some(err) = msg.get("err") {
-                    return Err(format!("QFEX get_user_trades failed: {err}"));
-                }
-                if let Some(trades_val) = msg.get("user_trades_response") {
-                    let trades: Vec<QfexUserTrade> = serde_json::from_value(trades_val.clone())
-                        .map_err(|err| format!("bad QFEX user_trades_response: {err}"))?;
-                    return Ok(trades);
-                }
-                maybe_buffer_live_frame(&msg, &mut buffered_live);
-            }
-        })
+        send_text(socket, req.to_string())
+            .await
+            .map_err(QueryError::Retry)?;
+        let value = query_page(
+            socket,
+            "get_user_trades",
+            "user_trades_response",
+            &mut buffered_live,
+        )
         .await?;
+        let page: Vec<QfexUserTrade> = serde_json::from_value(value)
+            .map_err(|err| QueryError::Retry(format!("bad QFEX user_trades_response: {err}")))?;
         let count = page.len();
         all_trades.extend(page);
         if count < QUERY_PAGE_LIMIT {
