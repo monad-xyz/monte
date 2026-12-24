@@ -19,7 +19,8 @@
 //!
 //! A placement still queued when the connection dropped never went out, so it
 //! is rejected at once. One sent but never shown may or may not have arrived;
-//! absence never proves rejection. Stop on unresolved exposure at the deadline.
+//! absence never proves rejection. A failed placement or an applied cancel
+//! using its nonce can prove rejection. Stop on unresolved exposure at the deadline.
 //!
 //! While recovering, the strategy's submits are refused rather than queued,
 //! so no quote goes out at a stale price, and its cancels are recorded as
@@ -30,7 +31,7 @@ use super::{Session, VENUE, open_session};
 use crate::live_session::{SessionEnd, fatal, next_json, position_confirmed, retry_until};
 use crate::recovery::{Action, Reply, Step, driver::SweepSchedule};
 use crate::worker::{WorkerCommand, now_timestamp_ns};
-use futures_util::FutureExt;
+use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use monte_execution::{ExecutionError, OrderEvent, RejectReason};
 use std::future::{pending, ready};
 use tokio::time::{Instant, sleep_until, timeout_at};
@@ -38,6 +39,13 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 /// Trades read back before the oldest open order's submission, for clock
 /// skew between this host and the venue.
 pub(super) const TRADE_LOOKBACK_MS: u64 = 5_000;
+
+/// Eight lookups per one-second poll cover a 50-order batch in seven
+/// rounds while bounding additional traffic during a disconnect.
+const LOOKUPS_PER_POLL: usize = 8;
+/// One full batch at most, including failed and timed-out attempts. At 300
+/// weight per lookup this caps optional traffic at 15,000 per episode.
+const MAX_LOOKUPS: usize = 50;
 
 impl Session {
     /// Reconnect and settle every open order. An error ends the session.
@@ -55,6 +63,8 @@ impl Session {
             .map(|ms| ms.saturating_sub(TRADE_LOOKBACK_MS));
         let mut recovery = Recovery::start(&mut self.orders, self.limits).map_err(fatal)?;
         let mut mismatch = None;
+        let mut remaining = MAX_LOOKUPS;
+        let mut lookups = std::collections::VecDeque::new();
         while let Some(step) = recovery.episode.step {
             let deadline = recovery.episode.deadline();
             let expired = || fatal(ExecutionError::new("Lighter recovery deadline exceeded"));
@@ -195,7 +205,39 @@ impl Session {
                     | (Step::Position, Some(Step::Position | Step::Read))
             ) {
                 let poll = (Instant::now() + self.limits.poll).min(recovery.episode.deadline());
-                self.monitor(&mut recovery, poll, pending::<()>()).await?;
+                // Use only the existing wait between reads. Never delay the next
+                // snapshot or the position check for optional evidence.
+                if remaining == 0 {
+                    self.monitor(&mut recovery, poll, pending::<()>()).await?;
+                    continue;
+                }
+                let hashes = recovery.lookup_hashes(&self.orders);
+                lookups.retain(|h| hashes.contains(h));
+                if lookups.is_empty() {
+                    lookups.extend(hashes);
+                }
+                let count = lookups.len().min(LOOKUPS_PER_POLL).min(remaining);
+                remaining -= count;
+                let batch: Vec<_> = lookups.drain(..count).collect();
+                let rest = self.rest.clone();
+                let mut replies = Vec::new();
+                let lookup = async {
+                    let mut requests: FuturesUnordered<_> =
+                        batch.iter().map(|hash| rest.transaction(hash)).collect();
+                    while let Some(result) = requests.next().await {
+                        match result {
+                            Ok(reply) => replies.extend(reply),
+                            // Stop optional traffic for this episode. The
+                            // account and order reads must still run.
+                            Err(_) => remaining = 0,
+                        }
+                    }
+                    pending::<()>().await
+                };
+                self.monitor(&mut recovery, poll, lookup).await?;
+                for tx in replies {
+                    recovery.observe_transaction(tx);
+                }
             }
         }
         self.last_frame = Instant::now();

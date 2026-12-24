@@ -114,6 +114,8 @@ struct Order {
     /// In size units.
     quantity: u64,
     submitted_ms: u64,
+    /// Survives the loss of the transport's in-flight batch ledger.
+    placement: Option<recovery::Placement>,
     /// The venue's order index, once an update or trade names it.
     order_index: Option<i64>,
     accepted: bool,
@@ -513,6 +515,7 @@ impl LighterOrders {
                 time_in_force,
                 price,
                 quantity,
+                placement: None,
                 submitted_ms: now / 1_000_000,
                 order_index: None,
                 accepted: false,
@@ -748,7 +751,9 @@ impl LighterOrders {
             key.queued_cancels.clear();
         }
         self.queued_cancel_all = false;
-        self.sign_batch(key, vec![Carried::CancelAll(Vec::new())], now)
+        let batch = self.sign_batch(key, vec![Carried::CancelAll(Vec::new())], now)?;
+        self.remember_sweep(key, &batch.txs);
+        Ok(batch)
     }
 
     /// A batch cancelling `order_indexes` by the venue's order index, for the
@@ -786,6 +791,7 @@ impl LighterOrders {
                 now_ms + TX_LIFETIME_MS,
             )?);
         }
+        self.remember_sweep(key, &txs);
         self.keys[key].next_nonce = Some(first_nonce + txs.len() as i64);
         let id = self.allocate_request_id();
         Ok(OutgoingBatch {
@@ -840,7 +846,9 @@ impl LighterOrders {
                     }
                 }
                 Carried::Place(index) => {
-                    requests.push(self.orders[&index].internal_order_id.clone());
+                    let order = self.orders.get_mut(&index).unwrap();
+                    order.placement = Some(recovery::Placement::new(&signed));
+                    requests.push(order.internal_order_id.clone());
                 }
             }
             entries.push((signed.hash.clone(), Some(entry)));

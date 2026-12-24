@@ -1,6 +1,6 @@
 //! Lighter's REST API for one account: reads, and sending signed batches.
 
-use super::super::orders::{OutgoingBatch, RATE_LIMITED, SendReply};
+use super::super::orders::{OutgoingBatch, RATE_LIMITED, SendReply, TOO_MANY_REQUESTS};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -12,6 +12,9 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const INACTIVE_ORDERS_PAGE: u32 = 100;
 /// The most trades `trades` returns at once.
 const TRADES_PAGE: u32 = 100;
+
+#[derive(Debug)]
+pub(in crate::lighter) struct RateLimited;
 
 #[derive(Clone)]
 pub(crate) struct Rest {
@@ -202,6 +205,38 @@ impl Rest {
         }
         let reply = self.get("accountActiveOrders", &query, Some(auth)).await?;
         orders_of(&reply, "accountActiveOrders")
+    }
+
+    /// Optional evidence for an unresolved submission. A missing transaction,
+    /// a failed lookup or a reply for another hash proves nothing.
+    pub(in crate::lighter) async fn transaction(
+        &self,
+        hash: &str,
+    ) -> Result<Option<Value>, RateLimited> {
+        let url = format!("{}/api/v1/tx", self.rest_url);
+        let request = self
+            .client
+            .get(url)
+            .query(&[("by", "hash"), ("value", hash)])
+            .timeout(Duration::from_millis(250));
+        let Ok(response) = request.send().await else {
+            return Ok(None);
+        };
+        let status = response.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(RateLimited);
+        }
+        let Ok(tx) = response.json::<Value>().await else {
+            return Ok(None);
+        };
+        if matches!(tx["code"].as_i64(), Some(RATE_LIMITED | TOO_MANY_REQUESTS)) {
+            return Err(RateLimited);
+        }
+        let returned = tx["hash"].as_str().unwrap_or_default();
+        Ok((status.is_success()
+            && tx["code"] == 200
+            && returned.strip_prefix("0x").unwrap_or(returned) == hash)
+            .then_some(tx))
     }
 
     /// The account's most recently ended orders on `market_index`.

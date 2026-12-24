@@ -7,7 +7,80 @@ use crate::recovery::{
     Action, CancelOutcome, Config, Fill, FillProgress, Order as Seed, OrderState, Policy, Reply,
     Snapshot, Status, driver::RecoveryDriver,
 };
+use std::collections::HashSet;
 use tokio::time::Instant;
+
+/// Only an applied transaction consumes a nonce. An applied sweep on the
+/// same key at the placement's nonce excludes the placement, even if the
+/// sweep itself reports "order not found". Its target need not be this order.
+#[derive(Clone, Debug)]
+pub(super) struct Placement {
+    hash: String,
+    nonce: i64,
+    sweeps: Vec<String>,
+    pub(super) outcome: Option<Outcome>,
+}
+
+impl Placement {
+    pub(super) fn new(tx: &SignedTx) -> Self {
+        Self {
+            hash: tx.hash.clone(),
+            nonce: tx.nonce,
+            sweeps: Vec::new(),
+            outcome: None,
+        }
+    }
+}
+
+// A dropped placement leaves the nonce available to a sweep. An applied
+// placement consumes it even if the sequencer reports an application error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Outcome {
+    // Status 2 proves nonce consumption even without application details.
+    AppliedUnknown,
+    Success,
+    Failed(String),
+    Dropped,
+    Swept(String),
+}
+
+impl Outcome {
+    fn merge(self, previous: &mut Option<Self>) -> Result<(), ExecutionError> {
+        use Outcome::*;
+        match (previous.as_ref(), &self) {
+            (None, _) | (Some(AppliedUnknown), Success | Failed(_)) | (Some(Dropped), Swept(_)) => {
+                *previous = Some(self)
+            }
+            (Some(Success | Failed(_)), AppliedUnknown) | (Some(Swept(_)), Dropped) => {}
+            (Some(old), new) if old == new => {}
+            _ => return Err(fatal("conflicting Lighter transaction outcomes".to_owned())),
+        }
+        Ok(())
+    }
+}
+
+impl LighterOrders {
+    pub(super) fn remember_sweep(&mut self, key: usize, txs: &[SignedTx]) {
+        for order in self.orders.values_mut().filter(|o| o.key == key) {
+            if let Some(p) = &mut order.placement
+                && let Some(tx) = txs.iter().find(|tx| tx.nonce == p.nonce)
+            {
+                p.sweeps.push(tx.hash.clone());
+            }
+        }
+    }
+
+    fn unresolved_hashes(&self, terminal: &HashSet<String>) -> Vec<String> {
+        self.orders
+            .values()
+            .filter(|o| !o.accepted)
+            .filter_map(|o| o.placement.as_ref())
+            .flat_map(|p| p.sweeps.iter().chain([&p.hash]))
+            .filter(|hash| !terminal.contains(*hash))
+            .cloned()
+            .collect()
+    }
+}
 
 struct Identity {
     id: InternalOrderId,
@@ -16,6 +89,56 @@ struct Identity {
     side: Side,
     at: Option<Stamp>,
     accepted: bool,
+    placement: Option<Placement>,
+    transaction_rejection: Option<(Stamp, RejectReason)>,
+}
+
+impl Placement {
+    fn transaction(
+        &mut self,
+        hash: &str,
+        status: i64,
+        tx: &Value,
+        terminal: &mut HashSet<String>,
+    ) -> Result<Option<RejectReason>, ExecutionError> {
+        let outcome = if hash == self.hash {
+            match status {
+                0 => Outcome::Dropped,
+                2 => match updates::application_error(tx["event_info"].as_str()) {
+                    None => Outcome::AppliedUnknown,
+                    Some(error) if error.is_empty() => Outcome::Success,
+                    Some(error) => Outcome::Failed(error.into_owned()),
+                },
+                _ => return Ok(None),
+            }
+        } else if self.sweeps.iter().any(|h| h == hash) {
+            match status {
+                0 => {
+                    terminal.insert(hash.to_owned());
+                    return Ok(None);
+                }
+                2 => Outcome::Swept(hash.to_owned()),
+                _ => return Ok(None),
+            }
+        } else {
+            return Ok(None);
+        };
+        let rejection = match &outcome {
+            Outcome::Dropped => Some(RejectReason::VenueError(
+                "Lighter dropped the placement before execution".into(),
+            )),
+            Outcome::Failed(error) => Some(updates::applied_error_reason(error)),
+            Outcome::Swept(_) => Some(RejectReason::Reconnecting(
+                "Lighter recovery cancel consumed the placement nonce".into(),
+            )),
+            Outcome::Success | Outcome::AppliedUnknown => None,
+        };
+        outcome.merge(&mut self.outcome)?;
+        if !matches!(self.outcome, Some(Outcome::AppliedUnknown)) {
+            terminal.insert(hash.to_owned());
+        }
+        Ok(rejection)
+    }
 }
 
 impl Identity {
@@ -37,6 +160,8 @@ impl Identity {
 pub(in crate::lighter) struct Recovery {
     pub(in crate::lighter) episode: RecoveryDriver,
     identities: HashMap<ClientIndex, Identity>,
+    transactions: Vec<Value>,
+    terminal_hashes: HashSet<String>,
     socket_orders: Vec<Value>,
     socket_trades: Vec<Value>,
     terminal: HashMap<InternalOrderId, (Stamp, String)>,
@@ -88,6 +213,8 @@ impl Recovery {
                     side: order.side,
                     at: None,
                     accepted: order.accepted,
+                    placement: order.placement.clone(),
+                    transaction_rejection: None,
                 },
             );
             seeds.push(Seed {
@@ -116,6 +243,14 @@ impl Recovery {
         Ok(Self {
             episode,
             identities,
+            transactions: Vec::new(),
+            terminal_hashes: orders
+                .orders
+                .values()
+                .filter_map(|o| o.placement.as_ref())
+                .filter(|p| matches!(p.outcome, Some(Outcome::Success)))
+                .map(|p| p.hash.clone())
+                .collect(),
             socket_orders: Vec::new(),
             socket_trades: Vec::new(),
             terminal,
@@ -133,6 +268,12 @@ impl Recovery {
     /// Subscription trade snapshots include executions from prior sessions.
     pub(in crate::lighter) fn observe(&mut self, mut message: Value, market: i64) {
         let kind = message["type"].as_str().unwrap_or_default();
+        if matches!(kind, "update/account_tx" | "subscribed/account_tx") {
+            if let Some(rows) = message["txs"].as_array_mut() {
+                self.transactions.append(rows);
+            }
+            return;
+        }
         let (field, pending) = match kind {
             "update/account_orders" | "subscribed/account_orders" => {
                 ("orders", &mut self.socket_orders)
@@ -149,8 +290,18 @@ impl Recovery {
         }
     }
 
+    pub(in crate::lighter) fn lookup_hashes(&self, orders: &LighterOrders) -> Vec<String> {
+        orders.unresolved_hashes(&self.terminal_hashes)
+    }
+
+    pub(in crate::lighter) fn observe_transaction(&mut self, tx: Value) {
+        self.transactions.push(tx);
+    }
+
     pub(in crate::lighter) fn has_updates(&self) -> bool {
-        !self.socket_orders.is_empty() || !self.socket_trades.is_empty()
+        !self.transactions.is_empty()
+            || !self.socket_orders.is_empty()
+            || !self.socket_trades.is_empty()
     }
 
     pub(in crate::lighter) fn reconcile(
@@ -241,6 +392,53 @@ impl Recovery {
                 snapshot.orders.push((id.clone(), observation));
             }
         }
+        // Snapshot newly signed sweep hashes before publishing any events.
+        // The live order may disappear on this pass, but a later frame can
+        // still contradict its outcome until the final drain.
+        for (&index, order) in &orders.orders {
+            if let Some(p) = &order.placement
+                && let Some(saved) = &mut self.identities.get_mut(&index).unwrap().placement
+            {
+                saved.sweeps.clone_from(&p.sweeps);
+            }
+        }
+        for tx in self.transactions.drain(..) {
+            let (Some(hash), Some(status)) = (tx["hash"].as_str(), tx["status"].as_i64()) else {
+                continue;
+            };
+            let hash = hash.strip_prefix("0x").unwrap_or(hash);
+            for identity in self.identities.values_mut() {
+                let Some(p) = &mut identity.placement else {
+                    continue;
+                };
+                let Some(reason) = p.transaction(hash, status, &tx, &mut self.terminal_hashes)?
+                else {
+                    continue;
+                };
+                let at = Stamp::from_us(tx["transaction_time"].as_u64(), now);
+                // A drop and a subsequent sweep can both be valid. Prefer
+                // the placement itself, then the earliest venue timestamp.
+                let priority = |stamp: Stamp, reason: &RejectReason| {
+                    (
+                        matches!(reason, RejectReason::Reconnecting(_)),
+                        matches!(stamp, Stamp::Local(_)),
+                        stamp.timestamp(),
+                    )
+                };
+                if identity
+                    .transaction_rejection
+                    .as_ref()
+                    .is_none_or(|(old_at, old_reason)| {
+                        priority(at, &reason) < priority(*old_at, old_reason)
+                    })
+                {
+                    identity.transaction_rejection = Some((at, reason));
+                }
+                snapshot
+                    .orders
+                    .push((identity.id.clone(), Status::Rejected));
+            }
+        }
         let mut executions = HashMap::<String, (i64, updates::Execution, Stamp)>::new();
         for row in trades
             .into_iter()
@@ -294,8 +492,14 @@ impl Recovery {
                     orders.execute(id, execution, at, &mut events)?;
                 }
                 Action::Rejected(id) => {
-                    let (at, status) = &self.terminal[&id];
-                    orders.reject_order(self.indexes[&id], status, *at, &mut events)?;
+                    let index = self.indexes[&id];
+                    let identity = self.identities.get_mut(&index).unwrap();
+                    if let Some((at, reason)) = identity.transaction_rejection.take() {
+                        orders.reject_at(index, reason, at, &mut events);
+                    } else {
+                        let (at, status) = &self.terminal[&id];
+                        orders.reject_order(index, status, *at, &mut events)?;
+                    }
                 }
                 Action::Expired(id) | Action::Cancel(id, CancelOutcome::Accepted) => {
                     let order = orders.remove(self.indexes[&id]);
