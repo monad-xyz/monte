@@ -593,6 +593,25 @@ fn startup_cancels_resting_orders_and_refuses_other_market() {
 }
 
 #[test]
+fn startup_reports_liquidation_when_subscription_disconnects_before_cleanup() {
+    for (notice, expected) in [
+        (order_liquidation(), "USER_IN_LIQUIDATION"),
+        (fill_liquidation(), "LIQUIDATION on fill_response"),
+    ] {
+        let server = FakeServer::start(FakeState {
+            notice: Some(("subscribe", notice, AfterNotice::Close)),
+            ..Default::default()
+        });
+        let error = connect_qfex_live_venue_with_limits(server.config(), RecoveryLimits::default())
+            .err()
+            .expect("subscription loss must prevent startup");
+        assert!(error.message().contains(expected), "{error}");
+        assert!(error.message().contains("closed the connection"), "{error}");
+        assert!(error.message().contains("cleanup unconfirmed"), "{error}");
+    }
+}
+
+#[test]
 fn startup_liquidation_still_cancels_own_orders_before_refusing_to_trade() {
     for (command, notice) in [
         ("get_user_orders", order_liquidation()),

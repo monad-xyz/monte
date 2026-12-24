@@ -131,10 +131,15 @@ fn startup_session(
 
     // 2. Connect, authenticate, enable cancel_on_disconnect, subscribe channels.
     let mut liquidation = None;
-    let mut socket = runtime.block_on(open_authenticated_socket(
-        &config,
-        LiveFrames::StartupCleanup(&mut liquidation),
-    ))?;
+    let mut socket = runtime
+        .block_on(open_authenticated_socket(
+            &config,
+            LiveFrames::StartupCleanup(&mut liquidation),
+        ))
+        .map_err(|err| match liquidation {
+            Some(reason) => format!("{reason}; startup cleanup unconfirmed: {err}"),
+            None => err,
+        })?;
 
     // 3. Cancel resting orders via shared `resting_at_startup` policy.
     let cancelled_at_startup = {
