@@ -63,16 +63,22 @@ impl ValuationBatch {
 
     /// Compare the last normal decision's snapshot (captured before the
     /// packet tail) with the final state after all cleanup callbacks.
-    /// A change between two usable prices alone needs no extra evaluation.
+    /// Report whether usability changed so only instruments with collars
+    /// need to reevaluate moves between two usable prices.
     pub fn changed_order_references<'a>(
         &'a self,
         data: &'a MarketDataEngine,
-    ) -> impl Iterator<Item = &'a SignalId> {
+    ) -> impl Iterator<Item = (&'a SignalId, bool)> {
         self.order_references.iter().filter_map(move |&slot| {
             let value = &self.values[slot];
-            let before = valid_reference(Some(&value.before)).is_some();
-            let after = valid_reference(data.signal_snapshot_by_index(value.index)).is_some();
-            (before != after).then(|| &data.signal_graph.topological_order()[value.index])
+            let before = valid_reference(Some(&value.before));
+            let after = valid_reference(data.signal_snapshot_by_index(value.index));
+            (before != after).then(|| {
+                (
+                    &data.signal_graph.topological_order()[value.index],
+                    before.is_some() != after.is_some(),
+                )
+            })
         })
     }
 

@@ -1287,12 +1287,21 @@ impl MultiSimulationReplayHandler {
 
     fn finish_packet_cleanup(&mut self) {
         self.market_data.on_after_packet();
-        for id in self.valuation_batch.changed_order_references(&self.market_data) {
+        for (id, usability_changed) in self
+            .valuation_batch
+            .changed_order_references(&self.market_data)
+        {
             // A quiet batch would skip the next decision before the cases
             // can consume their instrument wakeups.
-            self.quiet_mark = None;
             for case in &mut self.cases {
-                case.runner.engine.strategy.wake_order_reference(id);
+                if case
+                    .runner
+                    .engine
+                    .strategy
+                    .wake_order_reference(id, usability_changed)
+                {
+                    self.quiet_mark = None;
+                }
             }
         }
     }

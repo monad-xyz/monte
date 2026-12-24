@@ -794,52 +794,214 @@ fn added_actors_inherit_the_configured_order_reference() {
     }
 }
 
+fn resting_reference_engine(mode: &str) -> StrategyEngine {
+    let mut engine = order_reference_engine_with_mode(None, mode);
+    let quotes = engine
+        .on_market_data_packet(reference_packet(3, Some(102.)))
+        .unwrap();
+    assert_eq!(quotes.order_requests.len(), 2);
+    engine
+        .on_order_events(
+            quotes
+                .order_requests
+                .iter()
+                .enumerate()
+                .map(|(i, request)| OrderEvent::Accepted {
+                    timestamp: 4,
+                    internal_order_id: request.internal_order_id().clone(),
+                    venue_order_id: VenueOrderId::from(format!("v{i}")),
+                    transaction_hash: None,
+                })
+                .collect(),
+        )
+        .unwrap();
+    engine
+}
+
+fn move_reference_engine_fair(
+    engine: &mut StrategyEngine,
+    ts: u64,
+    fair: f64,
+) -> StrategyEngineCycle {
+    engine
+        .on_market_data_packet(MarketDataPacket::book_snapshot(BookSnapshot::new(
+            ts,
+            "COINBASE.MONUSD",
+            [FeedBookLevel::aggregate(fair - 1., 10.)],
+            [FeedBookLevel::aggregate(fair + 1., 10.)],
+        )))
+        .unwrap()
+}
+
+fn assert_reference_requotes(engine: &mut StrategyEngine, cancels: &[OrderRequest]) {
+    assert_eq!(cancels.len(), 2);
+    for (i, request) in cancels.iter().enumerate() {
+        let OrderRequest::Cancel(cancel) = request else {
+            panic!("{request:?}")
+        };
+        let cycle = engine
+            .on_order_event(OrderEvent::CancelAccepted {
+                timestamp: 10 + i as u64,
+                internal_order_id: cancel.internal_order_id.clone(),
+                transaction_hash: None,
+            })
+            .unwrap();
+        assert!(
+            matches!(cycle.order_requests.as_slice(),
+            [OrderRequest::Submit(submit)] if submit.side == cancel.side && submit.reference_price == Some(101.0)),
+            "{:?}",
+            cycle.order_requests
+        );
+    }
+}
+
+#[test]
+fn empty_reference_book_cancels_and_holds_until_reseeded() {
+    let mut engine = resting_reference_engine("modify");
+    let lost = engine
+        .on_market_data_packet(MarketDataPacket::book_snapshot(BookSnapshot::new(
+            5,
+            "OKX.MONUSDT",
+            Vec::<FeedBookLevel>::new(),
+            Vec::<FeedBookLevel>::new(),
+        )))
+        .unwrap();
+    assert!(!engine.feeds_valid());
+    assert_eq!(engine.strategy.state.mode, StrategyMode::Normal);
+    assert!(
+        move_reference_engine_fair(&mut engine, 6, 102.)
+            .order_requests
+            .is_empty()
+    );
+    assert!(
+        engine
+            .on_market_data_packet(reference_packet(7, Some(102.)))
+            .unwrap()
+            .order_requests
+            .is_empty()
+    );
+    assert_reference_requotes(&mut engine, &lost.order_requests);
+}
+
+#[test]
+fn rejected_reference_cancel_reprices_surviving_bid() {
+    let mut engine = resting_reference_engine("modify");
+    let lost = engine
+        .on_market_data_packet(reference_packet(5, None))
+        .unwrap();
+    let bid = lost
+        .order_requests
+        .iter()
+        .find(|r| matches!(r,OrderRequest::Cancel(c) if c.side==Side::Buy))
+        .unwrap();
+    assert!(
+        move_reference_engine_fair(&mut engine, 6, 98.)
+            .order_requests
+            .is_empty()
+    );
+    assert!(
+        engine
+            .on_market_data_packet(reference_packet(7, Some(102.)))
+            .unwrap()
+            .order_requests
+            .is_empty()
+    );
+    let cycle = engine
+        .on_order_event(OrderEvent::CancelRejected {
+            timestamp: 8,
+            internal_order_id: bid.internal_order_id().clone(),
+            reason: RejectReason::VenueError("refused".into()),
+            transaction_hash: None,
+        })
+        .unwrap();
+    assert!(
+        matches!(cycle.order_requests.as_slice(),[OrderRequest::Replace(r)] if r.submit.side==Side::Buy && r.submit.price<98.),
+        "{:?}",
+        cycle.order_requests
+    );
+}
+
+#[test]
+fn blocked_modifies_requote_after_reference_recovers() {
+    let mut engine = resting_reference_engine("modify");
+    engine
+        .on_market_data_packet(reference_packet(5, Some(300.)))
+        .unwrap();
+    let blocked = move_reference_engine_fair(&mut engine, 6, 102.);
+    assert!(
+        engine
+            .on_market_data_packet(reference_packet(7, Some(102.)))
+            .unwrap()
+            .order_requests
+            .is_empty()
+    );
+    assert_reference_requotes(&mut engine, &blocked.order_requests);
+}
+
 #[test]
 fn recovered_reference_requotes_each_side_after_its_cancel_ack() {
     for mode in ["modify", "cancel_and_submit"] {
-        let mut engine = order_reference_engine_with_mode(None, mode);
-        let valid = |ts| reference_packet(ts, Some(102.0));
-        let quotes = engine.on_market_data_packet(valid(3)).unwrap();
-        assert_eq!(quotes.order_requests.len(), 2);
-        let acks = quotes
-            .order_requests
-            .iter()
-            .enumerate()
-            .map(|(i, request)| OrderEvent::Accepted {
-                timestamp: 4,
-                internal_order_id: request.internal_order_id().clone(),
-                venue_order_id: VenueOrderId::from(format!("v{i}")),
-                transaction_hash: None,
-            })
-            .collect();
-        engine.on_order_events(acks).unwrap();
-        let lost = engine
-            .on_market_data_packet(reference_packet(5, None))
-            .unwrap();
-        assert_eq!(lost.order_requests.len(), 2);
-        let recovered = engine.on_market_data_packet(valid(6)).unwrap();
-        assert!(recovered.order_requests.is_empty());
-        for (i, request) in lost.order_requests.iter().enumerate() {
-            let OrderRequest::Cancel(cancel) = request else {
-                panic!("{request:?}")
-            };
-            let cycle = engine
-                .on_order_event(OrderEvent::CancelAccepted {
-                    timestamp: 7 + i as u64,
-                    internal_order_id: cancel.internal_order_id.clone(),
-                    transaction_hash: None,
-                })
+        for rollback in [false, true] {
+            let mut engine = resting_reference_engine(mode);
+            let lost = engine
+                .on_market_data_packet(reference_packet(5, None))
                 .unwrap();
             assert!(
-                matches!(cycle.order_requests.as_slice(),
-                [OrderRequest::Submit(submit)] if submit.side == cancel.side
-                    && submit.reference_price == Some(101.0)),
-                "{mode}: {:?}",
-                cycle.order_requests
+                engine
+                    .on_market_data_packet(reference_packet(6, Some(102.)))
+                    .unwrap()
+                    .order_requests
+                    .is_empty()
             );
+            if rollback {
+                let rejected = lost
+                    .order_requests
+                    .iter()
+                    .map(|request| OrderEvent::CancelRejected {
+                        timestamp: 7,
+                        internal_order_id: request.internal_order_id().clone(),
+                        reason: RejectReason::BatchRolledBack,
+                        transaction_hash: None,
+                    })
+                    .collect();
+                let retries: Vec<_> = engine
+                    .on_order_events(rejected)
+                    .unwrap()
+                    .into_iter()
+                    .flat_map(|cycle| cycle.order_requests)
+                    .collect();
+                assert_reference_requotes(&mut engine, &retries);
+            } else {
+                assert_reference_requotes(&mut engine, &lost.order_requests);
+            }
         }
-        assert!(engine.strategy.reference_cancels.is_empty());
     }
+}
+
+#[test]
+fn previous_packet_reference_back_inside_collar_retries_blocked_quotes() {
+    let mut engine = order_reference_engine(Some(serde_json::json!({
+        "type":"PreviousPacket", "id":"PreviousPacket:risk", "input_signal":"Midpoint:risk"
+    })));
+    for (ts, ask) in [(3, 140.), (4, 102.)] {
+        assert!(
+            engine
+                .on_market_data_packet(reference_packet(ts, Some(ask)))
+                .unwrap()
+                .order_requests
+                .is_empty()
+        );
+    }
+    let cycle = engine
+        .on_market_data_packet(reference_packet(5, Some(102.)))
+        .unwrap();
+    assert_eq!(cycle.order_requests.len(), 2);
+    assert!(
+        cycle
+            .order_requests
+            .iter()
+            .all(|r| matches!(r,OrderRequest::Submit(s) if s.reference_price==Some(101.)))
+    );
 }
 
 #[test]
@@ -874,7 +1036,8 @@ fn previous_packet_reference_cancels_and_recovers_on_quiet_decisions() {
         )
         .unwrap();
 
-    // Changing between usable prices during cleanup does not wake the Actor.
+    // Without a collar only changes in usability require a wakeup.
+    engine.strategy.max_order_price_deviation_bps.clear();
     engine
         .on_market_data_packet(reference_packet(6, Some(103.0)))
         .unwrap();
@@ -936,10 +1099,13 @@ fn shared_cleanup_checks_each_reference_once_and_only_wakes_its_users() {
     data.on_before_end_of_packet();
     data.on_after_packet();
     let changes: Vec<_> = batch.changed_order_references(data).collect();
-    assert_eq!(changes, vec![&SignalId::from("PreviousPacket:risk")]);
-    for id in changes {
-        engine.strategy.wake_order_reference(id);
-        other.strategy.wake_order_reference(id);
+    assert_eq!(
+        changes,
+        vec![(&SignalId::from("PreviousPacket:risk"), true)]
+    );
+    for (id, usability_changed) in changes {
+        engine.strategy.wake_order_reference(id, usability_changed);
+        other.strategy.wake_order_reference(id, usability_changed);
     }
     assert_eq!(
         engine.strategy.reference_wakeups,

@@ -10,7 +10,7 @@ use monte_config::{
     ActorConfig, ActorFields, GlobalPositionProjectorConfig, IterationConfig, PnlMonitorParams,
     PriceChangeMode, PriceSignalConfig, QuoterConfig, StrategyConfig,
 };
-use monte_core::{ActorId, BookEvent, InstrumentId, InternalOrderId, Side, SignalId, StrategyId};
+use monte_core::{ActorId, BookEvent, InstrumentId, Side, SignalId, StrategyId};
 use monte_execution::{CancelOrderIdentifier, OrderManager};
 use monte_signals::{SignalNotification, SignalSnapshot, SignalUpdate};
 use serde_json::{Map, Value};
@@ -198,9 +198,6 @@ pub struct StrategyRuntime {
     actors: Vec<ActorSlot>,
     order_reference_price: Option<PriceSignalConfig>,
     pub(crate) reference_wakeups: Vec<InstrumentId>,
-    /// Cancels sent while an order reference was unusable. A recovery
-    /// before acknowledgement can otherwise leave the quote absent.
-    pub(crate) reference_cancels: BTreeSet<InternalOrderId>,
     quote_hold: Option<(f64, std::ops::RangeInclusive<f64>)>,
     positions_by_instrument: BTreeMap<InstrumentId, f64>,
     starting_positions_by_instrument: BTreeMap<InstrumentId, f64>,
@@ -361,7 +358,6 @@ impl StrategyRuntime {
             actors: Vec::new(),
             order_reference_price: None,
             reference_wakeups: Vec::new(),
-            reference_cancels: BTreeSet::new(),
             quote_hold: None,
             trading_holds: Default::default(),
             positions_by_instrument: BTreeMap::new(),
@@ -439,14 +435,22 @@ impl StrategyRuntime {
 
     /// Recheck only instruments using this reference on the next decision.
     /// Cleanup itself cannot run Actors or send orders.
-    pub fn wake_order_reference(&mut self, id: &SignalId) {
+    pub fn wake_order_reference(&mut self, id: &SignalId, usability_changed: bool) -> bool {
+        let mut wake = false;
         for slot in &self.actors {
             if slot.order_reference_price.as_ref() == Some(id)
-                && !self.reference_wakeups.contains(&slot.instrument)
+                && (usability_changed
+                    || self
+                        .max_order_price_deviation_bps
+                        .contains_key(&slot.instrument))
             {
-                self.reference_wakeups.push(slot.instrument.clone());
+                wake = true;
+                if !self.reference_wakeups.contains(&slot.instrument) {
+                    self.reference_wakeups.push(slot.instrument.clone());
+                }
             }
         }
+        wake
     }
 
     pub fn actors(&self) -> &[ActorSlot] {
@@ -835,10 +839,17 @@ impl StrategyRuntime {
                 // A delayed modify left an older quote resting. Recheck it
                 // against the current signal even if no new tick arrives.
                 let reevaluate = evaluate_all
-                    || owned.iter().any(|event| {
-                        event.event == ActorOrderEventKind::CancelAccepted
-                            && self.reference_cancels.contains(&event.internal_order_id)
-                    })
+                    // The reference may have recovered while a cancel was
+                    // pending. Recheck both an absent quote and a surviving
+                    // one, including after a retry or a collar-blocked modify.
+                    || (slot.order_reference_price.is_some()
+                        && owned.iter().any(|event| {
+                            matches!(
+                                event.event,
+                                ActorOrderEventKind::CancelAccepted
+                                    | ActorOrderEventKind::CancelRejected { .. }
+                            )
+                        }))
                     || owned
                         .iter()
                         .any(|event| event.event == ActorOrderEventKind::ModifyOvertaken)
@@ -898,7 +909,11 @@ impl StrategyRuntime {
         for slot in &self.actors {
             // A configured reference must be usable even without a price collar:
             // the execution limit also depends on it. Never substitute the book.
-            let reference = if let Some(id) = &slot.order_reference_price {
+            let reference = if deliver_only {
+                // Held Actors still need their order events for accounting.
+                // The dispatcher discards all resulting intents.
+                None
+            } else if let Some(id) = &slot.order_reference_price {
                 let Some(price) = crate::price_collar::valid_reference(snapshot_for(id).as_ref())
                 else {
                     if !slot.resting_orders.is_empty() {
