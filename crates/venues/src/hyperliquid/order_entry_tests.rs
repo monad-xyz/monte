@@ -3220,7 +3220,6 @@ fn live_config(socket: &MockSocket, api: &MockApi) -> HyperliquidLiveConfig {
         account: None,
         vault_address: None,
         leverage: Some(5),
-        placement_invalidation: false,
         skip_dead_man_arm: false,
         dms_refusal_policy: Some(DmsRefusalPolicy::Strict),
     }
@@ -4229,7 +4228,6 @@ fn hyperliquid_testnet_takes_our_signed_orders_and_cancels() {
         account: std::env::var("HYPERLIQUID_TESTNET_ACCOUNT").ok(),
         vault_address: None,
         leverage: Some(2),
-        placement_invalidation: false,
         skip_dead_man_arm: false,
         dms_refusal_policy: None,
     };
@@ -4277,7 +4275,6 @@ fn hyperliquid_testnet_takes_our_modifies() {
         account: std::env::var("HYPERLIQUID_TESTNET_ACCOUNT").ok(),
         vault_address: None,
         leverage: Some(2),
-        placement_invalidation: false,
         skip_dead_man_arm: false,
         dms_refusal_policy: None,
     };
@@ -4400,7 +4397,6 @@ fn hyperliquid_live_hip4_outcome_orders_modifies_and_cancels() {
         account,
         vault_address: None,
         leverage: None,
-        placement_invalidation: false,
         skip_dead_man_arm: false,
         dms_refusal_policy: None,
     };
@@ -5288,7 +5284,6 @@ fn hip4_live_config(socket: &MockSocket, api: &MockApi) -> HyperliquidLiveConfig
         account: None,
         vault_address: None,
         leverage: None,
-        placement_invalidation: false,
         skip_dead_man_arm: false,
         dms_refusal_policy: Some(DmsRefusalPolicy::Strict),
     }
@@ -5658,7 +5653,6 @@ fn hip4_outcome_startup_refusals_and_recovery_position_mismatch() {
 fn invalidation_requires_the_whole_fresh_batch_and_rechecks_evidence() {
     for conflict in ["none", "accepted", "fill", "sweep"] {
         let mut book = orders();
-        book.invalidate_placements = true;
         for id in ["one", "two"] {
             book.submit(&submit(id, Side::Buy, 60_000.0, 0.003), NOW)
                 .unwrap();
@@ -5699,7 +5693,6 @@ fn invalidation_requires_the_whole_fresh_batch_and_rechecks_evidence() {
 #[test]
 fn invalidation_waits_for_an_unrelated_sweep_before_and_after_noop() {
     let mut book = orders();
-    book.invalidate_placements = true;
     resting(&mut book, "prior", 0.003, 77);
     resting(&mut book, "later", 0.003, 78);
     for n in 0..6 {
@@ -5738,7 +5731,6 @@ fn invalidation_waits_for_an_unrelated_sweep_before_and_after_noop() {
 #[test]
 fn invalidation_exempts_only_the_observed_ids_covered_by_modify_history() {
     let mut book = unanswered_requotes();
-    book.invalidate_placements = true;
     book.submit(&submit("lost", Side::Sell, 60_100., 0.003), NOW).unwrap();
     let post = posts(&mut book).remove(0);
     let unknown = [action(&post)["orders"][0]["c"].as_str().unwrap().to_owned()]
@@ -5768,7 +5760,6 @@ fn invalidation_exempts_only_the_observed_ids_covered_by_modify_history() {
 #[test]
 fn invalidation_survives_a_fill_parked_at_disconnect() {
     let mut book = orders();
-    book.invalidate_placements = true;
     for id in ["filled", "lost"] {
         book.submit(&submit(id, Side::Buy, 60_000.0, 0.003), NOW).unwrap();
         assert_eq!(posts(&mut book).len(), 1);
@@ -5789,7 +5780,6 @@ fn invalidation_survives_a_fill_parked_at_disconnect() {
 #[test]
 fn invalidation_excludes_modifies_and_unwritten_posts() {
     let mut book = orders();
-    book.invalidate_placements = true;
     resting(&mut book, "parent", 0.003, 77);
     book.replace(&replace("parent", "child", 60_100.0), NOW)
         .unwrap();
@@ -5811,16 +5801,13 @@ fn placement_invalidation_requires_explicit_success_and_reconciliation() {
         "missing",
         "malformed",
         "mainnet_success",
-        "mainnet_disabled",
         "failed_fills",
         "retry_fills",
     ] {
         let socket = MockSocket::missing_order();
         let api = MockApi::start();
         let mut config = live_config(&socket, &api);
-        config.mainnet = matches!(case, "mainnet_success" | "mainnet_disabled");
-        let enabled = case != "mainnet_disabled";
-        config.placement_invalidation = enabled;
+        config.mainnet = case == "mainnet_success";
         let mut venue = spawn(config, Duration::from_millis(600)).unwrap();
         api.expect_action("scheduleCancel");
         let positions = api.route_count("clearinghouseState");
@@ -5847,15 +5834,13 @@ fn placement_invalidation_requires_explicit_success_and_reconciliation() {
             .unwrap();
         let post = socket.expect("order");
         let payload = &post["request"]["payload"];
-        assert_eq!(payload["expiresAfter"].is_null(), !enabled);
+        assert!(payload["expiresAfter"].is_u64());
         socket.close();
         let cancel = socket.expect("cancelByCloid");
         assert!(cancel["request"]["payload"]["expiresAfter"].is_null());
-        if enabled {
-            let noop = api.expect_action("noop");
-            assert_eq!(noop["nonce"], payload["nonce"]);
-            assert!(noop["expiresAfter"].is_null());
-        }
+        let noop = api.expect_action("noop");
+        assert_eq!(noop["nonce"], payload["nonce"]);
+        assert!(noop["expiresAfter"].is_null());
         if matches!(case, "success" | "mainnet_success" | "retry_fills") {
             api.expect_action("scheduleCancel");
             let events = wait_for_events(&mut venue, |events| !events.is_empty());
@@ -5875,7 +5860,7 @@ fn placement_invalidation_requires_explicit_success_and_reconciliation() {
             assert!(venue.poll().is_empty());
             assert_eq!(api.route_count("clearinghouseState"), positions);
         }
-        assert_eq!(api.route_count("exchange:noop"), usize::from(enabled));
+        assert_eq!(api.route_count("exchange:noop"), 1);
     }
 }
 
@@ -5885,7 +5870,6 @@ fn invalidation_queries_a_rest_only_order_before_projecting_position() {
     let api = MockApi::start();
     let mut config = live_config(&socket, &api);
     config.mainnet = false;
-    config.placement_invalidation = true;
     let mut venue = spawn(config, Duration::from_secs(3)).unwrap();
     api.expect_action("scheduleCancel");
     venue.submit(submit("lost", Side::Buy, 60_000.0, 0.001)).unwrap();
@@ -6031,7 +6015,6 @@ fn recover_repeated_prices(case: &str) {
     let api = MockApi::start();
     let mut config = live_config(&socket, &api);
     config.mainnet = !lost;
-    config.placement_invalidation = lost;
     let mut venue = spawn(
         config,
         if failure {
@@ -6955,7 +6938,6 @@ fn hyperliquid_testnet_placement_invalidation_race() {
         &account,
         crate::worker::now_timestamp_ns(),
     );
-    book.invalidate_placements = true;
     let exchange = |body: &Value| -> Value {
         client
             .post("https://api.hyperliquid-testnet.xyz/exchange")

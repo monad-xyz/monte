@@ -133,8 +133,6 @@ pub struct HyperliquidLiveConfig {
     pub websocket_url: String,
     /// Signs for mainnet (`source` `a`) or testnet (`b`).
     pub mainnet: bool,
-    /// Opt in to expiring fresh placements and invalidating lost batches on the selected network.
-    pub placement_invalidation: bool,
     pub private_key_hex: String,
     /// The account traded, when the key is an API wallet the account
     /// approved; `None` when the key is the account's own.
@@ -255,7 +253,6 @@ fn start(
         &account,
         now_timestamp_ns(),
     );
-    orders.invalidate_placements = config.placement_invalidation;
     let sweep = |orders: &mut HyperliquidOrders| {
         cancel_resting_at_startup(
             &mut RestingHyperliquidOrders {

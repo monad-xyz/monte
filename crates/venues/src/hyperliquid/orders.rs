@@ -256,7 +256,6 @@ pub(crate) struct HyperliquidOrders {
     /// Post IDs increase in send order. A missing reply must trigger
     /// recovery even while pongs and unrelated replies keep arriving.
     in_flight: BTreeMap<u64, InFlight>,
-    pub(super) invalidate_placements: bool,
     pending_invalidations: Vec<(u64, Vec<Cloid>)>,
     /// Successful noops awaiting a complete fill read, including across retries.
     confirmed_invalidations: Vec<Vec<Cloid>>,
@@ -299,7 +298,6 @@ impl HyperliquidOrders {
             queued_cancels: Vec::new(),
             queued_modifies: Vec::new(),
             in_flight: BTreeMap::new(),
-            invalidate_placements: false,
             pending_invalidations: Vec::new(),
             confirmed_invalidations: Vec::new(),
             next_post_id: 1,
@@ -652,7 +650,7 @@ impl HyperliquidOrders {
     fn post(&mut self, action: Wire, batch: Option<Batch>, now: Timestamp) -> Result<Post, String> {
         let now_ms = now / 1_000_000;
         // Bound delayed placement. Expiration alone never settles it.
-        let expires = (self.invalidate_placements && matches!(batch, Some(Batch::Place(_))))
+        let expires = matches!(batch, Some(Batch::Place(_)))
             .then(|| now_ms.saturating_add(10_000));
         let signed = self.signer.sign_fresh(action, now_ms, expires)?;
         let id = self.next_post_id;

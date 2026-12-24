@@ -9,8 +9,7 @@ use std::collections::HashSet;
 impl HyperliquidOrders {
     pub(super) fn capture_lost_placements(&mut self) {
         for post in std::mem::take(&mut self.in_flight).into_values() {
-            if self.invalidate_placements
-                && let Batch::Place(keys) = post.batch
+            if let Batch::Place(keys) = post.batch
                 && self.batch_unacknowledged(&keys)
             {
                 self.pending_invalidations.push((post.nonce, keys));

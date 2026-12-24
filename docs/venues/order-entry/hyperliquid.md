@@ -169,18 +169,12 @@ the IDs in the shutdown log to check order history and fills before restarting.
 A connection can drop after Monte writes a batch of orders but before it
 receives a reply. For example, if neither quote in a two-sided batch appears
 in the exchange history, Monte still has to rule out delayed execution.
-By default it stops when the settlement deadline passes.
+On both mainnet and testnet, Monte automatically attempts
+[nonce invalidation](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#invalidate-pending-nonce-noop)
+for eligible batches. If the outcome remains unknown at the settlement
+deadline, the worker stops.
 
-[Hyperliquid nonce invalidation](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#invalidate-pending-nonce-noop)
-is off by default. Set the environment variable for the venue’s network
-before starting the worker. Each network ignores the other network’s flag.
-
-| Network | Enable placement invalidation |
-| --- | --- |
-| Mainnet | `MONTE_HL_MAINNET_PLACEMENT_INVALIDATION=1` |
-| Testnet | `MONTE_HL_TESTNET_PLACEMENT_INVALIDATION=1` |
-
-When enabled, each fresh placement batch gets a 10-second
+Each fresh placement batch gets a 10-second
 `expiresAfter` deadline. Expiration limits how late the action can execute.
 It cannot tell us whether it already executed. A stale action costs five
 times the usual address rate limit.
