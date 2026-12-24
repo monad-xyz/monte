@@ -12,6 +12,7 @@ use std::net::TcpStream;
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod bitget;
 mod canonical;
 #[cfg(test)]
 mod canonical_tests;
@@ -801,8 +802,30 @@ pub fn market_data_subject_for_instrument(instrument: &InstrumentId, channel: &s
     }
 }
 
+/// One decoder per subscription loop. A feed's overlapping depths must
+/// survive between envelopes, without leaking into another consumer.
+#[derive(Default)]
+pub struct MarketDataParser {
+    bitget: std::collections::HashMap<(InstrumentId, String), bitget::Stream>,
+}
+
+impl MarketDataParser {
+    pub fn parse(&mut self, payload: &[u8]) -> Result<Option<ParsedEnvelope>> {
+        scale_envelope(parse_stream(payload, Some(self))?)
+    }
+
+    pub(crate) fn parse_unscaled(&mut self, payload: &[u8]) -> Result<Option<ParsedEnvelope>> {
+        validate_unscaled(parse_stream(payload, Some(self))?)
+    }
+}
+
+/// For independent envelopes. Use a persistent [MarketDataParser] for live streams.
 pub fn parse_market_data_envelope(payload: &[u8]) -> Result<Option<ParsedEnvelope>> {
-    let Some(mut envelope) = parse_venue_envelope(payload)? else {
+    scale_envelope(parse_venue_envelope(payload)?)
+}
+
+fn scale_envelope(envelope: Option<ParsedEnvelope>) -> Result<Option<ParsedEnvelope>> {
+    let Some(mut envelope) = envelope else {
         return Ok(None);
     };
     if let Some(packet) = envelope.packet.take() {
@@ -816,10 +839,14 @@ pub fn parse_market_data_envelope(payload: &[u8]) -> Result<Option<ParsedEnvelop
 /// Parse a live envelope into normalized updates without applying consumer
 /// quantity scaling. Used by archivers so on-disk archives retain venue units
 /// and replay applies scaling exactly once.
+#[cfg(test)]
 pub(crate) fn parse_unscaled_market_data_envelope(
     payload: &[u8],
 ) -> Result<Option<ParsedEnvelope>> {
-    let envelope = parse_venue_envelope(payload)?;
+    validate_unscaled(parse_venue_envelope(payload)?)
+}
+
+fn validate_unscaled(envelope: Option<ParsedEnvelope>) -> Result<Option<ParsedEnvelope>> {
     if let Some(ParsedEnvelope { meta, packet: Some(packet) }) = &envelope {
         validate_archive_instrument(packet.updates(), &meta.instrument)?;
     }
@@ -857,11 +884,18 @@ fn required_header(value: Option<String>, name: &str) -> Result<String> {
 }
 
 fn parse_venue_envelope(payload: &[u8]) -> Result<Option<ParsedEnvelope>> {
+    parse_stream(payload, None)
+}
+
+fn parse_stream(
+    payload: &[u8],
+    parser: Option<&mut MarketDataParser>,
+) -> Result<Option<ParsedEnvelope>> {
     // An exchange recorder's envelope is read by hand, nearly every other
     // envelope parses in one pass, and one that does neither, for any reason,
     // gets the parse that reads every shape and reports the error.
     if let Some(envelope) = canonical::parse_envelope(payload) {
-        return venue_envelope(envelope);
+        return venue_envelope(envelope, parser);
     }
     let envelope = match serde_json::from_slice::<WireEnvelope<Vec<OnePassUpdate>>>(payload) {
         Ok(envelope) => {
@@ -870,17 +904,23 @@ fn parse_venue_envelope(payload: &[u8]) -> Result<Option<ParsedEnvelope>> {
         Err(_) => serde_json::from_slice(payload).context("invalid market data envelope")?,
     };
     canonical::report_unexpected_fallback(&envelope, payload);
-    venue_envelope(envelope)
+    venue_envelope(envelope, parser)
 }
 
 /// [`parse_venue_envelope`] without the one-pass parse, which must always
 /// give the same result.
 #[cfg(test)]
 fn parse_venue_envelope_in_two_passes(payload: &[u8]) -> Result<Option<ParsedEnvelope>> {
-    venue_envelope(serde_json::from_slice(payload).context("invalid market data envelope")?)
+    venue_envelope(
+        serde_json::from_slice(payload).context("invalid market data envelope")?,
+        None,
+    )
 }
 
-fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<ParsedEnvelope>> {
+fn venue_envelope(
+    envelope: WireEnvelope<Vec<WireUpdate>>,
+    parser: Option<&mut MarketDataParser>,
+) -> Result<Option<ParsedEnvelope>> {
     if envelope.is_heartbeat() {
         return Ok(None);
     }
@@ -900,7 +940,10 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
     // ordering in production and another in research: the recorder's receive
     // time, for an on-chain venue too, whose recorder also archives it on each
     // row (see `replay::receive_time`). Block time is the fallback.
-    let envelope_source_sequence = envelope.source.and_then(|source| source.source_sequence);
+    let envelope_source_sequence = envelope
+        .source
+        .as_ref()
+        .and_then(|source| source.source_sequence);
     // Match `replay::venue_time`: a recorder writes `received_ts_ns` as
     // `event_ts_ns` when the venue sent no timestamp (e.g. unseed snapshots).
     let venue_ts_ns = event_ts_ns.filter(|ts| Some(*ts) != received_ts_ns);
@@ -919,7 +962,7 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
     let ordered_ts_ns = order_raw_trade_batches(&instrument, &mut updates);
     let event_ts_ns = ordered_ts_ns.or(event_ts_ns);
     let normalized_ts_ns = ordered_ts_ns.or(normalized_ts_ns);
-    let meta = EnvelopeMeta {
+    let mut meta = EnvelopeMeta {
         feed_id,
         exchange,
         instrument,
@@ -934,6 +977,25 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
         published_ts_ns,
     };
 
+    if meta.exchange.eq_ignore_ascii_case("BITGET") {
+        let rows = envelope.source.map(|s| s.book_rows).unwrap_or_default();
+        if let Some(parser) = parser {
+            let stream = parser
+                .bitget
+                .entry((meta.instrument.clone(), meta.feed_id.clone()))
+                .or_default();
+            if let Err(error) = stream.apply(&mut meta, timestamp_ns, rows, &mut updates) {
+                // A partially applied message is no longer a safe seed.
+                *stream = Default::default();
+                return Err(error);
+            }
+        } else {
+            ensure!(
+                !rows.iter().any(|r| r.book_mode.is_some()),
+                "Bitget depth rows require a persistent MarketDataParser"
+            );
+        }
+    }
     if updates.is_empty() {
         return Ok(Some(ParsedEnvelope { meta, packet: None }));
     }

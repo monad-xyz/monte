@@ -233,6 +233,7 @@ fn live_loop<V: LiveVenue>(
 ) -> Result<String, CliError> {
     const MAX_CONSECUTIVE_BAD_ENVELOPES: u64 = 50;
     let mut consecutive_bad_envelopes: u64 = 0;
+    let mut parser = monte_market_data::live_consume::MarketDataParser::default();
     loop {
         if shutdown_requested() {
             return graceful_shutdown(runtime, stats, "signal");
@@ -309,7 +310,7 @@ fn live_loop<V: LiveVenue>(
         );
         stats.messages += 1;
 
-        match parse_market_data_envelope(&message.payload) {
+        match parser.parse(&message.payload) {
             Ok(Some(envelope)) => {
                 let instrument = envelope.meta.instrument.clone();
                 let recovery = match runtime.backlog_delivery_gate(&envelope, packet_receive_ts) {
