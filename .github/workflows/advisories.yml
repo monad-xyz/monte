@@ -1,4 +1,4 @@
-name: Advisories
+name: Advisories test
 
 # Fails when Cargo.lock has a crate with a RustSec advisory that deny.toml
 # does not ignore. The daily run finds advisories published after a merge.
