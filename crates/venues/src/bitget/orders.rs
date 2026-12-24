@@ -136,8 +136,6 @@ pub(super) struct Order {
     unpriced: Vec<(String, u64, u64)>,
     /// The filled steps Bitget last reported, and since when.
     reported_ms: u64,
-    /// Bitget's time of the ending, when it gave one.
-    ended_updated_ms: Option<u64>,
     watch: Watch,
 }
 
@@ -350,7 +348,6 @@ impl BitgetOrders {
             exec_ids: Vec::new(),
             unpriced: Vec::new(),
             reported_ms: 0,
-            ended_updated_ms: None,
             watch: Watch::default(),
         };
         self.by_internal.insert(id, cloid.clone());
@@ -377,7 +374,7 @@ impl BitgetOrders {
         if order.unsent() {
             // Never written: drop it and answer both locally.
             order.live.cancel_unsent();
-            self.end_order(&cloid, None);
+            self.end_order(&cloid);
             self.events.push(cancel_accepted(at, id));
             return;
         }
@@ -507,7 +504,7 @@ impl BitgetOrders {
         self.now = now;
         for cloid in std::mem::take(&mut self.queued_submits) {
             let reason = RejectReason::NotSent("Bitget connection lost".to_owned());
-            self.reject(&cloid, reason, Stamp::Local(now.wall), None)?;
+            self.reject(&cloid, reason, Stamp::Local(now.wall))?;
         }
         self.queued_cancels.clear();
         self.in_flight.clear();
@@ -545,18 +542,16 @@ impl BitgetOrders {
         cloid: &str,
         reason: RejectReason,
         at: Stamp,
-        updated_ms: Option<u64>,
     ) -> Checked {
         if let Some(order) = self.orders.get_mut(cloid) {
             order.live.reject(reason, at, &mut self.events)?;
-            self.end_order(cloid, updated_ms);
+            self.end_order(cloid);
         }
         Ok(())
     }
 
-    /// Mark `cloid` ended, at Bitget's `updated_ms` when it gave one: nothing
-    /// more is queued, retried, read, or awaited for it.
-    fn end_order(&mut self, cloid: &str, updated_ms: Option<u64>) {
+    /// Stop all retries and reads when the ledger closes the order.
+    fn end_order(&mut self, cloid: &str) {
         let Some(order) = self.orders.get_mut(cloid) else {
             return;
         };
@@ -567,7 +562,6 @@ impl BitgetOrders {
         order.placing = false;
 
         order.unpriced.clear();
-        order.ended_updated_ms = updated_ms;
         order.cancel = Cancel::default();
         order.om_pending_fill_ms = None;
         order.watch = Watch::default();

@@ -422,41 +422,8 @@ impl OkxOrders {
         }
 
         let cl_ord_id = item["clOrdId"].as_str().unwrap_or("");
-        if !self.orders.contains_key(cl_ord_id) {
-            if self.finished_cl_ord_ids.contains(cl_ord_id) {
-                // Late push for an order this session already closed: a live
-                // state means an order we treated as NotSent/closed is resting
-                // untracked (e.g. after an ambiguous timeout + 51603).
-                let state = item["state"].as_str().unwrap_or("");
-                if matches!(state, "live" | "partially_filled") {
-                    return Err(fatal(format!(
-                        "OKX reported active state {state:?} on already-closed order {cl_ord_id}: {item}"
-                    )));
-                }
-                let trade_id = item["tradeId"].as_str().unwrap_or("");
-                let fill_sz = item["fillSz"].as_str().unwrap_or("");
-                if !trade_id.is_empty()
-                    && !self.seen_fills.contains(trade_id)
-                    && self.units.parse_wire_lots(fill_sz).unwrap_or(0) > 0
-                {
-                    return Err(fatal(format!(
-                        "OKX reported fill {trade_id} on already-closed order {cl_ord_id}: {item}"
-                    )));
-                }
-                return Ok(());
-            }
-            return Err(fatal(format!(
-                "OKX reported an order this strategy did not place (clOrdId={cl_ord_id:?}): {item}"
-            )));
-        }
-
         self.apply_status(cl_ord_id, item, super::Source::Push, now, events)?;
         if self.awaiting_amend(cl_ord_id) {
-            let trade = item["tradeId"].as_str().unwrap_or("");
-            if !trade.is_empty() && !self.seen_fills.contains(trade) {
-                self.needs_recovery =
-                    Some(format!("OKX fill during unresolved amendment {cl_ord_id}"));
-            }
             return Ok(());
         }
         self.retry_deferred_cancel(cl_ord_id);

@@ -176,6 +176,29 @@ more. OKX receives a total of four lots. If recovery confirms the amendment
 and a cancellation with two lots traded, the worker still needs one more
 execution. Replaying the first trade does not count twice.
 
+A trade can also arrive before the amendment outcome. Even if that trade
+fills the old size, the order might still be resting at a larger size.
+The ledger retains the cumulative quantity and blocks closure. OKX reads
+the order status before replaying trades against the confirmed owner.
+A matching amendment result resolves ownership. A recovery snapshot
+without a request ID can also prove a distinct new size, or confirm that
+an ended order kept its old size. If the worker still cannot tell which
+order traded by the deadline, it stops.
+
+### Reports after closure
+
+While a worker retains a closed order ID, it keeps the [final quantity
+and exchange time](ledger/live/closed.rs). A repeated terminal total
+changes nothing. A different total or a report exceeding that quantity
+stops the worker, even if the report is old.
+
+An active report with a compatible quantity is stale only when its
+exchange time strictly precedes closure. If either timestamp is missing
+or the update is as recent as closure, Bitget requests an order lookup.
+Bybit and OKX stop because their workers have no targeted verification
+path for closed orders. A live report for a rejected placement also
+stops the worker.
+
 ## Workers with native order trackers
 
 An order can appear in several places at once. For example, Kalshi may list

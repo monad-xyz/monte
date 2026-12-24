@@ -19,7 +19,7 @@
 
 mod replies;
 mod settle;
-use crate::recovery::live::{Amend, Completion, Execution, LiveLedger, LiveOrder};
+use crate::recovery::live::{Amend, ClosedOrder, Completion, Execution, LiveLedger, LiveOrder};
 pub(crate) use settle::Source;
 
 use super::MarketKind;
@@ -111,7 +111,7 @@ pub(crate) struct OkxOrders {
     cl_ord_ids: HashMap<InternalOrderId, String>,
     /// `clOrdId`s already finished during this session, so a late duplicate
     /// push with no new fills is ignored rather than treated as an unknown order.
-    finished_cl_ord_ids: HashSet<String>,
+    finished_cl_ord_ids: HashMap<String, ClosedOrder>,
     queued_places: Vec<String>,
     queued_cancels: Vec<String>,
     queued_amends: Vec<String>,
@@ -139,7 +139,7 @@ impl OkxOrders {
             next_sequence: 1,
             orders: HashMap::new(),
             cl_ord_ids: HashMap::new(),
-            finished_cl_ord_ids: HashSet::new(),
+            finished_cl_ord_ids: HashMap::new(),
             queued_places: Vec::new(),
             queued_cancels: Vec::new(),
             queued_amends: Vec::new(),
@@ -701,7 +701,8 @@ impl OkxOrders {
         };
         self.ledger.retire(&order.live);
         self.cl_ord_ids.remove(order.live.id());
-        self.finished_cl_ord_ids.insert(cl_ord_id.to_owned());
+        self.finished_cl_ord_ids
+            .insert(cl_ord_id.to_owned(), order.live.closure());
     }
 
     fn finish(&mut self, cl_ord_id: &str, at: Stamp, events: &mut Vec<VenueEvent>) {

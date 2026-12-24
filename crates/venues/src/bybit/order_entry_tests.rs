@@ -923,7 +923,12 @@ fn spot_buy_base_fee_and_reconnect_recovery_reconciles_balance() {
 
     // Spot Buy: 0.01 BTC at 80,000, fee = 0.00001 BTC -> fee_quote = 0.8 USDT,
     // net BTC added to wallet = 0.01 - 0.00001 = 0.00999 -> total BTC = 1.00999.
-    server.state.lock().unwrap().spot_base_balance = "1.00999".to_owned();
+    {
+        let mut state = server.state.lock().unwrap();
+        // The full execution removes this order before the reconnect sweep.
+        assert!(state.live_orders.remove(&link_id).is_some());
+        state.spot_base_balance = "1.00999".to_owned();
+    }
     server.push_private(json!({
         "topic": "execution.spot",
         "data": [{
@@ -2052,4 +2057,47 @@ fn terminal_total_bounds_execution_before_position_or_publication() {
     orders.apply_execution(&fill, 5, &mut events).unwrap();
     assert_eq!(orders.expected_position(), 0.002);
     assert!(orders.ledger.settled());
+}
+
+#[test]
+fn late_reports_check_the_closed_total_and_exchange_time() {
+    let mut orders = linear_orders();
+    let request = submit_req(
+        "BYBIT.BTCUSDTP",
+        "late",
+        Side::Buy,
+        80000.,
+        0.003,
+        TimeInForce::Gtc,
+        true,
+    );
+    assert!(orders.queue_submit(request, 10).is_empty());
+    orders.next_outbound_frame(1_795_000_000_000).unwrap();
+    let (_, link, _) = orders.open_order_link_ids().pop().unwrap();
+    let update = |status: &str, qty: &str, time: &str| {
+        json!({"symbol":"BTCUSDT","orderLinkId":link,
+        "orderId":"oid","orderStatus":status,"cumExecQty":qty,"updatedTime":time})
+    };
+    let mut events = vec![];
+    orders
+        .apply_order_update(&update("Cancelled", "0", "20"), 1, &mut events)
+        .unwrap();
+    events.clear();
+    orders
+        .apply_order_update(&update("New", "0", "10"), 2, &mut events)
+        .unwrap();
+    orders
+        .apply_order_update(&update("Cancelled", "0", "30"), 3, &mut events)
+        .unwrap();
+    assert!(
+        orders
+            .apply_order_update(&update("Cancelled", "0.001", "30"), 4, &mut events)
+            .is_err()
+    );
+    assert!(
+        orders
+            .apply_order_update(&update("New", "0", "31"), 5, &mut events)
+            .is_err()
+    );
+    assert!(events.is_empty());
 }

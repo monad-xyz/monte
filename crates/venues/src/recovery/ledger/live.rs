@@ -3,8 +3,10 @@
 //! any order event can be published.
 use super::*;
 mod amend;
+mod closed;
 use crate::worker::{Stamp, VenueEvent};
 pub(crate) use amend::Amend;
+pub(crate) use closed::{ClosedOrder, Late};
 use monte_execution::{ExecutionError, FillLiquidity, OrderEvent, RejectReason};
 
 #[derive(Clone, Copy, Debug)]

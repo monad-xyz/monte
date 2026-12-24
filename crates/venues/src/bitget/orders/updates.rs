@@ -282,7 +282,7 @@ impl BitgetOrders {
                 order.placing = false;
                 order.watch.look_up(self.now, true);
             } else {
-                self.reject(cloid, classify(refusal), at, None)?;
+                self.reject(cloid, classify(refusal), at)?;
             }
             return Ok(());
         }
@@ -407,13 +407,15 @@ impl BitgetOrders {
             return Ok(false);
         }
         let updated = row.updated_time.ms();
-        if active && (order.live.complete() || order.live.ending()) {
-            // Active again: an older state, as from another connection, is
-            // ignored; a newer one is checked over REST, and fatal if confirmed.
-            let stale = updated
-                .zip(order.ended_updated_ms)
-                .is_some_and(|(at, end)| at <= end);
-            if stale {
+        order.live.bind(row.order_id.text())?;
+        let filled = match self.units.parse_steps(row.cum_exec_qty.text()) {
+            Ok(filled) => filled,
+            Err(error) => bail!("Bitget order {cloid} cumExecQty: {error}"),
+        };
+        let at = Stamp::from_ms(updated, self.now.wall);
+        if order.live.complete() || order.live.ending() {
+            let late = order.live.closure().classify(active, filled, at)?;
+            if late != crate::recovery::live::Late::Verify {
                 return Ok(false);
             }
             if origin == Origin::Rest {
@@ -426,11 +428,6 @@ impl BitgetOrders {
             }
             return Ok(false);
         }
-        order.live.bind(row.order_id.text())?;
-        let filled = match self.units.parse_steps(row.cum_exec_qty.text()) {
-            Ok(filled) => filled,
-            Err(error) => bail!("Bitget order {cloid} cumExecQty: {error}"),
-        };
         let created = Stamp::from_ms(row.created_time.ms().or(updated), self.now.wall);
         if filled > order.live.reported() {
             order.reported_ms = self.now.mono_ms;
@@ -448,27 +445,19 @@ impl BitgetOrders {
             }
             return Ok(true);
         }
-        let at = Stamp::from_ms(updated, self.now.wall);
-        if order.live.complete() || order.live.ending() {
-            order
-                .live
-                .report(cloid, filled, Some(at), None, &mut self.events)?;
-            return Ok(false);
-        }
         let reason = row.cancel_reason.text().to_ascii_lowercase();
         let unseen = filled == 0 && !order.live.accepted() && order.tif == Tif::PostOnly;
         if unseen && reason.contains("post_only") {
             let reason = format!("Bitget cancelled post-only order: {reason}");
             let reason = RejectReason::PostOnlyWouldCross(reason);
-            self.reject(cloid, reason, at, updated)?;
+            self.reject(cloid, reason, at)?;
             return Ok(false);
         }
         order
             .live
             .report(cloid, filled, Some(at), Some(created), &mut self.events)?;
-        order.ended_updated_ms = updated;
         if order.live.complete() {
-            self.end_order(cloid, updated);
+            self.end_order(cloid);
         } else {
             self.accept(cloid, created);
         }
@@ -576,9 +565,8 @@ impl BitgetOrders {
         order.exec_ids.push(exec_id.to_owned());
         self.seen_exec_ids.insert(exec_id.to_owned());
         self.position_steps += signed;
-        let updated = order.ended_updated_ms;
         if order.live.complete() {
-            self.end_order(cloid, updated);
+            self.end_order(cloid);
         } else {
             self.accept(cloid, at);
         }

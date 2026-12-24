@@ -1973,6 +1973,12 @@ fn a_terminal_total_bounds_the_fill_on_the_same_push() {
 
 #[test]
 fn filling_the_old_size_cannot_resolve_a_sent_amendment() {
+    for accepted in [true, false] {
+        check_amend_race(accepted);
+    }
+}
+
+fn check_amend_race(accepted: bool) {
     let (mut orders, client) = sent_spot();
     let mut events = vec![];
     orders
@@ -2020,17 +2026,62 @@ fn filling_the_old_size_cannot_resolve_a_sent_amendment() {
         .unwrap();
     assert!(events.is_empty());
     assert!(!orders.ledger.settled());
-    status["sz"] = json!("0.004");
+    status["sz"] = if accepted {
+        json!("0.004")
+    } else {
+        json!("0.003")
+    };
     orders
         .apply_status(&client, &status, Source::Snapshot, 5, &mut events)
         .unwrap();
     orders
         .settle_fills(&client, &[row], 6, &mut events)
         .unwrap();
-    assert!(
-        matches!(&events[2].event, OrderEvent::Filled {internal_order_id,left_book:false,..} if internal_order_id.as_str()=="child")
-    );
-    assert!(matches!(&events[3].event, OrderEvent::Expired { .. }));
+    if accepted {
+        assert!(
+            matches!(&events[2].event, OrderEvent::Filled { internal_order_id, left_book: false, .. } if internal_order_id.as_str() == "child")
+        );
+        assert!(matches!(&events[3].event, OrderEvent::Expired { .. }));
+    } else {
+        assert!(
+            matches!(&events[0].event, OrderEvent::Rejected { internal_order_id, .. } if internal_order_id.as_str() == "child")
+        );
+        assert!(
+            matches!(&events[1].event, OrderEvent::Filled { internal_order_id, left_book: true, .. } if internal_order_id.as_str() == "test")
+        );
+        assert_eq!(events.len(), 2);
+    }
     assert!(orders.ledger.settled());
     assert_eq!(orders.base_balance(), 0.003);
+}
+
+#[test]
+fn late_order_reports_check_the_closed_total_and_exchange_time() {
+    let (mut orders, client) = sent_spot();
+    let update = |state: &str, qty: &str, time: &str| {
+        json!({"arg":{"channel":"orders"},"data":[{
+            "instId":"BTC-USDT","clOrdId":client,"state":state,"accFillSz":qty,"uTime":time
+        }]})
+    };
+    orders
+        .on_message(&update("canceled", "0", "20"), 1)
+        .unwrap();
+    assert!(
+        orders
+            .on_message(&update("live", "0", "10"), 2)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        orders
+            .on_message(&update("canceled", "0", "30"), 3)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        orders
+            .on_message(&update("canceled", "0.001", "30"), 4)
+            .is_err()
+    );
+    assert!(orders.on_message(&update("live", "0", "31"), 5).is_err());
 }

@@ -48,19 +48,26 @@ impl BybitOrders {
         let order_id = non_empty_str(&item["orderId"]);
         let order_link_id = non_empty_str(&item["orderLinkId"]);
         let status = item["orderStatus"].as_str().unwrap_or("");
+        let cancel_type = item["cancelType"].as_str().unwrap_or("");
+        let reject_reason = item["rejectReason"].as_str().unwrap_or("");
+        let stamp = Stamp::from_ms(parse_u64_field(&item["updatedTime"]), now);
+        let active = matches!(status, "New" | "PartiallyFilled" | "Untriggered");
+        let qty_step = self.units.qty_step.value();
+        let cumulative = || match non_empty_str(&item["cumExecQty"]) {
+            Some(text) => crate::recovery::driver::size(
+                text.parse()
+                    .map_err(|_| ExecutionError::new("invalid Bybit cumExecQty"))?,
+                qty_step,
+            ),
+            None if active || status == "Rejected" => Ok(0),
+            None => Err(ExecutionError::new("missing Bybit terminal cumExecQty")),
+        };
         let Some(internal_order_id) = self.lookup_order(order_link_id, order_id) else {
-            if self.is_recently_rejected(order_link_id, order_id)
-                && matches!(
-                    status,
-                    "New" | "PartiallyFilled" | "Untriggered" | "Filled" | "PartiallyFilledCanceled"
-                )
+            if let Some(closed) = order_link_id
+                .and_then(|id| self.recently_closed.get(id))
+                .or_else(|| order_id.and_then(|id| self.recently_closed.get(id)))
             {
-                return Err(ExecutionError::new(format!(
-                    "Bybit reported live/filled status {status:?} for locally rejected order (orderId={order_id:?}, orderLinkId={order_link_id:?})"
-                )));
-            }
-            if self.is_recently_closed(order_link_id, order_id) {
-                return Ok(());
+                return closed.check(active, cumulative()?, stamp);
             }
             return Err(ExecutionError::new(format!(
                 "Bybit order update for unknown order (orderId={order_id:?}, orderLinkId={order_link_id:?})"
@@ -69,9 +76,6 @@ impl BybitOrders {
         if let Some(order_id) = order_id {
             self.bind_order_id(&internal_order_id, order_id)?;
         }
-        let cancel_type = item["cancelType"].as_str().unwrap_or("");
-        let reject_reason = item["rejectReason"].as_str().unwrap_or("");
-
         let stamp = Stamp::from_ms(
             parse_u64_field(&item["updatedTime"]).or_else(|| parse_u64_field(&item["createdTime"])),
             now,
@@ -96,16 +100,7 @@ impl BybitOrders {
             | "Cancelled"
             | "PartiallyFilledCanceled"
             | "Deactivated" => {
-                let active = matches!(status, "New" | "PartiallyFilled");
-                let cumulative = match non_empty_str(&item["cumExecQty"]) {
-                    Some(text) => crate::recovery::driver::size(
-                        text.parse()
-                            .map_err(|_| ExecutionError::new("invalid Bybit cumExecQty"))?,
-                        self.units.qty_step.value(),
-                    )?,
-                    None if active => 0,
-                    None => return Err(ExecutionError::new("missing Bybit terminal cumExecQty")),
-                };
+                let cumulative = cumulative()?;
                 if !active
                     && !accepted
                     && cumulative == 0

@@ -749,3 +749,8 @@ fn terminal_total_bounds_later_reports_and_unpriced_fills() {
         assert_eq!(h.orders.position_steps, 0);
     }
 }
+
+#[test]
+fn stale_timestamp_cannot_hide_a_conflicting_quantity() {
+    Harness::new().run("gtc; ack = accepted; order cancelled 0 20 = expired; order live 0.01 10 ! inconsistent terminal quantity");
+}

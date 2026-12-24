@@ -29,9 +29,6 @@ impl OkxOrders {
         now: Timestamp,
         events: &mut Vec<VenueEvent>,
     ) -> Result<(), ExecutionError> {
-        let Some(order) = self.orders.get_mut(cl_ord_id) else {
-            return Ok(());
-        };
         if item["clOrdId"]
             .as_str()
             .is_some_and(|id| !id.is_empty() && id != cl_ord_id)
@@ -53,6 +50,15 @@ impl OkxOrders {
                 .map_err(|e| fatal(format!("OKX invalid accFillSz: {e}")))?,
             None if !terminal => 0,
             None => return Err(fatal("OKX terminal order missing accFillSz".into())),
+        };
+        let Some(order) = self.orders.get_mut(cl_ord_id) else {
+            let closed = self.finished_cl_ord_ids.get(cl_ord_id)
+                .ok_or_else(||fatal(format!("OKX reported an order this strategy did not place (clOrdId={cl_ord_id:?}): {item}")))?;
+            return closed.check(
+                !terminal,
+                cumulative,
+                Stamp::from_ms(parse_ms(&item["uTime"]), now),
+            );
         };
         let created = Stamp::from_ms(
             parse_ms(&item["cTime"]).or_else(|| parse_ms(&item["uTime"])),
@@ -118,6 +124,22 @@ impl OkxOrders {
             }
         }
         let order = self.orders.get_mut(cl_ord_id).unwrap();
+        // During an amendment the status is retained and the actual trade
+        // is replayed from history. Require evidence that covers that trade.
+        if order.live.amend_total().is_some()
+            && let Some(trade) = item["tradeId"].as_str().filter(|id| !id.is_empty())
+            && !self.seen_fills.contains(trade)
+        {
+            let lots = self
+                .units
+                .parse_wire_lots(item["fillSz"].as_str().unwrap_or(""))
+                .map_err(|e| fatal(format!("OKX invalid fillSz: {e}")))?;
+            if lots > cumulative.saturating_sub(order.live.executed()) {
+                return Err(fatal(
+                    "OKX cumulative quantity omits an unresolved execution".into(),
+                ));
+            }
+        }
         let accepted =
             !terminal || state == "filled" || cumulative > 0 || order.live.cancel_pending();
         if !accepted

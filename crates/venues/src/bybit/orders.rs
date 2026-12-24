@@ -3,7 +3,7 @@
 //! settling orders across reconnects.
 
 mod updates;
-use crate::recovery::live::{Completion, LiveLedger, LiveOrder};
+use crate::recovery::live::{ClosedOrder, Completion, LiveLedger, LiveOrder};
 
 use updates::{
     bybit_side, classify_cancel_code, classify_submit_code, is_order_not_found_code,
@@ -112,13 +112,8 @@ pub(crate) struct BybitOrders {
     pub(super) by_order_id: HashMap<String, InternalOrderId>,
     /// Bounded history of closed `orderLinkId` / `orderId` strings so late
     /// duplicate Private WS order updates are ignored rather than fatal.
-    recently_closed_set: HashSet<String>,
+    recently_closed: HashMap<String, ClosedOrder>,
     recently_closed_ring: VecDeque<String>,
-    /// Subset of closed IDs that were closed by a local / Trade WS reject;
-    /// a later live Private WS update (`New` / `PartiallyFilled`) for one of
-    /// these means the order landed despite the reject and is fatal.
-    recently_rejected_set: HashSet<String>,
-    recently_rejected_ring: VecDeque<String>,
     queued_submits: VecDeque<QueuedSubmit>,
     pub(super) queued_cancels: VecDeque<QueuedCancel>,
     in_flight: HashMap<String, InFlightKind>,
@@ -147,10 +142,8 @@ impl BybitOrders {
             orders: HashMap::new(),
             by_link_id: HashMap::new(),
             by_order_id: HashMap::new(),
-            recently_closed_set: HashSet::new(),
+            recently_closed: HashMap::new(),
             recently_closed_ring: VecDeque::new(),
-            recently_rejected_set: HashSet::new(),
-            recently_rejected_ring: VecDeque::new(),
             queued_submits: VecDeque::new(),
             queued_cancels: VecDeque::new(),
             in_flight: HashMap::new(),
@@ -207,64 +200,34 @@ impl BybitOrders {
         true
     }
 
-    pub(super) fn is_recently_closed(
-        &self,
-        order_link_id: Option<&str>,
-        order_id: Option<&str>,
-    ) -> bool {
-        order_link_id.is_some_and(|id| self.recently_closed_set.contains(id))
-            || order_id.is_some_and(|id| self.recently_closed_set.contains(id))
-    }
-
-    pub(super) fn is_recently_rejected(
-        &self,
-        order_link_id: Option<&str>,
-        order_id: Option<&str>,
-    ) -> bool {
-        order_link_id.is_some_and(|id| self.recently_rejected_set.contains(id))
-            || order_id.is_some_and(|id| self.recently_rejected_set.contains(id))
-    }
-
     pub(super) fn close_order(&mut self, internal_order_id: &InternalOrderId) {
         let Some(order) = self.orders.remove(internal_order_id) else {
             return;
         };
-        let rejected = order.live.rejected();
+        let closed = order.live.closure();
         self.ledger.retire(&order.live);
         // A full execution can acknowledge a submit and queue a cancel
         // retry in the same update, without a terminal order report.
         self.queued_cancels
             .retain(|cancel| &cancel.internal_order_id != internal_order_id);
         self.by_link_id.remove(&order.order_link_id);
-        remember_bounded(
-            &mut self.recently_closed_set,
-            &mut self.recently_closed_ring,
-            order.order_link_id.clone(),
-            MAX_RECENTLY_CLOSED,
-        );
-        if rejected {
-            remember_bounded(
-                &mut self.recently_rejected_set,
-                &mut self.recently_rejected_ring,
-                order.order_link_id,
-                MAX_RECENTLY_CLOSED,
-            );
+        if let Some(oid) = order.live.venue() {
+            self.by_order_id.remove(oid);
         }
-        if let Some(oid) = order.live.venue().map(str::to_owned) {
-            self.by_order_id.remove(&oid);
-            remember_bounded(
-                &mut self.recently_closed_set,
-                &mut self.recently_closed_ring,
-                oid.clone(),
-                MAX_RECENTLY_CLOSED,
-            );
-            if rejected {
-                remember_bounded(
-                    &mut self.recently_rejected_set,
-                    &mut self.recently_rejected_ring,
-                    oid,
-                    MAX_RECENTLY_CLOSED,
-                );
+        for key in [
+            Some(order.order_link_id),
+            order.live.venue().map(str::to_owned),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if self.recently_closed.insert(key.clone(), closed).is_none() {
+                self.recently_closed_ring.push_back(key);
+            }
+            if self.recently_closed_ring.len() > MAX_RECENTLY_CLOSED
+                && let Some(old) = self.recently_closed_ring.pop_front()
+            {
+                self.recently_closed.remove(&old);
             }
         }
     }
@@ -971,20 +934,4 @@ impl BybitOrders {
 /// (internal server error / service restarting), or `10019` (service restarting).
 fn is_ambiguous_trade_code(code: i64) -> bool {
     code < 0 || matches!(code, 10000 | 10016 | 10019)
-}
-
-fn remember_bounded(
-    set: &mut HashSet<String>,
-    ring: &mut VecDeque<String>,
-    id: String,
-    cap: usize,
-) {
-    if set.insert(id.clone()) {
-        ring.push_back(id);
-        while ring.len() > cap {
-            if let Some(old) = ring.pop_front() {
-                set.remove(&old);
-            }
-        }
-    }
 }
