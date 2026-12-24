@@ -2117,3 +2117,72 @@ fn reconnect_settles_a_pending_child_cancel_in_either_exchange_order() {
         assert!(!tracker.has_open_orders());
     }
 }
+
+#[test]
+fn cancellation_by_exchange_id_uses_the_binding_in_the_same_read() {
+    for active_first in [true, false] {
+        let (mut tracker, cid) = recovery_order();
+        let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+        recovery.episode.reply(Reply::Connected).unwrap();
+        let mut frames = vec![json!({"order_response":{"order_id":"V","status":"CANCELLED","quantity_remaining":2.0}}).to_string()];
+        let active = if active_first {
+            vec![order_resp(
+                "V", &cid, "ACK", "BUY", 200., 2., false, None, 100.,
+            )]
+        } else {
+            frames.push(
+                json!({"order_response":{"order_id":"V","client_order_id":cid,"status":"ACK"}})
+                    .to_string(),
+            );
+            vec![]
+        };
+        let events = recovery
+            .reconcile(&mut tracker, Some(active), Some(vec![]), frames, 2)
+            .unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0].event, OrderEvent::Accepted { .. }));
+        assert!(matches!(events[1].event, OrderEvent::Expired { .. }));
+        assert!(!tracker.has_open_orders());
+        if active_first {
+            assert_eq!(recovery.episode.step, Some(Step::Read));
+        }
+    }
+}
+
+#[test]
+fn trades_bound_together_publish_in_execution_order_across_reads() {
+    let (mut tracker, cid) = recovery_order();
+    let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+    recovery.episode.reply(Reply::Connected).unwrap();
+    let mut later = history_fill("BUY");
+    later.trade_id = "A".into();
+    later.timestamp = Some(102.);
+    let mut earlier = history_fill("BUY");
+    earlier.trade_id = "Z".into();
+    earlier.timestamp = Some(101.);
+    earlier.quantity = 1.5;
+    assert!(
+        recovery
+            .reconcile(&mut tracker, Some(vec![]), Some(vec![later]), vec![], 2)
+            .unwrap()
+            .is_empty()
+    );
+    let frame = json!({"order_response":{"order_id":"V","client_order_id":cid,"status":"FILLED"}});
+    let events = recovery
+        .reconcile(
+            &mut tracker,
+            Some(vec![]),
+            Some(vec![earlier]),
+            vec![frame.to_string()],
+            3,
+        )
+        .unwrap();
+    assert_eq!(events.len(), 3);
+    assert!(
+        matches!(&events[1].event, OrderEvent::Filled { fill_id, left_book:false, .. } if fill_id == "Z")
+    );
+    assert!(
+        matches!(&events[2].event, OrderEvent::Filled { fill_id, left_book:true, .. } if fill_id == "A")
+    );
+    assert_eq!(tracker.position_lots(), 2000);
+}

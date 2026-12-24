@@ -20,6 +20,8 @@ pub(super) struct Recovery {
     pub(super) episode: RecoveryDriver,
     // A venue ID may arrive in history before a report links it to a client.
     trades: HashMap<String, QfexFillResponse>,
+    // Resolve reports that omit the client ID before committing this read.
+    clients: HashMap<String, String>,
     modifications: HashMap<String, PendingModify>,
     replacements: HashMap<Id, QfexOrderResponse>,
     replaced: HashSet<Id>,
@@ -102,12 +104,24 @@ impl Recovery {
             episode,
             modifications,
             trades: HashMap::new(),
+            clients: HashMap::new(),
             replacements: HashMap::new(),
             replaced: HashSet::new(),
             terminal: HashMap::new(),
             times: HashMap::new(),
             reduce_only: HashMap::new(),
         })
+    }
+
+    fn remember_client(&mut self, venue: &str, client: &str) -> Result<(), ExecutionError> {
+        let known = self
+            .clients
+            .entry(venue.to_owned())
+            .or_insert_with(|| client.to_owned());
+        if known != client {
+            return Err(ExecutionError::new("conflicting QFEX client IDs"));
+        }
+        Ok(())
     }
 
     fn report(
@@ -130,6 +144,9 @@ impl Recovery {
         }
         let cid = row.client_order_id.as_deref().filter(|s| !s.is_empty());
         let vid = row.order_id.as_deref().filter(|s| !s.is_empty());
+        if let (Some(v), Some(c)) = (vid, cid) {
+            self.remember_client(v, c)?;
+        }
         let pending = cid
             .and_then(|c| self.modifications.get(c))
             .or_else(|| vid.and_then(|v| tracker.pending_modifies.get(v)));
@@ -301,6 +318,7 @@ impl Recovery {
             .fill_quantity_to_lots(fill.quantity)
             .map_err(ExecutionError::new)?;
         if let Some(cid) = fill.client_order_id.as_deref().filter(|s| !s.is_empty()) {
+            self.remember_client(vid, cid)?;
             let id = if let Some(p) = self.modifications.get(cid) {
                 if p.old_venue_order_id == vid {
                     Some(&p.parent_internal_id)
@@ -323,6 +341,9 @@ impl Recovery {
             } else if !self.modifications.contains_key(cid) {
                 return Err(ExecutionError::new("unknown QFEX trade client ID"));
             }
+        }
+        if let Some(time) = unix_secs_to_ns(fill.timestamp) {
+            batch.trade_order.insert(fill.trade_id.clone(), time);
         }
         batch.unattributed.push((
             vid.to_owned().into(),
@@ -365,17 +386,21 @@ impl Recovery {
             }
             self.trade(tracker, &mut batch, (&row).into())?;
         }
+        let mut unbound = Vec::new();
         for text in frames {
             let mut msg: serde_json::Value =
                 serde_json::from_str(&text).map_err(|e| ExecutionError::new(e.to_string()))?;
             let bad = |e: serde_json::Error| ExecutionError::new(e.to_string());
             if let Some(row) = msg.get_mut("order_response") {
-                self.report(
-                    tracker,
-                    &mut batch,
-                    serde_json::from_value(row.take()).map_err(bad)?,
-                    false,
-                )?;
+                let row: QfexOrderResponse = serde_json::from_value(row.take()).map_err(bad)?;
+                if row.client_order_id.as_deref().is_none_or(str::is_empty)
+                    && let Some(vid) = row.order_id.as_deref()
+                    && !tracker.by_venue_id.contains_key(vid)
+                {
+                    unbound.push(row);
+                } else {
+                    self.report(tracker, &mut batch, row, false)?;
+                }
             } else if let Some(row) = msg.get_mut("fill_response") {
                 self.trade(
                     tracker,
@@ -387,6 +412,16 @@ impl Recovery {
             {
                 return Err(ExecutionError::new("QFEX error during reconciliation"));
             }
+        }
+        // An active listing, trade or later acknowledgment in this batch
+        // can identify a queued cancellation. Never guess from order count.
+        for mut row in unbound {
+            row.client_order_id = row
+                .order_id
+                .as_ref()
+                .and_then(|v| self.clients.get(v))
+                .cloned();
+            self.report(tracker, &mut batch, row, false)?;
         }
         let actions = self.episode.reply(Reply::Orders(batch))?;
         // A reduce-only conversion can explain a rejected modify even
