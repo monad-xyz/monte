@@ -103,6 +103,7 @@ impl WalletMonitor {
             VenueConfig::Arcus(v) => v.instrument.clone(),
             VenueConfig::EdgeX(v) => v.instrument.clone(),
             VenueConfig::Extended(v) => v.instrument.clone(),
+            VenueConfig::Gum(v) => v.instrument.clone(),
             VenueConfig::HelloTrade(v) => v.instrument.clone(),
             VenueConfig::Hyperliquid(v) => v.instrument.clone(),
             VenueConfig::Kraken(v) => v.instrument.clone(),
@@ -266,6 +267,7 @@ pub(crate) fn balance_reader(
                     .ok_or_else(|| "Missing executor address".to_owned())?,
             })
         }
+        VenueConfig::Gum(v) => BalanceSource::Gum(crate::gum::gum_balance_params(v)?),
         VenueConfig::HelloTrade(v) => BalanceSource::HelloTrade {
             api_url: match v.network.unwrap_or_default() {
                 HelloTradeNetworkConfig::Mainnet => HelloTradeNetwork::Mainnet,
@@ -553,6 +555,7 @@ fn balance_rpc_url(source: &BalanceSource) -> Result<Option<String>, String> {
         BalanceSource::Kuru2 { .. } | BalanceSource::Crystal { .. } => fees::rpc_url_from_env(),
         BalanceSource::AftermathPerps(_)
         | BalanceSource::Atlas { .. }
+        | BalanceSource::Gum(_)
         | BalanceSource::HelloTrade { .. }
         | BalanceSource::Hyperliquid { .. }
         | BalanceSource::Arcus { .. }

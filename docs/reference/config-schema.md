@@ -269,6 +269,7 @@ lists the optional ones, their defaults, and the credentials to set.
 | [`Crystal`](../venues/order-entry/crystal.md#config-fields) | `market_address`, `deposited_balances` |
 | [`EdgeX`](../venues/order-entry/edgex.md#config-fields) | `contract_id`, `account_id` |
 | [`Extended`](../venues/order-entry/extended.md#config-fields) | `market_name` |
+| [`Gum`](../venues/order-entry/gum.md#config-fields) | Nothing |
 | [`HelloTrade`](../venues/order-entry/hellotrade.md#config-fields) | `native_id`, `leverage` |
 | [`Hyperliquid`](../venues/order-entry/hyperliquid.md#config-fields) | `native_id`; `leverage` for a perpetual |
 | [`Kalshi`](../venues/order-entry/kalshi.md#config-fields) | `ticker`; `category: "perp"` for a perpetual |

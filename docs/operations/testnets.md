@@ -33,7 +33,7 @@ Every venue defaults to **mainnet** when `network` (or URL override) is omitted.
 | `Crystal` | `"network": "testnet"` | Monad testnet (chain `10143`). Requires `router_address` (the default router is mainnet); the recorder reads `RPC_URL` and `CRYSTAL_ROUTER_ADDRESS` (see [Crystal order entry](../venues/order-entry/crystal.md)). |
 | `Univ3`, `Univ4` | `"chain_id": <id>` | Multi-chain EVM registry (`KNOWN_CHAINS` in `monte_venues::evm::chains`). Monad testnet (`10143`) is registered with `MONAD_TESTNET_RPC_URL` and Monad `gas_limit` billing; CLMM factory/pool-manager addresses must be configured or registered for the target chain. |
 | `Atlas`, `AftermathPerps`, `Qfex` | URL overrides | No `network` enum; override `api_url` / `websocket_url` (`Atlas`), `grpc_url` / `graphql_url` / `api_url` (`AftermathPerps`), or `rest_url` / `websocket_url` (`Qfex`). |
-| `Coinbase`, `Kraken` | Mainnet only | No testnet configuration currently supported. |
+| `Coinbase`, `Gum`, `Kraken` | Mainnet only | No testnet configuration currently supported. |
 
 ---
 
