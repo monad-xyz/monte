@@ -1264,6 +1264,30 @@ fn overlapping_depths_survive_capture_and_merge_once_per_read() {
         assert_eq!(rows[1]["source_channel"], "books50");
         assert_eq!(rows[1]["previous_final_update_id"], 100);
         assert_eq!(rows[2]["source_channel"], "books1");
+
+        let frames: Vec<_> = messages
+            .iter()
+            .filter(|bytes| {
+                serde_json::from_slice::<JsonValue>(bytes).unwrap()["instrument"] == "ETHUSDTP"
+            })
+            .collect();
+        let mut parser = crate::live_consume::MarketDataParser::default();
+        for index in [0, 1] {
+            assert!(
+                parser
+                    .parse(frames[index])
+                    .unwrap()
+                    .unwrap()
+                    .packet
+                    .is_some()
+            );
+        }
+        // Neither a duplicate nor an older start may clear or rewind the book.
+        for index in [1, 0] {
+            assert!(parser.parse(frames[index]).unwrap().is_none());
+        }
+        let next = parser.parse(frames[2]).unwrap().unwrap().packet.unwrap();
+        assert_eq!(next.updates(), live[2].packet.as_ref().unwrap().updates());
         drop(messages);
         assert_eq!(live[1].meta.event_ts_ns, Some((ms * 1_000_000) as u64));
         let packets = replay_recent(root, name).unwrap();
@@ -1369,6 +1393,9 @@ fn minute_image_restores_both_depths_after_a_late_join() {
         app.close_writers().unwrap();
         let name = "BITGET.ETHUSDTP";
         let published = crate::test_env::captured_envelopes(&payloads, name, 4);
+        // books1 is at 102, even though books50 at 100 is serialized last.
+        assert_eq!(published[2].meta.source_sequence, Some(102));
+        assert_eq!(published[3].meta.source_sequence, Some(101));
         let reader = HistoricalMarketDataReader::new(Some(root.to_owned())).unwrap();
         let replay = reader
             .load_packets(&InstrumentId::new(name), image as u64, image as u64 + 2)

@@ -1,7 +1,7 @@
 //! Reconstruct exchange messages using the indices into the original updates
 //! array. In particular a snapshot on books1 is not a whole-book replacement.
 use super::{EnvelopeMeta, FlatLevel, FlatUpdate, WireUpdate};
-use crate::bitget::book::Book;
+use crate::bitget::book::{Book, Mode};
 use crate::level_events::{Level, LevelChange};
 use crate::replay::level_archive::{LevelEvent, LevelEventKind};
 use anyhow::{Result, bail, ensure};
@@ -11,7 +11,7 @@ use serde::Deserialize;
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub(super) struct BookRow {
-    pub book_mode: Option<crate::bitget::book::Mode>,
+    pub book_mode: Option<Mode>,
     #[serde(default, deserialize_with = "crate::bitget::book::channel")]
     source_channel: Option<crate::bitget::book::BookChannel>,
     source_sequence: Option<i64>,
@@ -30,6 +30,16 @@ pub(super) struct Stream {
 }
 
 impl Stream {
+    // Match runtime gap tracking. A redelivery must neither rewind the
+    // sequence watermark nor apply its book or trades a second time.
+    pub fn already_seen(&self, meta: &EnvelopeMeta) -> bool {
+        self.session == meta.publisher_session_id
+            && self
+                .sequence
+                .zip(meta.publisher_sequence)
+                .is_some_and(|(last, next)| next <= last)
+    }
+
     pub fn apply(
         &mut self,
         meta: &mut EnvelopeMeta,
@@ -85,7 +95,12 @@ impl Stream {
                 kind,
             )? {
                 if let Some(ts) = row.event_ts_ns {
-                    last_event = Some((ts, row.source_sequence.and_then(|s| s.try_into().ok())));
+                    // The last image row can be older than a shallower overlay.
+                    let seq = match mode {
+                        Mode::ImageOnly | Mode::ImageEnd => self.book.sequence(),
+                        _ => row.source_sequence,
+                    };
+                    last_event = Some((ts, seq.and_then(|s| s.try_into().ok())));
                 }
                 let event = LevelEvent {
                     timestamp_ns: timestamp as i64,

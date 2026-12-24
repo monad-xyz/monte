@@ -984,6 +984,9 @@ fn venue_envelope(
                 .bitget
                 .entry((meta.instrument.clone(), meta.feed_id.clone()))
                 .or_default();
+            if stream.already_seen(&meta) {
+                return Ok(None);
+            }
             if let Err(error) = stream.apply(&mut meta, timestamp_ns, rows, &mut updates) {
                 // A partially applied message is no longer a safe seed.
                 *stream = Default::default();

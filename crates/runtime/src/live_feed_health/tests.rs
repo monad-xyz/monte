@@ -931,6 +931,43 @@ fn kraken_futures_restart_gap_outlives_the_timer_until_a_snapshot() {
 }
 
 #[test]
+fn empty_bitget_envelopes_count_for_continuity_but_not_freshness() {
+    let symbol = "BITGET.ETHUSDTP";
+    let id = InstrumentId::from(symbol);
+    let mut md =
+        MarketDataEngine::from_signal_configs(&[], [id.clone()], &SignalRegistry::with_builtins())
+            .unwrap();
+    let mut health = LiveFeedHealth::new(Default::default(), &BTreeMap::new(), 10 * SECOND);
+    deliver_envelope(
+        &mut health,
+        &mut md,
+        make_meta(symbol, SECOND, 0, "s"),
+        Some(snapshot_packet(symbol, SECOND, 100.0, 101.0)),
+        SECOND,
+    );
+    assert!(md.feed_is_valid(&id));
+    for seq in 1..=3 {
+        let now = seq * 10 * SECOND;
+        let mut meta = make_meta(symbol, now, seq, "s");
+        meta.source_sequence = Some(100);
+        deliver_envelope(&mut health, &mut md, meta, None, now);
+    }
+    health.hold_silent_feeds(&mut md, 32 * SECOND);
+    assert!(md.feed_is_stale(&id));
+
+    // A real update recovers immediately because no publisher sequence was missed.
+    let now = 33 * SECOND;
+    deliver_envelope(
+        &mut health,
+        &mut md,
+        make_meta(symbol, now, 4, "s"),
+        Some(snapshot_packet(symbol, now, 101.0, 102.0)),
+        now,
+    );
+    assert!(md.feed_is_valid(&id));
+}
+
+#[test]
 fn trades_cannot_refresh_silent_depth_or_mask_an_old_join_image() {
     for symbol in ["ASTER.BTCUSDTP", "KALSHI.TEST"] {
         let id = InstrumentId::from(symbol);

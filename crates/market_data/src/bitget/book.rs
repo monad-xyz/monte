@@ -42,6 +42,10 @@ pub(crate) struct Book {
 }
 
 impl Book {
+    pub(crate) fn sequence(&self) -> Option<i64> {
+        self.depths.as_ref().and_then(MergedBook::seq)
+    }
+
     pub(crate) fn apply(
         &mut self,
         mode: Mode,
