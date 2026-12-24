@@ -65,14 +65,10 @@ impl Session {
         let settle_deadline = Instant::now() + self.limits.settle;
 
         let mut recovery = Recovery::new(VENUE, settle_deadline, true).map_err(session_fatal)?;
-        recovery.watch(
-            &mut self.output,
-            self.orders.exposure().map_err(session_fatal)?,
-        );
         recovery
             .run(
                 self,
-                |s, r| r.orders_ready(s.orders.exposure()?),
+                |s, r| r.live_orders_ready(&s.orders.ledger),
                 async |s| s.read_orders(&inst_id).await,
                 Self::read_account,
                 Self::wait_poll,
@@ -161,9 +157,10 @@ impl Session {
                 // Reconcile `Accepted` and any accepted amend (`sz`) BEFORE
                 // applying missed fills.
                 self.orders
-                    .reconcile_order_pre_fills(
+                    .apply_status(
                         &cl_ord_id,
                         item,
+                        crate::okx::orders::Source::Snapshot,
                         now_timestamp_ns(),
                         &mut order_events,
                     )
@@ -190,17 +187,6 @@ impl Session {
                         })?;
                 }
             }
-            self.orders
-                .settle_order_status(
-                    &cl_ord_id,
-                    status.as_ref(),
-                    now_timestamp_ns(),
-                    &mut order_events,
-                )
-                .map_err(|e| SessionEnd::Fatal {
-                    error: e,
-                    connected: true,
-                })?;
             if !order_events.is_empty() {
                 self.output.emit_all(order_events);
             }

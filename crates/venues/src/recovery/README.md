@@ -12,11 +12,11 @@ the same evidence leads to the same order events even when venues use
 different protocols.
 
 Extended, Travix, Lighter and QFEX submit order snapshots to the shared
-ledger during recovery. Bybit and Bitget use the ledger continuously for
-live updates and history. Ten other workers register outstanding orders
+ledger during recovery. Bybit, Bitget and OKX use the ledger continuously for
+live updates and history. Nine other workers register outstanding orders
 and publish events through their own trackers. Of these, Hyperliquid,
 Binance and Based account for modifies and report the projected position
-or balance to the manager. The other seven pass their reconciled book and
+or balance to the manager. The other six pass their reconciled book and
 account read through the [native tracker interface](native.rs). See the
 [venue policies](#venue-policies) and [six-venue comparison](venue-findings.md)
 for coverage and known limits.
@@ -108,7 +108,7 @@ position in each snapshot.
 | Coinbase | Live | Native | Cancel orders on the product, settle from history and verify a fresh listing and base balance. |
 | HelloTrade | Live | Native | Resolve sent orders from terminal history and price any missed quantity from cumulative notional. |
 | Kraken spot | Live | Native | Reconcile executions and order totals, then verify the pair is clear and the base balance matches. |
-| OKX | Live | Native | Resolve amendments before fills, verify the instrument is clear and re-arm automatic cancellation. |
+| OKX | Live | Streaming ledger | Resolve amendments before fills, verify the instrument is clear and re-arm automatic cancellation. |
 | Polymarket | Live | Native | Wait for failed trades to settle individually, verify the token book and balance, then restore the user socket and heartbeat. |
 | Aster | Tests only | `Keep` | Attribute trades by exchange order ID and verify the side when a client ID becomes available. |
 | KURU2 Relay | Tests only | `Kuru2` | Compare finalized account slots with the local slot book and require a verified signing-gate sweep on shutdown. |
@@ -144,7 +144,7 @@ during recovery before resuming. If evidence stays incomplete through the
 deadline, the worker stops and attempts a final cancel. Shutdown and socket
 management remain in each worker.
 
-## Bybit and Bitget
+## Bybit, Bitget and OKX
 
 Suppose a cancellation reports two filled size steps and only one execution
 of one step has arrived. The [streaming ledger](ledger/live.rs) holds the
@@ -159,10 +159,22 @@ emits acceptance before a fill and decides whether the remainder expires
 or confirms a pending cancel. Only a completed record can release the ID.
 Dropping the venue data leaves the ID outstanding.
 
-Bybit can close on full execution. Bitget also requires a terminal report.
+Bybit and OKX can close on full execution. Bitget also requires a terminal report.
 A Bitget execution missing its fee raises the minimum known filled quantity
-while the worker requests fee details. Both workers handle trade ID
+while the worker requests fee details. All three workers handle trade ID
 deduplication, fee conversion, position projection and transport retries.
+
+An OKX amendment changes a resting order in place. Monte assigns a new
+internal order ID to the replacement, while OKX keeps the same exchange
+order ID. The [ledger](ledger/live/amend.rs) tracks both IDs until it
+knows the outcome. A gateway acknowledgment alone leaves both outstanding.
+On success, the replacement inherits the original executions. On refusal,
+the original order still needs its own resolution.
+
+For example, suppose one lot has traded and a replacement asks for three
+more. OKX receives a total of four lots. If recovery confirms the amendment
+and a cancellation with two lots traded, the worker still needs one more
+execution. Replaying the first trade does not count twice.
 
 ## Workers with native order trackers
 
@@ -173,7 +185,7 @@ The ledger keeps the four executions. If a listing instead reports six,
 the worker must account for two more before resuming. A later empty listing
 cannot erase those missing executions.
 
-For the ten workers with native trackers, the tracker registers each outstanding order
+Each of the nine remaining trackers registers every outstanding order
 with the [ledger](exposure.rs), including pending cancellations and both
 requests in a replacement. During recovery the ledger observes events sent
 through [WorkerOutput](../worker.rs). If a tracker forgets an order,
@@ -192,7 +204,7 @@ The loop checks for socket updates between history reads. Bybit uses one
 deadline from the cancellation sweep through account verification.
 Other workers retain their protocol-specific polling sequences.
 
-The seven workers using the native tracker interface own
+The six workers using the native tracker interface own
 reconnection, cancellation, history pagination, attribution and publication
 of order events. The shared code makes the following decisions.
 
@@ -207,7 +219,7 @@ of order events. The shared code makes the following decisions.
 - Only after any required protection refresh and refusal of stale commands
   can the manager authorize trading.
 
-HelloTrade, Kraken spot and OKX also use the ledger's
+HelloTrade and Kraken spot also use the ledger's
 [fill progress](progress.rs) to validate exact terminal quantities.
 Bybit, Bitget, Coinbase, HelloTrade, Kraken spot and OKX stop when a sent
 placement remains unresolved through the deadline. A placement still in
@@ -241,11 +253,11 @@ schedule must preserve the outcome even if intermediate events differ.
   trackers and the shared manager, including delayed trade history.
   Aster exercises its offline V3 translation and checks
   ledger actions. No authenticated sessions or wall-clock sleeps are needed.
-- Bybit and Bitget feed the schedules through their order and fill handlers,
-  then verify the projected position and drain commands.
-  Atlas, Coinbase, HelloTrade, Kalshi, Kraken spot, OKX and Polymarket
+- Bybit, Bitget and OKX feed the schedules through their order and fill handlers,
+  then verify the projected position or balance and drain commands.
+  Atlas, Coinbase, HelloTrade, Kalshi, Kraken spot and Polymarket
   start from a submitted order in the venue tracker and replay normalized
-  reports and events through the ledger. These seven tests cover missing
+  reports and events through the ledger. These six tests cover missing
   rows and delayed executions. Their fixtures deduplicate trades before
   publication, so they do not test protocol parsing or native deduplication.
 - The model independently injects loss, shutdown, timeout and protection

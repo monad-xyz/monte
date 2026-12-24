@@ -2,7 +2,9 @@
 //! wire metadata needed to query it. Both pushes and history enter here before
 //! any order event can be published.
 use super::*;
+mod amend;
 use crate::worker::{Stamp, VenueEvent};
+pub(crate) use amend::Amend;
 use monte_execution::{ExecutionError, FillLiquidity, OrderEvent, RejectReason};
 
 #[derive(Clone, Copy, Debug)]
