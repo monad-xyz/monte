@@ -507,7 +507,8 @@ impl CategoryApp {
         };
         if accepted {
             market.last_book_received_ns = Some(received_timestamp_ns);
-            if starting || (snapshot && channel.is_incremental()) {
+            // A single depth recovering cannot seed late subscribers. Keep the pending image.
+            if starting {
                 market.next_image_ns = Some(next_image_ns(received_timestamp_ns));
             }
         } else if !market.books.values().any(SequencedLocalBook::is_synced) {
