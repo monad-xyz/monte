@@ -39,10 +39,15 @@ supporting arithmetic, comparisons, standard math functions, and lazy
   - `min(x, ...)`: minimum of one or more values.
   - `max(x, ...)`: maximum of one or more values.
   - `exp(x)`: $e^x$.
+  - `tanh(x)` smoothly bounds a value between `-1` and `1`. It stays finite
+    even when `exp(2 * x)` would overflow.
   - `abs(x)`: absolute value.
   - `clamp(x, lo, hi)`: `x` bounded to `[lo, hi]`. If `lo > hi` or any argument
     is `NaN`, the result is `NaN`.
   - `ln(x)`: natural logarithm.
+  - `log1p(x)` computes the natural logarithm of `1 + x` accurately even when
+    `x` is so small that `1 + x` rounds to `1`. Inputs `x <= -1` invalidate
+    the Expression.
   - `sqrt(x)`: square root.
   - `pow(x, y)`: $x^y$.
   - `sign(x)`: `-1.0` for negative values, `0.0` for zero, `1.0` for positive

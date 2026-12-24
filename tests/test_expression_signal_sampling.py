@@ -36,6 +36,14 @@ class ExpressionSignalSamplingTests(unittest.TestCase):
         fields = [
             Expression("exp(2 * s0)", [large]),
             Expression("ln(1 + s0)", [tiny]),
+            Expression("tanh(s0)", [large]),
+            Expression("tanh(-s0)", [large]),
+            Expression("tanh(s0)", [Constant(0.5)]),
+            # Scale before CSV formatting so the tiny result remains visible.
+            Expression("log1p(s0) / s0", [tiny]),
+            Expression("log1p(s0)", [Constant(-0.5)]),
+            Expression("log1p(s0)", [Constant(-1.0)]),
+            Expression("log1p(s0)", [Constant(-2.0)]),
         ]
         self.assert_samples(fields, "expression_transcendental.csv")
 

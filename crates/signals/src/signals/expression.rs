@@ -10,7 +10,7 @@
 //! - Supports numeric literals, variables, parentheses, `+`, `-`, `*`, `/`,
 //!   unary `-`, unary `!`, comparisons (`>`, `>=`, `<`, `<=`, `==`, `!=`), and
 //!   functions `min(...)`, `max(...)`, `exp(...)`, `abs(...)`, `clamp(...)`,
-//!   `ln(...)`, `sqrt(...)`, `pow(...)`, `sign(...)`, and
+//!   `ln(...)`, `log1p(...)`, `tanh(...)`, `sqrt(...)`, `pow(...)`, `sign(...)`, and
 //!   `if(condition, true_value, false_value)`.
 //! - Comparisons emit `1.0` for true and `0.0` for false.
 //! - Unary `!` emits `1.0` when its input is `0.0`, otherwise `0.0`.
@@ -56,6 +56,8 @@ enum Function {
     Abs,
     Clamp,
     Ln,
+    Log1p,
+    Tanh,
     Sqrt,
     Pow,
     Sign,
@@ -235,6 +237,8 @@ impl Expr {
                     args.get(2)?.eval(ctx, dependencies)?,
                 )),
                 Function::Ln => Some(libm::log(args.first()?.eval(ctx, dependencies)?)),
+                Function::Log1p => Some(libm::log1p(args.first()?.eval(ctx, dependencies)?)),
+                Function::Tanh => Some(libm::tanh(args.first()?.eval(ctx, dependencies)?)),
                 Function::Sqrt => Some(args.first()?.eval(ctx, dependencies)?.sqrt()),
                 Function::Pow => Some(libm::pow(
                     args.first()?.eval(ctx, dependencies)?,
@@ -615,6 +619,8 @@ impl Parser {
             "abs" => Function::Abs,
             "clamp" => Function::Clamp,
             "ln" => Function::Ln,
+            "log1p" => Function::Log1p,
+            "tanh" => Function::Tanh,
             "sqrt" => Function::Sqrt,
             "pow" => Function::Pow,
             "sign" => Function::Sign,
@@ -650,7 +656,9 @@ impl Parser {
             Function::Clamp if args.len() != 3 => {
                 Err("clamp requires exactly three arguments".to_owned())
             }
-            Function::Ln if args.len() != 1 => Err("ln requires exactly one argument".to_owned()),
+            Function::Ln | Function::Log1p | Function::Tanh if args.len() != 1 => {
+                Err(format!("{ident} requires exactly one argument"))
+            }
             Function::Sqrt if args.len() != 1 => {
                 Err("sqrt requires exactly one argument".to_owned())
             }

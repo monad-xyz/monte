@@ -439,6 +439,8 @@ fn rejects_functions_with_wrong_argument_count() {
         ("abs(1, 2)", "abs requires exactly one argument"),
         ("clamp(1, 2)", "clamp requires exactly three arguments"),
         ("ln()", "ln requires exactly one argument"),
+        ("log1p()", "log1p requires exactly one argument"),
+        ("tanh(1, 2)", "tanh requires exactly one argument"),
         ("sqrt(1, 2)", "sqrt requires exactly one argument"),
         ("pow(2)", "pow requires exactly two arguments"),
         ("sign()", "sign requires exactly one argument"),
