@@ -199,8 +199,9 @@ impl Session {
         &mut self,
         schedule: &mut SweepSchedule,
         unknown: &std::collections::HashSet<String>,
+        plan: Option<&GroupPlan>,
     ) -> Result<(), Interrupt> {
-        for (nonce, keys) in self.orders.take_invalidations(unknown) {
+        for (nonce, keys) in self.orders.take_invalidations(unknown, plan) {
             let body = self
                 .orders
                 .noop_body(nonce)
@@ -214,7 +215,10 @@ impl Session {
                 .await?;
             match reply {
                 Ok(response) if response == json!({"type":"default"}) => {
-                    eprintln!("Hyperliquid recovery noop accepted nonce={nonce} batch_size={}", keys.len());
+                    eprintln!(
+                        "Hyperliquid recovery noop accepted nonce={nonce} batch_size={}",
+                        keys.len()
+                    );
                     self.orders.record_invalidation(keys);
                 }
                 Ok(_) => eprintln!("Hyperliquid recovery noop unexpected response nonce={nonce}"),
@@ -292,7 +296,8 @@ impl Session {
         if !unknown.is_empty() {
             eprintln!("Hyperliquid recovery unknown placement IDs: {unknown:?}");
         }
-        self.invalidate_unknown(&mut schedule, &unknown).await?;
+        self.invalidate_unknown(&mut schedule, &unknown, None)
+            .await?;
         match self.fills_since(since, &mut schedule).await {
             Ok(fills) => {
                 let events = self
@@ -302,22 +307,29 @@ impl Session {
                 self.emit_venue_times();
                 self.output.emit_all(events);
                 self.orders.finish_history_read();
-                // Keep successful noops across failed reads. A sweep can
-                // widen the history window while a read is in flight.
-                if !self.orders.history_required() {
-                    let rejected = self.orders.release_invalidations(now_timestamp_ns());
-                    self.output.emit_all(rejected);
-                }
-                // Compare socket and REST trades in the same poll, even
-                // when the last missing fill arrives at the deadline.
-                if let Some(history) = history {
+                // Stage before releasing invalidations. Group trades can only be
+                // committed once the independent lost placements are resolved.
+                let staged = if let Some(history) = history {
                     let plan = self.stage_history(&history)?;
-                    if self.orders.has_open_orders()
-                        && plan.projected_position(&self.orders).is_some()
-                        && plan.confirmed_by(&self.orders.units().coin, &fills)
-                    {
-                        return Ok(Some(Staged { plan, history }));
+                    plan.confirmed_by(&self.orders.units().coin, &fills)
+                        .then_some(Staged { plan, history })
+                } else {
+                    None
+                };
+                if !self.orders.history_required() {
+                    let plan = staged.as_ref().map(|group| &group.plan);
+                    let rejected = self.orders.release_invalidations(now_timestamp_ns(), plan);
+                    self.output.emit_all(rejected);
+                    // Evidence covered by this plan may have blocked the first
+                    // attempt. A late noop needs a new fill read on the next pass.
+                    if plan.is_some() {
+                        self.invalidate_unknown(&mut schedule, &unknown, plan)
+                            .await?;
                     }
+                }
+                if self.orders.has_open_orders() {
+                    return Ok(staged
+                        .filter(|group| group.plan.projected_position(&self.orders).is_some()));
                 }
             }
             Err(error) => {

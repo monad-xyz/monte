@@ -1,7 +1,7 @@
 //! A fresh placement batch shares one action nonce. A successful competing
 //! noop can rule out the entire batch, never an individual modify version.
 
-use super::{Batch, Cloid, HyperliquidOrders, cloid_text};
+use super::{Batch, Cloid, GroupPlan, HyperliquidOrders, cloid_text};
 use monte_core::Timestamp;
 use monte_execution::{OrderEvent, RejectReason};
 use std::collections::HashSet;
@@ -18,10 +18,17 @@ impl HyperliquidOrders {
         }
     }
 
-    // These observations may belong to another batch. Defer both sending
-    // and releasing until ownership is resolved, preserving any noop proof.
-    fn invalidation_blocked(&self) -> bool {
-        !self.parked_fills.is_empty() || self.sweep_oids().next().is_some()
+    // A terminal modify group keeps its fills parked until account confirmation.
+    // Its REST-confirmed plan can explain those fills and observed IDs without
+    // committing inventory or releasing any of the group's reservations.
+    fn invalidation_blocked(&self, plan: Option<&GroupPlan>) -> bool {
+        let unexplained_fill = !self.parked_fills.is_empty()
+            && !plan.is_some_and(|group| group.covers_parked_fills(self));
+        let unresolved_order = self.sweep_oids().any(|oid| {
+            !self.recovery_book.observed(oid)
+                || plan.and_then(|group| group.terminal(oid)).is_none()
+        });
+        unexplained_fill || unresolved_order || self.recovery_book.check_fills(plan).is_err()
     }
 
     fn batch_unacknowledged(&self, keys: &[Cloid]) -> bool {
@@ -44,8 +51,9 @@ impl HyperliquidOrders {
     pub(crate) fn take_invalidations(
         &mut self,
         unknown: &HashSet<String>,
+        plan: Option<&GroupPlan>,
     ) -> Vec<(u64, Vec<Cloid>)> {
-        if self.invalidation_blocked() {
+        if self.pending_invalidations.is_empty() || self.invalidation_blocked(plan) {
             return Vec::new();
         }
         let mut ready = Vec::new();
@@ -72,8 +80,12 @@ impl HyperliquidOrders {
         self.confirmed_invalidations.push(keys);
     }
 
-    pub(crate) fn release_invalidations(&mut self, now: Timestamp) -> Vec<OrderEvent> {
-        if self.invalidation_blocked() {
+    pub(crate) fn release_invalidations(
+        &mut self,
+        now: Timestamp,
+        plan: Option<&GroupPlan>,
+    ) -> Vec<OrderEvent> {
+        if self.confirmed_invalidations.is_empty() || self.invalidation_blocked(plan) {
             return Vec::new();
         }
         std::mem::take(&mut self.confirmed_invalidations)

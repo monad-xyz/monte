@@ -183,10 +183,13 @@ order ID in an unanswered batch returns `unknownOid` in one pass and there
 is no conflicting evidence, recovery tries one `noop` using that batch's
 nonce. This action consumes the nonce without placing an order. Monte
 requires an explicit success and a subsequent successful fill read.
-While a fill awaits its order ID or a resting order is being reconciled,
-Monte keeps both pending batches and successful `noop` replies. Once those
-observations resolve, it rechecks every order in the batch. It never sends
-a second `noop` for that batch.
+Monte keeps pending batches and successful `noop` replies while it reconciles
+other orders. If a resting order appears only in a REST snapshot, Monte
+queries its venue order ID even while the batch is unresolved. When several
+identical modifies share a client ID, their history can account for a fill
+as a group. The group must match the fill history before that fill stops
+blocking invalidation. Monte still waits for account confirmation before
+booking the group’s trades. It never sends a second `noop` for the same batch.
 
 Confirmed invalidations produce `Reconnecting` rejections. They apply retry
 cooldowns without counting toward a strategy stop. A missing or ambiguous

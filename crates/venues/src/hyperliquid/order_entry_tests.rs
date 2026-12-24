@@ -3043,6 +3043,12 @@ impl MockApi {
                 } else {
                     body["type"].as_str().unwrap_or_default().to_owned()
                 };
+                let route = if route == "orderStatus" && body["oid"].is_u64() {
+                    let specific = format!("orderStatus:{}", body["oid"]);
+                    if shared.lock().unwrap().contains_key(&specific) { specific } else { route }
+                } else {
+                    route
+                };
                 if route == "userFillsByTime" {
                     shared_starts
                         .lock()
@@ -5662,14 +5668,14 @@ fn invalidation_requires_the_whole_fresh_batch_and_rechecks_evidence() {
         assert_eq!(payload["expiresAfter"], NOW / 1_000_000 + 10_000);
         assert!(book.lose_connection(NOW).is_empty());
         let mut unknown = std::collections::HashSet::from([cloid_text(cloid(1))]);
-        assert!(book.take_invalidations(&unknown).is_empty());
+        assert!(book.take_invalidations(&unknown, None).is_empty());
         unknown.insert(cloid_text(cloid(2)));
-        let batches = book.take_invalidations(&unknown);
+        let batches = book.take_invalidations(&unknown, None);
         assert_eq!(batches.len(), 1);
         let (nonce, keys) = &batches[0];
         assert_eq!(payload["nonce"], *nonce);
         assert_eq!(keys, &[cloid(1), cloid(2)]);
-        assert!(book.take_invalidations(&unknown).is_empty());
+        assert!(book.take_invalidations(&unknown, None).is_empty());
         match conflict {
             "accepted" => {
                 events(&mut book, update(cloid(1), 77, "open", "0.003", "0.003"));
@@ -5684,7 +5690,7 @@ fn invalidation_requires_the_whole_fresh_batch_and_rechecks_evidence() {
             _ => {}
         }
         book.record_invalidation(keys.clone());
-        let released = book.release_invalidations(NOW);
+        let released = book.release_invalidations(NOW, None);
         assert_eq!(released.len(), if conflict == "none" { 2 } else { 0 });
         assert_eq!(book.has_open_orders(), conflict != "none");
     }
@@ -5706,9 +5712,9 @@ fn invalidation_waits_for_an_unrelated_sweep_before_and_after_noop() {
     let unknown = (3..=8).map(|n| cloid_text(cloid(n))).collect();
 
     book.observe_resting(77, NOW / 1_000_000);
-    assert!(book.take_invalidations(&unknown).is_empty());
+    assert!(book.take_invalidations(&unknown, None).is_empty());
     events(&mut book, update(cloid(1), 77, "canceled", "0.003", "0.003"));
-    let mut ready = book.take_invalidations(&unknown);
+    let mut ready = book.take_invalidations(&unknown, None);
     assert_eq!(ready.len(), 1);
     let (nonce, keys) = ready.pop().unwrap();
     assert_eq!(batch[0]["request"]["payload"]["nonce"], nonce);
@@ -5716,17 +5722,47 @@ fn invalidation_waits_for_an_unrelated_sweep_before_and_after_noop() {
 
     book.observe_resting(78, NOW / 1_000_000);
     book.record_invalidation(keys);
-    assert!(book.release_invalidations(NOW).is_empty());
+    assert!(book.release_invalidations(NOW, None).is_empty());
     events(&mut book, update(cloid(2), 78, "canceled", "0.003", "0.003"));
-    assert!(book.take_invalidations(&unknown).is_empty());
-    let rejected = book.release_invalidations(NOW);
+    assert!(book.take_invalidations(&unknown, None).is_empty());
+    let rejected = book.release_invalidations(NOW, None);
     assert_eq!(rejected.len(), 6);
     assert!(rejected.iter().all(|event| matches!(
         event,
         OrderEvent::Rejected { reason: RejectReason::Reconnecting(_), .. }
     )));
-    assert!(book.release_invalidations(NOW).is_empty());
+    assert!(book.release_invalidations(NOW, None).is_empty());
     assert!(!book.has_open_orders());
+}
+
+#[test]
+fn invalidation_exempts_only_the_observed_ids_covered_by_modify_history() {
+    let mut book = unanswered_requotes();
+    book.invalidate_placements = true;
+    book.submit(&submit("lost", Side::Sell, 60_100., 0.003), NOW).unwrap();
+    let post = posts(&mut book).remove(0);
+    let unknown = [action(&post)["orders"][0]["c"].as_str().unwrap().to_owned()]
+        .into_iter().collect();
+    book.lose_connection(NOW);
+    book.observe_resting(80, NOW / 1_000_000);
+    let mut open = canceled_untracked(80);
+    open["order"]["status"] = json!("open");
+    book.settle(&open, NOW).unwrap();
+    assert!(book.unexpected_oids().next().is_none());
+    let history = Value::Array((78..=81).map(|oid| requote_row(oid, "canceled")).collect());
+    let plan = book.stage_history(&history, NOW, &mut vec![]).unwrap();
+    assert!(plan.confirmed_by("BTC", &[]));
+    assert!(book.take_invalidations(&unknown, None).is_empty());
+    let ready = book.take_invalidations(&unknown, Some(&plan));
+    assert_eq!(ready.len(), 1);
+    book.record_invalidation(ready[0].1.clone());
+    book.observe_resting(900, NOW / 1_000_000);
+    assert!(book.release_invalidations(NOW, Some(&plan)).is_empty());
+    book.settle(&canceled_untracked(900), NOW).unwrap();
+    assert_eq!(book.release_invalidations(NOW, Some(&plan)).len(), 1);
+    assert_eq!(plan.projected_position(&book), Some(0));
+    assert!(!book.reconcile_resting(Some(&plan)));
+    book.check_settled_fills(Some(&plan)).unwrap();
 }
 
 #[test]
@@ -5740,13 +5776,13 @@ fn invalidation_survives_a_fill_parked_at_disconnect() {
     events(&mut book, fills(vec![fill_json(77, 1, "B", "0.003", false)]));
     book.lose_connection(NOW);
     let unknown = [cloid_text(cloid(2))].into_iter().collect();
-    assert!(book.take_invalidations(&unknown).is_empty());
+    assert!(book.take_invalidations(&unknown, None).is_empty());
     events(&mut book, update(cloid(1), 77, "filled", "0.003", "0"));
-    let ready = book.take_invalidations(&unknown);
+    let ready = book.take_invalidations(&unknown, None);
     assert_eq!(ready.len(), 1);
     assert_eq!(ready[0].1, vec![cloid(2)]);
     book.record_invalidation(ready[0].1.clone());
-    assert_eq!(book.release_invalidations(NOW).len(), 1);
+    assert_eq!(book.release_invalidations(NOW, None).len(), 1);
     assert!(!book.has_open_orders());
 }
 
@@ -5764,7 +5800,7 @@ fn invalidation_excludes_modifies_and_unwritten_posts() {
     assert_eq!(book.take_posts(NOW).unwrap().len(), 1);
     assert_eq!(book.lose_connection(NOW).len(), 1);
     let unknown = (1..=3).map(|n| cloid_text(cloid(n))).collect();
-    assert!(book.take_invalidations(&unknown).is_empty());
+    assert!(book.take_invalidations(&unknown, None).is_empty());
 }
 
 #[test]
@@ -5842,6 +5878,38 @@ fn placement_invalidation_requires_explicit_testnet_success_and_reconciliation()
             usize::from(case != "mainnet")
         );
     }
+}
+
+#[test]
+fn invalidation_queries_a_rest_only_order_before_projecting_position() {
+    let socket = MockSocket::missing_order();
+    let api = MockApi::start();
+    let mut config = live_config(&socket, &api);
+    config.mainnet = false;
+    config.testnet_placement_invalidation = true;
+    let mut venue = spawn(config, Duration::from_secs(3)).unwrap();
+    api.expect_action("scheduleCancel");
+    venue.submit(submit("lost", Side::Buy, 60_000.0, 0.001)).unwrap();
+    socket.expect("order");
+    api.reply("exchange:noop", json!({"status":"ok","response":{"type":"default"}}));
+    api.reply("orderStatus:900", canceled_untracked(900));
+    api.replies("openOrders", vec![json!([{"coin":"BTC","oid":900}]), json!([])]);
+    // A sweep discovers an unrelated venue ID while the noop is in flight.
+    // Neither the socket nor subsequent open-order snapshots mention it again.
+    let hold = api.hold_route("exchange:noop");
+    socket.close();
+    socket.expect("cancelByCloid");
+    api.expect_action("noop");
+    assert_eq!(api.expect_action("cancel")["action"]["cancels"][0]["o"], 900);
+    drop(hold);
+    api.expect_action("scheduleCancel");
+    let recovered = wait_for_events(&mut venue, |events| !events.is_empty());
+    assert!(matches!(recovered.as_slice(), [OrderEvent::Rejected {
+        reason: RejectReason::Reconnecting(_), ..
+    }]));
+    assert_eq!(api.route_count("exchange:noop"), 1);
+    assert_eq!(api.route_count("orderStatus:900"), 1);
+    venue.check_health().unwrap();
 }
 
 #[test]
@@ -5948,14 +6016,25 @@ fn recovery_resumes_after_repeated_prices_and_lost_modify_replies() {
     }
 }
 
+#[test]
+fn invalidation_and_terminal_modifies_recover_together() {
+    // The trade can block the initial noop or arrive on the fill read after it.
+    recover_repeated_prices("parked before noop");
+    recover_repeated_prices("parked after noop");
+}
+
 fn recover_repeated_prices(case: &str) {
+    let lost = matches!(case, "parked before noop" | "parked after noop");
     let traded = case != "unfilled";
     let full = case == "full";
     let failure = matches!(case, "conflict" | "wrong position");
     let socket = MockSocket::missing_order();
     let api = MockApi::start();
+    let mut config = live_config(&socket, &api);
+    config.mainnet = !lost;
+    config.testnet_placement_invalidation = lost;
     let mut venue = spawn(
-        live_config(&socket, &api),
+        config,
         if failure {
             Duration::from_millis(300)
         } else {
@@ -5980,7 +6059,12 @@ fn recover_repeated_prices(case: &str) {
     }
     let mut terminal = update(cloid(1), 77, "canceled", "0.003", "0.003")["data"][0].clone();
     terminal["order"]["cloid"] = wire.clone();
-    api.reply("orderStatus", json!({"status":"order","order":terminal}));
+    api.reply("orderStatus:77", json!({"status":"order","order":terminal}));
+    if lost {
+        venue.submit(submit("lost", Side::Sell, 60_100., 0.003)).unwrap();
+        socket.expect("order");
+        api.reply("exchange:noop", json!({"status":"ok","response":{"type":"default"}}));
+    }
     let mut history = Vec::new();
     for oid in (78..=81).rev() {
         for status in ["canceled", "open"] {
@@ -6000,6 +6084,9 @@ fn recover_repeated_prices(case: &str) {
         let size = if full { "0.003" } else { "0.001" };
         let mut trade = fill_json(80, 91, "B", size, false);
         api.reply("userFillsByTime", json!([trade, trade]));
+        if case == "parked before noop" {
+            socket.send_and_flush(fills(vec![trade.clone()]));
+        }
         if case == "conflict" {
             trade["fee"] = json!("0.1");
             socket.send(fills(vec![trade]));
@@ -6034,13 +6121,24 @@ fn recover_repeated_prices(case: &str) {
         return;
     }
     api.expect_action("scheduleCancel");
-    assert_eq!(api.route_count("historicalOrders"), 1);
+    if case == "parked before noop" {
+        assert!(api.route_count("historicalOrders") >= 2);
+    } else {
+        assert_eq!(api.route_count("historicalOrders"), 1);
+    }
+    assert_eq!(api.route_count("exchange:noop"), usize::from(lost));
     for (route, count) in checks.into_iter().zip(before) {
         assert!(api.route_count(route) > count, "missing {route}");
     }
     // Group events commit after the re-arm reply and final socket drain.
-    let recovered = wait_for_events(&mut venue, |events| events.len() >= 5 + usize::from(traded));
-    assert_eq!(recovered.len(), 5 + usize::from(traded));
+    let expected = 5 + usize::from(traded) + usize::from(lost);
+    let recovered = wait_for_events(&mut venue, |events| events.len() >= expected);
+    assert_eq!(recovered.len(), expected);
+    if lost {
+        assert!(recovered.iter().any(|event| matches!(event, OrderEvent::Rejected {
+            internal_order_id, reason: RejectReason::Reconnecting(_), ..
+        } if internal_order_id.as_str() == "lost")));
+    }
     assert_eq!(
         recovered
             .iter()
