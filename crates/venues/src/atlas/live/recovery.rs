@@ -236,7 +236,7 @@ impl Session {
 
     /// Apply the replayed reports until no ended order waits for fills.
     async fn await_fills(&mut self, deadline: Instant) -> Result<(), SessionEnd> {
-        while self.orders.awaiting_fills() {
+        while self.orders.awaiting_evidence() {
             tokio::select! {
                 command = self.commands.recv() => {
                     let Some(command) = command else {

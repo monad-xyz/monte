@@ -1593,3 +1593,53 @@ fn generated_native_recovery_history() {
     send_one(&mut orders, gtc("test", Side::Buy, 70000., 0.5));
     orders.exposure().unwrap().replay(0.1);
 }
+
+#[test]
+fn resting_placement_waits_for_executions_even_when_cancel_succeeds() {
+    let mut orders = orders();
+    let (id, order) = send_one(&mut orders, gtc("q1", Side::Buy, 70_000.0, 0.5));
+    let cl = &order.client_order_id;
+    orders
+        .on_reply(id, Reply::Result(ack(cl, "0.5", "0.2", "0.3", 9)), NOW)
+        .unwrap();
+    assert!(orders.awaiting_fills());
+    assert_eq!(orders.cancel(&cancel("q1")), CancelAction::Queued);
+    let cancel_id = orders.take_sends(NOW)[0].id;
+    let events = orders
+        .on_reply(
+            cancel_id,
+            Reply::Result(json!({"type":"cancelApplied","txId":"0xdef"})),
+            NOW,
+        )
+        .unwrap();
+    assert!(events.is_empty());
+    assert!(orders.awaiting_evidence());
+    let mut stream = Stream::new();
+    let report = json!({"orderId":"perp:1:9","clOrdId":cl,"status":"cancelled","filledSize":"0.2","remainingSize":"0"});
+    assert!(frame_events(&mut orders, stream.order(report)).is_empty());
+    let events = frame_events(&mut orders, stream.fill(fill("t1", cl, "buy", "0.2")));
+    assert!(
+        matches!(&events[..], [OrderEvent::Filled { left_book:false, .. }, OrderEvent::CancelAccepted {transaction_hash:Some(tx),..}] if tx == "0xdef")
+    );
+    assert!(!orders.awaiting_evidence());
+}
+
+#[test]
+fn invalid_fill_does_not_consume_trade_id_or_move_position() {
+    let mut orders = orders();
+    let (id, order) = send_one(&mut orders, gtc("q1", Side::Buy, 70_000., 0.5));
+    let cl = &order.client_order_id;
+    orders
+        .on_reply(id, Reply::Result(ack(cl, "0.5", "0", "0.5", 9)), NOW)
+        .unwrap();
+    assert!(orders.on_fill(&fill("t", cl, "buy", "0.6"), NOW).is_err());
+    assert_eq!(orders.position(), 0);
+    assert_eq!(
+        orders
+            .on_fill(&fill("t", cl, "buy", "0.5"), NOW)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(orders.position(), 50_000_000);
+}

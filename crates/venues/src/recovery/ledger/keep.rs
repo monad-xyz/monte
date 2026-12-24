@@ -45,6 +45,22 @@ impl Order {
         Ok(())
     }
 
+    /// Capture a live order at disconnect. Executions buffered behind an
+    /// unanswered placement are still owed to the strategy.
+    pub(crate) fn tracked(&self, step: f64) -> Tracked<u64> {
+        let accepted = self.venue().is_some();
+        Tracked {
+            side: self.side,
+            step,
+            quantity: self.quantity,
+            executed: if accepted { self.fills.executed() } else { 0 },
+            reported: self.fills.reported().max(self.fills.executed()),
+            terminal: self.fills.total().is_some(),
+            accepted,
+            cancel_pending: self.cancel_pending,
+        }
+    }
+
     pub(crate) fn execute(
         &mut self,
         fill: &Fill,
