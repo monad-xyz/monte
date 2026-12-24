@@ -880,6 +880,38 @@ fn order_reference_aliases_must_agree() {
 }
 
 #[test]
+fn runtime_preserves_order_reference_entries_for_validation() {
+    let load = |entries: &str| {
+        let strategy = strategy_with(&format!(r#""order_reference_price": {{{entries}}}"#));
+        RuntimeConfig::from_json(&valid_runtime_json_with_strategy(&strategy))
+    };
+    for (entries, instrument) in [
+        (
+            r#""KURU2.MONUSDC":"Midpoint:okx","KURU2.MONUSDC":"LinearCombination:fair""#,
+            "KURU2.MONUSDC",
+        ),
+        (
+            r#""KURU.MONUSDC":"Midpoint:okx","KURU1.MONUSDC":"LinearCombination:fair""#,
+            "KURU1.MONUSDC",
+        ),
+    ] {
+        assert_json_error_contains(
+            load(entries),
+            &format!("strategy: conflicting order_reference_price for {instrument}"),
+        );
+    }
+    let same = load(r#""KURU2.MONUSDC":"Midpoint:okx","KURU2.MONUSDC":"Midpoint:okx""#).unwrap();
+    assert_eq!(
+        same.strategy
+            .order_reference_price
+            .unwrap()
+            .signal_ids()
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn validates_order_reference_price() {
     for value in [r#""Midpoint:okx""#, r#"{"KURU2.MONUSDC":"Midpoint:okx"}"#] {
         let config = StrategyConfig::from_json(&strategy_with(&format!(

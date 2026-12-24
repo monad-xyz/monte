@@ -727,7 +727,10 @@ fn deserialize_strategy<'de, D>(deserializer: D) -> Result<StrategyConfig, D::Er
 where
     D: Deserializer<'de>,
 {
-    actor_config::from_value_at("strategy", Value::deserialize(deserializer)?)
+    // A Value would collapse duplicate instrument keys before the order
+    // reference validator could check that their Signal IDs agree.
+    StrategyConfig::deserialize(deserializer)
+        .map_err(|error| de::Error::custom(format!("strategy: {error}")))
 }
 
 fn deserialize_pnl_monitor_params<'de, D>(deserializer: D) -> Result<PnlMonitorParams, D::Error>
