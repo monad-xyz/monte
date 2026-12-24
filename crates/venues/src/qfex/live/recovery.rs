@@ -76,14 +76,22 @@ impl QfexSession {
                     &self.output,
                     VENUE_NAME,
                     async || {
-                        open_authenticated_socket(&self.config, LiveFrames::Recovery(frames)).await
+                        // Only transport errors should trigger another connection attempt.
+                        match open_authenticated_socket(&self.config, LiveFrames::Recovery(frames))
+                            .await
+                        {
+                            Ok(socket) => Ok(Ok(socket)),
+                            Err(SocketError::Retry(reason)) => Err(reason),
+                            Err(SocketError::Liquidation(reason)) => Ok(Err(reason)),
+                        }
                     },
                 )
                 .await;
                 self.socket = Some(
                     result
                         .ok_or(Interrupt::Shutdown)?
-                        .map_err(Interrupt::Lost)?,
+                        .map_err(Interrupt::Lost)?
+                        .map_err(|reason| Interrupt::Failed(ExecutionError::new(reason)))?,
                 );
                 recovery
                     .episode
@@ -116,10 +124,10 @@ impl QfexSession {
                     }
                 }
                 let lost = match active.as_ref().err().or(trades.as_ref().err()) {
-                    Some(QueryError::Liquidation(reason)) => {
+                    Some(SocketError::Liquidation(reason)) => {
                         return Err(Interrupt::Failed(ExecutionError::new(*reason)));
                     }
-                    Some(QueryError::Retry(reason)) => Some(reason.clone()),
+                    Some(SocketError::Retry(reason)) => Some(reason.clone()),
                     None => None,
                 };
                 let trades = if active.is_ok() { trades.ok() } else { None };
@@ -160,7 +168,9 @@ impl QfexSession {
                     let msg = serde_json::from_str(&text).map_err(|e| {
                         Interrupt::Failed(ExecutionError::new(format!("invalid QFEX frame: {e}")))
                     })?;
-                    LiveFrames::Recovery(frames).observe(&msg);
+                    LiveFrames::Recovery(frames)
+                        .observe(&msg)
+                        .map_err(|err| Interrupt::Failed(ExecutionError::new(err.message())))?;
                 }
                 if !frames.is_empty() {
                     recovery.episode.invalidate().map_err(Interrupt::Failed)?;

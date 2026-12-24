@@ -49,6 +49,7 @@ struct FakeState {
     drop_after_next_cancel: bool,
     delayed_cancel: Option<String>,
     cancel_after_trade_response: bool,
+    notice_after_trades: Option<Value>,
     /// If set, auto-fill the order when `drop_after_next_add` fires (simulating missed fill across disconnect)
     fill_on_drop_qty: Option<(f64, f64)>,
     /// Drop this many connections that ask for open orders
@@ -305,6 +306,9 @@ impl FakeServer {
                                         if !st.lock().unwrap().cancel_after_trade_response {
                                             frames.reverse();
                                         }
+                                    }
+                                    if let Some(frame) = st.lock().unwrap().notice_after_trades.take() {
+                                        frames.push(frame);
                                     }
                                     for frame in frames {
                                         ws.feed(Message::Text(frame.to_string().into())).await.unwrap();
@@ -612,6 +616,24 @@ fn startup_reports_liquidation_when_subscription_disconnects_before_cleanup() {
 }
 
 #[test]
+fn startup_reports_liquidation_when_cleanup_stalls() {
+    let server = FakeServer::start(FakeState {
+        notice: Some(("get_user_orders", order_liquidation(), AfterNotice::Stall)),
+        ..Default::default()
+    });
+    let error = super::live::connect_with_startup_timeout(
+        server.config(),
+        RecoveryLimits::default(),
+        Duration::from_secs(3),
+    )
+    .err()
+    .expect("a stalled sweep must prevent startup");
+    assert!(error.message().contains("USER_IN_LIQUIDATION"), "{error}");
+    assert!(error.message().contains("cleanup unconfirmed"), "{error}");
+    assert!(error.message().contains("order query timed out"), "{error}");
+}
+
+#[test]
 fn startup_liquidation_still_cancels_own_orders_before_refusing_to_trade() {
     for (command, notice) in [
         ("get_user_orders", order_liquidation()),
@@ -882,17 +904,22 @@ fn reconnect_recovery_survives_losing_the_new_connection() {
 
 #[test]
 fn liquidation_before_recovery_socket_loss_stops_the_worker() {
-    for query in ["get_user_orders", "get_user_trades"] {
+    for query in ["subscribe", "get_user_orders", "get_user_trades"] {
         assert_liquidation_stops_recovery(query, true, order_liquidation());
     }
 }
 
 #[test]
 fn liquidation_stops_recovery_without_waiting_for_a_query_reply() {
-    for query in ["get_user_orders", "get_user_trades"] {
+    for query in ["subscribe", "get_user_orders", "get_user_trades"] {
         assert_liquidation_stops_recovery(query, false, order_liquidation());
         assert_liquidation_stops_recovery(query, false, fill_liquidation());
     }
+}
+
+#[test]
+fn liquidation_after_trade_reply_stops_recovery_before_another_query() {
+    assert_liquidation_stops_recovery("after_trades", false, fill_liquidation());
 }
 
 fn fill_liquidation() -> Value {
@@ -920,7 +947,11 @@ fn assert_liquidation_stops_recovery(query: &'static str, close: bool, frame: Va
     } else {
         AfterNotice::Stall
     };
-    server.state.lock().unwrap().notice = Some((query, frame, after));
+    if query == "after_trades" {
+        server.state.lock().unwrap().notice_after_trades = Some(frame);
+    } else {
+        server.state.lock().unwrap().notice = Some((query, frame, after));
+    }
     venue
         .submit(submit_req("ord-drop", Side::Buy, 200.0, 1.25, true))
         .unwrap();
@@ -937,7 +968,19 @@ fn assert_liquidation_stops_recovery(query: &'static str, close: bool, frame: Va
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(server.state.lock().unwrap().ws_connections, 2);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.ws_connections, 2);
+    if query == "after_trades" {
+        // One startup snapshot and one recovery snapshot.
+        assert_eq!(
+            state
+                .received_commands
+                .iter()
+                .filter(|cmd| cmd["type"] == "get_user_orders")
+                .count(),
+            2
+        );
+    }
 }
 
 #[test]
