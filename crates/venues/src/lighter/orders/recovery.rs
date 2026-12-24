@@ -16,17 +16,15 @@ use tokio::time::Instant;
 #[derive(Clone, Debug)]
 pub(super) struct Placement {
     hash: String,
-    nonce: i64,
-    sweeps: Vec<String>,
+    key_nonce: (usize, i64),
     pub(super) outcome: Option<Outcome>,
 }
 
 impl Placement {
-    pub(super) fn new(tx: &SignedTx) -> Self {
+    pub(super) fn new(key: usize, tx: &SignedTx) -> Self {
         Self {
             hash: tx.hash.clone(),
-            nonce: tx.nonce,
-            sweeps: Vec::new(),
+            key_nonce: (key, tx.nonce),
             outcome: None,
         }
     }
@@ -59,31 +57,66 @@ impl Outcome {
     }
 }
 
+// Indexed by signed hash for the entire episode, independently of whether
+// the placement sharing this nonce is still in the live order tracker.
+pub(super) struct SweepEvidence {
+    key_nonce: (usize, i64),
+    submission: Submission,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Submission {
+    Accepted,
+    Unknown,
+    Refused,
+}
+
 impl LighterOrders {
     pub(super) fn remember_sweep(&mut self, key: usize, txs: &[SignedTx]) {
-        self.sweep_keys
-            .extend(txs.iter().map(|tx| (tx.hash.clone(), key)));
-        for order in self.orders.values_mut().filter(|o| o.key == key) {
-            if let Some(p) = &mut order.placement
-                && let Some(tx) = txs.iter().find(|tx| tx.nonce == p.nonce)
-            {
-                p.sweeps.push(tx.hash.clone());
+        for tx in txs {
+            self.sweeps.insert(
+                tx.hash.clone(),
+                SweepEvidence {
+                    key_nonce: (key, tx.nonce),
+                    submission: Submission::Unknown,
+                },
+            );
+        }
+    }
+
+    // Transport failures leave the submission unknown. A receipt affects
+    // lookup priority only and never establishes nonce consumption.
+    pub(in crate::lighter) fn sweep_reply(&mut self, batch: &OutgoingBatch, reply: &SendReply) {
+        for tx in &batch.txs {
+            if let Some(sweep) = self.sweeps.get_mut(&tx.hash) {
+                sweep.submission = match reply {
+                    SendReply::Accepted(_) => Submission::Accepted,
+                    SendReply::Refused { .. } => Submission::Refused,
+                };
             }
         }
     }
 
+    // Live reports can still arrive after recovery has drained.
     pub(super) fn finish_sweep(&mut self, hash: &str, status: i64) {
-        if !matches!(status, 0 | 2) {
-            return;
-        }
-        if let Some(key) = self.sweep_keys.remove(hash)
+        if matches!(status, 0 | 2)
+            && let Some(sweep) = self.sweeps.remove(hash)
             && status == 0
         {
-            self.keys[key].next_nonce = None;
+            self.keys[sweep.key_nonce.0].next_nonce = None;
         }
     }
 
     fn unresolved_hashes(&self, terminal: &HashSet<String>) -> Vec<String> {
+        let mut candidates = HashMap::<_, Vec<_>>::new();
+        for (hash, sweep) in &self.sweeps {
+            if sweep.submission != Submission::Refused && !terminal.contains(hash) {
+                candidates
+                    .entry(sweep.key_nonce)
+                    .or_default()
+                    .push((sweep.submission, hash));
+            }
+        }
         // Give each order one chance within the episode budget before
         // spending a second request on any order.
         let mut first = Vec::new();
@@ -94,11 +127,12 @@ impl LighterOrders {
             .filter(|o| !o.accepted)
             .filter_map(|o| o.placement.as_ref())
         {
-            let mut hashes = p
-                .sweeps
-                .iter()
-                .chain([&p.hash])
-                .filter(|h| !terminal.contains(*h));
+            let mut cancels = candidates.remove(&p.key_nonce).unwrap_or_default();
+            cancels.sort_by_key(|(submission, _)| *submission != Submission::Accepted);
+            let mut hashes = cancels
+                .into_iter()
+                .map(|(_, hash)| hash)
+                .chain((!terminal.contains(&p.hash)).then_some(&p.hash));
             if let Some(hash) = hashes.next() {
                 first.push(hash.clone());
                 alternatives.extend(hashes.cloned());
@@ -121,13 +155,10 @@ struct Identity {
 }
 
 impl Placement {
-    fn tracks(&self, hash: &str) -> bool {
-        self.hash == hash || self.sweeps.iter().any(|h| h == hash)
-    }
-
     fn transaction(
         &mut self,
         hash: &str,
+        sweep: Option<&SweepEvidence>,
         status: i64,
         tx: &Value,
         terminal: &mut HashSet<String>,
@@ -142,15 +173,8 @@ impl Placement {
                 },
                 _ => return Ok(None),
             }
-        } else if self.sweeps.iter().any(|h| h == hash) {
-            match status {
-                0 => {
-                    terminal.insert(hash.to_owned());
-                    return Ok(None);
-                }
-                2 => Outcome::Swept(hash.to_owned()),
-                _ => return Ok(None),
-            }
+        } else if status == 2 && sweep.is_some_and(|s| s.key_nonce == self.key_nonce) {
+            Outcome::Swept(hash.to_owned())
         } else {
             return Ok(None);
         };
@@ -165,7 +189,7 @@ impl Placement {
             Outcome::Success | Outcome::AppliedUnknown => None,
         };
         outcome.merge(&mut self.outcome)?;
-        if !matches!(self.outcome, Some(Outcome::AppliedUnknown)) {
+        if hash == self.hash && !matches!(self.outcome, Some(Outcome::AppliedUnknown)) {
             terminal.insert(hash.to_owned());
         }
         Ok(rejection)
@@ -212,7 +236,7 @@ impl Recovery {
         orders: &mut LighterOrders,
         limits: RecoveryLimits,
     ) -> Result<Self, ExecutionError> {
-        orders.sweep_keys.clear();
+        orders.sweeps.clear();
         let mut seeds = Vec::new();
         let mut identities = HashMap::new();
         let mut terminal = HashMap::new();
@@ -318,10 +342,11 @@ impl Recovery {
                         return false;
                     };
                     matches!(status, 0 | 2)
-                        && (orders.sweep_keys.contains_key(hash)
-                            || self.identities.values().any(|id| {
-                                id.placement.as_ref().is_some_and(|p| p.tracks(hash))
-                            }))
+                        && (orders.sweeps.contains_key(hash)
+                            || self
+                                .identities
+                                .values()
+                                .any(|id| id.placement.as_ref().is_some_and(|p| p.hash == hash)))
                 }));
             }
             return;
@@ -340,6 +365,12 @@ impl Recovery {
         {
             pending.append(rows);
         }
+    }
+
+    pub(in crate::lighter) fn finish(self, orders: &mut LighterOrders) {
+        orders.sweeps.retain(|hash, sweep| {
+            sweep.submission != Submission::Refused && !self.terminal_hashes.contains(hash)
+        });
     }
 
     pub(in crate::lighter) fn lookup_hashes(&self, orders: &LighterOrders) -> Vec<String> {
@@ -444,26 +475,26 @@ impl Recovery {
                 snapshot.orders.push((id.clone(), observation));
             }
         }
-        // Snapshot newly signed sweep hashes before publishing any events.
-        // The live order may disappear on this pass, but a later frame can
-        // still contradict its outcome until the final drain.
-        for (&index, order) in &orders.orders {
-            if let Some(p) = &order.placement
-                && let Some(saved) = &mut self.identities.get_mut(&index).unwrap().placement
-            {
-                saved.sweeps.clone_from(&p.sweeps);
-            }
-        }
         for tx in self.transactions.drain(..) {
             let Some((hash, status)) = transaction_status(&tx) else {
                 continue;
             };
-            orders.finish_sweep(hash, status);
+            let sweep = orders.sweeps.get(hash);
+            if let Some(sweep) = sweep
+                && matches!(status, 0 | 2)
+            {
+                // A replay of a drop must not invalidate a refreshed nonce.
+                let first = self.terminal_hashes.insert(hash.to_owned());
+                if first && status == 0 {
+                    orders.keys[sweep.key_nonce.0].next_nonce = None;
+                }
+            }
             for identity in self.identities.values_mut() {
                 let Some(p) = &mut identity.placement else {
                     continue;
                 };
-                let Some(reason) = p.transaction(hash, status, &tx, &mut self.terminal_hashes)?
+                let Some(reason) =
+                    p.transaction(hash, sweep, status, &tx, &mut self.terminal_hashes)?
                 else {
                     continue;
                 };

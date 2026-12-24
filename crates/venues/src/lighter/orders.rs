@@ -328,7 +328,7 @@ pub(crate) struct LighterOrders {
     executing: HashMap<String, (usize, Carried)>,
     /// A recovery cancel can drop even after trading resumes. Keep its signing
     /// key until the outcome arrives or the next recovery refreshes nonces.
-    sweep_keys: HashMap<String, usize>,
+    sweeps: HashMap<String, recovery::SweepEvidence>,
     /// Startup seeds only IDs. For trades counted by this session, keep
     /// the execution after its order and recovery episode have ended.
     seen_trades: HashMap<i64, Option<updates::Execution>>,
@@ -356,7 +356,7 @@ impl LighterOrders {
             queued_cancel_all: false,
             in_flight: VecDeque::new(),
             executing: HashMap::new(),
-            sweep_keys: HashMap::new(),
+            sweeps: HashMap::new(),
             seen_trades: HashMap::new(),
             position: 0,
         }
@@ -854,7 +854,7 @@ impl LighterOrders {
                 }
                 Carried::Place(index) => {
                     let order = self.orders.get_mut(&index).unwrap();
-                    order.placement = Some(recovery::Placement::new(&signed));
+                    order.placement = Some(recovery::Placement::new(key, &signed));
                     requests.push(order.internal_order_id.clone());
                 }
             }

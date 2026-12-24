@@ -64,7 +64,7 @@ impl Session {
         let mut recovery = Recovery::start(&mut self.orders, self.limits).map_err(fatal)?;
         let mut mismatch = None;
         let mut remaining = MAX_LOOKUPS;
-        let mut lookups = std::collections::VecDeque::new();
+        let mut attempted = std::collections::HashSet::new();
         while let Some(step) = recovery.episode.step {
             let deadline = recovery.episode.deadline();
             let expired = || fatal(ExecutionError::new("Lighter recovery deadline exceeded"));
@@ -211,14 +211,16 @@ impl Session {
                     self.monitor(&mut recovery, poll, pending::<()>()).await?;
                     continue;
                 }
-                let hashes = recovery.lookup_hashes(&self.orders);
-                lookups.retain(|h| hashes.contains(h));
-                if lookups.is_empty() {
-                    lookups.extend(hashes);
+                // Recompute priorities after each sweep. A newly accepted retry
+                // can now outrank a fallback queued before the last reconnect.
+                let mut batch = recovery.lookup_hashes(&self.orders);
+                if batch.iter().all(|hash| attempted.contains(hash)) {
+                    attempted.clear();
                 }
-                let count = lookups.len().min(LOOKUPS_PER_POLL).min(remaining);
-                remaining -= count;
-                let batch: Vec<_> = lookups.drain(..count).collect();
+                batch.retain(|hash| !attempted.contains(hash));
+                batch.truncate(LOOKUPS_PER_POLL.min(remaining));
+                remaining -= batch.len();
+                attempted.extend(batch.iter().cloned());
                 let rest = self.rest.clone();
                 let mut replies = Vec::new();
                 let lookup = async {
@@ -240,6 +242,7 @@ impl Session {
                 }
             }
         }
+        recovery.finish(&mut self.orders);
         self.last_frame = Instant::now();
         self.opened = Instant::now();
         eprintln!(
@@ -436,7 +439,9 @@ async fn sweep_indexes(
                 .lock()
                 .await
                 .cancel_indexes(key, chunk, now_timestamp_ns())?;
-            if let super::SendReply::Refused { code, message } = rest.send(&batch).await? {
+            let reply = rest.send(&batch).await?;
+            orders.lock().await.sweep_reply(&batch, &reply);
+            if let super::SendReply::Refused { code, message } = reply {
                 return Err(format!(
                     "Lighter refused recovery cancels ({code:?}): {message}"
                 ));

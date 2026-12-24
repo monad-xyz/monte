@@ -4520,7 +4520,7 @@ fn live_placement_outcome_survives_disconnect_before_order_ack() {
 }
 
 #[test]
-fn full_split_batch_checks_each_matching_cancel_before_placement_fallbacks() {
+fn full_split_batch_checks_accepted_retries_before_placement_fallbacks() {
     let mut o = split_orders();
     for n in 0..MAX_BATCH {
         o.submit(
@@ -4536,8 +4536,19 @@ fn full_split_batch_checks_each_matching_cancel_before_placement_fallbacks() {
     r.episode.reply(Reply::Connected).unwrap();
     o.reset_nonce(0, placements.txs[0].nonce);
     let indexes: Vec<_> = (1..=MAX_BATCH as i64).map(index).collect();
-    let sweep = o.cancel_indexes(0, &indexes, NOW).unwrap();
+    let refused = o.cancel_indexes(0, &indexes, NOW).unwrap();
+    o.sweep_reply(
+        &refused,
+        &SendReply::Refused {
+            code: Some(429),
+            message: "rate limited".into(),
+        },
+    );
+    o.reset_nonce(0, placements.txs[0].nonce);
+    let sweep = o.cancel_indexes(0, &indexes, NOW + 1_000_000).unwrap();
+    o.sweep_reply(&sweep, &accepted(&sweep));
     let hashes = r.lookup_hashes(&o);
+    assert!(refused.txs.iter().all(|tx| !hashes.contains(&tx.hash)));
     assert_eq!(hashes.len(), MAX_BATCH * 2);
     for hash in &hashes[..MAX_BATCH] {
         assert!(sweep.txs.iter().any(|tx| &tx.hash == hash));
@@ -4548,6 +4559,69 @@ fn full_split_batch_checks_each_matching_cancel_before_placement_fallbacks() {
         .unwrap();
     assert_eq!(events.len(), MAX_BATCH);
     assert_eq!(r.episode.step, Some(Step::Position));
+}
+
+#[test]
+fn accepted_cancel_precedes_uncertain_send_without_discarding_its_evidence() {
+    let mut o = orders();
+    o.submit(&submit("maker", Side::Buy, 0.0098, 2500.), NOW)
+        .unwrap();
+    let place = take(&mut o);
+    o.lose_connection(NOW);
+    let mut r = Recovery::start(&mut o, RecoveryLimits::default()).unwrap();
+    r.episode.reply(Reply::Connected).unwrap();
+    o.set_next_nonce(place.txs[0].nonce);
+    let uncertain = o.cancel_all_batch(0, NOW).unwrap();
+    o.abandon_sweep(&uncertain.id);
+    o.set_next_nonce(place.txs[0].nonce);
+    let retry = o.cancel_all_batch(0, NOW + 1_000_000).unwrap();
+    o.sweep_reply(&retry, &accepted(&retry));
+    assert_eq!(
+        r.lookup_hashes(&o),
+        [
+            retry.txs[0].hash.clone(),
+            uncertain.txs[0].hash.clone(),
+            place.txs[0].hash.clone(),
+        ]
+    );
+    assert!(o.has_open_orders());
+    r.observe(tx_outcome(&uncertain.txs[0].hash, 2, ""), &o);
+    let (events, _) = r
+        .reconcile(&mut o, Some(vec![]), Some(vec![]), Some(vec![]), NOW)
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(r.episode.step, Some(Step::Position));
+}
+
+#[test]
+fn sweep_signed_after_removal_still_checks_the_original_nonce() {
+    let mut o = orders();
+    for id in ["first", "second"] {
+        o.submit(&submit(id, Side::Buy, 0.0098, 2500.), NOW).unwrap();
+    }
+    let nonce = take(&mut o).txs[0].nonce;
+    o.lose_connection(NOW);
+    let mut r = Recovery::start(&mut o, RecoveryLimits::default()).unwrap();
+    r.episode.reply(Reply::Connected).unwrap();
+    o.set_next_nonce(nonce);
+    let first = o.cancel_all_batch(0, NOW).unwrap();
+    r.observe(tx_outcome(&first.txs[0].hash, 2, ""), &o);
+    let (events, actions) = r
+        .reconcile(&mut o, Some(vec![]), Some(vec![]), Some(vec![]), NOW)
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(o.open_orders().len(), 1);
+    assert!(actions.contains(&Action::CancelMarket));
+
+    // The second order still needs protection. Simulate a stale nonce read.
+    o.set_next_nonce(nonce);
+    let retry = o.cancel_all_batch(0, NOW + 1_000_000).unwrap();
+    assert_ne!(first.txs[0].hash, retry.txs[0].hash);
+    r.observe(tx_outcome(&retry.txs[0].hash, 2, ""), &o);
+    let err = r
+        .reconcile(&mut o, Some(vec![]), Some(vec![]), Some(vec![]), NOW)
+        .unwrap_err();
+    assert!(err.message().contains("conflicting Lighter transaction outcomes"));
 }
 
 #[test]
@@ -4573,6 +4647,7 @@ fn dropped_recovery_cancel_requires_a_nonce_read_before_the_next_order() {
             .unwrap();
         r.episode.reply(Reply::Position(0)).unwrap();
         r.episode.reply(Reply::Drained).unwrap();
+        r.finish(&mut o);
         if late {
             assert!(!o.nonce_unknown(0));
             assert!(events(&mut o, drop).is_empty());
