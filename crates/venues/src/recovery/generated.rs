@@ -4,7 +4,7 @@ use super::*;
 use monte_execution::OrderEvent;
 
 #[derive(Clone, Copy, Debug)]
-enum Fact {
+pub(crate) enum Fact {
     Trade(u64),
     Cancel,
 }
@@ -22,6 +22,11 @@ pub(crate) struct Page<'a> {
 }
 
 impl Page<'_> {
+    /// Streaming adapters receive individual messages in delivery order.
+    pub(crate) fn deliveries(&self) -> impl Iterator<Item = Fact> + '_ {
+        self.facts.iter().copied()
+    }
+
     pub(crate) fn trades(&self) -> impl Iterator<Item = u64> + '_ {
         self.facts.iter().filter_map(|fact| match fact {
             Fact::Trade(id) => Some(*id),

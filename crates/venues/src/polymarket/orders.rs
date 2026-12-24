@@ -1322,6 +1322,112 @@ mod tests {
         tracker.exposure().unwrap().replay(3.);
     }
 
+    #[test]
+    fn generated_settlement_through_live_handlers_and_recovery() {
+        use crate::recovery::generated::Fact;
+        use crate::recovery::native::{Book, Recovery};
+        use crate::worker::WorkerOutput;
+        for schedule in crate::recovery::generated::schedules() {
+            for failed_first in [false, true] {
+                let mut tracker = PolymarketOrderTracker::new(TOK.into(), COND.into());
+                track_order(&mut tracker, "a", Side::Buy, TimeInForce::Gtc);
+                let (mut output, rx) = WorkerOutput::capture_events();
+                let mut recovery = Recovery::new(
+                    "polymarket",
+                    tokio::time::Instant::now() + Duration::from_secs(10),
+                    false,
+                )
+                .unwrap();
+                recovery.watch(&mut output, tracker.exposure().unwrap());
+                let mut published = HashSet::new();
+                let mut closed = false;
+                let mut delivered = HashSet::new();
+                for page in schedule.pages() {
+                    recovery.interrupt(&page);
+                    for fact in page.deliveries() {
+                        let Fact::Trade(id) = fact else {
+                            output.emit_all(
+                                tracker.on_ws_order(&cancellation("a", Some("6"))).unwrap(),
+                            );
+                            // The next listing can already omit the order.
+                            output.emit_all(tracker.reconcile_order_status("a", None).unwrap());
+                            continue;
+                        };
+                        let id = id.to_string();
+                        delivered.insert(id.clone());
+                        let statuses = if failed_first {
+                            ["FAILED", "MATCHED"]
+                        } else {
+                            ["MATCHED", "FAILED"]
+                        };
+                        for status in statuses {
+                            output.emit_all(
+                                tracker
+                                    .on_ws_trade(&ws_fill(&id, "a", "3", status))
+                                    .unwrap(),
+                            );
+                        }
+                    }
+                    if !delivered.is_empty() {
+                        assert!(tracker.oldest_failed_trade().is_some(), "{schedule:?}");
+                    }
+                    if page.last {
+                        for id in ["2", "1"] {
+                            let confirmed =
+                                serde_json::from_value(trade(id, "a", "CONFIRMED")).unwrap();
+                            output.emit_all(tracker.reconcile_trade(&confirmed).unwrap());
+                            output.emit_all(
+                                tracker
+                                    .on_ws_trade(&ws_fill(id, "a", "3", "FAILED"))
+                                    .unwrap(),
+                            );
+                            assert_eq!(tracker.oldest_failed_trade().is_some(), id == "2");
+                        }
+                    }
+                    for timed in rx.try_iter() {
+                        assert!(!closed, "event after closure: {schedule:?}");
+                        match timed.event {
+                            OrderEvent::Filled {
+                                fill_id,
+                                quantity,
+                                side: Side::Buy,
+                                left_book,
+                                ..
+                            } => {
+                                assert_eq!(quantity, 3.);
+                                assert!(
+                                    delivered.contains(fill_id.strip_suffix(":taker").unwrap())
+                                );
+                                assert!(published.insert(fill_id));
+                                closed = left_book;
+                            }
+                            OrderEvent::Expired { .. } => closed = true,
+                            event => panic!("unexpected {event:?} for {schedule:?}"),
+                        }
+                    }
+                    assert_eq!(closed, page.last, "{schedule:?}");
+                    assert_eq!(tracker.session_net_fill_qty(), 3. * published.len() as f64);
+                    assert_eq!(
+                        recovery.orders_ready(tracker.exposure().unwrap()).unwrap(),
+                        page.last,
+                        "{schedule:?}"
+                    );
+                }
+                assert_eq!(published.len(), 2);
+                assert!(tracker.all_fills_confirmed());
+                let book = Book::swept(
+                    tracker.has_open_orders() || tracker.oldest_failed_trade().is_some(),
+                );
+                assert!(
+                    recovery
+                        .balance(book, TOK, Ok(6.), tracker.session_net_fill_qty(), 0., false)
+                        .unwrap()
+                );
+                recovery.drained().unwrap();
+            }
+        }
+    }
+
     fn track_order(tracker: &mut PolymarketOrderTracker, id: &str, side: Side, tif: TimeInForce) {
         let request = submit_req(id, side, OrderType::Limit, tif, 10.0);
         accept_order(tracker, request, id, "matched");
