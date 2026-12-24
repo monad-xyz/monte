@@ -655,13 +655,7 @@ impl AtlasOrders {
                     reason: reject_reason(code, &message),
                     transaction_hash: tx_id,
                 };
-                let early = std::mem::take(&mut order.early_fills);
-                if !early.is_empty() {
-                    return Err(ExecutionError::new(format!(
-                        "ATLAS refused {internal_order_id} ({code} {message}) after it filled"
-                    )));
-                }
-                self.forget(internal_order_id);
+                self.forget_rejected(internal_order_id)?;
                 Ok(vec![VenueEvent::local(event)])
             }
             Reply::Result(result) => {
@@ -820,6 +814,16 @@ impl AtlasOrders {
         events
     }
 
+    fn forget_rejected(&mut self, id: &InternalOrderId) -> Result<(), ExecutionError> {
+        if let Some(order) = self.orders.get_mut(id) {
+            order.core.fills.reject().map_err(|_| {
+                ExecutionError::new(format!("ATLAS rejected {id} after it reported fills"))
+            })?;
+        }
+        self.forget(id);
+        Ok(())
+    }
+
     fn forget(&mut self, internal_order_id: &InternalOrderId) {
         if let Some(order) = self.orders.remove(internal_order_id) {
             self.by_client_order_id.remove(&order.client_order_id);
@@ -880,17 +884,8 @@ impl AtlasOrders {
             .retain(|_, (id, is_cancel)| id != internal_order_id || *is_cancel);
         match record {
             Some(order) if order["status"].as_str() == Some("rejected") => {
-                if self
-                    .orders
-                    .get(internal_order_id)
-                    .is_some_and(|state| !state.early_fills.is_empty())
-                {
-                    return Err(ExecutionError::new(format!(
-                        "ATLAS reports {internal_order_id} rejected after it filled: {order}"
-                    )));
-                }
                 let tx_id = order["txId"].as_str().map(str::to_owned);
-                self.forget(internal_order_id);
+                self.forget_rejected(internal_order_id)?;
                 Ok(vec![VenueEvent::local(OrderEvent::Rejected {
                     timestamp: now,
                     internal_order_id: internal_order_id.clone(),
@@ -908,16 +903,7 @@ impl AtlasOrders {
                 Ok(events)
             }
             None => {
-                if self
-                    .orders
-                    .get(internal_order_id)
-                    .is_some_and(|order| !order.early_fills.is_empty())
-                {
-                    return Err(ExecutionError::new(format!(
-                        "ATLAS has no record of {internal_order_id}, which filled"
-                    )));
-                }
-                self.forget(internal_order_id);
+                self.forget_rejected(internal_order_id)?;
                 Ok(vec![VenueEvent::local(OrderEvent::Rejected {
                     timestamp: now,
                     internal_order_id: internal_order_id.clone(),

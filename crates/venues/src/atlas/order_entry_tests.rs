@@ -1665,3 +1665,30 @@ fn cancellation_report_still_releases_order_when_cancel_reply_is_lost() {
         ]
     ));
 }
+
+#[test]
+fn reported_fills_prevent_rejection_before_the_placement_answer() {
+    for path in ["reply", "rejected", "absent"] {
+        let mut orders = orders();
+        let (id, order) = send_one(&mut orders, gtc("q1", Side::Buy, 70000., 0.5));
+        let report = json!({"orderId":"perp:1:9","clOrdId":order.client_order_id,"status":"open","filledSize":"0.2","remainingSize":"0.3"});
+        assert!(frame_events(&mut orders, Stream::new().order(report)).is_empty());
+        assert!(orders.awaiting_fills());
+        let result = match path {
+            "reply" => orders.on_reply(
+                id,
+                Reply::Error {
+                    code: 55,
+                    message: "refused".into(),
+                },
+                NOW,
+            ),
+            "rejected" => {
+                orders.settle_lost_placement(&"q1".into(), Some(&json!({"status":"rejected"})), NOW)
+            }
+            _ => orders.settle_lost_placement(&"q1".into(), None, NOW),
+        };
+        assert!(result.is_err(), "{path}");
+        assert!(orders.awaiting_fills());
+    }
+}
