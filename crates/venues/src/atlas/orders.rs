@@ -472,11 +472,11 @@ impl AtlasOrders {
     ) -> Result<crate::recovery::Exposure, monte_execution::ExecutionError> {
         let mut e = crate::recovery::Exposure::default();
         for o in self.orders.values().filter(|o| {
-            !matches!(o.placement, Placement::Queued)
-                && !o.core.accounted()
-                && !(matches!(o.ending, Some(Ending::CancelApplied | Ending::Cancelled))
+            let cancel_published =
+                matches!(o.ending, Some(Ending::CancelApplied | Ending::Cancelled))
                     && matches!(o.cancel, CancelState::None)
-                    && o.deferred_cancel.is_none())
+                    && o.deferred_cancel.is_none();
+            !matches!(o.placement, Placement::Queued) && !o.core.accounted() && !cancel_published
         }) {
             let mut claim = o.core.tracked(self.units.quantity_value(1));
             claim.cancel_pending = !matches!(o.cancel, CancelState::None);
@@ -731,6 +731,7 @@ impl AtlasOrders {
             order.ending
         };
         let mut rejected = |reason| {
+            self.cancel_unconfirmed(internal_order_id);
             let mut events = vec![VenueEvent::local(OrderEvent::CancelRejected {
                 timestamp: now,
                 internal_order_id: internal_order_id.clone(),
@@ -786,7 +787,10 @@ impl AtlasOrders {
         let Some(ending) = order.ending else {
             return Vec::new();
         };
-        if ending == Ending::CancelApplied || order.core.fills.missing() {
+        if ending == Ending::CancelApplied
+            || order.core.fills.missing()
+            || (ending == Ending::Cancelled && !matches!(order.cancel, CancelState::None))
+        {
             return Vec::new();
         }
         let Some(venue) = order.core.venue().cloned() else {
@@ -940,6 +944,7 @@ impl AtlasOrders {
             return Vec::new();
         };
         order.cancel = CancelState::None;
+        self.cancel_unconfirmed(internal_order_id);
         let mut events = vec![VenueEvent::local(OrderEvent::CancelRejected {
             timestamp: now,
             internal_order_id: internal_order_id.clone(),
@@ -948,6 +953,16 @@ impl AtlasOrders {
         })];
         events.extend(self.finish(internal_order_id, now));
         events
+    }
+
+    // A cancellation report proves removal, even when the venue cancelled
+    // independently and our own request failed. Publish that removal as expiry.
+    fn cancel_unconfirmed(&mut self, id: &InternalOrderId) {
+        if let Some(order) = self.orders.get_mut(id)
+            && order.ending == Some(Ending::Cancelled)
+        {
+            order.ending = Some(Ending::Expired);
+        }
     }
 
     /// A report of `stream.orders` or a read, for an `Order` object: how it

@@ -1643,3 +1643,25 @@ fn invalid_fill_does_not_consume_trade_id_or_move_position() {
     );
     assert_eq!(orders.position(), 50_000_000);
 }
+
+#[test]
+fn cancellation_report_still_releases_order_when_cancel_reply_is_lost() {
+    let mut orders = orders();
+    let (id, order) = send_one(&mut orders, gtc("q1", Side::Buy, 70_000., 0.5));
+    let cl = &order.client_order_id;
+    orders
+        .on_reply(id, Reply::Result(ack(cl, "0.5", "0", "0.5", 9)), NOW)
+        .unwrap();
+    assert_eq!(orders.cancel(&cancel("q1")), CancelAction::Queued);
+    assert_eq!(orders.take_sends(NOW).len(), 1);
+    let report = json!({"orderId":"perp:1:9","clOrdId":cl,"status":"cancelled","filledSize":"0","remainingSize":"0"});
+    assert!(frame_events(&mut orders, Stream::new().order(report)).is_empty());
+    let events = plain(orders.settle_lost_cancel(&"q1".into(), NOW));
+    assert!(matches!(
+        &events[..],
+        [
+            OrderEvent::CancelRejected { .. },
+            OrderEvent::Expired { .. }
+        ]
+    ));
+}
