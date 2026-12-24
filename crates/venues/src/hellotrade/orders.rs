@@ -25,7 +25,7 @@ mod settle;
 
 use super::instrument::OrderUnits;
 use super::signing::{HelloTradeSigner, NonceClock, OrderFields};
-use crate::recovery::live::{Completion, Execution, LiveLedger, LiveOrder};
+use crate::recovery::live::{ClosedOrder, Completion, Execution, LiveLedger, LiveOrder, Recent};
 use crate::worker::{Stamp, VenueEvent};
 use monte_core::{InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, Timestamp};
 use monte_execution::{
@@ -33,7 +33,7 @@ use monte_execution::{
 };
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Signed deadlines, in seconds from now. The venue's minimums are 7 days for
 /// resting orders, and 1 hour for immediate orders, cancels, and leverage
@@ -74,7 +74,7 @@ struct Order {
     /// The placement has had no reply yet.
     placing: bool,
     cancel: CancelState,
-    matches: HashSet<u64>,
+    matches: HashMap<u64, u64>,
     filled_notional: f64,
 }
 
@@ -110,6 +110,14 @@ pub(crate) enum CancelAction {
     Refused(RejectReason),
 }
 
+struct FinalReport {
+    closed: ClosedOrder,
+    matches: HashMap<u64, u64>,
+    identified: u64,
+    side: Side,
+    venue: Option<String>,
+}
+
 pub(crate) struct HelloTradeOrders {
     pub(super) ledger: LiveLedger,
     instrument: InstrumentId,
@@ -120,9 +128,7 @@ pub(crate) struct HelloTradeOrders {
     /// Orders still open, by trader order ID.
     orders: HashMap<u64, Order>,
     trader_order_ids: HashMap<InternalOrderId, u64>,
-    /// IDs from here up were issued by this process: an unknown one in that
-    /// range is an order that has already ended, not someone else's.
-    first_trader_order_id: u64,
+    closed: Recent<u64, FinalReport>,
     next_trader_order_id: u64,
     /// The account's signed position, in quantity units: as read at startup,
     /// then moved by every fill reported.
@@ -147,7 +153,7 @@ impl HelloTradeOrders {
             nonces: NonceClock::default(),
             orders: HashMap::new(),
             trader_order_ids: HashMap::new(),
-            first_trader_order_id: first,
+            closed: Recent::default(),
             next_trader_order_id: first,
             position: 0,
         }
@@ -326,7 +332,7 @@ impl HelloTradeOrders {
                 post_only: request.post_only,
                 placing: true,
                 cancel: CancelState::None,
-                matches: HashSet::new(),
+                matches: HashMap::new(),
                 filled_notional: 0.,
             },
         );
@@ -577,24 +583,51 @@ impl HelloTradeOrders {
         if !ours {
             return Ok(());
         }
-        let trader_order_id = report.trader_order_id;
-        let Some(trader_order_id) = trader_order_id.filter(|id| self.orders.contains_key(id))
-        else {
-            let issued_here = trader_order_id.is_some_and(|id| {
-                (self.first_trader_order_id..self.next_trader_order_id).contains(&id)
-            });
-            if kind == "Executed" && !issued_here {
-                return Err(fatal(format!(
-                    "HelloTrade filled an order this strategy did not place: {}",
-                    report.raw
-                )));
-            }
-            return Ok(());
-        };
         let at = report
             .event_timestamp
             .filter(|&ts| ts > 0)
             .map_or(Stamp::Local(now), Stamp::Venue);
+        let Some(trader_order_id) = report
+            .trader_order_id
+            .filter(|id| self.orders.contains_key(id))
+        else {
+            let Some(final_report) = report
+                .trader_order_id
+                .and_then(|id| self.closed.get_mut(&id))
+            else {
+                if kind == "Executed" {
+                    return Err(fatal(format!(
+                        "HelloTrade filled an order this strategy did not place or no longer tracks: {}",
+                        report.raw
+                    )));
+                }
+                return Ok(());
+            };
+            if let (Some(id), Some(venue)) = (report.order_id, &final_report.venue)
+                && id.to_string() != *venue
+            {
+                return Err(fatal("HelloTrade closed order ID changed".into()));
+            }
+            if kind == "Executed" {
+                let (id, lots) = match_steps(&self.units, report)?;
+                let fill = execution(self.fees, report, id, lots, at)?;
+                if fill.side != final_report.side {
+                    return Err(fatal("HelloTrade late execution changed side".into()));
+                }
+                if !duplicate(&final_report.matches, id, lots)? {
+                    let total = final_report
+                        .identified
+                        .checked_add(lots)
+                        .ok_or_else(|| fatal("HelloTrade fill overflow".into()))?;
+                    final_report.closed.check_executed(total)?;
+                    final_report.matches.insert(id, lots);
+                    final_report.identified = total;
+                }
+            } else if kind != "Cancelled" {
+                final_report.closed.check(true, 0, at)?;
+            }
+            return Ok(());
+        };
         let order = self
             .orders
             .get_mut(&trader_order_id)
@@ -617,18 +650,10 @@ impl HelloTradeOrders {
                 .to_owned();
             match kind {
                 "Executed" => {
-                    let match_id = report.match_id.ok_or_else(|| {
-                        fatal(format!("HelloTrade fill without matchId: {}", report.raw))
-                    })?;
-                    if order.matches.contains(&match_id) {
+                    let (match_id, lots) = match_steps(&self.units, report)?;
+                    if duplicate(&order.matches, match_id, lots)? {
                         return Ok(());
                     }
-                    let lots = self
-                        .units
-                        .reported_quantity(report.last_filled_quantity.ok_or_else(|| {
-                            fatal(format!("HelloTrade fill without quantity: {}", report.raw))
-                        })?)
-                        .map_err(fatal)?;
                     let fill = execution(self.fees, report, match_id, lots, at)?;
                     let notional = fill.price * fill.quantity;
                     let remaining = self
@@ -637,24 +662,31 @@ impl HelloTradeOrders {
                             fatal("HelloTrade fill missing remainingOpenQuantity".into())
                         })?)
                         .map_err(fatal)?;
-                    if remaining == 0 {
-                        let total = order
-                            .live
-                            .executed()
-                            .checked_add(lots)
-                            .ok_or_else(|| fatal("HelloTrade fill overflow".into()))?;
-                        order
-                            .live
-                            .report(&client, total, Some(at), None, &mut reaction.events)?;
-                    }
+                    // Remaining size describes the venue's progress, including
+                    // earlier matches that may still be in flight.
+                    let total = order
+                        .live
+                        .quantity()
+                        .checked_sub(remaining)
+                        .filter(|&n| n >= lots)
+                        .ok_or_else(|| {
+                            fatal("HelloTrade inconsistent remaining quantity".into())
+                        })?;
+                    order.live.report(
+                        &client,
+                        total,
+                        (remaining == 0).then_some(at),
+                        None,
+                        &mut reaction.events,
+                    )?;
                     order.live.execute(&client, fill, &mut reaction.events)?;
-                    order.matches.insert(match_id);
+                    order.matches.insert(match_id, lots);
                     order.filled_notional += notional;
                     self.position += signed(order.live.side(), lots);
                 }
                 "Cancelled" => order.live.report(
                     &client,
-                    order.live.executed(),
+                    order.live.executed().max(order.live.reported()),
                     Some(at),
                     Some(at),
                     &mut reaction.events,
@@ -699,14 +731,47 @@ impl HelloTradeOrders {
         Ok(id)
     }
 
-    fn remove(&mut self, trader_order_id: u64) -> Order {
+    fn remove(&mut self, trader_order_id: u64) {
         let order = self
             .orders
             .remove(&trader_order_id)
             .expect("removed orders are open");
         self.ledger.retire(&order.live);
         self.trader_order_ids.remove(order.live.id());
-        order
+        self.closed.remember(
+            trader_order_id,
+            FinalReport {
+                closed: order.live.closure(),
+                side: order.live.side(),
+                venue: order.live.venue().map(str::to_owned),
+                identified: order.matches.values().sum(),
+                matches: order.matches,
+            },
+        );
+    }
+}
+
+fn match_steps(units: &OrderUnits, report: &ReportView<'_>) -> Result<(u64, u64), ExecutionError> {
+    let id = report
+        .match_id
+        .ok_or_else(|| fatal(format!("HelloTrade fill without matchId: {}", report.raw)))?;
+    let lots =
+        units
+            .reported_quantity(report.last_filled_quantity.ok_or_else(|| {
+                fatal(format!("HelloTrade fill without quantity: {}", report.raw))
+            })?)
+            .map_err(fatal)?;
+    if lots == 0 {
+        return Err(fatal("HelloTrade zero quantity execution".into()));
+    }
+    Ok((id, lots))
+}
+
+fn duplicate(matches: &HashMap<u64, u64>, id: u64, lots: u64) -> Result<bool, ExecutionError> {
+    match matches.get(&id) {
+        Some(&old) if old != lots => Err(fatal("HelloTrade match changed quantity".into())),
+        Some(_) => Ok(true),
+        None => Ok(false),
     }
 }
 

@@ -2054,3 +2054,63 @@ fn history_cannot_erase_an_earlier_reported_fill() {
     assert!(!orders.ledger.settled());
     assert_eq!(orders.position(), 0);
 }
+
+#[test]
+fn final_match_waits_for_earlier_matches_and_retains_their_ids() {
+    let mut orders = orders();
+    let id = placed(&mut orders, "test");
+    let last = executed(id, "0.01", "0", 2);
+    let first = executed(id, "0.005", "0.01", 1);
+    assert!(matches!(
+        events(&mut orders, last.clone()).as_slice(),
+        [
+            OrderEvent::Accepted { .. },
+            OrderEvent::Filled {
+                left_book: false,
+                ..
+            }
+        ]
+    ));
+    assert!(!orders.ledger.settled());
+    assert!(matches!(
+        events(&mut orders, first.clone()).as_slice(),
+        [OrderEvent::Filled {
+            left_book: true,
+            ..
+        }]
+    ));
+    assert!(orders.ledger.settled());
+    assert!(events(&mut orders, last).is_empty());
+    assert!(events(&mut orders, first).is_empty());
+    assert!(
+        orders
+            .on_message(&executed(id, "0.005", "0", 3), NOW)
+            .is_err()
+    );
+    assert_eq!(orders.position(), 1_500_000);
+}
+
+#[test]
+fn history_covers_only_the_unidentified_quantity() {
+    let mut orders = orders();
+    let id = placed(&mut orders, "test");
+    events(&mut orders, executed(id, "0.005", "0.01", 1));
+    orders
+        .settle(id, &history(id, "Cancelled", "0.01", "65000.5", "0"), NOW)
+        .unwrap()
+        .unwrap();
+    for trade in [1, 2, 2] {
+        assert!(events(&mut orders, executed(id, "0.005", "0.005", trade)).is_empty());
+    }
+    assert!(
+        orders
+            .on_message(&executed(id, "0.01", "0", 2), NOW)
+            .is_err()
+    );
+    assert!(
+        orders
+            .on_message(&executed(id, "0.005", "0", 3), NOW)
+            .is_err()
+    );
+    assert_eq!(orders.position(), 1_000_000);
+}
