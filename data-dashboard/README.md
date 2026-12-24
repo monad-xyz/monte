@@ -9,6 +9,11 @@ Both dashboard APIs always use Postgres/Neon through one required variable:
 reads `hourly_market_stats`. There is no object-storage or alternate-URL fallback.
 The connection URL stays on the server and is never sent to the browser.
 
+The Availability page shows one recording location (colo) at a time. Use
+the **Colo** selector to switch between `tok` and `fal` while keeping the date
+range and market filters. A link such as `/?colo=tok` overrides the deployment
+default. Other location names supplied by the URL or server also appear in the selector.
+
 Both pages have a light/dark toggle (the moon in the top right). The choice
 is saved in the browser's `localStorage` and shared by both pages.
 

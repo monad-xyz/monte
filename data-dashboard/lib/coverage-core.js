@@ -443,6 +443,7 @@ async function loadCoverageFromDatabase({
     endNs,
     generatedAtNs: Date.now() * 1_000_000,
   });
+  coverage.colo = colo;
   // Unfiltered, the rows already name every market, each period with all
   // its venue symbols; filtered, the other exchanges' markets need a query.
   const available = exchanges === null ? availableInstruments(rows) : await options();

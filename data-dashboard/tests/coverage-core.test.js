@@ -225,6 +225,7 @@ test("loads coverage from database with bounded time predicate", async () => {
   assert.doesNotMatch(capturedQuery, /object_key/);
   assert.match(capturedQuery, /LIMIT 100001$/);
   assert.deepEqual(capturedParams, ["250", "50", "tok"]);
+  assert.equal(coverage.colo, "tok");
   assert.equal(coverage.file_count, 1);
 });
 
