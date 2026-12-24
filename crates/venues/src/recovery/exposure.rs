@@ -23,6 +23,7 @@ impl Observer {
 #[derive(Clone, Default)]
 pub(crate) struct Exposure {
     orders: BTreeMap<Id, Claim>,
+    successors: BTreeMap<Id, Id>,
     events: Arc<Events>,
 }
 
@@ -54,6 +55,12 @@ struct Claim {
 impl Exposure {
     pub(super) fn is_empty(&self) -> bool {
         self.orders.is_empty()
+    }
+
+    /// An in-place amendment can retain the original client ID on delayed
+    /// trades. Preserve these links even for parents retired before disconnect.
+    pub(crate) fn amend(&mut self, parent: &Id, child: &Id) {
+        self.successors.insert(parent.clone(), child.clone());
     }
 
     pub(crate) fn observe(&self) -> Observer {
@@ -140,7 +147,28 @@ impl Exposure {
     pub(super) fn reconcile(&mut self) -> Result<(), &'static str> {
         for event in self.events.lock().unwrap().drain(..) {
             // Refusals of newly queued commands are outside the episode.
-            if let Some(order) = self.orders.get_mut(event.internal_order_id()) {
+            let id = event.internal_order_id();
+            if let OrderEvent::Filled {
+                fill_id,
+                quantity,
+                side,
+                ..
+            } = &event
+            {
+                let mut cursor = id;
+                while let Some(child) = self.successors.get(cursor) {
+                    if let Some(order) = self.orders.get_mut(child) {
+                        order.trade(fill_id.clone(), *quantity, *side)?;
+                    }
+                    cursor = child;
+                }
+                // A retired parent no longer owns the outstanding quantity.
+                if self.successors.contains_key(id) && self.orders.get(id).is_some_and(|o| o.closed)
+                {
+                    continue;
+                }
+            }
+            if let Some(order) = self.orders.get_mut(id) {
                 order.apply(event)?;
             }
         }
@@ -184,6 +212,14 @@ impl Exposure {
 }
 
 impl Claim {
+    fn trade(&mut self, id: String, quantity: f64, side: Side) -> Result<(), &'static str> {
+        if side != self.side || !self.trades.insert(id) {
+            return Err("conflicting or duplicate recovery execution");
+        }
+        let size = driver::size(quantity, self.step).map_err(|_| "invalid recovery execution")?;
+        self.fills.execute(self.quantity, size)
+    }
+
     fn apply(&mut self, event: OrderEvent) -> Result<(), &'static str> {
         match event {
             OrderEvent::CancelRejected { .. } => self.cancel = false,
@@ -203,12 +239,7 @@ impl Claim {
                 left_book,
                 ..
             } if !self.closed => {
-                if side != self.side || !self.trades.insert(fill_id) {
-                    return Err("conflicting or duplicate recovery execution");
-                }
-                let size =
-                    driver::size(quantity, self.step).map_err(|_| "invalid recovery execution")?;
-                self.fills.execute(self.quantity, size)?;
+                self.trade(fill_id, quantity, side)?;
                 self.accepted = true;
                 self.closed = left_book || self.fills.executed() == self.quantity;
             }

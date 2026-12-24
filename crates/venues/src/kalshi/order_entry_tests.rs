@@ -668,6 +668,14 @@ fn late_parent_fill_validates_every_successor_before_charging_the_position() {
         let response = serde_json::from_value(json!({"order_id":"resting"})).unwrap();
         tracker.on_amend_accepted(&amend, &response, 2).unwrap();
     }
+    let mut recovery = crate::recovery::native::Recovery::new(
+        "kalshi",
+        tokio::time::Instant::now() + Duration::from_secs(10),
+        false,
+    )
+    .unwrap();
+    let (mut output, _rx) = crate::worker::WorkerOutput::capture_events();
+    recovery.watch(&mut output, tracker.exposure().unwrap());
     let mut fill = |trade: &str, client: Option<&str>, size: &str| {
         let msg = json!({"order_id":"resting","trade_id":trade,"client_order_id":client,
             "book_side":"bid","yes_price_dollars":"0.5000","count":size})
@@ -675,7 +683,19 @@ fn late_parent_fill_validates_every_successor_before_charging_the_position() {
         tracker.on_ws_fill(&serde_json::from_str(&msg).unwrap(), 3)
     };
     assert!(fill("late", Some(&old), "7.00").is_err());
-    assert_eq!(fill("current", None, "4.00").unwrap().len(), 1);
+    // The observer only registered the surviving child. A late execution
+    // attributed to the retired grandparent still reduces its resting size.
+    output.emit_all(fill("first", Some(&old), "1.00").unwrap());
+    let mut book = crate::recovery::native::Book::default();
+    book.resting(&"child".into(), Some("resting"), Side::Buy, 600, 100, false)
+        .unwrap();
+    assert!(
+        recovery
+            .balance(book, "contracts", Ok(1.0), 1.0, 0.0, false)
+            .unwrap()
+    );
+    recovery.drained().unwrap();
+    assert_eq!(fill("current", None, "3.00").unwrap().len(), 1);
     let events = fill("late", Some(&old), "2.00").unwrap();
     assert_eq!(events.len(), 2);
     assert!(

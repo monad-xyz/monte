@@ -244,6 +244,12 @@ impl KalshiOrderTracker {
         &self,
     ) -> Result<crate::recovery::Exposure, monte_execution::ExecutionError> {
         let mut e = crate::recovery::Exposure::default();
+        for (parent, child) in &self.successors {
+            e.amend(parent, child);
+        }
+        if let Some(pending) = &self.pending_amend {
+            e.amend(&pending.replacement.parent, &pending.replacement.child);
+        }
         // The observer sees strategy fills in base units, even when the
         // account and order history use contracts.
         let step = self.rules.wire_qty_to_base(lots_to_contracts(1));
