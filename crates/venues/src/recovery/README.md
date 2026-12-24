@@ -11,9 +11,8 @@ signed position across repeated reads. Workers share these checks so that
 the same evidence leads to the same order events even when venues use
 different protocols.
 
-Atlas, Extended, Hyperliquid, Kalshi, Polymarket, Travix and QFEX use shared
-records for individual orders during live trading and recovery. Lighter
-submits snapshots to the ledger during recovery.
+Atlas, Extended, Hyperliquid, Kalshi, Lighter, Polymarket, Travix and QFEX
+use shared records for individual orders during live trading and recovery.
 Binance, Based, Bitget, Bybit, Coinbase, HelloTrade, Kraken spot and OKX
 use the ledger continuously for live updates and history. Binance and Based
 also register outstanding orders at disconnect, along with Atlas, Kalshi,
@@ -341,6 +340,11 @@ schedule must preserve the outcome even if intermediate events differ.
   reports and events through the ledger. These three tests cover missing
   rows and delayed executions. Their fixtures deduplicate trades before
   publication, so they do not test protocol parsing or native deduplication.
+- Polymarket also runs each schedule twice through the user stream and
+  REST trade handlers. A failed settlement arrives before the match in
+  one run and after it in the other. The test replays both confirmations,
+  delivers stale failures and checks published fills, order removal, the
+  token balance and the final command drain.
 - The model independently injects loss, shutdown, timeout and protection
   loss at each request, plus new account evidence after connection.
   Superseded replies must have no effect. Two offsetting executions leave
@@ -533,9 +537,16 @@ the full fill. The tracker currently treats that update as unexpected.
 
 ## Lighter
 
-After rejecting unsent placements, the worker seeds the ledger with every
-sent order, prior executions, pending cancellations and any terminal totals
-already received. The client index identifies an order across both keys.
+An open order can report a fill before the trade arrives. Suppose an order
+for 2,500 units reports 500 filled just before a disconnect. A later stale
+open report of zero cannot erase those 500 units. A cancellation claiming
+zero executions conflicts with the earlier report and stops recovery.
+
+The live worker records cumulative sizes and trades in the shared order
+record. After rejecting unsent placements, it copies each sent order into
+the recovery ledger, including the reported and executed quantities,
+pending cancellation and any final total. Recovery takes over publication
+of pending closures. The client index identifies an order across both keys.
 The adapter separately checks the exchange order index when present.
 The session tracker remembers pre-session trade IDs and the executions it
 counted during this session. A replay must agree on client index, side,
