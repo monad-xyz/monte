@@ -85,6 +85,14 @@ that sequence in the recording. If consumers need chronological order,
 apply 10, 11 and 12 in the live and replay parsers so the market ends
 on trade 12.
 
+When feeds overlap, preserve each feed independently in the archive and
+live stream. For example, a fast best bid and offer feed may report a new
+best bid before a slower depth feed reports the same price and quantity.
+Keep both messages with their source channels and any exchange sequence
+numbers. Arbitrate between feeds in the shared live and replay parser,
+where we decide which updates to apply to the book. Keeping both inputs
+lets us test a different arbitration rule against the original messages.
+
 Packet boundaries follow the socket read. Several messages for the same
 market can share a packet. Preserve any message boundaries needed to
 interpret the events, and never sort across those boundaries.
@@ -93,7 +101,8 @@ interpret the events, and never sort across those boundaries.
 - Update timestamps are monotonic within a packet stream (equal timestamps
   allowed when the source batches events).
 - Sequence numbers, block numbers, transaction indexes, log indexes, and venue
-  update ids never move backward.
+  update ids never move backward within a feed. Check each feed separately
+  because a slower feed can report an earlier update after a faster one.
 - A detected source gap causes an explicit reset, snapshot reload, or
   validation failure. Silent gap recovery is not acceptable.
 

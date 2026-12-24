@@ -27,6 +27,12 @@ across the transition. Read [Recording](../architecture/recording.md) first.
   trade array as received and apply the same chronological ordering in the
   live and replay parsers. Test the recorded order and the resulting market
   state separately.
+- When feeds overlap, archive each feed independently and publish each one
+  on the live stream. Preserve each message's source channel and any sequence
+  numbers the exchange supplies, even when another feed already reported the
+  same change. Use the same parser logic in live trading and replay to
+  arbitrate between feeds. Test that both messages survive capture and that
+  live and replay produce the same book.
 - Packet boundaries follow Monte's receive clock. Group the frames of one
   socket read into one packet per market. If interpretation depends on which
   events came from the same message, retain that information inside the
