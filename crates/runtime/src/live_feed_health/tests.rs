@@ -1488,7 +1488,7 @@ fn bitget_image_on_a_gap_repairs_depth_even_when_a_trade_was_newer() {
             if publisher == 4 {
                 assert!(md.feed_is_gapped(&id));
                 assert_eq!(health.next_hold_expiry_ns(), None);
-                assert_eq!(health.silence.last_packet_ts_ns(&id), Some(1002 * SECOND));
+                assert_eq!(health.silence().last_packet_ts_ns(&id), Some(1002 * SECOND));
                 assert_eq!(md.aggregate_books()[&id].bids[0].price, 99.0);
             }
         }
