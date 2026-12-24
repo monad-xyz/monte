@@ -1108,6 +1108,17 @@ impl StrategyEngine {
             if self.feed_invalid_since_seen_valid || self.strategy.is_held() {
                 order_intents = self.cancel_all_intents();
             }
+            // Keep the IDs through the Actor callbacks above, including when
+            // multiple cancel acknowledgements arrive in the same group.
+            self.strategy.reference_cancels.retain(|id| {
+                self.order_manager.live_order(id).is_some_and(|order| {
+                    matches!(
+                        order.status,
+                        monte_execution::OrderStatus::PendingCancel
+                            | monte_execution::OrderStatus::PendingSubmitAndCancel
+                    )
+                })
+            });
             #[cfg(feature = "profiling")]
             record_profile_counter(&mut self.profile.actor_intents, actor_start);
             #[cfg(feature = "profiling")]
@@ -1964,6 +1975,11 @@ impl StrategyEngine {
     pub fn revert_unsent_requests(&mut self, requests: &[OrderRequest]) {
         if requests.is_empty() {
             return;
+        }
+        for request in requests {
+            if let OrderRequest::Cancel(cancel) = request {
+                self.strategy.reference_cancels.remove(&cancel.internal_order_id);
+            }
         }
         self.order_manager.revert_unsent_requests(requests);
         self.resting_order_sync = RestingOrderSync::Full;

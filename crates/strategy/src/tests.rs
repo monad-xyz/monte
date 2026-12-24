@@ -676,11 +676,15 @@ fn configured_reference_is_required_even_without_a_collar() {
 }
 
 fn order_reference_engine(reference: Option<Value>) -> StrategyEngine {
-    let mut config = StrategyConfig::from_json(r#"{
+    order_reference_engine_with_mode(reference, "modify")
+}
+
+fn order_reference_engine_with_mode(reference: Option<Value>, mode: &str) -> StrategyEngine {
+    let mut config = StrategyConfig::from_json(&r#"{
         "actors": [{"type":"Quoter","id":"Quoter:q","instrument":"KURU2.MONUSDC",
             "valuation":"Midpoint:fair","quantity":10,"baseline_edge_bps":100,
             "prop_skew_entry":0,"prop_skew_exit":0,"iterations_widen":1,
-            "iterations_max":2,"prop_maintain":0.5,"post_only":true,"price_change_mode":"modify"}],
+            "iterations_max":2,"prop_maintain":0.5,"post_only":true,"price_change_mode":"MODE"}],
         "signals": [
             {"type":"Midpoint","id":"Midpoint:fair","instrument":"COINBASE.MONUSD"},
             {"type":"Midpoint","id":"Midpoint:risk","instrument":"OKX.MONUSDT"}
@@ -689,12 +693,14 @@ fn order_reference_engine(reference: Option<Value>) -> StrategyEngine {
         "order_reference_price":{"KURU2.MONUSDC":"Midpoint:risk"},
         "max_order_price_deviation_bps":{"KURU2.MONUSDC":500},
         "pnl_monitor_params":{"drawdown_reduce":500,"drawdown_shutdown":1500,"pnl_mark_resume_delay_seconds":0}
-    }"#).unwrap();
+    }"#.replace("MODE", mode)).unwrap();
     if let Some(reference) = reference {
         config.order_reference_price = Some(monte_config::PriceSignalConfig::single(
             reference["id"].as_str().unwrap(),
         ));
-        config.signals.push(serde_json::from_value(reference).unwrap());
+        config
+            .signals
+            .push(serde_json::from_value(reference).unwrap());
     }
     let mut engine = StrategyEngine::from_config(
         &config,
@@ -727,6 +733,54 @@ fn reference_packet(ts: u64, ask: Option<f64>) -> MarketDataPacket {
         [FeedBookLevel::aggregate(100.0, 10.0)],
         ask.into_iter().map(|p| FeedBookLevel::aggregate(p, 10.0)),
     ))
+}
+
+#[test]
+fn recovered_reference_requotes_each_side_after_its_cancel_ack() {
+    for mode in ["modify", "cancel_and_submit"] {
+        let mut engine = order_reference_engine_with_mode(None, mode);
+        let valid = |ts| reference_packet(ts, Some(102.0));
+        let quotes = engine.on_market_data_packet(valid(3)).unwrap();
+        assert_eq!(quotes.order_requests.len(), 2);
+        let acks = quotes
+            .order_requests
+            .iter()
+            .enumerate()
+            .map(|(i, request)| OrderEvent::Accepted {
+                timestamp: 4,
+                internal_order_id: request.internal_order_id().clone(),
+                venue_order_id: VenueOrderId::from(format!("v{i}")),
+                transaction_hash: None,
+            })
+            .collect();
+        engine.on_order_events(acks).unwrap();
+        let lost = engine
+            .on_market_data_packet(reference_packet(5, None))
+            .unwrap();
+        assert_eq!(lost.order_requests.len(), 2);
+        let recovered = engine.on_market_data_packet(valid(6)).unwrap();
+        assert!(recovered.order_requests.is_empty());
+        for (i, request) in lost.order_requests.iter().enumerate() {
+            let OrderRequest::Cancel(cancel) = request else {
+                panic!("{request:?}")
+            };
+            let cycle = engine
+                .on_order_event(OrderEvent::CancelAccepted {
+                    timestamp: 7 + i as u64,
+                    internal_order_id: cancel.internal_order_id.clone(),
+                    transaction_hash: None,
+                })
+                .unwrap();
+            assert!(
+                matches!(cycle.order_requests.as_slice(),
+                [OrderRequest::Submit(submit)] if submit.side == cancel.side
+                    && submit.reference_price == Some(101.0)),
+                "{mode}: {:?}",
+                cycle.order_requests
+            );
+        }
+        assert!(engine.strategy.reference_cancels.is_empty());
+    }
 }
 
 #[test]

@@ -121,7 +121,7 @@ impl StrategyEngine {
         let mut intents = std::mem::take(&mut self.intent_scratch);
         intents.extend_from_slice(order_intents);
         let mut order_requests = self.apply_order_intents(intents, timestamp)?;
-        annotate_reference_prices(&self.strategy, &mut order_requests, books, fair_values);
+        annotate_reference_prices(&mut self.strategy, &mut order_requests, books, fair_values);
         Ok(order_requests)
     }
 }
@@ -175,7 +175,7 @@ pub(crate) fn gate_price_collar(
 /// Attach each submit/replace request's order reference price so
 /// `ExecutionLimits` can value quote notional at `max(order_price, reference)`.
 pub(crate) fn annotate_reference_prices(
-    strategy: &StrategyRuntime,
+    strategy: &mut StrategyRuntime,
     requests: &mut [OrderRequest],
     books: &BTreeMap<InstrumentId, BookEvent>,
     fair_values: &BTreeMap<SignalId, SignalSnapshot>,
@@ -184,7 +184,16 @@ pub(crate) fn annotate_reference_prices(
         let submit = match request {
             OrderRequest::Submit(submit) => submit,
             OrderRequest::Replace(replace) => &mut replace.submit,
-            OrderRequest::Cancel(_) => continue,
+            OrderRequest::Cancel(cancel) => {
+                if let Some(id) = strategy
+                    .actor_slot(&cancel.actor_id, &cancel.instrument)
+                    .and_then(|slot| slot.order_reference_price.as_ref())
+                    && valid_reference(fair_values.get(id)).is_none()
+                {
+                    strategy.reference_cancels.insert(cancel.internal_order_id.clone());
+                }
+                continue;
+            }
         };
         submit.reference_price = match strategy
             .actor_slot(&submit.actor_id, &submit.instrument)

@@ -10,7 +10,7 @@ use monte_config::{
     ActorConfig, ActorFields, GlobalPositionProjectorConfig, IterationConfig, PnlMonitorParams,
     PriceChangeMode, QuoterConfig, StrategyConfig,
 };
-use monte_core::{ActorId, BookEvent, InstrumentId, Side, SignalId, StrategyId};
+use monte_core::{ActorId, BookEvent, InstrumentId, InternalOrderId, Side, SignalId, StrategyId};
 use monte_execution::{CancelOrderIdentifier, OrderManager};
 use monte_signals::{SignalNotification, SignalSnapshot, SignalUpdate};
 use serde_json::{Map, Value};
@@ -197,6 +197,9 @@ pub struct StrategyRuntime {
     pub(crate) trading_holds: crate::hold::TradingHolds,
     actors: Vec<ActorSlot>,
     pub(crate) reference_wakeups: Vec<InstrumentId>,
+    /// Cancels sent while an order reference was unusable. A recovery
+    /// before acknowledgement can otherwise leave the quote absent.
+    pub(crate) reference_cancels: BTreeSet<InternalOrderId>,
     quote_hold: Option<(f64, std::ops::RangeInclusive<f64>)>,
     positions_by_instrument: BTreeMap<InstrumentId, f64>,
     starting_positions_by_instrument: BTreeMap<InstrumentId, f64>,
@@ -356,6 +359,7 @@ impl StrategyRuntime {
             state,
             actors: Vec::new(),
             reference_wakeups: Vec::new(),
+            reference_cancels: BTreeSet::new(),
             quote_hold: None,
             trading_holds: Default::default(),
             positions_by_instrument: BTreeMap::new(),
@@ -827,6 +831,10 @@ impl StrategyRuntime {
                 // A delayed modify left an older quote resting. Recheck it
                 // against the current signal even if no new tick arrives.
                 let reevaluate = evaluate_all
+                    || owned.iter().any(|event| {
+                        event.event == ActorOrderEventKind::CancelAccepted
+                            && self.reference_cancels.contains(&event.internal_order_id)
+                    })
                     || owned
                         .iter()
                         .any(|event| event.event == ActorOrderEventKind::ModifyOvertaken)
