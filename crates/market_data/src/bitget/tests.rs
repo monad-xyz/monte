@@ -1357,7 +1357,9 @@ fn minute_image_restores_both_depths_after_a_late_join() {
     with_recorder_env::<JsonValue>("bitget_depth_seed", &[], &env, |root| {
         let mut app = live_perp_app(root);
         let now = now_timestamp_ns().unwrap();
-        let image = now + 2;
+        let due = now + 3;
+        let recovery = due + 1_000_000;
+        let image = due + 2_000_000;
         let send = |app: &mut CategoryApp, topic, seq, pseq, bids: JsonValue, recv: i64| {
             let frame = json!({
                 "action": if pseq == 0 { "snapshot" } else { "update" },
@@ -1368,17 +1370,21 @@ fn minute_image_restores_both_depths_after_a_late_join() {
             app.handle_text(&frame.to_string(), recv).unwrap();
             app.flush_live().unwrap();
         };
+        send(&mut app, "books50", 95, 0, json!([["100", "1"]]), now);
+        send(&mut app, "books1", 102, 0, json!([["100", "3"]]), now + 1);
+        // A gap drops books50 while books1 stays synchronized. Its recovery
+        // arrives after the image deadline but before the next timer tick.
+        send(&mut app, "books50", 97, 96, json!([["100", "2"]]), now + 2);
+        app.markets.get_mut("ETHUSDT").unwrap().next_image_ns = Some(due);
         send(
             &mut app,
             "books50",
             100,
             0,
             json!([["100", "1"], ["99", "2"]]),
-            now,
+            recovery,
         );
-        send(&mut app, "books1", 102, 0, json!([["100", "3"]]), now + 1);
-        // Keep the synthetic seed inside the segment closed by this test.
-        app.markets.get_mut("ETHUSDT").unwrap().next_image_ns = Some(image);
+        assert_eq!(app.markets["ETHUSDT"].next_image_ns, Some(due));
         app.write_due_images(image).unwrap();
         app.flush_live().unwrap();
         // Deep seq 101 still links to 100, not to the overlay's 102.
@@ -1392,10 +1398,10 @@ fn minute_image_restores_both_depths_after_a_late_join() {
         );
         app.close_writers().unwrap();
         let name = "BITGET.ETHUSDTP";
-        let published = crate::test_env::captured_envelopes(&payloads, name, 4);
+        let published = crate::test_env::captured_envelopes(&payloads, name, 6);
         // books1 is at 102, even though books50 at 100 is serialized last.
-        assert_eq!(published[2].meta.source_sequence, Some(102));
-        assert_eq!(published[3].meta.source_sequence, Some(101));
+        assert_eq!(published[4].meta.source_sequence, Some(102));
+        assert_eq!(published[5].meta.source_sequence, Some(101));
         let reader = HistoricalMarketDataReader::new(Some(root.to_owned())).unwrap();
         let replay = reader
             .load_packets(&InstrumentId::new(name), image as u64, image as u64 + 2)
@@ -1408,7 +1414,7 @@ fn minute_image_restores_both_depths_after_a_late_join() {
             .filter(|bytes| {
                 serde_json::from_slice::<JsonValue>(bytes).unwrap()["instrument"] == "ETHUSDTP"
             })
-            .skip(1)
+            .skip(3) // Join just before the recovery snapshot.
             .filter_map(|bytes| parser.parse(bytes).unwrap()?.packet)
             .collect();
         assert_eq!(joined.len(), 2);
@@ -1419,7 +1425,7 @@ fn minute_image_restores_both_depths_after_a_late_join() {
             if i == 0 {
                 // Live keeps the last book receive time so a synthetic image
                 // cannot refresh a stale feed. Avro uses the image write time.
-                assert_eq!(packet.timestamp(), (now + 1) as u64);
+                assert_eq!(packet.timestamp(), recovery as u64);
                 assert_eq!(replay[i].timestamp(), image as u64);
                 let seed = replay[i].updates()[0].as_book_snapshot().unwrap();
                 assert_eq!(snapshot.bids, seed.bids);
@@ -1429,7 +1435,7 @@ fn minute_image_restores_both_depths_after_a_late_join() {
             }
             assert_eq!(
                 packet.updates()[0].payload,
-                published[i + 2].packet.as_ref().unwrap().updates()[0].payload
+                published[i + 4].packet.as_ref().unwrap().updates()[0].payload
             );
         }
     });
