@@ -5,7 +5,7 @@
 pub(crate) mod futures;
 use super::rest::{RestOrderInfo, RestTrade};
 use super::units::{OrderUnits, json_number};
-use crate::recovery::live::{Completion, Execution, LiveLedger, LiveOrder};
+use crate::recovery::live::{ClosedOrder, Completion, Execution, LiveLedger, LiveOrder, Recent};
 use crate::worker::{Stamp, VenueEvent};
 use chrono::DateTime;
 use monte_core::{InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, Timestamp};
@@ -110,6 +110,8 @@ pub(crate) struct KrakenOrders {
     orders: HashMap<String, Order>,
     by_internal_id: HashMap<InternalOrderId, String>,
     by_order_id: HashMap<String, String>,
+    closed_clients: Recent<String, ClosedOrder>,
+    closed_venues: Recent<String, ClosedOrder>,
     queued_places: Vec<String>,
     queued_cancels: Vec<String>,
     in_flight: std::collections::BTreeMap<u64, InFlight>,
@@ -134,6 +136,8 @@ impl KrakenOrders {
             orders: HashMap::new(),
             by_internal_id: HashMap::new(),
             by_order_id: HashMap::new(),
+            closed_clients: Recent::default(),
+            closed_venues: Recent::default(),
             queued_places: Vec::new(),
             queued_cancels: Vec::new(),
             in_flight: Default::default(),
@@ -601,6 +605,26 @@ impl KrakenOrders {
         let cl_ord_id = item["cl_ord_id"].as_str();
         let symbol = item["symbol"].as_str();
 
+        if let Some(closed) = cl_ord_id
+            .and_then(|id| self.closed_clients.get(id))
+            .or_else(|| order_id.and_then(|id| self.closed_venues.get(id)))
+        {
+            match exec_type {
+                "new" | "pending_new" => closed.check(true, self.parse_cum_lots(item)?, stamp)?,
+                "filled" | "canceled" | "expired" => {
+                    closed.check(false, self.parse_cum_lots(item)?, stamp)?
+                }
+                "trade" => {
+                    let id = execution_id(item)?;
+                    if !self.seen_fills.contains(&id) {
+                        return Err(ExecutionError::new("new Kraken trade for closed order"));
+                    }
+                }
+                _ => {}
+            }
+            return Ok(vec![]);
+        }
+
         // Find matching tracked order by cl_ord_id or order_id.
         let tracked = cl_ord_id
             .filter(|cid| self.orders.contains_key(*cid))
@@ -665,15 +689,7 @@ impl KrakenOrders {
         stamp: Stamp,
         now: Timestamp,
     ) -> Result<Vec<VenueEvent>, ExecutionError> {
-        let exec_id = item["exec_id"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| item["trade_id"].as_u64().map(|id| id.to_string()))
-            .ok_or_else(|| {
-                ExecutionError::new(format!(
-                    "Kraken trade event missing exec_id/trade_id: {item}"
-                ))
-            })?;
+        let exec_id = execution_id(item)?;
         if self.seen_fills.contains(&exec_id) {
             return Ok(Vec::new());
         }
@@ -907,6 +923,13 @@ impl KrakenOrders {
     fn remove_order(&mut self, cl_ord_id: &str) -> Option<Order> {
         let order = self.orders.remove(cl_ord_id)?;
         self.ledger.retire(&order.live);
+        if !self.derivatives() {
+            let closed = order.live.closure();
+            self.closed_clients.remember(cl_ord_id.to_owned(), closed);
+            if let Some(oid) = order.live.venue() {
+                self.closed_venues.remember(oid.to_owned(), closed);
+            }
+        }
         self.by_internal_id.remove(order.live.id());
         if let Some(oid) = order.live.venue() {
             self.by_order_id.remove(oid);
@@ -958,6 +981,9 @@ impl KrakenOrders {
         if self.seen_fills.contains(&trade.exec_id) {
             return Ok(Vec::new());
         }
+        if self.closed_venues.get(&trade.order_id).is_some() {
+            return Err(ExecutionError::new("new Kraken trade for closed order"));
+        }
         let Some(cl_ord_id) = self.by_order_id.get(&trade.order_id).cloned() else {
             return Ok(Vec::new());
         };
@@ -1001,14 +1027,8 @@ impl KrakenOrders {
         info: Option<&RestOrderInfo>,
         now: Timestamp,
     ) -> Result<(bool, Vec<VenueEvent>), ExecutionError> {
-        if !self.orders.contains_key(cl_ord_id) {
-            return Ok((true, Vec::new()));
-        }
-        if let Some(oid) = order_id {
-            self.bind_order_id(cl_ord_id, oid)?;
-        }
         let Some(info) = info else {
-            return Ok((false, Vec::new()));
+            return Ok((!self.orders.contains_key(cl_ord_id), vec![]));
         };
         let vol_lots = if info.vol_exec > 0.0 {
             self.units
@@ -1017,6 +1037,24 @@ impl KrakenOrders {
         } else {
             0
         };
+        let at = info.close_time_ns.map_or(Stamp::Local(now), Stamp::Venue);
+        // TradesHistory can complete the order just before QueryOrders
+        // supplies the final total in the same poll.
+        if !self.orders.contains_key(cl_ord_id) {
+            let closed = self
+                .closed_clients
+                .get(cl_ord_id)
+                .ok_or_else(|| ExecutionError::new("missing Kraken closure evidence"))?;
+            closed.check(
+                matches!(info.status.as_str(), "pending" | "open"),
+                vol_lots,
+                at,
+            )?;
+            return Ok((true, vec![]));
+        }
+        if let Some(oid) = order_id {
+            self.bind_order_id(cl_ord_id, oid)?;
+        }
         let expired = match info.status.as_str() {
             "pending" | "open" => {
                 self.orders.get_mut(cl_ord_id).unwrap().live.report(
@@ -1036,11 +1074,23 @@ impl KrakenOrders {
                 )));
             }
         };
-        let at = info.close_time_ns.map_or(Stamp::Local(now), Stamp::Venue);
+
         let events = self.mark_ending(cl_ord_id, vol_lots, at, expired)?;
         let settled = !self.orders.contains_key(cl_ord_id);
         Ok((settled, events))
     }
+}
+
+fn execution_id(item: &Value) -> Result<String, ExecutionError> {
+    item["exec_id"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| item["trade_id"].as_u64().map(|id| id.to_string()))
+        .ok_or_else(|| {
+            ExecutionError::new(format!(
+                "Kraken trade event missing exec_id/trade_id: {item}"
+            ))
+        })
 }
 
 fn parse_quote_fee(item: &Value, quote: &str) -> Result<f64, ExecutionError> {

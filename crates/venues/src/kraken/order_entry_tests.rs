@@ -2955,3 +2955,56 @@ fn final_trade_before_earlier_trade_keeps_order_outstanding() {
     }
     assert_eq!(spot.base_balance_lots(), 1_000_000);
 }
+
+#[test]
+fn full_rest_trade_cannot_hide_conflicting_order_history() {
+    use super::rest::{RestOrderInfo, RestTrade};
+    let (mut spot, cid) = sent_spot();
+    spot.bind_order_id(&cid, "O").unwrap();
+    let mut trade = RestTrade {
+        exec_id: "1".into(),
+        order_id: "O".into(),
+        price: 45000.,
+        qty: 0.01,
+        fee: 0.,
+        maker: true,
+        time_ns: 5,
+    };
+    spot.apply_rest_trade(&trade, 6).unwrap();
+    assert!(spot.apply_rest_trade(&trade, 6).unwrap().is_empty());
+    let mut info = RestOrderInfo {
+        status: "closed".into(),
+        vol_exec: 0.01,
+        close_time_ns: Some(5),
+    };
+    assert!(
+        spot.settle_from_rest(&cid, Some("O"), Some(&info), 6)
+            .unwrap()
+            .0
+    );
+    info.vol_exec = 0.005;
+    assert!(
+        spot.settle_from_rest(&cid, Some("O"), Some(&info), 6)
+            .is_err()
+    );
+    trade.exec_id = "2".into();
+    assert!(spot.apply_rest_trade(&trade, 6).is_err());
+    assert_eq!(spot.base_balance_lots(), 1_000_000);
+}
+
+#[test]
+fn closed_spot_order_checks_both_ids() {
+    let (mut spot, cid) = sent_spot();
+    let row = json!({"channel":"executions","data":[{"exec_type":"canceled","order_id":"O","cl_ord_id":cid,"cum_qty":0.}]});
+    spot.on_message(&row, 1).unwrap();
+    assert!(spot.on_message(&row, 2).unwrap().is_empty());
+    for report in [
+        json!({"exec_type":"canceled","order_id":"O","cum_qty":0.005}),
+        json!({"exec_type":"new","cl_ord_id":cid}),
+    ] {
+        assert!(
+            spot.on_message(&json!({"channel":"executions","data":[report]}), 2)
+                .is_err()
+        );
+    }
+}
