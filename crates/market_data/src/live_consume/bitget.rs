@@ -47,24 +47,39 @@ impl Stream {
         rows: Vec<BookRow>,
         updates: &mut Vec<WireUpdate>,
     ) -> Result<()> {
+        let mut lost_depth = false;
         if self.session != meta.publisher_session_id
             || self
                 .sequence
                 .zip(meta.publisher_sequence)
                 .is_some_and(|(last, next)| last.checked_add(1) != Some(next))
         {
+            lost_depth = self.book.sequence().is_some();
             self.book = Book::default();
             self.session.clone_from(&meta.publisher_session_id);
         }
         self.sequence = meta.publisher_sequence;
-        if rows.is_empty() {
-            return Ok(());
-        }
-        if rows.iter().all(|row| row.book_mode.is_none()) {
+        if !rows.is_empty() && rows.iter().all(|row| row.book_mode.is_none()) {
             self.book = Book::default();
             return Ok(()); // Older recorder already merged all depths.
         }
-        let mut output = Vec::with_capacity(updates.len());
+        // Downstream consumers still hold the old levels. Unseed them before
+        // any trades, unless the envelope already opens with a reset or seed.
+        // Keep the original indices intact while decoding the raw rows.
+        let invalidate = lost_depth
+            && !rows
+                .first()
+                .is_some_and(|row| row.update_index == 0 && row.book_mode.is_some_and(Mode::seeds));
+        if rows.is_empty() && !invalidate {
+            return Ok(());
+        }
+        let mut output = Vec::with_capacity(updates.len() + usize::from(invalidate));
+        if invalidate {
+            output.push(WireUpdate::Flat(FlatUpdate::BookSnapshot {
+                bids: Vec::new(),
+                asks: Vec::new(),
+            }));
+        }
         let mut last_event = None;
         let mut cursor = 0;
         let mut input = std::mem::take(updates).into_iter();
