@@ -11,12 +11,12 @@ signed position across repeated reads. Workers share these checks so that
 the same evidence leads to the same order events even when venues use
 different protocols.
 
-Extended, Travix and QFEX use the same order records during live trading
+Atlas, Extended, Kalshi, Travix and QFEX use shared order records during live trading
 and recovery. Lighter submits snapshots to the ledger during recovery.
 Binance, Based, Bitget, Bybit, Coinbase, HelloTrade, Kraken spot and OKX
 use the ledger continuously for live updates and history. Binance and Based
-also register outstanding orders at disconnect, as do the four workers
-with their own accounting. Hyperliquid reports the projected position or
+also register outstanding orders at disconnect, along with Atlas, Kalshi,
+Hyperliquid and Polymarket. Hyperliquid reports the projected position or
 balance to the manager. Atlas, Kalshi and Polymarket pass their reconciled
 book and account read through the [native tracker interface](native.rs).
 See the [venue policies](#venue-policies) and [six-venue comparison](venue-findings.md)
@@ -102,8 +102,8 @@ position in each snapshot.
 | Lighter, one key | Live | `SweepSingleKey` | Sweep the market and verify the position within the original settlement budget. |
 | Lighter, split keys | Live | `SweepByKey` | Cancel only pre-disconnect orders eligible to rest, using the originating key. Still settle IOC fills. |
 | QFEX | Live | `Keep` | Restore the configured cancel-on-disconnect setting and resolve pending modifies before resuming. |
-| Atlas | Live | Native | Replay account reports, resolve unanswered writes within the nonce window and validate surviving orders. |
-| Kalshi | Live | Native | Resolve ambiguous creates and amendments against the listing and fill history. Preserve the cumulative fill requirement across retries. |
+| Atlas | Live | Native | Replay account reports and resolve unanswered writes within the nonce window. Wait for trades reported by placement replies even if the remainder rests. |
+| Kalshi | Live | Native | Resolve ambiguous creates and amendments against the listing and fill history. Charge delayed fills to each replacement and update the position once. |
 | Bitget | Live | Streaming ledger | Verify the contract is clear, compare the position and refresh protection when enabled. |
 | Bybit | Live | Streaming ledger | Check execution history, order status and the listing for the symbol before confirming the account. |
 | Coinbase | Live | Streaming ledger | Cancel orders on the product, settle from history and verify a fresh listing and base balance. |
@@ -261,6 +261,20 @@ The manager requests account verification after all orders settle.
 The loop checks for socket updates between history reads. Bybit uses one
 deadline from the cancellation sweep through account verification.
 Other workers retain their protocol-specific polling sequences.
+
+Atlas and Kalshi use the [shared order record](ledger/keep.rs) for fill
+progress and closure. Each worker still identifies which order a message
+belongs to and which reports establish a final quantity.
+
+- Atlas can receive trades before the signed placement reply. It buffers
+  them until acceptance. If the reply reports two filled steps and three
+  resting, a successful cancel still leaves two steps to publish.
+- Kalshi can keep the same exchange order ID across amendments. Suppose an
+  order for ten contracts is reduced to six. Four trades of one contract
+  each arrive on the new client ID, then a delayed trade for two contracts
+  arrives on the original client ID. The worker publishes that trade once
+  and expires the replacement because it has no capacity left. It checks
+  the entire chain before recording the trade ID or changing the position.
 
 Atlas, Kalshi and Polymarket use the native tracker interface to publish
 order events themselves. They share the following recovery checks with
