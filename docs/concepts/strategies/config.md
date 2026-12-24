@@ -74,6 +74,10 @@ becomes usable or unusable at the end of a packet or during cleanup, the
 Strategy rechecks that instrument at the next decision, even if its valuation
 and traded book stay unchanged. Other trading and feed checks still apply.
 
+If two keys in `order_reference_price` name the same instrument through a
+venue rename, both must specify the same Signal ID. A conflict fails when
+the Strategy is serialized in Python or loaded in Rust.
+
 Instruments without a configured reference use their own book's Microprice
 excluding own resting orders, or the best available price on a one-sided
 book. A configured Signal never falls back to that book.

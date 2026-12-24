@@ -240,6 +240,25 @@ class StrategyDefinitionTests(unittest.TestCase):
             {"KURU1.MONUSDC": 500},
         )
 
+    def test_order_reference_aliases_must_agree(self) -> None:
+        reference = Midpoint("OKX.MONUSDT")
+        other = Midpoint("COINBASE.MONUSD")
+        aliases = {"KURU.MONUSDC": reference, "KURU1.MONUSDC": other}
+        for prices in (aliases, dict(reversed(list(aliases.items())))):
+            with self.assertRaisesRegex(
+                ValueError, r"conflicting order_reference_price for KURU1\.MONUSDC"
+            ):
+                Strategy(
+                    actors=[], pnl_monitor_params={}, order_reference_price=prices
+                ).to_dict()
+
+        payload = Strategy(
+            actors=[],
+            pnl_monitor_params={},
+            order_reference_price={"KURU.MONUSDC": reference, "KURU1.MONUSDC": reference.id},
+        ).to_dict()
+        self.assertEqual(payload["order_reference_price"], {"KURU1.MONUSDC": reference.id})
+
     def test_trading_hours_serialize_only_when_set(self) -> None:
         quoter = _quoter(Midpoint("COINBASE.MONUSD"))
         self.assertNotIn(

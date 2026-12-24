@@ -857,6 +857,29 @@ fn strategy_with(field: &str) -> String {
 }
 
 #[test]
+fn order_reference_aliases_must_agree() {
+    let config = |entries: &str| {
+        StrategyConfig::from_json(
+            &strategy_with(&format!(r#""order_reference_price": {{{entries}}}"#))
+                .replace("KURU2.MONUSDC", "KURU1.MONUSDC"),
+        )
+    };
+    for entries in [
+        r#""KURU.MONUSDC":"Midpoint:okx","KURU1.MONUSDC":"LinearCombination:fair""#,
+        r#""KURU1.MONUSDC":"LinearCombination:fair","KURU.MONUSDC":"Midpoint:okx""#,
+        r#""KURU1.MONUSDC":"LinearCombination:fair","KURU1.MONUSDC":"Midpoint:okx""#,
+    ] {
+        let error = config(entries).unwrap_err();
+        assert!(
+            error.to_string().contains("conflicting order_reference_price for KURU1.MONUSDC"),
+            "{error}"
+        );
+    }
+    let same = config(r#""KURU.MONUSDC":"Midpoint:okx","KURU1.MONUSDC":"Midpoint:okx""#).unwrap();
+    assert_eq!(same.order_reference_price.unwrap().signal_ids().len(), 1);
+}
+
+#[test]
 fn validates_order_reference_price() {
     for value in [r#""Midpoint:okx""#, r#"{"KURU2.MONUSDC":"Midpoint:okx"}"#] {
         let config = StrategyConfig::from_json(&strategy_with(&format!(

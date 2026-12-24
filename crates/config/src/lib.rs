@@ -706,7 +706,7 @@ pub struct StrategyConfig {
     #[serde(default)]
     pub max_order_price_deviation_bps: BTreeMap<InstrumentId, f64>,
     /// A Signal for both order checks. Unspecified instruments use their book.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "price_collar::deserialize_order_reference_price")]
     pub order_reference_price: Option<PriceSignalConfig>,
     #[serde(default)]
     pub feed_settings: BTreeMap<InstrumentId, FeedSettings>,
