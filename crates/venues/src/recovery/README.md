@@ -11,8 +11,8 @@ signed position across repeated reads. Workers share these checks so that
 the same evidence leads to the same order events even when venues use
 different protocols.
 
-Extended and Travix use the same order records during live trading and
-recovery. Lighter and QFEX submit snapshots to the ledger during recovery.
+Extended, Travix and QFEX use the same order records during live trading
+and recovery. Lighter submits snapshots to the ledger during recovery.
 Binance, Based, Bitget, Bybit, Coinbase, HelloTrade, Kraken spot and OKX
 use the ledger continuously for live updates and history. Binance and Based
 also register outstanding orders at disconnect, as do the four workers
@@ -592,16 +592,20 @@ cause a stop even with a matching position. Cleanup uses per-order cancels
 on the available socket. Pending modifies use the common client ID. The
 worker never issues an account-wide cancel.
 
-**Known limitations**
+Live updates and recovery use the same [order record](ledger/keep.rs).
+For example, a cancellation says 0.5 of a 2-unit order traded. The worker
+waits for the 0.5 execution before publishing the cancellation, even across
+a disconnect. When a live report omits the final quantity, the worker
+announces removal once. Recovery still requires the missing quantity.
+Zero remaining on an immediate-or-cancel fill alone does not prove that
+the entire order traded.
 
-- A queued cancellation carrying only an exchange ID can stop recovery if
-  the active-orders response first links that ID to a client in the same
-  batch. The adapter looks up the cancellation before the ledger receives
-  the new binding.
-- When executions from different reads become attributable together,
-  QFEX can publish them in discovery order. The total position is correct,
-  but the earlier execution can carry `left_book` because QFEX does not
-  supply the ledger with execution timestamps for sorting.
+A queued cancellation that names only an exchange ID can use a client ID
+from an active order, trade or acknowledgment in the same read. The ledger
+sorts trades that become attributable together by execution time when
+available, with trade ID as a tie breaker. Only the last execution of a
+fully filled order carries `left_book`. A trade already published in an
+earlier read keeps its place.
 
 ## Aster offline experiment
 
