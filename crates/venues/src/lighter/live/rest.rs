@@ -89,36 +89,28 @@ impl Rest {
             .await
             .map_err(|error| format!("Lighter {path}: {}", error.without_url()))?;
         let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|error| format!("Lighter {path}: {}", error.without_url()))?;
-        let body: Option<Value> = serde_json::from_str(&text).ok();
-        let code = body
-            .as_ref()
-            .and_then(|body| body.get("code"))
-            .and_then(Value::as_i64);
-        Ok(match (status.is_success(), code, body) {
-            (true, Some(200), Some(body)) => SendReply::Accepted(body),
-            // Whatever its body says.
-            (_, _, body) if status == reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                SendReply::Refused {
-                    code: Some(RATE_LIMITED),
-                    message: body
-                        .as_ref()
-                        .and_then(|body| body["message"].as_str())
-                        .map_or_else(|| format!("{status}: {text}"), str::to_owned),
-                }
-            }
-            // A refusal names its code in its body; a rate limit or a
-            // refusal at the edge may carry none.
-            (_, code, body) => SendReply::Refused {
-                code,
-                message: body
-                    .as_ref()
-                    .and_then(|body| body["message"].as_str())
-                    .map_or_else(|| format!("{status}: {text}"), str::to_owned),
-            },
+        // A gateway can fail after forwarding the transaction. Keep its
+        // hash eligible for recovery even if the error body looks definitive.
+        let unknown = || format!("Lighter {path} ({status}): unknown submission outcome");
+        if !status.is_success() && !status.is_client_error() {
+            return Err(unknown());
+        }
+        let text = response.text().await.unwrap_or_default();
+        let body = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+        let code = match body["code"].as_i64() {
+            // A 429 is definitive even if the response body is unreadable.
+            _ if status == reqwest::StatusCode::TOO_MANY_REQUESTS => RATE_LIMITED,
+            Some(200) if status.is_success() => return Ok(SendReply::Accepted(body)),
+            // Lighter application errors use five-digit codes. An HTTP
+            // status echoed by an intermediary is not a venue refusal.
+            Some(code @ 10000..=99999) => code,
+            _ => return Err(unknown()),
+        };
+        Ok(SendReply::Refused {
+            code: Some(code),
+            message: body["message"]
+                .as_str()
+                .map_or_else(|| format!("{status}: {text}"), str::to_owned),
         })
     }
 

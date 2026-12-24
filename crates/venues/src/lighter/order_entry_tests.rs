@@ -1677,6 +1677,10 @@ impl MockApi {
                 }
                 let (status, body) = match reply {
                     Some(body) if body == "disconnect" => return,
+                    Some(body) if body == "gateway_timeout" => {
+                        ("504 Gateway Timeout", r#"{"code":21104}"#.into())
+                    }
+                    Some(body) if body == "malformed" => ("200 OK", r#"{"code":"#.into()),
                     Some(body) if body == "throttle" => ("429 Too Many Requests", "slow down".into()),
                     Some(body) => ("200 OK", body.to_string()),
                     None => (
@@ -4345,6 +4349,20 @@ fn recovery_refuses_transaction_failure_conflicting_with_open_order() {
 
 #[test]
 fn reconnect_resolves_lost_submission_from_applied_cancel_by_hash() {
+    recover_from_original_cancel("accept");
+}
+
+#[test]
+fn gateway_timeout_keeps_the_original_cancel_eligible_for_lookup() {
+    recover_from_original_cancel("gateway_timeout");
+}
+
+#[test]
+fn malformed_success_keeps_the_original_cancel_eligible_for_lookup() {
+    recover_from_original_cancel("malformed");
+}
+
+fn recover_from_original_cancel(first_reply: &str) {
     let socket = MockSocket::start();
     let api = MockApi::start();
     let mut venue = spawn(live_config(&socket, &api), Duration::from_secs(3)).unwrap();
@@ -4353,6 +4371,7 @@ fn reconnect_resolves_lost_submission_from_applied_cancel_by_hash() {
         .submit(submit("unknown", Side::Buy, 0.0098, 2500.))
         .unwrap();
     let place = socket.expect_send().txs();
+    api.replies("sendTx", vec![json!(first_reply), json!("accept")]);
     api.hold_sends();
     socket.close();
     let sweep = api.expect_send().txs();
@@ -4366,6 +4385,12 @@ fn reconnect_resolves_lost_submission_from_applied_cancel_by_hash() {
     ));
     api.reply("tx", json!({"code":200, "hash":hash, "status":2, "event_info":"{}"}));
     api.release_sends();
+    if first_reply != "accept" {
+        // The original cancel consumed nonce 40. Only its history can
+        // exclude the placement, since the retry uses a different nonce.
+        let retry = api.expect_send().txs();
+        assert_eq!(retry[0].1["Nonce"], 41);
+    }
     let events = wait_for_events(&mut venue, |events| !events.is_empty());
     assert!(
         matches!(
@@ -4404,6 +4429,32 @@ fn applied_placement_without_order_history_stays_unresolved() {
     assert!(events.is_empty());
     assert_eq!(r.episode.step, Some(Step::Read));
     assert!(o.has_open_orders());
+}
+
+#[tokio::test]
+async fn rest_send_distinguishes_definite_refusals_from_unrecognized_replies() {
+    let api = MockApi::start();
+    let rest = Rest::new(&api.url, ACCOUNT, API_KEY).unwrap();
+    let batch = orders().cancel_all_batch(0, NOW).unwrap();
+    api.replies(
+        "sendTx",
+        vec![
+            json!("throttle"),
+            json!({"code":21104}),
+            json!({"code":504}),
+            json!({"message":"unexpected"}),
+            json!({"code":"200"}),
+        ],
+    );
+    for expected in [429, 21104] {
+        assert!(matches!(
+            rest.send(&batch).await,
+            Ok(SendReply::Refused { code: Some(code), .. }) if code == expected
+        ));
+    }
+    for _ in 0..3 {
+        assert!(rest.send(&batch).await.is_err());
+    }
 }
 
 #[tokio::test]

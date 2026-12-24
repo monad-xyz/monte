@@ -122,7 +122,10 @@ limit of 50 lookup attempts per recovery episode. Monte checks one hash per
 unresolved order before trying alternatives, preferring a recovery cancel
 that used the placement’s nonce on the same key. If Monte retried that
 cancel, it checks accepted requests before requests whose replies were lost.
-Monte skips explicitly refused requests and hashes with known final results.
+A server error (HTTP 5xx) or an unreadable success response leaves the
+cancel eligible for lookup because Lighter may already have applied it.
+Monte skips explicitly refused requests, including HTTP 429 responses to
+submissions, and hashes with known final results.
 A rate-limit response to a lookup stops further optional lookups for that
 episode. Required order, trade and position checks continue.
 The cap applies separately to each strategy. Simultaneous recoveries can
