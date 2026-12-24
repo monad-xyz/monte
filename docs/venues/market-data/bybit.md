@@ -147,6 +147,45 @@ MARKET_DATA_ROOT/bybit/<category>/events/<symbol>/YYYY/MM/DD/START_STOP.avro
 - `<category>` is `spot` or `linear`.
 - **Schema:** [bybit_market_event.avsc](../../../crates/market_data/schemas/bybit_market_event.avsc).
 
+### Auditing off-book prints
+
+The archive records the `blockTrade` and `rpi` flags on each public trade. On
+a keyless research host with a read-only copy of the archive, measure a UTC
+day after its segments have finalized:
+
+```bash
+cargo run --release -p monte-market-data --bin bybit_print_audit -- \
+  --instrument BYBIT.BTCUSDT --date 2026-12-04 \
+  --market-data-root /path/to/market_data > ~/bybit-btcusdt-2026-12-04.json
+```
+
+Run this separately for each spot or perpetual instrument of interest. The
+command reads the local archive and prints one JSON summary. It never changes
+recordings, the recorder, or live trading. Keep the daily JSON files to track
+the flag counts over time; compare each file's `first_update_ns` and
+`last_update_ns` and inspect `max_update_gap_ns` before comparing counts
+across days. A large gap may mean the local archive is incomplete.
+
+The book comparison replays the same updates three times. One book ignores
+prints flagged as block or RPI, as live trading now does. A second applies
+block prints to the visible book while still ignoring RPI prints; the third
+does the reverse. `block_book_comparison` and `rpi_book_comparison` therefore
+measure each flag separately. Within each, `flagged_prints_starting_bbo_divergence`
+counts prints that first separate the best bid or ask from the filtered book.
+The first ten flagged `examples` show the immediate prices and sizes, even
+where the best bid or ask did not move. The maximum price difference is
+measured against the filtered book in basis points. Prints with both flags
+true are counted in `both_flags_true` but affect neither separate comparison;
+inspect those separately if they occur. Separate counters record when either
+replay has no best bid or ask, where a price difference cannot be calculated.
+
+This measures a counterfactual best-book difference, not actual strategy
+orders, fills, or profit and loss. A print can change deeper levels without
+changing the best bid or ask. `updates_with_bbo_divergence` counts updates,
+not elapsed time, and a day with missing archive segments is not a full-day
+sample. A `missing` flag means the archive did not carry that field; such a
+print is treated as an ordinary book trade in both replays.
+
 ### Venue documentation
 
 - [Bybit public orderbook stream](https://bybit-exchange.github.io/docs/v5/websocket/public/orderbook)
