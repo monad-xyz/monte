@@ -1467,6 +1467,19 @@ mod tests {
     }
 
     #[test]
+    fn gum_waits_for_an_image_and_never_applies_a_trade_to_it() {
+        let gum = exchange("GUM.BTCUSDCP");
+        assert_eq!(gum, SourceExchange::Gum);
+        assert!(!gum.is_onchain());
+        assert!(!gum.is_order_by_order());
+        assert!(!gum.caps_book_depth());
+        assert!(gum.feed_waits_for_a_snapshot());
+        // The image arrives first, so it already shows what the trade took.
+        assert!(!gum.trades_lead_the_book());
+        assert!(!gum.trades_lead_the_book_by_sequence());
+    }
+
+    #[test]
     fn atlas_uses_sequence_gated_trade_cleaning() {
         for instrument in ["ATLAS.BTCUSDTP", "ATLAS.ZROUSDT"] {
             let atlas = exchange(instrument);

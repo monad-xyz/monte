@@ -1,7 +1,8 @@
 //! Shared sequenced-OBU category recorder for venues whose public venue
 //! streams pair a sequenced order-book channel (full images or incremental diffs
 //! with first/last sequence bounds) with a public trades channel on one
-//! WebSocket per market category (EdgeX, Gate, KuCoin and Ondo).
+//! WebSocket per market category (EdgeX, Gate, KuCoin and Ondo). Gum, whose full
+//! images carry no sequence, shares it too.
 //!
 //! Each venue implements [`SequencedObuVenue`] to supply its config loader,
 //! wire parser, subscribe/resubscribe frames, and heartbeat ping frame. This
@@ -273,6 +274,9 @@ pub(crate) trait SequencedObuVenue: Send + Sync + 'static {
     const DEFAULT_HEARTBEAT_PERIOD: Duration;
     /// Some feeds timestamp only trades. Use receive time on untimed books.
     const BOOK_HAS_TIMESTAMP: bool = true;
+    /// Whether book messages carry a sequence number to archive. Only a venue
+    /// with [`Self::IMAGES_ONLY`] can do without one: diffs need it to chain.
+    const BOOK_HAS_SEQUENCE: bool = true;
     const RECONNECT: bool = true;
     const FIRST_SEQ_LABEL: &'static str;
     const LAST_SEQ_LABEL: &'static str;
@@ -707,7 +711,7 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
                 obu.timestamp_ns,
                 obu.event_timestamp_ns,
                 received_timestamp_ns,
-                Some(obu.last_seq),
+                V::BOOK_HAS_SEQUENCE.then_some(obu.last_seq),
                 None,
                 ObuPayload::Snapshot {
                     bids: obu.bids,
