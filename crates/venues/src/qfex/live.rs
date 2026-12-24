@@ -105,6 +105,7 @@ fn startup_session(
     output: WorkerOutput,
     recovery_limits: RecoveryLimits,
 ) -> Result<(QfexStartupInfo, QfexSession), String> {
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
     // 1. Validate instrument and tick size against QFEX `/refdata`.
     let def = runtime.block_on(resolve_market(
         rest.http(),
@@ -129,17 +130,30 @@ fn startup_session(
     }
 
     // 2. Connect, authenticate, enable cancel_on_disconnect, subscribe channels.
-    let mut socket = runtime.block_on(open_authenticated_socket(&config, None))?;
+    let mut liquidation = None;
+    let mut socket = runtime.block_on(open_authenticated_socket(
+        &config,
+        LiveFrames::StartupCleanup(&mut liquidation),
+    ))?;
 
     // 3. Cancel resting orders via shared `resting_at_startup` policy.
     let cancelled_at_startup = {
         let mut startup_view = QfexStartupOrders {
             runtime,
+            deadline,
+            liquidation,
             socket: &mut socket,
             venue_symbol: &config.venue_symbol,
             strict_other_market_check: config.strict_other_market_check,
         };
-        cancel_resting_at_startup(&mut startup_view, VENUE_NAME).map_err(|err| err.to_string())?
+        let sweep = cancel_resting_at_startup(&mut startup_view, VENUE_NAME);
+        if let Some(reason) = startup_view.liquidation {
+            return Err(match sweep {
+                Ok(_) => reason.to_owned(),
+                Err(err) => format!("{reason}; startup cleanup: {err}"),
+            });
+        }
+        sweep.map_err(|err| err.to_string())?
     };
 
     // 4. Read starting position from authenticated REST `/user/positions`.
@@ -158,7 +172,11 @@ fn startup_session(
     //    clock-skew cushion (already included in `starting_position`) so the
     //    first reconnect does not treat them as unknown-order fills.
     let pre_session_trades = runtime
-        .block_on(query_user_trades(&mut socket, session_start_unix_ts, None))
+        .block_on(query_user_trades(
+            &mut socket,
+            session_start_unix_ts,
+            LiveFrames::StartupTrades,
+        ))
         .map_err(QueryError::message)?;
     tracker.seed_seen_trade_ids(pre_session_trades.into_iter().map(|t| t.trade_id));
 
@@ -182,6 +200,8 @@ fn startup_session(
 
 struct QfexStartupOrders<'a> {
     runtime: &'a Runtime,
+    deadline: Instant,
+    liquidation: Option<&'static str>,
     socket: &'a mut Socket,
     venue_symbol: &'a str,
     strict_other_market_check: bool,
@@ -193,7 +213,15 @@ impl RestingAtStartup for QfexStartupOrders<'_> {
     fn resting_orders(&mut self) -> Result<RestingOrders<Self::Order>, ExecutionError> {
         let orders = self
             .runtime
-            .block_on(query_user_orders(self.socket, None, None))
+            .block_on(async {
+                let query = query_user_orders(
+                    self.socket,
+                    None,
+                    LiveFrames::StartupCleanup(&mut self.liquidation),
+                );
+                tokio::time::timeout_at(self.deadline, query).await
+            })
+            .map_err(|_| ExecutionError::new("QFEX startup order query timed out"))?
             .map_err(|err| ExecutionError::new(err.message()))?;
         let mut own = Vec::new();
         let mut foreign = Vec::new();
@@ -220,18 +248,23 @@ impl RestingAtStartup for QfexStartupOrders<'_> {
 
     fn cancel(&mut self, orders: &[Self::Order]) -> Result<(), ExecutionError> {
         self.runtime
-            .block_on(cancel_order_ids_on_socket(
-                self.socket,
-                self.venue_symbol,
-                orders,
-            ))
+            .block_on(async {
+                let cancel = cancel_order_ids_on_socket(
+                    self.socket,
+                    self.venue_symbol,
+                    orders,
+                    &mut self.liquidation,
+                );
+                tokio::time::timeout_at(self.deadline, cancel).await
+            })
+            .map_err(|_| ExecutionError::new("QFEX startup cancellation timed out"))?
             .map_err(ExecutionError::new)
     }
 }
 
 async fn open_authenticated_socket(
     config: &QfexLiveConfig,
-    mut buffered: Option<&mut Vec<String>>,
+    mut frames: LiveFrames<'_>,
 ) -> Result<Socket, String> {
     let url = trade_ws_url_with_key(&config.ws_url, &config.credentials.api_key);
     let mut socket = connect(&url).await?;
@@ -311,7 +344,7 @@ async fn open_authenticated_socket(
             if let Some(err) = msg.get("err") {
                 return Err(format!("QFEX subscribe rejected: {err}"));
             }
-            maybe_buffer_live_frame(&msg, &mut buffered);
+            frames.observe(&msg);
             if let Some(ch) = msg.get("subscribed").and_then(Value::as_str) {
                 match ch {
                     "order_responses" => sub_orders = true,
@@ -329,16 +362,45 @@ async fn open_authenticated_socket(
 
 const QUERY_PAGE_LIMIT: usize = 500;
 
-fn maybe_buffer_live_frame(msg: &Value, buffered: &mut Option<&mut Vec<String>>) {
-    let Some(buf) = buffered.as_deref_mut() else {
-        return;
-    };
-    let is_live = msg.get("order_response").is_some()
-        || msg.get("fill_response").is_some()
-        || msg.get("err").is_some()
-        || matches!(msg.get("type").and_then(Value::as_str), Some("Err" | "error"));
-    if is_live {
-        buf.push(msg.to_string());
+fn liquidation_notice(msg: &Value) -> Option<&'static str> {
+    if msg["order_response"]["status"] == "USER_IN_LIQUIDATION" {
+        Some("QFEX reported USER_IN_LIQUIDATION on order_response")
+    } else if msg["fill_response"]["execution_type"] == "LIQUIDATION" {
+        Some("QFEX reported LIQUIDATION on fill_response")
+    } else {
+        None
+    }
+}
+
+enum LiveFrames<'a> {
+    // Refuse startup only after attempting to cancel and confirm our resting orders.
+    StartupCleanup(&'a mut Option<&'static str>),
+    StartupTrades,
+    Recovery(&'a mut Vec<String>),
+}
+
+impl LiveFrames<'_> {
+    fn observe(&mut self, msg: &Value) {
+        match self {
+            Self::StartupCleanup(reason) => {
+                if let Some(notice) = liquidation_notice(msg) {
+                    reason.get_or_insert(notice);
+                }
+            }
+            Self::Recovery(buf) => {
+                let is_live = msg.get("order_response").is_some()
+                    || msg.get("fill_response").is_some()
+                    || msg.get("err").is_some()
+                    || matches!(
+                        msg.get("type").and_then(Value::as_str),
+                        Some("Err" | "error")
+                    );
+                if is_live {
+                    buf.push(msg.to_string());
+                }
+            }
+            Self::StartupTrades => {}
+        }
     }
 }
 
@@ -356,27 +418,22 @@ impl QueryError {
     }
 }
 
-// A liquidation notice must stop the worker even if the query never completes.
+// During recovery a liquidation notice must stop the worker even if the query never completes.
 async fn query_page(
     socket: &mut Socket,
     query: &str,
     response: &str,
-    buffered: &mut Option<&mut Vec<String>>,
+    frames: &mut LiveFrames<'_>,
 ) -> Result<Value, QueryError> {
     tokio::time::timeout(QUERY_TIMEOUT, async {
         loop {
             let mut msg = next_json(socket, VENUE_NAME)
                 .await
                 .map_err(QueryError::Retry)?;
-            if msg["order_response"]["status"] == "USER_IN_LIQUIDATION" {
-                return Err(QueryError::Liquidation(
-                    "QFEX reported USER_IN_LIQUIDATION on order_response",
-                ));
-            }
-            if msg["fill_response"]["execution_type"] == "LIQUIDATION" {
-                return Err(QueryError::Liquidation(
-                    "QFEX reported LIQUIDATION on fill_response",
-                ));
+            if !matches!(frames, LiveFrames::StartupCleanup(_))
+                && let Some(reason) = liquidation_notice(&msg)
+            {
+                return Err(QueryError::Liquidation(reason));
             }
             if let Some(err) = msg.get("err") {
                 return Err(QueryError::Retry(format!("QFEX {query} failed: {err}")));
@@ -384,7 +441,7 @@ async fn query_page(
             if let Some(page) = msg.get_mut(response) {
                 return Ok(page.take());
             }
-            maybe_buffer_live_frame(&msg, buffered);
+            frames.observe(&msg);
         }
     })
     .await
@@ -394,7 +451,7 @@ async fn query_page(
 async fn query_user_orders(
     socket: &mut Socket,
     symbol: Option<&str>,
-    mut buffered_live: Option<&mut Vec<String>>,
+    mut frames: LiveFrames<'_>,
 ) -> Result<Vec<QfexOrderResponse>, QueryError> {
     let mut all_orders = Vec::new();
     let mut offset: usize = 0;
@@ -416,7 +473,7 @@ async fn query_user_orders(
             socket,
             "get_user_orders",
             "all_orders_response",
-            &mut buffered_live,
+            &mut frames,
         )
         .await?;
         let orders = value
@@ -439,7 +496,7 @@ async fn query_user_orders(
 async fn query_user_trades(
     socket: &mut Socket,
     start_ts: u64,
-    mut buffered_live: Option<&mut Vec<String>>,
+    mut frames: LiveFrames<'_>,
 ) -> Result<Vec<QfexUserTrade>, QueryError> {
     let mut all_trades = Vec::new();
     let mut offset: usize = 0;
@@ -459,7 +516,7 @@ async fn query_user_trades(
             socket,
             "get_user_trades",
             "user_trades_response",
-            &mut buffered_live,
+            &mut frames,
         )
         .await?;
         let page: Vec<QfexUserTrade> = serde_json::from_value(value)
@@ -478,6 +535,7 @@ async fn cancel_order_ids_on_socket(
     socket: &mut Socket,
     venue_symbol: &str,
     order_ids: &[String],
+    liquidation: &mut Option<&'static str>,
 ) -> Result<(), String> {
     if order_ids.is_empty() {
         return Ok(());
@@ -499,6 +557,7 @@ async fn cancel_order_ids_on_socket(
     within(QUERY_TIMEOUT, "QFEX startup cancel replies", async {
         while !pending.is_empty() {
             let msg = next_json(socket, VENUE_NAME).await?;
+            LiveFrames::StartupCleanup(liquidation).observe(&msg);
             if let Some(order_val) = msg.get("order_response")
                 && let Some(oid) = order_val.get("order_id").and_then(Value::as_str)
             {
