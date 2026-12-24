@@ -11,8 +11,9 @@ signed position across repeated reads. Workers share these checks so that
 the same evidence leads to the same order events even when venues use
 different protocols.
 
-Extended, Travix, Lighter and QFEX submit order snapshots to the shared
-ledger during recovery. Bitget, Bybit, Coinbase, HelloTrade, Kraken spot
+Extended and Travix use the same order records during live trading and
+recovery. Lighter and QFEX submit snapshots to the ledger during recovery.
+Bitget, Bybit, Coinbase, HelloTrade, Kraken spot
 and OKX use the ledger continuously for live updates and history. Six
 other workers register outstanding orders
 and publish events through their own trackers. Of these, Hyperliquid,
@@ -321,6 +322,21 @@ The [venue comparison](venue-findings.md) describes three additional
 regressions covered by the same command. These exercise late binding on
 Travix and partial executions before and after Hyperliquid group settlement.
 
+## Resting orders across reconnects
+
+Suppose an order for three steps trades one step during recovery and the
+other two remain on the book. After trading resumes, a cancellation says
+that two steps traded. The worker still owes one fill. It publishes that
+fill before confirming cancellation, even if the socket disconnects again.
+
+Extended and Travix use the [same order transitions](ledger/keep.rs) for
+live executions and recovery batches. The manager stages a copy of each
+outstanding order while it validates a batch. The worker then installs the
+validated records, including changes that emitted no event. It uses the
+original trade data for pricing, fees and timestamps. A recovered execution
+updates the worker's position once. Replaying it on the live stream adds
+nothing.
+
 ## Extended
 
 The adapter in `extended/orders/recovery.rs` seeds outstanding orders and
@@ -330,6 +346,9 @@ failed REST reads and keeps the wire metadata needed to publish decisions.
 The manager applies attributed fills and terminal reports atomically.
 When a trade first proves acceptance, the acceptance uses the trade's
 venue time. A deferred closure retains its report across reads.
+If a live cancellation omits the final quantity, Extended immediately
+reports that the order left the book. Recovery still needs the final
+quantity and any missing fills before trading can resume.
 
 - A fresh open-orders read can confirm a resting order. Absence alone
   cannot settle an uncertain submit or a lost cancel. A cancellation needs
