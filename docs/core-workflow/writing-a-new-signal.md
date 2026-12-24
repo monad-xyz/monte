@@ -129,8 +129,14 @@ that exercises the relevant callbacks and runs past any warm-up.
    replay totals for Callgrind instructions and wall time. Include the
    profile breakdown and the Signal's update count for each version.
    Count one update per callback invocation on that Signal, including early
-   returns. Sum the relevant counts in the `signals` profile and list which
-   callbacks you included. A new Signal has zero updates in the baseline.
+   returns. A new Signal has zero updates in the baseline.
+
+   Sum the callback counts for that Signal in the `signals` profile. For
+   callbacks the profile omits, such as `on_now_changed`, `on_time_clock`,
+   `on_time_clock_cleanup`, and `on_before_end_of_packet`, add temporary
+   counters at callback entry in the profiling run only. Add those counts
+   to the profile counts and list how you counted each callback. For
+   example, count updates to `Now` each time it enters `on_now_changed`.
 
 4. **Report the change in instructions per Signal update and nanoseconds
    per Signal update.** Subtract the baseline replay totals from the new
