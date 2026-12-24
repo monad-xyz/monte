@@ -255,7 +255,7 @@ fn records_spot_snapshot_updates_trades_and_replays_from_segment_definition() {
             }],
             "ts": now_ms + 2
         }),
-        // Two trades in newest-first order (must be reversed to chronological order)
+        // Two trades in newest-first order (replay reverses the batch)
         json!({
             "action": "update",
             "arg": {"instType": "spot", "topic": "publicTrade", "symbol": "BTCUSDT"},
@@ -302,6 +302,10 @@ fn records_spot_snapshot_updates_trades_and_replays_from_segment_definition() {
             assert_eq!(raw[1]["previousFinalUpdateId"], 1000);
             assert!(raw[2]["sourceChannel"].is_null());
             assert!(raw[2]["previousFinalUpdateId"].is_null());
+            assert_eq!(raw[2]["payload"]["tradeId"], "t-2");
+            assert_eq!(raw[3]["payload"]["tradeId"], "t-1");
+            assert_eq!(raw[2]["payload"]["batchStart"], true);
+            assert_eq!(raw[3]["payload"]["batchStart"], false);
             let def: bitget::MarketDefinition = segment_definition(&segments[0]);
             assert_eq!(def.instrument, "BITGET.BTCUSDT");
             assert_eq!(def.tick_size, "0.01");
@@ -804,7 +808,7 @@ fn records_sbe_books1_over_books50_and_public_trades() {
         );
         ws.send(Message::Binary(catchup.into())).await.unwrap();
 
-        // 4. SBE publicTrade batch (newest-first -> reversed to chronological)
+        // 4. SBE publicTrade batch (newest first on the wire)
         let trades = encode_public_trade(
             now_us + 25_000,
             -1,
