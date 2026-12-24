@@ -6772,15 +6772,33 @@ fn hyperliquid_testnet_placement_invalidation_race() {
     let signer = HyperliquidSigner::new(&key, false).unwrap();
     let account =
         std::env::var("HYPERLIQUID_TESTNET_ACCOUNT").unwrap_or_else(|_| signer.address_hex());
+    let client = reqwest::blocking::Client::new();
+    // The testnet universe has different asset indices from mainnet.
+    let meta: Value = client
+        .post("https://api.hyperliquid-testnet.xyz/info")
+        .json(&json!({"type": "meta"}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let (asset, btc) = meta["universe"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .find(|(_, listing)| listing["name"] == "BTC" && listing["isDelisted"] != true)
+        .expect("active BTC perp on testnet");
+    let decimals = btc["szDecimals"].as_u64().unwrap();
     let mut book = HyperliquidOrders::new(
         instrument(),
-        OrderUnits::new(0, "BTC", 5),
+        OrderUnits::new(asset.try_into().unwrap(), "BTC", decimals.try_into().unwrap()),
         signer,
         &account,
         crate::worker::now_timestamp_ns(),
     );
     book.invalidate_placements = true;
-    let client = reqwest::blocking::Client::new();
     let exchange = |body: &Value| -> Value {
         client
             .post("https://api.hyperliquid-testnet.xyz/exchange")
@@ -6820,6 +6838,14 @@ fn hyperliquid_testnet_placement_invalidation_race() {
             assert_eq!(accepted["response"], json!({"type":"default"}));
         } else {
             assert_eq!(accepted["response"]["type"], "order", "{accepted}");
+            let status = &accepted["response"]["data"]["statuses"][0];
+            assert!(
+                status["filled"].is_object()
+                    || status["error"].as_str().is_some_and(|error| {
+                        error.starts_with("Order could not immediately match against any resting orders")
+                    }),
+                "unexpected BTC order outcome: {accepted}"
+            );
         }
         let refused = exchange(loser);
         assert_eq!(refused["status"], "err", "{refused}");
