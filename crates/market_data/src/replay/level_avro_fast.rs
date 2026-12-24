@@ -375,7 +375,7 @@ enum LevelTradeFieldOp {
     Side(SideMap),
     Price,
     Size,
-    TradeId(NullableKind),
+    TradeId(NullableKind, bool),
     BatchStart,
     TradeType(NullableKind),
     TakerOrderId(NullableKind),
@@ -532,7 +532,7 @@ impl LevelArchivePlan {
                 let mut side = ArchivedSide::Buy;
                 let mut price = 0.0;
                 let mut size = 0.0;
-                let mut trade_id_core_seq = None;
+                let mut trade_id = None;
                 let mut batch_start = false;
                 let mut trade_type = None;
                 let mut taker_order_id = None;
@@ -552,14 +552,14 @@ impl LevelArchivePlan {
                         LevelTradeFieldOp::Price => price = read_double(input)?,
                         LevelTradeFieldOp::Size => size = read_double(input)?,
                         LevelTradeFieldOp::BatchStart => batch_start = read_bool(input)?,
-                        LevelTradeFieldOp::TradeId(kind) => {
-                            trade_id_core_seq = read_nullable(*kind, input, |i| {
-                                Ok(
-                                    super::level_archive::ArchivedAtlasCoreSeq::from_str_inline(
-                                        read_str(i)?,
-                                    ),
-                                )
-                            })?;
+                        LevelTradeFieldOp::TradeId(kind, raw_batches) => {
+                            // Unmarked schemas only need ATLAS core sequences.
+                            trade_id = read_nullable(*kind, input, |i| {
+                                let text = read_str(i)?;
+                                Ok((*raw_batches || text.starts_with("core:"))
+                                    .then(|| crate::trade_order::TradeText::from_str_inline(text)))
+                            })?
+                            .flatten();
                         }
                         LevelTradeFieldOp::TradeType(kind) => {
                             trade_type = read_nullable(*kind, input, |i| {
@@ -612,7 +612,7 @@ impl LevelArchivePlan {
                     side,
                     price,
                     size,
-                    trade_id_core_seq,
+                    trade_id,
                     batch_start,
                     trade_type,
                     taker_order_id,
@@ -664,11 +664,10 @@ fn compile_level_trade_fields(plan: &[Node], node: usize) -> Option<Vec<LevelTra
             "batchStart" if matches!(plan[*field_node], Node::Boolean) => {
                 ops.push(LevelTradeFieldOp::BatchStart)
             }
-            "tradeId" => ops.push(LevelTradeFieldOp::TradeId(compile_nullable(
-                plan,
-                *field_node,
-                |n| matches!(n, Node::String),
-            )?)),
+            "tradeId" => ops.push(LevelTradeFieldOp::TradeId(
+                compile_nullable(plan, *field_node, |n| matches!(n, Node::String))?,
+                fields.iter().any(|(name, _)| name == "batchStart"),
+            )),
             "tradeType" => ops.push(LevelTradeFieldOp::TradeType(compile_nullable(
                 plan,
                 *field_node,

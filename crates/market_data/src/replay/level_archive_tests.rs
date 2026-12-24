@@ -100,7 +100,7 @@ fn empty_archived_trade(
         side,
         price: 101.0,
         size: 3.0,
-        trade_id_core_seq: None,
+        trade_id: None,
         batch_start: false,
         trade_type,
         taker_order_id: None,
@@ -143,7 +143,7 @@ fn unmarked_lighter_trades_stay_within_their_receive_time_and_book_boundaries() 
         print(2, None),
         print(2, Some(3)),
     ];
-    order_lighter_trades(&InstrumentId::from("LIGHTER.BTCUSDCP"), &mut rows);
+    order_trade_batches(&InstrumentId::from("LIGHTER.BTCUSDCP"), &mut rows);
     assert_eq!(
         rows.map(|row| row.source_sequence),
         [
@@ -197,7 +197,7 @@ fn trade_type_preserves_utf8_at_and_beyond_the_inline_limit() {
         let kind = archived_trade_type(&value);
         assert_eq!(
             matches!(kind, ArchivedTradeType::Inline { .. }),
-            value.len() <= TRADE_TYPE_BYTES
+            value.len() <= crate::trade_order::INLINE_BYTES
         );
         assert!(kind.matches(&value));
         assert_eq!(kind.into_string(), value);
@@ -320,7 +320,7 @@ fn archived_coinbase_and_lighter_trade_metadata_decode_into_venue_variants() {
         side: ArchivedSide::Buy,
         price: 0.04,
         size: 100.0,
-        trade_id_core_seq: None,
+        trade_id: None,
         batch_start: false,
         trade_type: None,
         taker_order_id: Some(ArchivedUuidU128::from_str_inline(
@@ -370,7 +370,7 @@ fn archived_coinbase_and_lighter_trade_metadata_decode_into_venue_variants() {
         side: ArchivedSide::Sell,
         price: 0.04,
         size: 50.0,
-        trade_id_core_seq: None,
+        trade_id: None,
         batch_start: false,
         trade_type: Some(archived_trade_type("long-unrecognized-liquidation-type")),
         taker_order_id: None,
@@ -423,7 +423,7 @@ fn archived_bybit_and_okx_trade_metadata_decode_into_venue_variants() {
         side: ArchivedSide::Buy,
         price: 0.04,
         size: 120.0,
-        trade_id_core_seq: None,
+        trade_id: None,
         batch_start: false,
         trade_type: None,
         taker_order_id: None,
@@ -462,7 +462,7 @@ fn archived_bybit_and_okx_trade_metadata_decode_into_venue_variants() {
         side: ArchivedSide::Sell,
         price: 0.04,
         size: 80.0,
-        trade_id_core_seq: None,
+        trade_id: None,
         batch_start: false,
         trade_type: None,
         taker_order_id: None,

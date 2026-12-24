@@ -23,7 +23,6 @@ mod tests;
 
 use crate::background_avro_writer::{BackgroundAvroWriter, WriterQueue};
 use crate::config_refresh::{ConfigRefresh, recv_refresh, spawn_config_watcher};
-use crate::level_events::ArchivedTradeSide;
 use crate::live_publish::{
     BestEffortNatsPublisher, BookSource, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
 };
@@ -558,6 +557,7 @@ impl CategoryApp {
         trades: Vec<ParsedTrade>,
         received_timestamp_ns: i64,
     ) -> Result<()> {
+        let mut first = true;
         for trade in trades {
             if trade.timestamp_ns < self.min_event_timestamp_ns {
                 continue;
@@ -576,7 +576,7 @@ impl CategoryApp {
                     price: trade.price,
                     size: trade.size,
                     trade_id: trade.trade_id,
-                    extra: (),
+                    extra: crate::level_events::TradeBatchStart(std::mem::take(&mut first)),
                 },
             )?;
         }
@@ -793,7 +793,10 @@ impl MarketRuntime {
         source: Option<BookSource>,
         payload: BitgetPayload,
     ) -> Result<()> {
-        let updates = payload.live_updates(ArchivedTradeSide::Aggressor);
+        if payload.starts_trade_batch() {
+            self.live.mark_raw_trade_batch(live_received_timestamp_ns);
+        }
+        let updates = payload.live_batch_updates(timestamp_ns);
         let sequence_number = self.live.add_with_book_source(
             live_timestamp_ns,
             live_received_timestamp_ns,
