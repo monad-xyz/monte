@@ -675,9 +675,8 @@ fn configured_reference_is_required_even_without_a_collar() {
     assert_eq!(orders(&values).len(), 2);
 }
 
-#[test]
-fn order_reference_controls_collar_and_notional_independently_of_valuation() {
-    let config = StrategyConfig::from_json(r#"{
+fn order_reference_engine(reference: Option<Value>) -> StrategyEngine {
+    let mut config = StrategyConfig::from_json(r#"{
         "actors": [{"type":"Quoter","id":"Quoter:q","instrument":"KURU2.MONUSDC",
             "valuation":"Midpoint:fair","quantity":10,"baseline_edge_bps":100,
             "prop_skew_entry":0,"prop_skew_exit":0,"iterations_widen":1,
@@ -691,6 +690,12 @@ fn order_reference_controls_collar_and_notional_independently_of_valuation() {
         "max_order_price_deviation_bps":{"KURU2.MONUSDC":500},
         "pnl_monitor_params":{"drawdown_reduce":500,"drawdown_shutdown":1500,"pnl_mark_resume_delay_seconds":0}
     }"#).unwrap();
+    if let Some(reference) = reference {
+        config.order_reference_price = Some(monte_config::PriceSignalConfig::single(
+            reference["id"].as_str().unwrap(),
+        ));
+        config.signals.push(serde_json::from_value(reference).unwrap());
+    }
     let mut engine = StrategyEngine::from_config(
         &config,
         &RuntimeBuildOptions::new(0.01),
@@ -712,7 +717,143 @@ fn order_reference_controls_collar_and_notional_independently_of_valuation() {
     engine
         .on_market_data_packet(packet(2, "COINBASE.MONUSD", 99., Some(101.)))
         .unwrap();
-    let risk = |ts, ask| packet(ts, "OKX.MONUSDT", 100., ask);
+    engine
+}
+
+fn reference_packet(ts: u64, ask: Option<f64>) -> MarketDataPacket {
+    MarketDataPacket::book_snapshot(BookSnapshot::new(
+        ts,
+        "OKX.MONUSDT",
+        [FeedBookLevel::aggregate(100.0, 10.0)],
+        ask.into_iter().map(|p| FeedBookLevel::aggregate(p, 10.0)),
+    ))
+}
+
+#[test]
+fn previous_packet_reference_cancels_and_recovers_on_quiet_decisions() {
+    let mut engine = order_reference_engine(Some(serde_json::json!({
+        "type":"PreviousPacket", "id":"PreviousPacket:risk", "input_signal":"Midpoint:risk"
+    })));
+    let valid = |ts| reference_packet(ts, Some(102.0));
+    // PreviousPacket first exposes its price during cleanup.
+    assert!(
+        engine
+            .on_market_data_packet(valid(3))
+            .unwrap()
+            .order_requests
+            .is_empty()
+    );
+    let submitted = engine.on_market_data_packet(valid(4)).unwrap();
+    assert_eq!(submitted.order_requests.len(), 2);
+    engine
+        .on_order_events(
+            submitted
+                .order_requests
+                .iter()
+                .enumerate()
+                .map(|(i, request)| OrderEvent::Accepted {
+                    timestamp: 5,
+                    internal_order_id: request.internal_order_id().clone(),
+                    venue_order_id: VenueOrderId::from(format!("v{i}")),
+                    transaction_hash: None,
+                })
+                .collect(),
+        )
+        .unwrap();
+
+    // Changing between usable prices during cleanup does not wake the Actor.
+    engine
+        .on_market_data_packet(reference_packet(6, Some(103.0)))
+        .unwrap();
+    assert!(engine.strategy.reference_wakeups.is_empty());
+    let lost = engine
+        .on_market_data_packet(reference_packet(7, None))
+        .unwrap();
+    assert!(lost.order_requests.is_empty());
+    let quiet = engine
+        .on_market_data_packet(reference_packet(8, None))
+        .unwrap();
+    assert_eq!(quiet.order_requests.len(), 2);
+    engine
+        .on_order_events(
+            quiet
+                .order_requests
+                .iter()
+                .map(|request| {
+                    let OrderRequest::Cancel(cancel) = request else {
+                        panic!("{request:?}")
+                    };
+                    OrderEvent::CancelAccepted {
+                        timestamp: 9,
+                        internal_order_id: cancel.internal_order_id.clone(),
+                        transaction_hash: None,
+                    }
+                })
+                .collect(),
+        )
+        .unwrap();
+    assert!(
+        engine
+            .on_market_data_packet(valid(10))
+            .unwrap()
+            .order_requests
+            .is_empty()
+    );
+    let resumed = engine.on_time_clock(11, &[]).unwrap();
+    assert_eq!(resumed.order_requests.len(), 2);
+    assert!(resumed.order_requests.iter().all(|request|
+        matches!(request, OrderRequest::Submit(submit) if submit.reference_price == Some(101.0))));
+}
+
+#[test]
+fn shared_cleanup_checks_each_reference_once_and_only_wakes_its_users() {
+    let mut engine = order_reference_engine(Some(serde_json::json!({
+        "type":"PreviousPacket", "id":"PreviousPacket:risk", "input_signal":"Midpoint:risk"
+    })));
+    let mut other = order_reference_engine(None);
+    other.strategy.actors_mut()[0].order_reference_price = None;
+    let data = &mut engine.market_data;
+    let actors = engine.strategy.actors();
+    let mut batch = ValuationBatch::for_actors(
+        data,
+        actors.iter().chain(actors).chain(other.strategy.actors()),
+    );
+    data.on_packet_signal_notifications(reference_packet(3, Some(102.0)));
+    batch.capture(data);
+    data.on_before_end_of_packet();
+    data.on_after_packet();
+    let changes: Vec<_> = batch.changed_order_references(data).collect();
+    assert_eq!(changes, vec![&SignalId::from("PreviousPacket:risk")]);
+    for id in changes {
+        engine.strategy.wake_order_reference(id);
+        other.strategy.wake_order_reference(id);
+    }
+    assert_eq!(
+        engine.strategy.reference_wakeups,
+        vec![InstrumentId::from("KURU2.MONUSDC")]
+    );
+    assert!(other.strategy.reference_wakeups.is_empty());
+}
+
+#[test]
+fn end_of_packet_reference_becoming_usable_wakes_the_next_decision() {
+    let mut engine = order_reference_engine(Some(serde_json::json!({
+        "type":"Aggregate", "id":"Aggregate:risk", "input_signal":"Midpoint:risk", "mode":"last"
+    })));
+    let first = engine
+        .on_market_data_packet(reference_packet(3, Some(102.0)))
+        .unwrap();
+    assert!(first.order_requests.is_empty());
+    let quiet = engine
+        .on_market_data_packet(reference_packet(4, Some(102.0)))
+        .unwrap();
+    assert_eq!(quiet.order_requests.len(), 2);
+}
+
+#[test]
+fn order_reference_controls_collar_and_notional_independently_of_valuation() {
+    let mut engine = order_reference_engine(None);
+    let risk = reference_packet;
     let blocked = engine.on_market_data_packet(risk(3, Some(300.))).unwrap();
     assert!(blocked.order_requests.is_empty());
     // A change to the reference alone wakes the Quoter.
@@ -770,7 +911,12 @@ fn order_reference_controls_collar_and_notional_independently_of_valuation() {
         .collect();
     engine.on_order_events(accepted).unwrap();
     let moved = engine
-        .on_market_data_packet(packet(10, "COINBASE.MONUSD", 101., Some(103.)))
+        .on_market_data_packet(MarketDataPacket::book_snapshot(BookSnapshot::new(
+            10,
+            "COINBASE.MONUSD",
+            [FeedBookLevel::aggregate(101.0, 10.0)],
+            [FeedBookLevel::aggregate(103.0, 10.0)],
+        )))
         .unwrap();
     assert!(!moved.order_requests.is_empty());
     for request in &moved.order_requests {

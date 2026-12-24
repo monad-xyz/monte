@@ -196,6 +196,7 @@ pub struct StrategyRuntime {
     pub state: StrategyState,
     pub(crate) trading_holds: crate::hold::TradingHolds,
     actors: Vec<ActorSlot>,
+    pub(crate) reference_wakeups: Vec<InstrumentId>,
     quote_hold: Option<(f64, std::ops::RangeInclusive<f64>)>,
     positions_by_instrument: BTreeMap<InstrumentId, f64>,
     starting_positions_by_instrument: BTreeMap<InstrumentId, f64>,
@@ -354,6 +355,7 @@ impl StrategyRuntime {
         Self {
             state,
             actors: Vec::new(),
+            reference_wakeups: Vec::new(),
             quote_hold: None,
             trading_holds: Default::default(),
             positions_by_instrument: BTreeMap::new(),
@@ -425,6 +427,18 @@ impl StrategyRuntime {
     pub fn add_actor(&mut self, actor: ActorSlot) {
         self.quote_hold = None;
         self.actors.push(actor);
+    }
+
+    /// Recheck only instruments using this reference on the next decision.
+    /// Cleanup itself cannot run Actors or send orders.
+    pub fn wake_order_reference(&mut self, id: &SignalId) {
+        for slot in &self.actors {
+            if slot.order_reference_price.as_ref() == Some(id)
+                && !self.reference_wakeups.contains(&slot.instrument)
+            {
+                self.reference_wakeups.push(slot.instrument.clone());
+            }
+        }
     }
 
     pub fn actors(&self) -> &[ActorSlot] {
@@ -663,7 +677,7 @@ impl StrategyRuntime {
         books: &BTreeMap<InstrumentId, BookEvent>,
         signal_notifications: &[SignalNotification],
         force_all: bool,
-        book_wakeups: &[InstrumentId],
+        instrument_wakeups: &[InstrumentId],
         single_update: Option<SignalUpdate>,
     ) -> Vec<OrderIntent> {
         let mut intents = Vec::new();
@@ -677,7 +691,7 @@ impl StrategyRuntime {
                 let update = single_update
                     .unwrap_or_else(|| valuation_update(signal_notifications, &slot.valuation));
                 let value_or_side_changed = force_all
-                    || book_wakeups.contains(&slot.instrument)
+                    || instrument_wakeups.contains(&slot.instrument)
                     || update.value_dirty
                     || slot
                         .additional_signals()

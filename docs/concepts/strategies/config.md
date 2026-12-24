@@ -69,8 +69,10 @@ The reference does not set an Actor's order price.
 
 If a configured Signal is missing at evaluation time, invalid, nonnumeric,
 nonfinite or nonpositive, the Strategy cancels working orders for that
-instrument and blocks new ones until the reference recovers. Other trading
-and feed checks still apply.
+instrument and blocks new ones until the reference recovers. When a reference
+becomes usable or unusable at the end of a packet or during cleanup, the
+Strategy rechecks that instrument at the next decision, even if its valuation
+and traded book stay unchanged. Other trading and feed checks still apply.
 
 Instruments without a configured reference use their own book's Microprice
 excluding own resting orders, or the best available price on a one-sided
