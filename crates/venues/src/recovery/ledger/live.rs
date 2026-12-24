@@ -61,6 +61,14 @@ impl LiveOrder {
         }
     }
 
+    // Synchronous adapters register a submitted order in their own open-order
+    // index and give the recovery manager a snapshot on disconnect.
+    pub(crate) fn submitted(id: Id, side: Side, quantity: u64, ioc: bool) -> Self {
+        let mut live = Self::new(id, side, quantity, ioc, Completion::FullExecution);
+        live.order.state = OrderState::Uncertain;
+        live
+    }
+
     pub(crate) fn id(&self) -> &Id {
         &self.order.id
     }

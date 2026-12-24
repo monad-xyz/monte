@@ -936,6 +936,7 @@ fn spot_submit_fill_modify_and_cancel_all() {
     assert!(matches!(&evs[0], OrderEvent::Accepted { internal_order_id, .. } if internal_order_id.as_str() == "ord_1"));
 
     // Partial fill with base-denominated fee (converted to quote)
+    fake.state.lock().unwrap().open_orders[0].executed_qty = "0.001".into();
     fake.push_event(json!({
         "e": "executionReport",
         "E": 1700000001000u64,
@@ -2317,7 +2318,7 @@ fn ambiguous_place_reply_reconciles_filled_order() {
     let (fake, mut venue) = ambiguous_place_session();
     // Binance accepted AND filled the order before returning 503/-1007.
     // Recovery queries origClientOrderId, binds orderId, settles the fill from
-    // myTrades, confirms spot balance, and emits Filled (left_book=true).
+    // myTrades, and publishes acceptance before the fill.
     fake.state.lock().unwrap().next_place_ambiguous = Some((
         503,
         -1007,
@@ -2334,16 +2335,16 @@ fn ambiguous_place_reply_reconciles_filled_order() {
             false,
         ))
         .unwrap();
-    let events = wait_for_events(&mut venue, 1);
+    let events = wait_for_events(&mut venue, 2);
     assert!(
         matches!(
             events.as_slice(),
-            [OrderEvent::Filled {
+            [OrderEvent::Accepted { internal_order_id: accepted, .. }, OrderEvent::Filled {
                 internal_order_id,
                 quantity,
                 left_book: true,
                 ..
-            }] if internal_order_id.as_str() == "amb_filled" && (*quantity - 0.01).abs() < 1e-9
+            }] if accepted == internal_order_id && internal_order_id.as_str() == "amb_filled" && (*quantity - 0.01).abs() < 1e-9
         ),
         "expected Filled(left_book=true) after recovery settled trade, got {events:?}"
     );
@@ -2966,4 +2967,103 @@ fn generated_binance_sweep_histories() {
             (events, projection)
         });
     }
+}
+
+#[test]
+fn final_trade_before_earlier_history_keeps_the_order_open() {
+    let (mut orders, cloid) = accepted_perp_order(0.010, false, 42, 500);
+    let final_trade = perp_update(&cloid, "TRADE", "FILLED", "0.004", "0.010", "0.010", 202);
+    let events = orders.on_perp_stream_event(&final_trade, 4000).unwrap();
+    assert_eq!(summary(&events), ["Filled p1 0.004 left_book=false"]);
+    assert!(orders.has_open_orders());
+    assert!(
+        orders
+            .on_perp_stream_event(&final_trade, 4001)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        orders
+            .settle_trades(&[rest_trade(201, "0.007")], 5000)
+            .is_err()
+    );
+    assert_eq!(orders.expected_perp_position_steps(), 4);
+    assert_eq!(orders.last_trade_id(), None);
+    let events = orders
+        .settle_trades(&[rest_trade(201, "0.006")], 6000)
+        .unwrap();
+    assert_eq!(summary(&events), ["Filled p1 0.006 left_book=true"]);
+    assert_eq!(orders.last_trade_id(), Some(202));
+    assert_eq!(orders.expected_perp_position_steps(), 10);
+    assert!(!orders.has_open_orders());
+}
+
+#[test]
+fn in_place_modify_keeps_prior_executions_and_deduplicates_replay() {
+    let (mut orders, cloid, _) = perp_orders_with_modify_in_flight(0.010, 0.008);
+    let first = perp_update(
+        &cloid,
+        "TRADE",
+        "PARTIALLY_FILLED",
+        "0.003",
+        "0.003",
+        "0.010",
+        201,
+    );
+    let events = orders.on_perp_stream_event(&first, 4000).unwrap();
+    assert_eq!(summary(&events), ["Filled p1 0.003 left_book=false"]);
+    let amended = perp_update(&cloid, "AMENDMENT", "NEW", "0", "0.003", "0.008", 0);
+    let events = orders.on_perp_stream_event(&amended, 5000).unwrap();
+    assert_eq!(summary(&events), ["CancelAccepted p1", "Accepted p2"]);
+    let events = orders
+        .settle_trades(&[rest_trade(201, "0.003"), rest_trade(202, "0.005")], 6000)
+        .unwrap();
+    assert_eq!(summary(&events), ["Filled p2 0.005 left_book=true"]);
+    assert_eq!(orders.expected_perp_position_steps(), 8);
+    assert!(!orders.has_open_orders());
+}
+
+#[test]
+fn inconsistent_modify_does_not_reassign_the_venue_order() {
+    let (mut orders, cloid, _) = perp_orders_with_modify_in_flight(0.010, 0.004);
+    let trade = perp_update(
+        &cloid,
+        "TRADE",
+        "PARTIALLY_FILLED",
+        "0.005",
+        "0.005",
+        "0.010",
+        201,
+    );
+    orders.on_perp_stream_event(&trade, 4000).unwrap();
+    let amended = perp_update(&cloid, "AMENDMENT", "NEW", "0", "0.005", "0.004", 0);
+    assert!(orders.on_perp_stream_event(&amended, 5000).is_err());
+    let parent = InternalOrderId::from("p1");
+    assert_eq!(orders.by_oid[&500], parent);
+    assert_eq!(orders.by_cloid[&cloid], parent);
+    assert!(!orders.orders[&parent].live.complete());
+    assert!(!orders.orders[&InternalOrderId::from("p2")].live.accepted());
+}
+
+#[test]
+fn a_cancel_cannot_erase_a_trade_already_published() {
+    let (mut orders, cloid) = accepted_perp_order(0.010, false, 42, 500);
+    let trade = perp_update(
+        &cloid,
+        "TRADE",
+        "PARTIALLY_FILLED",
+        "0.003",
+        "0.003",
+        "0.010",
+        201,
+    );
+    orders.on_perp_stream_event(&trade, 4000).unwrap();
+    let stale = perp_update(&cloid, "CANCELED", "CANCELED", "0", "0", "0.010", 0);
+    assert!(orders.on_perp_stream_event(&stale, 5000).is_err());
+    assert!(orders.has_open_orders());
+    assert_eq!(orders.expected_perp_position_steps(), 3);
+    let valid = perp_update(&cloid, "CANCELED", "CANCELED", "0", "0.003", "0.010", 0);
+    let events = orders.on_perp_stream_event(&valid, 6000).unwrap();
+    assert_eq!(summary(&events), ["Expired p1"]);
+    assert!(!orders.has_open_orders());
 }

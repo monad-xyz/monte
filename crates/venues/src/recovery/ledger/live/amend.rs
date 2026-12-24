@@ -18,7 +18,41 @@ impl Amend {
             cancel_requested: false,
         }
     }
+}
 
+// Some adapters retain both strategy records after a replacement. Move
+// cumulative exchange evidence only when ownership has been established.
+impl LiveOrder {
+    pub(crate) fn supersede(
+        &mut self,
+        child: &mut Self,
+        total: u64,
+        at: Stamp,
+        events: &mut Vec<VenueEvent>,
+    ) -> Result<(), ExecutionError> {
+        if self.ending()
+            || self.complete()
+            || self.order.fills.missing()
+            || child.accepted()
+            || child.complete()
+            || child.ending()
+            || child.executed() > 0
+            || total <= self.executed()
+            || total < self.reported()
+            || child.side() != self.side()
+        {
+            return Err(ExecutionError::new(
+                "amendment conflicts with order history",
+            ));
+        }
+        let history = self.order.fills;
+        self.cancel();
+        self.report("", self.executed(), Some(at), None, events)?;
+        child.order.quantity = total;
+        child.order.fills = history;
+        child.venue = self.venue.clone();
+        Ok(())
+    }
 }
 
 impl LiveLedger {

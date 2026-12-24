@@ -622,6 +622,7 @@ fn submit_fill_cancel_modify_and_post_only_reject_keeps_parent() {
         .client_order_id
         .clone();
     let oid1 = fake.state.lock().unwrap().open_orders[0].order_id;
+    fake.state.lock().unwrap().open_orders[0].executed_qty = "0.001".into();
     fake.push_ws(json!({
         "e": "ORDER_TRADE_UPDATE",
         "E": 1_793_585_072_100u64,
@@ -1160,7 +1161,12 @@ fn stream_gap_clears_trade_watermark_and_replace_validates_tif_and_post_only() {
             14,
         )
         .unwrap();
-    orders.orders.get_mut(&p).unwrap().terminal = true;
+    orders
+        .orders
+        .get_mut(&p)
+        .unwrap()
+        .end(0, true, crate::worker::Stamp::Local(14), &mut Vec::new())
+        .unwrap();
     assert!(orders.open_order_client_ids().is_empty());
     let ev = orders.settle_orphaned_modify_children(15);
     assert_eq!(ev.len(), 1);
@@ -1871,4 +1877,57 @@ fn generated_based_sweep_histories() {
             )
         });
     }
+}
+
+#[test]
+fn final_trade_first_waits_for_the_missing_execution_and_accepts_once() {
+    let mut orders = test_based_orders();
+    orders
+        .submit(&submit_req("p", Side::Buy, 48000.0, 0.010, true), 10)
+        .unwrap();
+    let cloid = orders.orders[&InternalOrderId::from("p")]
+        .client_order_id
+        .clone();
+    let trade = |id: u64, last: &str, cumulative: &str, status: &str| {
+        json!({
+            "e":"ORDER_TRADE_UPDATE", "T":100, "E":100,
+            "o":{"s":"BTCUSDT", "c":cloid, "i":500, "x":"TRADE", "X":status,
+                 "q":"0.010", "l":last, "L":"48000", "z":cumulative, "t":id, "T":100,
+                 "n":"0", "N":"USDT", "m":true}
+        })
+    };
+    let events = orders
+        .on_stream_event(&trade(202, "0.004", "0.010", "FILLED"), 11)
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(matches!(events[0].event, OrderEvent::Accepted { .. }));
+    assert!(matches!(
+        events[1].event,
+        OrderEvent::Filled {
+            left_book: false,
+            ..
+        }
+    ));
+    assert!(orders.has_open_orders());
+    assert!(
+        orders
+            .on_stream_event(&trade(201, "0.007", "0.007", "PARTIALLY_FILLED"), 12)
+            .is_err()
+    );
+    assert_eq!(orders.expected_perp_position_steps(), 4);
+    assert_eq!(orders.last_trade_id(), None);
+    let events = orders
+        .on_stream_event(&trade(201, "0.006", "0.006", "PARTIALLY_FILLED"), 13)
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        events[0].event,
+        OrderEvent::Filled {
+            left_book: true,
+            ..
+        }
+    ));
+    assert_eq!(orders.last_trade_id(), Some(202));
+    assert_eq!(orders.expected_perp_position_steps(), 10);
+    assert!(!orders.has_open_orders());
 }

@@ -1,4 +1,4 @@
-//! REST conventions shared by Binance and Based.
+//! Order accounting and REST conventions shared by Binance and Based.
 use crate::worker::{Stamp, now_timestamp_ns};
 use monte_core::{InternalOrderId, Timestamp};
 use monte_execution::ExecutionError;
@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 
+pub(crate) mod order;
 pub(crate) mod sweep;
 
 #[derive(Clone, Debug)]
@@ -40,8 +41,8 @@ impl RestOrderStatus {
     }
 
     /// A stale REST report must not override a larger terminal stream total.
-    pub(crate) fn reconciled(&self, filled: u64, stream_total: Option<u64>) -> bool {
-        self.executed == filled && stream_total.is_none_or(|total| filled >= total)
+    pub(crate) fn reconciled(&self, filled: u64, reported: u64) -> bool {
+        self.executed == filled && filled >= reported
     }
 }
 
@@ -147,7 +148,7 @@ pub(crate) struct FillInput<'a> {
     pub(crate) commission: f64,
     pub(crate) commission_asset: Option<&'a str>,
     pub(crate) is_maker: bool,
-    pub(crate) reported_filled: bool,
+    pub(crate) report: Option<(u64, bool)>,
     pub(crate) stamp: Stamp,
 }
 
@@ -198,7 +199,7 @@ impl RestTrade {
             commission: self.commission,
             commission_asset: self.commission_asset.as_deref(),
             is_maker: self.is_maker,
-            reported_filled: false,
+            report: None,
             stamp: Stamp::from_ms(Some(self.time_ms), now_ns),
         }
     }
@@ -214,9 +215,9 @@ mod tests {
         let mut row =
             json!({"clientOrderId":"a","orderId":1,"status":"CANCELED","executedQty":"0.002"});
         let status = RestOrderStatus::parse(&row, "a", 0.001).unwrap();
-        assert!(status.reconciled(2, None));
-        assert!(!status.reconciled(2, Some(3)));
-        assert!(!status.reconciled(1, None));
+        assert!(status.reconciled(2, 0));
+        assert!(!status.reconciled(2, 3));
+        assert!(!status.reconciled(1, 0));
         assert!(RestOrderStatus::parse(&row, "b", 0.001).is_err());
         for invalid in [json!(null), json!("NaN"), json!("-0.001"), json!("0.0001")] {
             row["executedQty"] = invalid;
