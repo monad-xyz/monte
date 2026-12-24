@@ -111,12 +111,11 @@ impl Session {
         deadline: Instant,
     ) -> Result<Recovery, SessionEnd> {
         let mut recovery = Recovery::new("Bybit", deadline, false).map_err(fatal)?;
-        recovery.watch(&mut self.output, self.orders.exposure().map_err(fatal)?);
 
         recovery
             .run(
                 self,
-                |s| s.orders.exposure(),
+                |s, r| r.live_orders_ready(&s.orders.ledger),
                 Self::read_orders,
                 Self::read_account,
                 async |s| s.recover_wait(s.limits.poll).await,

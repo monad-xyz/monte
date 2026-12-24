@@ -241,7 +241,7 @@ impl Session {
         recovery
             .run(
                 self,
-                |s| s.orders.exposure(),
+                |s, r| r.orders_ready(s.orders.exposure()?),
                 Self::read_orders,
                 Self::read_account,
                 async |s| s.idle(s.limits.poll).await,

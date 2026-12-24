@@ -165,6 +165,16 @@ impl Recovery {
         Ok(self.0.step == Some(Step::Position))
     }
 
+    pub(crate) fn live_orders_ready(
+        &mut self,
+        ledger: &live::LiveLedger,
+    ) -> Result<bool, ExecutionError> {
+        self.0.reply(Reply::LiveOrders {
+            settled: ledger.settled(),
+        })?;
+        Ok(self.0.step == Some(Step::Position))
+    }
+
     pub(crate) fn deadline(&self) -> Instant {
         self.0.deadline()
     }
@@ -174,23 +184,21 @@ impl Recovery {
     pub(crate) async fn run<S, E>(
         &mut self,
         session: &mut S,
-        snapshot: impl Fn(&S) -> Result<Exposure, ExecutionError>,
+        ready: impl Fn(&S, &mut Recovery) -> Result<bool, ExecutionError>,
         mut read: impl AsyncFnMut(&mut S) -> Result<(), E>,
         mut account: impl AsyncFnMut(&mut S, &mut Recovery) -> Result<bool, E>,
         mut wait: impl AsyncFnMut(&mut S) -> Result<(), E>,
         fatal: impl Fn(ExecutionError) -> E,
     ) -> Result<(), E> {
         loop {
-            let mut ready = self
-                .orders_ready(snapshot(session).map_err(&fatal)?)
-                .map_err(&fatal)?;
-            if !ready {
+            if !ready(session, self).map_err(&fatal)? {
                 read(session).await?;
-                ready = self
-                    .orders_ready(snapshot(session).map_err(&fatal)?)
-                    .map_err(&fatal)?;
+                if !ready(session, self).map_err(&fatal)? {
+                    wait(session).await?;
+                    continue;
+                }
             }
-            if ready && account(session, self).await? {
+            if account(session, self).await? {
                 return Ok(());
             }
             wait(session).await?;

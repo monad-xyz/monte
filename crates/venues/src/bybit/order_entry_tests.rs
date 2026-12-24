@@ -1450,9 +1450,9 @@ fn ioc_partial_fill_and_zero_fill_expire_cleanly() {
             false,
         ))
         .unwrap();
-    let link1 = loop {
-        if let Some(k) = server.state.lock().unwrap().live_orders.keys().next().cloned() {
-            break k;
+    let (link1, oid1) = loop {
+        if let Some((link, (oid, ..))) = server.state.lock().unwrap().live_orders.iter().next() {
+            break (link.clone(), oid.clone());
         }
         std::thread::sleep(Duration::from_millis(10));
     };
@@ -1462,7 +1462,7 @@ fn ioc_partial_fill_and_zero_fill_expire_cleanly() {
             "category": "linear",
             "symbol": "BTCUSDT",
             "execId": "ioc-exec-1",
-            "orderId": "oid-ioc1",
+            "orderId": oid1,
             "orderLinkId": link1,
             "side": "Buy",
             "execPrice": "80000.0",
@@ -1479,7 +1479,7 @@ fn ioc_partial_fill_and_zero_fill_expire_cleanly() {
         "data": [{
             "category": "linear",
             "symbol": "BTCUSDT",
-            "orderId": "oid-ioc1",
+            "orderId": oid1,
             "orderLinkId": link1,
             "orderStatus": "PartiallyFilledCanceled",
             "cancelType": "CancelByUser",
@@ -1502,7 +1502,7 @@ fn ioc_partial_fill_and_zero_fill_expire_cleanly() {
     );
     server.state.lock().unwrap().live_orders.clear();
 
-    // 2. IOC zero fill -> Cancelled with EC_NoImmediateQtyToFill -> Accepted then Expired.
+    // 2. IOC zero fill with no prior acknowledgment expires immediately.
     venue
         .submit(submit_req(
             "BYBIT.BTCUSDTP",
@@ -1514,9 +1514,9 @@ fn ioc_partial_fill_and_zero_fill_expire_cleanly() {
             false,
         ))
         .unwrap();
-    let link2 = loop {
-        if let Some(k) = server.state.lock().unwrap().live_orders.keys().next().cloned() {
-            break k;
+    let (link2, oid2) = loop {
+        if let Some((link, (oid, ..))) = server.state.lock().unwrap().live_orders.iter().next() {
+            break (link.clone(), oid.clone());
         }
         std::thread::sleep(Duration::from_millis(10));
     };
@@ -1525,7 +1525,7 @@ fn ioc_partial_fill_and_zero_fill_expire_cleanly() {
         "data": [{
             "category": "linear",
             "symbol": "BTCUSDT",
-            "orderId": "oid-ioc2",
+            "orderId": oid2,
             "orderLinkId": link2,
             "orderStatus": "Cancelled",
             "cancelType": "CancelByUser",
@@ -1977,18 +1977,17 @@ fn generated_native_recovery_history() {
         assert!(orders.queue_submit(request, 10).is_empty());
         orders.next_outbound_frame(1_795_000_000_000).unwrap();
         let (_, link, _) = orders.open_order_link_ids().pop().unwrap();
-        let (mut output, _) = crate::worker::WorkerOutput::capture_events();
         let mut recovery = Recovery::new(
             "Bybit",
             tokio::time::Instant::now() + std::time::Duration::from_secs(10),
             false,
         )
         .unwrap();
-        recovery.watch(&mut output, orders.exposure().unwrap());
+
         schedule.replay("test", 0.001, false, |page| {
             if page.reconnect {
                 recovery.interrupt(page);
-                assert!(!recovery.orders_ready(Default::default()).unwrap());
+                assert!(!recovery.live_orders_ready(&orders.ledger).unwrap());
             }
             let mut events = vec![];
             for _ in page.cancellations() {
@@ -2006,9 +2005,51 @@ fn generated_native_recovery_history() {
                 });
                 orders.apply_execution(&fill, 1, &mut events).unwrap();
             }
-            output.emit_all(events.clone());
-            let ready = recovery.orders_ready(orders.exposure().unwrap()).unwrap();
+            let ready = recovery.live_orders_ready(&orders.ledger).unwrap();
             (events.into_iter().map(|e| e.event).collect(), ready)
         });
+        let projected = crate::recovery::driver::units(orders.expected_position(), 0.001).unwrap();
+        assert!(
+            recovery
+                .position(Default::default(), Ok(2), projected, false, |n| n
+                    .to_string())
+                .unwrap()
+        );
+        recovery.drained().unwrap();
     }
+}
+
+#[test]
+fn terminal_total_bounds_execution_before_position_or_publication() {
+    let mut orders = linear_orders();
+    let request = submit_req(
+        "BYBIT.BTCUSDTP",
+        "test",
+        Side::Buy,
+        80000.,
+        0.003,
+        TimeInForce::Gtc,
+        true,
+    );
+    assert!(orders.queue_submit(request, 10).is_empty());
+    orders.next_outbound_frame(1_795_000_000_000).unwrap();
+    let (_, link, _) = orders.open_order_link_ids().pop().unwrap();
+    let mut events = vec![];
+    let mut row = json!({"symbol":"BTCUSDT","orderLinkId":link,"orderStatus":"Cancelled"});
+    assert!(orders.apply_order_update(&row, 1, &mut events).is_err());
+    assert!(events.is_empty());
+    row["cumExecQty"] = json!("0.002");
+    orders.apply_order_update(&row, 2, &mut events).unwrap();
+    events.clear();
+    row["cumExecQty"] = json!("0");
+    assert!(orders.apply_order_update(&row, 3, &mut events).is_err());
+    let mut fill = json!({"symbol":"BTCUSDT","orderLinkId":link,"execId":"f","execQty":"0.003","execPrice":"80000","side":"Buy"});
+    assert!(orders.apply_execution(&fill, 4, &mut events).is_err());
+    assert!(events.is_empty());
+    assert_eq!(orders.expected_position(), 0.);
+    assert!(!orders.ledger.settled());
+    fill["execQty"] = json!("0.002");
+    orders.apply_execution(&fill, 5, &mut events).unwrap();
+    assert_eq!(orders.expected_position(), 0.002);
+    assert!(orders.ledger.settled());
 }

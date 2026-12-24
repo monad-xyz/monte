@@ -2,6 +2,7 @@
 //! evidence goes through the same transitions, including duplicate reports.
 
 use super::*;
+pub(crate) mod live;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Order {
@@ -84,27 +85,30 @@ impl Order {
     // Live trading may already have published the closure before disconnect.
     // In recovery, defer it until the last execution has been published.
     fn finish(&mut self, out: &mut Vec<Action>) {
+        out.extend(self.closure());
+    }
+
+    fn closure(&mut self) -> Option<Action> {
         let OrderState::Closed { published, .. } = &mut self.state else {
-            return;
+            return None;
         };
-        let Some(total) = self.fills.total() else {
-            return;
-        };
+        let total = self.fills.total()?;
         if *published {
-            return;
+            return None;
         }
         if total == self.quantity {
-            if std::mem::take(&mut self.cancel_pending) && self.fills.executed() < total {
-                out.push(Action::Cancel(self.id.clone(), CancelOutcome::PendingFill));
-            }
-        } else if self.fills.executed() == total {
-            *published = true;
-            out.push(if std::mem::take(&mut self.cancel_pending) {
-                Action::Cancel(self.id.clone(), CancelOutcome::Accepted)
-            } else {
-                Action::Expired(self.id.clone())
-            });
+            return (std::mem::take(&mut self.cancel_pending) && self.fills.executed() < total)
+                .then(|| Action::Cancel(self.id.clone(), CancelOutcome::PendingFill));
         }
+        if self.fills.executed() != total {
+            return None;
+        }
+        *published = true;
+        Some(if std::mem::take(&mut self.cancel_pending) {
+            Action::Cancel(self.id.clone(), CancelOutcome::Accepted)
+        } else {
+            Action::Expired(self.id.clone())
+        })
     }
 }
 

@@ -17,6 +17,7 @@ pub(crate) mod driver;
 mod exposure;
 mod ledger;
 pub(crate) use exposure::{Exposure, Observer, Tracked};
+pub(crate) use ledger::live;
 pub(crate) mod native;
 mod progress;
 use ledger::Ledger;
@@ -151,6 +152,9 @@ pub(crate) enum Reply {
     Orders(Snapshot),
     Position(i128),
     Tracked(Exposure),
+    LiveOrders {
+        settled: bool,
+    },
     Native(native::Book, native::Account),
     // A native tracker can prove a terminal group without assigning its
     // trades to individual modify attempts. Supply the signed position only
@@ -394,8 +398,10 @@ impl RecoveryManager {
             return *token == self.sequence
                 && matches!(
                     (self.pending, reply),
-                    (Some(Step::Read), Reply::Tracked(_))
-                        | (Some(Step::Read | Step::Position), Reply::Native(..))
+                    (
+                        Some(Step::Read),
+                        Reply::Tracked(_) | Reply::LiveOrders { .. }
+                    ) | (Some(Step::Read | Step::Position), Reply::Native(..))
                         | (Some(Step::Arm), Reply::Armed)
                         | (Some(Step::Drain), Reply::Drained)
                 );
@@ -613,31 +619,36 @@ impl RecoveryManager {
         out: &mut Vec<Action>,
     ) -> Result<(), &'static str> {
         if matches!(self.accounting, Accounting::Native) {
-            if let Reply::Tracked(current) = reply {
-                let pending = !current.is_empty();
-                let exposure = self
-                    .ledger
-                    .exposure
-                    .as_mut()
-                    .ok_or("missing recovery exposure")?;
-                exposure.reconcile()?;
-                exposure.refresh(current)?;
-                if !pending && exposure.complete(&self.ledger.orders) {
-                    self.request(Step::Position, out);
-                } else if now >= self.deadline() {
-                    return Err("recovery deadline exceeded with unresolved orders");
-                } else {
-                    self.request(Step::Read, out);
+            let ready = match reply {
+                Reply::LiveOrders { settled } if self.ledger.exposure.is_none() => settled,
+                Reply::Tracked(current) => {
+                    let pending = !current.is_empty();
+                    let exposure = self
+                        .ledger
+                        .exposure
+                        .as_mut()
+                        .ok_or("missing recovery exposure")?;
+                    exposure.reconcile()?;
+                    exposure.refresh(current)?;
+                    !pending && exposure.complete(&self.ledger.orders)
                 }
-                return Ok(());
-            }
-            let Reply::Native(book, account) = reply else {
-                return Err("missing native order evidence");
+                Reply::Native(book, account) => {
+                    if book.verify(&mut self.ledger)? && account.matches() {
+                        self.settled(out);
+                    } else if now >= self.deadline() {
+                        return Err("recovery deadline exceeded with unresolved orders or account");
+                    } else {
+                        self.request(Step::Read, out);
+                    }
+                    return Ok(());
+                }
+                _ => return Err("missing native order evidence"),
             };
-            if book.verify(&mut self.ledger)? && account.matches() {
-                self.settled(out);
+
+            if ready {
+                self.request(Step::Position, out);
             } else if now >= self.deadline() {
-                return Err("recovery deadline exceeded with unresolved orders or account");
+                return Err("recovery deadline exceeded with unresolved orders");
             } else {
                 self.request(Step::Read, out);
             }

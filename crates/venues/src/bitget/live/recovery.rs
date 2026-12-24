@@ -34,7 +34,7 @@ impl Session {
         self.rotation = Rotation::Waiting(Instant::now());
         self.reads = FuturesUnordered::new();
         self.finish_refresh().await;
-        self.orders.clear_on_disconnect(self.now());
+        self.orders.clear_on_disconnect(self.now()).map_err(fatal)?;
         self.report(Ok(()))?;
         self.untimed.drain(&self.output);
 
@@ -67,11 +67,11 @@ impl Session {
 
         let mut recovery =
             Recovery::new(VENUE, deadline, self.config.dead_man_switch).map_err(fatal)?;
-        recovery.watch(&mut self.output, self.orders.exposure().map_err(fatal)?);
+
         recovery
             .run(
                 self,
-                |s| s.orders.exposure(),
+                |s, r| r.live_orders_ready(&s.orders.ledger),
                 async |s| s.read_orders(deadline).await,
                 Self::read_account,
                 Self::wait_poll,

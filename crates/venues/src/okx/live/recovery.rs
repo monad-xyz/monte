@@ -72,7 +72,7 @@ impl Session {
         recovery
             .run(
                 self,
-                |s| s.orders.exposure(),
+                |s, r| r.orders_ready(s.orders.exposure()?),
                 async |s| s.read_orders(&inst_id).await,
                 Self::read_account,
                 Self::wait_poll,

@@ -285,7 +285,7 @@ impl Harness {
                     let frames = self.orders.cancel_all_frames(self.now());
                     assert_eq!(frames.len().to_string(), *count, "{line}");
                 }
-                ("lost", _) => self.orders.clear_on_disconnect(self.now()),
+                ("lost", _) => self.orders.clear_on_disconnect(self.now()).unwrap(),
                 ("recovers", _) => {}
                 ("tick", [ms]) => self.tick(ms.parse().unwrap()),
                 ("due", _) => assert_eq!(
@@ -698,15 +698,14 @@ fn generated_native_recovery_history() {
             post_only: false,
         });
         h.answer("0").unwrap();
-        let (mut output, _) = crate::worker::WorkerOutput::capture_events();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut recovery = Recovery::new("Bitget", deadline, false).unwrap();
-        recovery.watch(&mut output, h.orders.exposure().unwrap());
+
         let order_id = h.id.clone();
         schedule.replay(order_id.as_str(), 0.01, true, |page| {
             if page.reconnect {
                 recovery.interrupt(page);
-                assert!(!recovery.orders_ready(Default::default()).unwrap());
+                assert!(!recovery.live_orders_ready(&h.orders.ledger).unwrap());
             }
             for _ in page.cancellations() {
                 let mut row = order(&h.cloid, "cancelled", "0.02", 200);
@@ -722,9 +721,31 @@ fn generated_native_recovery_history() {
                     .unwrap();
             }
             let events = h.orders.take_events();
-            output.emit_all(events.clone());
-            let ready = recovery.orders_ready(h.orders.exposure().unwrap()).unwrap();
+            let ready = recovery.live_orders_ready(&h.orders.ledger).unwrap();
             (events.into_iter().map(|e| e.event).collect(), ready)
         });
+        let projected = h.orders.position_steps;
+        assert!(
+            recovery
+                .position(Default::default(), Ok(2), projected, false, |n| n
+                    .to_string())
+                .unwrap()
+        );
+        recovery.drained().unwrap();
+    }
+}
+
+#[test]
+fn terminal_total_bounds_later_reports_and_unpriced_fills() {
+    for step in [
+        "order cancelled 0 2 ! inconsistent terminal quantity",
+        "fill e1 0.02 none ! inconsistent terminal quantity",
+        "fill e1 0.02 0.01 ! past its size",
+    ] {
+        let mut h = Harness::new();
+        h.run("gtc; ack = accepted; order cancelled 0.01 1")
+            .run(step);
+        assert!(!h.orders.ledger.settled());
+        assert_eq!(h.orders.position_steps, 0);
     }
 }
