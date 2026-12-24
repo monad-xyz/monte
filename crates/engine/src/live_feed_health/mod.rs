@@ -671,7 +671,10 @@ impl FeedSilence {
             .filter(|_| !without_depth && !SourceExchange::from_instrument(instrument).is_onchain())
             .map(MarketDataPacket::timestamp);
         if let Some(feed) = self.feeds.get_mut(instrument) {
-            if without_depth {
+            // Empty Bitget rows count for sequence continuity, not freshness.
+            let empty_bitget = packet.is_none()
+                && SourceExchange::from_instrument(instrument) == SourceExchange::Bitget;
+            if without_depth || empty_bitget {
                 feed.last_packet_order = PacketTimeOrder::New;
                 return;
             }
