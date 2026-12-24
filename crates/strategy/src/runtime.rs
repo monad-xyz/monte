@@ -8,7 +8,7 @@ use monte_actors::{
 };
 use monte_config::{
     ActorConfig, ActorFields, GlobalPositionProjectorConfig, IterationConfig, PnlMonitorParams,
-    PriceChangeMode, QuoterConfig, StrategyConfig,
+    PriceChangeMode, PriceSignalConfig, QuoterConfig, StrategyConfig,
 };
 use monte_core::{ActorId, BookEvent, InstrumentId, InternalOrderId, Side, SignalId, StrategyId};
 use monte_execution::{CancelOrderIdentifier, OrderManager};
@@ -196,6 +196,7 @@ pub struct StrategyRuntime {
     pub state: StrategyState,
     pub(crate) trading_holds: crate::hold::TradingHolds,
     actors: Vec<ActorSlot>,
+    order_reference_price: Option<PriceSignalConfig>,
     pub(crate) reference_wakeups: Vec<InstrumentId>,
     /// Cancels sent while an order reference was unusable. A recovery
     /// before acknowledgement can otherwise leave the quote absent.
@@ -358,6 +359,7 @@ impl StrategyRuntime {
         Self {
             state,
             actors: Vec::new(),
+            order_reference_price: None,
             reference_wakeups: Vec::new(),
             reference_cancels: BTreeSet::new(),
             quote_hold: None,
@@ -399,36 +401,38 @@ impl StrategyRuntime {
         runtime.global_position_projectors = global_position_projectors;
         runtime.max_order_price_deviation_bps = config.max_order_price_deviation_bps.clone();
         runtime.feeds_show_own_orders = options.feeds_show_own_orders;
+        if let Some(reference) = &config.order_reference_price {
+            for (_, id) in reference.signal_ids() {
+                if !signal_ids.contains(id) {
+                    return Err(StrategyBuildError::UnknownValuationSignal {
+                        owner: "order_reference_price".into(),
+                        valuation: id.clone(),
+                    });
+                }
+            }
+            runtime.order_reference_price = Some(reference.clone());
+        }
         for actor in &config.actors {
-            let mut slot = build_actor_slot(
+            runtime.add_actor(build_actor_slot(
                 actor,
                 &signal_ids,
                 &runtime.global_position_projectors,
                 options,
-            )?;
-            slot.order_reference_price = match &config.order_reference_price {
-                Some(monte_config::PriceSignalConfig::Single(id)) => Some(id.clone()),
-                Some(monte_config::PriceSignalConfig::ByInstrument(ids)) => {
-                    ids.get(&slot.instrument).cloned()
-                }
-                None => None,
-            };
-            if let Some(id) = &slot.order_reference_price
-                && !signal_ids.contains(id)
-            {
-                return Err(StrategyBuildError::UnknownValuationSignal {
-                    owner: "order_reference_price".into(),
-                    valuation: id.clone(),
-                });
-            }
-            runtime.add_actor(slot);
+            )?);
         }
         runtime.positions_by_instrument = starting_positions(options)?;
         runtime.starting_positions_by_instrument = runtime.positions_by_instrument.clone();
         Ok(runtime)
     }
 
-    pub fn add_actor(&mut self, actor: ActorSlot) {
+    pub fn add_actor(&mut self, mut actor: ActorSlot) {
+        // Apply the same instrument policy at startup and on later additions.
+        if let Some(reference) = &self.order_reference_price {
+            actor.order_reference_price = match reference {
+                PriceSignalConfig::Single(id) => Some(id.clone()),
+                PriceSignalConfig::ByInstrument(ids) => ids.get(&actor.instrument).cloned(),
+            };
+        }
         self.quote_hold = None;
         self.actors.push(actor);
     }

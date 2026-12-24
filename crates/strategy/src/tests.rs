@@ -736,6 +736,65 @@ fn reference_packet(ts: u64, ask: Option<f64>) -> MarketDataPacket {
 }
 
 #[test]
+fn added_actors_inherit_the_configured_order_reference() {
+    for reference in [
+        None,
+        Some(serde_json::json!({
+            "type":"PreviousPacket", "id":"PreviousPacket:risk", "input_signal":"Midpoint:risk"
+        })),
+    ] {
+        let mut engine = order_reference_engine(reference);
+        let runtime = &mut engine.strategy;
+        let instrument = "KURU2.MONUSDC";
+        let quoter = Quoter::new(
+            ActorParams::new(
+                "Quoter:added",
+                instrument,
+                10.0,
+                monte_actors::IterationLimits::quoter(1.0, 2.0, 0.0),
+                100.0,
+                0.0,
+                0.0,
+            ),
+            0.5,
+        );
+        runtime.add_actor(ActorSlot::new(
+            Box::new(quoter),
+            "Midpoint:fair",
+            instrument,
+            0.01,
+        ));
+        let id = runtime.actors()[0].order_reference_price.clone().unwrap();
+        assert_eq!(
+            runtime.actors()[1].order_reference_price.as_ref(),
+            Some(&id)
+        );
+        let mut values =
+            BTreeMap::from([(SignalId::from("Midpoint:fair"), fair_value(100.0, true))]);
+        let books = BTreeMap::from([(
+            InstrumentId::from(instrument),
+            BookEvent::new(
+                instrument,
+                vec![BookLevel::new(98.0, 10.0)],
+                vec![BookLevel::new(102.0, 10.0)],
+            ),
+        )]);
+        assert!(
+            runtime
+                .collect_actor_intents_from_snapshots(&values, &books)
+                .is_empty()
+        );
+        values.insert(id, fair_value(100.0, true));
+        assert_eq!(
+            runtime
+                .collect_actor_intents_from_snapshots(&values, &books)
+                .len(),
+            4
+        );
+    }
+}
+
+#[test]
 fn recovered_reference_requotes_each_side_after_its_cancel_ack() {
     for mode in ["modify", "cancel_and_submit"] {
         let mut engine = order_reference_engine_with_mode(None, mode);
