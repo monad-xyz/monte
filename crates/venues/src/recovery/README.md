@@ -13,14 +13,13 @@ different protocols.
 
 Extended and Travix use the same order records during live trading and
 recovery. Lighter and QFEX submit snapshots to the ledger during recovery.
-Bitget, Bybit, Coinbase, HelloTrade, Kraken spot
-and OKX use the ledger continuously for live updates and history. Six
-other workers register outstanding orders
-and publish events through their own trackers. Of these, Hyperliquid,
-Binance and Based account for modifies and report the projected position
-or balance to the manager. The other three pass their reconciled book and
-account read through the [native tracker interface](native.rs). See the
-[venue policies](#venue-policies) and [six-venue comparison](venue-findings.md)
+Binance, Based, Bitget, Bybit, Coinbase, HelloTrade, Kraken spot and OKX
+use the ledger continuously for live updates and history. Binance and Based
+also register outstanding orders at disconnect, as do the four workers
+with their own accounting. Hyperliquid reports the projected position or
+balance to the manager. Atlas, Kalshi and Polymarket pass their reconciled
+book and account read through the [native tracker interface](native.rs).
+See the [venue policies](#venue-policies) and [six-venue comparison](venue-findings.md)
 for coverage and known limits.
 
 ## Who does what
@@ -122,6 +121,15 @@ The order query can report the cancellation before trade history contains
 the fill. Publishing the cancellation immediately would leave the strategy
 with the wrong inventory.
 
+Both workers use [the same order record](../binance_compat/order.rs)
+during trading and recovery. A trade marked `FILLED` can arrive first.
+For example, if it reports a final total of 0.010 BTC but identifies only
+0.004 BTC, the ledger publishes that trade and waits for the other 0.006 BTC.
+It checks the quantity before the worker records the trade ID or changes
+the position. On an in-place modify, the adapter identifies the new owner
+and the ledger carries the cumulative fills to the replacement. A Binance
+spot cancel-and-replace gets a new client ID and starts at zero.
+
 Both workers use the [same recovery loop](../binance_compat/sweep.rs).
 After reconnecting, the worker cancels all orders on its symbol and queries
 each tracked order by client order ID. A missing row after an ambiguous
@@ -129,7 +137,10 @@ placement remains unresolved. An in-place modify can keep the same exchange
 order ID, so the native tracker resolves ownership before applying trades.
 
 The worker replays trades from the same starting cursor on every attempt
-and deduplicates by trade ID. Before closing an order it checks that the
+and deduplicates by trade ID. If a cumulative report shows a missing
+trade, replay starts at the beginning of the session. Otherwise the latest
+trade ID could skip an earlier trade that arrived out of order.
+Before closing an order the worker checks that the
 fills match the exchange's cumulative quantity and cover any earlier
 terminal stream report. In the example, the worker publishes the 0.002 BTC
 fill before expiring the remainder.
@@ -232,7 +243,7 @@ The ledger keeps the four executions. If a listing instead reports six,
 the worker must account for two more before resuming. A later empty listing
 cannot erase those missing executions.
 
-Each of the six remaining trackers registers every outstanding order
+Binance, Based, Hyperliquid, Atlas, Kalshi and Polymarket register every outstanding order
 with the [ledger](exposure.rs), including pending cancellations and both
 requests in a replacement. During recovery the ledger observes events sent
 through [WorkerOutput](../worker.rs). If a tracker forgets an order,
@@ -294,8 +305,8 @@ schedule must preserve the outcome even if intermediate events differ.
   socket timing and shutdown during network requests.
 - Extended, Travix, Lighter and QFEX exercise their recovery adapters,
   including a failed read after reconnect. Hyperliquid exercises native
-  order settlement. Binance and Based exercise their native perpetual order
-  trackers and the shared manager, including delayed trade history.
+  order settlement. Binance and Based exercise perpetual order
+  handlers, the streaming ledger and the manager, including delayed trade history.
   Aster exercises its offline V3 translation and checks
   ledger actions. No authenticated sessions or wall-clock sleeps are needed.
 - Bitget, Bybit, Coinbase, HelloTrade, Kraken spot and OKX feed schedules
