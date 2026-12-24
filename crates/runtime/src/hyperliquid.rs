@@ -82,6 +82,10 @@ pub fn build_hyperliquid_live_venue(
         )
     };
     let network = hyperliquid_network(venue);
+    let invalidation_flag = match network {
+        HyperliquidNetwork::Mainnet => "MONTE_HL_MAINNET_PLACEMENT_INVALIDATION",
+        HyperliquidNetwork::Testnet => "MONTE_HL_TESTNET_PLACEMENT_INVALIDATION",
+    };
     let private_key_hex =
         strategy_key::from_env_named(venue_config.private_key_env()).map_err(venue_error)?;
     let key_address = strategy_key::address(&private_key_hex).map_err(venue_error)?;
@@ -101,9 +105,7 @@ pub fn build_hyperliquid_live_venue(
         account: Some(account),
         vault_address: venue.vault_address.clone(),
         leverage,
-        testnet_placement_invalidation: std::env::var("MONTE_HL_TESTNET_PLACEMENT_INVALIDATION")
-            .as_deref()
-            == Ok("1"),
+        placement_invalidation: std::env::var(invalidation_flag).as_deref() == Ok("1"),
         skip_dead_man_arm: false,
         dms_refusal_policy: None,
     })

@@ -651,7 +651,7 @@ impl HyperliquidOrders {
     /// reply is to be read here.
     fn post(&mut self, action: Wire, batch: Option<Batch>, now: Timestamp) -> Result<Post, String> {
         let now_ms = now / 1_000_000;
-        // Bound delayed placement on testnet. Expiration alone never settles it.
+        // Bound delayed placement. Expiration alone never settles it.
         let expires = (self.invalidate_placements && matches!(batch, Some(Batch::Place(_))))
             .then(|| now_ms.saturating_add(10_000));
         let signed = self.signer.sign_fresh(action, now_ms, expires)?;

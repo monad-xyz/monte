@@ -164,16 +164,23 @@ the venue confirms cancellation, the position matches and the account has
 no resting orders. If recovery stopped with unresolved orders, use
 the IDs in the shutdown log to check order history and fills before restarting.
 
-### Testnet experiment for lost placements
+### Recovering lost placement replies
 
 A connection can drop after Monte writes a batch of orders but before it
 receives a reply. For example, if neither quote in a two-sided batch appears
 in the exchange history, Monte still has to rule out delayed execution.
 By default it stops when the settlement deadline passes.
 
-Set `MONTE_HL_TESTNET_PLACEMENT_INVALIDATION=1` on testnet to try the
-[Hyperliquid nonce invalidation action](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#invalidate-pending-nonce-noop).
-Mainnet ignores this setting. Each fresh placement batch gets a 10-second
+[Hyperliquid nonce invalidation](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#invalidate-pending-nonce-noop)
+is off by default. Set the environment variable for the venue’s network
+before starting the worker. Each network ignores the other network’s flag.
+
+| Network | Enable placement invalidation |
+| --- | --- |
+| Mainnet | `MONTE_HL_MAINNET_PLACEMENT_INVALIDATION=1` |
+| Testnet | `MONTE_HL_TESTNET_PLACEMENT_INVALIDATION=1` |
+
+When enabled, each fresh placement batch gets a 10-second
 `expiresAfter` deadline. Expiration limits how late the action can execute.
 It cannot tell us whether it already executed. A stale action costs five
 times the usual address rate limit.
@@ -281,6 +288,6 @@ HIP-4 outcome market (`encoding = 10 * outcome + side` with `side ∈ {0, 1}`; e
 ::: details Nonces
 The signer uses two kinds of nonce.
 
-- **Action nonce (ms):** Hyperliquid's replay guard comes from one strictly increasing counter per signer. The testnet recovery `noop` competes for an existing placement nonce without changing the counter. The wallet lock keeps a second process off the same key.
+- **Action nonce (ms):** Hyperliquid's replay guard comes from one strictly increasing counter per signer. The recovery `noop` competes for an existing placement nonce without changing the counter. The wallet lock keeps a second process off the same key.
 - **ECDSA nonce `k`:** derived deterministically via RFC 6979 (never random), matching `eth_account` byte for byte. Every signature is checked against recent ones; any signature reusing an earlier `r` over a different digest is never sent and stops the venue.
 :::
