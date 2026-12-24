@@ -206,9 +206,21 @@ stops the worker, even if the report is old.
 An active report with a compatible quantity is stale only when its
 exchange time strictly precedes closure. If either timestamp is missing
 or the update is as recent as closure, Bitget requests an order lookup.
-Bybit, Coinbase and OKX stop because their workers have no targeted verification
-path for closed orders. A live report for a rejected placement also
+Bybit, Coinbase, HelloTrade, Kraken spot and OKX stop when they cannot
+establish that the active report is stale. A live report for a rejected placement also
 stops the worker.
+
+Bybit, HelloTrade and Kraken spot use the shared history of the last
+2,048 keys per index. Kraken spot indexes by client and exchange order ID.
+Even when a trade closes an order, the worker checks the final quantity
+returned by the order lookup in the same recovery poll.
+
+For example, HelloTrade history may report ten filled steps after the
+worker saw only four steps in individual matches. Recovery publishes
+the missing six steps once. Late matches can identify those six steps
+without changing the position again. A new match beyond that total or
+a match ID repeated with a different quantity stops the worker. Once
+the record expires, an unrecognized execution also stops the worker.
 
 ## Workers with native order trackers
 
