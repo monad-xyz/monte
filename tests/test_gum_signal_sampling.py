@@ -20,6 +20,7 @@ from monte.signal_sampling import (
     TradeSampler,
 )
 from monte.signals import (
+    AggressorTradeImpulse,
     BookField,
     MarketDataCounter,
     Microprice,
@@ -144,6 +145,14 @@ class GumSignalSamplingTests(unittest.TestCase):
                 # The image that shows the fill has already arrived.
                 self.assertEqual(after, before)
         self.assertEqual(traded, [fill for fills in FILLS for fill in fills])
+
+    def test_aggressor_counts_intra_packet_and_across_transactions(self) -> None:
+        # The second through fourth fills are unrelated sells in the same
+        # chain second. Fills 7–8 and 10–11 each share a transaction.
+        count = AggressorTradeImpulse(INSTRUMENT, "count")
+        output = sample([count], [TradeSampler(INSTRUMENT, intra_packet=True)])
+        counts = [int(float(row[count.id])) for row in csv.DictReader(output.splitlines())]
+        self.assertEqual(counts, [1, 1, 2, 3, 1, 1, 1, 2, 1, 1, 2, 3, 1])
 
     def test_market_stats_count_every_fill_after_warmup(self) -> None:
         # Warm up the book until 20:05:08 UTC, before the first trade.
