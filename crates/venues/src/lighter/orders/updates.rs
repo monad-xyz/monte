@@ -234,6 +234,9 @@ impl LighterOrders {
             return;
         };
         let hash = hash.trim_start_matches("0x");
+        if let Some(status) = tx.status {
+            self.finish_sweep(hash, status);
+        }
         match tx.status {
             // Failed before it was applied: no nonce consumed, and every
             // later transaction already sent fails too.

@@ -254,7 +254,7 @@ impl Session {
         let token = self.auth.fresh(&mut self.orders)?;
         let market = self.orders.units().market_index;
         self.socket = open_session(&self.websocket_url, &self.rest, market, &token, |message| {
-            recovery.observe(message, market)
+            recovery.observe(message, &self.orders)
         })
         .await?;
         Ok(())
@@ -332,7 +332,7 @@ impl Session {
         while Instant::now() < deadline
             && let Some(frame) = Self::next_update(&mut self.socket).now_or_never()
         {
-            recovery.observe(frame?, self.orders.units().market_index);
+            recovery.observe(frame?, &self.orders);
         }
         Ok(())
     }
@@ -366,7 +366,7 @@ impl Session {
                             return Ok(None);
                         }
                     };
-                    recovery.observe(message, self.orders.units().market_index);
+                    recovery.observe(message, &self.orders);
                     if recovery.has_updates() && recovery.episode.step != Some(Step::Read) {
                         recovery.episode.invalidate().map_err(fatal)?;
                         return Ok(None);
@@ -427,7 +427,7 @@ async fn sweep_indexes(
     let rest = rest.ok_or("missing Lighter recovery key")?;
     retry_until(deadline, "Lighter key sweep", async || {
         // A disconnect or failed send can consume any prefix of a batch.
-        if std::mem::replace(&mut refresh, true) {
+        if std::mem::replace(&mut refresh, true) || orders.lock().await.nonce_unknown(key) {
             let nonce = rest.next_nonce().await?;
             orders.lock().await.reset_nonce(key, nonce);
         }

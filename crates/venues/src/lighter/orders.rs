@@ -326,6 +326,9 @@ pub(crate) struct LighterOrders {
     /// Transactions the API server took, by hash, until `account_tx` says
     /// what they did.
     executing: HashMap<String, (usize, Carried)>,
+    /// A recovery cancel can drop even after trading resumes. Keep its signing
+    /// key until the outcome arrives or the next recovery refreshes nonces.
+    sweep_keys: HashMap<String, usize>,
     /// Startup seeds only IDs. For trades counted by this session, keep
     /// the execution after its order and recovery episode have ended.
     seen_trades: HashMap<i64, Option<updates::Execution>>,
@@ -353,6 +356,7 @@ impl LighterOrders {
             queued_cancel_all: false,
             in_flight: VecDeque::new(),
             executing: HashMap::new(),
+            sweep_keys: HashMap::new(),
             seen_trades: HashMap::new(),
             position: 0,
         }
@@ -441,8 +445,11 @@ impl LighterOrders {
     pub(crate) fn reset_nonce(&mut self, key: usize, nonce: i64) {
         self.keys[key].next_nonce = Some(nonce);
     }
-    pub(crate) fn refresh_needed(&self, key: usize) -> bool {
+    pub(crate) fn nonce_unknown(&self, key: usize) -> bool {
         self.keys[key].next_nonce.is_none()
+    }
+    pub(crate) fn refresh_needed(&self, key: usize) -> bool {
+        self.nonce_unknown(key)
             && self.has_queued_for(key)
             && self.flight_count(key) == 0
     }

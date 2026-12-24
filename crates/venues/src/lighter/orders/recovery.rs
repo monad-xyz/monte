@@ -61,6 +61,8 @@ impl Outcome {
 
 impl LighterOrders {
     pub(super) fn remember_sweep(&mut self, key: usize, txs: &[SignedTx]) {
+        self.sweep_keys
+            .extend(txs.iter().map(|tx| (tx.hash.clone(), key)));
         for order in self.orders.values_mut().filter(|o| o.key == key) {
             if let Some(p) = &mut order.placement
                 && let Some(tx) = txs.iter().find(|tx| tx.nonce == p.nonce)
@@ -70,15 +72,40 @@ impl LighterOrders {
         }
     }
 
+    pub(super) fn finish_sweep(&mut self, hash: &str, status: i64) {
+        if !matches!(status, 0 | 2) {
+            return;
+        }
+        if let Some(key) = self.sweep_keys.remove(hash)
+            && status == 0
+        {
+            self.keys[key].next_nonce = None;
+        }
+    }
+
     fn unresolved_hashes(&self, terminal: &HashSet<String>) -> Vec<String> {
-        self.orders
+        // Give each order one chance within the episode budget before
+        // spending a second request on any order.
+        let mut first = Vec::new();
+        let mut alternatives = Vec::new();
+        for p in self
+            .orders
             .values()
             .filter(|o| !o.accepted)
             .filter_map(|o| o.placement.as_ref())
-            .flat_map(|p| p.sweeps.iter().chain([&p.hash]))
-            .filter(|hash| !terminal.contains(*hash))
-            .cloned()
-            .collect()
+        {
+            let mut hashes = p
+                .sweeps
+                .iter()
+                .chain([&p.hash])
+                .filter(|h| !terminal.contains(*h));
+            if let Some(hash) = hashes.next() {
+                first.push(hash.clone());
+                alternatives.extend(hashes.cloned());
+            }
+        }
+        first.extend(alternatives);
+        first
     }
 }
 
@@ -94,6 +121,10 @@ struct Identity {
 }
 
 impl Placement {
+    fn tracks(&self, hash: &str) -> bool {
+        self.hash == hash || self.sweeps.iter().any(|h| h == hash)
+    }
+
     fn transaction(
         &mut self,
         hash: &str,
@@ -168,11 +199,20 @@ pub(in crate::lighter) struct Recovery {
     indexes: HashMap<InternalOrderId, ClientIndex>,
 }
 
+fn transaction_status(tx: &Value) -> Option<(&str, i64)> {
+    let hash = tx["hash"].as_str()?;
+    Some((
+        hash.strip_prefix("0x").unwrap_or(hash),
+        tx["status"].as_i64()?,
+    ))
+}
+
 impl Recovery {
     pub(in crate::lighter) fn start(
         orders: &mut LighterOrders,
         limits: RecoveryLimits,
     ) -> Result<Self, ExecutionError> {
+        orders.sweep_keys.clear();
         let mut seeds = Vec::new();
         let mut identities = HashMap::new();
         let mut terminal = HashMap::new();
@@ -266,11 +306,23 @@ impl Recovery {
 
     /// Retain updates even if the handshake or the next REST read fails.
     /// Subscription trade snapshots include executions from prior sessions.
-    pub(in crate::lighter) fn observe(&mut self, mut message: Value, market: i64) {
+    pub(in crate::lighter) fn observe(&mut self, mut message: Value, orders: &LighterOrders) {
+        let market = orders.units.market_index;
         let kind = message["type"].as_str().unwrap_or_default();
         if matches!(kind, "update/account_tx" | "subscribed/account_tx") {
             if let Some(rows) = message["txs"].as_array_mut() {
-                self.transactions.append(rows);
+                // Only evidence that can affect this episode should interrupt
+                // position verification. Keep checking already settled orders.
+                self.transactions.extend(rows.drain(..).filter(|tx| {
+                    let Some((hash, status)) = transaction_status(tx) else {
+                        return false;
+                    };
+                    matches!(status, 0 | 2)
+                        && (orders.sweep_keys.contains_key(hash)
+                            || self.identities.values().any(|id| {
+                                id.placement.as_ref().is_some_and(|p| p.tracks(hash))
+                            }))
+                }));
             }
             return;
         }
@@ -403,10 +455,10 @@ impl Recovery {
             }
         }
         for tx in self.transactions.drain(..) {
-            let (Some(hash), Some(status)) = (tx["hash"].as_str(), tx["status"].as_i64()) else {
+            let Some((hash, status)) = transaction_status(&tx) else {
                 continue;
             };
-            let hash = hash.strip_prefix("0x").unwrap_or(hash);
+            orders.finish_sweep(hash, status);
             for identity in self.identities.values_mut() {
                 let Some(p) = &mut identity.placement else {
                     continue;

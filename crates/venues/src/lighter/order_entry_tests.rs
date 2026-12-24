@@ -3890,12 +3890,12 @@ fn recovery_subscription_evidence_cannot_certify_rest_coverage() {
     let mut recovery = Recovery::start(&mut orders, RecoveryLimits::default()).unwrap();
     let mut prior = trades(vec![trade_json(9, 99, 123, Side::Sell, "500.0", true)]);
     prior["type"] = json!("subscribed/account_all_trades");
-    recovery.observe(prior, MARKET);
+    recovery.observe(prior, &orders);
     let mut end = ws_order(index, 700, "canceled", "500.0");
     end["type"] = json!("subscribed/account_orders");
-    recovery.observe(end, MARKET);
+    recovery.observe(end, &orders);
     let trade = trade_json(1, index, 700, Side::Buy, "500.0", true);
-    recovery.observe(trades(vec![trade.clone()]), MARKET);
+    recovery.observe(trades(vec![trade.clone()]), &orders);
     recovery.episode.reply(Reply::Connected).unwrap();
     let (events, _) = recovery
         .reconcile(&mut orders, Some(vec![]), None, None, NOW)
@@ -3967,7 +3967,7 @@ fn conflicting_socket_and_rest_prices_reject_the_recovery_batch() {
     let trade = trade_json(1, index, 700, Side::Buy, "500.0", true);
     let mut changed = trade.clone();
     changed["price"] = json!("0.00981");
-    recovery.observe(trades(vec![changed]), MARKET);
+    recovery.observe(trades(vec![changed]), &orders);
     let error = recovery
         .reconcile(&mut orders, None, None, Some(vec![trade]), NOW)
         .unwrap_err();
@@ -4113,7 +4113,7 @@ fn recovery_rechecks_the_book_after_an_unmanaged_socket_open() {
         orders.lose_connection(NOW);
         let mut recovery = Recovery::start(&mut orders, RecoveryLimits::default()).unwrap();
         recovery.episode.reply(Reply::Connected).unwrap();
-        recovery.observe(ws_order(42, 700, "open", "0.0"), MARKET);
+        recovery.observe(ws_order(42, 700, "open", "0.0"), &orders);
         let (events, _) = recovery
             .reconcile(&mut orders, Some(vec![]), Some(vec![]), Some(vec![]), NOW)
             .unwrap();
@@ -4265,7 +4265,7 @@ fn recovery_requires_applied_sweep_on_same_key_and_nonce() {
         o.reset_nonce(key, n);
         let sweep = o.cancel_indexes(key, &[index(1)], NOW).unwrap();
         let hash = format!("0x{}", sweep.txs[0].hash);
-        r.observe(tx_outcome(&hash, status, "order not found"), MARKET);
+        r.observe(tx_outcome(&hash, status, "order not found"), &o);
         let (events, _) = r
             .reconcile(&mut o, Some(vec![]), Some(vec![]), Some(vec![]), NOW)
             .unwrap();
@@ -4297,8 +4297,8 @@ fn recovery_matches_placement_failures_and_keeps_checking_history() {
         let mut r = Recovery::start(&mut o, RecoveryLimits::default()).unwrap();
         r.episode.reply(Reply::Connected).unwrap();
         let hash = &place.txs[0].hash;
-        r.observe(tx_outcome("other", status, error), MARKET);
-        r.observe(tx_outcome(hash, 1, ""), MARKET);
+        r.observe(tx_outcome("other", status, error), &o);
+        r.observe(tx_outcome(hash, 1, ""), &o);
         let (events, _) = r
             .reconcile(&mut o, Some(vec![]), Some(vec![]), Some(vec![]), NOW)
             .unwrap();
@@ -4308,8 +4308,8 @@ fn recovery_matches_placement_failures_and_keeps_checking_history() {
         if status == 2 {
             outcome["txs"][0]["transaction_time"] = json!(123456);
         }
-        r.observe(outcome.clone(), MARKET);
-        r.observe(outcome, MARKET);
+        r.observe(outcome.clone(), &o);
+        r.observe(outcome, &o);
         let (events, _) = r.reconcile(&mut o, Some(vec![]), None, None, NOW).unwrap();
         assert_eq!(events[0].venue_ts, (status == 2).then_some(123456000));
         assert!(matches!(
@@ -4334,7 +4334,7 @@ fn recovery_refuses_transaction_failure_conflicting_with_open_order() {
     o.lose_connection(NOW);
     let mut r = Recovery::start(&mut o, RecoveryLimits::default()).unwrap();
     r.episode.reply(Reply::Connected).unwrap();
-    r.observe(tx_outcome(&place.txs[0].hash, 0, ""), MARKET);
+    r.observe(tx_outcome(&place.txs[0].hash, 0, ""), &o);
     let active = order_json(index(1), 700, "open", "2500.0", "0.0");
     assert!(
         r.reconcile(&mut o, Some(vec![active]), Some(vec![]), Some(vec![]), NOW)
@@ -4396,8 +4396,8 @@ fn applied_placement_without_order_history_stays_unresolved() {
     r.episode.reply(Reply::Connected).unwrap();
     o.set_next_nonce(place.txs[0].nonce + 1);
     let sweep = o.cancel_all_batch(0, NOW).unwrap();
-    r.observe(tx_outcome(&place.txs[0].hash, 2, ""), MARKET);
-    r.observe(tx_outcome(&sweep.txs[0].hash, 2, ""), MARKET);
+    r.observe(tx_outcome(&place.txs[0].hash, 2, ""), &o);
+    r.observe(tx_outcome(&sweep.txs[0].hash, 2, ""), &o);
     let (events, _) = r
         .reconcile(&mut o, Some(vec![]), Some(vec![]), Some(vec![]), NOW)
         .unwrap();
@@ -4447,7 +4447,8 @@ fn recovery_rechecks_removed_orders_against_late_transactions() {
         } else {
             tx_outcome(&place.txs[0].hash, 0, "")
         };
-        r.observe(tx, MARKET);
+        r.observe(tx, &o);
+        assert!(r.has_updates());
         r.episode.invalidate().unwrap();
         let error = r
             .reconcile(&mut o, Some(vec![]), Some(vec![]), Some(vec![]), NOW)
@@ -4480,12 +4481,12 @@ fn recovery_rejects_two_consumers_of_one_nonce_in_either_order() {
                 txs.reverse();
             }
             let [first, second] = txs;
-            r.observe(first, MARKET);
+            r.observe(first, &o);
             if separate_reads {
                 r.reconcile(&mut o, Some(vec![]), None, None, NOW).unwrap();
                 assert_eq!(r.episode.step, Some(Step::Read));
             }
-            r.observe(second, MARKET);
+            r.observe(second, &o);
             let error = r
                 .reconcile(&mut o, Some(vec![]), Some(vec![]), Some(vec![]), NOW)
                 .unwrap_err();
@@ -4511,11 +4512,97 @@ fn live_placement_outcome_survives_disconnect_before_order_ack() {
     r.episode.reply(Reply::Connected).unwrap();
     o.set_next_nonce(place.txs[0].nonce);
     let sweep = o.cancel_all_batch(0, NOW).unwrap();
-    r.observe(tx_outcome(&sweep.txs[0].hash, 2, ""), MARKET);
+    r.observe(tx_outcome(&sweep.txs[0].hash, 2, ""), &o);
     assert!(
         r.reconcile(&mut o, Some(vec![]), Some(vec![]), Some(vec![]), NOW)
             .is_err()
     );
+}
+
+#[test]
+fn full_split_batch_checks_each_matching_cancel_before_placement_fallbacks() {
+    let mut o = split_orders();
+    for n in 0..MAX_BATCH {
+        o.submit(
+            &submit(&format!("maker-{n}"), Side::Buy, 0.0098, 2500.),
+            NOW,
+        )
+        .unwrap();
+    }
+    let placements = take(&mut o);
+    assert_eq!(placements.txs.len(), MAX_BATCH);
+    o.lose_connection(NOW);
+    let mut r = Recovery::start(&mut o, RecoveryLimits::default()).unwrap();
+    r.episode.reply(Reply::Connected).unwrap();
+    o.reset_nonce(0, placements.txs[0].nonce);
+    let indexes: Vec<_> = (1..=MAX_BATCH as i64).map(index).collect();
+    let sweep = o.cancel_indexes(0, &indexes, NOW).unwrap();
+    let hashes = r.lookup_hashes(&o);
+    assert_eq!(hashes.len(), MAX_BATCH * 2);
+    for hash in &hashes[..MAX_BATCH] {
+        assert!(sweep.txs.iter().any(|tx| &tx.hash == hash));
+        r.observe_transaction(tx_outcome(hash, 2, "order not found")["txs"][0].take());
+    }
+    let (events, _) = r
+        .reconcile(&mut o, Some(vec![]), Some(vec![]), Some(vec![]), NOW)
+        .unwrap();
+    assert_eq!(events.len(), MAX_BATCH);
+    assert_eq!(r.episode.step, Some(Step::Position));
+}
+
+#[test]
+fn dropped_recovery_cancel_requires_a_nonce_read_before_the_next_order() {
+    for late in [false, true] {
+        let mut o = split_orders();
+        o.submit(&submit("maker", Side::Buy, 0.0098, 2500.), NOW)
+            .unwrap();
+        let place = take(&mut o);
+        let nonce = place.txs[0].nonce;
+        o.lose_connection(NOW);
+        let mut r = Recovery::start(&mut o, RecoveryLimits::default()).unwrap();
+        r.episode.reply(Reply::Connected).unwrap();
+        o.reset_nonce(0, nonce);
+        o.reset_nonce(1, 80);
+        let sweep = o.cancel_indexes(0, &[index(1)], NOW).unwrap();
+        let drop = tx_outcome(&sweep.txs[0].hash, 0, "");
+        r.observe(tx_outcome(&place.txs[0].hash, 0, ""), &o);
+        if !late {
+            r.observe(drop.clone(), &o);
+        }
+        r.reconcile(&mut o, Some(vec![]), Some(vec![]), Some(vec![]), NOW)
+            .unwrap();
+        r.episode.reply(Reply::Position(0)).unwrap();
+        r.episode.reply(Reply::Drained).unwrap();
+        if late {
+            assert!(!o.nonce_unknown(0));
+            assert!(events(&mut o, drop).is_empty());
+        }
+        assert!(!o.nonce_unknown(1));
+        o.submit(&submit("next", Side::Buy, 0.0098, 2500.), NOW)
+            .unwrap();
+        assert!(o.refresh_needed(0));
+        assert!(o.take_for(0, NOW).unwrap().is_none());
+        o.reset_nonce(0, nonce);
+        assert_eq!(take(&mut o).txs[0].nonce, nonce);
+    }
+}
+
+#[test]
+fn unrelated_transactions_do_not_interrupt_position_or_drain() {
+    let mut o = split_orders();
+    o.lose_connection(NOW);
+    let mut r = Recovery::start(&mut o, RecoveryLimits::default()).unwrap();
+    r.episode.reply(Reply::Connected).unwrap();
+    r.reconcile(&mut o, Some(vec![]), Some(vec![]), Some(vec![]), NOW)
+        .unwrap();
+    for reply in [Reply::Position(0), Reply::Drained] {
+        for n in 0..100 {
+            r.observe(tx_outcome(&format!("other-{n}"), 2, ""), &o);
+            assert!(!r.has_updates());
+        }
+        r.episode.reply(reply).unwrap();
+    }
+    assert_eq!(r.episode.step, None);
 }
 
 #[test]
@@ -4601,7 +4688,7 @@ fn conflicting_applied_placement_reports_stop_recovery_in_either_order() {
             o.lose_connection(NOW);
             let mut r = Recovery::start(&mut o, RecoveryLimits::default()).unwrap();
             r.episode.reply(Reply::Connected).unwrap();
-            r.observe(tx_outcome(hash, 2, first_error), MARKET);
+            r.observe(tx_outcome(hash, 2, first_error), &o);
             if separate {
                 r.reconcile(&mut o, Some(vec![]), None, None, NOW).unwrap();
                 assert!(r.lookup_hashes(&o).is_empty());
@@ -4611,7 +4698,7 @@ fn conflicting_applied_placement_reports_stop_recovery_in_either_order() {
             } else {
                 ""
             };
-            r.observe(tx_outcome(hash, 2, second_error), MARKET);
+            r.observe(tx_outcome(hash, 2, second_error), &o);
             let err = r
                 .reconcile(&mut o, Some(vec![]), Some(vec![]), Some(vec![]), NOW)
                 .unwrap_err();
@@ -4639,7 +4726,7 @@ fn missing_live_application_details_can_be_refined_but_success_cannot() {
         r.episode.reply(Reply::Connected).unwrap();
         let explicit = info == Some(r#"{"ae":""}"#);
         assert_eq!(r.lookup_hashes(&o).is_empty(), explicit);
-        r.observe(tx_outcome(hash, 2, "invalid price"), MARKET);
+        r.observe(tx_outcome(hash, 2, "invalid price"), &o);
         let result = r.reconcile(&mut o, Some(vec![]), Some(vec![]), Some(vec![]), NOW);
         if explicit {
             assert!(result.is_err());
@@ -4670,11 +4757,11 @@ fn replay_of_applied_sweep_is_safe_but_another_hash_cannot_consume_its_nonce() {
     let retry = o.cancel_all_batch(0, NOW + 1_000_000).unwrap();
     assert_ne!(first.txs[0].hash, retry.txs[0].hash);
     for expected in [1, 0] {
-        r.observe(tx_outcome(&first.txs[0].hash, 2, ""), MARKET);
+        r.observe(tx_outcome(&first.txs[0].hash, 2, ""), &o);
         let (events, _) = r.reconcile(&mut o, Some(vec![]), None, None, NOW).unwrap();
         assert_eq!(events.len(), expected);
     }
-    r.observe(tx_outcome(&retry.txs[0].hash, 2, ""), MARKET);
+    r.observe(tx_outcome(&retry.txs[0].hash, 2, ""), &o);
     assert!(
         r.reconcile(&mut o, Some(vec![]), Some(vec![]), Some(vec![]), NOW)
             .is_err()
@@ -4703,7 +4790,7 @@ fn direct_drop_wins_over_applied_sweep_regardless_of_reply_order() {
             rows.reverse();
         }
         for row in rows {
-            r.observe(row, MARKET);
+            r.observe(row, &o);
         }
         let (events, _) = r
             .reconcile(&mut o, Some(vec![]), Some(vec![]), Some(vec![]), NOW)

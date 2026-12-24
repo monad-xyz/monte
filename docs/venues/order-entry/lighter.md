@@ -118,7 +118,9 @@ If a report confirms execution but omits the application result, Monte
 waits for more evidence. Conflicting success and error reports stop recovery.
 
 Monte checks up to eight hashes concurrently between order reads, with a
-limit of 50 lookup attempts per recovery episode. It skips hashes with
+limit of 50 lookup attempts per recovery episode. Monte checks one hash per
+unresolved order before trying alternatives, preferring a recovery cancel
+that used the placement’s nonce on the same key. It skips hashes with
 known final results. A rate-limit response stops further optional lookups
 for that episode. Required order, trade and position checks continue.
 The cap applies separately to each strategy. Simultaneous recoveries can
@@ -132,7 +134,8 @@ cannot have executed. Even a cancel applied with an “order not found” error
 A send receipt or a change in the next nonce alone cannot identify which
 transaction executed. If the same reconciliation pass reports both a
 dropped placement and an applied cancel, Monte uses the placement report
-for the rejection reason and timestamp.
+for the rejection reason and timestamp. If a recovery cancel drops, Monte
+reads the affected key’s next nonce again before signing another batch.
 
 Before resuming, Monte verifies open orders, trades and the account
 position. It checks late transaction reports even after an order leaves
