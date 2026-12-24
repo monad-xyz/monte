@@ -252,6 +252,8 @@ impl HyperliquidOrders {
     }
 
     pub(crate) fn finish_recovery(&mut self) {
+        self.pending_invalidations.clear();
+        self.confirmed_invalidations.clear();
         self.recovery_book.finish();
     }
 }

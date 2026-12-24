@@ -182,10 +182,16 @@ A nonce is a number the exchange accepts once per signer. When every client
 order ID in an unanswered batch returns `unknownOid` in one pass and there
 is no conflicting evidence, recovery tries one `noop` using that batch's
 nonce. This action consumes the nonce without placing an order. Monte
-requires an explicit success and a subsequent successful fill read
-before reporting the batch as `NotSent`. A missing or ambiguous reply,
-including a duplicate nonce error, leaves the normal settlement rules in
-force. Modifies and cancels stay on their usual paths. Trading still requires
+requires an explicit success and a subsequent successful fill read.
+While a fill awaits its order ID or a resting order is being reconciled,
+Monte keeps both pending batches and successful `noop` replies. Once those
+observations resolve, it rechecks every order in the batch. It never sends
+a second `noop` for that batch.
+
+Confirmed invalidations produce `Reconnecting` rejections. They apply retry
+cooldowns without counting toward a strategy stop. A missing or ambiguous
+reply, including a duplicate nonce error, leaves the normal settlement rules
+in force. Modifies and cancels stay on their usual paths. Trading still requires
 a matching position and a fresh check for resting orders.
 
 The ignored test `hyperliquid_testnet_placement_invalidation_race` sends

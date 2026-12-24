@@ -11,28 +11,32 @@ impl HyperliquidOrders {
         for post in std::mem::take(&mut self.in_flight).into_values() {
             if self.invalidate_placements
                 && let Batch::Place(keys) = post.batch
-                && self.can_invalidate(&keys)
+                && self.batch_unacknowledged(&keys)
             {
                 self.pending_invalidations.push((post.nonce, keys));
             }
         }
     }
 
-    fn can_invalidate(&self, keys: &[Cloid]) -> bool {
-        self.parked_fills.is_empty()
-            && self.sweep_oids().next().is_none()
-            && keys.iter().all(|key| {
-                self.orders.get(key).is_some_and(|order| {
-                    order.placement_sent
-                        && order.placing
-                        && order.oid.is_none()
-                        && !order.accepted
-                        && order.filled == 0
-                        && order.ending.is_none()
-                        && order.wire_cloid == *key
-                        && !self.groups.contains_key(key)
-                })
+    // These observations may belong to another batch. Defer both sending
+    // and releasing until ownership is resolved, preserving any noop proof.
+    fn invalidation_blocked(&self) -> bool {
+        !self.parked_fills.is_empty() || self.sweep_oids().next().is_some()
+    }
+
+    fn batch_unacknowledged(&self, keys: &[Cloid]) -> bool {
+        keys.iter().all(|key| {
+            self.orders.get(key).is_some_and(|order| {
+                order.placement_sent
+                    && order.placing
+                    && order.oid.is_none()
+                    && !order.accepted
+                    && order.filled == 0
+                    && order.ending.is_none()
+                    && order.wire_cloid == *key
+                    && !self.groups.contains_key(key)
             })
+        })
     }
 
     /// Attempt each batch at most once. A missing reply cannot authorize a
@@ -41,9 +45,12 @@ impl HyperliquidOrders {
         &mut self,
         unknown: &HashSet<String>,
     ) -> Vec<(u64, Vec<Cloid>)> {
+        if self.invalidation_blocked() {
+            return Vec::new();
+        }
         let mut ready = Vec::new();
         for (nonce, keys) in std::mem::take(&mut self.pending_invalidations) {
-            if !self.can_invalidate(&keys) {
+            if !self.batch_unacknowledged(&keys) {
                 continue;
             }
             if keys.iter().all(|key| unknown.contains(&cloid_text(*key))) {
@@ -66,6 +73,9 @@ impl HyperliquidOrders {
     }
 
     pub(crate) fn release_invalidations(&mut self, now: Timestamp) -> Vec<OrderEvent> {
+        if self.invalidation_blocked() {
+            return Vec::new();
+        }
         std::mem::take(&mut self.confirmed_invalidations)
             .into_iter()
             .flat_map(|keys| self.confirm_invalidation(&keys, now))
@@ -73,19 +83,15 @@ impl HyperliquidOrders {
     }
 
     /// A protective sweep may have discovered conflicting evidence during I/O.
-    fn confirm_invalidation(
-        &mut self,
-        keys: &[Cloid],
-        now: Timestamp,
-    ) -> Vec<OrderEvent> {
-        if !self.can_invalidate(keys) {
+    fn confirm_invalidation(&mut self, keys: &[Cloid], now: Timestamp) -> Vec<OrderEvent> {
+        if !self.batch_unacknowledged(keys) {
             return Vec::new();
         }
         keys.iter()
             .map(|key| OrderEvent::Rejected {
                 timestamp: now,
                 internal_order_id: self.remove(*key).internal_order_id,
-                reason: RejectReason::NotSent(
+                reason: RejectReason::Reconnecting(
                     "Hyperliquid invalidated placement nonce during recovery".to_owned(),
                 ),
                 transaction_hash: None,

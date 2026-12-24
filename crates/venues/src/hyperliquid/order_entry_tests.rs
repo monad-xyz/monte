@@ -5691,6 +5691,66 @@ fn invalidation_requires_the_whole_fresh_batch_and_rechecks_evidence() {
 }
 
 #[test]
+fn invalidation_waits_for_an_unrelated_sweep_before_and_after_noop() {
+    let mut book = orders();
+    book.invalidate_placements = true;
+    resting(&mut book, "prior", 0.003, 77);
+    resting(&mut book, "later", 0.003, 78);
+    for n in 0..6 {
+        book.submit(&submit(&format!("lost{n}"), Side::Buy, 60_000.0, 0.003), NOW)
+            .unwrap();
+    }
+    let batch = posts(&mut book);
+    assert_eq!(batch.len(), 1);
+    book.lose_connection(NOW);
+    let unknown = (3..=8).map(|n| cloid_text(cloid(n))).collect();
+
+    book.observe_resting(77, NOW / 1_000_000);
+    assert!(book.take_invalidations(&unknown).is_empty());
+    events(&mut book, update(cloid(1), 77, "canceled", "0.003", "0.003"));
+    let mut ready = book.take_invalidations(&unknown);
+    assert_eq!(ready.len(), 1);
+    let (nonce, keys) = ready.pop().unwrap();
+    assert_eq!(batch[0]["request"]["payload"]["nonce"], nonce);
+    assert_eq!(keys.len(), 6);
+
+    book.observe_resting(78, NOW / 1_000_000);
+    book.record_invalidation(keys);
+    assert!(book.release_invalidations(NOW).is_empty());
+    events(&mut book, update(cloid(2), 78, "canceled", "0.003", "0.003"));
+    assert!(book.take_invalidations(&unknown).is_empty());
+    let rejected = book.release_invalidations(NOW);
+    assert_eq!(rejected.len(), 6);
+    assert!(rejected.iter().all(|event| matches!(
+        event,
+        OrderEvent::Rejected { reason: RejectReason::Reconnecting(_), .. }
+    )));
+    assert!(book.release_invalidations(NOW).is_empty());
+    assert!(!book.has_open_orders());
+}
+
+#[test]
+fn invalidation_survives_a_fill_parked_at_disconnect() {
+    let mut book = orders();
+    book.invalidate_placements = true;
+    for id in ["filled", "lost"] {
+        book.submit(&submit(id, Side::Buy, 60_000.0, 0.003), NOW).unwrap();
+        assert_eq!(posts(&mut book).len(), 1);
+    }
+    events(&mut book, fills(vec![fill_json(77, 1, "B", "0.003", false)]));
+    book.lose_connection(NOW);
+    let unknown = [cloid_text(cloid(2))].into_iter().collect();
+    assert!(book.take_invalidations(&unknown).is_empty());
+    events(&mut book, update(cloid(1), 77, "filled", "0.003", "0"));
+    let ready = book.take_invalidations(&unknown);
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].1, vec![cloid(2)]);
+    book.record_invalidation(ready[0].1.clone());
+    assert_eq!(book.release_invalidations(NOW).len(), 1);
+    assert!(!book.has_open_orders());
+}
+
+#[test]
 fn invalidation_excludes_modifies_and_unwritten_posts() {
     let mut book = orders();
     book.invalidate_placements = true;
@@ -5764,7 +5824,7 @@ fn placement_invalidation_requires_explicit_testnet_success_and_reconciliation()
             assert!(matches!(
                 events.as_slice(),
                 [OrderEvent::Rejected {
-                    reason: RejectReason::NotSent(_),
+                    reason: RejectReason::Reconnecting(_),
                     ..
                 }]
             ));
