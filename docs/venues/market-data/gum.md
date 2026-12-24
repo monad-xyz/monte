@@ -53,7 +53,7 @@ An image can be a little old when we first subscribe, because Gum sends its cach
 
 Each `trades` message is one **fill**: a match between one resting order and one incoming order. `side` is the side of the **aggressor**, the trader whose incoming order took the liquidity. `Bid` is a buy and `Ask` is a sell. We also keep both trading accounts. The buyer is the aggressor of a buy, and the seller is the aggressor of a sell.
 
-One large order can fill against several resting orders. Those fills share a transaction signature, which we store as `tradeId`. It identifies the transaction and not the fill, so do not use it to remove duplicates.
+One large order can fill against several resting orders. Those fills share a transaction signature, which we store as `tradeId`. It identifies the transaction and not the fill, so do not use it to remove duplicates. [AggressorTradeImpulse](../../signals/aggressor-trade-impulse.md) groups consecutive fills that share that signature, aggressor account and side.
 
 On some venues a trade reaches us before the book change it caused. There the Engine subtracts the trade from the book on arrival, so that a strategy does not quote against liquidity that is already gone. On Gum the image comes first. Subtracting the trade as well would remove the same quantity twice, so `SourceExchange::trades_lead_the_book` is `false`. See [Leading Trades](../../analysis/leading-trades.md).
 

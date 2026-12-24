@@ -371,6 +371,14 @@ fn extract_aggressor_trade(event: &MarketDataUpdate) -> Option<(u64, TradeUpdate
                         fnv1a_key(0, trade.side, &fallback_ts.to_le_bytes(), &[])
                     }
                 }
+                PublicTradeUpdate::Gum(u) => {
+                    // Several independent transactions can share a chain second.
+                    let taker = match trade.side {
+                        Side::Buy => &u.buyer,
+                        Side::Sell => &u.seller,
+                    };
+                    fnv1a_key(7, trade.side, u.trade_id.as_bytes(), taker.as_bytes())
+                }
                 PublicTradeUpdate::Lighter(u) => {
                     let taker_order_id = match trade.side {
                         Side::Buy => u.bid_order_id,
@@ -392,7 +400,6 @@ fn extract_aggressor_trade(event: &MarketDataUpdate) -> Option<(u64, TradeUpdate
                 ),
                 PublicTradeUpdate::Binance(_)
                 | PublicTradeUpdate::Bybit(_)
-                | PublicTradeUpdate::Gum(_)
                 | PublicTradeUpdate::Okx(_)
                 | PublicTradeUpdate::KalshiBlock(_)
                 | PublicTradeUpdate::TradeUpdate(_) => {

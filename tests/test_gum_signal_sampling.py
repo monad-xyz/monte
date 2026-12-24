@@ -152,7 +152,7 @@ class GumSignalSamplingTests(unittest.TestCase):
         count = AggressorTradeImpulse(INSTRUMENT, "count")
         output = sample([count], [TradeSampler(INSTRUMENT, intra_packet=True)])
         counts = [int(float(row[count.id])) for row in csv.DictReader(output.splitlines())]
-        self.assertEqual(counts, [1, 1, 2, 3, 1, 1, 1, 2, 1, 1, 2, 3, 1])
+        self.assertEqual(counts, [1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 2, 1, 1])
 
     def test_market_stats_count_every_fill_after_warmup(self) -> None:
         # Warm up the book until 20:05:08 UTC, before the first trade.
