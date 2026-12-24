@@ -697,7 +697,7 @@ impl PolymarketWorker {
             Ok(resp) => {
                 self.untimed
                     .sent(output, [&internal_id], send_start, Some(send_done));
-                let events = self.tracker.on_post_order_response(&request, resp);
+                let events = self.tracker.on_post_order_response(&request, resp)?;
                 output.emit_all(events);
                 Ok(None)
             }
@@ -940,7 +940,7 @@ impl PolymarketWorker {
             };
             output.emit_all(
                 self.tracker
-                    .reconcile_order_status(&venue_id, record.as_ref()),
+                    .reconcile_order_status(&venue_id, record.as_ref())?,
             );
         }
 

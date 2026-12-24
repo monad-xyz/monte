@@ -47,7 +47,7 @@ impl Order {
 
     /// Capture a live order at disconnect. Executions buffered behind an
     /// unanswered placement are still owed to the strategy.
-    pub(crate) fn tracked(&self, step: f64) -> Tracked<u64> {
+    pub(crate) fn tracked(&self, step: f64) -> Tracked {
         let accepted = self.venue().is_some();
         Tracked {
             side: self.side,
@@ -61,6 +61,19 @@ impl Order {
         }
     }
 
+    /// The adapter has published removal (for example via a replacement
+    /// or a last fill). Retain the binding for delayed executions without
+    /// treating the executed count as a final quantity.
+    pub(crate) fn retire(&mut self) {
+        if let OrderState::Accepted(venue) = &self.state {
+            self.state = OrderState::Closed {
+                venue: venue.clone(),
+                published: true,
+            };
+            self.cancel_pending = false;
+        }
+    }
+
     /// Retire an amended order while keeping its identity for delayed trades.
     /// The replacement shares its cumulative fill history.
     pub(crate) fn successor(
@@ -70,7 +83,7 @@ impl Order {
         quantity: u64,
         reported: Option<u64>,
     ) -> Result<Self, &'static str> {
-        let OrderState::Accepted(previous) = &self.state else {
+        let OrderState::Accepted(_) = &self.state else {
             return Err("amendment requires a live parent");
         };
         if venue.as_str().is_empty() || quantity <= self.fills.executed() {
@@ -82,10 +95,7 @@ impl Order {
             .fills
             .observe(quantity, reported.unwrap_or_default(), false)?;
         child.state = OrderState::Accepted(venue);
-        self.state = OrderState::Closed {
-            venue: previous.clone(),
-            published: true,
-        };
+        self.retire();
         Ok(child)
     }
 

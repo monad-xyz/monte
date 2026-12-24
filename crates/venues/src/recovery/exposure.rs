@@ -27,14 +27,14 @@ pub(crate) struct Exposure {
     events: Arc<Events>,
 }
 
-/// Quantities in integer lots, or base units for a floating-point tracker.
+/// Quantities in integer lots. The step converts public fills to lots.
 /// A terminal report is exact. Other cumulative reports are lower bounds.
-pub(crate) struct Tracked<T> {
+pub(crate) struct Tracked {
     pub(crate) side: Side,
     pub(crate) step: f64,
-    pub(crate) quantity: T,
-    pub(crate) executed: T,
-    pub(crate) reported: T,
+    pub(crate) quantity: u64,
+    pub(crate) executed: u64,
+    pub(crate) reported: u64,
     pub(crate) terminal: bool,
     pub(crate) accepted: bool,
     pub(crate) cancel_pending: bool,
@@ -67,7 +67,7 @@ impl Exposure {
         Observer(Arc::downgrade(&self.events))
     }
 
-    pub(crate) fn track(&mut self, id: &Id, row: Tracked<u64>) -> Result<(), ExecutionError> {
+    pub(crate) fn track(&mut self, id: &Id, row: Tracked) -> Result<(), ExecutionError> {
         let Tracked {
             side,
             step,
@@ -104,23 +104,6 @@ impl Exposure {
             },
         );
         Ok(())
-    }
-
-    pub(crate) fn track_base(&mut self, id: &Id, row: Tracked<f64>) -> Result<(), ExecutionError> {
-        let units = |value| driver::size(value, row.step);
-        self.track(
-            id,
-            Tracked {
-                side: row.side,
-                step: row.step,
-                quantity: units(row.quantity)?,
-                executed: units(row.executed)?,
-                reported: units(row.reported)?,
-                terminal: row.terminal,
-                accepted: row.accepted,
-                cancel_pending: row.cancel_pending,
-            },
-        )
     }
 
     // Refresh cumulative bounds while orders are still visible. A missing
