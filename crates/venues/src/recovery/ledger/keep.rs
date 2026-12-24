@@ -39,9 +39,37 @@ impl Order {
         out: &mut Vec<Action>,
     ) -> Result<(), &'static str> {
         self.close(venue, total, out)?;
-        if self.fills.total().is_none() {
-            out.extend(self.publish_closure());
+        out.extend(self.finish_live());
+        Ok(())
+    }
+
+    // A live removal without an exact total can be published once we have
+    // delivered every reported fill. Recovery still requires an exact total.
+    fn finish_live(&mut self) -> Option<Action> {
+        if self.fills.total().is_none() && !self.fills.missing() {
+            return self.publish_closure();
         }
+        None
+    }
+
+    pub(crate) fn live_closed(&self) -> bool {
+        self.accounted()
+            || (matches!(
+                self.state,
+                OrderState::Closed {
+                    published: true,
+                    ..
+                }
+            ) && !self.fills.missing())
+    }
+
+    pub(crate) fn execute_live(
+        &mut self,
+        fill: &Fill,
+        out: &mut Vec<Action>,
+    ) -> Result<(), &'static str> {
+        self.execute(fill, out)?;
+        out.extend(self.finish_live());
         Ok(())
     }
 
@@ -113,7 +141,7 @@ impl Order {
             }
             return Ok(self.publish_closure());
         }
-        Ok(self.closure())
+        Ok(self.closure().or_else(|| self.finish_live()))
     }
 
     pub(crate) fn execute(

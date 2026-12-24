@@ -507,7 +507,7 @@ impl OrderTracker {
         };
         order
             .core
-            .execute(&fill, &mut actions)
+            .execute_live(&fill, &mut actions)
             .map_err(ExecutionError::new)?;
         let left = order.core.fills.executed() == order.core.quantity;
         let stamp = Stamp::from_ms(Some(trade.created_time), now);

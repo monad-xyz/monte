@@ -112,7 +112,7 @@ impl QfexOrderTracker {
                 .observe(core.quantity, total, false)
                 .map_err(ExecutionError::new)?;
         }
-        core.execute(&execution, &mut actions)
+        core.execute_live(&execution, &mut actions)
             .map_err(ExecutionError::new)?;
         let full = core.fills.executed() == core.quantity;
         order.core = core;

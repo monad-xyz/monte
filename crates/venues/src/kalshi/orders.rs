@@ -174,7 +174,7 @@ impl TrackedOrder {
             next.accept(&venue, &mut actions)
                 .map_err(ExecutionError::new)?;
         }
-        if next.accounted() || (terminal && count.is_none() && !next.fills.missing()) {
+        if next.live_closed() {
             self.terminal_at.get_or_insert(now);
         }
         self.core = next;
@@ -844,7 +844,7 @@ impl KalshiOrderTracker {
         }
         let mut next = order.core.clone();
         let mut actions = Vec::new();
-        next.execute(
+        next.execute_live(
             &Fill {
                 order: internal_id.clone(),
                 venue: VenueOrderId::from(venue_order_id),
@@ -867,7 +867,7 @@ impl KalshiOrderTracker {
         let order = self.orders.get_mut(&internal_id).expect("resolved order");
         let left_book = next.fills.executed() == next.quantity;
         order.core = next;
-        if order.core.accounted() {
+        if order.core.live_closed() {
             order.terminal_at.get_or_insert(now);
         }
         if !self.successors.contains_key(&internal_id) {
@@ -901,7 +901,7 @@ impl KalshiOrderTracker {
                 .orders
                 .get_mut(&successor.id)
                 .expect("tracked successor");
-            if successor.accounted() {
+            if successor.live_closed() {
                 child.terminal_at.get_or_insert(now);
             }
             child.core = successor;

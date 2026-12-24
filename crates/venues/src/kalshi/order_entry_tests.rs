@@ -1546,3 +1546,49 @@ fn generated_native_recovery_history() {
         tracker.exposure().unwrap().replay(contract_size);
     }
 }
+
+#[test]
+fn unsized_removal_waits_for_reported_fills_before_draining() {
+    let (mut tracker, _) = accepted_parent(10.0);
+    for row in [
+        r#"{"order_id":"resting","status":"resting","fill_count":"4.00"}"#,
+        r#"{"order_id":"resting","status":"canceled"}"#,
+    ] {
+        assert!(
+            tracker
+                .on_ws_user_order(&serde_json::from_str(row).unwrap(), 2)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let trade = r#"{"trade_id":"late","order_id":"resting","book_side":"bid","yes_price_dollars":"0.5000","count":"4.00"}"#;
+    let events = tracker
+        .on_ws_fill(&serde_json::from_str(trade).unwrap(), 4)
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(matches!(events[0].event, OrderEvent::Filled { .. }));
+    assert!(matches!(events[1].event, OrderEvent::Expired { .. }));
+    assert!(!tracker.has_open_orders());
+    let (mut output, _) = crate::worker::WorkerOutput::capture_events();
+    let mut recovery = crate::recovery::native::Recovery::new(
+        "kalshi",
+        tokio::time::Instant::now() + Duration::from_secs(10),
+        false,
+    )
+    .unwrap();
+    recovery.watch(&mut output, tracker.exposure().unwrap());
+    assert!(
+        recovery
+            .balance(
+                tracker.recovery_book(&[]).unwrap(),
+                "contracts",
+                Ok(4.),
+                4.,
+                0.,
+                false
+            )
+            .unwrap()
+    );
+    output.emit_all(tracker.reconcile_open_orders(&[], 5).unwrap());
+    recovery.drained().unwrap();
+}
