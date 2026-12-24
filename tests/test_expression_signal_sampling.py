@@ -1,4 +1,4 @@
-"""Exercise Expression at the floating-point boundary of a daily period."""
+"""Exercise Expression at floating-point boundaries."""
 
 from __future__ import annotations
 
@@ -28,6 +28,18 @@ class ExpressionSignalSamplingTests(unittest.TestCase):
             hour,
             Expression("mod(s0, -86400) == s1", [offset, expected]),
         ]
+        self.assert_samples(fields, "expression_mod.csv")
+
+    def test_transcendental_functions(self) -> None:
+        large = Constant(1000.0)
+        tiny = Constant(1e-20)
+        fields = [
+            Expression("exp(2 * s0)", [large]),
+            Expression("ln(1 + s0)", [tiny]),
+        ]
+        self.assert_samples(fields, "expression_transcendental.csv")
+
+    def assert_samples(self, fields: list[Expression], fixture: str) -> None:
         start = 1_795_467_540_000_000_000
         with TemporaryDirectory() as tmp:
             output = Path(tmp) / "samples.csv"
@@ -46,5 +58,5 @@ class ExpressionSignalSamplingTests(unittest.TestCase):
                 env={"MARKET_DATA_ROOT": str(FIXTURES / "market_data")},
             )
             assert_matches_fixture(
-                self, output.read_text(), FIXTURES / "expression_mod.csv", min_rows=1
+                self, output.read_text(), FIXTURES / fixture, min_rows=1
             )
