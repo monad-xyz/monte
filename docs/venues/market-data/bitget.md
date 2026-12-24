@@ -80,7 +80,9 @@ therefore reach an order before the deeper book shows the reduction. See [Level 
 
 Upgrade live consumers, external archivers and replay tools **before** deploying the recorder. An old reader could treat a one-level snapshot as a replacement for the entire book. Keep the new readers if you revert the recorder. They can still read older merged rows, including rows that already carry a channel name.
 
-Use one `MarketDataParser` per NATS subscription loop. It keeps separate depth state per feed and instrument. After a publisher change or skipped envelope, the parser waits for a new start or complete minute image. A row’s `bookMode` in Avro or `source.book_rows[].book_mode` on NATS identifies the capture format.
+Use one `MarketDataParser` per NATS subscription loop. It keeps separate depth state per feed and instrument. If the publisher changes or a sequence number is skipped, the parser can no longer trust its reconstructed book. Unless the new envelope opens with a reset or a complete seed, the parser emits one empty snapshot to clear the old levels before forwarding any trades. It resumes depth updates after a new start or complete minute image. This reset is local to the consumer. The recorder keeps the original exchange messages.
+
+A row’s `bookMode` in Avro or `source.book_rows[].book_mode` on NATS identifies the capture format.
 
 | Mode | Meaning |
 | --- | --- |
