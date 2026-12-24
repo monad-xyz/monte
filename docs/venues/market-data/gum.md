@@ -24,7 +24,7 @@ Use these recordings for replay, signal sampling and live Signals. Monte cannot 
 ::: warning Watch out
 - **A lost trade leaves no trace.** Trades carry no sequence number, so neither the recorder nor replay can tell that one is missing. The next image repairs the book after a disconnect, but trades that happened in between are lost.
 - **Images miss short-lived orders.** An order placed and filled between two images appears in neither. In our sample about 5% of trades happened at a price that no nearby image showed.
-- **A trade can arrive late.** After Gum restarts a server, it resends the trades it missed. They can arrive several seconds after they happened, behind newer ones. Replay keeps the order in which we received them.
+- **A trade can arrive late.** After Gum restarts a server, it resends the trades it missed. They can arrive several seconds after they happened, behind newer ones. Gum sends no trade history on subscribe. The recorder accepts late prints even at startup, regardless of `INITIAL_LOOKBACK_SECONDS`. Replay keeps receive order.
 - **Venue time cannot order events.** It is in whole seconds. Use receive time to decide what a strategy could have known.
 - **Liquidations are not marked.** The trade message has no field for a forced close, and Gum's documentation does not say whether `trades` includes them.
 :::
@@ -92,7 +92,7 @@ In the sample above, a message reached the test machine a median of 37 ms after 
 - **Seeding.** The Feed waits for an image. The first one is a complete book, so there is no warm-up. See [Feed Validity](../../architecture/feed-validity.md).
 - **Connection loss.** The recorder writes and publishes an empty book for each market, which makes the Feed invalid until the next image. It then [reconnects in process](../../operations/recorder-setup/README.md#reconnects) and subscribes again. A close frame, a socket error or 60 seconds without any message counts as a loss. Gum closes a connection that reads too slowly.
 - **Refused subscription.** The recorder exits with an error. Otherwise it would silently leave that market out.
-- **One quiet market.** The recorder pings the server every 20 seconds, and the replies keep the connection alive even if one market's book stops. The recorder does not detect that. A live strategy does: only a new image counts as fresh data, so the Feed becomes [stale](../../architecture/feed-validity.md#silent-feeds) after 30 seconds without one, even if trades still arrive. Across all 13 markets, the longest wait between images in a 12-minute recording was 5.3 seconds. We have not measured stock perpetuals outside US trading hours.
+- **One quiet market.** The recorder pings the server every 20 seconds, and the replies keep the connection alive even if one market's book stops. The recorder warns once per market after 30 seconds without an image. The next image resets the warning. A quiet book may simply be unchanged, so the recorder keeps the other subscriptions running. Compare the last image with `GET /orderbook/{symbol}?depth=100` and check a second subscription before restarting. A live strategy independently marks the Feed [stale](../../architecture/feed-validity.md#silent-feeds) after its silence limit (30 seconds by default). Trades cannot clear that hold. Across all 13 markets, the longest wait between images in a 12-minute recording was 5.3 seconds. We have not measured stock perpetuals outside US trading hours.
 - **Lost messages between the recorder and a strategy.** The Feed stays invalid for at least 10 seconds and until the next image. See [Gapped](../../architecture/feed-validity.md#gapped).
 
 To check whether a recording is missing trades, compare it with `GET /trades/{symbol}`, which returns the last 100 for a market.
@@ -113,7 +113,7 @@ See [Live Recording Setup](../../operations/recorder-setup/README.md) for superv
 
 ### Configuration
 
-Add this entry to `recorders` in `production-services.json`.
+Upgrade live consumers before starting the recorder so they can decode the Gum trade payload. Add this entry to `recorders` in `production-services.json`.
 
 ```json
 {
@@ -159,7 +159,24 @@ Images and trades share one stream, in the order we received them. Production us
 ::: details How we checked the recorder
 On 2026-12-23 we recorded all 13 listed markets for 12 minutes, across a segment boundary at 20:00 UTC, while a second connection captured the raw messages. All 52,177 images and 831 trades matched between the two. The 629 trades still available from `GET /trades/{symbol}` matched as well, with none missing or extra. About 97% of trades printed on the aggressor's side of the preceding midpoint. The rest came with an image 25 to 305 ms old in a moving market.
 
-The committed test recording is 70 seconds of ZEC: 708 messages in 703 packets, with 13 trades. `tests/test_gum_signal_sampling.py` replays it.
+To check a recording, replay a short window of trades. Each fill shows its transaction signature and the buyer and seller account IDs. Fills with the same signature can have different prices.
+
+```bash
+cargo run -q -p monte-market-data --bin feed_replay -- \
+  --market-data-root tests/fixtures/market_data --instrument GUM.ZECUSDCP \
+  --date 2026-12-23 --start-time 20:05:58 --stop-time 20:06:02 --type trade
+PYTHONPATH=src python3 -m unittest tests.test_gum_signal_sampling
+```
+
+The first three trade packets in that window show why a packet count can understate the number of fills.
+
+| Receive time (UTC) | Updates | Aggressor fills (ZEC at USDC per ZEC) |
+| --- | ---: | --- |
+| 20:05:58.997157 | 2 | Sell 0.008 at 721.53 and 0.010 at 721.51 |
+| 20:05:59.612004 | 1 | Sell 0.010 at 721.33 |
+| 20:06:01.677261 | 2 | Buy 0.008 at 721.12 and 0.002 at 721.13 |
+
+The full 70-second fixture contains 708 messages in 703 packets. The hourly statistics calculation over this short window should count 13 fills totalling 0.113 ZEC and 81.53798 USDC. The recording predates the optional `lastUpdatedMs` field, so its book cache age is unknown.
 :::
 
 ::: details Wire mapping
@@ -174,7 +191,7 @@ The committed test recording is 70 seconds of ZEC: 708 messages in 703 packets, 
 | `data.txid` | `payload.tradeId` | Shared by the fills of one transaction |
 | `data.tradingAccounts` | `payload.buyer`, `payload.seller` | In that order |
 | — | `sourceSequence` | Always `null` |
-| `data.lastUpdatedMs` | Not stored | The age of the book when sent, 0 or 1 ms on 99% of images |
+| `data.lastUpdatedMs` | `lastUpdatedMs` | The age of the book when sent, 0 or 1 ms on 99% of images |
 :::
 
 ### Venue documentation

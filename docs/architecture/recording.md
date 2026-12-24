@@ -183,7 +183,13 @@ stop recorders with SIGINT and allow 60 seconds before killing them.
 
 ## Connections
 
-For live-only feeds, the recorder must exit with an error if any required
+For live-only feeds, a dropped connection can lose trades. Recorders that
+[reconnect in process](../operations/recorder-setup/README.md#reconnects)
+keep the segment open and publish and archive empty book snapshots at
+disconnect. Look for these markers when checking a segment for gaps.
+A new image restores the book. Trades lost during the gap stay missing.
+
+Other live-only recorders must exit with an error if any required
 WebSocket ends, sends a Close frame, or exceeds its silence deadline. Finalize
 the open segments so the gap is visible in their names. The service manager
 restarts the recorder.
