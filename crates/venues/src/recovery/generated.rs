@@ -91,6 +91,50 @@ impl Schedule {
         })
     }
 
+    // A terminal history row already includes every trade. One publication
+    // can cover multiple missing executions, and later rows may be duplicates.
+    pub(crate) fn replay_cumulative(
+        &self,
+        unit: f64,
+        mut deliver: impl FnMut(&Page<'_>) -> (Vec<OrderEvent>, bool),
+    ) {
+        let mut accepted = false;
+        let mut expired = false;
+        let mut filled = 0.;
+        let mut terminal = false;
+        for page in self.pages() {
+            terminal |= page.cancellations().next().is_some();
+            let (events, settled) = deliver(&page);
+            for event in events {
+                assert_eq!(event.internal_order_id().as_str(), "test");
+                assert!(!expired, "event after closure: {self:?}");
+                match event {
+                    OrderEvent::Accepted { .. } => {
+                        assert!(!accepted);
+                        accepted = true;
+                    }
+                    OrderEvent::Filled {
+                        quantity,
+                        side: Side::Buy,
+                        left_book: false,
+                        ..
+                    } => {
+                        assert!(accepted && quantity > 0.);
+                        filled += quantity;
+                    }
+                    OrderEvent::Expired { .. } => {
+                        assert!(terminal && (filled - 2. * unit).abs() < 1e-12, "{self:?}");
+                        expired = true;
+                    }
+                    other => panic!("unexpected {other:?} for {self:?}"),
+                }
+            }
+            assert_eq!(terminal, expired, "{self:?}");
+            assert_eq!(settled, terminal, "{self:?}");
+        }
+        assert!(expired);
+    }
+
     pub(crate) fn replay(
         &self,
         id: &str,

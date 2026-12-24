@@ -2000,7 +2000,57 @@ fn an_order_on_another_instrument_stops_startup() {
 
 #[test]
 fn generated_native_recovery_history() {
+    use crate::recovery::{generated, native::Recovery};
+    for schedule in generated::schedules() {
+        let mut orders = orders();
+        let id = placed(&mut orders, "test");
+        let mut recovery = Recovery::new(
+            "HelloTrade",
+            tokio::time::Instant::now() + Duration::from_secs(10),
+            false,
+        )
+        .unwrap();
+        schedule.replay_cumulative(0.005, |page| {
+            if page.reconnect && !orders.ledger.settled() {
+                recovery.interrupt(page);
+            }
+            let mut published = vec![];
+            for trade in page.trades() {
+                let remaining = if trade == 1 { "0.01" } else { "0.005" };
+                published.extend(events(&mut orders, executed(id, "0.005", remaining, trade)));
+            }
+            for _ in page.cancellations() {
+                if orders.has_open_orders() {
+                    let row = history(id, "Cancelled", "0.01", "65000.5", "0");
+                    published.extend(orders.settle(id, &row, NOW).unwrap().unwrap());
+                }
+            }
+            (published, orders.ledger.settled())
+        });
+        assert!(recovery.live_orders_ready(&orders.ledger).unwrap());
+        assert!(
+            recovery
+                .position(
+                    Default::default(),
+                    Ok(1_000_000),
+                    orders.position(),
+                    false,
+                    |n| n.to_string()
+                )
+                .unwrap()
+        );
+        recovery.drained().unwrap();
+    }
+}
+
+#[test]
+fn history_cannot_erase_an_earlier_reported_fill() {
     let mut orders = orders();
-    placed(&mut orders, "test");
-    orders.exposure().unwrap().replay(0.005);
+    let id = placed(&mut orders, "test");
+    let active = history(id, "Active", "0.01", "65000.5", "0.005");
+    assert!(orders.settle(id, &active, NOW).unwrap().is_none());
+    let bad = history(id, "Cancelled", "0.005", "65000.5", "0");
+    assert!(orders.settle(id, &bad, NOW).is_err());
+    assert!(!orders.ledger.settled());
+    assert_eq!(orders.position(), 0);
 }

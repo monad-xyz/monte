@@ -68,7 +68,7 @@ impl Session {
         recovery
             .run(
                 self,
-                |s, r| r.live_orders_ready(&s.orders.ledger),
+                |s| &s.orders.ledger,
                 async |s| s.read_orders(&inst_id).await,
                 Self::read_account,
                 Self::wait_poll,

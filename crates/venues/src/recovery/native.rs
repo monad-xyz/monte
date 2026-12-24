@@ -184,16 +184,16 @@ impl Recovery {
     pub(crate) async fn run<S, E>(
         &mut self,
         session: &mut S,
-        ready: impl Fn(&S, &mut Recovery) -> Result<bool, ExecutionError>,
+        ledger: impl Fn(&S) -> &live::LiveLedger,
         mut read: impl AsyncFnMut(&mut S) -> Result<(), E>,
         mut account: impl AsyncFnMut(&mut S, &mut Recovery) -> Result<bool, E>,
         mut wait: impl AsyncFnMut(&mut S) -> Result<(), E>,
         fatal: impl Fn(ExecutionError) -> E,
     ) -> Result<(), E> {
         loop {
-            if !ready(session, self).map_err(&fatal)? {
+            if !self.live_orders_ready(ledger(session)).map_err(&fatal)? {
                 read(session).await?;
-                if !ready(session, self).map_err(&fatal)? {
+                if !self.live_orders_ready(ledger(session)).map_err(&fatal)? {
                     wait(session).await?;
                     continue;
                 }

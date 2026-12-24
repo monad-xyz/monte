@@ -234,14 +234,10 @@ impl Session {
     /// position, reading again each poll until `deadline`.
     async fn settle(&mut self, deadline: Instant) -> Result<Recovery, Interrupt> {
         let mut recovery = Recovery::new(VENUE, deadline, false).map_err(Interrupt::Failed)?;
-        recovery.watch(
-            &mut self.output,
-            self.orders.exposure().map_err(Interrupt::Failed)?,
-        );
         recovery
             .run(
                 self,
-                |s, r| r.orders_ready(s.orders.exposure()?),
+                |s| &s.orders.ledger,
                 Self::read_orders,
                 Self::read_account,
                 async |s| s.idle(s.limits.poll).await,
