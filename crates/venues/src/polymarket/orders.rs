@@ -242,9 +242,13 @@ impl PolymarketOrderTracker {
     /// A late FAILED can still arrive for a MATCHED fill. Keep its original
     /// match time in the next REST query even if opposing fills net to zero.
     pub(super) fn all_fills_confirmed(&self) -> bool {
-        self.seen_fills
-            .iter()
-            .all(|(id, _)| self.confirmed_trades.contains(id))
+        self.by_venue_id
+            .values()
+            .all(|o| o.expected_trade_ids.is_empty())
+            && self
+                .seen_fills
+                .iter()
+                .all(|(id, _)| self.confirmed_trades.contains(id))
     }
 
     /// Record trade IDs that already existed before this session started so
@@ -272,7 +276,9 @@ impl PolymarketOrderTracker {
     }
 
     pub fn has_open_orders(&self) -> bool {
-        self.by_venue_id.values().any(|o| o.core.active())
+        self.by_venue_id
+            .values()
+            .any(|o| o.core.active() || !o.expected_trade_ids.is_empty())
     }
 
     pub fn open_venue_order_ids(&self) -> Vec<String> {
@@ -723,7 +729,7 @@ impl PolymarketOrderTracker {
         // status or position. A single trade can execute multiple orders.
         let mut legs: Vec<TradeLeg> = Vec::new();
         let mut matched_any = false;
-        let mut incomplete = false;
+        let mut incomplete = Vec::new();
         let mut stage = |id: &str,
                          price: &str,
                          size: &str,
@@ -743,7 +749,7 @@ impl PolymarketOrderTracker {
             let px = price.parse::<f64>().unwrap_or(0.);
             let qty = size.parse::<f64>().unwrap_or(0.);
             if !(px.is_finite() && px > 0. && qty.is_finite() && qty > 0.) {
-                incomplete = true;
+                incomplete.push(key);
                 return Ok(());
             }
             let mut fills = order.core.fills;
@@ -792,9 +798,19 @@ impl PolymarketOrderTracker {
             };
             stage(&maker.order_id, price, &maker.matched_amount, Some(idx))?;
         }
-        // Incomplete stream messages can be followed by a complete REST
-        // record. Leave every leg and any outstanding FAILED status intact.
-        if incomplete {
+        // Commit no fills from a partial message. Every local leg, including
+        // the valid ones we staged, must still arrive before recovery drains.
+        if !incomplete.is_empty() {
+            for (trade, id) in incomplete
+                .into_iter()
+                .chain(legs.into_iter().map(|leg| leg.key))
+            {
+                self.by_venue_id
+                    .get_mut(&id)
+                    .expect("local trade leg")
+                    .expected_trade_ids
+                    .insert(trade);
+            }
             return Ok(Vec::new());
         }
         if !matched_any {
@@ -1765,6 +1781,55 @@ mod tests {
             }
         ));
         assert!(!tracker.has_open_orders());
+    }
+
+    #[test]
+    fn incomplete_offsetting_trades_block_recovery_until_replayed() {
+        use crate::recovery::native::{Book, Recovery};
+        let mut tracker = PolymarketOrderTracker::new(TOK.into(), COND.into());
+        track_order(&mut tracker, "a", Side::Buy, TimeInForce::Gtc);
+        track_order(&mut tracker, "b", Side::Sell, TimeInForce::Gtc);
+        let (mut output, rx) = crate::worker::WorkerOutput::capture_events();
+        let mut recovery = Recovery::new(
+            "polymarket",
+            tokio::time::Instant::now() + Duration::from_secs(10),
+            false,
+        )
+        .unwrap();
+        recovery.watch(&mut output, tracker.exposure().unwrap());
+        for id in ["a", "b"] {
+            let mut data = trade(id, id, "CONFIRMED");
+            data["price"] = Value::from("");
+            output.emit_all(
+                tracker
+                    .reconcile_trade(&serde_json::from_value(data).unwrap())
+                    .unwrap(),
+            );
+            output.emit_all(tracker.reconcile_order_status(id, None).unwrap());
+        }
+        assert!(tracker.has_open_orders() && !tracker.all_fills_confirmed());
+        assert!(rx.try_iter().next().is_none());
+        assert!(!recovery.orders_ready(tracker.exposure().unwrap()).unwrap());
+        for id in ["a", "b", "a", "b"] {
+            let data = serde_json::from_value(trade(id, id, "CONFIRMED")).unwrap();
+            output.emit_all(tracker.reconcile_trade(&data).unwrap());
+        }
+        assert_eq!(rx.try_iter().count(), 2);
+        assert!(!tracker.has_open_orders() && tracker.all_fills_confirmed());
+        assert!(recovery.orders_ready(tracker.exposure().unwrap()).unwrap());
+        assert!(
+            recovery
+                .balance(
+                    Book::swept(false),
+                    TOK,
+                    Ok(0.),
+                    tracker.session_net_fill_qty(),
+                    0.,
+                    false
+                )
+                .unwrap()
+        );
+        recovery.drained().unwrap();
     }
 
     fn cancellation(order: &str, matched: Option<&str>) -> WsOrderMessage {
