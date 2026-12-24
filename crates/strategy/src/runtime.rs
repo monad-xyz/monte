@@ -192,6 +192,11 @@ impl GlobalPositionProjector {
     }
 }
 
+enum ActorPhase {
+    Signals,
+    OrderEvents { held: bool },
+}
+
 pub struct StrategyRuntime {
     pub state: StrategyState,
     pub(crate) trading_holds: crate::hold::TradingHolds,
@@ -697,9 +702,9 @@ impl StrategyRuntime {
         self.collect_actor_intents_phase(
             books,
             &mut intents,
-            false,
+            ActorPhase::Signals,
             |signal_id| fair_values.get(signal_id).cloned(),
-            |slot, ctx| {
+            |slot, ctx, _| {
                 let update = single_update
                     .unwrap_or_else(|| valuation_update(signal_notifications, &slot.valuation));
                 let value_or_side_changed = force_all
@@ -760,9 +765,9 @@ impl StrategyRuntime {
         self.collect_actor_intents_phase(
             books,
             &mut intents,
-            false,
+            ActorPhase::Signals,
             |signal_id| fair_values.get(signal_id).cloned(),
-            |slot, ctx| {
+            |slot, ctx, _| {
                 if slot
                     .valuations()
                     .any(|signal_id| signal_changed_for(signal_notifications, signal_id))
@@ -819,9 +824,9 @@ impl StrategyRuntime {
         self.collect_actor_intents_phase(
             books,
             &mut intents,
-            held,
+            ActorPhase::OrderEvents { held },
             |signal_id| fair_values.get(signal_id).cloned(),
-            |slot, ctx| {
+            |slot, ctx, deliver_only| {
                 let owned: Vec<&ActorOrderEvent> = events
                     .iter()
                     .filter(|event| {
@@ -832,7 +837,7 @@ impl StrategyRuntime {
                 if !owned.is_empty() {
                     intents = slot.actor.on_order_events(ctx, &owned);
                 }
-                if held {
+                if deliver_only {
                     // Deliver fills and acknowledgements, but never trade on stale inputs.
                     return Vec::new();
                 }
@@ -880,11 +885,17 @@ impl StrategyRuntime {
         &self,
         books: &BTreeMap<InstrumentId, BookEvent>,
         snapshot_for: impl Fn(&SignalId) -> Option<SignalSnapshot>,
-        actor_intents: impl FnMut(&ActorSlot, &ActorContext) -> Vec<OrderIntent>,
+        mut actor_intents: impl FnMut(&ActorSlot, &ActorContext) -> Vec<OrderIntent>,
     ) -> Vec<OrderIntent> {
         let mut intents = Vec::new();
 
-        self.collect_actor_intents_phase(books, &mut intents, false, snapshot_for, actor_intents);
+        self.collect_actor_intents_phase(
+            books,
+            &mut intents,
+            ActorPhase::Signals,
+            snapshot_for,
+            |slot, ctx, _| actor_intents(slot, ctx),
+        );
 
         intents
     }
@@ -893,41 +904,43 @@ impl StrategyRuntime {
         &self,
         books: &BTreeMap<InstrumentId, BookEvent>,
         intents: &mut Vec<OrderIntent>,
-        deliver_only: bool,
+        phase: ActorPhase,
         snapshot_for: impl Fn(&SignalId) -> Option<SignalSnapshot>,
-        mut actor_intents: impl FnMut(&ActorSlot, &ActorContext) -> Vec<OrderIntent>,
+        mut actor_intents: impl FnMut(&ActorSlot, &ActorContext, bool) -> Vec<OrderIntent>,
     ) {
-        if !deliver_only && self.is_held() {
-            return;
-        }
+        let held = match phase {
+            ActorPhase::Signals if self.is_held() => return,
+            ActorPhase::Signals => false,
+            ActorPhase::OrderEvents { held } => held,
+        };
         let mut projected_sell_quantities = None;
-        // In cancel-only modes, still evaluate Actors when the book is empty or
-        // the valuation has no snapshot, so Quoters can cancel resting orders
-        // (for example, orders accepted before public book depth arrives).
-        // `gate_intent` ensures only cancel intents can pass in these modes.
-        let allow_missing = deliver_only || self.effective_mode().allows_only_cancels();
+        let cancel_only = self.effective_mode().allows_only_cancels();
         for slot in &self.actors {
             // A configured reference must be usable even without a price collar:
             // the execution limit also depends on it. Never substitute the book.
-            let reference = if deliver_only {
-                // Held Actors still need their order events for accounting.
-                // The dispatcher discards all resulting intents.
-                None
-            } else if let Some(id) = &slot.order_reference_price {
-                let Some(price) = crate::price_collar::valid_reference(snapshot_for(id).as_ref())
-                else {
-                    if !slot.resting_orders.is_empty() {
-                        intents.push(OrderIntent::CancelAllForActor {
-                            actor_id: slot.actor.id().clone(),
-                            instrument: slot.instrument.clone(),
-                        });
-                    }
-                    continue;
-                };
-                Some(price)
-            } else {
-                None
+            let reference = match &slot.order_reference_price {
+                Some(id) if !held => {
+                    crate::price_collar::valid_reference(snapshot_for(id).as_ref())
+                }
+                _ => None,
             };
+            let blocked = !held && slot.order_reference_price.is_some() && reference.is_none();
+            if blocked {
+                if !slot.resting_orders.is_empty() {
+                    intents.push(OrderIntent::CancelAllForActor {
+                        actor_id: slot.actor.id().clone(),
+                        instrument: slot.instrument.clone(),
+                    });
+                }
+                // A fill can race the cancellation. Keep this Actor's
+                // accounting current without waking it to trade.
+                if matches!(phase, ActorPhase::Signals) {
+                    continue;
+                }
+            }
+            let deliver_only = held || blocked;
+            // Missing inputs must not prevent event delivery or cancellation.
+            let allow_missing = deliver_only || cancel_only;
             let book = match books.get(&slot.instrument) {
                 Some(book) => Cow::Borrowed(book),
                 None if allow_missing => Cow::Owned(BookEvent::new(
@@ -981,7 +994,11 @@ impl StrategyRuntime {
                 },
             };
 
-            let gated = actor_intents(slot, &ctx).into_iter().filter_map(|intent| {
+            let proposed = actor_intents(slot, &ctx, deliver_only);
+            if deliver_only {
+                continue;
+            }
+            let gated = proposed.into_iter().filter_map(|intent| {
                 let intent = self.gate_intent_with_reference(intent, Some(&ctx.book), reference)?;
                 self.gate_short_capacity(intent, slot, &mut projected_sell_quantities)
             });

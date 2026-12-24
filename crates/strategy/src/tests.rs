@@ -884,6 +884,60 @@ fn empty_reference_book_cancels_and_holds_until_reseeded() {
 }
 
 #[test]
+fn unusable_reference_delivers_order_events_without_trading() {
+    let mut engine = resting_reference_engine("modify");
+    let slot = &mut engine.strategy.actors_mut()[0];
+    let probe = OrderEventProbeActor::new(slot.actor.id().clone());
+    let events = probe.events.clone();
+    slot.actor = Box::new(probe);
+
+    // A one-sided reference still has a seeded feed, so no global hold applies.
+    let lost = engine
+        .on_market_data_packet(reference_packet(5, None))
+        .unwrap();
+    assert!(engine.feeds_valid());
+    assert_eq!(lost.order_requests.len(), 2);
+    let OrderRequest::Cancel(cancel) = &lost.order_requests[0] else {
+        panic!("expected a cancel")
+    };
+    let id = cancel.internal_order_id.clone();
+    let fill = OrderEvent::Filled {
+        timestamp: 6,
+        internal_order_id: id.clone(),
+        fill_id: "partial".into(),
+        liquidity: FillLiquidity::Passive,
+        side: cancel.side,
+        price: if cancel.side == Side::Buy { 99. } else { 101. },
+        quantity: 1.,
+        fee_quote: 0.,
+        transaction_hash: None,
+        left_book: false,
+    };
+    let ack = OrderEvent::CancelAccepted {
+        timestamp: 7,
+        internal_order_id: id,
+        transaction_hash: None,
+    };
+    // The probe tries to submit an IOC from every callback.
+    for event in [fill, ack] {
+        assert!(
+            engine
+                .on_order_event(event)
+                .unwrap()
+                .order_requests
+                .is_empty()
+        );
+    }
+    assert!(matches!(
+        events.borrow().as_slice(),
+        [
+            ActorOrderEventKind::Filled { quantity: 1.0, .. },
+            ActorOrderEventKind::CancelAccepted,
+        ]
+    ));
+}
+
+#[test]
 fn rejected_reference_cancel_reprices_surviving_bid() {
     let mut engine = resting_reference_engine("modify");
     let lost = engine
@@ -7573,11 +7627,15 @@ impl Actor for ProbeActor {
 
 struct OrderEventProbeActor {
     id: ActorId,
+    events: std::rc::Rc<std::cell::RefCell<Vec<ActorOrderEventKind>>>,
 }
 
 impl OrderEventProbeActor {
     fn new(id: impl Into<ActorId>) -> Self {
-        Self { id: id.into() }
+        Self {
+            id: id.into(),
+            events: Default::default(),
+        }
     }
 }
 
@@ -7594,10 +7652,11 @@ impl Actor for OrderEventProbeActor {
         Vec::new()
     }
 
-    fn on_order_event(&self, _ctx: &ActorContext, _event: &ActorOrderEvent) -> Vec<OrderIntent> {
+    fn on_order_event(&self, _ctx: &ActorContext, event: &ActorOrderEvent) -> Vec<OrderIntent> {
+        self.events.borrow_mut().push(event.event.clone());
         vec![OrderIntent::SubmitIoc {
             actor_id: self.id.clone(),
-            instrument: InstrumentId::from("KURU1.MONUSDC"),
+            instrument: event.instrument.clone(),
             side: Side::Sell,
             limit_price: 100.0,
             quantity: 1.0,
