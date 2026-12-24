@@ -4,6 +4,7 @@
 use super::{BinanceOrders, CancelState, EventResult, RestOrderStatus, RestTrade};
 use crate::worker::{Stamp, VenueEvent};
 use monte_core::{InternalOrderId, Timestamp};
+use monte_execution::ExecutionError;
 
 impl BinanceOrders {
     /// Apply trades fetched from `/api/v3/myTrades` or `/fapi/v1/userTrades`
@@ -45,7 +46,7 @@ impl BinanceOrders {
         internal_order_id: &InternalOrderId,
         status: &RestOrderStatus,
         now_ns: Timestamp,
-    ) -> (InternalOrderId, Vec<VenueEvent>) {
+    ) -> Result<(InternalOrderId, Vec<VenueEvent>), ExecutionError> {
         self.record_rest_order_id(internal_order_id, status.order_id);
         let orig_qty = status
             .orig_qty
@@ -56,7 +57,7 @@ impl BinanceOrders {
                 .get(internal_order_id)
                 .is_some_and(|parent| total > parent.live.quantity())
         });
-        match self.in_flight_modify_child(internal_order_id) {
+        let (owner, events) = match self.in_flight_modify_child(internal_order_id) {
             Some(child_id) if applied => {
                 let stamp = Stamp::from_ms(status.update_time_ms, now_ns);
                 let events = self.transfer_modified_order(
@@ -73,7 +74,12 @@ impl BinanceOrders {
                 }
             }
             _ => (internal_order_id.clone(), Vec::new()),
-        }
+        };
+        self.orders
+            .get_mut(&owner)
+            .ok_or_else(|| ExecutionError::new("unknown REST order"))?
+            .observe_rest(status)?;
+        Ok((owner, events))
     }
 
     /// Close one open order based on its REST status after cancel-all and trade settlement.

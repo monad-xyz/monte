@@ -53,6 +53,16 @@ impl<C> Order<C> {
         Ok(())
     }
 
+    pub(crate) fn observe_rest(&mut self, info: &RestOrderStatus) -> Result<(), ExecutionError> {
+        if info.status == "REJECTED" && info.executed != 0 {
+            return Err(ExecutionError::new("rejected order reports executions"));
+        }
+        self.live.observe(
+            info.executed,
+            info.ends_order() || info.status == "REJECTED",
+        )
+    }
+
     pub(crate) fn settle_order(
         orders: &mut HashMap<InternalOrderId, Self>,
         id: &InternalOrderId,
@@ -184,7 +194,7 @@ impl<C> Order<C> {
             return Ok(Some(RejectReason::ReplacedOrderGone));
         }
         match info.status.as_str() {
-            "FILLED" | "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH" => {
+            _ if info.ends_order() => {
                 self.end(
                     info.executed,
                     cancel_pending && matches!(info.status.as_str(), "FILLED" | "CANCELED"),

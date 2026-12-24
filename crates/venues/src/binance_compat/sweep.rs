@@ -14,7 +14,11 @@ pub(crate) trait SweepSession {
     async fn cancel_symbol(&self) -> Result<(), String>;
     fn open_orders(&mut self) -> Vec<(InternalOrderId, String, Option<u64>)>;
     async fn query(&self, client: &str) -> Result<Option<RestOrderStatus>, String>;
-    fn resolve(&mut self, id: &InternalOrderId, status: &RestOrderStatus) -> InternalOrderId;
+    fn resolve(
+        &mut self,
+        id: &InternalOrderId,
+        status: &RestOrderStatus,
+    ) -> Result<InternalOrderId, Interrupt>;
     fn trade_cursor(&self) -> Option<u64>;
     async fn replay_trades(&mut self, from: Option<u64>) -> Result<bool, Interrupt>;
     fn settle_order(&mut self, id: &InternalOrderId, status: &RestOrderStatus);
@@ -47,7 +51,7 @@ async fn read<S: SweepSession>(
                     return Ok(Reply::Failed);
                 }
                 *previous = report.executed;
-                let owner = session.resolve(&id, &report);
+                let owner = session.resolve(&id, &report)?;
                 reports.push((owner, report));
             }
             // An absent row can race an ambiguous placement. Neither absence
@@ -59,6 +63,9 @@ async fn read<S: SweepSession>(
             }
         }
     }
+    // REST may have exposed a gap below the original cursor. Rewind in
+    // that case, but never advance past a trade during the sweep.
+    let from = from.filter(|_| session.trade_cursor().is_some());
     if !session.replay_trades(from).await? {
         return Ok(Reply::Failed);
     }

@@ -174,14 +174,12 @@ impl LiveOrder {
         Ok(())
     }
 
-    // Keep the report timestamp even when execution history arrives later.
-    pub(crate) fn report(
+    // A REST sweep learns the bound before trade replay, but publishes
+    // the ending only after replay has settled the order.
+    pub(crate) fn observe(
         &mut self,
-        client: &str,
         cumulative: u64,
-        terminal: Option<Stamp>,
-        acceptance: Option<Stamp>,
-        events: &mut Vec<VenueEvent>,
+        terminal: bool,
     ) -> Result<(), ExecutionError> {
         if self.queued() {
             return Err(ExecutionError::new("report for an unsent order"));
@@ -191,8 +189,20 @@ impl LiveOrder {
         let limit = self.quantity().max(self.amend_total.unwrap_or(0));
         self.order
             .fills
-            .observe(limit, cumulative, terminal.is_some())
-            .map_err(ExecutionError::new)?;
+            .observe(limit, cumulative, terminal)
+            .map_err(ExecutionError::new)
+    }
+
+    // Keep the report timestamp even when execution history arrives later.
+    pub(crate) fn report(
+        &mut self,
+        client: &str,
+        cumulative: u64,
+        terminal: Option<Stamp>,
+        acceptance: Option<Stamp>,
+        events: &mut Vec<VenueEvent>,
+    ) -> Result<(), ExecutionError> {
+        self.observe(cumulative, terminal.is_some())?;
         if let Some(at) = acceptance {
             self.accept(client, at, events);
         }

@@ -121,12 +121,17 @@ impl SweepSession for Session {
             .await
     }
 
-    fn resolve(&mut self, id: &InternalOrderId, status: &RestOrderStatus) -> InternalOrderId {
+    fn resolve(
+        &mut self,
+        id: &InternalOrderId,
+        status: &RestOrderStatus,
+    ) -> Result<InternalOrderId, Interrupt> {
         let (owner, events) = self
             .orders
-            .resolve_rest_status(id, status, now_timestamp_ns());
+            .resolve_rest_status(id, status, now_timestamp_ns())
+            .map_err(Interrupt::Failed)?;
         self.output.emit_all(events);
-        owner
+        Ok(owner)
     }
 
     fn trade_cursor(&self) -> Option<u64> {

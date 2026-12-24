@@ -20,6 +20,13 @@ pub(crate) struct RestOrderStatus {
 }
 
 impl RestOrderStatus {
+    fn ends_order(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "FILLED" | "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH"
+        )
+    }
+
     pub(crate) fn parse(row: &Value, client: &str, step: f64) -> Result<Self, String> {
         if row["clientOrderId"].as_str() != Some(client) {
             return Err("order query returned a different client order ID".into());

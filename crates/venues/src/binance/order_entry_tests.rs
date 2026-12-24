@@ -2082,11 +2082,18 @@ fn rest_status(status: &str, orig_qty: &str, executed: u64) -> super::orders::Re
 #[test]
 fn recovery_ends_an_order_a_hidden_modify_shrank_and_filled() {
     let (mut orders, _, _) = perp_orders_with_modify_in_flight(0.010, 0.004);
-    let (settle_as, events) =
-        orders.resolve_rest_status(&InternalOrderId::from("p1"), &rest_status("FILLED", "0.004", 4), 4_000);
+    let (settle_as, events) = orders
+        .resolve_rest_status(
+            &InternalOrderId::from("p1"),
+            &rest_status("FILLED", "0.004", 4),
+            4_000,
+        )
+        .unwrap();
     assert_eq!(settle_as.as_str(), "p1");
     assert!(events.is_empty());
-    let fills = orders.settle_trades(&[rest_trade(301, "0.004")], 5_000).unwrap();
+    let fills = orders
+        .settle_trades(&[rest_trade(301, "0.004")], 5_000)
+        .unwrap();
     assert_eq!(summary(&fills), ["Filled p1 0.004 left_book=false"]);
     let settled = orders.settle_order(&settle_as, &rest_status("FILLED", "0.004", 4), 6_000);
     assert_eq!(
@@ -2105,14 +2112,18 @@ fn recovery_ends_an_order_a_hidden_modify_shrank_and_filled() {
 #[test]
 fn recovery_hands_an_order_a_hidden_modify_grew_to_the_child() {
     let (mut orders, _, _) = perp_orders_with_modify_in_flight(0.004, 0.010);
-    let (settle_as, events) = orders.resolve_rest_status(
-        &InternalOrderId::from("p1"),
-        &rest_status("CANCELED", "0.010", 6),
-        4_000,
-    );
+    let (settle_as, events) = orders
+        .resolve_rest_status(
+            &InternalOrderId::from("p1"),
+            &rest_status("CANCELED", "0.010", 6),
+            4_000,
+        )
+        .unwrap();
     assert_eq!(settle_as.as_str(), "p2");
     assert_eq!(summary(&events), ["CancelAccepted p1", "Accepted p2"]);
-    let fills = orders.settle_trades(&[rest_trade(302, "0.006")], 5_000).unwrap();
+    let fills = orders
+        .settle_trades(&[rest_trade(302, "0.006")], 5_000)
+        .unwrap();
     assert_eq!(summary(&fills), ["Filled p2 0.006 left_book=false"]);
     let settled = orders.settle_order(&settle_as, &rest_status("CANCELED", "0.010", 6), 6_000);
     assert_eq!(summary(&settled), ["Expired p2"]);
@@ -3065,5 +3076,30 @@ fn a_cancel_cannot_erase_a_trade_already_published() {
     let valid = perp_update(&cloid, "CANCELED", "CANCELED", "0", "0.003", "0.010", 0);
     let events = orders.on_perp_stream_event(&valid, 6000).unwrap();
     assert_eq!(summary(&events), ["Expired p1"]);
+    assert!(!orders.has_open_orders());
+}
+
+#[test]
+fn terminal_rest_total_bounds_trade_replay() {
+    let (mut orders, _) = accepted_perp_order(0.010, false, 42, 500);
+    let status = rest_status("CANCELED", "0.010", 2);
+    let (id, _) = orders
+        .resolve_rest_status(&"p1".into(), &status, 3000)
+        .unwrap();
+    assert!(
+        orders
+            .settle_trades(&[rest_trade(201, "0.010")], 4000)
+            .is_err()
+    );
+    assert!(orders.has_open_orders());
+    assert_eq!(orders.expected_perp_position_steps(), 0);
+    let events = orders
+        .settle_trades(&[rest_trade(201, "0.002")], 4000)
+        .unwrap();
+    assert_eq!(summary(&events), ["Filled p1 0.002 left_book=false"]);
+    assert_eq!(
+        summary(&orders.settle_order(&id, &status, 5000)),
+        ["Expired p1"]
+    );
     assert!(!orders.has_open_orders());
 }

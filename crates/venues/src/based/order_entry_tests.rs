@@ -1224,8 +1224,11 @@ fn price_only_modify_detected_in_recovery_and_after_dropped_amendment() {
         orig_qty: Some("0.00200".to_owned()),
         price: Some("48005".to_owned()),
     };
-    let (active_id, ev) = orders.resolve_rest_status(&p1, &status, 13);
-    assert_eq!(active_id, c1, "price-only modify must transfer to child in recovery");
+    let (active_id, ev) = orders.resolve_rest_status(&p1, &status, 13).unwrap();
+    assert_eq!(
+        active_id, c1,
+        "price-only modify must transfer to child in recovery"
+    );
     assert!(ev.iter().any(|e| matches!(
         e.event,
         OrderEvent::Accepted { ref internal_order_id, .. } if internal_order_id == &c1
@@ -1930,4 +1933,25 @@ fn final_trade_first_waits_for_the_missing_execution_and_accepts_once() {
     assert_eq!(orders.last_trade_id(), Some(202));
     assert_eq!(orders.expected_perp_position_steps(), 10);
     assert!(!orders.has_open_orders());
+}
+
+#[test]
+fn recovery_retains_exact_total_across_rest_queries() {
+    let mut orders = test_based_orders();
+    let id = InternalOrderId::from("p1");
+    orders
+        .submit(&submit_req("p1", Side::Buy, 48000.0, 0.010, true), 10)
+        .unwrap();
+    let mut status = super::orders::RestOrderStatus {
+        executed: 2,
+        order_id: 1001,
+        status: "CANCELED".into(),
+        update_time_ms: Some(200),
+        orig_qty: Some("0.010".into()),
+        price: None,
+    };
+    orders.resolve_rest_status(&id, &status, 11).unwrap();
+    status.executed = 10;
+    assert!(orders.resolve_rest_status(&id, &status, 12).is_err());
+    assert!(orders.has_open_orders());
 }
