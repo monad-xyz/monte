@@ -90,6 +90,23 @@ fn the_delegation_matches_the_sdk_authorization() {
 }
 
 #[test]
+fn an_owner_private_key_passed_as_an_address_is_never_echoed() {
+    let error = Onboarding::new(
+        "http://127.0.0.1:1",
+        Some("http://relay".into()),
+        Some(143),
+        &format!("0x{}", key(2)),
+        &key(1),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "owner address must be a nonzero 0x-prefixed 20-byte address"
+    );
+}
+
+#[test]
 fn the_owner_key_cannot_be_its_own_trading_key() {
     let error = Onboarding::new(
         "http://127.0.0.1:1",

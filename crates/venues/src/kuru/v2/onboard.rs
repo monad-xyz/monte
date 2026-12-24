@@ -80,6 +80,10 @@ impl Onboarding {
         owner_address: &str,
         trading_private_key: &str,
     ) -> Result<Self, KuruClientError> {
+        // The old argument held a private key. Address parser errors can echo it.
+        let owner = crate::evm::hex::parse_contract_address(owner_address).map_err(|_| {
+            KuruClientError::new("owner address must be a nonzero 0x-prefixed 20-byte address")
+        })?;
         let rpc = JsonRpc::new(rpc_url, None)?;
         let chain_id = match chain_id {
             Some(chain_id) => chain_id,
@@ -90,7 +94,6 @@ impl Onboarding {
             chain_id,
         )
         .map_err(KuruClientError::new)?;
-        let owner = crate::evm::hex::parse_contract_address(owner_address)?;
         let trader = EvmLocalSigner::from_private_key_hex(trading_private_key)?;
         if owner == trader.address() {
             return Err(KuruClientError::new(
