@@ -240,6 +240,37 @@ fn expression_updates_with_trade_attr_impulse_and_resets_after_packet() {
 }
 
 #[test]
+fn transforms_recover_on_validity_only_updates() {
+    let mut configs = crate::test_support::validity_clock_inputs();
+    configs.push(signal_config(
+        "Expression:bounded",
+        "Expression",
+        vec![
+            ("expression", Value::from("tanh(log1p(s0))")),
+            ("signals", Value::Array(vec![Value::from("Cond:clock")])),
+        ],
+    ));
+    let mut runtime = SignalGraph::from_configs(&configs, &SignalRegistry::with_builtins()).unwrap();
+    let mut feed = Feed::new("EX.A");
+    runtime.apply_feed_subscriptions(&mut feed);
+    let id = SignalId::from("Expression:bounded");
+    assert!(!runtime.is_valid(&id));
+
+    // The clock repeats 1 on the second trade, so only its validity changes.
+    for ts in [1, 2] {
+        let updates = runtime.on_trade_update(&FeedTradeUpdate::new(
+            &feed,
+            TradeUpdate::new(ts, Side::Buy, 100.0, 1.0),
+        ));
+        assert_notification(&updates, "Expression:bounded", ts == 1, true);
+        // tanh(ln(2)) = (4 - 1) / (4 + 1).
+        crate::test_support::assert_signal_number_close(&runtime, "Expression:bounded", 0.6);
+        runtime.on_after_packet();
+        assert!(!runtime.is_valid(&id));
+    }
+}
+
+#[test]
 fn rejects_expression_signal_with_unknown_variable_reference() {
     let error = SignalGraph::from_configs(
         &[

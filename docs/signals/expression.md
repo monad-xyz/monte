@@ -5,6 +5,7 @@ supporting arithmetic, comparisons, standard math functions, and lazy
 `if(condition, true_value, false_value)` branching.
 
 - **Dependencies:** all Signals listed in `signals`
+- **Feed subscriptions:** none. The child Signals supply all inputs.
 - **Impulse:** no
 
 ## Parameters
@@ -16,8 +17,23 @@ supporting arithmetic, comparisons, standard math functions, and lazy
 
 ## Behavior And Validity
 
-- Evaluates `expression` whenever any dependency updates.
-- Valid only when every referenced Signal needed for evaluation is valid.
+Expression starts invalid. The graph schedules evaluation at initialization
+if any child is valid. There is no additional warm-up.
+Each child in `signals` supplies a positional input. A value update or a
+change in validity can change the result, so either triggers evaluation.
+Between updates, the result stays unchanged. Unrelated feed events require
+no work. Omit unused children to avoid unnecessary evaluations.
+
+If a child is an [impulse](../concepts/signal-callbacks.md), consumers can
+read its transformed value during the packet. After the packet, Expression
+recomputes when the child resets so the next packet cannot inherit the old
+value. For example, a signed trade quantity of `10000` gives
+`tanh(s0 / 10000)` ≈ `0.7616` and `log1p(abs(s0))` ≈ `9.2104`. Both return
+to zero when the quantity resets to zero.
+
+- The result is valid when every input used by the formula is valid and
+  every evaluated step is finite. A division by zero or `log1p(-1)` makes
+  the result invalid until the formula can be evaluated successfully again.
 - **Lazy `if(...)`:** `if(condition, true_value, false_value)` evaluates
   `condition` first, then evaluates only the selected branch. An invalid Signal
   in the unselected branch does not make the expression invalid.
@@ -61,12 +77,16 @@ supporting arithmetic, comparisons, standard math functions, and lazy
 ## Python Usage
 
 ```python
-from monte.signals import BookField, Expression
+from monte.signals import BookField, Expression, TradeAttrImpulse
 
 bid = BookField("KURU2.MONUSDC", side="bid", field="price")
 ask = BookField("KURU2.MONUSDC", side="ask", field="price")
 
 rel_spread = Expression("(s1 - s0) * 2 / (s1 + s0)", [bid, ask])
+
+quantity = TradeAttrImpulse("BINANCE.MONUSDTP", "signed_quantity")
+bounded_quantity = Expression("tanh(s0 / 10000)", [quantity])
+log_size = Expression("log1p(abs(s0))", [quantity])
 ```
 
 ## FitSignal
