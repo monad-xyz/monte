@@ -4759,7 +4759,24 @@ fn full_batch_can_settle_from_transaction_history_before_deadline() {
     }
     api.reply("nextNonce", json!({"nonce":40 + MAX_BATCH}));
     api.reply("tx", json!("placement_error"));
+    // Queue a second disconnect during the sweep just before the first
+    // lookup poll. All 50 attempts must still be available on reconnect.
+    let read = api.hold_next("accountInactiveOrders");
     socket.close();
+    api.expect_send();
+    api.expect("accountInactiveOrders");
+    api.hold_sends();
+    drop(read);
+    api.expect_send();
+    let (sent, flushed) = std_mpsc::channel();
+    socket.connections.lock().unwrap().last().unwrap()
+        .send(MockAction::TextAndConfirm(
+            json!({"error":{"code":20001,"message":"connection lost"}}),
+            sent,
+        ))
+        .unwrap();
+    flushed.recv_timeout(Duration::from_secs(2)).unwrap();
+    api.release_sends();
     let events = wait_for_events(&mut venue, |events| events.len() >= MAX_BATCH);
     assert_eq!(events.len(), MAX_BATCH);
     assert!(events.iter().all(|e| matches!(

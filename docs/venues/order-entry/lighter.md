@@ -117,11 +117,11 @@ A dropped placement or a placement applied with an error proves rejection.
 If a report confirms execution but omits the application result, Monte
 waits for more evidence. Conflicting success and error reports stop recovery.
 
-Monte checks up to eight hashes concurrently between order reads, with a
-limit of 50 lookup attempts per recovery episode. Monte checks one hash per
-unresolved order before trying alternatives, preferring a recovery cancel
-that used the placement’s nonce on the same key. If Monte retried that
-cancel, it checks accepted requests before requests whose replies were lost.
+Between order reads, Monte looks up at most eight hashes concurrently and
+starts at most 50 lookups per recovery episode. Each round prioritizes one
+hash per unresolved order. Monte prefers a cancel that used the placement’s
+nonce on the same key, checking accepted cancels before those with lost
+replies. Retries can exhaust the budget before every order gets a lookup.
 A server error (HTTP 5xx) or an unreadable success response leaves the
 cancel eligible for lookup because Lighter may already have applied it.
 Monte skips explicitly refused requests, including HTTP 429 responses to
@@ -145,8 +145,8 @@ reads the affected key’s next nonce again before signing another batch.
 Before resuming, Monte verifies open orders, trades and the account
 position. It checks late transaction reports even after an order leaves
 the book. Monte stops if two distinct transactions appear to have consumed
-the same nonce on the same key, or if any order remains unresolved at the
-deadline.
+a tracked placement’s nonce on its key, or if any order remains unresolved
+at the deadline.
 
 ## Configuration
 

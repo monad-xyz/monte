@@ -219,11 +219,13 @@ impl Session {
                 }
                 batch.retain(|hash| !attempted.contains(hash));
                 batch.truncate(LOOKUPS_PER_POLL.min(remaining));
-                remaining -= batch.len();
-                attempted.extend(batch.iter().cloned());
                 let rest = self.rest.clone();
                 let mut replies = Vec::new();
                 let lookup = async {
+                    // A queued disconnect can win monitor's select before
+                    // this future is polled. Charge only when dispatch starts.
+                    remaining -= batch.len();
+                    attempted.extend(batch.iter().cloned());
                     let mut requests: FuturesUnordered<_> =
                         batch.iter().map(|hash| rest.transaction(hash)).collect();
                     while let Some(result) = requests.next().await {
