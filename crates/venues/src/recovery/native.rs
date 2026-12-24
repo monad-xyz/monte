@@ -421,9 +421,13 @@ mod tests {
 
     #[test]
     fn terminal_reports_bound_native_fills() {
-        assert_eq!(FillProgress::outstanding(10, 2, 4), Ok(2));
-        assert_eq!(FillProgress::outstanding(10, 4, 4), Ok(0));
-        assert!(FillProgress::outstanding(10, 5, 4).is_err());
-        assert!(FillProgress::outstanding(10, 0, 11).is_err());
+        let mut fills = FillProgress::default();
+        fills.execute(10, 2).unwrap();
+        fills.observe(10, 4, true).unwrap();
+        assert!(fills.missing());
+        fills.execute(10, 2).unwrap();
+        assert!(!fills.missing());
+        assert!(fills.execute(10, 1).is_err());
+        assert!(FillProgress::default().observe(10, 11, true).is_err());
     }
 }

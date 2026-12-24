@@ -5,14 +5,13 @@
 pub(crate) mod futures;
 use super::rest::{RestOrderInfo, RestTrade};
 use super::units::{OrderUnits, json_number};
+use crate::recovery::live::{Completion, Execution, LiveLedger, LiveOrder};
 use crate::worker::{Stamp, VenueEvent};
-use monte_core::{
-    InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, Timestamp, VenueOrderId,
-};
+use chrono::DateTime;
+use monte_core::{InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, Timestamp};
 use monte_execution::{
     CancelOrderRequest, ExecutionError, FillLiquidity, OrderEvent, RejectReason, SubmitOrderRequest,
 };
-use chrono::DateTime;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -31,42 +30,16 @@ enum CancelState {
     Sent,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EndKind {
-    Filled,
-    Cancelled { requested: bool },
-    Expired,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Ending {
-    kind: EndKind,
-    /// Cumulative filled quantity Kraken reported when the order ended, in lots.
-    venue_filled: u64,
-    at: Stamp,
-}
-
 #[derive(Debug)]
 struct Order {
-    internal_order_id: InternalOrderId,
+    live: LiveOrder,
     cl_ord_id: String,
-    side: Side,
     tif: TimeInForce,
     post_only: bool,
     price_text: String,
-    quantity: u64,
     submitted_unix_secs: u64,
-    order_id: Option<String>,
-    /// Placement has had neither a reply nor an `executions` event yet.
-    placing: bool,
-    /// Placement has been written to the socket.
-    placement_sent: bool,
-    accepted: bool,
     cancel: CancelState,
     cancel_early: bool,
-    /// Filled so far, in lots.
-    filled: u64,
-    ending: Option<Ending>,
 }
 
 impl Order {
@@ -133,6 +106,7 @@ pub(crate) struct KrakenOrders {
     session: u64,
     next_sequence: u64,
     next_req_id: u64,
+    pub(super) ledger: LiveLedger,
     orders: HashMap<String, Order>,
     by_internal_id: HashMap<InternalOrderId, String>,
     by_order_id: HashMap<String, String>,
@@ -156,6 +130,7 @@ impl KrakenOrders {
             session: now,
             next_sequence: 1,
             next_req_id: 1,
+            ledger: LiveLedger::default(),
             orders: HashMap::new(),
             by_internal_id: HashMap::new(),
             by_order_id: HashMap::new(),
@@ -179,28 +154,6 @@ impl KrakenOrders {
 
     pub(crate) fn base_balance_lots(&self) -> i128 {
         self.base_balance_lots
-    }
-
-    pub(super) fn exposure(
-        &self,
-    ) -> Result<crate::recovery::Exposure, monte_execution::ExecutionError> {
-        let mut e = crate::recovery::Exposure::default();
-        for o in self.orders.values() {
-            e.track(
-                &o.internal_order_id,
-                crate::recovery::Tracked {
-                    side: o.side,
-                    step: self.units.lots_to_f64(1),
-                    quantity: o.quantity,
-                    executed: o.filled,
-                    reported: o.ending.map_or(0, |t| t.venue_filled),
-                    terminal: o.ending.is_some(),
-                    accepted: o.accepted,
-                    cancel_pending: o.cancel != CancelState::None,
-                },
-            )?;
-        }
-        Ok(e)
     }
 
     pub(crate) fn has_open_orders(&self) -> bool {
@@ -305,22 +258,20 @@ impl KrakenOrders {
         self.orders.insert(
             cl_ord_id.clone(),
             Order {
-                internal_order_id: request.internal_order_id,
+                live: LiveOrder::new(
+                    request.internal_order_id,
+                    request.side,
+                    quantity,
+                    request.time_in_force == TimeInForce::Ioc,
+                    Completion::FullExecution,
+                ),
                 cl_ord_id: cl_ord_id.clone(),
-                side: request.side,
                 tif: request.time_in_force,
                 post_only: request.post_only,
                 price_text,
-                quantity,
                 submitted_unix_secs: now_unix_secs,
-                order_id: None,
-                placing: true,
-                placement_sent: false,
-                accepted: false,
                 cancel: CancelState::None,
                 cancel_early: false,
-                filled: 0,
-                ending: None,
             },
         );
         self.queued_places.push(cl_ord_id);
@@ -342,7 +293,7 @@ impl KrakenOrders {
                 request.internal_order_id
             )));
         };
-        if !order.placement_sent {
+        if order.live.queued() {
             self.queued_places.retain(|id| id != &cl_ord_id);
             self.remove_order(&cl_ord_id);
             return CancelAction::CancelledLocally;
@@ -352,6 +303,7 @@ impl KrakenOrders {
                 CancelAction::Deferred
             }
             CancelState::None => {
+                order.live.cancel();
                 order.cancel = CancelState::Queued;
                 self.queued_cancels.push(cl_ord_id);
                 CancelAction::Queued
@@ -379,8 +331,8 @@ impl KrakenOrders {
                 continue;
             };
             order.cancel = CancelState::Sent;
-            order.cancel_early = order.placing;
-            let internal_id = order.internal_order_id.clone();
+            order.cancel_early = !order.live.accepted();
+            let internal_id = order.live.id().clone();
             let req_id = self.next_req_id();
             let text = if derivatives {
                 futures::cancel(req_id, std::slice::from_ref(&cl_ord_id), token)
@@ -410,8 +362,8 @@ impl KrakenOrders {
             let Some(order) = self.orders.get_mut(&cl_ord_id) else {
                 continue;
             };
-            order.placement_sent = true;
-            let internal_id = order.internal_order_id.clone();
+            self.ledger.sent(&mut order.live);
+            let internal_id = order.live.id().clone();
             if derivatives {
                 let req_id = self.next_req_id();
                 let text = futures::submit(req_id, &self.orders[&cl_ord_id], &self.units, token);
@@ -422,7 +374,7 @@ impl KrakenOrders {
                 });
                 continue;
             }
-            let side = match order.side {
+            let side = match order.live.side() {
                 Side::Buy => "buy",
                 Side::Sell => "sell",
             };
@@ -430,7 +382,7 @@ impl KrakenOrders {
                 TimeInForce::Gtc => "gtc",
                 TimeInForce::Ioc => "ioc",
             };
-            let qty_str = self.units.format_lots(order.quantity);
+            let qty_str = self.units.format_lots(order.live.quantity());
             let price_num = json_number(&order.price_text);
             let qty_num = json_number(&qty_str);
             let post_only = order.post_only;
@@ -468,7 +420,7 @@ impl KrakenOrders {
         let cl_ord_ids: Vec<String> = self
             .orders
             .values()
-            .filter(|order| order.placement_sent)
+            .filter(|order| !order.live.queued())
             .map(|order| order.cl_ord_id.clone())
             .collect();
         cl_ord_ids
@@ -541,34 +493,29 @@ impl KrakenOrders {
             Ok(events)
         } else {
             let error = message.error.unwrap_or("Kraken add_order rejected");
-            let Some(order) = self.remove_order(&cl_ord_id) else {
-                return self.drain_parked_fills(now);
-            };
-            if order.accepted || order.filled > 0 {
-                return Err(ExecutionError::new(format!(
-                    "Kraken rejected order {} ({cl_ord_id}) after it was already accepted/filled: {error}",
-                    order.internal_order_id
-                )));
-            }
-            let event = if self.derivatives() && futures::is_unfilled_ioc(error) {
-                OrderEvent::Expired {
-                    timestamp: stamp.timestamp(),
-                    internal_order_id: order.internal_order_id,
-                    transaction_hash: None,
+            let mut events = if self.derivatives() && futures::is_unfilled_ioc(error) {
+                let Some(order) = self.orders.get_mut(&cl_ord_id) else {
+                    return self.drain_parked_fills(now);
+                };
+                if order.live.accepted() {
+                    return Err(ExecutionError::new(
+                        "Kraken reported an unfilled IOC after acceptance",
+                    ));
                 }
+                // An unmatched IOC expires without a resting acknowledgment.
+                let mut events = vec![];
+                order.live.cancel_refused();
+                order.live.report(&cl_ord_id, 0, Some(stamp), None, &mut events)?;
+                self.remove_order(&cl_ord_id);
+                events
             } else {
-                OrderEvent::Rejected {
-                    timestamp: stamp.timestamp(),
-                    internal_order_id: order.internal_order_id,
-                    reason: if self.derivatives() {
-                        futures::rejection(error)
-                    } else {
-                        classify_submit_error(error)
-                    },
-                    transaction_hash: None,
-                }
+                let reason = if self.derivatives() {
+                    futures::rejection(error)
+                } else {
+                    classify_submit_error(error)
+                };
+                self.reject_order(&cl_ord_id, reason, stamp)?
             };
-            let mut events = vec![stamp.event(event)];
             events.extend(self.drain_parked_fills(now)?);
             Ok(events)
         }
@@ -602,7 +549,7 @@ impl KrakenOrders {
         };
         if matches!(reason, RejectReason::OrderNotLive(_)) && order.cancel_early {
             order.cancel_early = false;
-            if order.placing {
+            if !order.live.accepted() {
                 order.cancel = CancelState::Deferred;
             } else {
                 // Ack arrived before the early cancel's Unknown order reply;
@@ -612,11 +559,12 @@ impl KrakenOrders {
             }
             return Ok(Vec::new());
         }
+        order.live.cancel_refused();
         order.cancel = CancelState::None;
         order.cancel_early = false;
         Ok(vec![stamp.event(OrderEvent::CancelRejected {
             timestamp: stamp.timestamp(),
-            internal_order_id: order.internal_order_id.clone(),
+            internal_order_id: order.live.id().clone(),
             reason,
             transaction_hash: None,
         })])
@@ -662,13 +610,13 @@ impl KrakenOrders {
         match exec_type {
             "pending_new" => {
                 if let (Some(cid), Some(oid)) = (tracked, order_id) {
-                    self.bind_order_id(&cid, oid);
+                    self.bind_order_id(&cid, oid)?;
                 }
                 Ok(Vec::new())
             }
             "new" => {
                 if let Some(cid) = tracked {
-                    let oid = order_id.unwrap_or(&cid);
+                    let oid = order_id.unwrap_or_default();
                     let mut events = self.accept_order(&cid, oid, stamp)?;
                     events.extend(self.drain_parked_fills(now)?);
                     return Ok(events);
@@ -684,64 +632,26 @@ impl KrakenOrders {
                 Ok(Vec::new())
             }
             "trade" => self.on_trade_execution(item, tracked, stamp, now),
-            "filled" => {
+            "filled" | "canceled" | "expired" => {
                 let Some(cid) = tracked else {
                     return Ok(Vec::new());
                 };
-                let cum_lots = self.parse_cum_lots(item)?;
-                self.mark_ending(
-                    &cid,
-                    Ending {
-                        kind: EndKind::Filled,
-                        venue_filled: cum_lots,
-                        at: stamp,
-                    },
-                )
-            }
-            "canceled" => {
-                let Some(cid) = tracked else {
-                    return Ok(Vec::new());
-                };
+                if let Some(oid) = order_id {
+                    self.bind_order_id(&cid, oid)?;
+                }
                 let reason = item["reason"].as_str().unwrap_or("");
-                if let Some(order) = self.orders.get(&cid)
-                    && !order.accepted
+                if exec_type == "canceled"
+                    && !self.orders[&cid].live.accepted()
                     && is_post_only_error(reason)
                 {
-                    let order = self.remove_order(&cid).expect("checked present");
-                    return Ok(vec![stamp.event(OrderEvent::Rejected {
-                        timestamp: stamp.timestamp(),
-                        internal_order_id: order.internal_order_id,
-                        reason: RejectReason::PostOnlyWouldCross(reason.to_owned()),
-                        transaction_hash: None,
-                    })]);
+                    return self.reject_order(
+                        &cid,
+                        RejectReason::PostOnlyWouldCross(reason.to_owned()),
+                        stamp,
+                    );
                 }
-                let cum_lots = self.parse_cum_lots(item)?;
-                let requested = self
-                    .orders
-                    .get(&cid)
-                    .is_some_and(|order| order.cancel != CancelState::None);
-                self.mark_ending(
-                    &cid,
-                    Ending {
-                        kind: EndKind::Cancelled { requested },
-                        venue_filled: cum_lots,
-                        at: stamp,
-                    },
-                )
-            }
-            "expired" => {
-                let Some(cid) = tracked else {
-                    return Ok(Vec::new());
-                };
-                let cum_lots = self.parse_cum_lots(item)?;
-                self.mark_ending(
-                    &cid,
-                    Ending {
-                        kind: EndKind::Expired,
-                        venue_filled: cum_lots,
-                        at: stamp,
-                    },
-                )
+                let lots = self.parse_cum_lots(item)?;
+                self.mark_ending(&cid, lots, stamp, exec_type == "expired")
             }
             "amended" | "restated" | "status" | "" => Ok(Vec::new()),
             _ => Ok(Vec::new()),
@@ -823,166 +733,118 @@ impl KrakenOrders {
         stamp: Stamp,
         _now: Timestamp,
     ) -> Result<Vec<VenueEvent>, ExecutionError> {
-        if !self.seen_fills.insert(exec_id.clone()) {
+        if self.seen_fills.contains(&exec_id) {
             return Ok(Vec::new());
         }
-        let mut events = Vec::new();
         if let Some(oid) = order_id {
-            self.bind_order_id(cl_ord_id, oid);
+            self.bind_order_id(cl_ord_id, oid)?;
         }
-        let (internal_order_id, side, newly_accepted, venue_oid, completed) = {
-            let order = self.orders.get_mut(cl_ord_id).ok_or_else(|| {
-                ExecutionError::new(format!("Kraken fill {exec_id} for closed order {cl_ord_id}"))
-            })?;
-            let next_filled = order.filled.checked_add(fill_lots).ok_or_else(|| {
-                ExecutionError::new(format!("Kraken fill {exec_id} overflowed filled lots"))
-            })?;
-            if next_filled > order.quantity {
-                return Err(ExecutionError::new(format!(
-                    "Kraken fill {exec_id} overfilled order {} ({next_filled} > {} lots)",
-                    order.internal_order_id, order.quantity
-                )));
-            }
-            order.placing = false;
-            let newly_accepted = !order.accepted;
-            if newly_accepted {
-                order.accepted = true;
-            }
-            order.filled = next_filled;
-            let completed = left_book || order.filled >= order.quantity;
-            if !completed {
-                order.retry_deferred_cancel(&mut self.queued_cancels);
-            }
-            let venue_oid = order
-                .order_id
-                .clone()
-                .unwrap_or_else(|| order.cl_ord_id.clone());
-            (
-                order.internal_order_id.clone(),
-                order.side,
-                newly_accepted,
-                venue_oid,
-                completed,
-            )
-        };
-        if newly_accepted {
-            events.push(stamp.event(OrderEvent::Accepted {
-                timestamp: stamp.timestamp(),
-                internal_order_id: internal_order_id.clone(),
-                venue_order_id: VenueOrderId::from(venue_oid),
-                transaction_hash: None,
-            }));
+        let order = self.orders.get_mut(cl_ord_id).ok_or_else(|| {
+            ExecutionError::new(format!(
+                "Kraken fill {exec_id} for closed order {cl_ord_id}"
+            ))
+        })?;
+        let mut events = vec![];
+        let side = order.live.side();
+        // The final trade can arrive ahead of earlier executions. Keep the
+        // order outstanding until their quantities account for the full size.
+        if left_book {
+            order.live.report(
+                cl_ord_id,
+                order.live.quantity(),
+                Some(stamp),
+                None,
+                &mut events,
+            )?;
         }
-        let signed_lots = match side {
+        order.live.execute(
+            cl_ord_id,
+            Execution {
+                id: exec_id.clone(),
+                steps: fill_lots,
+                side,
+                price,
+                quantity: self.units.lots_to_f64(fill_lots),
+                fee_quote,
+                liquidity,
+                at: stamp,
+            },
+            &mut events,
+        )?;
+        self.seen_fills.insert(exec_id);
+        self.base_balance_lots += match side {
             Side::Buy => i128::from(fill_lots),
             Side::Sell => -i128::from(fill_lots),
         };
-        self.base_balance_lots += signed_lots;
-        events.push(stamp.event(OrderEvent::Filled {
-            timestamp: stamp.timestamp(),
-            internal_order_id,
-            fill_id: exec_id,
-            liquidity,
-            side,
-            price,
-            quantity: self.units.lots_to_f64(fill_lots),
-            fee_quote,
-            transaction_hash: None,
-            left_book: completed,
-        }));
-        if completed && self.orders.get(cl_ord_id).is_some_and(|o| o.ending.is_none()) {
+        if order.live.complete() {
             self.remove_order(cl_ord_id);
-        } else {
-            events.extend(self.finish_if_ready(cl_ord_id)?);
+        } else if !order.live.ending() {
+            order.retry_deferred_cancel(&mut self.queued_cancels);
+        }
+        Ok(events)
+    }
+
+    fn reject_order(
+        &mut self,
+        cid: &str,
+        reason: RejectReason,
+        stamp: Stamp,
+    ) -> Result<Vec<VenueEvent>, ExecutionError> {
+        let mut events = vec![];
+        if let Some(order) = self.orders.get_mut(cid) {
+            order.live.reject(reason, stamp, &mut events)?;
+            self.remove_order(cid);
         }
         Ok(events)
     }
 
     fn accept_order(
         &mut self,
-        cl_ord_id: &str,
-        order_id: &str,
+        cid: &str,
+        oid: &str,
         stamp: Stamp,
     ) -> Result<Vec<VenueEvent>, ExecutionError> {
-        self.bind_order_id(cl_ord_id, order_id);
-        let Some(order) = self.orders.get_mut(cl_ord_id) else {
-            return Ok(Vec::new());
-        };
-        order.placing = false;
-        order.retry_deferred_cancel(&mut self.queued_cancels);
-        if order.accepted {
-            return Ok(Vec::new());
+        self.bind_order_id(cid, oid)?;
+        let mut events = vec![];
+        if let Some(order) = self.orders.get_mut(cid) {
+            order.live.accept(cid, stamp, &mut events);
+            order.retry_deferred_cancel(&mut self.queued_cancels);
         }
-        order.accepted = true;
-        Ok(vec![stamp.event(OrderEvent::Accepted {
-            timestamp: stamp.timestamp(),
-            internal_order_id: order.internal_order_id.clone(),
-            venue_order_id: VenueOrderId::from(order_id.to_owned()),
-            transaction_hash: None,
-        })])
+        Ok(events)
     }
 
-    pub(crate) fn bind_order_id(&mut self, cl_ord_id: &str, order_id: &str) {
-        if let Some(order) = self.orders.get_mut(cl_ord_id) {
-            order.order_id = Some(order_id.to_owned());
-            self.by_order_id
-                .insert(order_id.to_owned(), cl_ord_id.to_owned());
+    pub(crate) fn bind_order_id(&mut self, cid: &str, oid: &str) -> Result<(), ExecutionError> {
+        if !oid.is_empty()
+            && let Some(order) = self.orders.get_mut(cid)
+        {
+            if self.by_order_id.get(oid).is_some_and(|old| old != cid) {
+                return Err(ExecutionError::new("conflicting Kraken order owner"));
+            }
+            order.live.bind(oid)?;
+            self.by_order_id.insert(oid.to_owned(), cid.to_owned());
         }
+        Ok(())
     }
 
     fn mark_ending(
         &mut self,
-        cl_ord_id: &str,
-        ending: Ending,
+        cid: &str,
+        lots: u64,
+        at: Stamp,
+        expired: bool,
     ) -> Result<Vec<VenueEvent>, ExecutionError> {
-        if let Some(order) = self.orders.get_mut(cl_ord_id) {
-            order.placing = false;
-            order.ending = Some(ending);
+        let mut events = vec![];
+        if let Some(order) = self.orders.get_mut(cid) {
+            if expired {
+                order.live.cancel_refused();
+            }
+            order
+                .live
+                .report(cid, lots, Some(at), Some(at), &mut events)?;
+            if order.live.complete() {
+                self.remove_order(cid);
+            }
         }
-        self.finish_if_ready(cl_ord_id)
-    }
-
-    fn finish_if_ready(&mut self, cl_ord_id: &str) -> Result<Vec<VenueEvent>, ExecutionError> {
-        let ready = {
-            let Some(order) = self.orders.get(cl_ord_id) else {
-                return Ok(Vec::new());
-            };
-            let Some(ending) = order.ending else {
-                return Ok(Vec::new());
-            };
-            let missing = crate::recovery::FillProgress::outstanding(
-                order.quantity,
-                order.filled,
-                ending.venue_filled,
-            )
-            .map_err(|why| {
-                ExecutionError::new(format!("Kraken order {}: {why}", order.internal_order_id))
-            })?;
-            if missing != 0 {
-                return Ok(Vec::new());
-            }
-            ending
-        };
-        let Some(order) = self.remove_order(cl_ord_id) else {
-            return Ok(Vec::new());
-        };
-        let events = match ready.kind {
-            EndKind::Filled => Vec::new(),
-            EndKind::Cancelled { requested: true } => vec![ready.at.event(
-                OrderEvent::CancelAccepted {
-                    timestamp: ready.at.timestamp(),
-                    internal_order_id: order.internal_order_id,
-                    transaction_hash: None,
-                },
-            )],
-            EndKind::Cancelled { requested: false } | EndKind::Expired => {
-                vec![ready.at.event(OrderEvent::Expired {
-                    timestamp: ready.at.timestamp(),
-                    internal_order_id: order.internal_order_id,
-                    transaction_hash: None,
-                })]
-            }
-        };
         Ok(events)
     }
 
@@ -1029,7 +891,7 @@ impl KrakenOrders {
     }
 
     fn has_unacknowledged_placements(&self) -> bool {
-        self.orders.values().any(|order| order.placing)
+        self.orders.values().any(|order| !order.live.accepted())
     }
 
     fn parse_cum_lots(&self, item: &Value) -> Result<u64, ExecutionError> {
@@ -1044,8 +906,9 @@ impl KrakenOrders {
 
     fn remove_order(&mut self, cl_ord_id: &str) -> Option<Order> {
         let order = self.orders.remove(cl_ord_id)?;
-        self.by_internal_id.remove(&order.internal_order_id);
-        if let Some(ref oid) = order.order_id {
+        self.ledger.retire(&order.live);
+        self.by_internal_id.remove(order.live.id());
+        if let Some(oid) = order.live.venue() {
             self.by_order_id.remove(oid);
         }
         Some(order)
@@ -1058,7 +921,7 @@ impl KrakenOrders {
             if let Some(order) = self.remove_order(&cl_ord_id) {
                 events.push(VenueEvent::local(OrderEvent::Rejected {
                     timestamp: now,
-                    internal_order_id: order.internal_order_id,
+                    internal_order_id: order.live.id().clone(),
                     reason: RejectReason::NotSent("Kraken connection lost before send".to_owned()),
                     transaction_hash: None,
                 }));
@@ -1081,7 +944,7 @@ impl KrakenOrders {
         let open: Vec<(String, Option<String>)> = self
             .orders
             .values()
-            .map(|o| (o.cl_ord_id.clone(), o.order_id.clone()))
+            .map(|o| (o.cl_ord_id.clone(), o.live.venue().map(str::to_owned)))
             .collect();
         (open, events)
     }
@@ -1142,7 +1005,7 @@ impl KrakenOrders {
             return Ok((true, Vec::new()));
         }
         if let Some(oid) = order_id {
-            self.bind_order_id(cl_ord_id, oid);
+            self.bind_order_id(cl_ord_id, oid)?;
         }
         let Some(info) = info else {
             return Ok((false, Vec::new()));
@@ -1154,17 +1017,19 @@ impl KrakenOrders {
         } else {
             0
         };
-        let (order_qty, cancel_requested) = {
-            let order = self.orders.get(cl_ord_id).expect("checked present");
-            (order.quantity, order.cancel != CancelState::None)
-        };
-        let kind = match info.status.as_str() {
-            "pending" | "open" => return Ok((false, Vec::new())),
-            "closed" if vol_lots >= order_qty => EndKind::Filled,
-            "closed" | "canceled" => EndKind::Cancelled {
-                requested: cancel_requested,
-            },
-            "expired" => EndKind::Expired,
+        let expired = match info.status.as_str() {
+            "pending" | "open" => {
+                self.orders.get_mut(cl_ord_id).unwrap().live.report(
+                    cl_ord_id,
+                    vol_lots,
+                    None,
+                    None,
+                    &mut vec![],
+                )?;
+                return Ok((false, Vec::new()));
+            }
+            "closed" | "canceled" => false,
+            "expired" => true,
             other => {
                 return Err(ExecutionError::new(format!(
                     "unexpected Kraken order status {other:?} during recovery"
@@ -1172,14 +1037,7 @@ impl KrakenOrders {
             }
         };
         let at = info.close_time_ns.map_or(Stamp::Local(now), Stamp::Venue);
-        let events = self.mark_ending(
-            cl_ord_id,
-            Ending {
-                kind,
-                venue_filled: vol_lots,
-                at,
-            },
-        )?;
+        let events = self.mark_ending(cl_ord_id, vol_lots, at, expired)?;
         let settled = !self.orders.contains_key(cl_ord_id);
         Ok((settled, events))
     }

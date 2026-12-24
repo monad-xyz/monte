@@ -8,21 +8,6 @@ pub(crate) struct FillProgress {
 }
 
 impl FillProgress {
-    /// Native trackers already deduplicate executions. Import their running
-    /// total and apply the same terminal constraints as individual orders.
-    pub(crate) fn outstanding(
-        quantity: u64,
-        executed: u64,
-        terminal: u64,
-    ) -> Result<u64, &'static str> {
-        let mut progress = Self::default();
-        if executed != 0 {
-            progress.execute(quantity, executed)?;
-        }
-        progress.observe(quantity, terminal, true)?;
-        Ok(terminal - executed)
-    }
-
     pub(crate) fn executed(self) -> u64 {
         self.executed
     }

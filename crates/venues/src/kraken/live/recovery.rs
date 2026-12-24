@@ -101,7 +101,7 @@ impl Session {
         // Settle tracked orders from TradesHistory and QueryOrders.
         let settle_deadline = Instant::now() + self.limits.settle;
         let mut recovery = Recovery::new(VENUE, settle_deadline, false).map_err(fatal)?;
-        recovery.watch(&mut self.output, self.orders.exposure().map_err(fatal)?);
+
         let mut unresolved = open_orders;
         loop {
             self.reject_pending_commands()?;
@@ -189,7 +189,7 @@ impl Session {
                         // Bind any newly discovered order_ids before applying trades.
                         for (cl_ord_id, found) in &infos_by_cloid {
                             if let Some((txid, _)) = found {
-                                self.orders.bind_order_id(cl_ord_id, txid);
+                                self.orders.bind_order_id(cl_ord_id, txid).map_err(fatal)?;
                             }
                         }
 
@@ -235,7 +235,7 @@ impl Session {
 
             let past_deadline = Instant::now() >= settle_deadline;
             if recovery
-                .orders_ready(self.orders.exposure().map_err(fatal)?)
+                .live_orders_ready(&self.orders.ledger)
                 .map_err(fatal)?
             {
                 let book = Book::after_sweep(
