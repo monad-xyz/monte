@@ -61,8 +61,9 @@ EWCovariance(
 | `demean` | `bool` | `True` | When `True`, estimates EW means online (Finch central moments). When `False`, fixes `mean_x = mean_y = 0` and computes uncentered EW second moments (`residual = y - beta * x`), reducing variance for zero-mean short-horizon returns. |
 | `min_w_sum` | `int \| float` | `0.0` | Minimum decayed weight required for valid output (finite, `>= 0`). Only values above 1 can require re-warming after a gap. |
 
-Invalid parameter types or out-of-range values raise `ValueError` in Python and
-`BuildError` in Rust.
+Python raises `TypeError` if `x`, `y`, or `clock` is not a Signal. Invalid
+keyword parameter types or out-of-range values raise `ValueError`. Rust
+reports invalid configuration through `BuildError`.
 
 ## Behavior And Validity
 
@@ -82,6 +83,9 @@ On each active `clock` tick where both `x` and `y` are valid finite numbers:
     - When `decayed_weight < 1`, use `mean_x = x - prior * dx` and
       `mean_y = y - prior * dy` to avoid cancellation after long gaps.
       Otherwise use `mean_x += alpha * dx` and `mean_y += alpha * dy`.
+    - Each mean retains the rounding error from the last addition. The next
+      update and the residual use that correction so small changes still
+      count when the inputs have a large constant offset.
     - `var_x = max(0, prior * (var_x + alpha * dx^2))`
     - `var_y = max(0, prior * (var_y + alpha * dy^2))`
     - `cov_xy = prior * (cov_xy + alpha * dx * dy)`

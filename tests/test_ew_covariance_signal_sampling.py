@@ -90,6 +90,10 @@ class EWCovarianceSamplingTests(unittest.TestCase):
                 binary_path=os.environ.get("MONTE_SIGNAL_SAMPLING_BINARY"),
                 env={"MARKET_DATA_ROOT": FIXTURES / "market_data"},
             )
+            with output.open() as handle:
+                rows = list(csv.DictReader(handle))
+            for row in rows[9:]:
+                self.assertAlmostEqual(float(row[base.id]), float(row[translated.id]), places=12)
             assert_matches_fixture(
                 self, output.read_text(), FIXTURES / "ew_covariance_shifted.csv", min_rows=20
             )

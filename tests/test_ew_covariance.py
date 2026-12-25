@@ -32,6 +32,13 @@ class EWCovarianceTests(unittest.TestCase):
             self.assertEqual(restored[signal.id], signal)
             self.assertEqual(signal.required_instruments, {"BINANCE.BTCUSDTP", "HYPERLIQUID.MONUSDCP"})
 
+    def test_invalid_dependencies(self):
+        for name in ("x", "y", "clock"):
+            args = dict(x=self.x, y=self.y, clock=self.clock)
+            args[name] = None
+            with self.subTest(name=name), self.assertRaisesRegex(TypeError, name):
+                EWCovariance(**args)
+
     def test_invalid_parameters(self):
         for key, values in {
             "output": ["invalid", ["beta"]],

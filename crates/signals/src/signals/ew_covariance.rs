@@ -156,6 +156,36 @@ impl SignalFactory for EwCovarianceFactory {
     }
 }
 
+// Keep the rounding error of each mean update. At large price levels even a
+// persistent deviation can otherwise be too small to move the rounded mean.
+#[derive(Default)]
+struct CenteredMean {
+    value: f64,
+    correction: f64,
+}
+
+impl CenteredMean {
+    fn deviation(&self, sample: f64) -> f64 {
+        (sample - self.value) - self.correction
+    }
+
+    fn update(&mut self, sample: f64, alpha: f64, prior: f64) -> f64 {
+        let delta = self.deviation(sample);
+        // Start from the higher-weight value to avoid cancellation after a gap.
+        let (base, increment) = if prior < alpha {
+            (sample, -prior * delta)
+        } else {
+            (self.value, self.correction + alpha * delta)
+        };
+        // TwoSum retains the low part even when the increment exceeds the base.
+        self.value = base + increment;
+        let rounded_increment = self.value - base;
+        self.correction =
+            (base - (self.value - rounded_increment)) + (increment - rounded_increment);
+        delta
+    }
+}
+
 struct CovState {
     decay_rate: f64,
     demean: bool,
@@ -163,8 +193,8 @@ struct CovState {
     samples: usize,
     last_ts: Timestamp,
     w_sum: f64,
-    mean_x: f64,
-    mean_y: f64,
+    mean_x: CenteredMean,
+    mean_y: CenteredMean,
     var_x: f64,
     var_y: f64,
     cov_xy: f64,
@@ -182,8 +212,8 @@ impl CovState {
             samples: 0,
             last_ts: 0,
             w_sum: 0.0,
-            mean_x: 0.0,
-            mean_y: 0.0,
+            mean_x: CenteredMean::default(),
+            mean_y: CenteredMean::default(),
             var_x: 0.0,
             var_y: 0.0,
             cov_xy: 0.0,
@@ -197,8 +227,8 @@ impl CovState {
         self.samples = 0;
         self.last_ts = 0;
         self.w_sum = 0.0;
-        self.mean_x = 0.0;
-        self.mean_y = 0.0;
+        self.mean_x = CenteredMean::default();
+        self.mean_y = CenteredMean::default();
         self.var_x = 0.0;
         self.var_y = 0.0;
         self.cov_xy = 0.0;
@@ -223,14 +253,14 @@ impl CovState {
             self.last_ts = now;
             self.w_sum = 1.0;
             if self.demean {
-                self.mean_x = xv;
-                self.mean_y = yv;
+                self.mean_x.value = xv;
+                self.mean_y.value = yv;
                 self.var_x = 0.0;
                 self.var_y = 0.0;
                 self.cov_xy = 0.0;
             } else {
-                self.mean_x = 0.0;
-                self.mean_y = 0.0;
+                self.mean_x = CenteredMean::default();
+                self.mean_y = CenteredMean::default();
                 self.var_x = xv * xv;
                 self.var_y = yv * yv;
                 self.cov_xy = xv * yv;
@@ -257,16 +287,8 @@ impl CovState {
         };
 
         if self.demean {
-            let dx = xv - self.mean_x;
-            let dy = yv - self.mean_y;
-            // Start from the higher-weight value to avoid cancellation after a gap.
-            if decayed_weight < 1.0 {
-                self.mean_x = xv - prior * dx;
-                self.mean_y = yv - prior * dy;
-            } else {
-                self.mean_x += alpha * dx;
-                self.mean_y += alpha * dy;
-            }
+            let dx = self.mean_x.update(xv, alpha, prior);
+            let dy = self.mean_y.update(yv, alpha, prior);
             self.var_x = (prior * (self.var_x + alpha * dx * dx)).max(0.0);
             self.var_y = (prior * (self.var_y + alpha * dy * dy)).max(0.0);
             self.cov_xy = prior * (self.cov_xy + alpha * dx * dy);
@@ -276,8 +298,10 @@ impl CovState {
             self.cov_xy = prior * self.cov_xy + alpha * xv * yv;
         }
         if !self.w_sum.is_finite()
-            || !self.mean_x.is_finite()
-            || !self.mean_y.is_finite()
+            || !self.mean_x.value.is_finite()
+            || !self.mean_x.correction.is_finite()
+            || !self.mean_y.value.is_finite()
+            || !self.mean_y.correction.is_finite()
             || !self.var_x.is_finite()
             || !self.var_y.is_finite()
             || !self.cov_xy.is_finite()
@@ -326,7 +350,7 @@ impl CovState {
                 if !self.last_inputs_valid {
                     return None;
                 }
-                (self.last_y - self.mean_y) - beta() * (self.last_x - self.mean_x)
+                self.mean_y.deviation(self.last_y) - beta() * self.mean_x.deviation(self.last_x)
             }
         };
         value.is_finite().then_some(value)
@@ -480,6 +504,44 @@ mod tests {
         assert_notification(&notes, "clk", false, true);
         assert!(graph.is_valid(&SignalId::from("two")));
         assert!(!graph.is_valid(&SignalId::from("three")));
+    }
+
+    #[test]
+    fn centered_outputs_ignore_large_offsets_after_a_flat_period() {
+        use super::{
+            CovOutput, CovState, DEFAULT_HALF_LIFE_S, DEFAULT_MIN_SAMPLES, DEFAULT_MIN_VAR,
+        };
+
+        let run = |offset: f64| {
+            let mut state = CovState::new(DEFAULT_HALF_LIFE_S, true);
+            state.advance(SEC, Some(offset - 1.0), Some(offset - 1.0));
+            state.advance(2 * SEC, Some(offset), Some(offset + 2.0));
+            for tick in 3..=12_001 {
+                state.advance(tick * SEC, Some(offset), Some(offset));
+            }
+            state
+        };
+        let base = run(0.0);
+        let shifted = run(1e8);
+        for output in [
+            CovOutput::Corr,
+            CovOutput::Beta,
+            CovOutput::Cov,
+            CovOutput::R2,
+            CovOutput::Residual,
+        ] {
+            let value = |state: &CovState| {
+                state
+                    .compute(output, DEFAULT_MIN_SAMPLES, DEFAULT_MIN_VAR, 0.0)
+                    .unwrap()
+            };
+            let expected = value(&base);
+            let actual = value(&shifted);
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "{output:?}: {actual} vs {expected}"
+            );
+        }
     }
 
     #[test]
