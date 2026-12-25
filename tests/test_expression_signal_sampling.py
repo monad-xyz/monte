@@ -81,6 +81,16 @@ class ExpressionSignalSamplingTests(unittest.TestCase):
         ]
         self.assert_samples(fields, "expression_transcendental.csv")
 
+    def test_composed_math_boundaries(self) -> None:
+        large = Constant(1000.0)
+        fields = [
+            Expression("exp(s0) - 1", [Constant(1e-20)]),
+            Expression("sqrt(s0 * s0 + 1)", [Constant(1e200)]),
+            Expression("1 / (1 + exp(-s0))", [Constant(-1000.0)]),
+            Expression("ln(1 + exp(s0))", [large]),
+        ]
+        self.assert_samples(fields, "expression_math_boundaries.csv")
+
     def test_trade_transform_configuration(self) -> None:
         spec = trade_spec(Path("samples.csv"))
         data = spec.to_dict()
