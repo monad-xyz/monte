@@ -4789,6 +4789,27 @@ fn an_unset_pnl_mark_reads_the_traded_book_not_the_valuation() {
     assert_eq!(build(&book_not_needed).err(), refused);
 }
 
+/// A feed still named by a renamed venue's old prefix is the traded book.
+#[test]
+fn an_unset_pnl_mark_accepts_a_feed_under_its_old_venue_name() {
+    let mut config = quoter_on_with_reference_feed_config("KURU.MONUSDC", "");
+    config.pnl_mark_signal = None;
+    assert_eq!(config.feeds[0].params["instrument"], "KURU.MONUSDC");
+    let engine = StrategyEngine::from_config(
+        &config,
+        &RuntimeBuildOptions::new(0.01),
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+    assert_eq!(
+        engine.pnl_mark_signals,
+        BTreeMap::from([(
+            InstrumentId::from("KURU1.MONUSDC"),
+            SignalId::from("Microprice:markout_mark_KURU1_MONUSDC"),
+        )])
+    );
+}
+
 #[test]
 fn engine_accepts_instrument_pnl_mark_signal_map() {
     let config = StrategyConfig::from_json(

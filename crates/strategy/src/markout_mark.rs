@@ -141,9 +141,15 @@ fn actor_instruments(strategy: &StrategyConfig) -> impl Iterator<Item = &Instrum
 
 fn has_required_book(strategy: &StrategyConfig, instrument: &InstrumentId) -> bool {
     strategy.feed_requires_book(instrument)
-        && strategy.feeds.iter().any(|feed| {
-            feed.params.get("instrument").and_then(Value::as_str) == Some(instrument.as_str())
-        })
+        && (strategy.feeds.iter()).any(|feed| names_instrument(&feed.params, instrument))
+}
+
+/// Whether `params` name `instrument`, by its current venue name or an old one.
+fn names_instrument(params: &Map<String, Value>, instrument: &InstrumentId) -> bool {
+    params
+        .get("instrument")
+        .and_then(Value::as_str)
+        .is_some_and(|configured| &InstrumentId::from(configured) == instrument)
 }
 
 fn add_missing(strategy: &mut StrategyConfig, marks: BTreeMap<InstrumentId, Mark>) {
@@ -200,11 +206,7 @@ fn resolve<'a>(
 fn is_markout_mark(signal: &SignalConfig, instrument: &InstrumentId) -> bool {
     signal.id.is_some()
         && signal.signal_type.as_deref() == Some(SIGNAL_TYPE)
-        && signal
-            .params
-            .get("instrument")
-            .and_then(Value::as_str)
-            .is_some_and(|configured| &InstrumentId::from(configured) == instrument)
+        && names_instrument(&signal.params, instrument)
         && signal.params.get("exclude_own_orders") == Some(&Value::Bool(true))
 }
 
