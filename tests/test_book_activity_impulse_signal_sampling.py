@@ -129,9 +129,9 @@ class BookActivityImpulseTests(unittest.TestCase):
         sweep = next(r for r in rows if r["timestamp"] == "1782658893303980379")
         self.assertEqual(float(sweep[raw.id]), 39051)
         self.assertEqual(float(sweep[wide.id]), -33772)
-        self.assertEqual(float(sweep[narrow.id]), 0)
-        self.assertEqual(float(sweep[top.id]), 0)
-        self.assertEqual(float(sweep[deep.id]), 0)
+        self.assertEqual(float(sweep[narrow.id]), -33772)
+        self.assertEqual(float(sweep[top.id]), 33772)
+        self.assertEqual(float(sweep[deep.id]), 33772)
 
     def test_coinbase(self):
         activity = [BookActivityImpulse(INSTRUMENT, metric=m) for m in METRICS]

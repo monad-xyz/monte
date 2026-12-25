@@ -3,7 +3,7 @@
 use crate::BuildError;
 use monte_config::SignalConfig;
 use monte_core::Side;
-use monte_feed::Feed;
+use monte_feed::{Feed, TradeUpdate};
 use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry;
 
@@ -130,6 +130,29 @@ impl Level {
             bid: taker == Side::Sell,
             price: price.to_bits(),
         }
+    }
+}
+
+/// A leading trade can also clear better prices. Only the reduction at
+/// the execution price uses up the print. Keep the rest as passive flow.
+pub(super) struct Execution {
+    pub(super) level: Level,
+    pub(super) remaining: f64,
+}
+
+impl Execution {
+    pub(super) fn new(trade: &TradeUpdate) -> Self {
+        Self {
+            level: Level::execution(trade.side, trade.price),
+            remaining: trade.size,
+        }
+    }
+
+    pub(super) fn residual(&mut self, level: Level, before: f64, mut removed: f64) -> f64 {
+        if self.level == level {
+            consume_quantity(&mut removed, &mut self.remaining, before);
+        }
+        removed
     }
 }
 

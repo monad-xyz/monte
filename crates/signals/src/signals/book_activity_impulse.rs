@@ -1,7 +1,7 @@
 //! Uniform top-N book additions and cancellations. All views of the same
 //! window share one book, one packet matcher and the three unit totals.
 use super::passive_flow::{
-    Level, PendingLevels, Unit, consume_quantity, valid_book_bbo, visit_levels,
+    Execution, Level, PendingLevels, Unit, consume_quantity, valid_book_bbo, visit_levels,
 };
 use crate::{
     BuildError, MutableSignalState, Signal, SignalContext, SignalFactory, SignalUpdate,
@@ -126,9 +126,6 @@ impl Packet {
                 .accumulate(price, after - before, depth);
             return;
         }
-        if after == before {
-            return;
-        }
         let mut qty = before - after;
         let level = Level::new(side, price);
         if let Some(pair) = &mut self.linked
@@ -153,15 +150,15 @@ impl Packet {
             .accumulate(price, qty, depth);
     }
 
-    fn trade(&mut self, event: &FeedTradeUpdate, previous: &[(f64, f64)]) {
+    fn trade(&mut self, event: &FeedTradeUpdate, execution: Execution) {
         let trade = &event.update;
         let price = trade.price;
-        let level = Level::execution(trade.side, price);
+        let level = execution.level;
         let side = match trade.side {
             Side::Buy => Side::Sell,
             Side::Sell => Side::Buy,
         };
-        let mut qty = trade.size;
+        let mut qty = execution.remaining;
         if let Some(mut pair) = self.linked.take() {
             if pair.level == level && pair.removed > 0. {
                 consume_quantity(&mut pair.removed, &mut qty, pair.before);
@@ -178,18 +175,6 @@ impl Packet {
         }
         if !qty.is_finite() || qty <= 0. || !price.is_finite() || price <= 0. {
             return;
-        }
-        // A leading trade may already have changed the feed. Reconcile that
-        // reduction first. Its synthetic callback will refresh the cached book.
-        if let Some(&(_, before)) = previous.iter().find(|&&(p, _)| p == price) {
-            let after = match side {
-                Side::Buy => event.feed.buy_book().quantity_at(price),
-                Side::Sell => event.feed.sell_book().quantity_at(price),
-            };
-            if after < before {
-                let mut removed = before - after;
-                consume_quantity(&mut removed, &mut qty, before);
-            }
         }
         let cancel = &mut self.activity.side(side).cancel;
         self.removals
@@ -212,17 +197,17 @@ struct Window {
 impl Window {
     fn load(&mut self, levels: impl Iterator<Item = (f64, f64)>, n: usize) {
         self.current.clear();
-        self.current.extend(levels.take(n));
-        self.depth = self.current.iter().map(|(p, q)| p * q).sum();
+        self.depth = 0.;
+        self.current.extend(levels.take(n).inspect(|(p, q)| {
+            self.depth += p * q;
+        }));
     }
 
     fn advance<const BID: bool>(
         &mut self,
         n: usize,
-        depth: f64,
-        passive: bool,
-        packet: &mut Packet,
         sync: bool,
+        mut change: impl FnMut(Side, f64, f64, f64),
     ) {
         if !sync {
             let side = if BID { Side::Buy } else { Side::Sell };
@@ -239,12 +224,13 @@ impl Window {
                 &self.previous,
                 self.current.iter().copied(),
                 |p, before, after| {
-                    if (before == 0. && outside(&self.previous, p))
+                    if before == after
+                        || (before == 0. && outside(&self.previous, p))
                         || (after == 0. && outside(&self.current, p))
                     {
                         return;
                     }
-                    packet.change(side, p, before, after, depth, passive);
+                    change(side, p, before, after);
                 },
             );
         }
@@ -263,30 +249,18 @@ struct Book {
     packet: Packet,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Update {
-    Snapshot,
-    Synthetic,
-    Linked,
-    Incremental,
-}
-
 impl Book {
-    fn update(&mut self, feed: &Feed, touched: Option<(Side, f64)>, update: Update) {
-        if update == Update::Snapshot {
+    fn update(
+        &mut self,
+        feed: &Feed,
+        touched: Option<(Side, f64)>,
+        snapshot: bool,
+        mut execution: Option<&mut Execution>,
+    ) {
+        if snapshot {
             self.packet.clear();
         }
-        if self.passive && update == Update::Linked {
-            self.packet.linked = touched.map(|(side, price)| Linked {
-                level: Level::new(side, price),
-                before: 0.,
-                removed: 0.,
-                depth: 0.,
-            });
-        }
-        let sync = update == Update::Snapshot
-            || !self.seeded
-            || (update == Update::Synthetic && self.passive);
+        let sync = snapshot || !self.seeded;
         let n = self.levels;
         if !sync && let Some((side, price)) = touched {
             let old = match side {
@@ -302,15 +276,29 @@ impl Book {
                 return;
             }
         }
-        if !valid_book_bbo(feed).is_some_and(|(_, bbo)| {
-            bbo.ask_price.is_finite() && bbo.bid_qty > 0. && bbo.ask_qty > 0.
-        }) {
+        let Some((_, bbo)) = valid_book_bbo(feed)
+            .filter(|(_, bbo)| bbo.ask_price.is_finite() && bbo.bid_qty > 0. && bbo.ask_qty > 0.)
+        else {
             self.seeded = false;
             self.packet.clear();
             return;
+        };
+        // Trade impact only removes a prefix and reduces the printed level.
+        // An unchanged touch therefore means the entire side is unchanged.
+        let (bids, asks) = if execution.is_some() {
+            (
+                self.bid.previous.first() != Some(&(bbo.bid_price, bbo.bid_qty)),
+                self.ask.previous.first() != Some(&(bbo.ask_price, bbo.ask_qty)),
+            )
+        } else {
+            (
+                sync || !matches!(touched, Some((Side::Sell, _))),
+                sync || !matches!(touched, Some((Side::Buy, _))),
+            )
+        };
+        if !bids && !asks {
+            return;
         }
-        let bids = sync || !matches!(touched, Some((Side::Sell, _)));
-        let asks = sync || !matches!(touched, Some((Side::Buy, _)));
         let previous = self.bid.depth + self.ask.depth;
         if bids {
             self.bid.load(
@@ -331,13 +319,26 @@ impl Book {
             );
         }
         let depth = previous.max(self.bid.depth + self.ask.depth);
+        let mut change = |side, price, before, after| {
+            if let Some(print) = execution.as_deref_mut() {
+                if before > after {
+                    let residual = print.residual(Level::new(side, price), before, before - after);
+                    self.packet
+                        .activity
+                        .side(side)
+                        .cancel
+                        .accumulate(price, residual, depth);
+                }
+            } else {
+                self.packet
+                    .change(side, price, before, after, depth, self.passive);
+            }
+        };
         if bids {
-            self.bid
-                .advance::<true>(n, depth, self.passive, &mut self.packet, sync);
+            self.bid.advance::<true>(n, sync, &mut change);
         }
         if asks {
-            self.ask
-                .advance::<false>(n, depth, self.passive, &mut self.packet, sync);
+            self.ask.advance::<false>(n, sync, change);
         }
         self.seeded = true;
     }
@@ -466,17 +467,25 @@ impl Signal for Output {
 
     fn on_book_update(&mut self, ctx: &SignalContext, event: &FeedBookUpdate) -> SignalUpdate {
         self.apply(ctx, |b| {
+            if event.is_synthetic && b.passive && b.seeded {
+                // The trade callback already compared and advanced the windows.
+                return;
+            }
+            let touched = event.update.as_ref().map(|u| (u.side, u.price));
+            if b.passive && event.is_trade_order {
+                b.packet.linked = touched.map(|(side, price)| Linked {
+                    level: Level::new(side, price),
+                    before: 0.,
+                    removed: 0.,
+                    depth: 0.,
+                });
+            }
             b.update(
                 event.feed,
-                event.update.as_ref().map(|u| (u.side, u.price)),
-                if event.is_synthetic {
-                    Update::Synthetic
-                } else if event.is_trade_order {
-                    Update::Linked
-                } else {
-                    Update::Incremental
-                },
-            )
+                touched.filter(|_| !event.changed_other_levels),
+                false,
+                None,
+            );
         })
     }
 
@@ -485,27 +494,19 @@ impl Signal for Output {
         ctx: &SignalContext,
         event: &FeedMultiLevelBookUpdate,
     ) -> SignalUpdate {
-        self.apply(ctx, |b| {
-            b.update(
-                event.feed,
-                None,
-                if event.is_snapshot {
-                    Update::Snapshot
-                } else {
-                    Update::Incremental
-                },
-            )
-        })
+        self.apply(ctx, |b| b.update(event.feed, None, event.is_snapshot, None))
     }
 
     fn on_trade_update(&mut self, ctx: &SignalContext, event: &FeedTradeUpdate) -> SignalUpdate {
         self.apply(ctx, |b| {
             if b.seeded {
-                let previous = match event.update.side {
-                    Side::Buy => &b.ask.previous,
-                    Side::Sell => &b.bid.previous,
-                };
-                b.packet.trade(event, previous);
+                let mut execution = Execution::new(&event.update);
+                if b.packet.linked.is_none() {
+                    b.update(event.feed, None, false, Some(&mut execution));
+                }
+                if b.seeded {
+                    b.packet.trade(event, execution);
+                }
             }
         })
     }
@@ -696,6 +697,25 @@ mod tests {
         assert_eq!(num(&g, "cancel"), 3.);
         assert_eq!(num(&g, "all"), 10.);
         assert!((num(&g, "normalized") - 202. / 4020. - 101. / 3818.).abs() < 1e-12);
+    }
+
+    #[test]
+    fn sweep_counts_only_unmatched_prices_even_when_print_is_outside_window() {
+        for n in [1, 2] {
+            let (mut g, mut f) = build(n);
+            let t = TradeUpdate::new(2, Side::Buy, 102., 3.);
+            assert!(f.apply_trade_impact(&t));
+            g.on_trade_update(&FeedTradeUpdate::new(&f, t));
+            assert_eq!(num(&g, "ask"), 10.);
+            g.on_book_update(&FeedBookUpdate::synthetic(&f, 2));
+            assert_eq!(num(&g, "ask"), 10.);
+            assert_eq!(num(&g, "all"), if n == 1 { 10. } else { 13. });
+            let depth = if n == 1 { 2010. } else { 4020. };
+            assert!((num(&g, "normalized") - 1010. / depth).abs() < 1e-12);
+            g.on_after_packet();
+            ask(&mut g, &mut f, 102., 5.);
+            assert_eq!(num(&g, "ask"), 2.);
+        }
     }
 
     #[test]

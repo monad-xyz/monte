@@ -56,6 +56,8 @@ denominator for the whole batch.
 
 With `passive_only=True`, an aggressive buy matches a reduction on the ask
 and a sell matches a reduction on the bid, at the exact execution price.
+For example, if a buy at 102 also clears five units at 101, those five
+units count as withdrawals even when 102 is outside the tracked window.
 Either callback may arrive first. A trade alone contributes zero. An
 ordinary reduction is visible immediately and a later match revises it
 using the original depth. Matches consume quantities in arrival order at
@@ -81,10 +83,12 @@ holding 10 units. Total notional depth is 4,020.
 ## Callbacks and validity
 
 - There are no Signal dependencies. Book callbacks supply displayed depth.
-  Single-level updates strictly behind a full window can skip the comparison.
-  The trade subscription is active only for passive attribution. Synthetic
-  book callbacks then refresh the cached book without counting trade impact
-  twice. Loss of a valid best bid or ask still invalidates the Signal.
+  A change strictly behind a full window can skip the comparison when it
+  affects only that price. Moving an order or removing crossed quotes can
+  change other prices too, so the Signal checks both sides in those cases.
+- Only passive attribution subscribes to trades. If the feed applies a trade
+  before the book update arrives, the trade callback accounts for the changes
+  immediately. The following synthetic book callback leaves them unchanged.
 - The Signal starts invalid. The first valid book seeds at zero. Missing or
   crossed quotes discard packet activity and pending matches. A valid book
   restores a zero baseline. A snapshot also starts a new baseline, even

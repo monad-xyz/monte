@@ -34,7 +34,7 @@ mod matching;
 
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
-use super::passive_flow::{BboState, Level, Unit, consume_quantity, valid_book_bbo, visit_levels};
+use super::passive_flow::{BboState, Execution, Level, Unit, valid_book_bbo, visit_levels};
 use matching::{Packet, Removal};
 use monte_config::SignalConfig;
 use monte_core::{InstrumentId, Side, SignalId};
@@ -278,24 +278,18 @@ impl Signal for PassiveOfiImpulseSignal {
         if self.component.is_add_only() {
             return SignalUpdate::none();
         }
-        let level = Level::execution(trade.side, trade.price);
-        let mut qty = trade.size;
+        let mut execution = Execution::new(trade);
         let mut change = 0.;
-        if in_scope {
-            // Leading feeds can sweep stale levels en route to the print.
-            // Only the executed price participates in the synthetic match.
-            let mut passive = 0.;
-            for &removal in &self.book.borrow().removals {
-                let mut residual = removal.qty;
-                if removal.level == level {
-                    consume_quantity(&mut residual, &mut qty, removal.before);
-                }
-                passive += removal.selected(self.component) * (residual / removal.qty);
-            }
-            if passive != 0. && self.denominator(delta) > 0. {
-                change += apply_power(passive / self.denominator(delta), self.power);
-            }
+        let mut passive = 0.;
+        for &removal in &self.book.borrow().removals {
+            let residual = execution.residual(removal.level, removal.before, removal.qty);
+            passive += removal.selected(self.component) * (residual / removal.qty);
         }
+        if passive != 0. && self.denominator(delta) > 0. {
+            change += apply_power(passive / self.denominator(delta), self.power);
+        }
+        let level = execution.level;
+        let mut qty = execution.remaining;
         // A prior reduction can move the price out of the current band.
         // Its original scope and weight still apply.
         change += self.packet.match_book(level, &mut qty, self.power);

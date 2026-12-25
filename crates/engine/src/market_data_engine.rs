@@ -1400,6 +1400,7 @@ impl MarketDataEngine {
             }
             removals
         };
+        let changed_other_levels = removals.is_some();
         self.keep_stale_order_removals(removals.into_iter().collect());
         #[cfg(feature = "profiling")]
         if let Some(elapsed) = feed_mutate_elapsed {
@@ -1410,7 +1411,8 @@ impl MarketDataEngine {
             let elapsed = feed_start.elapsed();
             self.profile.feed_apply.record(elapsed);
         }
-        let feed_update = FeedBookUpdate::new(self.feeds.at(instrument), update);
+        let mut feed_update = FeedBookUpdate::new(self.feeds.at(instrument), update);
+        feed_update.changed_other_levels = changed_other_levels;
         #[cfg(feature = "profiling")]
         let signal_graph_start = self.profile.enabled().then(Instant::now);
         match out {
@@ -1502,6 +1504,7 @@ impl MarketDataEngine {
             }
             removals
         };
+        let changed_other_levels = update.previous_order_price.is_some() || !removals.is_empty();
         self.keep_stale_order_removals(removals);
         #[cfg(feature = "profiling")]
         if let Some(elapsed) = feed_mutate_elapsed {
@@ -1513,6 +1516,7 @@ impl MarketDataEngine {
             self.profile.feed_apply.record(elapsed);
         }
         let mut feed_update = FeedBookUpdate::new(self.feeds.at(instrument), book_update);
+        feed_update.changed_other_levels = changed_other_levels;
         feed_update.is_trade_order = is_trade_order;
         #[cfg(feature = "profiling")]
         let signal_graph_start = self.profile.enabled().then(Instant::now);
@@ -2025,6 +2029,77 @@ mod aggregate_books_for_tests {
             asks: vec![FeedBookLevel::aggregate(101.0, 2.0)],
             curves: None,
         });
+    }
+
+    fn activity_engine(instrument: &str) -> MarketDataEngine {
+        let signals: Vec<SignalConfig> = serde_json::from_value(json!([
+            {"id":"cancel", "type":"BookActivityImpulse", "instrument":instrument,
+             "levels":1, "unit":"base"},
+            {"id":"normalized", "type":"BookActivityImpulse", "instrument":instrument,
+             "levels":1, "unit":"normalized"}
+        ]))
+        .unwrap();
+        let feeds: Vec<FeedConfig> =
+            serde_json::from_value(json!([{"instrument":instrument}])).unwrap();
+        let mut engine = MarketDataEngine::from_signal_configs_and_feeds(
+            &signals,
+            &feeds,
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+        engine.on_book_snapshot(BookSnapshot::new(
+            1,
+            InstrumentId::from(instrument),
+            vec![FeedBookLevel::aggregate(100., 10.)],
+            vec![
+                FeedBookLevel::aggregate(101., 10.),
+                FeedBookLevel::aggregate(102., 10.),
+            ],
+        ));
+        engine
+    }
+
+    fn activity(engine: &MarketDataEngine, id: &str) -> f64 {
+        let snapshot = engine.signal_snapshot(&SignalId::from(id)).unwrap();
+        assert!(snapshot.is_valid);
+        let monte_signals::SignalValue::Number(value) = snapshot.value else {
+            panic!()
+        };
+        value
+    }
+
+    #[test]
+    fn uncrossing_refreshes_the_opposite_window() {
+        use monte_core::Side;
+        let instrument = "COINBASE.ETHUSD";
+        let mut engine = activity_engine(instrument);
+        engine.on_book_update(instrument, BookUpdate::new(2, Side::Buy, 101.5, 0., 10.));
+        assert_eq!(activity(&engine, "cancel"), 10.);
+        assert!((activity(&engine, "normalized") - 1010. / 2035.).abs() < 1e-12);
+        engine.on_after_packet();
+        engine.on_book_update(instrument, BookUpdate::new(3, Side::Sell, 102., 10., 6.));
+        assert_eq!(activity(&engine, "cancel"), 4.);
+    }
+
+    #[test]
+    fn moving_order_beyond_window_still_removes_old_best() {
+        use monte_core::Side;
+        let instrument = "KURU2.MONUSDC";
+        let mut engine = activity_engine(instrument);
+        engine.on_order_book_update(
+            instrument,
+            OrderBookUpdate::new(BookUpdate::new(2, Side::Buy, 100.5, 0., 5.), "id", 5.),
+        );
+        engine.on_after_packet();
+        engine.on_order_book_update(
+            instrument,
+            OrderBookUpdate::new(BookUpdate::new(3, Side::Buy, 98., 0., 5.), "id", 5.)
+                .with_previous_order_location(Side::Buy, 100.5),
+        );
+        assert_eq!(activity(&engine, "cancel"), 5.);
+        engine.on_after_packet();
+        engine.on_book_update(instrument, BookUpdate::new(4, Side::Buy, 100., 10., 8.));
+        assert_eq!(activity(&engine, "cancel"), 2.);
     }
 
     #[test]
