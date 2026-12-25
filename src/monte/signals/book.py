@@ -396,8 +396,8 @@ class BookActivityImpulse(Signal):
             raise ValueError("instrument must be a non-empty string")
         if not isinstance(metric, str) or metric not in self._METRICS:
             raise ValueError(f"metric must be one of {sorted(self._METRICS)}")
-        if isinstance(levels, bool) or not isinstance(levels, int) or not 1 <= levels <= 50:
-            raise ValueError("levels must be an integer between 1 and 50")
+        if isinstance(levels, bool) or not isinstance(levels, int) or not 1 <= levels <= 20:
+            raise ValueError("levels must be an integer between 1 and 20")
         if unit not in ("normalized", "base", "notional"):
             raise ValueError("unit must be normalized, base, or notional")
         if not isinstance(passive_only, bool):

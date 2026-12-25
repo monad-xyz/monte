@@ -1074,13 +1074,23 @@ impl MarketDataEngine {
         let feed_start = profiling_enabled.then(Instant::now);
         #[cfg(feature = "profiling")]
         let mut feed_mutate_elapsed: Option<Duration> = None;
-        let (book_cleaned, removals) = {
+        let (book_cleaned, book_reduction, removals) = {
             let clean_book =
                 book_trade && self.feeds.should_apply_trade_impact_at(instrument, header);
             let feed = self.feeds.at_mut(instrument);
             #[cfg(feature = "profiling")]
             let mutate_start = profiling_enabled.then(Instant::now);
-            let mut book_cleaned = clean_book && feed.apply_trade_impact(&update);
+            let mut book_cleaned = false;
+            let mut book_reduction = 0.0;
+            if clean_book {
+                let resting = match update.side {
+                    monte_core::Side::Buy => monte_core::Side::Sell,
+                    monte_core::Side::Sell => monte_core::Side::Buy,
+                };
+                let before = feed.quantity_at(resting, update.price);
+                book_cleaned = feed.apply_trade_impact(&update);
+                book_reduction = before - feed.quantity_at(resting, update.price);
+            }
             let removals = remove_stale_orders(
                 feed,
                 update.timestamp,
@@ -1091,7 +1101,7 @@ impl MarketDataEngine {
             if let Some(mutate_start) = mutate_start {
                 feed_mutate_elapsed = Some(mutate_start.elapsed());
             }
-            (book_cleaned, removals)
+            (book_cleaned, book_reduction, removals)
         };
         self.keep_stale_order_removals(removals);
         #[cfg(feature = "profiling")]
@@ -1104,7 +1114,8 @@ impl MarketDataEngine {
             self.profile.feed_apply.record(elapsed);
         }
         let timestamp = update.timestamp;
-        let feed_update = FeedTradeUpdate::new(self.feeds.at(instrument), update);
+        let mut feed_update = FeedTradeUpdate::new(self.feeds.at(instrument), update);
+        feed_update.book_reduction = book_reduction;
         #[cfg(feature = "profiling")]
         let signal_graph_start = self.profile.enabled().then(Instant::now);
         match out {
@@ -1492,17 +1503,21 @@ impl MarketDataEngine {
         let feed_start = profiling_enabled.then(Instant::now);
         #[cfg(feature = "profiling")]
         let mut feed_mutate_elapsed: Option<Duration> = None;
-        let removals = {
+        let (removals, order_move) = {
             let feed = self.feeds.at_mut(instrument);
             #[cfg(feature = "profiling")]
             let mutate_start = profiling_enabled.then(Instant::now);
+            let mut order_move = order_move_levels(feed, &update);
             feed.apply_order_book_update(&update);
             let removals = remove_stale_orders(feed, update.book_update.timestamp, evidence);
+            for level in order_move.iter_mut().flatten() {
+                level.qty_after = feed.quantity_at(level.side, level.price);
+            }
             #[cfg(feature = "profiling")]
             if let Some(mutate_start) = mutate_start {
                 feed_mutate_elapsed = Some(mutate_start.elapsed());
             }
-            removals
+            (removals, order_move)
         };
         let changed_other_levels = update.previous_order_price.is_some() || !removals.is_empty();
         self.keep_stale_order_removals(removals);
@@ -1517,6 +1532,7 @@ impl MarketDataEngine {
         }
         let mut feed_update = FeedBookUpdate::new(self.feeds.at(instrument), book_update);
         feed_update.changed_other_levels = changed_other_levels;
+        feed_update.order_move = order_move;
         feed_update.is_trade_order = is_trade_order;
         #[cfg(feature = "profiling")]
         let signal_graph_start = self.profile.enabled().then(Instant::now);
@@ -1934,6 +1950,20 @@ fn remove_stale_orders(
         .collect()
 }
 
+/// The levels an order is about to leave and join, with the quantity `feed`
+/// holds at each before the move. Venue updates describe only the new price.
+fn order_move_levels(feed: &Feed, update: &OrderBookUpdate) -> Option<[BookUpdate; 2]> {
+    let new = &update.book_update;
+    let old = (update.previous_order_side?, update.previous_order_price?);
+    if old == (new.side, new.price) {
+        return None;
+    }
+    Some([old, (new.side, new.price)].map(|(side, price)| {
+        let quantity = feed.quantity_at(side, price);
+        BookUpdate::new(new.timestamp, side, price, quantity, quantity)
+    }))
+}
+
 #[cfg(test)]
 mod depth_cap_tests {
     use super::*;
@@ -2035,6 +2065,8 @@ mod aggregate_books_for_tests {
         let signals: Vec<SignalConfig> = serde_json::from_value(json!([
             {"id":"cancel", "type":"BookActivityImpulse", "instrument":instrument,
              "levels":1, "unit":"base"},
+            {"id":"add", "type":"BookActivityImpulse", "instrument":instrument,
+             "metric":"gross_add", "levels":1, "unit":"base"},
             {"id":"normalized", "type":"BookActivityImpulse", "instrument":instrument,
              "levels":1, "unit":"normalized"}
         ]))
@@ -2100,6 +2132,55 @@ mod aggregate_books_for_tests {
         engine.on_after_packet();
         engine.on_book_update(instrument, BookUpdate::new(4, Side::Buy, 100., 10., 8.));
         assert_eq!(activity(&engine, "cancel"), 2.);
+    }
+
+    #[test]
+    fn moving_order_across_the_window_edge_counts_both_prices() {
+        use monte_core::Side;
+        let instrument = "XNAS.DBMBO.SPY";
+        // (new price, quantity already there, other orders left at the old price)
+        for (price, resting, left) in [(100.7, 0., 0.), (100.7, 0., 3.), (100.2, 10., 0.)] {
+            let mut engine = activity_engine(instrument);
+            let mut place = |id: &str, price, qty| {
+                if qty > 0. {
+                    engine.on_order_book_update(
+                        instrument,
+                        OrderBookUpdate::new(
+                            BookUpdate::new(2, Side::Buy, price, 0., qty),
+                            id,
+                            qty,
+                        ),
+                    );
+                }
+            };
+            place("resting", price, resting);
+            place("left", 100.5, left);
+            place("moved", 100.5, 5.);
+            engine.on_after_packet();
+            engine.on_order_book_update(
+                instrument,
+                OrderBookUpdate::new(
+                    BookUpdate::new(3, Side::Buy, price, resting, resting + 5.),
+                    "moved",
+                    5.,
+                )
+                .with_previous_order_location(Side::Buy, 100.5),
+            );
+            assert_eq!(activity(&engine, "cancel"), 5., "{price} {left}");
+            assert_eq!(activity(&engine, "add"), 5., "{price} {left}");
+        }
+    }
+
+    #[test]
+    fn print_beyond_window_does_not_absorb_a_later_cancel() {
+        use monte_core::Side;
+        let instrument = "BINANCE.MONUSDTP";
+        let mut engine = activity_engine(instrument);
+        // Clears 10 at 101 and takes 3 of the 10 at 102, outside the window.
+        engine.on_trade_update(instrument, TradeUpdate::new(2, Side::Buy, 102., 3.));
+        assert_eq!(activity(&engine, "cancel"), 10.);
+        engine.on_book_update(instrument, BookUpdate::new(2, Side::Sell, 102., 7., 5.));
+        assert_eq!(activity(&engine, "cancel"), 12.);
     }
 
     #[test]

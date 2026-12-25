@@ -9,8 +9,15 @@ use crate::{
 };
 use monte_config::SignalConfig;
 use monte_core::{InstrumentId, Side, SignalId};
-use monte_feed::{BookUpdate, Feed, FeedBookUpdate, FeedMultiLevelBookUpdate, FeedTradeUpdate};
+use monte_feed::{
+    BookUpdate, Feed, FeedBookUpdate, FeedMultiLevelBookUpdate, FeedTradeUpdate,
+    MIN_RETAINED_LEVELS,
+};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+
+/// The feed's depth cap can drop any level past this many on a side, which
+/// would look like a cancellation. A window no deeper never sees that.
+const MAX_LEVELS: usize = MIN_RETAINED_LEVELS;
 
 #[derive(Clone, Copy)]
 enum Metric {
@@ -207,7 +214,7 @@ impl Window {
         &mut self,
         n: usize,
         sync: bool,
-        batch: &[BookUpdate],
+        explicit: &[BookUpdate],
         mut change: impl FnMut(Side, f64, f64, f64),
     ) {
         if !sync {
@@ -226,16 +233,17 @@ impl Window {
                 self.current.iter().copied(),
                 |p, mut before, mut after| {
                     // A missing price outside a full window may still be resting.
-                    // Only explicit changes count. Repeated prices in one batch
-                    // contribute once, from their first quantity to their last.
+                    // Only explicit changes count, from a batch or an order
+                    // move. Repeated prices in one batch contribute once, from
+                    // their first quantity to their last.
                     let matches = |u: &&BookUpdate| u.side == side && u.price == p;
                     if before == 0. && outside(&self.previous, p) {
-                        let Some(first) = batch.iter().find(matches) else {
+                        let Some(first) = explicit.iter().find(matches) else {
                             return;
                         };
                         before = first.qty_before;
                     } else if after == 0. && outside(&self.current, p) {
-                        let Some(last) = batch.iter().rfind(matches) else {
+                        let Some(last) = explicit.iter().rfind(matches) else {
                             return;
                         };
                         after = last.qty_after.max(0.);
@@ -266,11 +274,10 @@ impl Book {
         &mut self,
         feed: &Feed,
         touched: Option<(Side, f64)>,
-        batch: Option<&FeedMultiLevelBookUpdate>,
+        explicit: &[BookUpdate],
+        snapshot: bool,
         mut execution: Option<&mut Execution>,
     ) {
-        let snapshot = batch.is_some_and(|b| b.is_snapshot);
-        let updates = batch.map_or(&[][..], |b| b.updates.as_slice());
         if snapshot {
             self.packet.clear();
         }
@@ -349,10 +356,10 @@ impl Book {
             }
         };
         if bids {
-            self.bid.advance::<true>(n, sync, updates, &mut change);
+            self.bid.advance::<true>(n, sync, explicit, &mut change);
         }
         if asks {
-            self.ask.advance::<false>(n, sync, updates, change);
+            self.ask.advance::<false>(n, sync, explicit, change);
         }
         self.seeded = true;
     }
@@ -378,8 +385,8 @@ impl SignalFactory for BookActivityFactory {
             return Err(invalid("instrument", "must be a non-empty string"));
         }
         let instrument = InstrumentId::from(instrument.trim());
-        if !(1..=50).contains(&levels) {
-            return Err(invalid("levels", "must be between 1 and 50"));
+        if !(1..=MAX_LEVELS).contains(&levels) {
+            return Err(invalid("levels", &format!("must be between 1 and {MAX_LEVELS}")));
         }
         let metric = match config
             .params
@@ -497,7 +504,8 @@ impl Signal for Output {
             b.update(
                 event.feed,
                 touched.filter(|_| !event.changed_other_levels),
-                None,
+                event.order_move.as_ref().map_or(&[], |levels| levels),
+                false,
                 None,
             );
         })
@@ -508,7 +516,7 @@ impl Signal for Output {
         ctx: &SignalContext,
         event: &FeedMultiLevelBookUpdate,
     ) -> SignalUpdate {
-        self.apply(ctx, |b| b.update(event.feed, None, Some(event), None))
+        self.apply(ctx, |b| b.update(event.feed, None, &event.updates, event.is_snapshot, None))
     }
 
     fn on_trade_update(&mut self, ctx: &SignalContext, event: &FeedTradeUpdate) -> SignalUpdate {
@@ -516,7 +524,17 @@ impl Signal for Output {
             if b.seeded {
                 let mut execution = Execution::new(&event.update);
                 if b.packet.linked.is_none() {
-                    b.update(event.feed, None, None, Some(&mut execution));
+                    b.update(event.feed, None, &[], false, Some(&mut execution));
+                    // The window never held the printed price, but the feed
+                    // did. That part of the print is already accounted for.
+                    if execution.remaining == event.update.size {
+                        let mut reduction = event.book_reduction;
+                        consume_quantity(
+                            &mut reduction,
+                            &mut execution.remaining,
+                            event.book_reduction,
+                        );
+                    }
                 }
                 if b.seeded {
                     b.packet.trade(event, execution);
@@ -865,11 +883,14 @@ mod tests {
             let _ = factory.build(&config).unwrap();
         }
         assert_eq!(factory.books.len(), 4);
+        let mut deepest = base.clone();
+        deepest.params.insert("levels".into(), json!(20));
+        assert!(factory.build(&deepest).is_ok());
         for (key, value) in [
             ("metric", json!("bad")),
             ("unit", json!(false)),
             ("levels", json!(0)),
-            ("levels", json!(51)),
+            ("levels", json!(21)),
             ("passive_only", json!(1)),
         ] {
             let mut config = base.clone();

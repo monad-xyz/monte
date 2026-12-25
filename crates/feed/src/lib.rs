@@ -45,7 +45,7 @@ pub const DEFAULT_MAX_BOOK_DEPTH_BPS: f64 = 200.0;
 
 /// A side is never cut below this many levels, however wide it is. A thin
 /// side is cheap to hold whole and is the one a cut would hurt.
-const MIN_RETAINED_LEVELS: usize = 20;
+pub const MIN_RETAINED_LEVELS: usize = 20;
 
 /// Level updates a feed applies before it counts as seeded, for venues that
 /// send a snapshot only on subscribe. See `Feed::is_valid`.
@@ -741,6 +741,14 @@ impl Feed {
         self.blockchain_attrs
             .as_ref()
             .and_then(|attrs| attrs.transaction_hash.as_deref())
+    }
+
+    /// Quantity resting at `price`, zero when the feed holds no such level.
+    pub fn quantity_at(&self, side: Side, price: f64) -> f64 {
+        match side {
+            Side::Buy => self.buy_book.quantity_at(price),
+            Side::Sell => self.sell_book.quantity_at(price),
+        }
     }
 
     pub fn best_bid(&self) -> Option<AggregateBookLevel> {
@@ -1603,6 +1611,9 @@ pub struct FeedBookUpdate<'a> {
     pub is_synthetic: bool,
     /// The source price alone cannot describe a move, uncrossing, or batch.
     pub changed_other_levels: bool,
+    /// For an order that changed price or side, the old and new levels with
+    /// the feed's own quantities before and after the move.
+    pub order_move: Option<[BookUpdate; 2]>,
     /// The engine will dispatch the linked execution immediately after this update.
     pub is_trade_order: bool,
     pub timestamp: Timestamp,
@@ -1616,6 +1627,7 @@ impl<'a> FeedBookUpdate<'a> {
             update: Some(update),
             is_trade_order: false,
             changed_other_levels: false,
+            order_move: None,
             is_synthetic: false,
             timestamp,
         }
@@ -1627,6 +1639,7 @@ impl<'a> FeedBookUpdate<'a> {
             update: None,
             is_trade_order: false,
             changed_other_levels: true,
+            order_move: None,
             is_synthetic: true,
             timestamp,
         }
@@ -1667,6 +1680,7 @@ impl<'a> FeedMultiLevelBookUpdate<'a> {
             feed: self.feed,
             update: self.updates.last().cloned(),
             changed_other_levels: true,
+            order_move: None,
             is_trade_order: false,
             is_synthetic: false,
             timestamp: self.timestamp,
@@ -1680,11 +1694,18 @@ impl<'a> FeedMultiLevelBookUpdate<'a> {
 pub struct FeedTradeUpdate<'a> {
     pub feed: &'a Feed,
     pub update: TradeUpdate,
+    /// Quantity the feed already removed at the trade's price, on a venue
+    /// whose trades lead its book. Zero when the trade left that level alone.
+    pub book_reduction: f64,
 }
 
 impl<'a> FeedTradeUpdate<'a> {
     pub fn new(feed: &'a Feed, update: TradeUpdate) -> Self {
-        Self { feed, update }
+        Self {
+            feed,
+            update,
+            book_reduction: 0.0,
+        }
     }
 }
 

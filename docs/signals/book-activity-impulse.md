@@ -24,7 +24,7 @@ print(withdrawals.id, replenishment.id, net.id)
 | --- | --- | --- | --- |
 | `instrument` | `str` | required | Nonempty instrument ID. |
 | `metric` | `str` | `"gross_cancel"` | One of the seven outputs below. |
-| `levels` | `int` | `3` | Number of best prices to track on each side, from 1 to 50. All ranks have equal weight. |
+| `levels` | `int` | `3` | Number of best prices to track on each side, from 1 to 20. All ranks have equal weight. |
 | `unit` | `str` | `"normalized"` | `"base"` for quantity, `"notional"` for quantity times price, or `"normalized"` for a fraction of displayed depth. |
 | `passive_only` | `bool` | `True` | Deduct aggressive executions matched to book reductions in this packet. With `False`, count all visible reductions, including synthetic trade impact. |
 
@@ -45,14 +45,18 @@ The Signal compares prices in the previous and current top `levels` on
 each side. An increase at a price is an addition. A decrease is a potential
 cancellation. Moving into or out of the tracked window alone contributes
 nothing. When a side has fewer than `levels` prices, all its visible depth
-is tracked.
+is tracked. The limit of 20 matches the depth every feed keeps, so a level
+the feed drops for being far from the midpoint is never counted as a
+cancellation.
 
 If a batch changes a price that enters or leaves the window, the Signal
 counts the change from its quantity before the batch to its final quantity.
 For example, with `levels=1`, suppose the best bid has 10 units at 100.
 A batch adds 8 units at 101 and cuts the bid at 100 to 4. The Signal counts
 8 added and 6 removed. If the bid at 100 had stayed at 10, the Signal would
-count only the 8 added.
+count only the 8 added. Moving an order works the same way: its quantity
+counts as removed at the old price and added at the new one, provided each
+price is in the window before or after the move.
 
 For normalized output, sum price times quantity over both sides' tracked
 levels before and after each update. Divide each notional change by the
@@ -64,6 +68,8 @@ With `passive_only=True`, an aggressive buy matches a reduction on the ask
 and a sell matches a reduction on the bid, at the exact execution price.
 For example, if a buy at 102 also clears five units at 101, those five
 units count as withdrawals even when 102 is outside the tracked window.
+The buy uses up the quantity it took at 102, so a later cancellation there
+still counts.
 Either callback may arrive first. A trade alone contributes zero. An
 ordinary reduction is visible immediately and a later match revises it
 using the original depth. Matches consume quantities in arrival order at

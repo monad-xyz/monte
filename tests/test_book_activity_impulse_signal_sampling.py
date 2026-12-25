@@ -57,7 +57,7 @@ class BookActivityImpulseTests(unittest.TestCase):
 
     def test_bad_parameters(self):
         for kwargs in (
-            dict(metric="cancel"), dict(levels=0), dict(levels=51), dict(levels=True),
+            dict(metric="cancel"), dict(levels=0), dict(levels=21), dict(levels=True),
             dict(levels=1.5), dict(unit="usd"), dict(passive_only=1),
         ):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
