@@ -36,11 +36,8 @@ impl BinanceOrders {
         }
     }
 
-    /// Record what recovery's order query showed for `internal_order_id`,
-    /// and return the order to settle it as. A USD-M parent whose in-place
-    /// modify was in flight is the child's once the query shows Binance
-    /// applied it: a total above the parent's could only come from the modify,
-    /// and its fills, possibly past the parent's size, then go to the child.
+    /// A USD-M modify keeps both venue IDs. Resolve a changed limit price
+    /// or total quantity before replaying trades against the shared order ID.
     pub(crate) fn resolve_rest_status(
         &mut self,
         internal_order_id: &InternalOrderId,
@@ -52,10 +49,16 @@ impl BinanceOrders {
             .orig_qty
             .as_deref()
             .and_then(|q| self.units.qty_from_str(q).ok());
-        let applied = orig_qty.is_some_and(|total| {
-            self.orders
-                .get(internal_order_id)
-                .is_some_and(|parent| total > parent.live.quantity())
+        let price_ticks = status
+            .price
+            .as_deref()
+            .and_then(|p| self.units.price_from_str(p).ok())
+            .filter(|&p| p > 0);
+        let applied = self.orders.get(internal_order_id).is_some_and(|parent| {
+            orig_qty.is_some_and(|total| total != parent.live.quantity())
+                || price_ticks.is_some_and(|ticks| {
+                    parent.price_ticks.is_some_and(|parent_ticks| ticks != parent_ticks)
+                })
         });
         let (owner, events) = match self.in_flight_modify_child(internal_order_id) {
             Some(child_id) if applied => {

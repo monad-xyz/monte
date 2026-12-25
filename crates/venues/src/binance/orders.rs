@@ -366,6 +366,7 @@ impl BinanceOrders {
         }
         let price = request.price;
         let price_str = self.units.format_price(price).map_err(reject)?;
+        let price_ticks = self.units.price_from_str(&price_str).ok();
         let (qty_steps, qty_str) = self.units.format_quantity(request.quantity).map_err(reject)?;
         self.units
             .check_notional(price, request.quantity)
@@ -413,7 +414,7 @@ impl BinanceOrders {
             ),
             client_order_id: cloid.clone(),
             post_only: request.post_only,
-            price_ticks: None,
+            price_ticks,
             cancel_all_followup: false,
             order_id: None,
             placing: true,
@@ -524,6 +525,7 @@ impl BinanceOrders {
         }
         let price = request.submit.price;
         let price_str = self.units.format_price(price).map_err(reject_pair)?;
+        let price_ticks = self.units.price_from_str(&price_str).ok();
         let (qty_steps, qty_str) = self
             .units
             .format_quantity(request.submit.quantity)
@@ -579,7 +581,7 @@ impl BinanceOrders {
                     ),
                     client_order_id: child_cloid.clone(),
                     post_only: request.submit.post_only,
-                    price_ticks: None,
+                    price_ticks,
                     cancel_all_followup: false,
                     order_id: None,
                     placing: true,
@@ -631,7 +633,7 @@ impl BinanceOrders {
                     ),
                     client_order_id: parent_cloid,
                     post_only: request.submit.post_only,
-                    price_ticks: None,
+                    price_ticks,
                     cancel_all_followup: false,
                     order_id: parent_oid,
                     placing: true,

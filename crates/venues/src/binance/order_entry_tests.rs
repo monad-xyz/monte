@@ -2088,35 +2088,40 @@ fn rest_status(status: &str, orig_qty: &str, executed: u64) -> super::orders::Re
     }
 }
 
-/// A modify that shrank the order went through during a disconnect and the
-/// smaller order filled. Recovery books the fills on the parent, which no fill
-/// shows complete, so the `FILLED` status ends it rather than leaving the
-/// strategy thinking it rests.
 #[test]
-fn recovery_ends_an_order_a_hidden_modify_shrank_and_filled() {
-    let (mut orders, _, _) = perp_orders_with_modify_in_flight(0.010, 0.004);
-    let (settle_as, events) = orders
-        .resolve_rest_status(
-            &InternalOrderId::from("p1"),
-            &rest_status("FILLED", "0.004", 4),
-            4_000,
-        )
+fn recovery_books_hidden_price_changes_and_shrinks_on_the_modify_child() {
+    for (qty, total, price, steps) in [
+        (0.010, "0.010", Some("81000.00"), 10),
+        (0.004, "0.004", None, 4),
+    ] {
+        let (mut orders, _, _) = perp_modify_at_price(0.010, qty, 81000.);
+        let mut status = rest_status("FILLED", total, steps);
+        status.price = price.map(str::to_owned);
+        let (owner, events) = orders
+            .resolve_rest_status(&InternalOrderId::from("p1"), &status, 4_000)
+            .unwrap();
+        assert_eq!(owner.as_str(), "p2");
+        assert_eq!(summary(&events), ["CancelAccepted p1", "Accepted p2"]);
+        // Above the old buy limit by more than the execution price tolerance.
+        let mut trade = rest_trade(301, total);
+        trade.price = 81000.;
+        let fills = orders.settle_trades(&[trade], 5_000).unwrap();
+        assert_eq!(summary(&fills), [format!("Filled p2 {qty:.3} left_book=true")]);
+        assert!(orders.settle_order(&owner, &status, 6_000).is_empty());
+        assert!(!orders.has_open_orders());
+    }
+}
+
+#[test]
+fn recovery_keeps_an_unchanged_limit_on_the_parent() {
+    let (mut orders, _, _) = perp_orders_with_modify_in_flight(0.010, 0.010);
+    let mut status = rest_status("FILLED", "0.010", 10);
+    status.price = Some("80000.000".into());
+    let (owner, events) = orders
+        .resolve_rest_status(&InternalOrderId::from("p1"), &status, 4_000)
         .unwrap();
-    assert_eq!(settle_as.as_str(), "p1");
+    assert_eq!(owner.as_str(), "p1");
     assert!(events.is_empty());
-    let fills = orders
-        .settle_trades(&[rest_trade(301, "0.004")], 5_000)
-        .unwrap();
-    assert_eq!(summary(&fills), ["Filled p1 0.004 left_book=false"]);
-    let settled = orders.settle_order(&settle_as, &rest_status("FILLED", "0.004", 4), 6_000);
-    assert_eq!(
-        summary(&settled),
-        [
-            "CancelAccepted p1",
-            "Rejected p2 NotSent(\"modify interrupted by reconnect\")"
-        ]
-    );
-    assert!(!orders.has_open_orders());
 }
 
 /// The order filled while its modify was unanswered. Both share one client ID,
