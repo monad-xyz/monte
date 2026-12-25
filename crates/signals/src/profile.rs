@@ -96,6 +96,9 @@ pub struct SignalProfile {
     pub signal_valid_updates: TimedCounter,
     pub after_packet_callbacks: TimedCounter,
     pub after_packet_signal_changes: TimedCounter,
+    pub time_clock_callbacks: TimedCounter,
+    pub called_packets: u64,
+    last_packet_seq: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +148,7 @@ pub struct SignalGraphProfile {
     pub signal_valid_updates: TimedCounter,
     pub after_packet_callbacks: TimedCounter,
     pub after_packet_signal_changes: TimedCounter,
+    pub time_clock_callbacks: TimedCounter,
     pub context_refresh: TimedCounter,
     pub context_refresh_skipped: u64,
     pub book_event: SignalEventPhaseProfile,
@@ -152,6 +156,7 @@ pub struct SignalGraphProfile {
     pub scalar_event: SignalEventPhaseProfile,
     pub market_data_event: SignalEventPhaseProfile,
     pub signals: BTreeMap<SignalId, SignalProfile>,
+    packet_seq: u64,
 }
 
 #[cfg(feature = "profiling")]
@@ -162,6 +167,10 @@ impl SignalGraphProfile {
 
     pub(crate) fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
+    }
+
+    pub(crate) fn advance_packet_seq(&mut self) {
+        self.packet_seq = self.packet_seq.wrapping_add(1);
     }
 
     pub(crate) fn record_book_update(&mut self, elapsed: Duration) {
@@ -213,6 +222,15 @@ impl SignalGraphProfile {
             .record(elapsed);
     }
 
+    pub(crate) fn record_time_clock_callback(&mut self, id: &SignalId, elapsed: Duration) {
+        self.time_clock_callbacks.record(elapsed);
+        self.signals
+            .entry(id.clone())
+            .or_default()
+            .time_clock_callbacks
+            .record(elapsed);
+    }
+
     pub(crate) fn event_profile_mut(
         &mut self,
         event_kind: SignalEventKind,
@@ -226,6 +244,12 @@ impl SignalGraphProfile {
     }
 
     fn signal_profile(&mut self, id: &SignalId) -> &mut SignalProfile {
-        self.signals.entry(id.clone()).or_default()
+        let seq = self.packet_seq.wrapping_add(1);
+        let entry = self.signals.entry(id.clone()).or_default();
+        if entry.last_packet_seq != seq {
+            entry.last_packet_seq = seq;
+            entry.called_packets += 1;
+        }
+        entry
     }
 }

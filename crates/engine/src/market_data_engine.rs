@@ -405,6 +405,11 @@ impl MarketDataEngineProfile {
             "after_packet_signal_changes",
             &signal_graph.after_packet_signal_changes,
         );
+        write_counter_line(
+            &mut output,
+            "time_clock_callbacks",
+            &signal_graph.time_clock_callbacks,
+        );
         write_event_phase_profile(
             &mut output,
             "signal_graph_book_phases",
@@ -429,12 +434,14 @@ impl MarketDataEngineProfile {
                     + profile.signal_updates.count
                     + profile.signal_valid_updates.count
                     + profile.after_packet_callbacks.count
-                    + profile.after_packet_signal_changes.count;
+                    + profile.after_packet_signal_changes.count
+                    + profile.time_clock_callbacks.count;
                 let total = profile.feed_callbacks.total
                     + profile.signal_updates.total
                     + profile.signal_valid_updates.total
                     + profile.after_packet_callbacks.total
-                    + profile.after_packet_signal_changes.total;
+                    + profile.after_packet_signal_changes.total
+                    + profile.time_clock_callbacks.total;
                 (count > 0).then_some((id, profile, count, total))
             })
             .collect::<Vec<_>>();
@@ -450,7 +457,8 @@ impl MarketDataEngineProfile {
             for (id, profile, count, total) in signal_rows {
                 writeln!(
                     &mut output,
-                    "  {id}: count={count} total={} avg={}",
+                    "  {id}: count={count} packets={} total={} avg={}",
+                    profile.called_packets,
                     format_duration(total),
                     format_average(total, count),
                 )
@@ -484,6 +492,12 @@ impl MarketDataEngineProfile {
                     4,
                     "after_packet_signal_changes",
                     &profile.after_packet_signal_changes,
+                );
+                write_indented_profile_counter_line(
+                    &mut output,
+                    4,
+                    "time_clock_callbacks",
+                    &profile.time_clock_callbacks,
                 );
             }
         }
