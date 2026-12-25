@@ -645,6 +645,21 @@ class DeploymentServicesTests(unittest.TestCase):
                 self.assertEqual(validate(venue, 100), [])
                 self.assertIn("100 markets", " ".join(validate(venue, 101)))
 
+    def test_gum_markets_must_share_one_unit(self) -> None:
+        config = DeploymentConfig.from_dict({
+            "repo_path": "/srv/monte", "colo": "fal",
+            "recorders": [
+                {"name": f"gum-{symbol.lower()}", "binary": "gum_recorder",
+                 "instruments": [{"symbol": symbol}]}
+                for symbol in ("BTC", "ETH")
+            ],
+        })
+        errors = validate_deployment(config, repo_root=".")
+        self.assertEqual(
+            errors,
+            ["gum-btc and gum-eth both record GUM. Combine their instruments in one unit."],
+        )
+
     def test_resolving_recorders_take_their_venues_native_ids(self) -> None:
         for binary, valid, invalid in (
             ("cdc_recorder", {"instrument_name": "BTC_USD"}, {"instrument_name": ""}),
