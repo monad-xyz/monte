@@ -4144,7 +4144,7 @@ fn clmm_post_only_uses_the_snapped_edge_on_submit_and_replace() {
         for side in [Side::Buy, Side::Sell] {
             let instrument = "UNIV4.143.MONUSDC_500";
             let mut sim = level_simulator(instrument);
-            let price = |tick: f64| 1.0001_f64.powf(if inverted { -tick } else { tick });
+            let price = |tick: f64| libm::pow(1.0001, if inverted { -tick } else { tick });
             let below = (side == Side::Buy) ^ inverted;
             let spot = price(0.25);
             let bid = price(if inverted { 1.0 } else { 0.0 });
