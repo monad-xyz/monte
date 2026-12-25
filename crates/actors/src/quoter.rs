@@ -651,12 +651,8 @@ fn same_grid_value(a: f64, b: f64) -> bool {
 }
 
 fn same_quote(order: &RestingOrder, desired_price: f64, desired_quantity: f64) -> bool {
-    nearly_equal(order.price, desired_price)
-        && nearly_equal(order.remaining_quantity, desired_quantity)
-}
-
-fn nearly_equal(left: f64, right: f64) -> bool {
-    (left - right).abs() <= 1e-9
+    same_grid_value(order.price, desired_price)
+        && (order.remaining_quantity - desired_quantity).abs() <= 1e-9
 }
 
 fn has_pending_submit(ctx: &ActorContext, side: Side) -> bool {
