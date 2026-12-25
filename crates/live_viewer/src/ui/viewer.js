@@ -1180,7 +1180,9 @@ async function selectLogStrategy(strategyId) {
   await loadLogHistory();
 }
 
-async function loadLogHistory() {
+/// `stale` holds the lines shown before a reconnect. The viewer may have
+/// restarted, and a new process numbers its lines from 1 again.
+async function loadLogHistory(stale = new Set()) {
   if (!logStrategyId) return;
   const strategyId = logStrategyId;
   const token = ++logRequestToken;
@@ -1192,7 +1194,7 @@ async function loadLogHistory() {
     // Lines that streamed in while the request was out are newer than its last line.
     const history = body.lines || [];
     const lastId = history.length > 0 ? history[history.length - 1].id : 0;
-    logLines = history.concat(logLines.filter(line => line.id > lastId)).slice(-LOG_LINE_LIMIT);
+    logLines = history.concat(logLines.filter(line => !stale.has(line) && line.id > lastId)).slice(-LOG_LINE_LIMIT);
     renderLog();
   } catch (error) {
     if (token !== logRequestToken) return;
@@ -2470,7 +2472,7 @@ function syncLadderSubscriptions() {
     render();
   });
   events.addEventListener("open", () => {
-    loadLogHistory();
+    loadLogHistory(new Set(logLines));
     loadChartHistory();
   });
 
