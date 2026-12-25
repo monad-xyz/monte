@@ -465,6 +465,38 @@ fn nan_and_inf_invalidate_comparisons_not_sign_and_clamp() {
 }
 
 #[test]
+fn math_functions_handle_extremes_and_invalid_intermediates() {
+    let ctx = SignalContext::new(Default::default(), vec![]);
+    let eval = |formula| parse_expression(formula).unwrap().eval(&ctx, &[]);
+
+    assert_eq!(eval("expm1(1e-20)"), Some(1e-20));
+    assert_eq!(eval("asinh(-1e-20)"), Some(-1e-20));
+    assert_eq!(eval("hypot(3, -4)"), Some(5.0));
+    assert_eq!(eval("hypot(1e200, 0)"), Some(1e200));
+    assert_eq!(eval("round(-2.5)"), Some(-3.0));
+    assert_eq!(eval("round(2.5)"), Some(3.0));
+    assert_eq!(eval("ceil(-2.5)"), Some(-2.0));
+    assert_eq!(eval("log2(8)"), Some(3.0));
+    assert_eq!(eval("sigmoid(-1000)"), Some(0.0));
+    assert_eq!(eval("sigmoid(1000)"), Some(1.0));
+    assert_eq!(eval("softplus(1000)"), Some(1000.0));
+    assert_eq!(eval("softplus(-1000)"), Some(0.0));
+    assert!(eval("softplus(-50)").unwrap() > 0.0);
+    assert!(eval("erfc(10)").unwrap() > 0.0);
+    for formula in [
+        "log2(0)",
+        "log2(-1)",
+        "expm1(1000)",
+        "hypot(1, 1/0)",
+        "sigmoid(1/0)",
+        "softplus(ln(-1))",
+    ] {
+        assert_eq!(eval(formula), None, "{formula}");
+    }
+    assert_eq!(eval("if(0, log2(0), sigmoid(0))"), Some(0.5));
+}
+
+#[test]
 fn rejects_functions_with_wrong_argument_count() {
     let cases = [
         ("abs(1, 2)", "abs requires exactly one argument"),
@@ -472,6 +504,10 @@ fn rejects_functions_with_wrong_argument_count() {
         ("ln()", "ln requires exactly one argument"),
         ("log1p()", "log1p requires exactly one argument"),
         ("tanh(1, 2)", "tanh requires exactly one argument"),
+        ("hypot(1)", "hypot requires exactly two arguments"),
+        ("hypot(1, 2, 3)", "hypot requires exactly two arguments"),
+        ("sigmoid()", "sigmoid requires exactly one argument"),
+        ("softplus(1, 2)", "softplus requires exactly one argument"),
         ("sqrt(1, 2)", "sqrt requires exactly one argument"),
         ("pow(2)", "pow requires exactly two arguments"),
         ("sign()", "sign requires exactly one argument"),

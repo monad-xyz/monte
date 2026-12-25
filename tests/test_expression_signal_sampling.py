@@ -20,7 +20,10 @@ from tests.signal_sampling_fixture import assert_matches_fixture
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
 
-def trade_spec(output: Path) -> SignalSamplingSpec:
+def trade_spec(
+    output: Path,
+    formulas: tuple[str, ...] = ("tanh(s0 / 10000)", "log1p(abs(s0))"),
+) -> SignalSamplingSpec:
     instrument = "BINANCE.MONUSDTP"
     quantity = TradeAttrImpulse(instrument, "signed_quantity")
     clock = TimeClock(10)
@@ -31,8 +34,7 @@ def trade_spec(output: Path) -> SignalSamplingSpec:
         BookField(instrument, "ask", "price", 0),
         quantity,
         TradeAttrImpulse(instrument, "price"),
-        Expression("tanh(s0 / 10000)", [quantity]),
-        Expression("log1p(abs(s0))", [quantity]),
+        *(Expression(formula, [quantity]) for formula in formulas),
     ]
     return SignalSamplingSpec(
         signals=[*fields, clock],
@@ -88,8 +90,43 @@ class ExpressionSignalSamplingTests(unittest.TestCase):
             Expression("sqrt(s0 * s0 + 1)", [Constant(1e200)]),
             Expression("1 / (1 + exp(-s0))", [Constant(-1000.0)]),
             Expression("ln(1 + exp(s0))", [large]),
+            Expression("expm1(s0) / s0", [Constant(1e-20)]),
+            Expression("hypot(s0, 1) / s0", [Constant(1e200)]),
+            Expression("sigmoid(-s0)", [large]),
+            Expression("softplus(s0)", [large]),
         ]
         self.assert_samples(fields, "expression_math_boundaries.csv")
+
+    def test_math_on_signed_trades(self) -> None:
+        # Scale signed quantities into a range where the direct reference
+        # formulas are safe. Python round uses ties to even, unlike Expression.
+        cases = {
+            "expm1(s0 / 10000)": math.expm1,
+            "asinh(s0 / 10000)": math.asinh,
+            "hypot(s0 / 10000, 1)": lambda x: math.hypot(x, 1),
+            "ceil(s0 / 10000)": math.ceil,
+            "round(s0 / 10000)": lambda x: math.copysign(math.floor(abs(x) + 0.5), x),
+            "log2(1 + abs(s0 / 10000))": lambda x: math.log2(1 + abs(x)),
+            "sigmoid(s0 / 10000)": lambda x: 1 / (1 + math.exp(-x)),
+            "softplus(s0 / 10000)": lambda x: math.log1p(math.exp(x)),
+            "erf(s0 / 10000)": math.erf,
+            "erfc(s0 / 10000)": math.erfc,
+            "sin(s0 / 10000)": math.sin,
+            "cos(s0 / 10000)": math.cos,
+            "atan(s0 / 10000)": math.atan,
+        }
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "samples.csv"
+            spec = trade_spec(output, tuple(cases))
+            samples = self.run_samples(spec, "expression_math.csv", min_rows=200)
+            for row in csv.DictReader(samples.splitlines()):
+                x = float(row["trade_signed_quantity"]) / 10000
+                for signal in spec.output_signals[-len(cases):]:
+                    expected = cases[signal.expression](x)
+                    self.assertTrue(
+                        math.isclose(float(row[signal.id]), expected, rel_tol=1e-12, abs_tol=1e-14),
+                        f"{signal.expression} at {row['timestamp']}",
+                    )
 
     def test_trade_transform_configuration(self) -> None:
         spec = trade_spec(Path("samples.csv"))
@@ -107,15 +144,7 @@ class ExpressionSignalSamplingTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             output = Path(tmp) / "samples.csv"
             spec = trade_spec(output)
-            SignalSampling.run(
-                spec,
-                binary_path=os.environ.get("MONTE_SIGNAL_SAMPLING_BINARY"),
-                env={"MARKET_DATA_ROOT": str(FIXTURES / "market_data")},
-            )
-            samples = output.read_text()
-            assert_matches_fixture(
-                self, samples, FIXTURES / "expression_trades.csv", min_rows=200
-            )
+            samples = self.run_samples(spec, "expression_trades.csv", min_rows=200)
             bounded, magnitude = spec.output_signals[-2:]
             saw_trade = saw_reset = False
             for row in csv.DictReader(samples.splitlines()):
@@ -143,11 +172,14 @@ class ExpressionSignalSamplingTests(unittest.TestCase):
                 output_path=str(output),
                 output_format="csv",
             )
-            SignalSampling.run(
-                spec,
-                binary_path=os.environ.get("MONTE_SIGNAL_SAMPLING_BINARY"),
-                env={"MARKET_DATA_ROOT": str(FIXTURES / "market_data")},
-            )
-            assert_matches_fixture(
-                self, output.read_text(), FIXTURES / fixture, min_rows=1
-            )
+            self.run_samples(spec, fixture, min_rows=1)
+
+    def run_samples(self, spec: SignalSamplingSpec, fixture: str, *, min_rows: int) -> str:
+        SignalSampling.run(
+            spec,
+            binary_path=os.environ.get("MONTE_SIGNAL_SAMPLING_BINARY"),
+            env={"MARKET_DATA_ROOT": str(FIXTURES / "market_data")},
+        )
+        samples = Path(spec.output_path).read_text()
+        assert_matches_fixture(self, samples, FIXTURES / fixture, min_rows=min_rows)
+        return samples
