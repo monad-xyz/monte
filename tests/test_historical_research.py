@@ -11,12 +11,13 @@ import tarfile
 from tempfile import TemporaryDirectory
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from monte.fitting import read_sample_table
 from monte.signal_sampling import (
     BookSampler,
     ClockSampler,
+    EndSampler,
     SignalSampling,
     SignalSamplingSpec,
     TimeLookahead,
@@ -606,6 +607,45 @@ class HistoricalResearchTests(unittest.TestCase):
                     ),
                 ],
             )
+
+    def test_remote_sampling_sharded_rejects_end_sampler(self) -> None:
+        instrument = "COINBASE.MONUSD"
+        mid = Midpoint(instrument)
+        client = RemoteHistoricalResearchClient(
+            RemoteHistoricalResearchConfig(
+                host="hetzner",
+                user="monte",
+                repo_path="/srv/monte",
+                colo="fal",
+                remote_output_root="/data/historical_outputs",
+            )
+        )
+        runner = Mock()
+        with TemporaryDirectory() as tmp:
+            output_path = Path(tmp) / "samples.csv"
+            for samplers in (
+                [EndSampler()],
+                [BookSampler(instrument, bbo_price_only=True), EndSampler()],
+            ):
+                spec = SignalSamplingSpec(
+                    signals=[mid],
+                    output_signals=[mid],
+                    samplers=samplers,
+                    start_ts=0,
+                    end_ts=10_000_000_000,
+                )
+                with self.subTest(samplers=samplers), self.assertRaisesRegex(
+                    ValueError, "EndSampler"
+                ):
+                    client.sample_signals_sharded(
+                        spec,
+                        output_path=output_path,
+                        shard_duration_seconds=4,
+                        prefetch=False,
+                        runner=runner,
+                    )
+            self.assertFalse(output_path.exists())
+        runner.assert_not_called()
 
     def test_remote_sampling_sharded_parallel_prefetches_once_runs_concurrently_and_preserves_order(
         self,

@@ -633,6 +633,15 @@ class RemoteHistoricalResearchClient:
         end_ns = _timestamp_ns(end)
         if start_ns >= end_ns:
             raise ValueError("remote sharded sampling start_ts must be before end_ts")
+        # Its row covers the whole run, which no single shard replays.
+        if any(
+            isinstance(sampler, Mapping) and sampler.get("type") == "EndSampler"
+            for sampler in payload.get("samplers") or ()
+        ):
+            raise ValueError(
+                "remote sharded sampling does not support EndSampler; "
+                "use sample_signals to sample the range in one run"
+            )
 
         shard_duration_ns = _duration_ns(
             shard_duration_seconds,
