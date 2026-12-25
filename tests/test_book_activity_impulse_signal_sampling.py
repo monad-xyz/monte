@@ -133,6 +133,49 @@ class BookActivityImpulseTests(unittest.TestCase):
         self.assertEqual(float(sweep[top.id]), 33772)
         self.assertEqual(float(sweep[deep.id]), 33772)
 
+    def test_binance_batch_changes_at_window_boundary(self):
+        instrument = "BINANCE.MONUSDTP"
+        bid_cancel, ask_cancel, ask_add = [
+            BookActivityImpulse(instrument, metric=metric, levels=1, unit="base")
+            for metric in ("bid_cancel", "ask_cancel", "ask_add")
+        ]
+        fields = [
+            *book_level_fields(instrument), *book_level_fields(instrument, 1),
+            bid_cancel, ask_cancel, ask_add,
+        ]
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "samples.csv"
+            spec = SignalSamplingSpec(
+                signals=fields,
+                output_signals=fields,
+                samplers=[BookSampler(instrument, intra_packet=True)],
+                start_ts="2026-10-28T12:59:00 GMT",
+                end_ts="2026-10-28T13:01:45 GMT",
+                output_path=str(output),
+                output_format="csv",
+            )
+            SignalSampling.run(
+                spec,
+                binary_path=os.environ.get("MONTE_SIGNAL_SAMPLING_BINARY"),
+                env={"MARKET_DATA_ROOT": MARKET_DATA_ROOT},
+            )
+            rows = {r["timestamp"]: r for r in csv.DictReader(output.read_text().splitlines())}
+
+        # The old best ask moves to second place and shrinks in the same batch.
+        before, after = rows["1793192433512460720"], rows["1793192433597642799"]
+        self.assertEqual(before["best_ask_price_0"], after["best_ask_price_1"])
+        self.assertEqual(float(before["best_ask_quantity_0"]), 330676)
+        self.assertEqual(float(after["best_ask_quantity_1"]), 279963)
+        self.assertEqual(float(after[ask_cancel.id]), 0)
+        self.assertEqual(float(after[ask_add.id]), 104334)
+
+        # The old second bid becomes best and shrinks from 247467 to 112006.
+        before, after = rows["1793192362909627613"], rows["1793192363319720898"]
+        self.assertEqual(before["best_bid_price_1"], after["best_bid_price_0"])
+        self.assertEqual(float(before["best_bid_quantity_1"]), 247467)
+        self.assertEqual(float(after["best_bid_quantity_0"]), 112006)
+        self.assertEqual(float(after[bid_cancel.id]), 70333)
+
     def test_coinbase(self):
         activity = [BookActivityImpulse(INSTRUMENT, metric=m) for m in METRICS]
         ofi = PassiveOFIImpulse(INSTRUMENT, levels=3, unit="normalized")
