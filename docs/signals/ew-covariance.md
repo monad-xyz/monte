@@ -1,8 +1,12 @@
 # EWCovariance
 
-Use `EWCovariance` to track how two numeric Signals move together. A positive
-slope (`beta`) means that higher values of `x` tend to accompany higher values
-of `y`. A positive residual means the latest `y` exceeds the fitted value.
+In `EWCovariance`, **EW** stands for **Exponentially Weighted**. The Signal
+tracks how two numeric Signals move together, giving more weight to recent
+observations. Each half-life halves the weight of an older observation.
+
+A positive slope (`beta`) means that higher values of `x` tend to accompany
+higher values of `y`. A positive residual means the latest `y` exceeds the
+fitted value.
 The slope has units of `y` per unit of `x`, the residual has units of `y`,
 and covariance has units of `x` times `y`. Correlation and R² are dimensionless.
 
