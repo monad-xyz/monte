@@ -67,3 +67,29 @@ class EWCovarianceSamplingTests(unittest.TestCase):
                     self.assertLessEqual(abs(corr), 1)
                     self.assertAlmostEqual(float(row[OUTPUTS["r2"].id]), corr * corr, places=12)
             assert_matches_fixture(self, output.read_text(), EXPECTED)
+
+    def test_centered_correlation_with_large_offsets(self):
+        # Integer quantities remain exactly representable after this shift.
+        x, y = BOOK[1:3]
+        shifted = [Expression("s0 + 1000000000000000", [s]) for s in (x, y)]
+        base = EWCovariance(x, y, CLOCK, output="corr")
+        translated = EWCovariance(*shifted, CLOCK, output="corr")
+        fields = [x, y, base, translated]
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "shifted.csv"
+            SignalSampling.run(
+                SignalSamplingSpec(
+                    signals=fields,
+                    output_signals=fields,
+                    samplers=[ClockSampler(1000)],
+                    start_ts="2026-06-23T09:00:00 GMT",
+                    end_ts="2026-06-23T09:00:21 GMT",
+                    output_path=str(output),
+                    output_format="csv",
+                ),
+                binary_path=os.environ.get("MONTE_SIGNAL_SAMPLING_BINARY"),
+                env={"MARKET_DATA_ROOT": FIXTURES / "market_data"},
+            )
+            assert_matches_fixture(
+                self, output.read_text(), FIXTURES / "ew_covariance_shifted.csv", min_rows=20
+            )
