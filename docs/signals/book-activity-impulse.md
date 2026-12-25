@@ -43,10 +43,16 @@ than one book's worth of normalized activity in a packet.
 
 The Signal compares prices in the previous and current top `levels` on
 each side. An increase at a price is an addition. A decrease is a potential
-cancellation. A new quote that displaces the worst tracked price counts as
-an addition without charging a cancellation for the displaced price.
-Likewise a deeper price revealed by a removal contributes no addition.
-When a side has fewer than `levels` prices, all its visible depth is tracked.
+cancellation. Moving into or out of the tracked window alone contributes
+nothing. When a side has fewer than `levels` prices, all its visible depth
+is tracked.
+
+If a batch changes a price that enters or leaves the window, the Signal
+counts the change from its quantity before the batch to its final quantity.
+For example, with `levels=1`, suppose the best bid has 10 units at 100.
+A batch adds 8 units at 101 and cuts the bid at 100 to 4. The Signal counts
+8 added and 6 removed. If the bid at 100 had stayed at 10, the Signal would
+count only the 8 added.
 
 For normalized output, sum price times quantity over both sides' tracked
 levels before and after each update. Divide each notional change by the

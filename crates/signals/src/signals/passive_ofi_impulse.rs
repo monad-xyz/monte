@@ -1490,14 +1490,14 @@ mod tests {
         graph.on_after_packet();
 
         // Later venue book update arrives with the exact reduced bid qty (15.0) + a passive ask add (+4.0).
-        let batch = MultiLevelBookUpdate::new(
+        let mut batch = MultiLevelBookUpdate::new(
             4,
             vec![
                 book_upd(Side::Buy, 99.9, 15.0, 4),
                 book_upd(Side::Sell, 100.1, 18.0, 4),
             ],
         );
-        feed.apply_multi_level_book_update(&batch);
+        feed.apply_multi_level_book_update(&mut batch);
         graph.on_multi_level_book_update(&FeedMultiLevelBookUpdate::new(&feed, batch));
         // Only the passive ask add (+4 => -4 OFI) should be emitted.
         assert_signal_number_close(&graph, "PassiveOFIImpulse:passive", -4.0);

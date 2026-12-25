@@ -1277,7 +1277,7 @@ impl MarketDataEngine {
     fn apply_multi_level_book_update(
         &mut self,
         instrument: FeedIndex,
-        update: MultiLevelBookUpdate,
+        mut update: MultiLevelBookUpdate,
         out: &mut CycleSink<'_>,
     ) {
         #[cfg(feature = "profiling")]
@@ -1296,9 +1296,9 @@ impl MarketDataEngine {
             // Uncrossed before the clone, so the cycle shows the book the
             // update leaves rather than a crossed one nothing will correct.
             let removals = match uncrosses {
-                true => feed.apply_multi_level_book_update_uncrossed(&update),
+                true => feed.apply_multi_level_book_update_uncrossed(&mut update),
                 false => {
-                    feed.apply_multi_level_book_update(&update);
+                    feed.apply_multi_level_book_update(&mut update);
                     Vec::new()
                 }
             };

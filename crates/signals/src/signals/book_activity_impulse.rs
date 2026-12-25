@@ -9,7 +9,7 @@ use crate::{
 };
 use monte_config::SignalConfig;
 use monte_core::{InstrumentId, Side, SignalId};
-use monte_feed::{Feed, FeedBookUpdate, FeedMultiLevelBookUpdate, FeedTradeUpdate};
+use monte_feed::{BookUpdate, Feed, FeedBookUpdate, FeedMultiLevelBookUpdate, FeedTradeUpdate};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 #[derive(Clone, Copy)]
@@ -207,6 +207,7 @@ impl Window {
         &mut self,
         n: usize,
         sync: bool,
+        batch: &[BookUpdate],
         mut change: impl FnMut(Side, f64, f64, f64),
     ) {
         if !sync {
@@ -223,14 +224,25 @@ impl Window {
             visit_levels::<BID>(
                 &self.previous,
                 self.current.iter().copied(),
-                |p, before, after| {
-                    if before == after
-                        || (before == 0. && outside(&self.previous, p))
-                        || (after == 0. && outside(&self.current, p))
-                    {
-                        return;
+                |p, mut before, mut after| {
+                    // A missing price outside a full window may still be resting.
+                    // Only explicit changes count. Repeated prices in one batch
+                    // contribute once, from their first quantity to their last.
+                    let matches = |u: &&BookUpdate| u.side == side && u.price == p;
+                    if before == 0. && outside(&self.previous, p) {
+                        let Some(first) = batch.iter().find(matches) else {
+                            return;
+                        };
+                        before = first.qty_before;
+                    } else if after == 0. && outside(&self.current, p) {
+                        let Some(last) = batch.iter().rfind(matches) else {
+                            return;
+                        };
+                        after = last.qty_after.max(0.);
                     }
-                    change(side, p, before, after);
+                    if before != after {
+                        change(side, p, before, after);
+                    }
                 },
             );
         }
@@ -254,9 +266,11 @@ impl Book {
         &mut self,
         feed: &Feed,
         touched: Option<(Side, f64)>,
-        snapshot: bool,
+        batch: Option<&FeedMultiLevelBookUpdate>,
         mut execution: Option<&mut Execution>,
     ) {
+        let snapshot = batch.is_some_and(|b| b.is_snapshot);
+        let updates = batch.map_or(&[][..], |b| b.updates.as_slice());
         if snapshot {
             self.packet.clear();
         }
@@ -335,10 +349,10 @@ impl Book {
             }
         };
         if bids {
-            self.bid.advance::<true>(n, sync, &mut change);
+            self.bid.advance::<true>(n, sync, updates, &mut change);
         }
         if asks {
-            self.ask.advance::<false>(n, sync, change);
+            self.ask.advance::<false>(n, sync, updates, change);
         }
         self.seeded = true;
     }
@@ -483,7 +497,7 @@ impl Signal for Output {
             b.update(
                 event.feed,
                 touched.filter(|_| !event.changed_other_levels),
-                false,
+                None,
                 None,
             );
         })
@@ -494,7 +508,7 @@ impl Signal for Output {
         ctx: &SignalContext,
         event: &FeedMultiLevelBookUpdate,
     ) -> SignalUpdate {
-        self.apply(ctx, |b| b.update(event.feed, None, event.is_snapshot, None))
+        self.apply(ctx, |b| b.update(event.feed, None, Some(event), None))
     }
 
     fn on_trade_update(&mut self, ctx: &SignalContext, event: &FeedTradeUpdate) -> SignalUpdate {
@@ -502,7 +516,7 @@ impl Signal for Output {
             if b.seeded {
                 let mut execution = Execution::new(&event.update);
                 if b.packet.linked.is_none() {
-                    b.update(event.feed, None, false, Some(&mut execution));
+                    b.update(event.feed, None, None, Some(&mut execution));
                 }
                 if b.seeded {
                     b.packet.trade(event, execution);
@@ -741,6 +755,66 @@ mod tests {
         ask(&mut g, &mut f, 101., 5.);
         assert_eq!(num(&g, "cancel"), 0.);
         assert_eq!(num(&g, "add"), 0.);
+    }
+
+    fn batch(g: &mut SignalGraph, f: &mut Feed, changes: &[(Side, f64, f64)]) {
+        // Absolute-size sources leave qty_before at zero even for resting prices.
+        let mut batch = MultiLevelBookUpdate::new(
+            2,
+            changes
+                .iter()
+                .map(|&(side, price, qty)| BookUpdate::new(2, side, price, 0., qty))
+                .collect(),
+        );
+        f.apply_multi_level_book_update(&mut batch);
+        g.on_multi_level_book_update(&FeedMultiLevelBookUpdate::new(f, batch));
+    }
+
+    #[test]
+    fn displaced_bid_counts_only_its_explicit_change() {
+        for (remaining, removed) in [(None, 0.), (Some(0.), 10.), (Some(4.), 6.)] {
+            let (mut g, mut f) = build(1);
+            let mut changes = vec![(Side::Buy, 100.5, 10.)];
+            if let Some(qty) = remaining {
+                changes.push((Side::Buy, 100., qty));
+            }
+            batch(&mut g, &mut f, &changes);
+            assert_eq!(num(&g, "bid"), removed);
+            assert_eq!(num(&g, "add"), 10.);
+            assert!((num(&g, "normalized") - 100. * removed / 2015.).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn boundary_changes_use_first_and_last_quantities_and_match_trades() {
+        let (mut g, mut f) = build(1);
+        batch(
+            &mut g,
+            &mut f,
+            &[
+                (Side::Sell, 101., 2.),
+                (Side::Sell, 100.5, 10.),
+                (Side::Sell, 101., 4.),
+            ],
+        );
+        assert_eq!(num(&g, "ask"), 6.);
+        assert_eq!(num(&g, "add"), 10.);
+        buy(&mut g, &f, 5.);
+        assert_eq!(num(&g, "ask"), 1.);
+        assert_eq!(num(&g, "all"), 6.);
+        assert!((num(&g, "normalized") - 101. / 2010.).abs() < 1e-12);
+        g.on_after_packet();
+        batch(
+            &mut g,
+            &mut f,
+            &[
+                (Side::Sell, 101., 1.),
+                (Side::Sell, 100.5, 0.),
+                (Side::Sell, 101., 7.),
+            ],
+        );
+        assert_eq!(num(&g, "ask"), 10.);
+        assert_eq!(num(&g, "add"), 3.);
     }
 
     #[test]

@@ -166,7 +166,7 @@ class BookActivityImpulseTests(unittest.TestCase):
         self.assertEqual(before["best_ask_price_0"], after["best_ask_price_1"])
         self.assertEqual(float(before["best_ask_quantity_0"]), 330676)
         self.assertEqual(float(after["best_ask_quantity_1"]), 279963)
-        self.assertEqual(float(after[ask_cancel.id]), 0)
+        self.assertEqual(float(after[ask_cancel.id]), 330676 - 279963)
         self.assertEqual(float(after[ask_add.id]), 104334)
 
         # The old second bid becomes best and shrinks from 247467 to 112006.
@@ -174,7 +174,7 @@ class BookActivityImpulseTests(unittest.TestCase):
         self.assertEqual(before["best_bid_price_1"], after["best_bid_price_0"])
         self.assertEqual(float(before["best_bid_quantity_1"]), 247467)
         self.assertEqual(float(after["best_bid_quantity_0"]), 112006)
-        self.assertEqual(float(after[bid_cancel.id]), 70333)
+        self.assertEqual(float(after[bid_cancel.id]), 70333 + (247467 - 112006))
 
     def test_coinbase(self):
         activity = [BookActivityImpulse(INSTRUMENT, metric=m) for m in METRICS]
