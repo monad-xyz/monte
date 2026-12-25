@@ -13,9 +13,14 @@ from monte.signals import RollingRank, TradeAttrImpulse
 instrument = "BINANCE.MONUSDTP"
 quantity = TradeAttrImpulse(instrument, "signed_quantity")
 trade = TradeAttrImpulse(instrument, "price")
-rank = RollingRank(quantity, trade, window=100)
+rank = RollingRank(quantity, trade, window=100, min_periods=20)
 scaled = RollingRank(quantity, trade, window=100, output="scaled")
 ```
+
+Here `rank` starts on trade 20 and uses every trade so far until the window
+fills. The scaled score waits for 100 trades. From then on both use the same
+last 100 trades. A smaller minimum shortens startup after a restart, but
+estimates based on fewer observations can vary more.
 
 The trade price impulse triggers a sample on each trade. Signed quantity
 is positive for buyer-initiated trades and negative for seller-initiated
@@ -31,10 +36,12 @@ with a continuous input such as [Midpoint](midpoint.md).
 | `clock` | Signal, required | A valid, finite, nonzero value enables sampling |
 | `window` | int, required | Fixed number of observations, at least 2, including the current sample |
 | `output` | str, default `"rank"` | One of the six selectors below |
+| `min_periods` | int or `None`, keyword only, default `None` | Minimum observations before publishing, from 2 through `window`. `None` requires the full window. |
 
 ## Calculation
 
-Sort the last N observations in ascending order. Number positions from 0 to
+Let N be the number of available samples, capped at `window`. Sort the last N
+observations in ascending order. Number positions from 0 to
 N − 1. The quantile at fraction p is the value at position p × (N − 1),
 linearly interpolated between neighbors for fractional positions.
 
@@ -68,15 +75,17 @@ only one observation. After-packet cleanup resets the impulses to zero.
 The Signal ignores that reset because it represents no new trade. The
 output holds between samples, including when the clock is inactive or invalid.
 
-All outputs stay invalid until the window fills. A sampled invalid or
-non-finite input clears history and restarts warmup. Zero IQR invalidates
+Each output stays invalid until its own minimum is met. A sampled invalid or
+non-finite input clears shared history and restarts warmup for all outputs.
+Zero IQR invalidates
 only `scaled`, which recovers when the spread returns. Non-finite results
 are invalid. Always check [Signal validity](../concepts/signals.md).
 
 ## Window size and performance
 
-Outputs with matching input, clock and window share one history. Each
-requested quartile is calculated at most once per sample. The graph picks
+Outputs with matching input, clock and window share one history,
+even with different `min_periods`. Each requested quartile is calculated at most
+once per sample. The graph picks
 the implementation at construction from the fixed window size.
 
 - Below 8,192 observations, a sorted array gives constant-time access to

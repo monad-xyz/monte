@@ -564,10 +564,11 @@ class WeightedEMA(Signal):
 
 @dataclass(frozen=True)
 class RollingRank(Signal):
-    """Rank or robust scale of the latest sample in a full clocked window."""
+    """Rank or robust scale of the latest sample in a clocked window."""
 
     def __init__(
         self, input: Signal, clock: Signal, window: int, output: str = "rank",
+        *, min_periods: int | None = None,
     ) -> None:
         _require_signal("input", input)
         _require_signal("clock", clock)
@@ -575,10 +576,23 @@ class RollingRank(Signal):
             raise ValueError("window must be an integer of at least 2")
         if output not in ("rank", "q25", "median", "q75", "iqr", "scaled"):
             raise ValueError("output must be rank, q25, median, q75, iqr, or scaled")
-        super().__init__(
-            name="RollingRank",
-            params={"input": input, "clock": clock, "window": window, "output": output},
-        )
+        params = {"input": input, "clock": clock, "window": window, "output": output}
+        if min_periods is not None:
+            if (
+                isinstance(min_periods, bool)
+                or not isinstance(min_periods, int)
+                or not 2 <= min_periods <= window
+            ):
+                raise ValueError("min_periods must be an integer between 2 and window inclusive")
+            # Preserve existing IDs for all full-window configurations.
+            if min_periods != window:
+                params["min_periods"] = min_periods
+        super().__init__(name="RollingRank", params=params)
+
+    @property
+    def min_periods(self) -> int:
+        """Effective number of observations required before publishing."""
+        return self.params.get("min_periods", self.window)
 
     @property
     def input(self) -> Signal:

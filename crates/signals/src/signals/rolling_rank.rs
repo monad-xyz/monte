@@ -11,7 +11,8 @@ use self::tree::Tree;
 use super::{PropagationGate, clock_active};
 use crate::{
     BuildError, Dependency, MutableSignalState, Signal, SignalContext, SignalUpdate, SignalValue,
-    required_id, required_signal_id_param, required_string_param, required_usize_param,
+    optional_usize_param, required_id, required_signal_id_param, required_string_param,
+    required_usize_param,
 };
 use monte_config::SignalConfig;
 use monte_core::SignalId;
@@ -113,7 +114,7 @@ impl Window {
     // Sibling outputs can request the same quartile several times per sample.
     fn quartile(&mut self, quarter: usize) -> f64 {
         *self.quartiles[quarter - 1].get_or_insert_with(|| {
-            let position = (self.size - 1) as f64 * (quarter as f64 * 0.25);
+            let position = (self.samples.len() - 1) as f64 * (quarter as f64 * 0.25);
             let a = self.index.select(position.floor() as usize);
             if position.fract() == 0.0 {
                 return a;
@@ -132,15 +133,15 @@ impl Window {
         self.quartile(3) - self.quartile(1)
     }
 
-    fn value(&mut self, output: Output) -> Option<f64> {
-        if self.samples.len() < self.size {
+    fn value(&mut self, output: Output, min_periods: usize) -> Option<f64> {
+        if self.samples.len() < min_periods {
             return None;
         }
         let x = *self.samples.back()?;
         let value = match output {
             Output::Rank => {
                 let (first, last) = self.index.bounds(x);
-                (first + last) as f64 / (2.0 * (self.size - 1) as f64)
+                (first + last) as f64 / (2.0 * (self.samples.len() - 1) as f64)
             }
             Output::Q25 => self.quartile(1),
             Output::Median => self.quartile(2),
@@ -170,6 +171,8 @@ struct RollingRank {
     dependencies: [SignalId; 2],
     history: Rc<RefCell<History>>,
     output: Output,
+    // Publication can start at different times for siblings sharing one history.
+    min_periods: usize,
     value: SignalValue,
     valid: bool,
 }
@@ -196,7 +199,7 @@ impl Signal for RollingRank {
                 let input = ctx.valid_finite_number(&history.input);
                 history.window.sample(input);
             }
-            history.window.value(self.output)
+            history.window.value(self.output, self.min_periods)
         };
         self.set_number_and_validity(next)
     }
@@ -235,6 +238,14 @@ impl crate::SignalFactory for RollingRankFactory {
                 message: "must be at least 2".into(),
             });
         }
+        let min_periods = optional_usize_param(config, "min_periods", size)?;
+        if !(2..=size).contains(&min_periods) {
+            return Err(BuildError::InvalidField {
+                signal: config.id.clone(),
+                field: "min_periods".into(),
+                message: "must be between 2 and window inclusive".into(),
+            });
+        }
         let output = match required_string_param(config, "output")?.as_str() {
             "rank" => Output::Rank,
             "q25" => Output::Q25,
@@ -269,6 +280,7 @@ impl crate::SignalFactory for RollingRankFactory {
             dependencies,
             history: Rc::clone(history),
             output,
+            min_periods,
             value: SignalValue::default(),
             valid: false,
         }))
@@ -291,21 +303,40 @@ mod tests {
         for _ in 0..4 {
             window.sample(Some(2.0));
         }
-        assert_eq!(window.value(Output::Rank), Some(0.5));
-        assert_eq!(window.value(Output::Iqr), Some(0.0));
-        assert_eq!(window.value(Output::Scaled), None);
+        assert_eq!(window.value(Output::Rank, 4), Some(0.5));
+        assert_eq!(window.value(Output::Iqr, 4), Some(0.0));
+        assert_eq!(window.value(Output::Scaled, 4), None);
         window.sample(Some(6.0));
-        assert_eq!(window.value(Output::Q75), Some(3.0));
-        assert_eq!(window.value(Output::Scaled), Some(4.0));
+        assert_eq!(window.value(Output::Q75, 4), Some(3.0));
+        assert_eq!(window.value(Output::Scaled, 4), Some(4.0));
         window.sample(Some(2.0));
-        assert_eq!(window.value(Output::Rank), Some(1.0 / 3.0));
+        assert_eq!(window.value(Output::Rank, 4), Some(1.0 / 3.0));
         window.sample(None);
         for x in 1..=3 {
             window.sample(Some(x as f64));
-            assert_eq!(window.value(Output::Rank), None);
+            assert_eq!(window.value(Output::Rank, 4), None);
         }
         window.sample(Some(4.0));
-        assert_eq!(window.value(Output::Median), Some(2.5));
+        assert_eq!(window.value(Output::Median, 4), Some(2.5));
+    }
+
+    #[test]
+    fn partial_windows_use_current_count_and_restart_after_reset() {
+        for size in [5, TREE_THRESHOLD] {
+            let mut window = Window::new(size);
+            for _ in 0..2 {
+                window.sample(Some(10.0));
+                assert_eq!(window.value(Output::Rank, 2), None);
+                window.sample(Some(10.0));
+                assert_eq!(window.value(Output::Rank, 2), Some(0.5));
+                assert_eq!(window.value(Output::Scaled, 2), None);
+                window.sample(Some(14.0));
+                assert_eq!(window.value(Output::Rank, 3), Some(1.0));
+                assert_eq!(window.value(Output::Scaled, 3), Some(2.0));
+                assert_eq!(window.value(Output::Rank, size), None);
+                window.sample(None);
+            }
+        }
     }
 
     fn config(output: &str, window: usize) -> SignalConfig {
@@ -326,6 +357,14 @@ mod tests {
         let mut factory = RollingRankFactory::default();
         assert!(factory.build(&config("rank", 1)).is_err());
         assert!(factory.build(&config("unknown", 2)).is_err());
+        for invalid in [json!(1), json!(6), json!(2.5), json!(true)] {
+            let mut cfg = config("rank", 5);
+            cfg.params.insert("min_periods".into(), invalid);
+            assert!(factory.build(&cfg).is_err());
+        }
+        let mut early = config("rank", 5);
+        early.params.insert("min_periods".into(), json!(2));
+        factory.build(&early).unwrap();
         for size in [2, 5] {
             for output in ["rank", "median"] {
                 factory.build(&config(output, size)).unwrap();
@@ -418,7 +457,7 @@ mod tests {
                 Output::Q25,
                 Output::Q75,
             ] {
-                assert_eq!(tree.value(output), sorted.value(output));
+                assert_eq!(tree.value(output, 2), sorted.value(output, 2));
             }
         }
     }
