@@ -515,8 +515,6 @@
         <label class="colo-picker">Colo
           <select id="colo">
             <option value="" disabled>Default</option>
-            <option value="tok">tok</option>
-            <option value="fal">fal</option>
           </select>
         </label>
         <div class="filter" data-filter="exchange"></div>
@@ -574,12 +572,28 @@
     const filterState = { exchange: null, family: null };
     const filterNames = { exchange: "exchanges", family: "families" };
 
-    function showColo(colo) {
-      // Other installations can name their own locations.
+    function addColo(colo) {
       if (![...els.colo.options].some(option => option.value === colo)) {
         els.colo.add(new Option(colo, colo));
       }
+    }
+
+    function showColo(colo) {
+      // Keep valid links and server defaults usable even if discovery fails.
+      if (!/^[a-z][a-z0-9]{1,15}$/.test(colo || "")) colo = "";
+      if (colo) addColo(colo);
       els.colo.value = colo;
+    }
+
+    async function loadColos() {
+      try {
+        const response = await fetch("/api/coverage?colos=1");
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        // A late list must never override a more recent selection.
+        for (const colo of (await response.json()).colos) addColo(colo);
+      } catch (error) {
+        console.warn("Could not list recording locations", error);
+      }
     }
 
     function readFilters() {
@@ -839,14 +853,14 @@
         els.end.reportValidity();
         return;
       }
+      els.empty.style.display = "none";
+      els.warnings.style.display = "none";
       if (coverageData && coverageData.colo !== els.colo.value) {
         // Don't show the previous location's coverage under the new label.
         coverageData = null;
         loadedFilterKey = undefined;
         els.summary.replaceChildren();
         els.exchanges.replaceChildren();
-        els.empty.style.display = "none";
-        els.warnings.style.display = "none";
         updateExpandButton();
         renderFilters();
       }
@@ -1221,6 +1235,7 @@
     if (initialParams.has("start") || initialParams.has("end")) {
       commitDateRange(initialParams.get("start") || els.start.value, initialParams.get("end") || els.end.value, "range");
     }
+    loadColos();
     loadCoverage();
   </script>
   <script src="/theme-toggle.js?v=1"></script>
