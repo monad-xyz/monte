@@ -373,13 +373,19 @@ table (`monte_core::venue_capabilities`):
   canceled anyway: `CancelAccepted`, then `Rejected`.
 - If the old order is already gone (e.g. fully filled), only the new order is
   rejected, with `replaced order already left the book`.
-- On Kalshi, the simulator adds fills known at send time to the requested
-  resting size to set the cumulative fill limit. If a modify requests 5 and
+- On Kalshi, OKX, Binance USD-M, and Based, a modify names the order's new
+  total quantity, fills included. The simulator adds fills known at send time
+  to the requested resting size to set that total. If a modify requests 5 and
   a fill for 3 arrives while it is in flight, only 2 can rest. If the sender
-  already knew about the 3, all 5 can rest. When fills reach the limit
-  exactly, the simulator accepts and immediately expires the replacement.
-  When fills exceed the limit, the modify is rejected and the old order
-  keeps its remaining size.
+  already knew about the 3, all 5 can rest. When fills in flight use up the
+  total, each venue ends the modify its own way:
+
+  | Venue | Fills equal the total | Fills exceed the total |
+  | --- | --- | --- |
+  | Kalshi | New order accepted, then expired | Modify rejected; the old order keeps its remaining size |
+  | OKX | New order accepted, then expired | Same |
+  | Binance USD-M, Based | Old order canceled, new order rejected | Same |
+
 - On a venue that pipelines modifies (Hyperliquid), a modify can name the new
   order of a modify not yet visible; it applies once that one has. Elsewhere
   the old order must be resting when the modify is sent.

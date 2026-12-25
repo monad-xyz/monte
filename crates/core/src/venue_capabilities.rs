@@ -5,7 +5,7 @@
 //! so a strategy that simulates also passes live validation and behaves in
 //! simulation as its venue lets it behave live.
 
-use crate::InstrumentId;
+use crate::{InstrumentId, is_perp_instrument};
 
 /// Whether a Quoter can reprice with a modify (`price_change_mode: modify`):
 /// one request that cancels the resting order and rests a new one.
@@ -31,6 +31,19 @@ pub enum ModifyPipelining {
     /// client order ID across modifies and reconciles the surviving order.
     /// The simulator applies them in the order sent.
     Unordered,
+}
+
+/// What a venue does with a modify whose new total quantity, fills included,
+/// is no more than the order has already filled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilledTotal {
+    /// The order ends as filled.
+    Completes,
+    /// The order ends as filled if the total equals its fills. A lower total
+    /// is refused and the old order keeps resting.
+    CompletesIfExact,
+    /// The order is canceled and the modify refused.
+    Cancels,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -529,9 +542,46 @@ pub fn venue_capabilities_for_instrument(instrument: &InstrumentId) -> VenueCapa
     venue_capabilities(venue)
 }
 
+/// Set for an instrument whose modify names the order's new total quantity,
+/// so a fill that lands while the modify is in flight leaves less to rest.
+/// `None` where the new order rests at the size the modify asks for, such as
+/// Binance Spot, whose modify cancels and places a separate order.
+///
+/// - Kalshi: see the `KALSHI` entry of [`venue_capabilities`].
+/// - OKX: a total at or below the filled quantity turns the order `filled`
+///   (`newSz`, okx.com/docs-v5).
+/// - Binance USD-M and Based: a total at or below `executedQty` cancels the
+///   order (docs/venues/order-entry/binance.md, docs.based.trade/differences).
+pub fn modify_total_rule(instrument: &InstrumentId) -> Option<FilledTotal> {
+    let (venue, _) = instrument.as_str().split_once('.')?;
+    match venue {
+        "KALSHI" => Some(FilledTotal::CompletesIfExact),
+        "OKX" => Some(FilledTotal::Completes),
+        "BASED" => Some(FilledTotal::Cancels),
+        "BINANCE" if is_perp_instrument(instrument.as_str()) => Some(FilledTotal::Cancels),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modifies_that_name_a_total_quantity() {
+        for (instrument, rule) in [
+            ("KALSHI.TEST", Some(FilledTotal::CompletesIfExact)),
+            ("OKX.BTCUSDT", Some(FilledTotal::Completes)),
+            ("OKX.BTCUSDTP", Some(FilledTotal::Completes)),
+            ("BASED.BTCUSDP", Some(FilledTotal::Cancels)),
+            ("BINANCE.BTCUSDTP", Some(FilledTotal::Cancels)),
+            ("BINANCE.BTCUSDT", None),
+            ("HYPERLIQUID.BTCUSDCP", None),
+            ("KURU2.MONUSDC", None),
+        ] {
+            assert_eq!(modify_total_rule(&instrument.into()), rule, "{instrument}");
+        }
+    }
 
     /// Pins every venue with an order adapter.
     #[test]
