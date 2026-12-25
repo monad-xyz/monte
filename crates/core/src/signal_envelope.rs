@@ -5,6 +5,7 @@
 
 use crate::SignalId;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde_json::value::RawValue;
 
 /// Current wire schema version emitted by `monte_signal_runner`.
 pub const SIGNAL_ENVELOPE_SCHEMA_VERSION: u32 = 1;
@@ -18,6 +19,16 @@ pub enum SignalOutputValue {
 }
 
 impl SignalOutputValue {
+    /// Convert from a signal value type implementing `TryInto<SignalOutputValue>`,
+    /// returning `None` when the input cannot be represented (for example a
+    /// non-finite floating-point value).
+    pub fn from_signal_value<T>(value: T) -> Option<Self>
+    where
+        Self: TryFrom<T>,
+    {
+        Self::try_from(value).ok()
+    }
+
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Self::Number(v) => Some(*v),
@@ -37,31 +48,51 @@ impl Serialize for SignalOutputValue {
     }
 }
 
+fn is_json_integer_token(raw: &str) -> bool {
+    let digits = raw.strip_prefix('-').unwrap_or(raw);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 impl<'de> Deserialize<'de> for SignalOutputValue {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // Deserialize via `serde_json::Value` so numbers decode identically
-        // whether or not `serde_json/arbitrary_precision` is enabled in the
-        // workspace feature set.
-        let value = serde_json::Value::deserialize(deserializer)?;
-        match value {
-            serde_json::Value::Number(num) => {
-                if let Some(v) = num.as_i64() {
-                    Ok(Self::Integer(i128::from(v)))
-                } else if let Some(v) = num.as_u64() {
-                    Ok(Self::Integer(i128::from(v)))
-                } else if let Ok(v) = num.to_string().parse::<i128>() {
-                    Ok(Self::Integer(v))
-                } else if let Some(v) = num.as_f64().filter(|v| v.is_finite()) {
-                    Ok(Self::Number(v))
-                } else {
-                    Err(de::Error::custom("signal output number must be finite"))
-                }
-            }
-            serde_json::Value::String(text) => Ok(Self::Text(text)),
-            other => Err(de::Error::custom(format!(
-                "expected signal output number or string, got {other}"
-            ))),
+        // Parse directly from the raw JSON token so large `i128` integers and
+        // adjacent `f64` values round-trip identically whether or not
+        // `serde_json/arbitrary_precision` or `serde_json/float_roundtrip` are
+        // enabled, without materializing a `serde_json::Value` or formatting
+        // floats to strings.
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        let token = raw.get().trim();
+        if token.starts_with('"') {
+            return serde_json::from_str::<String>(token)
+                .map(Self::Text)
+                .map_err(de::Error::custom);
         }
+        if is_json_integer_token(token) {
+            if let Ok(v) = token.parse::<i128>() {
+                return Ok(Self::Integer(v));
+            }
+            return token
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map(Self::Number)
+                .ok_or_else(|| de::Error::custom("signal output number must be finite"));
+        }
+        if token
+            .bytes()
+            .next()
+            .is_some_and(|b| b == b'-' || b.is_ascii_digit())
+        {
+            return token
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map(Self::Number)
+                .ok_or_else(|| de::Error::custom("signal output number must be finite"));
+        }
+        Err(de::Error::custom(format!(
+            "expected signal output number or string, got {token}"
+        )))
     }
 }
 
@@ -96,7 +127,27 @@ mod tests {
     fn signal_envelope_round_trips_all_value_variants() {
         for (value, expected_f64) in [
             (Some(SignalOutputValue::Number(42.25)), Some(42.25)),
+            (
+                Some(SignalOutputValue::Number(101.0_f64.next_up())),
+                Some(101.0_f64.next_up()),
+            ),
             (Some(SignalOutputValue::Integer(-7)), Some(-7.0)),
+            (
+                Some(SignalOutputValue::Integer(i128::from(u64::MAX) + 2)),
+                Some((i128::from(u64::MAX) + 2) as f64),
+            ),
+            (
+                Some(SignalOutputValue::Integer(i128::from(i64::MIN) - 1)),
+                Some((i128::from(i64::MIN) - 1) as f64),
+            ),
+            (
+                Some(SignalOutputValue::Integer(i128::MAX)),
+                Some(i128::MAX as f64),
+            ),
+            (
+                Some(SignalOutputValue::Integer(i128::MIN)),
+                Some(i128::MIN as f64),
+            ),
             (
                 Some(SignalOutputValue::Text("regime_high".to_owned())),
                 None,

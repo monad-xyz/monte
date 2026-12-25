@@ -1164,6 +1164,14 @@ impl MarketDataPacket {
         self.updates
     }
 
+    /// Filter updates in place, preserving [`Self::archived_trigger`] and
+    /// reusing the existing vector allocation. Returns `None` if no updates
+    /// remain.
+    pub fn retain_updates(mut self, mut keep: impl FnMut(&MarketDataUpdate) -> bool) -> Option<Self> {
+        self.updates.retain(|update| keep(update));
+        (!self.updates.is_empty()).then_some(self)
+    }
+
     pub fn len(&self) -> usize {
         self.updates.len()
     }

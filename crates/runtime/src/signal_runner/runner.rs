@@ -3,10 +3,7 @@
 //! deadband, and validity-transition emission.
 
 use super::feed_health::{FeedHealth, resolve_subjects};
-use super::sink::{
-    SIGNAL_ENVELOPE_SCHEMA_VERSION, SignalEnvelope, SignalOutputValue, SignalSink,
-    signal_output_value_from_signal_value,
-};
+use super::sink::{SIGNAL_ENVELOPE_SCHEMA_VERSION, SignalEnvelope, SignalOutputValue, SignalSink};
 use super::{SignalRunnerError, live_event_due, now_timestamp_ns};
 use monte_config::{FeedSettings, SignalRunnerConfig};
 use monte_core::{InstrumentId, SignalId, Timestamp};
@@ -519,7 +516,7 @@ impl SignalRunnerCore {
                 .required_feeds
                 .iter()
                 .all(|&feed_idx| self.market_data.feeds.is_valid_at(feed_idx));
-            let converted_value = signal_output_value_from_signal_value(&snapshot.value);
+            let converted_value = SignalOutputValue::from_signal_value(&snapshot.value);
             let effective_valid = snapshot.is_valid && feeds_valid && converted_value.is_some();
             let signal_dirty = self.dirty_scratch[idx];
             // Impulses reset during after_packet. Until another notification

@@ -12,6 +12,9 @@ use monte_core::InstrumentId;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod prepare;
+pub use prepare::*;
+
 /// Standard age threshold after which arriving data marks a feed stale (30 s).
 pub const DEFAULT_STALE_FEED_AGE_NS: u64 =
     (DEFAULT_STALE_FEED_AGE_SECONDS as u64) * 1_000_000_000;
@@ -773,210 +776,16 @@ impl FeedSilence {
         }
         holds
     }
-}
 
-/// Whether `packet` opens with a venue book snapshot that
-/// [`without_seeded_recorder_snapshots`] will drop as not from its recorder: a
-/// venue snapshot of a seeded order-by-order feed.
-pub fn is_unexpected_snapshot(packet: &MarketDataPacket, market_data: &MarketDataEngine) -> bool {
-    let Some(first) = packet.updates().first() else {
-        return false;
-    };
-    first.as_book_snapshot().is_some()
-        && !first.is_recorder_book_snapshot()
-        && SourceExchange::instrument_is_order_by_order(first.instrument())
-        && market_data.feed_is_seeded_order_by_order(first.instrument())
-}
-
-/// Drop recorders' book snapshots for already-valid seeded feeds and drop
-/// unexpected venue book snapshots on seeded order-by-order feeds.
-///
-/// Feeds in `sequences.reseeding` accept the new session's first recorder book
-/// snapshot, or—for non-order-by-order (level) venues—the first non-empty
-/// venue `BookSnapshot` / BBO, clearing `reseeding` so later periodic recorder
-/// snapshots do not overwrite live state.
-pub fn without_seeded_recorder_snapshots(
-    packet: MarketDataPacket,
-    market_data: &MarketDataEngine,
-    sequences: &mut FeedSequences,
-) -> (Option<MarketDataPacket>, Vec<UnexpectedSnapshotDrop>) {
-    let needs_a_look = |update: &MarketDataUpdate| {
-        update.is_recorder_book_snapshot()
-            || (update.as_book_snapshot().is_some()
-                && (SourceExchange::instrument_is_order_by_order(update.instrument())
-                    || (!sequences.reseeding.is_empty()
-                        && sequences.reseeding.contains(update.instrument()))))
-    };
-    if !packet.updates().iter().any(needs_a_look) {
-        return (Some(packet), Vec::new());
-    }
-    let mut reseeded = Vec::new();
-    let mut kept = Vec::with_capacity(packet.updates().len());
-    let mut unexpected_drops = Vec::new();
-    for update in packet.into_updates() {
-        if update.is_recorder_book_snapshot() {
-            let instrument = update.instrument();
-            if sequences.reseeding.contains(instrument) {
-                reseeded.push(instrument.clone());
-            } else if market_data.feed_is_valid(instrument) {
-                continue;
-            }
-        } else if let Some(snapshot) = update.as_book_snapshot() {
-            let instrument = update.instrument();
-            if market_data.feed_is_seeded_order_by_order(instrument) {
-                let count = sequences
-                    .unexpected_snapshots
-                    .entry(instrument.clone())
-                    .or_default();
-                *count += 1;
-                let count = *count;
-                if count.is_power_of_two() {
-                    unexpected_drops.push(UnexpectedSnapshotDrop {
-                        instrument: instrument.clone(),
-                        count,
-                    });
-                }
-                continue;
-            }
-            if !SourceExchange::instrument_is_order_by_order(instrument)
-                && (!snapshot.bids.is_empty() || !snapshot.asks.is_empty())
-                && sequences.reseeding.contains(instrument)
-            {
-                reseeded.push(instrument.clone());
-            }
+    /// Re-arm silence tracking at `now_ns` if an explicit staleness override
+    /// cleared a feed's stale mark while `FeedSilence` still considered it held.
+    fn rearm_if_silent(&mut self, instrument: &InstrumentId, now_ns: u64) {
+        if let Some(feed) = self.feeds.get_mut(instrument)
+            && feed.silent
+        {
+            feed.silent = false;
+            feed.last_heard_ns = now_ns;
         }
-        kept.push(update);
-    }
-    for instrument in reseeded {
-        sequences.reseeding.remove(&instrument);
-    }
-    let packet = (!kept.is_empty()).then(|| MarketDataPacket::new(kept));
-    (packet, unexpected_drops)
-}
-
-/// Result of applying the shared live packet-preparation pipeline.
-#[derive(Debug)]
-pub enum PreparePacketOutcome {
-    /// Packet dropped before age check and book mutation because its timestamp
-    /// was strictly older than the highest timestamp already seen on this
-    /// off-chain feed in the current publisher session.
-    DroppedOutOfOrder(Option<OutOfOrderDrop>),
-    /// Packet evaluated for staleness/recovery and filtered for seeded
-    /// recorder / unexpected venue snapshots.
-    Processed {
-        packet: Option<MarketDataPacket>,
-        age_change: Option<FeedAgeChange>,
-        unexpected_snapshots: Vec<UnexpectedSnapshotDrop>,
-    },
-}
-
-/// Apply the shared live packet-preparation pipeline in order:
-/// 1. Reject strictly older out-of-order off-chain non-recorder packets.
-/// 2. Check arriving-data age/recovery unless skipped (repeated off-chain
-///    timestamp or unexpected venue snapshot on a seeded order-by-order feed).
-/// 3. Filter seeded recorder snapshots and unexpected venue snapshots.
-/// 4. Check whether the remaining updates satisfy a gap hold.
-pub fn prepare_packet(
-    market_data: &mut MarketDataEngine,
-    packet: MarketDataPacket,
-    envelope: Option<FeedEnvelopeRef<'_>>,
-    now_ns: u64,
-    sequences: &mut FeedSequences,
-    silence: &mut FeedSilence,
-) -> PreparePacketOutcome {
-    prepare_packet_with_options(
-        market_data,
-        packet,
-        envelope,
-        None,
-        now_ns,
-        sequences,
-        silence,
-        true,
-    )
-}
-
-/// Extended variant of [`prepare_packet`] supporting explicit staleness
-/// overrides (for deterministic direct replay) and deferred post-gap book-repair
-/// accounting (when a caller defers decoding a large preview snapshot until
-/// after filtering decides whether to keep it).
-#[allow(clippy::too_many_arguments)]
-pub fn prepare_packet_with_options(
-    market_data: &mut MarketDataEngine,
-    packet: MarketDataPacket,
-    envelope: Option<FeedEnvelopeRef<'_>>,
-    stale_override: Option<bool>,
-    now_ns: u64,
-    sequences: &mut FeedSequences,
-    silence: &mut FeedSilence,
-    note_gap_recovery: bool,
-) -> PreparePacketOutcome {
-    let feed_is_seeded = market_data
-        .feeds
-        .get(packet.instrument())
-        .is_some_and(monte_feed::Feed::is_valid);
-    if let PacketOrderDecision::DropOutOfOrder(report) =
-        silence.check_packet_order(&packet, feed_is_seeded)
-    {
-        return PreparePacketOutcome::DroppedOutOfOrder(report);
-    }
-    let age_change = if let Some(forced_stale) = stale_override {
-        let instrument = packet.instrument().clone();
-        if market_data.set_feed_stale(&instrument, forced_stale) {
-            let (stale_limit_ns, fresh_limit_ns) =
-                silence.age_policy.stale_and_fresh_limits_ns(&instrument);
-            let age_ns = now_ns.saturating_sub(packet.timestamp());
-            Some(if forced_stale {
-                FeedAgeChange::Stale {
-                    instrument,
-                    age_ns,
-                    stale_limit_ns,
-                }
-            } else {
-                FeedAgeChange::Fresh {
-                    instrument,
-                    age_ns,
-                    fresh_limit_ns,
-                }
-            })
-        } else {
-            None
-        }
-    } else {
-        let skip_age = !silence.last_envelope_was_new(packet.instrument())
-            || is_unexpected_snapshot(&packet, market_data);
-        (!skip_age)
-            .then(|| update_feed_age(market_data, &packet, envelope, now_ns, &silence.age_policy))
-            .flatten()
-    };
-    // A trade can be the first packet of a restarted Futures publisher.
-    // Keep the prior book unavailable even for publishers without a marker.
-    let instrument = packet.instrument();
-    let restarting = (!sequences.reseeding.is_empty()
-        && sequences.reseeding.contains(instrument)
-        && SourceExchange::from_instrument(instrument) == SourceExchange::KrakenFutures)
-        .then(|| instrument.clone());
-    let (packet, unexpected_snapshots) =
-        without_seeded_recorder_snapshots(packet, market_data, sequences);
-    if let Some(instrument) = restarting
-        && sequences
-            .feeds
-            .get(&instrument)
-            .is_none_or(|feed| feed.hold_until_ns.is_none())
-    {
-        market_data.set_feed_gapped(&instrument, sequences.reseeding.contains(&instrument));
-    }
-    // Older deltas still apply, but cannot establish post-gap book freshness.
-    if note_gap_recovery
-        && let (Some(kept), Some(meta)) = (&packet, envelope)
-        && !silence.last_envelope_was_strictly_older(kept.instrument())
-    {
-        sequences.note_packet(kept, meta);
-    }
-    PreparePacketOutcome::Processed {
-        packet,
-        age_change,
-        unexpected_snapshots,
     }
 }
 
@@ -1058,17 +867,15 @@ impl LiveFeedHealth {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn prepare_packet_with_options(
+    pub fn prepare_packet_with_stale_override(
         &mut self,
         market_data: &mut MarketDataEngine,
         packet: MarketDataPacket,
         envelope: Option<FeedEnvelopeRef<'_>>,
         stale_override: Option<bool>,
         now_ns: u64,
-        note_gap_recovery: bool,
     ) -> PreparePacketOutcome {
-        prepare_packet_with_options(
+        prepare_packet_with_stale_override(
             market_data,
             packet,
             envelope,
@@ -1076,8 +883,36 @@ impl LiveFeedHealth {
             now_ns,
             &mut self.sequences,
             &mut self.silence,
-            note_gap_recovery,
         )
+    }
+
+    pub fn prepare_deferred_preview(
+        &mut self,
+        market_data: &mut MarketDataEngine,
+        preview: &MarketDataPacket,
+        envelope: Option<FeedEnvelopeRef<'_>>,
+        stale_override: Option<bool>,
+        now_ns: u64,
+    ) -> PrepareDeferredOutcome {
+        prepare_deferred_preview(
+            market_data,
+            preview,
+            envelope,
+            stale_override,
+            now_ns,
+            &mut self.sequences,
+            &mut self.silence,
+        )
+    }
+
+    pub fn complete_deferred_packet(
+        &mut self,
+        market_data: &mut MarketDataEngine,
+        packet: MarketDataPacket,
+        envelope: Option<FeedEnvelopeRef<'_>>,
+        token: DeferredPacketToken,
+    ) -> (Option<MarketDataPacket>, Vec<UnexpectedSnapshotDrop>) {
+        complete_deferred_packet(market_data, packet, envelope, token, &mut self.sequences)
     }
 
     pub fn release_expired_holds(

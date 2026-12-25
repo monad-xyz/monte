@@ -5,7 +5,6 @@ pub use monte_core::signal_envelope::{
     SIGNAL_ENVELOPE_SCHEMA_VERSION, SignalEnvelope, SignalOutputValue,
 };
 use monte_market_data::live_consume::{NatsClient, PermissionDenials};
-use monte_signals::SignalValue;
 use std::collections::BTreeMap;
 use std::io::{self, BufWriter, ErrorKind, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -44,19 +43,6 @@ const STREAM_LIVENESS_INTERVAL: Duration = Duration::from_millis(250);
 const STREAM_LIVENESS_INTERVAL: Duration = Duration::from_millis(50);
 
 type OutputKey = (String, String);
-
-/// Convert a [`SignalValue`] into a wire [`SignalOutputValue`], rejecting
-/// non-finite floating-point values.
-pub(super) fn signal_output_value_from_signal_value(
-    value: &SignalValue,
-) -> Option<SignalOutputValue> {
-    match value {
-        SignalValue::Number(v) if v.is_finite() => Some(SignalOutputValue::Number(*v)),
-        SignalValue::Number(_) => None,
-        SignalValue::Integer(v) => Some(SignalOutputValue::Integer(*v)),
-        SignalValue::Text(v) => Some(SignalOutputValue::Text(v.clone())),
-    }
-}
 
 /// Destination receiving [`SignalEnvelope`] values from [`super::SignalRunner`].
 pub trait SignalSink {

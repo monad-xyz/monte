@@ -4,7 +4,7 @@
 use crate::live_consume::{
     DEFAULT_CHANNEL, live_channels, market_data_subject_for_instrument, subject_matches,
 };
-use monte_config::OnchainBlocks;
+use monte_config::{OnchainBlocks, is_valid_channel_name, is_valid_concrete_subject};
 use monte_core::InstrumentId;
 use monte_engine::SourceExchange;
 use std::collections::{BTreeMap, BTreeSet};
@@ -80,6 +80,38 @@ pub fn default_subject_for_instrument(
     market_data_subject_for_instrument(instrument, channel)
 }
 
+/// Validate per-instrument stream overrides at the public resolution boundary:
+/// reject setting both `channel` and `subject`, malformed channel names, and
+/// non-concrete or wildcard override subjects.
+fn validate_subject_overrides(
+    overrides: &BTreeMap<InstrumentId, FeedSubjectOverride>,
+) -> Result<(), String> {
+    for (instrument, override_cfg) in overrides {
+        if override_cfg.channel.is_some() && override_cfg.subject.is_some() {
+            return Err(format!(
+                "feed override for {instrument} cannot set both channel and subject"
+            ));
+        }
+        if let Some(channel) = &override_cfg.channel
+            && !is_valid_channel_name(channel)
+        {
+            return Err(format!(
+                "feed override for {instrument} has invalid channel {channel:?}: \
+                 must be non-empty lowercase ASCII [a-z0-9_] without leading or trailing '_'"
+            ));
+        }
+        if let Some(subject) = &override_cfg.subject
+            && !is_valid_concrete_subject(subject)
+        {
+            return Err(format!(
+                "feed override for {instrument} has invalid concrete subject {subject:?}: \
+                 must be a non-empty concrete NATS subject without whitespace, empty tokens, '*' or '>'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Derive NATS subscription subjects from `instruments`, `overrides`, and
 /// `onchain_blocks`, or validate explicit `configured_subjects` so every feed
 /// matches exactly one concrete live stream subject and one pattern.
@@ -91,6 +123,7 @@ pub fn resolve_subjects(
     policy: SubjectCheckPolicy,
     empty_error: &str,
 ) -> Result<ResolvedSubjects, String> {
+    validate_subject_overrides(overrides)?;
     if !configured_subjects.is_empty() {
         let expected_by_instrument =
             check_configured_subjects(instruments, overrides, configured_subjects, policy)?;
@@ -143,6 +176,7 @@ pub fn check_configured_subjects(
     configured_subjects: &[String],
     policy: SubjectCheckPolicy,
 ) -> Result<BTreeMap<InstrumentId, String>, String> {
+    validate_subject_overrides(overrides)?;
     for pattern in configured_subjects {
         if pattern.is_empty()
             || pattern
