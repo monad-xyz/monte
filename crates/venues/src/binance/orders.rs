@@ -27,6 +27,7 @@ pub(crate) use crate::binance_compat::{FillInput, RestOrderStatus, RestTrade};
 use super::Category;
 use super::signing::BinanceSigner;
 use super::units::OrderUnits;
+use crate::binance_compat::held::HeldModify;
 use crate::recovery::live::LiveOrder;
 use crate::worker::{Stamp, VenueEvent};
 use monte_core::{InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, Timestamp};
@@ -105,6 +106,8 @@ pub(crate) struct BinanceOrders {
     pub(crate) seen_trades: HashSet<u64>,
     /// Highest trade ID seen in this session, for `fromId` pagination on recovery.
     pub(crate) last_trade_id: Option<u64>,
+    /// Applied modifies whose missed trades recovery has yet to split.
+    held_modifies: Vec<HeldModify>,
     /// Expected position in steps (for Perp) or net base delta in steps (for Spot).
     pub(crate) expected_position_steps: i128,
     /// Starting base balance for Spot (in base units, `f64`).
@@ -146,6 +149,7 @@ impl BinanceOrders {
             inflight: HashMap::new(),
             seen_trades: HashSet::new(),
             last_trade_id: None,
+            held_modifies: Vec::new(),
             expected_position_steps: 0,
             spot_starting_base_balance: 0.0,
             spot_base_balance_delta: 0.0,
@@ -183,6 +187,11 @@ impl BinanceOrders {
     }
 
     pub(crate) fn last_trade_id(&self) -> Option<u64> {
+        // A held modify needs every missed trade, including any older than
+        // the newest one seen.
+        if !self.held_modifies.is_empty() {
+            return None;
+        }
         Order::replay_watermark(&self.orders, self.last_trade_id)
     }
 
