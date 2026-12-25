@@ -1,12 +1,12 @@
 //! Shared NATS market-data subject derivation and configured-subject validation
-//! used by both `monte_bot` and `monte_signal_runner`.
+//! used by `monte_bot`, `monte_signal_runner`, and external in-process consumers.
 
+use crate::live_consume::{
+    DEFAULT_CHANNEL, live_channels, market_data_subject_for_instrument, subject_matches,
+};
 use monte_config::OnchainBlocks;
 use monte_core::InstrumentId;
 use monte_engine::SourceExchange;
-use monte_market_data::live_consume::{
-    DEFAULT_CHANNEL, live_channels, market_data_subject_for_instrument, subject_matches,
-};
 use std::collections::{BTreeMap, BTreeSet};
 
 const CHANNEL_PROBE_A: &str = "monte_channel_probe_a";
@@ -14,30 +14,30 @@ const CHANNEL_PROBE_B: &str = "monte_channel_probe_b";
 
 /// Per-instrument stream override for subject derivation and validation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FeedSubjectOverride {
-    pub(crate) channel: Option<String>,
-    pub(crate) subject: Option<String>,
+pub struct FeedSubjectOverride {
+    pub channel: Option<String>,
+    pub subject: Option<String>,
 }
 
 /// Resolved NATS subscription patterns and concrete expected subject per feed.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ResolvedSubjects {
-    pub(crate) subscribe: Vec<String>,
-    pub(crate) expected_by_instrument: BTreeMap<InstrumentId, String>,
+pub struct ResolvedSubjects {
+    pub subscribe: Vec<String>,
+    pub expected_by_instrument: BTreeMap<InstrumentId, String>,
 }
 
 /// Validation policy for explicit `configured_subjects`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SubjectCheckPolicy {
+pub struct SubjectCheckPolicy {
     /// Reject patterns that match multiple arbitrary channels for a feed (for
     /// example trailing `*` or `>`), even when `live_channels(instrument)` only
     /// lists `default`.
-    pub(crate) reject_channel_wildcards: bool,
+    pub reject_channel_wildcards: bool,
     /// Accept explicit 4-token subjects naming a concrete non-default channel
     /// (such as `md.binance.*.bbo`).
-    pub(crate) allow_explicit_nondefault_channels: bool,
+    pub allow_explicit_nondefault_channels: bool,
     /// CLI/config field label prefixed onto validation errors.
-    pub(crate) subject_arg_label: &'static str,
+    pub subject_arg_label: &'static str,
 }
 
 impl SubjectCheckPolicy {
@@ -45,7 +45,7 @@ impl SubjectCheckPolicy {
     /// `live_channels(instrument)` so off-chain wildcards such as
     /// `md.binance.*.*` and `md.okx.>` remain accepted while multi-channel
     /// on-chain wildcards (`md.>`, `md.*.*.*`) and overlapping patterns fail.
-    pub(crate) const fn bot() -> Self {
+    pub const fn bot() -> Self {
         Self {
             reject_channel_wildcards: false,
             allow_explicit_nondefault_channels: false,
@@ -57,7 +57,7 @@ impl SubjectCheckPolicy {
     /// explicit non-default channels (e.g. `md.binance.*.bbo`) and rejects any
     /// multi-channel wildcard pattern that could subscribe a feed to more than
     /// one channel.
-    pub(crate) const fn signal_runner() -> Self {
+    pub const fn signal_runner() -> Self {
         Self {
             reject_channel_wildcards: true,
             allow_explicit_nondefault_channels: true,
@@ -67,7 +67,7 @@ impl SubjectCheckPolicy {
 }
 
 /// Default market-data subject for `instrument` under `onchain_blocks`.
-pub(crate) fn default_subject_for_instrument(
+pub fn default_subject_for_instrument(
     instrument: &InstrumentId,
     onchain_blocks: OnchainBlocks,
 ) -> String {
@@ -83,7 +83,7 @@ pub(crate) fn default_subject_for_instrument(
 /// Derive NATS subscription subjects from `instruments`, `overrides`, and
 /// `onchain_blocks`, or validate explicit `configured_subjects` so every feed
 /// matches exactly one concrete live stream subject and one pattern.
-pub(crate) fn resolve_subjects(
+pub fn resolve_subjects(
     instruments: &[InstrumentId],
     onchain_blocks: OnchainBlocks,
     overrides: &BTreeMap<InstrumentId, FeedSubjectOverride>,
@@ -137,7 +137,7 @@ pub(crate) fn resolve_subjects(
 /// a feed reading none never becomes valid. NATS delivers a message once per
 /// subscription it matches, so two patterns matching one channel would also
 /// apply every message twice.
-pub(crate) fn check_configured_subjects(
+pub fn check_configured_subjects(
     instruments: &[InstrumentId],
     overrides: &BTreeMap<InstrumentId, FeedSubjectOverride>,
     configured_subjects: &[String],
