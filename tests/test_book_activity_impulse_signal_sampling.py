@@ -1,0 +1,133 @@
+"""Check book activity and directional flow on the same Coinbase packets."""
+
+import csv
+import math
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from monte.signal_sampling import BookSampler, SignalSampling, SignalSamplingSpec, TradeSampler
+from monte.signals import BookActivityImpulse, PassiveOFIImpulse, deserialize_signal_closure
+from tests.signal_sampling_fixture import assert_matches_fixture
+from tests.venue_sampling import FIXTURES_DIR, MARKET_DATA_ROOT, book_level_fields, trade_fields
+
+INSTRUMENT = "COINBASE.BTCUSD"
+METRICS = (
+    "gross_cancel", "gross_add", "net_liquidity",
+    "bid_cancel", "ask_cancel", "bid_add", "ask_add",
+)
+
+
+def sampling_spec(output, extra):
+    fields = [*book_level_fields(INSTRUMENT), *trade_fields(INSTRUMENT), *extra]
+    return SignalSamplingSpec(
+        signals=fields,
+        output_signals=fields,
+        samplers=[BookSampler(INSTRUMENT, bbo_price_only=True), TradeSampler(INSTRUMENT)],
+        start_ts="2026-10-22T13:56:40 GMT",
+        end_ts="2026-10-22T13:57:10 GMT",
+        output_path=str(output),
+        output_format="csv",
+    )
+
+
+class BookActivityImpulseTests(unittest.TestCase):
+    def test_ids_round_trip_and_feeds(self):
+        default = BookActivityImpulse(INSTRUMENT)
+        self.assertEqual(default.id, BookActivityImpulse(
+            INSTRUMENT, metric="gross_cancel", levels=3, unit="normalized", passive_only=True
+        ).id)
+        signals = [
+            *(BookActivityImpulse(INSTRUMENT, metric=m) for m in METRICS),
+            BookActivityImpulse(INSTRUMENT, levels=1),
+            BookActivityImpulse(INSTRUMENT, unit="base"),
+            BookActivityImpulse(INSTRUMENT, unit="notional"),
+            BookActivityImpulse(INSTRUMENT, passive_only=False),
+        ]
+        self.assertEqual(len({s.id for s in signals}), len(signals))
+        self.assertNotEqual(default.id, BookActivityImpulse("COINBASE.ETHUSD").id)
+        self.assertEqual(default.required_instruments, {INSTRUMENT})
+        spec = sampling_spec("out.csv", signals).to_dict()
+        self.assertEqual([feed["instrument"] for feed in spec["feeds"]], [INSTRUMENT])
+        self.assertEqual(len(set(spec["output_signals"])), len(signals) + 6)
+        restored = deserialize_signal_closure([s.to_json() for s in signals])
+        for signal in signals:
+            self.assertEqual(restored[signal.id], signal)
+
+    def test_bad_parameters(self):
+        for kwargs in (
+            dict(metric="cancel"), dict(levels=0), dict(levels=51), dict(levels=True),
+            dict(levels=1.5), dict(unit="usd"), dict(passive_only=1),
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                BookActivityImpulse(INSTRUMENT, **kwargs)
+        with self.assertRaises(ValueError):
+            BookActivityImpulse(" ")
+
+    def test_linked_kuru2_fill(self):
+        instrument = "KURU2.MONUSDC"
+        passive = BookActivityImpulse(instrument, unit="base")
+        raw = BookActivityImpulse(instrument, unit="base", passive_only=False)
+        fields = [*book_level_fields(instrument), *trade_fields(instrument), passive, raw]
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "samples.csv"
+            spec = SignalSamplingSpec(
+                signals=fields,
+                output_signals=fields,
+                samplers=[TradeSampler(instrument)],
+                start_ts="2026-10-19T14:47:00 GMT",
+                end_ts="2026-10-19T14:57:00 GMT",
+                output_path=str(output),
+                output_format="csv",
+            )
+            SignalSampling.run(
+                spec,
+                binary_path=os.environ.get("MONTE_SIGNAL_SAMPLING_BINARY"),
+                env={"MARKET_DATA_ROOT": MARKET_DATA_ROOT},
+            )
+            rows = list(csv.DictReader(output.read_text().splitlines()))
+        self.assertEqual(len(rows), 26)
+        for row in rows:
+            self.assertLessEqual(float(row[passive.id]), float(row[raw.id]) + 1e-9)
+        # At 14:48:30 the entire top-three reduction is a linked fill.
+        fill = next(row for row in rows if row["timestamp"] == "1792421310000000000")
+        self.assertAlmostEqual(float(fill[raw.id]), 523.2364553108)
+        self.assertEqual(float(fill[passive.id]), 0.0)
+
+    def test_coinbase(self):
+        activity = [BookActivityImpulse(INSTRUMENT, metric=m) for m in METRICS]
+        ofi = PassiveOFIImpulse(INSTRUMENT, levels=3, unit="normalized")
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "samples.csv"
+
+            def replay(signals):
+                SignalSampling.run(
+                    sampling_spec(output, signals),
+                    binary_path=os.environ.get("MONTE_SIGNAL_SAMPLING_BINARY"),
+                    env={"MARKET_DATA_ROOT": MARKET_DATA_ROOT},
+                )
+                return output.read_text()
+
+            produced = replay([*activity, ofi])
+            alone = list(csv.DictReader(replay(activity[:1]).splitlines()))
+
+        rows = list(csv.DictReader(produced.splitlines()))
+        self.assertGreaterEqual(len(rows), 200)
+        self.assertEqual(len(rows), len(alone))
+        reference = FIXTURES_DIR / "coinbase_btcusd_top_three_ofi.csv"
+        directional = list(csv.DictReader(reference.read_text().splitlines()))
+        for row, single, expected in zip(rows, alone, directional, strict=True):
+            self.assertEqual(row["timestamp"], expected["timestamp"])
+            self.assertEqual(row[ofi.id], expected[ofi.id])
+            self.assertEqual({key: row[key] for key in single}, single)
+            cancel, add, net, bc, ac, ba, aa = [float(row[s.id]) for s in activity]
+            self.assertTrue(all(math.isfinite(x) and x >= 0 for x in (bc, ac, ba, aa)))
+            self.assertAlmostEqual(cancel, bc + ac, places=12)
+            self.assertAlmostEqual(add, ba + aa, places=12)
+            self.assertAlmostEqual(net, add - cancel, places=12)
+        for signal in activity:
+            self.assertTrue(any(float(row[signal.id]) != 0 for row in rows))
+        assert_matches_fixture(
+            self, produced, FIXTURES_DIR / "coinbase_btcusd_book_activity.csv", min_rows=200
+        )

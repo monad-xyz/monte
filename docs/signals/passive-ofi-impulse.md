@@ -113,6 +113,8 @@ fitting metadata and a stable feature name.
 
 ## Related Signals
 
+- [`BookActivityImpulse`](book-activity-impulse.md) measures gross and side-specific
+  changes in liquidity with equal weights across tracked price levels.
 - [`BookField`](book-field.md): exposes individual aggregate book level prices
   and quantities.
 - [`TradePacketAccumulatorImpulse`](trade-packet-accumulator-impulse.md):
