@@ -95,6 +95,44 @@ class BookActivityImpulseTests(unittest.TestCase):
         self.assertAlmostEqual(float(fill[raw.id]), 523.2364553108)
         self.assertEqual(float(fill[passive.id]), 0.0)
 
+    def test_binance_trade_through(self):
+        instrument = "BINANCE.MONUSDTP"
+        top, deep, raw = [
+            BookActivityImpulse(instrument, unit="base", levels=n, passive_only=passive)
+            for n, passive in ((1, True), (3, True), (3, False))
+        ]
+        narrow, wide = [
+            PassiveOFIImpulse(instrument, levels=n, component="cancel", unit="base")
+            for n in (1, 3)
+        ]
+        fields = [*book_level_fields(instrument), *trade_fields(instrument),
+                  top, deep, raw, narrow, wide]
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "samples.csv"
+            spec = SignalSamplingSpec(
+                signals=fields,
+                output_signals=fields,
+                samplers=[TradeSampler(instrument, intra_packet=True)],
+                init_ts="2026-06-28T14:45:00 GMT",
+                start_ts="2026-06-28T15:01:33 GMT",
+                end_ts="2026-06-28T15:01:34 GMT",
+                output_path=str(output),
+                output_format="csv",
+            )
+            SignalSampling.run(
+                spec,
+                binary_path=os.environ.get("MONTE_SIGNAL_SAMPLING_BINARY"),
+                env={"MARKET_DATA_ROOT": MARKET_DATA_ROOT},
+            )
+            rows = list(csv.DictReader(output.read_text().splitlines()))
+        # A sell of 5,279 at 0.01879 also clears 33,772 at 0.01880.
+        sweep = next(r for r in rows if r["timestamp"] == "1782658893303980379")
+        self.assertEqual(float(sweep[raw.id]), 39051)
+        self.assertEqual(float(sweep[wide.id]), -33772)
+        self.assertEqual(float(sweep[narrow.id]), 0)
+        self.assertEqual(float(sweep[top.id]), 0)
+        self.assertEqual(float(sweep[deep.id]), 0)
+
     def test_coinbase(self):
         activity = [BookActivityImpulse(INSTRUMENT, metric=m) for m in METRICS]
         ofi = PassiveOFIImpulse(INSTRUMENT, levels=3, unit="normalized")
