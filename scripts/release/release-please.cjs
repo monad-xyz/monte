@@ -1,7 +1,7 @@
 'use strict';
 
 // Runs release-please with the "manual-major" versioning strategy from
-// versioning.cjs and the "by-topic" notes from changelog-notes.cjs,
+// versioning.cjs and the by-topic notes from changelog-notes.cjs,
 // which release-please-action cannot load, in two steps so that only the
 // approved release job can create a release:
 //

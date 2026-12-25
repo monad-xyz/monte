@@ -2,9 +2,10 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const {'changelog-sections': changelogSections} = require('../../release-please-config.json');
+const {buildChangelogNotes} = require('release-please/build/src/factories/changelog-notes-factory');
+const config = require('../../release-please-config.json');
 const {parseConventionalCommits} = require('release-please/build/src/commit');
-const {ByTopicChangelogNotes, onePerCommit, topicOf} = require('./changelog-notes.cjs');
+const {ByTopicChangelogNotes, onePerCommit, registerByTopic, topicOf} = require('./changelog-notes.cjs');
 
 const parse = (message, sha = 'a'.repeat(40), number = 12) =>
   parseConventionalCommits([{sha, message, files: [], pullRequest: number && {number, body: ''}}]);
@@ -37,6 +38,7 @@ test('separate commits stay separate even with the same title', () => {
   assert.deepEqual(subjects(commits), ['a', 'a']);
 });
 
+const changelogSections = config['changelog-sections'];
 const build = messages =>
   new ByTopicChangelogNotes().buildNotes(
     messages.flatMap((message, i) => parse(message, String(i).repeat(40), i + 1)),
@@ -106,4 +108,10 @@ test('the first scope picks the topic', () => {
     assert.equal(topicOf({scope}), topic, scope);
   }
   assert.equal(topicOf({scope: null}), 'Other');
+});
+
+test('the notes replace the default type, so the config names no custom type', () => {
+  registerByTopic();
+  assert.ok(buildChangelogNotes({type: 'default'}) instanceof ByTopicChangelogNotes);
+  assert.equal(config.packages['.']['changelog-type'], undefined);
 });

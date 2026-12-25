@@ -1,6 +1,6 @@
 'use strict';
 
-// monte's "by-topic" release notes for release-please: one entry per commit on
+// monte's by-topic release notes for release-please: one entry per commit on
 // main, under a heading for its topic, then Features, Bug Fixes and so on.
 //
 // The topic comes from the first scope in the commit title. A venue's scope is
@@ -114,8 +114,11 @@ class ByTopicChangelogNotes extends DefaultChangelogNotes {
   }
 }
 
+// Replaces the default notes rather than adding a named type. release-please
+// reads its config from the tip of main, but a release waiting for approval runs
+// the scripts from its own commit, which would fail on a name added since.
 function registerByTopic() {
-  registerChangelogNotes('by-topic', options => new ByTopicChangelogNotes(options));
+  registerChangelogNotes('default', options => new ByTopicChangelogNotes(options));
 }
 
 module.exports = {ByTopicChangelogNotes, onePerCommit, registerByTopic, topicOf};
