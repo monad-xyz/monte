@@ -157,6 +157,14 @@ one the mark is invalid, which pauses the Strategy and cancels its orders. Set
 venue, when you trade a thin or new market where you may be the only quote on
 a side.
 
+On a thin book this can also happen briefly while another trader is quoting.
+The mark subtracts your order once the venue acknowledges it, which can be
+before the feed's book shows it. If your order joins the only bid at 99.98,
+with the same or a larger quantity, the mark removes that whole level and sees
+no bid until the book catches up. If the Strategy evaluates its mark in that
+gap, it pauses, cancels its orders, and resumes only after the mark has been
+valid for `pnl_mark_resume_delay_seconds`.
+
 The Strategy refuses to start with the default mark if an instrument it trades
 or starts with a position in is missing from `feeds` or has
 [`requires_book: false`](config.md#requires_book).
