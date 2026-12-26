@@ -110,6 +110,19 @@ impl RotatingAvroWriter {
         Ok(())
     }
 
+    /// Flush the current block to the operating system. This protects
+    /// infrequent rows from process termination without closing the segment.
+    /// A host failure can still lose data waiting for disk.
+    pub(crate) fn flush(&mut self) -> Result<()> {
+        if let Some(current) = self.current.as_mut() {
+            current
+                .writer
+                .flush()
+                .with_context(|| format!("failed to flush {} Avro writer", self.spec.label))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn close(&mut self) -> Result<()> {
         let now_ns = Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX);
         self.close_current(now_ns)

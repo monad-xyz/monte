@@ -4,7 +4,40 @@
 //! level-based Avro segments under
 //! `{MARKET_DATA_ROOT}/phoenix/events/{symbol}/YYYY/MM/DD/{start_ns}_{end_ns}.avro`.
 
+//!
+//! The optional `phoenix_stats_recorder` archives marketStatsV2 data separately.
+//! Use [check] to reconcile funding and [research] for point-in-time reads.
+
+pub mod archive;
+pub mod check;
+mod config;
+mod events_writer;
+mod funding;
+#[cfg(test)]
+mod funding_test_support;
+#[cfg(test)]
+mod funding_tests;
+mod funding_writer;
+mod grid;
+mod mark;
+mod parse;
 mod recorder;
+pub mod research;
+mod rest_hold;
+mod statistics;
+mod stats_coverage;
+mod stats_values;
+mod stream_health;
+mod stream_writer;
+#[cfg(test)]
+mod tests;
+mod writer_health;
+mod ws;
+
+pub use statistics::run_stats_from_env;
+use statistics::{worth_logging, writer_spec};
+
+const QUOTE_LOT_DECIMALS: u8 = 6;
 
 pub use recorder::run_from_env;
 
@@ -250,3 +283,32 @@ impl EventSegmentWriter {
         self.writer.close_at(self.end_ns)
     }
 }
+
+fn funding_schema() -> Result<&'static AvroSchema> {
+    static SCHEMA: OnceLock<AvroSchema> = OnceLock::new();
+    if let Some(schema) = SCHEMA.get() {
+        return Ok(schema);
+    }
+    let parsed = AvroSchema::parse_str(include_str!("../../schemas/phoenix_funding.avsc"))
+        .context("failed to parse Phoenix funding schema")?;
+    Ok(SCHEMA.get_or_init(|| parsed))
+}
+
+fn mark_schema() -> Result<&'static AvroSchema> {
+    static SCHEMA: OnceLock<AvroSchema> = OnceLock::new();
+    if let Some(schema) = SCHEMA.get() {
+        return Ok(schema);
+    }
+    let parsed = AvroSchema::parse_str(include_str!("../../schemas/phoenix_mark.avsc"))
+        .context("failed to parse Phoenix mark schema")?;
+    Ok(SCHEMA.get_or_init(|| parsed))
+}
+
+#[cfg(test)]
+mod coverage_tests;
+#[cfg(test)]
+mod early_settlement_tests;
+#[cfg(test)]
+mod retry_ack_tests;
+#[cfg(test)]
+mod stats_values_tests;

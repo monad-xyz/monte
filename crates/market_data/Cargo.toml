@@ -41,6 +41,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", 
 tokio-tungstenite.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 monte-config.workspace = true
 monte-execution.workspace = true
 monte-post-trade.workspace = true

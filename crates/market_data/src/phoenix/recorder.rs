@@ -73,7 +73,9 @@ const NS_PER_SECOND: i64 = 1_000_000_000;
 pub async fn run_from_env() -> Result<()> {
     dotenv().ok();
     let config = Config::from_env().await?;
-    crate::archive_lock::claim(&config.data_dir)?;
+    // The independent statistics recorder owns funding and mark. Backfill
+    // still takes the exclusive venue lock and excludes all three streams.
+    crate::archive_lock::claim_category(&config.data_dir, phoenix::EVENTS_STREAM)?;
     App::from_config(config, event_schema()?)?.run().await
 }
 
