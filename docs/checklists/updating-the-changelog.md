@@ -28,8 +28,7 @@ The [changelog](../changelog.md) summarizes what changed for monte users each da
 Use one `## YYYY-MM-DD` heading per day, newest first. Separate days with
 `---`. Use only these `###` headings, in this order, and omit empty sections.
 Apart from **Narrow fixes**, they match the topics in the
-[release notes](../operations/deployment.md#releases). Days before 2026-12-25
-use older headings; leave those as they are.
+[release notes](../operations/deployment.md#releases).
 
 | Heading | What belongs here |
 | --- | --- |
@@ -40,6 +39,19 @@ use older headings; leave those as they are.
 | Tools | LiveViewer, dashboards, CLI tools, and deployment |
 | Narrow fixes | Fixes limited to specific configurations, uncommon conditions, or minor display and diagnostic issues |
 
+Under each topic, group bullets by type of change with these `####`
+subheadings, in this order. Omit empty ones. **Narrow fixes** has no
+subheadings.
+
+| Subheading | What belongs here |
+| --- | --- |
+| Features | New capabilities and intended behavior changes, usually `feat` PRs |
+| Bug Fixes | Corrections to existing behavior, usually `fix` PRs |
+| Performance Improvements | Changes that make something faster or use less memory, usually `perf` PRs |
+
+Start from the type in the PR title. If a bullet covers several types, use
+the one that matters most to users.
+
 Place each change where users would look for it. For example, put a new
 trading venue under **Venues**, along with a recorder fix that affects all
 feeds. Put a Quoter change that applies to every venue under **Strategy &
@@ -48,27 +60,25 @@ related changes on the same day and split unrelated changes into separate
 bullets. Put each performance improvement in the section for the feature it
 affects.
 
-Within each section, order bullets by descending importance to users.
+Within each subheading, order bullets by descending importance to users.
 Weigh the consequences of missing a change and how many users it affects.
 Lead with required migrations, changes to trading behavior, critical fixes,
 or major new capabilities. Keep required migrations and fixes with serious
-trading or data integrity consequences in their feature sections.
+trading or data integrity consequences under their topic.
 
 Collect the day’s remaining narrow fixes under **Narrow fixes** at the end
 of the day. Name the affected feature or venue in each bullet. If a change
-also adds a major capability, describe it separately in its feature section.
+also adds a major capability, describe it separately under its topic.
 
-Keep `(perf)` bullets last and rank them separately by the size and reach
-of the improvement.
+Rank performance improvements by the size and reach of the improvement.
 
 ## Write and verify
 
 - Give each bullet a **bold subject** and explain the effect in one or
   two sentences. State any action users need to take. Use the
   [glossary](../glossary.md) and put identifiers and flags in backticks.
-- For performance improvements, put `(perf)` before the bold subject, as in
-  `- (perf) **Replay** …`. State what gets faster,
-  uses less memory, or has lower latency. Include numbers only when supported
+- For performance improvements, state what gets faster, uses less memory, or
+  has lower latency. Include numbers only when supported
   by measurements.
 - Link to relevant docs using paths relative to `docs/changelog.md`. End
   each bullet with the supporting pull request links in parentheses, separated
