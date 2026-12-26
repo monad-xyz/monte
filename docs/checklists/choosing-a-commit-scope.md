@@ -33,8 +33,14 @@ Write scopes in lowercase with hyphens: `market-data`, not `market_data`.
 
 ## Common scopes
 
-The topic is the heading the change appears under in the
-[release notes](../operations/deployment.md#releases).
+The type decides whether a change is listed in the
+[release notes](../operations/deployment.md#releases): only `feat`, `fix`,
+`perf`, and `revert` are. The first scope decides its topic, the heading it
+appears under. So `docs(agents): …` is not listed, but `fix(release): …` is
+listed under Other.
+
+`scripts/release/changelog-notes.cjs` does the grouping. This table repeats its
+topics for reference, and a test checks that the two agree.
 
 | Topic | Scope | Use it for |
 | --- | --- | --- |
@@ -56,7 +62,7 @@ The topic is the heading the change appears under in the
 | | `segments` | Recorded files after they are written: the segment index, upload, and download |
 | Tools | `live-viewer`, `signal-viewer`, `data-dashboard` | That tool |
 | | `deployment` | Deploying and operating Monte |
-| Not in the notes | `release`, `agents`, `changelog` | Release automation, `AGENTS.md` and its guides, `docs/changelog.md` |
+| Other | `release`, `agents`, `changelog` | Release automation, `AGENTS.md` and its guides, `docs/changelog.md` |
 
 Older commits use other spellings, such as `market_data`, `sim`, and
 `dashboard`. They still sort correctly in the release notes, but use the ones
@@ -67,9 +73,7 @@ above for new work.
 Prefer an existing scope. Add one only when the closest match would mislead
 readers and you expect more changes to the same part. Use a glossary term.
 
-Release notes list `feat`, `fix`, `perf`, and `revert` changes, and the
-**first** scope picks the topic. A scope they don't recognize goes under
-**Other**. In the same PR:
+A scope the release notes don't recognize goes under **Other**. In the same PR:
 
 1. Add the scope to a topic in `scripts/release/changelog-notes.cjs`. Venue
    names need no entry: they come from the pages in `docs/venues/`.
