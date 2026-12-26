@@ -208,22 +208,30 @@ def env_file_roots_check(services_config: DeploymentConfig, become: str) -> str:
     Units load the env file with `EnvironmentFile=`, whose settings override
     the units' own `Environment=`, and the env file is installed only once. A
     root left from before colos would keep every recorder writing outside its
-    colo tree, where nothing registers or uploads it. A segment spool left from
-    before compaction would keep every segment from reaching the compactor.
+    colo tree, where nothing registers or uploads it. A spool the config has
+    since moved would keep them announcing where ingestion no longer reads. A
+    segment spool left from before compaction would keep every segment from
+    reaching the compactor.
     """
     env_file = shlex.quote(services_config.env_file)
     checks = []
-    for key, root in (
+    roots = [
         ("MARKET_DATA_ROOT", services_config.market_data_root),
         ("MONTE_CATALOG_ROOT", services_config.catalog_root),
-    ):
+        ("MARKET_DATA_DIAGNOSTIC_SPOOL", services_config.diagnostic_spool_root),
+    ]
+    if not services_config.segment_compaction.enabled:
+        roots.append(("MARKET_DATA_SEGMENT_SPOOL", services_config.segment_spool_root))
+    for key, root in roots:
         expected = shlex.quote(f"{key}={root}")
         message = shlex.quote(
             f"{services_config.env_file} sets {key} to another root than {root}: "
             "set it to that, since it overrides the units' own"
         )
+        # systemd uses the last line that sets a key.
         checks.append(
-            f"if {become}grep -q '^{key}=' {env_file} && ! {become}grep -qx {expected} {env_file}; "
+            f"if {become}grep -q '^{key}=' {env_file} && "
+            f"[ \"$({become}grep '^{key}=' {env_file} | tail -n 1)\" != {expected} ]; "
             f"then echo {message} >&2; exit 1; fi"
         )
     if services_config.segment_compaction.enabled:

@@ -1191,6 +1191,24 @@ class EnvFileRootsCheckTests(unittest.TestCase):
         self.assertEqual(unset.returncode, 0)
         self.assertEqual(unset.stdout, "next\n")
 
+    def test_the_last_line_that_sets_a_root_counts(self) -> None:
+        old = "MARKET_DATA_ROOT=/data/market_data\n"
+        new = "MARKET_DATA_ROOT=/data/market_data/fal\n"
+        self.assertEqual(self._check(old + new).stdout, "next\n")
+        self.assertEqual(self._check(new + old).returncode, 1)
+
+    def test_refuses_a_spool_the_config_has_moved(self) -> None:
+        for key, setting in (
+            ("MARKET_DATA_SEGMENT_SPOOL", "segment_spool_root"),
+            ("MARKET_DATA_DIAGNOSTIC_SPOOL", "diagnostic_spool_root"),
+        ):
+            with self.subTest(key=key):
+                line = f"{key}=/data/spool\n"
+                self.assertEqual(self._check(line, **{setting: "/data/spool"}).stdout, "next\n")
+                moved = self._check(line, **{setting: "/fast/spool"})
+                self.assertEqual(moved.returncode, 1)
+                self.assertIn(f"{key} to another root than /fast/spool", moved.stderr)
+
     def test_refuses_the_settings_segment_compaction_owns(self) -> None:
         for line in ("MARKET_DATA_SEGMENT_SPOOL=/data/monte-segment-spool", "AVRO_ZSTD_LEVEL=19"):
             with self.subTest(line=line):
