@@ -189,6 +189,9 @@ each piece works underneath is in the internals sections below.
 - **Trade live**
   - [Running Live Strategies](operations/live-strategies.md): shadow mode,
     live mode, and pre-trade checks.
+  - [Risk Monitor](operations/risk-monitor.md): independent drawdown circuit
+    breaker that watches strategy status over NATS and enforces `Stopped` mode
+    across restarts.
   - [Headless Signal Runner](operations/signal-runner.md): stream live
     `SignalGraph` outputs to external consumers over NATS, TCP, Unix sockets,
     or stdout without trading.
