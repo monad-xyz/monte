@@ -89,7 +89,7 @@ def prefetch_range(
 
     cache = Path(market_data_root) / ".funding-open"
     remote = store.remote_path(OPEN_PREFIX)
-    names = [snapshot_name(instrument) for instrument in instruments]
+    names = list(dict.fromkeys(snapshot_name(instrument) for instrument in instruments))
     plans.append(
         FetchPlan(
             actions=tuple(
@@ -114,6 +114,8 @@ def prefetch_range(
                 source = Path(tmp) / name
                 if source.exists():
                     source.replace(cache / name)
+                else:
+                    (cache / name).unlink(missing_ok=True)
     return plans
 
 
