@@ -416,7 +416,11 @@ titles merged to `main`.
 - Only `publish-release` can create `v*` tags: the Release PR job's GitHub App
   cannot.
 - A failed or rejected release does not restart on a later push: re-run the
-  Release PR merge's run. No new Release PR opens until it is published.
+  Release PR merge's run.
+- No new Release PR opens while a merged one is unpublished; runs on later
+  pushes show a warning naming the release they wait for. Once it is published,
+  the `refresh-release-pr` job opens the next Release PR if anything releasable
+  merged in the meantime.
 - A published release is immutable. Its assets are
   `monte-<tag>-<target>.tar.gz`, each with a `.sha256`, a combined
   `SHA256SUMS`, and build provenance attestations. Verify an archive with:
