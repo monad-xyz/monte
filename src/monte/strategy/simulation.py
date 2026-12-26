@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import KW_ONLY, dataclass, field
+from dataclasses import KW_ONLY, dataclass, field, replace
 import json
 import math
 import os
@@ -299,6 +299,16 @@ class SimulationCase:
         return payload
 
 
+def _with_absolute_output(run: Any) -> Any:
+    """``run``, a case or a simulation, with absolute output paths. The binary
+    runs in the repository, where a relative path can name an earlier run's files."""
+    return replace(
+        run,
+        output=replace(run.output, directory=run.output.directory.absolute()),
+        strategy_json=run.strategy_json and run.strategy_json.absolute(),
+    )
+
+
 @dataclass(frozen=True)
 class SimulationBatchResult:
     summary: JsonObject
@@ -396,16 +406,21 @@ class StrategySimulationBatch:
     ) -> SimulationBatchResult:
         if not self.cases:
             raise ValueError("simulation batch requires at least one case")
-        for case in self.cases:
+        batch = replace(
+            self,
+            cases=[_with_absolute_output(case) for case in self.cases],
+            config_json=self.config_json and self.config_json.absolute(),
+        )
+        for case in batch.cases:
             case.output.prepare()
             case.strategy_json_path.parent.mkdir(parents=True, exist_ok=True)
             case.strategy_json_path.write_text(
                 case.strategy.to_json(),
                 encoding="utf-8",
             )
-        config_path = self.config_json_path
+        config_path = batch.config_json_path
         config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_path.write_text(self.to_json(), encoding="utf-8")
+        config_path.write_text(batch.to_json(), encoding="utf-8")
 
         merged_env = dict(env or {})
         if (
@@ -427,7 +442,7 @@ class StrategySimulationBatch:
 
         return SimulationBatchResult(
             summary=json.loads(completed.stdout),
-            outputs={case.name: case.output for case in self.cases},
+            outputs={case.name: case.output for case in batch.cases},
             stdout=completed.stdout,
             stderr=completed.stderr,
         )
@@ -535,14 +550,15 @@ class StrategySimulation:
         cargo: str = "cargo",
         env: Mapping[str, str] | None = None,
     ) -> SimulationResult:
-        self.output.prepare()
-        config_path = self.output.directory / "simulation.json"
-        self.strategy_json_path.parent.mkdir(parents=True, exist_ok=True)
-        self.strategy_json_path.write_text(
-            self.strategy.to_json(),
+        simulation = _with_absolute_output(self)
+        simulation.output.prepare()
+        config_path = simulation.output.directory / "simulation.json"
+        simulation.strategy_json_path.parent.mkdir(parents=True, exist_ok=True)
+        simulation.strategy_json_path.write_text(
+            simulation.strategy.to_json(),
             encoding="utf-8",
         )
-        config_path.write_text(self.to_json(), encoding="utf-8")
+        config_path.write_text(simulation.to_json(), encoding="utf-8")
 
         merged_env = dict(env or {})
         if (
@@ -564,7 +580,7 @@ class StrategySimulation:
 
         return SimulationResult(
             summary=json.loads(completed.stdout),
-            output=self.output,
+            output=simulation.output,
             stdout=completed.stdout,
             stderr=completed.stderr,
         )

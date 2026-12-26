@@ -423,7 +423,8 @@ print(batch_result.summary["strategies"])
 `simulation.json`, `strategy.json`, and `summary.json`, and which CSVs to write there as
 `<name>.csv`: any of `"actions"`, `"responses"`, `"fills"`, and `"states"`
 (`SIMULATION_CSVS`). It writes none by default, leaving the summary as the
-whole result; `{"fills", "states"}` is a common choice. `result.actions_csv`,
+whole result; `{"fills", "states"}` is a common choice. A relative directory
+starts at Python's working directory, not the repository. `result.actions_csv`,
 `result.responses_csv`, `result.fills_csv`, and `result.states_csv` are each
 the file's path, or `None` when the run did not write it. Before running, a
 simulation deletes any of those four CSVs and any `summary.json` already in
