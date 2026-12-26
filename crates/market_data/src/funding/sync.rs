@@ -366,6 +366,10 @@ fn next_kalshi_settlement(last_ns: u64, hours: u64) -> Result<u64> {
         .try_into()?)
 }
 
+fn slot(ts: u64) -> u64 {
+    (ts + HOUR / 2) / HOUR
+}
+
 // Other venues can change cadence over time. Never extrapolate today's
 // observed interval over their history.
 fn uncovered_days(
@@ -376,7 +380,6 @@ fn uncovered_days(
 ) -> Result<BTreeSet<u64>> {
     let first = rows.first().context("no funding settlements returned")?;
     let last = rows.last().unwrap();
-    let slot = |ts: u64| (ts + HOUR / 2) / HOUR;
     ensure!(
         first.timestamp_ns < start + DAY,
         "missing initial funding history"
@@ -603,7 +606,16 @@ impl Job {
             if day == 0 {
                 day = first / DAY * DAY;
             }
-            let mut gaps = uncovered_days(fixed_hours, &rows, day, until)?;
+            let mut scheduled = rows.clone();
+            if market.venue == "BINANCE" {
+                // A stock's dividend is a second settlement about a second
+                // after a regular one. It is not part of the schedule.
+                scheduled.dedup_by(|next, kept| {
+                    next.timestamp_ns > kept.timestamp_ns
+                        && slot(next.timestamp_ns) == slot(kept.timestamp_ns)
+                });
+            }
+            let mut gaps = uncovered_days(fixed_hours, &scheduled, day, until)?;
             if market.venue == "QFEX" {
                 withhold_forward_fills(&rows, &mut gaps);
             }
@@ -926,6 +938,63 @@ mod tests {
                 );
             }
         }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn binance_dividends_are_archived_beside_the_regular_rate() -> Result<()> {
+        let root = env::temp_dir().join(format!(
+            "monte-funding-{}",
+            crate::avro_files::spool_event_id()?
+        ));
+        let job = Job {
+            root: root.clone(),
+            http: Client::new(),
+            now: 3 * DAY + HOUR,
+            range: None,
+            spool: None,
+        };
+        // AAPLUSDT paid $0.27 a share this way on 2026-08-10.
+        let rows = [
+            (DAY, 0.0),
+            (DAY + 8 * HOUR, 0.0),
+            (DAY + 16 * HOUR, 0.0),
+            (2 * DAY + 2 * MS, 0.0),
+            (2 * DAY + 1001 * MS, -0.00086386),
+            (2 * DAY + 8 * HOUR, 0.0),
+            (2 * DAY + 16 * HOUR, 0.0),
+            (3 * DAY, 0.0),
+        ]
+        .map(|(timestamp_ns, funding_rate)| Settlement {
+            timestamp_ns,
+            funding_rate,
+            reference_price: Some(312.55),
+        });
+        let sync = |native: &str, rows: Vec<Settlement>| {
+            let market = Market {
+                venue: "BINANCE".into(),
+                native: native.into(),
+            };
+            let definition = json!({"instrument": "BINANCE.AAPLUSDTP"});
+            let job = &job;
+            async move {
+                job.sync_history(&market, &definition, None, |_, _| {
+                    std::future::ready(Ok(rows.clone()))
+                })
+                .await
+            }
+        };
+        sync("AAPLUSDT", rows.to_vec()).await?;
+        let day = path(&root.join("binance/usdm/funding/AAPLUSDT"), 2 * DAY, true);
+        assert_eq!(
+            read(&day, "BINANCE.AAPLUSDTP", 2 * DAY, 3 * DAY)?,
+            rows[3..7]
+        );
+        // The same settlement twice is still an error.
+        let mut repeated = rows.to_vec();
+        repeated.insert(1, rows[0].clone());
+        assert!(sync("REPEATED", repeated).await.is_err());
         fs::remove_dir_all(root)?;
         Ok(())
     }
