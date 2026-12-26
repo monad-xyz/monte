@@ -402,7 +402,13 @@ The `modify` capability controls whether a Quoter can use
 | --- | --- | --- |
 | Supported | Binance, Hyperliquid, OKX, Kalshi, Based perpetuals | `modify` is available |
 | Post-only only | KURU2 | `modify` requires `post_only: true` |
+| Unfilled orders only | QFEX | `modify` is available, but a partially filled order cannot be modified |
 | Unsupported | Kuru, Coinbase, Lighter, Based Spot | Use `cancel_then_submit`, `cancel_and_submit` or `submit_then_cancel` |
+
+If a modify reaches QFEX after its order has partially filled, the simulator
+rejects it as an unexpected reject and the parent keeps resting. Repeated
+rejects can block a side under the
+[submit-reject policy](../architecture/prod-strategy-architecture.md#submit-rejects).
 
 Based has an additional instrument check that rules out Spot. For venues
 without an order adapter the capability table defaults to allowing modifies.

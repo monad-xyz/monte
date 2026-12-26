@@ -2425,6 +2425,41 @@ fn kalshi_amend_at_or_below_filled_count_never_rests_a_child() {
 }
 
 #[test]
+fn qfex_refuses_to_modify_a_partially_filled_order() {
+    let instrument = "QFEX.AAPLUSDP";
+    let config = OrderBookExchangeSimulatorConfig::new(0, 10);
+    // Filled before the modify is sent, then while it is in flight.
+    for trade_ms in [6, 12] {
+        let mut s = amend_with_parent_fill(instrument, config, trade_ms, 7.);
+        let parent = s.live_order(&"parent".into()).unwrap();
+        assert_eq!((parent.price, parent.remaining_size), (0.50, 7.));
+        assert!(s.live_order(&"child".into()).is_none());
+        let events = s.poll_events();
+        assert!(
+            matches!(
+                &events[events.len() - 2..],
+                [
+                    OrderEvent::CancelRejected {
+                        reason: monte_execution::RejectReason::BatchRolledBack,
+                        ..
+                    },
+                    OrderEvent::Rejected {
+                        reason: monte_execution::RejectReason::VenueError(_),
+                        ..
+                    },
+                ]
+            ),
+            "filled at {trade_ms} ms: {events:?}"
+        );
+    }
+
+    // An unfilled order can be modified: the trade lands after the modify.
+    let s = amend_with_parent_fill(instrument, config, 25, 7.);
+    assert!(s.live_order(&"parent".into()).is_none());
+    assert!(s.live_order(&"child".into()).is_some());
+}
+
+#[test]
 fn a_modify_that_names_a_total_deducts_fills_in_flight() {
     let config = OrderBookExchangeSimulatorConfig::new(0, 10);
     for (instrument, trade_ms, expected) in [
