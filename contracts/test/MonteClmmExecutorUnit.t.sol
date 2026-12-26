@@ -121,7 +121,7 @@ contract MonteClmmExecutorUnitTest is TestBase {
         exec.withdraw(address(0), 1, ATTACKER);
 
         vm.expectRevert(err);
-        exec.v3Swap(address(v3Pool), true, 100, 0, 1);
+        exec.v3Swap(address(v3Pool), true, 100, openLimit(true), 1);
 
         vm.expectRevert(err);
         exec.v3PlaceLimit(address(v3Pool), -323300, -323240, 100, true, 1);
@@ -136,7 +136,7 @@ contract MonteClmmExecutorUnitTest is TestBase {
         exec.v3CancelAll(address(v3Pool));
 
         vm.expectRevert(err);
-        exec.v4Swap(v4Erc20Key, true, -100, 0, 1);
+        exec.v4Swap(v4Erc20Key, true, -100, openLimit(true), 1);
 
         vm.expectRevert(err);
         exec.v4PlaceLimit(v4Erc20Key, -323300, -323240, 100, true, 1);
@@ -197,7 +197,7 @@ contract MonteClmmExecutorUnitTest is TestBase {
         token0.mint(address(rogue), 1e18);
         token1.mint(address(rogue), 1e18);
         vm.prank(OWNER);
-        exec.v3Swap(address(rogue), true, 100, 0, 99);
+        exec.v3Swap(address(rogue), true, 100, openLimit(true), 99);
         assertFalse(rogue.spoofedSwapCallbackSucceeded(), "third-party reentrant swap callback succeeded");
         assertFalse(rogue.spoofedMintCallbackSucceeded(), "third-party reentrant mint callback succeeded");
 
@@ -217,7 +217,7 @@ contract MonteClmmExecutorUnitTest is TestBase {
         // Reentrant second unlockCallback from v4PoolManager mid-unlock is also rejected.
         pm.setReenterUnlockOnSwap(cancelPayload);
         vm.prank(OWNER);
-        exec.v4Swap(v4Erc20Key, true, -50, 0, 2);
+        exec.v4Swap(v4Erc20Key, true, -50, openLimit(true), 2);
         assertFalse(pm.reenterSucceeded(), "reentrant unlockCallback succeeded");
         assertEq(exec.activeOrderIds(v4Erc20Hash).length, 1, "reentrant unlockCallback canceled resting order");
     }
@@ -316,14 +316,14 @@ contract MonteClmmExecutorUnitTest is TestBase {
         v3Pool.setCustomSwap(500, -1200, INIT_SQRT + 7, -323220);
         vm.expectEmit(true, true, false, true, address(exec));
         emit SwapExecuted(v3Hash, 1, -500, 1200, INIT_SQRT + 7, -323220);
-        (int256 v3a0, int256 v3a1) = exec.v3Swap(address(v3Pool), true, 500, 0, 1);
+        (int256 v3a0, int256 v3a1) = exec.v3Swap(address(v3Pool), true, 500, openLimit(true), 1);
         assertEq(v3a0, -500);
         assertEq(v3a1, 1200);
 
         pm.setNextSwapOverride(-500, 1200, INIT_SQRT + 7, -323220);
         vm.expectEmit(true, true, false, true, address(exec));
         emit SwapExecuted(v4Erc20Hash, 1, -500, 1200, INIT_SQRT + 7, -323220);
-        exec.v4Swap(v4Erc20Key, true, -500, 0, 1);
+        exec.v4Swap(v4Erc20Key, true, -500, openLimit(true), 1);
 
         // Native MON currency0: receive 2 ether MON, pay 50000 token1.
         uint256 ethBefore = address(exec).balance;
@@ -338,7 +338,7 @@ contract MonteClmmExecutorUnitTest is TestBase {
         // Native MON currency0: pay 1 ether MON, receive 25000 token1.
         ethBefore = address(exec).balance;
         pm.setNextSwapOverride(-int128(int256(1 ether)), 25000, INIT_SQRT + 5, -323150);
-        exec.v4Swap(v4NativeKey, true, -int256(1 ether), 0, 3);
+        exec.v4Swap(v4NativeKey, true, -int256(1 ether), openLimit(true), 3);
         assertEq(address(exec).balance, ethBefore - 1 ether, "native MON settle failed");
 
         vm.stopPrank();
@@ -600,7 +600,7 @@ contract MonteClmmExecutorUnitTest is TestBase {
         pm.setNextSwapOverride(type(int128).min, 1, INIT_SQRT, -323210);
         vm.expectCall(address(pm), abi.encodeCall(IPoolManager.settle, ()), 2);
         vm.prank(OWNER);
-        exec.v4Swap(v4NativeKey, true, -int256(debt), 0, 1);
+        exec.v4Swap(v4NativeKey, true, -int256(debt), openLimit(true), 1);
         assertEq(address(exec).balance, 0);
     }
 
@@ -694,7 +694,7 @@ contract MonteClmmExecutorUnitTest is TestBase {
 
         exec.withdraw(address(usdt), 100, RECIPIENT);
         assertEq(usdt.balanceOf(RECIPIENT), 100);
-        exec.v3Swap(address(usdtV3), true, 50, 0, 1);
+        exec.v3Swap(address(usdtV3), true, 50, openLimit(true), 1);
         exec.v3PlaceLimit(address(usdtV3), 100, 200, 50, false, 2);
         exec.v4PlaceLimit(usdtV4Key, 100, 200, 50, false, 3);
 
@@ -707,7 +707,7 @@ contract MonteClmmExecutorUnitTest is TestBase {
         MockV3Pool falseV3 = new MockV3Pool(address(falseTok), address(token1), INIT_SQRT, 0);
         token1.mint(address(falseV3), 1e18);
         vm.expectRevert(MonteClmmExecutor.TransferFailed.selector);
-        exec.v3Swap(address(falseV3), true, 10, 0, 4);
+        exec.v3Swap(address(falseV3), true, 10, openLimit(true), 4);
 
         vm.stopPrank();
     }
