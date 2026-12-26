@@ -16,7 +16,9 @@ use crate::{
         trade_price_crosses_order, validate_positive_finite,
     },
 };
-use monte_core::venue_capabilities::{VenueCapabilities, venue_capabilities_for_instrument};
+use monte_core::venue_capabilities::{
+    FilledTotal, VenueCapabilities, modify_total_rule, venue_capabilities_for_instrument,
+};
 use monte_core::{InstrumentId, InternalOrderId, OrderId, Side, Timestamp, VenueOrderId};
 use monte_engine::{
     BookSnapshot, LevelUpdate, MarketDataPacket, MarketDataUpdate, MarketDataUpdatePayload,
@@ -57,8 +59,9 @@ struct PendingReplace {
     visible_timestamp: Timestamp,
     sequence: u64,
     replace: GenericReplace,
-    /// Requested resting size less parent fills unknown when the amend was sent.
-    kalshi_remaining: Option<f64>,
+    /// Where a modify names a total quantity, the requested resting size less
+    /// parent fills unknown when it was sent.
+    remaining_of_total: Option<f64>,
     post_only: bool,
 }
 
@@ -170,6 +173,7 @@ pub struct OrderBookExchangeSimulator {
     /// What the instrument's venue does with modifies, from the venue
     /// capability table, so a simulated venue answers as the live one does.
     capabilities: VenueCapabilities,
+    modify_total_rule: Option<FilledTotal>,
     queue_model: QueueModel,
     /// The venue's levels, on a level venue. Empty otherwise.
     level_book: LevelBook,
@@ -229,6 +233,7 @@ impl OrderBookExchangeSimulator {
             QueueModel::for_instrument(&instrument).unwrap_or(QueueModel::OrderByOrder);
         Self {
             capabilities: venue_capabilities_for_instrument(&instrument),
+            modify_total_rule: modify_total_rule(&instrument),
             removes_stale_orders: exchange.is_order_by_order(),
             lighter_account_type,
             last_fifo_visible_timestamp: [0; 2],
@@ -524,10 +529,10 @@ impl OrderBookExchangeSimulator {
         }
         if can_replace {
             let sequence = self.next_sequence();
-            let kalshi_remaining = self
+            let remaining_of_total = self
                 .live_orders
                 .get(&replace.parent.local_order_id)
-                .filter(|_| self.level_book.feed().is_kalshi)
+                .filter(|_| self.modify_total_rule.is_some())
                 .map(|parent| {
                     // Deduct the actual fills in report order, as the order manager
                     // does. Subtracting large parent balances loses small fills.
@@ -538,7 +543,7 @@ impl OrderBookExchangeSimulator {
                         .fold(replace.order.size, |size, (_, quantity)| size - quantity)
                 });
             self.pending_replaces.push(PendingReplace {
-                kalshi_remaining,
+                remaining_of_total,
                 visible_timestamp,
                 sequence,
                 replace,
@@ -1417,10 +1422,10 @@ impl OrderBookExchangeSimulator {
                 .config
                 .fill_visible_timestamp(timestamp)
                 .max(order.accepted_timestamp);
-            if !fully_filled && self.level_book.feed().is_kalshi {
+            if !fully_filled && self.modify_total_rule.is_some() {
                 for pending in &mut self.pending_replaces {
                     if &pending.replace.parent.local_order_id == local_order_id
-                        && let Some(remaining) = &mut pending.kalshi_remaining
+                        && let Some(remaining) = &mut pending.remaining_of_total
                     {
                         *remaining -= fill_quantity;
                     }
@@ -2054,10 +2059,16 @@ impl OrderBookExchangeSimulator {
             self.reject_replace_with_gone_parent(timestamp, &replace, Some(pending.post_only));
             return;
         };
-        let remaining_size = pending.kalshi_remaining.unwrap_or(replace.order.size);
+        let remaining_size = pending.remaining_of_total.unwrap_or(replace.order.size);
         let exchange_order_id = parent.exchange_order_id.clone();
-        let exhausted = pending.kalshi_remaining.is_some() && remaining_size <= QTY_EPSILON;
-        let rejection = if remaining_size < -QTY_EPSILON {
+        // Repeated fractional fills can leave either sign of rounding error.
+        // Scale by the requested size, even when the parent is much larger.
+        let slack = QTY_EPSILON.max(monte_execution::fill_slack(replace.order.size));
+        let exhausted = pending.remaining_of_total.is_some() && remaining_size <= slack;
+        let total_cancels = exhausted && self.modify_total_rule == Some(FilledTotal::Cancels);
+        let total_refused = remaining_size < -slack
+            && self.modify_total_rule == Some(FilledTotal::CompletesIfExact);
+        let rejection = if total_cancels || total_refused {
             Some(RejectReason::InvalidAmendQuantity)
         } else if !exhausted
             && pending.post_only
@@ -2077,7 +2088,7 @@ impl OrderBookExchangeSimulator {
                         reject_reason,
                     ));
             }
-            if self.capabilities.rejected_modify_keeps_parent {
+            if self.capabilities.rejected_modify_keeps_parent && !total_cancels {
                 self.remove_pending_cancels_for(&replacement.child);
                 let [parent_event, child_event] =
                     replacement.rejected(timestamp, reject_reason.execution_reason(), None);

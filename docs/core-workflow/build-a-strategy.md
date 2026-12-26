@@ -41,6 +41,7 @@ Concepts: [Strategies](../concepts/strategies/README.md),
 - [Configure Actors and Strategy](#configure-actors-and-strategy)
 - [Run A Strategy Simulation](#run-a-strategy-simulation)
 - [Funding in perpetual simulations](#funding-in-perpetual-simulations)
+- [Fill markouts in simulations](#fill-markouts-in-simulations)
 - [Compare Parameterizations](#compare-parameterizations)
 - [Outputs](#outputs)
 - [Validation](#validation)
@@ -306,6 +307,41 @@ host. Pass `binary=` to override its path. Replay still checks coverage on
 every run. To stage funding alongside book quality checks, use
 [`--funding-spec`](../market-data-quality.md#stage-funding-for-a-simulation).
 
+### Fill markouts in simulations
+
+Fill markouts are off by default so existing configs and run times stay
+unchanged. Set `include_markouts=True` on `StrategySimulation` or
+`StrategySimulationBatch` to score every fill against the Strategy's PnL mark
+at `0`, `1`, `2`, `4`, `8`, and `16` seconds after fill receipt. The PnL mark
+is `pnl_mark_signal`, or when unset, each traded instrument's own `Microprice`
+with `exclude_own_orders: true`:
+
+```python
+simulation = StrategySimulation(
+    ...,
+    include_markouts=True,
+)
+result = simulation.run(repo)
+print(result.summary["max_drawdown"])
+stats = result.summary["instr_stats"]["KURU2.MONUSDC"]
+print(stats["pnl_mark_signal"])
+for row in stats["markouts"]:
+    print(row["horizon_seconds"], row["num_fills"], row.get("net_markout_bps"))
+```
+
+Each entry in `instr_stats.<instrument>.markouts` reports `horizon_seconds`,
+`num_fills`, `num_unmarked`, `notional_quote`, `markout_quote` (gross, before
+fees), `fee_quote` (covering only the fills scored at that horizon), and
+`net_markout_bps` (`(markout_quote - fee_quote) / notional_quote * 10_000`,
+omitted when `num_fills == 0`). Both `max_drawdown` and `markouts` are before
+gas, like `pnl` and unlike `pnl_after_gas`. Enabling `include_markouts` never
+changes strategy decisions, fills, or CSV outputs.
+
+`instr_stats.<instrument>.pnl_mark_signal` names the Signal the fills were
+marked to. When comparing Strategies by markout, check that it matches: a
+different mark changes the numbers even for identical fills. See
+[Fill Edge vs. Markouts](post-trade-analysis.md#fill-edge-vs-markouts).
+
 ## Compare Parameterizations
 
 Use `StrategySimulationBatch` to replay several Strategies over the same
@@ -372,9 +408,12 @@ print(batch_result.summary["strategies"])
 `simulation.run(...)` returns a `SimulationResult`:
 
 - `summary`: parsed summary JSON with aggregate counts, PnL, and
-  per-instrument stats. Single-case top-level fields are `num_actions`, `pnl`, `closed_usd`
+  per-instrument stats. Single-case top-level fields are `num_actions`, `pnl`,
+  `max_drawdown` (the largest `StrategyMetrics.drawdown` observed during the
+  run, omitted if the strategy never produced valid metrics), `closed_usd`
   (cash flow in quote currency including any funding, excluding unrealized
-  open-position value), and `instr_stats`; a batch summary maps each case name
+  open-position value), and `instr_stats` (which includes per-horizon
+  `markouts` when `include_markouts=True`); a batch summary maps each case name
   to its summary under `strategies`.
 - `summary_json`: the path of the same summary on disk, `summary.json` in the
   run's directory. Every run writes it; a batch writes each case's own summary
@@ -384,7 +423,8 @@ print(batch_result.summary["strategies"])
 `simulation.json`, `strategy.json`, and `summary.json`, and which CSVs to write there as
 `<name>.csv`: any of `"actions"`, `"responses"`, `"fills"`, and `"states"`
 (`SIMULATION_CSVS`). It writes none by default, leaving the summary as the
-whole result; `{"fills", "states"}` is a common choice. `result.actions_csv`,
+whole result; `{"fills", "states"}` is a common choice. A relative directory
+starts at Python's working directory, not the repository. `result.actions_csv`,
 `result.responses_csv`, `result.fills_csv`, and `result.states_csv` are each
 the file's path, or `None` when the run did not write it. Before running, a
 simulation deletes any of those four CSVs and any `summary.json` already in

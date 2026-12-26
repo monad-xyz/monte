@@ -1024,6 +1024,26 @@ mod tests {
         assert_eq!(quantities, vec![1000.0, 1000.0]);
     }
 
+    /// OKX's AAVE swap takes 0.1 contracts of 0.1 AAVE, which floating point
+    /// multiplies to a hair above 0.01.
+    #[test]
+    fn quoter_quotes_the_venues_own_minimum_quantity() {
+        let mut params = sample_actor_params("Quoter:q1");
+        params.quantity = 0.01;
+        let quoter = Quoter::with_price_change_mode_prop_improve_and_post_only(
+            params,
+            0.5,
+            0.5,
+            QuoterPriceChangeMode::CancelAndSubmit,
+            false,
+        );
+        let mut context = ctx(0.0, StrategyMode::Normal, true, vec![]);
+        context.order_rules.min_quantity = 0.1 * 0.1;
+        assert_eq!(quoter.on_signal_update(&context).len(), 2);
+        context.order_rules.min_quantity = 0.0101;
+        assert_eq!(quoter.on_signal_update(&context), Vec::new());
+    }
+
     #[test]
     fn aggressor_reducing_sends_no_ioc_worth_less_than_the_minimum() {
         let mut context = ctx(-0.05, StrategyMode::ReducePosition, true, vec![]);
@@ -1528,6 +1548,40 @@ mod tests {
                 quantity: 1000.0,
             }]
         );
+    }
+
+    #[test]
+    fn quoter_reprices_moves_under_1e_9_on_small_prices() {
+        use QuoterPriceChangeMode::{CancelAndSubmit, CancelThenSubmit, SubmitThenCancel};
+        for (mode, num_levels) in [
+            (CancelAndSubmit, 1),
+            (CancelThenSubmit, 1),
+            (SubmitThenCancel, 1),
+            (CancelAndSubmit, 2),
+            (CancelThenSubmit, 2),
+            (SubmitThenCancel, 2),
+        ] {
+            let mut params = sample_actor_params("Quoter:q1");
+            params.baseline_edge_bps = 10.0;
+            let tick_size = 1e-10;
+            let quoter = Quoter::with_price_change_mode(params, 0.1, mode)
+                .with_levels(num_levels, Some(tick_size));
+            let orders: Vec<_> = [39554.0, 39553.0][..num_levels]
+                .iter()
+                .map(|ticks| resting_order(Side::Buy, ticks / 1e10, 1000.0))
+                .collect();
+            let mut context = ctx(0.0, StrategyMode::Normal, true, orders.clone());
+            context.tick_size = tick_size;
+
+            context.fair_value.value = SignalValue::Number(3.9594e-6);
+            let held = side_intents(&quoter.on_signal_update(&context), Side::Buy, &orders);
+            assert!(held.is_empty(), "{mode:?} x{num_levels}: {held:?}");
+
+            // Down 2 bps: the bid should move 8 ticks, which is only 8e-10.
+            context.fair_value.value = SignalValue::Number(3.9586e-6);
+            let moved = side_intents(&quoter.on_signal_update(&context), Side::Buy, &orders);
+            assert!(!moved.is_empty(), "{mode:?} x{num_levels} kept a stale bid");
+        }
     }
 
     #[test]

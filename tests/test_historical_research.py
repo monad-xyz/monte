@@ -11,9 +11,19 @@ import tarfile
 from tempfile import TemporaryDirectory
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from monte.signal_sampling import BookSampler, SignalSamplingSpec
+from monte.fitting import read_sample_table
+from monte.signal_sampling import (
+    BookSampler,
+    ClockSampler,
+    EndSampler,
+    SignalSampling,
+    SignalSamplingSpec,
+    TimeLookahead,
+    TradeSampler,
+    load_npy_samples,
+)
 from monte.signal_sampling.historical_research import (
     HistoricalResearchClient,
     HistoricalResearchConfig,
@@ -23,7 +33,8 @@ from monte.signal_sampling.historical_research import (
     _run_checked,
     partitions_for_range,
 )
-from monte.signals import Midpoint
+from monte.signal_sampling.sampling import _sampling_command_and_binary, _sampling_env
+from monte.signals import BlockchainAttr, BookField, Midpoint, Now
 from monte.strategy import (
     Quoter,
     SimulationCase,
@@ -421,6 +432,101 @@ class HistoricalResearchTests(unittest.TestCase):
                 remote_run,
             )
 
+    def test_remote_npy_sampling_matches_a_local_run(self) -> None:
+        """Runs every remote command on this machine, with the real binary."""
+        repo = Path(__file__).resolve().parents[1]
+        instrument = "KURU1.MONUSDC"
+        price = BookField(instrument, "bid", "price", 0)
+        outputs = [Now(), BlockchainAttr(instrument, "TransactionHash"), price, BlockchainAttr(instrument, "BlockNumber")]
+        spec = SignalSamplingSpec(
+            name="typed",
+            signals=outputs,
+            output_signals=outputs,
+            samplers=[ClockSampler(1000), TradeSampler(instrument)],
+            lookaheads=[TimeLookahead(price, 5)],
+            init_ts="2026-06-29T01:00:00Z",
+            start_ts="2026-06-29T01:00:10Z",
+            end_ts="2026-06-29T01:01:00Z",
+            output_format="npy",
+        )
+
+        def run_locally(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            if argv[0] == "ssh":
+                command = ["sh", "-c", argv[-1].replace("sudo -u monte -H ", "")]
+            else:
+                paths = [path.removeprefix("local:") for path in argv[-2:]]
+                command = ["cp", *(["-r"] if "-r" in argv else []), *paths]
+            return subprocess.run(command, check=True, capture_output=True, text=True)
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            market_data = repo / "tests/fixtures/market_data"
+            env = {"MARKET_DATA_ROOT": market_data, "SIGNAL_SAMPLING_ROOT": root / "local"}
+            (local_path,) = SignalSampling.run(spec, env=env).output_paths
+            (binary,), _ = _sampling_command_and_binary(None, _sampling_env(None))
+            client = RemoteHistoricalResearchClient(
+                RemoteHistoricalResearchConfig(
+                    host="local",
+                    colo="fal",
+                    repo_path=repo,
+                    market_data_root=market_data,
+                    remote_output_root=root / "remote",
+                    signal_sampling_command=binary,
+                )
+            )
+            remote_path, sharded_path = root / "copied" / "remote", root / "copied" / "sharded"
+            with contextlib.redirect_stdout(io.StringIO()):
+                client.sample_signals(spec, output_path=remote_path, prefetch=False, runner=run_locally)
+                client.sample_signals_sharded(
+                    spec,
+                    output_path=sharded_path,
+                    shard_duration_seconds=7,
+                    lookahead_padding_seconds=6,
+                    init_lookback_seconds=60,
+                    prefetch=False,
+                    runner=run_locally,
+                )
+
+            self.assertEqual(list((root / "remote").iterdir()), [])
+            files = {path.name: path.read_bytes() for path in local_path.iterdir()}
+            self.assertEqual(len(files), 7)
+            self.assertEqual({path.name: path.read_bytes() for path in remote_path.iterdir()}, files)
+            # A string that spans shards is stored once in each, so compare values.
+            local, sharded = load_npy_samples(local_path), load_npy_samples(sharded_path)
+            self.assertGreater(len(local.ts), 50)
+            self.assertEqual(sharded.ts.tolist(), local.ts.tolist())
+            self.assertEqual(sharded.schema, local.schema)
+            self.assertEqual(sharded.values.tobytes(), local.values.tobytes())
+            for ours, theirs in zip(sharded.arrays(), local.arrays(), strict=True):
+                self.assertEqual(repr(ours.tolist()), repr(theirs.tolist()))
+            self.assertTrue(read_sample_table(sharded_path).equals(read_sample_table(local_path)))
+            self.assertEqual({path.name for path in remote_path.parent.iterdir()}, {"remote", "sharded"})
+
+            # A remote copy can replace a local managed table without touching
+            # its metadata. The next local run must restore the original window.
+            shorter = {**spec.to_dict(), "end_ts": "2026-06-29T01:00:30Z"}
+            with contextlib.redirect_stdout(io.StringIO()):
+                client.sample_signals(shorter, output_path=local_path, prefetch=False, runner=run_locally)
+            self.assertLess(len(load_npy_samples(local_path).ts), len(local.ts))
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertNotIn("reused sampling", SignalSampling.run(spec, env=env).stdout)
+            self.assertEqual(load_npy_samples(local_path).ts.tolist(), local.ts.tolist())
+
+            taken = root / "samples.csv"
+            taken.touch()
+            with self.assertRaisesRegex(ValueError, "npy output needs a directory"):
+                client.sample_signals(spec, output_path=taken, runner=self.fail)
+
+            csv_spec = spec.to_dict()
+            del csv_spec["output_format"]
+            with self.assertRaisesRegex(ValueError, "CSV output needs a file"):
+                client.sample_signals(csv_spec, output_path=remote_path, runner=self.fail)
+            csv_spec["output_format"] = "csv"
+            with self.assertRaisesRegex(ValueError, "CSV output needs a file"):
+                client.sample_signals_sharded(
+                    csv_spec, output_path=remote_path, shard_duration_seconds=7, runner=self.fail
+                )
+
     def test_remote_sampling_sharded_trims_overlaps_and_concatenates_csv(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -511,6 +617,45 @@ class HistoricalResearchTests(unittest.TestCase):
                     ),
                 ],
             )
+
+    def test_remote_sampling_sharded_rejects_end_sampler(self) -> None:
+        instrument = "COINBASE.MONUSD"
+        mid = Midpoint(instrument)
+        client = RemoteHistoricalResearchClient(
+            RemoteHistoricalResearchConfig(
+                host="hetzner",
+                user="monte",
+                repo_path="/srv/monte",
+                colo="fal",
+                remote_output_root="/data/historical_outputs",
+            )
+        )
+        runner = Mock()
+        with TemporaryDirectory() as tmp:
+            output_path = Path(tmp) / "samples.csv"
+            for samplers in (
+                [EndSampler()],
+                [BookSampler(instrument, bbo_price_only=True), EndSampler()],
+            ):
+                spec = SignalSamplingSpec(
+                    signals=[mid],
+                    output_signals=[mid],
+                    samplers=samplers,
+                    start_ts=0,
+                    end_ts=10_000_000_000,
+                )
+                with self.subTest(samplers=samplers), self.assertRaisesRegex(
+                    ValueError, "EndSampler"
+                ):
+                    client.sample_signals_sharded(
+                        spec,
+                        output_path=output_path,
+                        shard_duration_seconds=4,
+                        prefetch=False,
+                        runner=runner,
+                    )
+            self.assertFalse(output_path.exists())
+        runner.assert_not_called()
 
     def test_remote_sampling_sharded_parallel_prefetches_once_runs_concurrently_and_preserves_order(
         self,

@@ -69,6 +69,9 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         gate::VENUE => bps(10.0, 10.0),
         // Ondo /v1/markets makerFee and takerFee, 2026-12-21.
         crate::ondo::VENUE => bps(2.0, 5.0),
+        // Gum GET /markets makerFeeBps and takerFeeBps, the same on all 13
+        // markets, 2026-12-23. Its published docs do not list either field.
+        crate::gum::VENUE => bps(0.5, 3.5),
         // KuCoin's VIP 0 Class A spot and futures rates (kucoin.com/vip/privilege), 2026-12.
         kucoin::VENUE if perp => bps(2.0, 6.0),
         kucoin::VENUE => bps(10.0, 10.0),
@@ -105,8 +108,9 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // Priority taker fee (10 bps) applies only when `gas_price > epoch_RGP`.
         crate::aftermath_perps::definition::VENUE => bps(-0.5, 4.5),
         // Tier 0, charged on every fill at execution; higher tiers are
-        // rebated the next day.
-        hellotrade::market::VENUE => bps(0.0, 2.0),
+        // rebated the next day (docs.hello.trade/about/trading/trading-fees,
+        // 2026-12).
+        hellotrade::market::VENUE => bps(0.0, 4.0),
         // Uniswap v3 and v4 pools encode their LP fee in pips as the symbol
         // suffix (`<chain>.<BASE><QUOTE>_<pips>`). Swappers pay the fee; LPs
         // earn it as a negative maker fee (rebate), before any protocol cut.
@@ -212,6 +216,7 @@ mod tests {
             ("EXTENDED.BTCUSDCP", (0.0, 3.5)),
             ("GATE.BTCUSDT", (10.0, 10.0)),
             ("GATE.BTCUSDTP", (2.0, 5.0)),
+            ("GUM.BTCUSDCP", (0.5, 3.5)),
             ("KUCOIN.BTCUSDT", (10.0, 10.0)),
             ("KUCOIN.BTCUSDTP", (2.0, 6.0)),
             ("OKX.BTCUSDT", (8.0, 10.0)),
@@ -228,7 +233,7 @@ mod tests {
             ("KURU2.MONUSDC", (1.0, 2.0)),
             ("CRYSTAL.MONUSDC", (-0.5, 3.5)),
             ("AFPERPS.BTCUSDCP", (-0.5, 4.5)),
-            ("HELLOTRADE.BTCUSDCP", (0.0, 2.0)),
+            ("HELLOTRADE.BTCUSDCP", (0.0, 4.0)),
             ("QFEX.AAPLUSDP", (5.0, 10.0)),
             ("UNIV3.143.MONUSDC_3000", (-30.0, 30.0)),
             ("UNIV4.143.MONUSDC_500", (-5.0, 5.0)),

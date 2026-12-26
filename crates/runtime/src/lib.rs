@@ -33,7 +33,7 @@ pub mod hyperliquid;
 pub mod kraken;
 pub mod lighter;
 pub(crate) mod live_feed_health;
-pub mod markout_mark;
+pub(crate) mod markouts;
 pub mod okx;
 mod onchain;
 pub mod order_rules;
@@ -559,8 +559,8 @@ pub fn build_strategy_engine_with_prod_strategy_id(
 /// instruments start flat), with each venue's `order_rules` for its
 /// instrument (unlisted instruments have none). Live, both come from the
 /// venues at startup; see [`venue_position`] and [`order_rules`]. Its
-/// signals include each traded instrument's markout mark; see
-/// [`markout_mark`].
+/// signals include the default PnL mark of a strategy that sets none; see
+/// [`monte_strategy::pnl_mark`].
 pub fn build_strategy_engine_starting_at(
     config: &RuntimeConfig,
     signal_registry: &SignalRegistry,
@@ -634,7 +634,7 @@ fn build_strategy_engine_inner(
         options = options.with_order_rules(instrument, rules);
     }
     let mut engine = StrategyEngine::from_config(
-        &markout_mark::with_markout_mark_signals(&config.strategy)?,
+        &config.strategy,
         &options,
         signal_registry,
     )?;

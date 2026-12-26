@@ -2308,15 +2308,16 @@ fn kalshi_small_amend_deducts_fractional_fills_without_subtracting_large_balance
     }
 }
 
-fn kalshi_amend_with_parent_fill(
+fn amend_with_parent_fill(
+    instrument: &str,
     config: OrderBookExchangeSimulatorConfig,
     trade_ms: u64,
     requested: f64,
 ) -> OrderBookExchangeSimulator {
-    let mut s = OrderBookExchangeSimulator::new("KALSHI.TEST", config);
+    let mut s = OrderBookExchangeSimulator::new(instrument, config);
     s.on_book_snapshot(&BookSnapshot::new(
         MS,
-        "KALSHI.TEST",
+        instrument,
         vec![FeedBookLevel::aggregate(0.40, 15.)],
         vec![FeedBookLevel::aggregate(0.60, 3.)],
     ));
@@ -2354,7 +2355,7 @@ fn kalshi_amend_only_deducts_parent_fills_unknown_at_send() {
         (config.on_venue_time(5), 6, 2.),
         (config.on_venue_time(5), 4, 5.),
     ] {
-        let mut s = kalshi_amend_with_parent_fill(config, trade_ms, 5.);
+        let mut s = amend_with_parent_fill("KALSHI.TEST", config, trade_ms, 5.);
         assert_eq!(
             s.live_order(&"child".into()).unwrap().remaining_size,
             expected
@@ -2374,7 +2375,7 @@ fn kalshi_amend_only_deducts_parent_fills_unknown_at_send() {
 #[test]
 fn kalshi_unreported_fill_follows_amends_until_receipt() {
     let config = OrderBookExchangeSimulatorConfig::new(0, 10).with_fill_delta_vs_md_ms(30);
-    let mut s = kalshi_amend_with_parent_fill(config, 12, 5.);
+    let mut s = amend_with_parent_fill("KALSHI.TEST", config, 12, 5.);
     // The parent fill reaches the sender at 42 ms.
     for (at, parent, child, expected) in [(21, "child", "second", 3.), (43, "second", "third", 6.)]
     {
@@ -2400,7 +2401,7 @@ fn kalshi_unreported_fill_follows_amends_until_receipt() {
 #[test]
 fn kalshi_amend_at_or_below_filled_count_never_rests_a_child() {
     let config = OrderBookExchangeSimulatorConfig::new(0, 10);
-    let mut exact = kalshi_amend_with_parent_fill(config, 12, 3.);
+    let mut exact = amend_with_parent_fill("KALSHI.TEST", config, 12, 3.);
     assert!(exact.live_order(&"parent".into()).is_none());
     assert!(exact.live_order(&"child".into()).is_none());
     assert!(matches!(
@@ -2408,7 +2409,7 @@ fn kalshi_amend_at_or_below_filled_count_never_rests_a_child() {
         Some(OrderEvent::Expired { .. })
     ));
 
-    let mut below = kalshi_amend_with_parent_fill(config, 12, 2.);
+    let mut below = amend_with_parent_fill("KALSHI.TEST", config, 12, 2.);
     assert_eq!(
         below.live_order(&"parent".into()).unwrap().remaining_size,
         7.
@@ -2421,6 +2422,116 @@ fn kalshi_amend_at_or_below_filled_count_never_rests_a_child() {
             ..
         })
     ));
+}
+
+#[test]
+fn a_modify_that_names_a_total_deducts_fills_in_flight() {
+    let config = OrderBookExchangeSimulatorConfig::new(0, 10);
+    for (instrument, trade_ms, expected) in [
+        ("BINANCE.BTCUSDTP", 6, 10.),
+        ("BINANCE.BTCUSDTP", 12, 7.),
+        ("OKX.BTCUSDTP", 6, 10.),
+        ("OKX.BTCUSDTP", 12, 7.),
+        ("OKX.BTCUSDT", 12, 7.),
+        ("BASED.BTCUSDP", 6, 10.),
+        ("BASED.BTCUSDP", 12, 7.),
+        // Spot cancels and places a separate order.
+        ("BINANCE.BTCUSDT", 12, 10.),
+    ] {
+        let mut s = amend_with_parent_fill(instrument, config, trade_ms, 10.);
+        s.advance_to(35 * MS);
+        s.poll_events_until(35 * MS);
+        level_trade(&mut s, 40 * MS, Side::Sell, 0.51, 50.);
+        s.advance_to(65 * MS);
+        assert_eq!(
+            filled_quantities(&s.poll_events()),
+            vec![("child".into(), expected)],
+            "{instrument} filled at {trade_ms} ms"
+        );
+    }
+}
+
+#[test]
+fn fractional_fills_exhaust_a_large_modify_without_leaving_a_resting_order() {
+    let config = OrderBookExchangeSimulatorConfig::new(0, 10);
+    let instrument = "BINANCE.XRPUSDTP";
+    let mut s = OrderBookExchangeSimulator::new(instrument, config);
+    s.on_book_snapshot(&BookSnapshot::new(
+        MS,
+        instrument,
+        vec![FeedBookLevel::aggregate(0.40, 15.)],
+        vec![FeedBookLevel::aggregate(0.60, 3.)],
+    ));
+    s.submit_generic(
+        2 * MS,
+        GenericOrder::new("parent", Side::Buy, 0.50, 1_100_000.),
+    )
+    .unwrap();
+    s.advance_to(3 * MS);
+    s.replace_generic(
+        10 * MS,
+        GenericReplace::new(
+            GenericCancel::new("parent", None),
+            GenericOrder::new("child", Side::Buy, 0.51, 1_000_000.),
+        ),
+        true,
+    )
+    .unwrap();
+    // Exactly 1,000,000 in decimal. Sequential subtraction leaves about 1.16e-9.
+    for i in 0..24 {
+        level_trade(&mut s, 12 * MS + i * 1000, Side::Sell, 0.50, 1_000.2);
+    }
+    level_trade(&mut s, 13 * MS, Side::Sell, 0.50, 975_995.2);
+    s.advance_to(20 * MS);
+    assert!(s.live_order(&"parent".into()).is_none());
+    assert!(s.live_order(&"child".into()).is_none());
+    assert!(matches!(
+        s.poll_events().last(),
+        Some(OrderEvent::Rejected {
+            reason: monte_execution::RejectReason::InvalidSize(_),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_modify_total_already_filled_ends_the_order_as_its_venue_does() {
+    let config = OrderBookExchangeSimulatorConfig::new(0, 10);
+    for requested in [3., 2.] {
+        for instrument in ["BINANCE.BTCUSDTP", "BASED.BTCUSDP"] {
+            let mut s = amend_with_parent_fill(instrument, config, 12, requested);
+            assert!(s.live_order(&"parent".into()).is_none(), "{instrument}");
+            assert!(s.live_order(&"child".into()).is_none(), "{instrument}");
+            let events = s.poll_events();
+            assert!(
+                matches!(
+                    &events[events.len() - 2..],
+                    [
+                        OrderEvent::CancelAccepted { internal_order_id: parent, .. },
+                        OrderEvent::Rejected {
+                            internal_order_id: child,
+                            reason: monte_execution::RejectReason::InvalidSize(_),
+                            ..
+                        },
+                    ] if parent.as_str() == "parent" && child.as_str() == "child"
+                ),
+                "{instrument} asked for {requested}: {events:?}"
+            );
+        }
+
+        let mut okx = amend_with_parent_fill("OKX.BTCUSDTP", config, 12, requested);
+        assert!(okx.live_order(&"parent".into()).is_none());
+        assert!(okx.live_order(&"child".into()).is_none());
+        let events = okx.poll_events();
+        assert!(
+            matches!(
+                events.last(),
+                Some(OrderEvent::Expired { internal_order_id, .. })
+                    if internal_order_id.as_str() == "child"
+            ),
+            "OKX asked for {requested}: {events:?}"
+        );
+    }
 }
 
 #[test]

@@ -158,8 +158,9 @@ class DeploymentHostsTests(unittest.TestCase):
         )
         self.assertIn("/data/catalog", bootstrap)
         self.assertIn("/data/monte-segment-spool", bootstrap)
-        # Package upgrades never restart monte services: a strategy would come
-        # back up Stopped, and a recorder would split its segments.
+        # needrestart leaves monte services and NATS alone: a strategy would
+        # come back up Stopped, or shut down without NATS, and a recorder
+        # would split its segments.
         self.assertIn(
             "if [ -d /etc/needrestart/conf.d ]; then printf %s "
             + shlex.quote(
@@ -167,6 +168,8 @@ class DeploymentHostsTests(unittest.TestCase):
                 "# Strategies come back up Stopped, and recording splits segments mid-window;\n"
                 "# restart what a rebuild replaced yourself instead.\n"
                 "$nrconf{override_rc}->{qr(^monte-)} = 0;\n"
+                "# Restarting NATS shuts down every live strategy.\n"
+                "$nrconf{override_rc}->{qr(^nats-server)} = 0;\n"
             )
             + " | tee /etc/needrestart/conf.d/monte.conf >/dev/null; fi",
             bootstrap,

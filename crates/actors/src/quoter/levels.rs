@@ -18,7 +18,7 @@
 
 use monte_core::Side;
 
-use super::{QuoterPriceChangeMode, active_replacement_status, improves_quote, nearly_equal};
+use super::{QuoterPriceChangeMode, active_replacement_status, improves_quote, same_grid_value};
 use crate::helpers::{edge_bps, grid_index_to_price, order_quantity, snap_to_grid_index};
 use crate::{
     Actor, ActorContext, ActorOrderEvent, ActorOrderEventKind, ActorOrderStatus, OrderIntent,
@@ -52,7 +52,7 @@ impl Quoter {
         for (level_index, level) in levels.iter().enumerate() {
             let matching = live.iter().enumerate().position(|(index, order)| {
                 !kept[index]
-                    && nearly_equal(order.price, level.price)
+                    && same_grid_value(order.price, level.price)
                     && order.remaining_quantity <= level.quantity + 1e-9
             });
             match matching {
@@ -252,7 +252,7 @@ impl Quoter {
                 Side::Sell => right.price.total_cmp(&left.price),
             })?;
         let index = (inner.price / spacing).round();
-        if !nearly_equal(grid_index_to_price(index, spacing), inner.price) {
+        if !same_grid_value(grid_index_to_price(index, spacing), inner.price) {
             return None;
         }
 

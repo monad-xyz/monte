@@ -278,7 +278,7 @@ class QualityTests(unittest.TestCase):
         schema = Path("crates/market_data/schemas/tardis_market_event.avsc").read_bytes()
         n = avro._zigzag
 
-        def row(i, *, lag=0, trade=False, invalid=False, depth=False, ask_size=None):
+        def row(i, *, lag=0, trade=False, price=101, invalid=False, depth=False, ask_size=None):
             t = a + i * S
             header = (
                 n(3 if trade else 2 if depth or ask_size is not None else 1)
@@ -289,7 +289,7 @@ class QualityTests(unittest.TestCase):
                 + avro._avro_string("BTCUSDT")
             )
             if trade:
-                return header + n(2) + n(0) + n(1) + struct.pack("<dd", 101, 0.01)
+                return header + n(2) + n(0) + n(1) + struct.pack("<dd", price, 0.01)
             if ask_size is not None:
                 return header + n(1) + n(1) + n(2) + struct.pack("<dd", 101, ask_size) + n(0)
             if depth:
@@ -331,6 +331,36 @@ class QualityTests(unittest.TestCase):
         self.assertTrue(report["approved"], report)
         self.assertEqual(report["feeds"][name]["changes"], 29)
         self.assertEqual(report["feeds"][name]["issues"], [])
+
+        # A buy prints past the only recorded ask. The book stays sound, so the
+        # sweep is a warning. A recorded one-sided book still fails.
+        swept = [r for i in ticks for r in (row(i), row(i + 3, trade=True, price=102))]
+        with patch.object(avro, "_encode_canonical_event", lambda data: data):
+            avro._write_avro_ocf(path, {"avro.schema": schema}, swept)
+        report = self.stage()
+        self.assertTrue(report["approved"], report)
+        issues = report["feeds"][name]["issues"]
+        self.assertEqual({(x["kind"], x["severity"]) for x in issues}, {("depleted_book", "warning")})
+        self.assertEqual(
+            [(x["start_ns"], x["end_ns"], x["trades"]) for x in issues],
+            [(a + (i + 3) * S, a + (i + 10) * S, 1) for i in ticks],
+        )
+
+        # Deeper bids keep arriving, but nothing restores the ask until `end`.
+        def depletion(end):
+            deeper = [row(i, depth=True) for i in range(10, end, 10)]
+            return [row(0), row(0, trade=True, price=102), *deeper, *[row(i) for i in range(end, 600, 10)]]
+
+        with patch.object(avro, "_encode_canonical_event", lambda data: data):
+            avro._write_avro_ocf(path, {"avro.schema": schema}, depletion(59))
+        report = self.stage()
+        self.assertTrue(report["approved"], report)
+        (issue,) = report["feeds"][name]["issues"]
+        self.assertEqual((issue["kind"], issue["severity"], issue["end_ns"]), ("depleted_book", "warning", a + 59 * S))
+        check(depletion(60), "depleted_book", a + 60 * S)
+
+        one_sided = [row(0, invalid=True), row(5, trade=True, price=102), *[row(i) for i in ticks if i]]
+        check(one_sided, "invalid_book", a + 10 * S)
 
         stale = [r for i in ticks for r in (row(i, lag=3600 * S), row(i, depth=True))]
         check(stale, "stale_book_packet")

@@ -100,6 +100,8 @@ impl Default for ValidationRegistry {
             "WeightedEMA",
             "VolumeClockedEMA",
             "BollingerBand",
+            "EWCovariance",
+            "RollingRank",
             "Expression",
             "Accumulator",
             "Aggregate",
@@ -107,6 +109,7 @@ impl Default for ValidationRegistry {
             "PreviousPacket",
             "BookField",
             "CandleField",
+            "BookActivityImpulse",
             "PassiveOFIImpulse",
             "BlockchainAttr",
             "ExternalScalar",
@@ -1475,7 +1478,7 @@ pub(crate) fn validate_output_format(
     errors: &mut Vec<ValidationError>,
 ) {
     match output_format {
-        Some("hdf5" | "csv") | None => {}
+        Some("hdf5" | "csv" | "npy") | None => {}
         Some(output_format) => errors.push(ValidationError::new(
             "output_format",
             format!("unknown output format {output_format}"),

@@ -95,6 +95,8 @@ cargo run -q -p monte-signal-sampling --bin signal_sampling -- \
 - Without `--spec`, the spec JSON is read from stdin.
 - Without `--output-path`, the spec must contain an `output_path` inside
   `SIGNAL_SAMPLING_ROOT` or a `name` resolvable under `SIGNAL_SAMPLING_ROOT`.
+- `--format npy` writes [NumPy arrays](../core-workflow/signal-sampling.md#npy-output)
+  into the directory `--output-path` names, instead of a CSV file.
 
 Build a trace JSON for Signal Viewer:
 

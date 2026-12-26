@@ -513,10 +513,17 @@ fn modify_bid_on(instrument: &str, price: f64) -> OrderIntent {
 }
 
 #[test]
-fn simulated_kalshi_amend_counts_fills_on_either_side_of_the_ack() {
-    let instrument = "KALSHI.TEST";
-    for before_ack in [true, false] {
-        let mut manager = live_bid_on(instrument).with_kalshi_count_fixed_at_intent(true);
+fn simulated_modify_total_counts_fills_on_either_side_of_the_ack() {
+    for (instrument, before_ack, expected) in [
+        ("KALSHI.TEST", true, 7.),
+        ("KALSHI.TEST", false, 7.),
+        ("BINANCE.BTCUSDTP", true, 7.),
+        ("BINANCE.BTCUSDTP", false, 7.),
+        ("OKX.BTCUSDTP", true, 7.),
+        ("BASED.BTCUSDP", true, 7.),
+        ("BINANCE.BTCUSDT", true, 10.),
+    ] {
+        let mut manager = live_bid_on(instrument).with_modify_total_fixed_at_intent(true);
         let parent = InternalOrderId::from("Strategy:test|Quoter:q1|buy|1");
         let child = InternalOrderId::from("Strategy:test|Quoter:q1|buy|2");
         manager
@@ -539,9 +546,13 @@ fn simulated_kalshi_amend_counts_fills_on_either_side_of_the_ack() {
                 .apply_order_event(bid_fill(135, &parent, "parent-fill", 3.))
                 .unwrap();
         }
-        assert_eq!(manager.live_order(&child).unwrap().remaining_quantity, 7.);
+        assert_eq!(
+            manager.live_order(&child).unwrap().remaining_quantity,
+            expected,
+            "{instrument} before_ack={before_ack}"
+        );
         manager
-            .apply_order_event(bid_fill(140, &child, "child-fill", 7.))
+            .apply_order_event(bid_fill(140, &child, "child-fill", expected))
             .unwrap();
         assert_eq!(status(&manager, &child), OrderStatus::Filled);
     }

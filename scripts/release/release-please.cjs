@@ -1,23 +1,28 @@
 'use strict';
 
 // Runs release-please with the "manual-major" versioning strategy from
-// versioning.cjs, which release-please-action cannot load, in two steps so
-// that only the approved release job can create a release:
+// versioning.cjs and the by-topic notes from changelog-notes.cjs,
+// which release-please-action cannot load, in steps so that only the
+// approved release job can create a release:
 //
 //   prepare  Updates the Release PR. When this push is the merge of a Release
 //            PR, writes the release it makes (tag_name, sha, notes) to
 //            GITHUB_OUTPUT without creating anything.
 //   publish  Creates that release's tag and draft (draft: true in the config),
 //            which must match EXPECTED_TAG and EXPECTED_SHA.
+//   refresh  Opens the next Release PR once a release is published, for the
+//            changes merged while it waited for approval.
 //
 // Needs RELEASE_PLEASE_TOKEN and GITHUB_REPOSITORY, and GITHUB_SHA for prepare.
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const {GitHub, Manifest, VERSION} = require('release-please');
+const {registerByTopic} = require('./changelog-notes.cjs');
 const {registerManualMajor} = require('./versioning.cjs');
 
 registerManualMajor();
+registerByTopic();
 
 const CONFIG_FILE = 'release-please-config.json';
 const MANIFEST_FILE = '.release-please-manifest.json';
@@ -62,10 +67,19 @@ async function prepare() {
     setOutput('sha', release.sha);
     setOutput('notes', release.notes);
   } else if (candidates.length) {
-    console.log(`untagged Release PR merges are waiting: ${candidates.map(c => c.sha).join(', ')}`);
+    // An annotation, since the run itself succeeds.
+    const waiting = candidates.map(c => `${c.tag} (${c.sha.slice(0, 8)})`).join(', ');
+    console.log(
+      `::warning title=No Release PR opened::${waiting} is merged but not published. ` +
+        "No new Release PR opens until its Release Please run is approved, or re-run if it failed or was rejected.",
+    );
   }
 
-  // Opens no new Release PR while a merged one is untagged.
+  await updateReleasePr();
+}
+
+// Opens no new Release PR while a merged one is untagged.
+async function updateReleasePr() {
   const pullRequests = (await (await loadManifest()).createPullRequests()).filter(Boolean);
   for (const pullRequest of pullRequests) {
     console.log(`Release PR #${pullRequest.number}: ${pullRequest.title}`);
@@ -90,10 +104,10 @@ async function publish() {
   console.log(`created draft ${release.tagName} at ${release.sha}`);
 }
 
-const modes = {prepare, publish};
+const modes = {prepare, publish, refresh: updateReleasePr};
 const mode = modes[process.argv[2]];
 if (!mode) {
-  console.error('usage: release-please.cjs prepare|publish');
+  console.error('usage: release-please.cjs prepare|publish|refresh');
   process.exitCode = 2;
 } else {
   console.log(`release-please ${VERSION}`);
