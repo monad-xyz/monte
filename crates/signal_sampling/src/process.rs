@@ -238,9 +238,9 @@ pub(crate) struct SignalSamplingProcess {
     end_ns: Timestamp,
     samplers: Vec<SamplerNode>,
     lookaheads: Vec<LookaheadNode>,
-    /// Pending time lookaheads, one queue per lookahead. A lookahead's delay
-    /// is fixed and rows are appended in time order, so each queue's targets
-    /// are already in order.
+    /// Pending time lookaheads, one queue per lookahead, in target order. A
+    /// recording's timestamps can step back, so a row's target can come before
+    /// the last one.
     time_lookahead_queues: Vec<VecDeque<PendingTimeLookahead>>,
     trade_count_lookaheads: EventClockLookaheadState,
     bbo_price_change_lookaheads: EventClockLookaheadState,
@@ -1333,11 +1333,17 @@ impl SignalSamplingProcess {
                         let queue = &mut self.time_lookahead_queues[lookahead_index];
                         let target_ns =
                             instance.time_target().expect("time lookahead has a target");
-                        debug_assert!(queue.back().is_none_or(|last| last.target_ns <= target_ns));
-                        queue.push_back(PendingTimeLookahead {
-                            target_ns,
-                            row_index,
-                        });
+                        let mut position = queue.len();
+                        while position > 0 && queue[position - 1].target_ns > target_ns {
+                            position -= 1;
+                        }
+                        queue.insert(
+                            position,
+                            PendingTimeLookahead {
+                                target_ns,
+                                row_index,
+                            },
+                        );
                     }
                     LookaheadKind::TradeCount => {
                         let instrument = instance

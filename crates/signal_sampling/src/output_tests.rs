@@ -93,6 +93,24 @@ fn time_lookaheads_survive_draining_and_out_of_range_cells_do_not_block() {
 }
 
 #[test]
+fn a_row_stamped_before_the_last_one_reads_its_time_lookahead_on_time() {
+    let (mut sampling, engine) = sampling(json!([
+        {"id": "TimeLookahead:one", "type": "TimeLookahead", "signal": "Constant:x", "seconds": 1}
+    ]));
+    for timestamp in [2 * SECOND, SECOND] {
+        sampling.sampler_fired_buf[0] = true;
+        sampling.append_row(timestamp, &engine);
+    }
+    sampling.fulfill_time_lookaheads_at(2 * SECOND, &engine);
+    let pending: Vec<_> = sampling
+        .rows
+        .iter()
+        .map(|row| row.pending_lookaheads)
+        .collect();
+    assert_eq!(pending, [1, 0]);
+}
+
+#[test]
 fn unresolved_event_lookaheads_remain_blank_at_end() {
     let (mut sampling, engine) = sampling(json!([
         {"id": "TradeCountLookahead:one", "type": "TradeCountLookahead", "signal": "Constant:x",
