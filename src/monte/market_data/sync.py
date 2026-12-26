@@ -530,7 +530,8 @@ def execute_database_upload_plan(
 
     Every failed copy in a batch is reported and the first is raised, after the
     rest of the batch is recorded; the failed rows stay `uploading`, which the
-    next run selects again.
+    next run selects again. A row whose segment was replaced meanwhile has
+    another hash, keeps its status, and is uploaded by the next run.
     """
     if batch_size < 1 or concurrency < 1:
         raise ValueError("batch_size and concurrency must be positive")
@@ -538,9 +539,9 @@ def execute_database_upload_plan(
     db_runner = db_runner or _run_db_checked
     env = psql_env(database_url)
 
-    def set_status(object_keys: list[str], status: str) -> None:
+    def set_status(segments: list[tuple[str, str]], status: str) -> None:
         update_segment_status(
-            object_keys=object_keys,
+            segments=segments,
             status=status,
             database_env=env,
             table_name=table_name,
@@ -552,25 +553,25 @@ def execute_database_upload_plan(
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
         for start in range(0, len(plan.actions), batch_size):
             batch = plan.actions[start : start + batch_size]
-            object_keys: list[str] = []
+            segments: list[tuple[str, str]] = []
             for action in batch:
-                if action.object_key is None:
-                    raise ValueError("database upload action is missing object_key")
-                object_keys.append(action.object_key)
-            set_status(object_keys, "uploading")
+                if action.object_key is None or action.sha256 is None:
+                    raise ValueError("database upload action is missing object_key or sha256")
+                segments.append((action.object_key, action.sha256))
+            set_status(segments, "uploading")
             futures = [
                 pool.submit(runner, [rclone_bin, "copyto", action.local_path, action.remote_path])
                 for action in batch
             ]
-            uploaded: list[str] = []
+            uploaded: list[tuple[str, str]] = []
             failures: list[tuple[str, BaseException]] = []
-            for object_key, future in zip(object_keys, futures):
+            for segment, future in zip(segments, futures):
                 try:
                     results.append(future.result())
                 except Exception as error:
-                    failures.append((object_key, error))
+                    failures.append((segment[0], error))
                 else:
-                    uploaded.append(object_key)
+                    uploaded.append(segment)
             if uploaded:
                 set_status(uploaded, "uploaded")
             if failures:
@@ -679,7 +680,7 @@ def read_database_segment_rows(csv_path: str | Path) -> list[DatabaseSegmentRow]
 
 def update_segment_status(
     *,
-    object_keys: list[str],
+    segments: list[tuple[str, str]],
     status: str,
     database_env: dict[str, str],
     table_name: str,
@@ -690,7 +691,7 @@ def update_segment_status(
         script_path = Path(tmp) / "update-status.sql"
         script_path.write_text(
             build_status_update_script(
-                object_keys=object_keys,
+                segments=segments,
                 status=status,
                 table_name=table_name,
             ),
@@ -703,11 +704,13 @@ def update_segment_status(
 
 def build_status_update_script(
     *,
-    object_keys: list[str],
+    segments: list[tuple[str, str]],
     status: str,
     table_name: str,
 ) -> str:
+    """Set the status of the rows that still have these object keys and SHA-256s."""
     table = quote_table_name(table_name)
+    values = ", ".join(f"({_sql_literal(key)}, {_sql_literal(sha256)})" for key, sha256 in segments)
     timestamp_update = ""
     if status == "uploaded":
         timestamp_update = ",\n    uploaded_at = now()"
@@ -716,7 +719,7 @@ def build_status_update_script(
     return f"""UPDATE {table}
 SET status = {_sql_literal(status)}{timestamp_update},
     updated_at = now()
-WHERE object_key IN ({", ".join(_sql_literal(key) for key in object_keys)});
+WHERE (object_key, sha256) IN (VALUES {values});
 """
 
 
