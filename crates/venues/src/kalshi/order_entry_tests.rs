@@ -758,6 +758,30 @@ fn terminal_quantity_must_cover_earlier_kalshi_reports() {
 }
 
 #[test]
+fn a_refused_post_only_order_ignores_its_own_cancel_report() {
+    let (mut tracker, _) = accepted_parent(10.0);
+    let refused = make_submit("refused", "KALSHI.KXTEST", Side::Buy, 0.55, 10.0, true);
+    let prepared = tracker.prepare_submit(&refused).unwrap();
+    tracker.on_submit_rejected(
+        &refused.internal_order_id,
+        RejectReason::PostOnlyWouldCross("post only cross".into()),
+        2,
+    );
+    // Kalshi answers the create with 400, then reports the same order here.
+    for (filled, valid) in [("0.00", true), ("1.00", false)] {
+        let row = json!({"order_id":"crossed","client_order_id":prepared.client_order_id,
+            "ticker":"KXTEST","status":"canceled","last_update_reason":"PostOnlyCrossCancel",
+            "fill_count_fp":filled,"remaining_count_fp":"0.00"})
+        .to_string();
+        let result = tracker.on_ws_user_order(&serde_json::from_str(&row).unwrap(), 3);
+        assert_eq!(result.is_ok(), valid, "{result:?}");
+        if valid {
+            assert!(result.unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
 fn direct_post_only_ioc_amend_leaves_the_parent_live_without_a_pending_write() {
     let (mut tracker, parent) = accepted_parent(1.0);
     let instrument = "KALSHI.KXTEST";
