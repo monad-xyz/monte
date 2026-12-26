@@ -25,7 +25,7 @@ const TOPICS = {
   Signals: `signals signal engine expression signal-sampling sampling fitting
     fit-signals research`,
   Simulator: 'simulator simulation sim replay feed-replay candles markouts',
-  Venues: `venues market-data recorder finalizer backfill market-data-backfill feed
+  Venues: `venues market-data segments recorder finalizer backfill market-data-backfill feed
     historical-data funding stats market-stats evm onchain clmm contracts
     afperps`,
   Tools: `tools live-viewer signal-viewer market-data-viewer viewer

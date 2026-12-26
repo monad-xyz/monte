@@ -100,6 +100,7 @@ test('the first scope picks the topic', () => {
     'market_data,signals': 'Venues',
     'signals,market-data': 'Signals',
     'pendle-lob': 'Venues',
+    'segments': 'Venues',
     'engine': 'Signals',
     'execution': 'Strategy & Runtime',
     'nonsense': 'Other',
