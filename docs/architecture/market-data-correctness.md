@@ -34,6 +34,7 @@ accepting a new feed: the [Review Checklist](#review-checklist). Terminology:
 - [Trade Direction Checks](#trade-direction-checks)
 - [Statistical Sanity Checks](#statistical-sanity-checks)
 - [Fixture Requirements For New Feeds](#fixture-requirements-for-new-feeds)
+- [Local Segment Metadata Report](#local-segment-metadata-report)
 - [Suggested Automated Validator](#suggested-automated-validator)
 - [Review Checklist](#review-checklist)
 
@@ -227,6 +228,26 @@ available.
 - Use `TradeSampler` when trade-time behavior matters, or `EOPSignalSampler`
   around an expression such as `abs(signed_quantity) > X`, `spread <= 0`, or
   `trade_direction_mismatch > 0` when the interesting behavior is sparse.
+
+## Local Segment Metadata Report
+
+Run the read-only local archive scan with:
+
+```sh
+PYTHONPATH=src python3 scripts/market_data/quality_report.py \
+  --market-data-root /path/to/market-data
+```
+
+Use `--format json` for machine-readable output. The command checks segment
+path and date layout, Avro container headers, and market identity resolution
+from segment headers or legacy sidecars. It continues after per-segment
+findings, exits `0` when clean, `1` when it found segment issues, and `2` when
+the requested root cannot be scanned. It never writes to the archive.
+
+This is a metadata and container-header check, not the replay validator below:
+it does not decode records or check timestamps, sequence continuity, numeric
+fields, or book state. An archive passing this report is not thereby validated
+against the [hard invariants](#hard-invariants).
 
 ## Suggested Automated Validator
 
