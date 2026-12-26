@@ -484,6 +484,12 @@ fn resolve_fees_by_instrument<'a>(
             let maker = side(given.maker, default.map(FeeBps::maker_bps), "maker")?;
             let taker = side(given.taker, default.map(FeeBps::taker_bps), "taker")?;
             let fees = FeeBps::new(maker, taker).map_err(anyhow::Error::msg)?;
+            let fees = if given.taker.is_none() && default.is_some_and(FeeBps::uses_pool_input_fee)
+            {
+                fees.with_pool_input_fee()
+            } else {
+                fees
+            };
             Ok((instrument.clone(), fees))
         })
         .collect()

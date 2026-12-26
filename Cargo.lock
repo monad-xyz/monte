@@ -1860,6 +1860,7 @@ dependencies = [
  "monte-engine",
  "monte-execution",
  "monte-feed",
+ "monte-venues",
 ]
 
 [[package]]
