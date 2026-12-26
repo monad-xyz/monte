@@ -65,6 +65,7 @@ test checks that the two agree.
 | | `segments` | Recorded files after they are written: the segment index, upload, and download |
 | Tools | `live-viewer`, `signal-viewer`, `data-dashboard` | That tool |
 | | `deployment` | Deploying and operating Monte |
+| | `research-host` | Sending jobs to a [research host](../glossary.md#hosts) and running them there. If the change affects only signal sampling or only simulation, use that scope |
 | Other | `release`, `changelog` | Release automation, or `docs/changelog.md` |
 | | `agents` | Anything that guides coding agents: `AGENTS.md` and its guides, `skills/`, and `.claude/` |
 | | `docs`, `ci`, `deps`, `tests` | The docs site, CI workflows, dependency updates, or the test suites as a whole |

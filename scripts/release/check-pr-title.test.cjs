@@ -26,6 +26,7 @@ test('rejects a scope that is not listed, wherever it comes', () => {
   assert.match(titleError('fix(sync): x'), /^Unknown scope: "sync"\n/);
   assert.match(titleError('fix(signals,sync,oss): x'), /^Unknown scope: "sync", "oss"\n/);
   assert.match(titleError('fix(signals,): x'), /^Unknown scope: ""\n/);
+  assert.match(titleError('fix(research): x'), /^Unknown scope: "research"\n/);
   assert.match(titleError('fix(README): x'), /^Unknown scope: "readme"\n/);
 });
 

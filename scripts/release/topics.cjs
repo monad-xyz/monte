@@ -19,13 +19,13 @@ const SCOPES_BY_TOPIC = {
   'Strategy & Runtime': `strategy runtime execution actors quoter live post-trade
     valuation risk-monitor nats locks config core`,
   Signals: `signals signal engine expression signal-sampling sampling fitting
-    fit-signals research`,
+    fit-signals`,
   Simulator: 'simulator simulation sim replay feed-replay candles markouts',
   Venues: `venues market-data segments recorder finalizer backfill market-data-backfill feed
     historical-data funding stats market-stats evm onchain clmm contracts
     afperps`,
   Tools: `tools live-viewer signal-viewer market-data-viewer viewer
-    data-dashboard dashboard deployment deploy docker build-info examples demo
+    data-dashboard dashboard deployment deploy research-host docker build-info examples demo
     onboarding python scripts profiling`,
   // `main` is the scope release-please gives its Release PRs.
   [OTHER]: 'release agents changelog docs ci deps tests main',
