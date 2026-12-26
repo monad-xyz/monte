@@ -78,9 +78,10 @@ flowchart LR
 - **Never build as `root`:** the `monte` user owns `/srv/monte` and builds all
   binaries; `root` only installs systemd units and OS-level config.
 - **Rebuilds never auto-restart services:** pull and build safely while
-  recorders and strategies run, then restart units explicitly. Live strategies
-  and recorders are also excluded from `needrestart` so unattended OS upgrades
-  do not kill them.
+  recorders and strategies run, then restart units explicitly. Live
+  strategies, recorders, and NATS are also excluded from `needrestart` so
+  unattended OS upgrades do not kill them
+  ([one exception](#automatic-restarts)).
 
 ## Set Up a Host
 
@@ -578,7 +579,7 @@ vs. perpetual-futures categories:
 | `monte-catalog-upload.timer`, `monte-manifest-export.timer` | Object-storage backup and historical fetch | Always enabled; disable if not using `rclone_remote` |
 | `monte-hourly-market-stats.timer` | Hourly stats on Data Dashboard | When `market_stats_job.enabled` and host `market_stats_job` is unset/true |
 | `monte-live-viewer.service` | LiveViewer | When `viewer_service.enabled` |
-| `/etc/needrestart/conf.d/monte.conf` | Prevent OS upgrades from restarting `monte-*` | Yes, where `needrestart` is installed |
+| `/etc/needrestart/conf.d/monte.conf` | Keep `needrestart` from restarting `monte-*` and `nats-server` | Yes, where `needrestart` is installed |
 | `/etc/tmpfiles.d/monte-wallets.conf` | Provision `/run/monte-wallets` (`0700 monte:monte`) at boot | Yes, and applied immediately via `systemd-tmpfiles --create` |
 
 - The minimum needed to record is the env file, recorders, and spool ingestion.
@@ -658,15 +659,21 @@ Ubuntu unattended upgrades run `needrestart`, which restarts services whose
 binary or libraries changed. Because rebuilding replaces binaries in place,
 without an exclusion the 06:00–07:00 UTC upgrade window would restart every
 `monte-*` service still running an older binary (returning strategies to
-`Stopped` and splitting recorder segments mid-window).
+`Stopped` and splitting recorder segments mid-window). A `libc6` upgrade would
+also restart `nats-server`, which shuts down every live strategy.
 
-`hosts.py` writes `/etc/needrestart/conf.d/monte.conf`:
+`hosts.py` writes `/etc/needrestart/conf.d/monte.conf` (only the first line on a
+research host, which runs no NATS):
 
 ```perl
 $nrconf{override_rc}->{qr(^monte-)} = 0;
+$nrconf{override_rc}->{qr(^nats-server)} = 0;
 ```
 
-- `needrestart` then reports `monte-*` units under "Service restarts being
+- `needrestart` then reports these units under "Service restarts being
   deferred" (inspect with `sudo needrestart -r l`).
 - Restart services yourself when convenient: recorders at a 15-minute window
-  boundary, strategies when an operator can re-enable their mode.
+  boundary, strategies when an operator can re-enable their mode, and NATS in
+  the order given in [Restarting](nats-server.md#restarting).
+- An unattended upgrade of the `nats-server` package itself still restarts
+  NATS, because the package's own install script does it.

@@ -592,7 +592,7 @@ def _bootstrap_command(
         _service_user_home_command(become, services_config),
         _repo_owner_command(host_config, services_config, repo_path),
         _as_service_user(services_config, _rustup_command(host_config.rust_toolchain)),
-        needrestart_exclusion_command(become),
+        needrestart_exclusion_command(become, nats=host_config.install_services),
     ]
     if host_config.install_services:
         commands.append(nats_server_command(become))
