@@ -6,12 +6,12 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/disk-guard.sh pre",
+            "command": "\"$HOME\"/.config/monte/hooks/disk-guard.sh pre",
             "timeout": 10
           },
           {
             "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/command-guard.sh",
+            "command": "\"$HOME\"/.config/monte/hooks/command-guard.sh",
             "timeout": 5
           }
         ]
@@ -23,7 +23,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/disk-guard.sh warn PostToolUse",
+            "command": "\"$HOME\"/.config/monte/hooks/disk-guard.sh warn PostToolUse",
             "timeout": 10
           }
         ]
@@ -34,7 +34,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/disk-guard.sh warn UserPromptSubmit",
+            "command": "\"$HOME\"/.config/monte/hooks/disk-guard.sh warn UserPromptSubmit",
             "timeout": 10
           }
         ]
