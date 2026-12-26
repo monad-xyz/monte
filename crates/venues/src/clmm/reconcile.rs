@@ -9,7 +9,7 @@ use super::math::{human_to_raw, raw_to_human};
 use super::venue::{CANCEL_LIMIT_GAS_LIMIT, ClmmExecutionVenue, PendingAction, QTY_EPSILON};
 use crate::evm::transport::{ChainReceipt, ChainTransport};
 use monte_core::{InternalOrderId, Side, VenueOrderId};
-use monte_execution::{ExecutionError, FillLiquidity, OrderEvent, RejectReason};
+use monte_execution::{ExecutionError, FillLiquidity, OrderEvent, RejectReason, fill_slack};
 use std::collections::HashSet;
 
 impl<T: ChainTransport> ClmmExecutionVenue<T> {
@@ -209,10 +209,11 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
                     let raw_base = if self.params.inverted { a1 } else { a0 }.unsigned_abs();
                     let raw_order = human_to_raw(order_qty, self.params.named_base_decimals())
                         .map_err(ExecutionError::new)?;
-                    // One part in a billion is rounding, not a partial fill. Keep this
-                    // looser than OrderManager's own fill slack: it cannot expire an
-                    // order it already counts as filled.
-                    let fully_filled = raw_base >= raw_order - raw_order / 1_000_000_000;
+                    // One part in a billion is rounding, not a partial fill. Neither is
+                    // anything within OrderManager's own fill slack, which is wider for
+                    // tiny orders: it cannot expire an order it already counts as filled.
+                    let fully_filled = raw_base >= raw_order - raw_order / 1_000_000_000
+                        || order_qty - base <= fill_slack(order_qty);
                     let reported_base = base.min(order_qty);
                     let fee_rate = f64::from(self.params.fee_pips)
                         / f64::from(crate::univ4::PIPS_DENOMINATOR);

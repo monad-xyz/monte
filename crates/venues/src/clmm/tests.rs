@@ -262,12 +262,13 @@ fn ioc_swap_whose_limit_had_passed_expires() {
     }
 }
 
-/// Send a 100-unit IOC, settle it with `amounts`, and return the adapter's
+/// Send an IOC for `quantity`, settle it with `amounts`, and return the adapter's
 /// events with the order as `OrderManager` leaves it.
 fn settle_ioc(
     params: ClmmPoolParams,
     side: Side,
     limit_price: f64,
+    quantity: f64,
     amounts: [i128; 2],
 ) -> (Vec<OrderEvent>, LiveOrder) {
     let pool_hash_hex = params.target.pool_key_hash_hex();
@@ -281,7 +282,7 @@ fn settle_ioc(
                 instrument: instrument.clone(),
                 side,
                 limit_price,
-                quantity: 100.0,
+                quantity,
             }],
             1_000,
         )
@@ -341,7 +342,7 @@ fn ioc_swap_that_partly_fills_expires_its_remainder() {
         ),
     ] {
         let instrument = params.instrument.clone();
-        let (events, order) = settle_ioc(params, side, limit_price, amounts);
+        let (events, order) = settle_ioc(params, side, limit_price, 100.0, amounts);
         assert!(
             matches!(
                 events.as_slice(),
@@ -364,7 +365,7 @@ fn ioc_swap_short_only_by_rounding_is_filled() {
     // Exact, short by one raw unit, and short by exactly the tolerance.
     for short in [0, 1, ORDER / 1_000_000_000] {
         let (events, order) =
-            settle_ioc(v4_params(), Side::Buy, 0.026, [ORDER - short, -2_500_000]);
+            settle_ioc(v4_params(), Side::Buy, 0.026, 100.0, [ORDER - short, -2_500_000]);
         assert!(
             matches!(
                 events.as_slice(),
@@ -379,8 +380,20 @@ fn ioc_swap_short_only_by_rounding_is_filled() {
     }
     // One raw unit past the tolerance is a partial fill.
     let short = ORDER / 1_000_000_000 + 1;
-    let (_, order) = settle_ioc(v4_params(), Side::Buy, 0.026, [ORDER - short, -2_500_000]);
+    let (_, order) = settle_ioc(v4_params(), Side::Buy, 0.026, 100.0, [ORDER - short, -2_500_000]);
     assert_eq!(order.status, OrderStatus::Expired);
+}
+
+/// For a tiny order, `OrderManager`'s absolute fill slack is wider than one
+/// part in a billion, and it refuses to expire an order it counts as filled.
+#[test]
+fn tiny_ioc_swap_within_the_managers_fill_slack_is_filled() {
+    // 1e-8 base is 1e10 raw units, and the slack is about 222 of them.
+    const ORDER: i128 = 10_000_000_000;
+    for (short, status) in [(100, OrderStatus::Filled), (1_000, OrderStatus::Expired)] {
+        let (_, order) = settle_ioc(v4_params(), Side::Sell, 0.024, 1e-8, [short - ORDER, 1]);
+        assert_eq!(order.status, status, "short by {short}");
+    }
 }
 
 fn v4_swap(venue: &mut ClmmExecutionVenue<FakeTransport>, tx: &str, timestamp: u64, tick: i32) {
