@@ -16,7 +16,8 @@
 //            changes merged while it waited for approval.
 //
 // Needs RELEASE_PLEASE_TOKEN and GITHUB_REPOSITORY, and for prepare GITHUB_SHA,
-// or GITHUB_TRIGGERING_ACTOR when GITHUB_EVENT_NAME is workflow_dispatch.
+// or GITHUB_ACTOR and GITHUB_TRIGGERING_ACTOR when GITHUB_EVENT_NAME is
+// workflow_dispatch.
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -58,8 +59,9 @@ const isRoot = release => (release.path || '.') === '.';
 
 // The release environment stops whoever started a run from approving it. Letting
 // only the merger start one by hand keeps them from approving their own merge.
+// In a re-run the triggering actor is whoever re-ran it, so check both.
 async function requireMerger(release) {
-  const actor = requireEnv('GITHUB_TRIGGERING_ACTOR');
+  const actors = [requireEnv('GITHUB_ACTOR'), requireEnv('GITHUB_TRIGGERING_ACTOR')];
   const {number} = release.pullRequest;
   const api = process.env.GITHUB_API_URL || 'https://api.github.com';
   const response = await fetch(`${api}/repos/${requireEnv('GITHUB_REPOSITORY')}/pulls/${number}`, {
@@ -72,8 +74,9 @@ async function requireMerger(release) {
     throw new Error(`reading Release PR #${number} failed: HTTP ${response.status}`);
   }
   const merger = (await response.json()).merged_by?.login;
-  if (!merger || merger !== actor) {
-    throw new Error(`only ${merger || 'its merger'}, who merged Release PR #${number}, can start its release, not ${actor}`);
+  const other = actors.find(actor => actor !== merger);
+  if (other) {
+    throw new Error(`only ${merger || 'its merger'}, who merged Release PR #${number}, can start or re-run its release by hand, not ${other}`);
   }
 }
 

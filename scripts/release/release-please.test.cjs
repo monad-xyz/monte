@@ -74,10 +74,11 @@ test('a push with nothing unpublished updates the Release PR without a warning',
   assert.match(stdout, /Release PR #8/);
 });
 
-const byHand = actor => ({
+const byHand = (actor, rerunBy = actor) => ({
   GITHUB_EVENT_NAME: 'workflow_dispatch',
   GITHUB_SHA: 'other',
-  GITHUB_TRIGGERING_ACTOR: actor,
+  GITHUB_ACTOR: actor,
+  GITHUB_TRIGGERING_ACTOR: rerunBy,
 });
 
 test('the merger can start the unpublished release by hand, at its own commit', () => {
@@ -86,10 +87,12 @@ test('the merger can start the unpublished release by hand, at its own commit', 
   assert.match(output, new RegExp(`^release_pending=true\\ntag_name=v0\\.6\\.0\\nsha=${SHA}\\n`));
 });
 
-test('nobody else can start a release by hand', () => {
-  const {stderr, output} = run('prepare', {releases: [merged], env: byHand('other'), status: 1});
-  assert.match(stderr, /only merger, who merged Release PR #7, can start its release, not other/);
-  assert.equal(output, '');
+test('nobody else can start or re-run a release by hand', () => {
+  for (const env of [byHand('other'), byHand('other', 'merger'), byHand('merger', 'other')]) {
+    const {stderr, output} = run('prepare', {releases: [merged], env, status: 1});
+    assert.match(stderr, /only merger, who merged Release PR #7, can start or re-run its release by hand, not other/);
+    assert.equal(output, '');
+  }
 });
 
 test('starting by hand fails unless exactly one release is unpublished', () => {
