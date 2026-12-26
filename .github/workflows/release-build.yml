@@ -33,7 +33,8 @@ jobs:
   build:
     name: Build release binaries (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # The uncached macOS build takes 28 to 45+ minutes, varying by run.
+    timeout-minutes: 90
     permissions:
       contents: read
     concurrency:
