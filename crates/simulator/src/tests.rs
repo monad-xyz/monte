@@ -2452,6 +2452,49 @@ fn a_modify_that_names_a_total_deducts_fills_in_flight() {
 }
 
 #[test]
+fn fractional_fills_exhaust_a_large_modify_without_leaving_a_resting_order() {
+    let config = OrderBookExchangeSimulatorConfig::new(0, 10);
+    let instrument = "BINANCE.XRPUSDTP";
+    let mut s = OrderBookExchangeSimulator::new(instrument, config);
+    s.on_book_snapshot(&BookSnapshot::new(
+        MS,
+        instrument,
+        vec![FeedBookLevel::aggregate(0.40, 15.)],
+        vec![FeedBookLevel::aggregate(0.60, 3.)],
+    ));
+    s.submit_generic(
+        2 * MS,
+        GenericOrder::new("parent", Side::Buy, 0.50, 1_100_000.),
+    )
+    .unwrap();
+    s.advance_to(3 * MS);
+    s.replace_generic(
+        10 * MS,
+        GenericReplace::new(
+            GenericCancel::new("parent", None),
+            GenericOrder::new("child", Side::Buy, 0.51, 1_000_000.),
+        ),
+        true,
+    )
+    .unwrap();
+    // Exactly 1,000,000 in decimal. Sequential subtraction leaves about 1.16e-9.
+    for i in 0..24 {
+        level_trade(&mut s, 12 * MS + i * 1000, Side::Sell, 0.50, 1_000.2);
+    }
+    level_trade(&mut s, 13 * MS, Side::Sell, 0.50, 975_995.2);
+    s.advance_to(20 * MS);
+    assert!(s.live_order(&"parent".into()).is_none());
+    assert!(s.live_order(&"child".into()).is_none());
+    assert!(matches!(
+        s.poll_events().last(),
+        Some(OrderEvent::Rejected {
+            reason: monte_execution::RejectReason::InvalidSize(_),
+            ..
+        })
+    ));
+}
+
+#[test]
 fn a_modify_total_already_filled_ends_the_order_as_its_venue_does() {
     let config = OrderBookExchangeSimulatorConfig::new(0, 10);
     for requested in [3., 2.] {

@@ -2061,9 +2061,12 @@ impl OrderBookExchangeSimulator {
         };
         let remaining_size = pending.remaining_of_total.unwrap_or(replace.order.size);
         let exchange_order_id = parent.exchange_order_id.clone();
-        let exhausted = pending.remaining_of_total.is_some() && remaining_size <= QTY_EPSILON;
+        // Repeated fractional fills can leave either sign of rounding error.
+        // Scale by the requested size, even when the parent is much larger.
+        let slack = QTY_EPSILON.max(monte_execution::fill_slack(replace.order.size));
+        let exhausted = pending.remaining_of_total.is_some() && remaining_size <= slack;
         let total_cancels = exhausted && self.modify_total_rule == Some(FilledTotal::Cancels);
-        let total_refused = remaining_size < -QTY_EPSILON
+        let total_refused = remaining_size < -slack
             && self.modify_total_rule == Some(FilledTotal::CompletesIfExact);
         let rejection = if total_cancels || total_refused {
             Some(RejectReason::InvalidAmendQuantity)

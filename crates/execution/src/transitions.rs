@@ -127,7 +127,7 @@ pub(crate) fn apply_cancel_rejected(
 /// 1182.8 leaves 2.3e-13. An absolute `f64::EPSILON` only covers either for
 /// quantities below about 1, so the slack scales with the order. A fill within
 /// it fills what is left, and a remainder within it is no remainder.
-fn fill_slack(order_quantity: f64) -> f64 {
+pub fn fill_slack(order_quantity: f64) -> f64 {
     f64::EPSILON.max(order_quantity.abs() * 1e-12)
 }
 
