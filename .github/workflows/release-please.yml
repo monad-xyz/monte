@@ -14,6 +14,9 @@ jobs:
     concurrency:
       group: release-please
       cancel-in-progress: false
+      # By default a newer job cancels a waiting one. Only the run of the push
+      # that merged a Release PR starts its release, so none may be dropped.
+      queue: max
     # Runs on every push to main without review, so its App can open the
     # Release PR but cannot create v* tags: only publish-release, after
     # approval, creates a release.
@@ -169,6 +172,7 @@ jobs:
     concurrency:
       group: release-please
       cancel-in-progress: false
+      queue: max
     environment: release-pr
     permissions:
       contents: read
