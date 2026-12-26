@@ -41,6 +41,15 @@ class ReadSampleTableTests(unittest.TestCase):
         self.assertEqual(labeled["return"][0], float(cells[0]))
         self.assertEqual(labeled["clock"][0], int(now[0]))
 
+    def test_csv_integer_rounded_to_float_precision_boundary(self) -> None:
+        path = self.root / "samples.csv"
+        for value in (2**53 + 1, -(2**53 + 1)):
+            with self.subTest(value=value):
+                path.write_text(f"timestamp,v\n1,{value}\n2,\n", encoding="utf-8")
+                column = read_sample_table(path)["v"]
+                self.assertEqual(int(column[0]), value)
+                self.assertTrue(column.isna()[1])
+
     def test_large_floats_with_blanks_stay_floats(self) -> None:
         path = self.root / "samples.csv"
         path.write_text("timestamp,v\n1,20000000000000000\n2,\n3,0.5\n", encoding="utf-8")
@@ -65,6 +74,18 @@ class ReadSampleTableTests(unittest.TestCase):
             self.assertEqual(df["now"].tolist(), [7, 8])
             self.assertEqual(df["now.1"][0], now)
             self.assertTrue(df["now.1"].isna()[1])
+
+    def test_duplicate_names_preserve_explicit_suffixes(self) -> None:
+        path = self.root / "samples.csv"
+        path.write_text("timestamp,p,p,p.1\n5,1.0,2.0,3.0\n", encoding="utf-8")
+        np.save(self.root / "ts.npy", np.array([5], dtype="<u8"))
+        np.save(self.root / "columns.npy", np.array([[1.0, 2.0, 3.0]]))
+        schema = [{"name": name, "type": "number"} for name in ("p", "p", "p.1")]
+        (self.root / "columns.json").write_text(json.dumps(schema), encoding="utf-8")
+
+        csv = read_sample_table(path)
+        self.assertEqual(list(csv.columns), ["timestamp", "p", "p.2", "p.1"])
+        self.assertTrue(read_sample_table(self.root).equals(csv))
 
     def test_npy_directory_reads_like_a_csv(self) -> None:
         values = np.array([[1.0, 1582.2599999999998], [0.0, np.nan]])

@@ -1329,8 +1329,11 @@ def _local_output_path(
 ) -> Path:
     path = _requested_output_path(spec, payload, output_path)
     # Fail before the remote run, not when copying its output back.
-    if payload.get("output_format") == "npy" and path.is_file():
-        raise ValueError(f"npy output needs a directory, but {path} is a file")
+    if payload.get("output_format") == "npy":
+        if path.is_file():
+            raise ValueError(f"npy output needs a directory, but {path} is a file")
+    elif path.is_dir():
+        raise ValueError(f"CSV output needs a file, but {path} is a directory")
     return path
 
 

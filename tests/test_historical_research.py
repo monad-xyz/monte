@@ -505,6 +505,16 @@ class HistoricalResearchTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "npy output needs a directory"):
                 client.sample_signals(spec, output_path=taken, runner=self.fail)
 
+            csv_spec = spec.to_dict()
+            del csv_spec["output_format"]
+            with self.assertRaisesRegex(ValueError, "CSV output needs a file"):
+                client.sample_signals(csv_spec, output_path=remote_path, runner=self.fail)
+            csv_spec["output_format"] = "csv"
+            with self.assertRaisesRegex(ValueError, "CSV output needs a file"):
+                client.sample_signals_sharded(
+                    csv_spec, output_path=remote_path, shard_duration_seconds=7, runner=self.fail
+                )
+
     def test_remote_sampling_sharded_trims_overlaps_and_concatenates_csv(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

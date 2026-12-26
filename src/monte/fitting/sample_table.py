@@ -54,10 +54,11 @@ def read_sample_table(output_path: str | Path):
         return _read_npy_table(path)
 
     df = pd.read_csv(path, float_precision="round_trip")
+    # The first unrepresentable integer on either side rounds back to ±2**53.
     rounded = [
         index
         for index, dtype in enumerate(df.dtypes)
-        if dtype == "float64" and df.iloc[:, index].isna().any() and df.iloc[:, index].abs().max() > 2**53
+        if dtype == "float64" and df.iloc[:, index].isna().any() and df.iloc[:, index].abs().max() >= 2**53
     ]
     if rounded:
         text = pd.read_csv(path, usecols=rounded, dtype=str)
@@ -75,15 +76,17 @@ def _read_npy_table(path: Path):
     import pandas as pd
 
     samples = load_npy_samples(path)
-    # Two Signals can share a column name. Number them as pandas does for a CSV.
-    names, taken = ["timestamp"], {"timestamp"}
+    # pandas reserves explicit names before numbering duplicates, so p,p,p.1
+    # becomes p,p.2,p.1.
+    reserved = {name for name, _ in samples.schema}
+    names = ["timestamp"]
+    next_suffix = {"timestamp": 1}
     for name, _ in samples.schema:
-        unique, repeat = name, 0
-        while unique in taken:
-            repeat += 1
-            unique = f"{name}.{repeat}"
-        taken.add(unique)
-        names.append(unique)
+        suffix = next_suffix.get(name, 0)
+        while suffix and f"{name}.{suffix}" in reserved:
+            suffix += 1
+        names.append(f"{name}.{suffix}" if suffix else name)
+        next_suffix[name] = suffix + 1
 
     columns = [samples.ts.astype("int64")]
     for (_, kind), array in zip(samples.schema, samples.arrays(), strict=True):
