@@ -76,6 +76,7 @@ impl LiveVenue for ThreadedVenue {
     fn on_market_data_packet(
         _runner: &mut LiveRunner<Self>,
         _packet: &MarketDataPacket,
+        _channel: Option<&str>,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, CliError> {
         Ok(Vec::new())
     }

@@ -99,8 +99,10 @@ target/release/monte_bot \
 ## Live Data Path
 
 The process subscribes to the live stream subject for every instrument in the
-strategy's feeds: the `default` channel, or for an on-chain venue the
-`proposed` one when `runtime.json` sets `"onchain_blocks": "proposed"` (see
+strategy's feeds: the `default` channel, or for a non-KURU2 live on-chain
+strategy (or shadow-live run) the `proposed` one when `runtime.json` sets
+`"onchain_blocks": "proposed"` (live `Kuru2` venues require the finalized
+`default` channel; see
 [Proposed Channel](../reference/market-data-spec/onchain-engine.md#proposed-channel)). The main thread decodes each envelope and passes packets
 through `VenueEventLoop::live`, the same packet ordering boundary historical
 replay uses.

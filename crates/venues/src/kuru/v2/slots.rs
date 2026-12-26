@@ -207,4 +207,33 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn reserve_again_keeps_slot_reserved_until_both_replace_legs_settle() {
+        let mut book = SlotBook::default();
+        let slot = book.reserve_for_place().unwrap();
+        assert_eq!(slot, 0);
+        book.rested(slot, 10);
+        book.settle(slot);
+
+        // In-place replace reserves the slot once for cancel and once for place.
+        assert_eq!(book.reserve_for_cancel(10), Some(0));
+        book.reserve_again(0);
+        assert_eq!(book.snapshot()[0].in_flight, 2);
+        assert_eq!(book.free_count(), usize::from(MAX_SLOTS) - 1);
+
+        // First leg settles and order leaves book: second leg is still in flight.
+        book.gone(10);
+        book.settle(0);
+        assert_eq!(book.snapshot()[0].in_flight, 1);
+        assert_eq!(book.free_count(), usize::from(MAX_SLOTS) - 1);
+        assert_eq!(book.reserve_for_place(), Some(1));
+        book.settle(1);
+
+        // Only after the second leg settles does slot 0 become free again.
+        book.settle(0);
+        assert_eq!(book.snapshot()[0].in_flight, 0);
+        assert_eq!(book.free_count(), usize::from(MAX_SLOTS));
+        assert_eq!(book.reserve_for_place(), Some(0));
+    }
 }

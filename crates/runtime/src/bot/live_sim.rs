@@ -196,6 +196,7 @@ impl LiveVenue for LiveSimVenue {
     fn on_market_data_packet(
         runner: &mut LiveRunner<Self>,
         packet: &MarketDataPacket,
+        _channel: Option<&str>,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, CliError> {
         let clock = runner.venue.advance_clock(
             runner

@@ -15,7 +15,13 @@ use monte_config::KeyUse;
 use monte_execution::LiveOrder;
 use crate::venue_position::venue_starting_positions;
 use crate::worker_venue::{WorkerLiveExecutionVenue, build_worker_live_venue};
-use crate::{has_kuru2_fill_of, kuru2_unmatched_own_fills};
+use crate::{
+    has_kuru_trade_order, has_kuru2_fill_of, kuru_market_data_order_fills,
+    kuru2_unmatched_own_fills,
+};
+use monte_market_data::live_consume::{
+    DEFAULT_CHANNEL, live_channels, market_data_subject_for_instrument, subject_matches,
+};
 use monte_venues::strategy_key;
 
 /// One venue of a live run, as built at startup.
@@ -486,12 +492,35 @@ impl LiveVenue for MultiLiveVenue {
     /// KURU2's bookkeeping: forget orders market data explicitly removes, so
     /// cancels of them are expired locally; hold fills of ours whose order
     /// has no acceptance yet; and turn trades against our orders into passive
-    /// fills, which Kuru receipts do not report. Worker venues report their
-    /// own fills, so they derive nothing here.
+    /// fills, which Kuru receipts do not report. Only finalized (`default`)
+    /// channel packets may feed live KURU2 venues, and full passive fills wait
+    /// for `Kuru2SlotConfirmer` RPC confirmation before shifting confirmed
+    /// position. Worker venues report their own fills, so they derive nothing
+    /// here.
     fn on_market_data_packet(
         runner: &mut LiveRunner<Self>,
         packet: &MarketDataPacket,
+        channel: Option<&str>,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, CliError> {
+        if let Some(ch) = channel
+            && ch != DEFAULT_CHANNEL
+        {
+            for venue in &runner.venue.venues {
+                if matches!(venue.slot, LiveVenueSlot::Kuru2(_))
+                    && packet
+                        .updates()
+                        .iter()
+                        .any(|update| update.instrument() == &venue.instrument)
+                {
+                    return Err(CliError::Live(format!(
+                        "KURU2 live venue {} received market data on non-finalized channel {ch}; \
+                         finalized ({DEFAULT_CHANNEL}) channel is required for passive fill attribution",
+                        venue.instrument
+                    )));
+                }
+            }
+            return Ok(Vec::new());
+        }
         let mut kuru2 = false;
         let wall_now_ns = now_timestamp_ns();
         for venue in &mut runner.venue.venues {
@@ -514,10 +543,39 @@ impl LiveVenue for MultiLiveVenue {
                 kuru.prune_expired_held_fills(wall_now_ns);
             }
         }
-        if !kuru2 {
+        if !kuru2 || !has_kuru_trade_order(packet) {
             return Ok(Vec::new());
         }
-        process_kuru_market_data_order_fills(runner, packet)
+        let orders: Vec<&LiveOrder> = runner.engine.order_manager.ordered_values().collect();
+        let matched = kuru_market_data_order_fills(packet, &orders)
+            .map_err(|error| CliError::Live(format!("{error:?}")))?;
+        if matched.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut immediate = Vec::new();
+        for fill in matched {
+            let deferred = runner
+                .venue
+                .venues
+                .iter_mut()
+                .find(|venue| venue.instrument == fill.instrument)
+                .is_some_and(|venue| match &mut venue.slot {
+                    LiveVenueSlot::Kuru2(kuru) => kuru.defer_fill_until_slot_confirmed(
+                        &fill.venue_order_id,
+                        fill.left_book,
+                        fill.event.clone(),
+                    ),
+                    _ => false,
+                });
+            if !deferred {
+                immediate.push(fill.event);
+            }
+        }
+        if immediate.is_empty() {
+            return Ok(Vec::new());
+        }
+        runner
+            .on_order_events(immediate)
             .map_err(|error| CliError::Live(format!("{error:?}")))
     }
 
@@ -584,6 +642,78 @@ impl LiveVenue for MultiLiveVenue {
     }
 }
 
+/// Refuse live KURU2 configurations that subscribe any traded KURU2 instrument
+/// to a non-finalized channel via `onchain_blocks: "proposed"`, `feed_overrides`,
+/// or `--subject`, because KURU2 passive fills are attributed from finalized
+/// (`default`) data.
+pub(super) fn check_live_kuru2_subjects(
+    config: &RuntimeConfig,
+    configured_subjects: &[String],
+) -> Result<(), CliError> {
+    let kuru2_instruments: Vec<&InstrumentId> = config
+        .venues
+        .iter()
+        .filter_map(|venue| match venue {
+            VenueConfig::Kuru2(_) => venue.instrument(),
+            _ => None,
+        })
+        .collect();
+    if kuru2_instruments.is_empty() {
+        return Ok(());
+    }
+    if config.onchain_blocks == monte_config::OnchainBlocks::Proposed {
+        return Err(CliError::Live(
+            "KURU2 live trading requires onchain_blocks: \"finalized\" because passive fills \
+             are attributed from finalized market data"
+                .into(),
+        ));
+    }
+    for instrument in kuru2_instruments {
+        let default_subject = market_data_subject_for_instrument(instrument, DEFAULT_CHANNEL);
+        if let Some(override_cfg) = config.feed_overrides.get(instrument) {
+            if let Some(channel) = override_cfg.channel.as_deref()
+                && channel != DEFAULT_CHANNEL
+            {
+                return Err(CliError::Live(format!(
+                    "KURU2 live venue {instrument} requires finalized ({DEFAULT_CHANNEL}) \
+                     channel; refusing feed_overrides.{instrument}.channel = {channel:?}"
+                )));
+            }
+            if let Some(subject) = override_cfg.subject.as_deref() {
+                for &channel in live_channels(instrument) {
+                    if channel == DEFAULT_CHANNEL {
+                        continue;
+                    }
+                    let non_default = market_data_subject_for_instrument(instrument, channel);
+                    if subject_matches(subject, &non_default) {
+                        return Err(CliError::Live(format!(
+                            "KURU2 live venue {instrument} requires finalized ({DEFAULT_CHANNEL}) \
+                             subject {default_subject}; refusing feed_overrides.{instrument}.subject \
+                             matching {non_default}"
+                        )));
+                    }
+                }
+            }
+        }
+        for &channel in live_channels(instrument) {
+            if channel == DEFAULT_CHANNEL {
+                continue;
+            }
+            let non_default = market_data_subject_for_instrument(instrument, channel);
+            if configured_subjects
+                .iter()
+                .any(|pattern| subject_matches(pattern, &non_default))
+            {
+                return Err(CliError::Live(format!(
+                    "KURU2 live venue {instrument} requires finalized ({DEFAULT_CHANNEL}) \
+                     subject {default_subject}; refusing --subject matching {non_default}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Build every configured venue, in config order, then the strategy. Each
 /// venue runs its startup checks and cancels the orders its account already
 /// rests before the next is built, and its starting position is read once its
@@ -596,6 +726,7 @@ pub(super) fn live_runtime(
     signal_registry: &SignalRegistry,
     disable_kuru2_reconcile: bool,
 ) -> Result<LiveRuntime<MultiLiveVenue>, CliError> {
+    check_live_kuru2_subjects(config, &[])?;
     refuse_shared_signers(config)?;
     let mut venues = Vec::new();
     let mut starting_positions = BTreeMap::new();
@@ -964,3 +1095,7 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
 #[cfg(test)]
 #[path = "multi_venue_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "kuru_channel_tests.rs"]
+mod kuru_channel_tests;

@@ -28,6 +28,15 @@ const KURU2_HELD_FILL_NS: u64 = 30_000_000_000;
 /// Maximum number of unmatched fills held awaiting a receipt acceptance.
 const KURU2_MAX_HELD_FILLS: usize = 256;
 
+/// How often to re-request RPC slot confirmation for orders with deferred full
+/// passive fills so a transient confirmer exhaustion, cooldown, or full queue
+/// cannot withhold a real fill indefinitely.
+const DEFAULT_PENDING_FILL_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Maximum time a validated full passive fill may wait for RPC slot
+/// confirmation before failing closed.
+const DEFAULT_PENDING_FILL_CONFIRM_DEADLINE: Duration = Duration::from_secs(30);
+
 /// Build a KURU2 venue, sending its calls through Kuru Relay unless the
 /// venue's `order_entry` is `direct`. Startup reads the market's scales,
 /// resolves and checks the trading account, logs in to Relay, and, once every
@@ -171,6 +180,12 @@ struct HeldKuru2Fill {
     held_at_ns: u64,
 }
 
+struct PendingConfirmedFills {
+    fills: Vec<OrderEvent>,
+    first_deferred_at: Instant,
+    last_requested_at: Instant,
+}
+
 pub(super) struct KuruLiveSafetyVenue<C> {
     pub(super) inner: KuruExecutionVenue<C>,
     pub(super) live_venue_order_ids: BTreeSet<VenueOrderId>,
@@ -188,6 +203,11 @@ pub(super) struct KuruLiveSafetyVenue<C> {
     /// KURU2 fills of ours market data reported before the receipt that gives
     /// their order its id: an order placed and filled in one block.
     held_fills: Vec<HeldKuru2Fill>,
+    /// Validated full passive fills awaiting `Kuru2SlotConfirmer` RPC
+    /// confirmation that the order actually left its on-chain slot.
+    pending_confirmed_fills: BTreeMap<VenueOrderId, PendingConfirmedFills>,
+    pending_fill_recheck_interval: Duration,
+    pending_fill_confirm_deadline: Duration,
     /// On-demand RPC confirmation (`getOrderId`) before freeing slots or
     /// suppressing cancels from market data.
     slot_confirmer: Option<Kuru2SlotConfirmer>,
@@ -209,6 +229,17 @@ impl<C> KuruLiveSafetyVenue<C> {
         Self::build(inner, Some(slot_confirmer))
     }
 
+    #[cfg(test)]
+    pub(super) fn with_pending_fill_timings(
+        mut self,
+        recheck_interval: Duration,
+        confirm_deadline: Duration,
+    ) -> Self {
+        self.pending_fill_recheck_interval = recheck_interval;
+        self.pending_fill_confirm_deadline = confirm_deadline;
+        self
+    }
+
     fn build(inner: KuruExecutionVenue<C>, slot_confirmer: Option<Kuru2SlotConfirmer>) -> Self {
         Self {
             inner,
@@ -219,6 +250,9 @@ impl<C> KuruLiveSafetyVenue<C> {
             pending_events: VecDeque::new(),
             pending_action_lifecycle_timestamps: VecDeque::new(),
             held_fills: Vec::new(),
+            pending_confirmed_fills: BTreeMap::new(),
+            pending_fill_recheck_interval: DEFAULT_PENDING_FILL_RECHECK_INTERVAL,
+            pending_fill_confirm_deadline: DEFAULT_PENDING_FILL_CONFIRM_DEADLINE,
             slot_confirmer,
             reconciler: None,
             fatal_error: None,
@@ -243,13 +277,16 @@ impl<C> KuruLiveSafetyVenue<C> {
         position: f64,
         open_venue_order_ids: BTreeSet<u64>,
     ) {
-        self.filled_by_packet.retain(|id| {
+        let keep_order = |id: &VenueOrderId| {
             self.live_venue_order_ids.contains(id)
                 || id
                     .as_str()
                     .parse::<u64>()
                     .is_ok_and(|numeric| open_venue_order_ids.contains(&numeric))
-        });
+        };
+        self.filled_by_packet.retain(keep_order);
+        self.pending_confirmed_fills
+            .retain(|id, _| keep_order(id));
         if let Some(reconciler) = &self.reconciler {
             reconciler.update_state(position, open_venue_order_ids);
         }
@@ -324,6 +361,45 @@ impl<C> KuruLiveSafetyVenue<C> {
         gone
     }
 
+    /// Queue a validated full passive fill until `slot_confirmer` confirms via
+    /// RPC that `venue_order_id` is no longer resting on chain. Returns `true`
+    /// when deferred, or `false` when no slot confirmer is attached or the
+    /// fill does not remove a currently live order.
+    pub(super) fn defer_fill_until_slot_confirmed(
+        &mut self,
+        venue_order_id: &VenueOrderId,
+        left_book: bool,
+        event: OrderEvent,
+    ) -> bool {
+        let Some(confirmer) = &self.slot_confirmer else {
+            return false;
+        };
+        if !left_book || !self.live_venue_order_ids.contains(venue_order_id) {
+            return false;
+        }
+        let now = Instant::now();
+        let entry = self
+            .pending_confirmed_fills
+            .entry(venue_order_id.clone())
+            .or_insert_with(|| PendingConfirmedFills {
+                fills: Vec::new(),
+                first_deferred_at: now,
+                last_requested_at: now,
+            });
+        let duplicate = match &event {
+            OrderEvent::Filled { fill_id, .. } => entry.fills.iter().any(|existing| {
+                matches!(existing, OrderEvent::Filled { fill_id: existing_id, .. } if existing_id == fill_id)
+            }),
+            _ => false,
+        };
+        if !duplicate {
+            entry.fills.push(event);
+        }
+        entry.last_requested_at = now;
+        confirmer.request_slot_confirm(venue_order_id);
+        true
+    }
+
     fn flush_held_fills(
         &mut self,
         internal_order_id: InternalOrderId,
@@ -358,12 +434,27 @@ impl<C> KuruLiveSafetyVenue<C> {
                 "KURU2 applying fill {} of {internal_order_id}, reported before its acceptance",
                 fill.fill_id
             );
-            if fill.left_book {
+            let left_book = fill.left_book;
+            let event = fill.filled(internal_order_id.clone());
+            if left_book {
                 gone.push(venue_order_id.clone());
+                if self.slot_confirmer.is_some() {
+                    let now = Instant::now();
+                    let entry = self
+                        .pending_confirmed_fills
+                        .entry(venue_order_id.clone())
+                        .or_insert_with(|| PendingConfirmedFills {
+                            fills: Vec::new(),
+                            first_deferred_at: now,
+                            last_requested_at: now,
+                        });
+                    entry.fills.push(event);
+                    entry.last_requested_at = now;
+                    continue;
+                }
             }
-            self.pending_events.push_back(TimedOrderEvent::untimed(
-                fill.filled(internal_order_id.clone()),
-            ));
+            self.pending_events
+                .push_back(TimedOrderEvent::untimed(event));
         }
     }
 
@@ -429,6 +520,7 @@ impl<C> KuruLiveSafetyVenue<C> {
         if let Some(venue_order_id) = self.client_venue_order_ids.remove(internal_order_id) {
             self.live_venue_order_ids.remove(&venue_order_id);
             self.filled_by_packet.remove(&venue_order_id);
+            self.pending_confirmed_fills.remove(&venue_order_id);
         }
     }
 
@@ -568,7 +660,7 @@ impl<C: KuruExecutionClient> ExecutionVenue for KuruLiveSafetyVenue<C> {
     fn poll_with_timing(&mut self) -> Vec<TimedOrderEvent> {
         let events = self.inner.poll_with_timing();
         let held_gone = self.release_held_fills(events);
-        let events = self.poll_events();
+        let mut events = self.poll_events();
         // After the acceptances are recorded, which mark these orders resting:
         // ask our own RPC to confirm the held fill's removal before freeing
         // the slot or suppressing any cancel.
@@ -585,8 +677,36 @@ impl<C: KuruExecutionClient> ExecutionVenue for KuruLiveSafetyVenue<C> {
             if !confirmed.is_empty() {
                 for venue_order_id in &confirmed {
                     self.live_venue_order_ids.remove(venue_order_id);
+                    if let Some(pending) = self.pending_confirmed_fills.remove(venue_order_id) {
+                        events.extend(pending.fills.into_iter().map(TimedOrderEvent::untimed));
+                    }
                 }
                 self.inner.client_mut().on_venue_orders_gone(&confirmed);
+            }
+            if !self.pending_confirmed_fills.is_empty() {
+                let now = Instant::now();
+                for (venue_order_id, pending) in &mut self.pending_confirmed_fills {
+                    if now.saturating_duration_since(pending.first_deferred_at)
+                        >= self.pending_fill_confirm_deadline
+                    {
+                        if self.fatal_error.is_none() {
+                            let message = format!(
+                                "KURU2 passive fill for venue order {venue_order_id} was not \
+                                 confirmed on chain within {:?}",
+                                self.pending_fill_confirm_deadline
+                            );
+                            eprintln!("{message}");
+                            self.fatal_error = Some(ExecutionError::new(message));
+                        }
+                        break;
+                    }
+                    if now.saturating_duration_since(pending.last_requested_at)
+                        >= self.pending_fill_recheck_interval
+                    {
+                        confirmer.request_slot_confirm(venue_order_id);
+                        pending.last_requested_at = now;
+                    }
+                }
             }
         }
         events
@@ -864,5 +984,294 @@ mod tests {
         venue.sync_tracked_state(0.0, BTreeSet::new());
         assert!(!venue.filled_by_packet.contains(&VenueOrderId::from("88")));
         assert!(venue.filled_by_packet.contains(&VenueOrderId::from("77")));
+    }
+
+    #[test]
+    fn cancel_accepted_discards_pending_unconfirmed_passive_fill() {
+        use monte_venues::kuru::v2::{
+            Kuru2Context, Kuru2Gas, Kuru2SlotConfirmer, Kuru2SlotConfirmerConfig, Kuru2SlotReader,
+            slots::{MAX_SLOTS, SlotBook},
+        };
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct QueuedClient {
+            events: VecDeque<KuruOrderEvent>,
+        }
+        impl KuruExecutionClient for QueuedClient {
+            fn submit_limit(&mut self, _: KuruLimitOrderRequest) -> Result<(), KuruClientError> {
+                Ok(())
+            }
+            fn submit_ioc(&mut self, _: KuruIocOrderRequest) -> Result<(), KuruClientError> {
+                Ok(())
+            }
+            fn cancel_order(&mut self, _: KuruCancelOrderRequest) -> Result<(), KuruClientError> {
+                Ok(())
+            }
+            fn poll_events(&mut self) -> Vec<KuruOrderEvent> {
+                self.events.drain(..).collect()
+            }
+        }
+        struct StaticReader(Arc<Mutex<[u64; MAX_SLOTS as usize]>>);
+        impl Kuru2SlotReader for StaticReader {
+            fn read_slot_order_id(&self, slot: u8) -> Result<u64, KuruClientError> {
+                Ok(self.0.lock().unwrap()[usize::from(slot)])
+            }
+        }
+
+        let slots = Arc::new(Mutex::new([0u64; MAX_SLOTS as usize]));
+        slots.lock().unwrap()[0] = 41;
+        let ctx = Arc::new(Kuru2Context::new(
+            54,
+            "0xmarket",
+            1,
+            1,
+            Kuru2Gas::default(),
+            SlotBook::with_occupants(&[(0, 41)]),
+        ));
+        let confirmer = Kuru2SlotConfirmer::spawn(
+            StaticReader(Arc::clone(&slots)),
+            Arc::clone(&ctx),
+            Kuru2SlotConfirmerConfig {
+                retry_delay: Duration::from_millis(5),
+                max_attempts: 2,
+                cooldown: Duration::ZERO,
+            },
+        );
+        let inner = KuruExecutionVenue::new(
+            QueuedClient::default(),
+            monte_venues::kuru::KuruMarket::new("KURU2.TEST", "0xmarket"),
+        );
+        let mut venue = KuruLiveSafetyVenue::with_slot_confirmer(inner, confirmer);
+        venue.inner.client_mut().events.push_back(KuruOrderEvent::Accepted {
+            timestamp: 1,
+            internal_order_id: "buy-41".into(),
+            venue_order_id: VenueOrderId::from("41"),
+            transaction_hash: None,
+        });
+        let _ = venue.poll();
+
+        // Defer a forged full passive fill while slot 0 still holds 41.
+        let deferred = venue.defer_fill_until_slot_confirmed(
+            &VenueOrderId::from("41"),
+            true,
+            OrderEvent::Filled {
+                timestamp: 2,
+                internal_order_id: "buy-41".into(),
+                fill_id: "kuru2:forged".to_owned(),
+                liquidity: monte_execution::FillLiquidity::Passive,
+                side: monte_core::Side::Buy,
+                price: 100.0,
+                quantity: 1.0,
+                fee_quote: 0.0,
+                transaction_hash: None,
+                left_book: true,
+            },
+        );
+        assert!(deferred);
+
+        // Our real cancel succeeds on chain (clearing slot 0) and emits CancelAccepted.
+        slots.lock().unwrap()[0] = 0;
+        venue
+            .inner
+            .client_mut()
+            .events
+            .push_back(KuruOrderEvent::CancelAccepted {
+                timestamp: 3,
+                internal_order_id: "buy-41".into(),
+                transaction_hash: None,
+            });
+        let events = venue.poll();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], OrderEvent::CancelAccepted { .. }));
+        assert!(venue.pending_confirmed_fills.is_empty());
+
+        // Even after slot confirmation drains, the discarded fill is never emitted.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(venue.poll().is_empty());
+    }
+
+    #[test]
+    fn pending_fill_re_requests_confirmation_after_transient_failures_and_fails_closed_at_deadline() {
+        use monte_venues::kuru::v2::{
+            Kuru2Context, Kuru2Gas, Kuru2SlotConfirmer, Kuru2SlotConfirmerConfig, Kuru2SlotReader,
+            slots::{MAX_SLOTS, SlotBook},
+        };
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct QueuedClient {
+            events: VecDeque<KuruOrderEvent>,
+        }
+        impl KuruExecutionClient for QueuedClient {
+            fn submit_limit(&mut self, _: KuruLimitOrderRequest) -> Result<(), KuruClientError> {
+                Ok(())
+            }
+            fn submit_ioc(&mut self, _: KuruIocOrderRequest) -> Result<(), KuruClientError> {
+                Ok(())
+            }
+            fn cancel_order(&mut self, _: KuruCancelOrderRequest) -> Result<(), KuruClientError> {
+                Ok(())
+            }
+            fn poll_events(&mut self) -> Vec<KuruOrderEvent> {
+                self.events.drain(..).collect()
+            }
+        }
+        struct FlakyReader {
+            fails_left: Arc<AtomicU32>,
+            reads: Arc<AtomicU32>,
+            slots: Arc<Mutex<[u64; MAX_SLOTS as usize]>>,
+        }
+        impl Kuru2SlotReader for FlakyReader {
+            fn read_slot_order_id(&self, slot: u8) -> Result<u64, KuruClientError> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                let prev = self.fails_left.load(Ordering::Relaxed);
+                if prev > 0
+                    && self
+                        .fails_left
+                        .compare_exchange(prev, prev - 1, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    return Err(KuruClientError::new("transient rpc outage"));
+                }
+                Ok(self.slots.lock().unwrap()[usize::from(slot)])
+            }
+        }
+
+        let make_fill = |id: &str| OrderEvent::Filled {
+            timestamp: 2,
+            internal_order_id: id.into(),
+            fill_id: format!("kuru2:{id}"),
+            liquidity: monte_execution::FillLiquidity::Passive,
+            side: monte_core::Side::Buy,
+            price: 100.0,
+            quantity: 1.0,
+            fee_quote: 0.0,
+            transaction_hash: None,
+            left_book: true,
+        };
+
+        // (a) Confirmer exhausts max_attempts = 2 on transient RPC failures, then RPC
+        // recovers; polling alone must re-request confirmation and release the fill.
+        let fails_left = Arc::new(AtomicU32::new(2));
+        let reads = Arc::new(AtomicU32::new(0));
+        let slots = Arc::new(Mutex::new([0u64; MAX_SLOTS as usize]));
+        let ctx = Arc::new(Kuru2Context::new(
+            54,
+            "0xmarket",
+            1,
+            1,
+            Kuru2Gas::default(),
+            SlotBook::with_occupants(&[(0, 41)]),
+        ));
+        let confirmer = Kuru2SlotConfirmer::spawn(
+            FlakyReader {
+                fails_left: Arc::clone(&fails_left),
+                reads: Arc::clone(&reads),
+                slots: Arc::clone(&slots),
+            },
+            Arc::clone(&ctx),
+            Kuru2SlotConfirmerConfig {
+                retry_delay: Duration::from_millis(5),
+                max_attempts: 2,
+                cooldown: Duration::from_millis(5),
+            },
+        );
+        let mut venue = KuruLiveSafetyVenue::with_slot_confirmer(
+            KuruExecutionVenue::new(
+                QueuedClient::default(),
+                monte_venues::kuru::KuruMarket::new("KURU2.TEST", "0xmarket"),
+            ),
+            confirmer,
+        )
+        .with_pending_fill_timings(Duration::from_millis(10), Duration::from_secs(2));
+        venue.inner.client_mut().events.push_back(KuruOrderEvent::Accepted {
+            timestamp: 1,
+            internal_order_id: "buy-41".into(),
+            venue_order_id: VenueOrderId::from("41"),
+            transaction_hash: None,
+        });
+        let _ = venue.poll();
+        assert!(venue.defer_fill_until_slot_confirmed(
+            &VenueOrderId::from("41"),
+            true,
+            make_fill("buy-41"),
+        ));
+
+        // Wait for the initial 2 failing attempts to exhaust the confirmer.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline && reads.load(Ordering::Relaxed) < 2 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(fails_left.load(Ordering::Relaxed), 0);
+        assert!(venue.poll().is_empty());
+
+        // Without re-sending the fill packet, periodic poll re-requests confirmation and releases it.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut released = Vec::new();
+        while Instant::now() < deadline && released.is_empty() {
+            released = venue.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(released.len(), 1);
+        assert!(matches!(released[0], OrderEvent::Filled { .. }));
+        assert!(venue.pending_confirmed_fills.is_empty());
+        assert!(venue.check_health().is_ok());
+
+        // (b) If confirmation never succeeds before the deadline, check_health fails closed.
+        let stuck_slots = Arc::new(Mutex::new([0u64; MAX_SLOTS as usize]));
+        stuck_slots.lock().unwrap()[0] = 42;
+        let stuck_ctx = Arc::new(Kuru2Context::new(
+            54,
+            "0xmarket",
+            1,
+            1,
+            Kuru2Gas::default(),
+            SlotBook::with_occupants(&[(0, 42)]),
+        ));
+        let stuck_confirmer = Kuru2SlotConfirmer::spawn(
+            FlakyReader {
+                fails_left: Arc::new(AtomicU32::new(0)),
+                reads: Arc::new(AtomicU32::new(0)),
+                slots: stuck_slots,
+            },
+            stuck_ctx,
+            Kuru2SlotConfirmerConfig {
+                retry_delay: Duration::from_millis(5),
+                max_attempts: 2,
+                cooldown: Duration::from_millis(5),
+            },
+        );
+        let mut stuck_venue = KuruLiveSafetyVenue::with_slot_confirmer(
+            KuruExecutionVenue::new(
+                QueuedClient::default(),
+                monte_venues::kuru::KuruMarket::new("KURU2.TEST", "0xmarket"),
+            ),
+            stuck_confirmer,
+        )
+        .with_pending_fill_timings(Duration::from_millis(10), Duration::from_millis(40));
+        stuck_venue
+            .inner
+            .client_mut()
+            .events
+            .push_back(KuruOrderEvent::Accepted {
+                timestamp: 1,
+                internal_order_id: "buy-42".into(),
+                venue_order_id: VenueOrderId::from("42"),
+                transaction_hash: None,
+            });
+        let _ = stuck_venue.poll();
+        assert!(stuck_venue.defer_fill_until_slot_confirmed(
+            &VenueOrderId::from("42"),
+            true,
+            make_fill("buy-42"),
+        ));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(stuck_venue.poll().is_empty());
+        let err = stuck_venue
+            .check_health()
+            .expect_err("unconfirmed deferred fill past deadline must fail closed");
+        assert!(err.message().contains("not confirmed on chain"), "{err}");
     }
 }

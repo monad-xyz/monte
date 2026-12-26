@@ -39,6 +39,7 @@ pub(super) trait LiveVenue: ExecutionVenue + Sized {
     fn on_market_data_packet(
         runner: &mut LiveRunner<Self>,
         packet: &MarketDataPacket,
+        channel: Option<&str>,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, CliError>;
 
     /// Inspect the applied book before another envelope or timer changes feed validity.
@@ -1452,8 +1453,11 @@ impl<V: LiveVenue> EventLoopHandler for LiveRuntimeLoopHandler<'_, V> {
     }
 
     fn on_market_data_packet(&mut self, packet: MarketDataPacket) -> Result<(), Self::Error> {
-        self.order_event_cycles
-            .extend(V::on_market_data_packet(self.runner, &packet)?);
+        self.order_event_cycles.extend(V::on_market_data_packet(
+            self.runner,
+            &packet,
+            self.envelope.map(|meta| meta.channel.as_str()),
+        )?);
         self.cycles.push(
             self.runner
                 .on_market_data_packet_with_trigger(

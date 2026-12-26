@@ -25,9 +25,11 @@
 //! counts reads that repeat or go below the highest height read so far, and a
 //! fatal reason states how many distinct heights the confirmation reads
 //! covered plus that run record, so five reads at one height are not mistaken
-//! for five reads of an advancing chain. Height alone proves neither recency
-//! against the chain tip nor finality. It adds no RPC call and no log write,
-//! and does not change which passes are fatal.
+//! for five reads of an advancing chain. A matching read whose block height
+//! did not advance past the highest seen height is rejected as a stale RPC
+//! error counting toward `DEFAULT_MAX_CONSECUTIVE_ERRORS` instead of returning
+//! `Matched`. Height alone proves neither recency against the chain tip nor
+//! finality.
 
 use super::super::CliError;
 use monte_config::VenueConfig;
@@ -516,7 +518,7 @@ fn reconcile_pass(
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        heights.observe(block_number);
+        let progress = heights.observe(block_number);
         pass_blocks.push(block_number);
 
         let expected_before = target_base_quantity + pos_before;
@@ -543,7 +545,18 @@ fn reconcile_pass(
             }
         };
         if active.is_empty() {
-            return Ok(PassOutcome::Matched);
+            return match progress {
+                BlockProgress::First | BlockProgress::Advanced => Ok(PassOutcome::Matched),
+                BlockProgress::Repeated => Err(format!(
+                    "reconciliation RPC block height stalled at {block_number} ({})",
+                    heights.describe()
+                )),
+                BlockProgress::Regressed { highest } => Err(format!(
+                    "reconciliation RPC block height regressed from {highest} to {block_number} \
+                     ({})",
+                    heights.describe()
+                )),
+            };
         }
         if attempt + 1 < confirm_attempts {
             if let Some(first_reason) = active.values().next() {
@@ -1202,5 +1215,75 @@ mod tests {
              went backwards between reads"
         );
         assert_eq!(describe_pass_blocks(&[]), "no confirmation reads");
+    }
+
+    #[test]
+    fn reconciler_fails_closed_on_repeated_or_regressed_block_heights() {
+        let context = test_context(&[]);
+        // Matching balances at repeated and regressed heights must not return
+        // Matched indefinitely; 3 consecutive non-advancing passes trip fatal.
+        let replies = [124, 126, 126, 126, 123, 121]
+            .into_iter()
+            .map(|block| multicall_reply(block, &[], 10_000_000))
+            .collect::<Vec<_>>();
+        let source = MulticallReplies(Mutex::new(replies.into()));
+        let mut reconciler =
+            Kuru2Reconciler::spawn_with_source(source, context, 10.0, 0.0, fast_timings());
+
+        let error = wait_for_fatal(&mut reconciler);
+        assert!(
+            error.message().contains("failed 3 consecutive times")
+                && (error.message().contains("stalled") || error.message().contains("regressed")),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[test]
+    fn single_repeated_block_recovers_when_next_pass_advances() {
+        // Verify directly that a repeated block height is treated as an error
+        // rather than Matched (so it counts toward the 3-strike threshold).
+        let mut heights = BlockHeightTracker::default();
+        assert!(matches!(
+            run_pass(vec![multicall_reply(100, &[], 10_000_000)], &mut heights),
+            Ok(PassOutcome::Matched)
+        ));
+        let err = run_pass(vec![multicall_reply(100, &[], 10_000_000)], &mut heights)
+            .err()
+            .expect("repeated block must return an error");
+        assert!(err.contains("stalled at 100"), "{err}");
+        assert!(matches!(
+            run_pass(vec![multicall_reply(101, &[], 10_000_000)], &mut heights),
+            Ok(PassOutcome::Matched)
+        ));
+
+        // Two consecutive repeated passes (< 3-strike threshold) recover once
+        // the next pass advances, resetting the error streak for later passes.
+        let context = test_context(&[]);
+        let mut replies: Vec<Vec<u8>> = [100, 100, 100, 101, 102, 102, 102, 103, 104, 105]
+            .into_iter()
+            .map(|block| multicall_reply(block, &[], 10_000_000))
+            .collect();
+        for block in 106..300 {
+            replies.push(multicall_reply(block, &[], 10_000_000));
+        }
+        let source = MulticallReplies(Mutex::new(replies.into()));
+        let mut reconciler =
+            Kuru2Reconciler::spawn_with_source(source, context, 10.0, 0.0, fast_timings());
+
+        thread::sleep(Duration::from_millis(60));
+        assert!(reconciler.check_health().is_ok());
+        reconciler.stop();
+    }
+
+    #[test]
+    fn mismatch_cleared_only_by_regressed_block_is_rejected_as_stale() {
+        let mut heights = BlockHeightTracker::default();
+        let replies = vec![
+            multicall_reply(200, &[], 12_500_000),
+            multicall_reply(199, &[], 10_000_000),
+        ];
+        let err = run_pass(replies, &mut heights).err().expect("expected stale error");
+        assert!(err.contains("regressed from 200 to 199"), "{err}");
     }
 }

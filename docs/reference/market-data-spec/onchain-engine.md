@@ -264,8 +264,10 @@ accepted), tagged by `type` and carrying `schema_version: 1`:
 Follow mode also publishes a second live stream channel from proposed blocks,
 `md.<exchange>.<symbol>.proposed`
 ([src/onchain/speculative.rs](../../../crates/market_data/src/onchain/speculative.rs)).
-A strategy chooses it with `"onchain_blocks": "proposed"` in `runtime.json`;
-the archive and the `default` channel are unchanged by it.
+A strategy chooses it with `"onchain_blocks": "proposed"` in `runtime.json`
+(live `Kuru2` trading requires `"finalized"` because KURU2 passive fills are
+attributed from the `default` channel); the archive and the `default` channel
+are unchanged by it.
 
 - **It is about 0.55 s sooner.** A finalized head arrives 566 ms (p50) after
   its proposal; a proposal's receipts are in hand 21 ms (p50) after it.

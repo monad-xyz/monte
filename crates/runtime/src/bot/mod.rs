@@ -28,7 +28,6 @@ use crate::{
     DEFAULT_OUTPUT_ROOT, RunOutput, RuntimeBuildError, RuntimePostTradeSink,
     build_kuru_execution_limits, build_kuru_market, build_strategy_engine_starting_at,
     build_strategy_engine_with_prod_strategy_id, kuru2_account_id, open_post_trade_sink,
-    process_kuru_market_data_order_fills,
 };
 use monte_config::ValidationRegistry;
 use monte_signals::SignalRegistry;
@@ -233,6 +232,7 @@ fn run_with_registry(
         // The config names the venues, so it alone picks order entry and fill
         // handling; the command line only says "trade".
         CliMode::Live(settings) => {
+            multi_venue::check_live_kuru2_subjects(&config, &settings.subjects)?;
             let disable_kuru2_reconcile = settings.disable_kuru2_reconcile;
             run_live(
                 &config,

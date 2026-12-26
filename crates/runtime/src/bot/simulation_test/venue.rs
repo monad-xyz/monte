@@ -688,6 +688,7 @@ impl LiveVenue for SimVenue {
     fn on_market_data_packet(
         runner: &mut LiveRunner<Self>,
         packet: &MarketDataPacket,
+        _channel: Option<&str>,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, CliError> {
         runner.venue.book_truth.borrow_mut().before_packet(packet);
         Ok(Vec::new())

@@ -540,14 +540,18 @@ In this example, KURU2 uses Relay so both venues can sign with
 ### Proposed Blocks
 
 On-chain feeds (KURU2, Crystal) default to `"finalized"` blocks. To
-subscribe to proposed blocks (~0.55 s earlier), set in `runtime.json` and
-restart:
+subscribe non-KURU2 on-chain feeds (or shadow-live runs) to proposed blocks
+(~0.55 s earlier), set in `runtime.json` and restart:
 
 ```json
 "onchain_blocks": "proposed"
 ```
 
 - Off-chain feeds are unaffected.
+- **Live KURU2 restriction:** live strategies trading a `Kuru2` venue refuse
+  `"onchain_blocks": "proposed"` and any `--subject` matching a non-`default`
+  KURU2 channel, because KURU2 passive fills are attributed from finalized
+  (`default`) market data.
 - **Trade-off:** abandoned proposals occur roughly once every 2.4 days on
   mainnet; the strategy sees those trades and book state until the recorder
   resyncs and re-seeds the feed (see

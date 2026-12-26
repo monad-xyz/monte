@@ -128,6 +128,16 @@ fn validate_kuru2_passive_fill(
     Ok(())
 }
 
+/// A validated KURU2 passive fill derived from market data, carrying its
+/// instrument, venue order ID, and whether the fill took the order off the book.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatchedKuru2PassiveFill {
+    pub instrument: InstrumentId,
+    pub venue_order_id: VenueOrderId,
+    pub left_book: bool,
+    pub event: OrderEvent,
+}
+
 pub fn process_kuru_market_data_order_fills<V, S>(
     runner: &mut StrategyRunner<V, S>,
     packet: &MarketDataPacket,
@@ -139,11 +149,12 @@ where
     if !has_kuru_trade_order(packet) {
         return Ok(Vec::new());
     }
-    let events = kuru_market_data_order_fill_events(
-        packet,
-        runner.engine.order_manager.ordered_values().collect(),
-    )
-    .map_err(StrategyRunnerError::Strategy)?;
+    let orders: Vec<&LiveOrder> = runner.engine.order_manager.ordered_values().collect();
+    let events: Vec<OrderEvent> = kuru_market_data_order_fills(packet, &orders)
+        .map_err(StrategyRunnerError::Strategy)?
+        .into_iter()
+        .map(|matched| matched.event)
+        .collect();
     if events.is_empty() {
         return Ok(Vec::new());
     }
@@ -154,7 +165,7 @@ where
 /// update fill matching reads. The order manager keeps every order it has
 /// seen, so collecting them costs more the longer a strategy runs; most
 /// packets are other venues' and skip it.
-fn has_kuru_trade_order(packet: &MarketDataPacket) -> bool {
+pub fn has_kuru_trade_order(packet: &MarketDataPacket) -> bool {
     packet.updates().iter().any(|update| {
         matches!(
             update.payload,
@@ -180,19 +191,30 @@ pub fn has_kuru2_fill_of(
     })
 }
 
+pub fn kuru_market_data_order_fills(
+    packet: &MarketDataPacket,
+    orders: &[&LiveOrder],
+) -> Result<Vec<MatchedKuru2PassiveFill>, monte_execution::OrderManagerError> {
+    let mut fills = Vec::new();
+    for update in packet.updates() {
+        if let MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Kuru2(trade)) = &update.payload
+            && let Some(matched) = kuru2_market_data_order_fill(update, trade, orders)?
+        {
+            fills.push(matched);
+        }
+    }
+    Ok(fills)
+}
+
+#[cfg(test)]
 fn kuru_market_data_order_fill_events(
     packet: &MarketDataPacket,
     orders: Vec<&LiveOrder>,
 ) -> Result<Vec<OrderEvent>, monte_execution::OrderManagerError> {
-    let mut events = Vec::new();
-    for update in packet.updates() {
-        if let MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Kuru2(trade)) = &update.payload
-            && let Some(event) = kuru2_market_data_order_fill(update, trade, &orders)?
-        {
-            events.push(event);
-        }
-    }
-    Ok(events)
+    Ok(kuru_market_data_order_fills(packet, &orders)?
+        .into_iter()
+        .map(|matched| matched.event)
+        .collect())
 }
 
 /// The transaction a market data trade happened in, when the stream names it.
@@ -211,13 +233,20 @@ fn kuru2_market_data_order_fill(
     update: &monte_engine::MarketDataUpdate,
     trade: &monte_engine::Kuru2TradeOrderUpdate,
     orders: &[&LiveOrder],
-) -> Result<Option<OrderEvent>, monte_execution::OrderManagerError> {
+) -> Result<Option<MatchedKuru2PassiveFill>, monte_execution::OrderManagerError> {
     let fill = Kuru2PassiveFill::new(trade);
     let Some(order) = kuru2_fill_order(update, &fill.venue_order_id, orders) else {
         return Ok(None);
     };
     validate_kuru2_passive_fill(order, &fill)?;
-    Ok(Some(fill.filled(order.internal_order_id.clone())))
+    let venue_order_id = fill.venue_order_id.clone();
+    let left_book = fill.left_book;
+    Ok(Some(MatchedKuru2PassiveFill {
+        instrument: update.instrument().clone(),
+        venue_order_id,
+        left_book,
+        event: fill.filled(order.internal_order_id.clone()),
+    }))
 }
 
 /// The order a KURU2 maker fill is against, found by the venue order id its
