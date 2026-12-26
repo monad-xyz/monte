@@ -2,7 +2,8 @@
 //! `DELETE /fapi/v1/order`, `PUT /fapi/v1/order`, `DELETE /fapi/v1/allOpenOrders`).
 
 use super::{
-    BasedOrders, CancelState, EventResult, classify_reject, is_ambiguous_reply, is_fatal_auth_error,
+    BasedOrders, CancelState, EventResult, cancel_found_no_order, classify_reject,
+    is_ambiguous_reply, is_fatal_auth_error,
 };
 use crate::worker::{Stamp, VenueEvent};
 use monte_core::{InternalOrderId, Timestamp};
@@ -175,7 +176,9 @@ impl BasedOrders {
                 // first, so that order can be live.
                 let reason = match classify_reject(code, &msg, true) {
                     RejectReason::OrderNotLive(_)
-                        if order.live.accepted() && !order.cancel_early =>
+                        if order.live.accepted()
+                            && !order.cancel_early
+                            && cancel_found_no_order(code, &msg) =>
                     {
                         RejectReason::OrderAlreadyFilled
                     }

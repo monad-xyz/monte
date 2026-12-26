@@ -927,6 +927,39 @@ fn a_cancel_refused_after_a_fill_waits_for_the_fill() {
     );
 }
 
+/// `-2011` covers every refused cancel. Unless it says the order is unknown,
+/// the order may still rest, so the strategy must be able to cancel it again.
+#[test]
+fn a_cancel_refused_for_another_reason_can_be_retried() {
+    use super::orders::RestCallResult;
+    let mut orders = test_based_orders();
+    let o1 = InternalOrderId::from("o1");
+    orders
+        .submit(&submit_req("o1", Side::Buy, 48000.0, 0.002, true), 10)
+        .unwrap();
+    let accepted = RestCallResult::Ok(json!({"orderId": 42, "updateTime": 100}));
+    orders.on_submit_reply(&o1, accepted, 11).unwrap();
+    orders.cancel(&cancel_req("o1", Side::Buy), 12).unwrap();
+    let refused = RestCallResult::ApiError {
+        status: Some(400),
+        code: -2011,
+        msg: "Market is closed.".into(),
+    };
+    let events = orders.on_cancel_reply(&o1, refused, 13).unwrap();
+    assert!(
+        matches!(
+            &events[0].event,
+            OrderEvent::CancelRejected {
+                reason: RejectReason::OrderNotLive(_),
+                ..
+            }
+        ),
+        "{:?}",
+        events[0].event
+    );
+    assert!(orders.cancel(&cancel_req("o1", Side::Buy), 14).is_ok());
+}
+
 #[test]
 fn modify_http_200_terminal_statuses_close_orders() {
     use super::orders::RestCallResult;

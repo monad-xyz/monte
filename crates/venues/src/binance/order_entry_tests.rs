@@ -1793,6 +1793,41 @@ fn a_cancel_refused_after_a_fill_waits_for_the_fill() {
     );
 }
 
+/// `-2011` covers every refused cancel. Unless it says the order is unknown,
+/// the order may still rest, so the strategy must be able to cancel it again.
+#[test]
+fn a_cancel_refused_for_another_reason_can_be_retried() {
+    let request = cancel("p1", "BINANCE.BTCUSDTP", Side::Buy);
+    let (mut orders, place) = perp_orders_with_submit_in_flight(0.010, true, 42);
+    let accepted = json!({"id": place["id"], "status": 200, "result": {"orderId": 500}});
+    orders.on_ws_reply(&accepted, 2_000).unwrap();
+    let sent = orders
+        .prepare_cancel(&request, 3_000, 1_700_000_000_010)
+        .unwrap();
+    let sent: Value = serde_json::from_str(&sent.payload).unwrap();
+    let refused = json!({
+        "id": sent["id"], "status": 400,
+        "error": {"code": -2011, "msg": "Market is closed."}
+    });
+    let events = orders.on_ws_reply(&refused, 4_000).unwrap();
+    assert!(
+        matches!(
+            &events[0].event,
+            OrderEvent::CancelRejected {
+                reason: RejectReason::OrderNotLive(_),
+                ..
+            }
+        ),
+        "{:?}",
+        events[0].event
+    );
+    assert!(
+        orders
+            .prepare_cancel(&request, 5_000, 1_700_000_000_020)
+            .is_ok()
+    );
+}
+
 #[test]
 fn perp_cancel_all_retries_on_stream_new_before_the_placement_reply() {
     let (mut orders, place) = perp_orders_with_submit_in_flight(0.010, false, 42);
