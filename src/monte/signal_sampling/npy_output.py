@@ -64,25 +64,33 @@ class NpySamples:
         if len(matches) != 1:
             problem = "no column is" if not matches else f"{len(matches)} columns are"
             raise KeyError(f"{problem} named {name!r}")
-        return next(array for i, array in enumerate(self.arrays()) if i == matches[0])
+        return next(self._arrays(matches[0]))
 
     def arrays(self) -> Iterator[Any]:
         """Every column in ``schema`` order, each as :meth:`column` returns it."""
+        return self._arrays(None)
+
+    def _arrays(self, selected: int | None) -> Iterator[Any]:
         import numpy as np
 
-        strings = self._decode_strings()
-        used = {"values": 0, "integer": 0, "text": 0}
-        for _, kind in self.schema:
-            if kind == "text":
-                # Index -1, a blank, picks the None at the end.
-                yield strings[self._text[:, used["text"]]]
-                used["text"] += 1
+        strings = None
+        used = {"number": 0, "integer": 0, "text": 0}
+        for i, (_, kind) in enumerate(self.schema):
+            # Count earlier columns to locate the selected one without reading them.
+            index = used[kind]
+            used[kind] += 1
+            if selected is not None and i != selected:
                 continue
-            values = self.values[:, used["values"]]
-            used["values"] += 1
+            if kind == "text":
+                if strings is None:
+                    strings = self._decode_strings()
+                # Index -1, a blank, picks the None at the end.
+                yield strings[self._text[:, index]]
+                continue
+            # The float matrix includes integers and skips text.
+            values = self.values[:, i - used["text"]]
             if kind == "integer":
-                yield np.ma.masked_array(self._integers[:, used["integer"]], mask=np.isnan(values))
-                used["integer"] += 1
+                yield np.ma.masked_array(self._integers[:, index], mask=np.isnan(values))
             else:
                 yield values
 

@@ -113,6 +113,27 @@ class ReadSampleTableTests(unittest.TestCase):
         (path / "columns.json").write_text(json.dumps([{"name": column, "type": "text"}]), encoding="utf-8")
         return path
 
+    def test_numeric_columns_skip_text_decoding(self) -> None:
+        path = self.write_text_shard("mixed", [1, 2], ["abc", None])
+        now = 2**53 + 1
+        schema = [("key", "text"), ("count", "integer"), ("price", "number"), ("now", "integer")]
+        (path / "columns.json").write_text(
+            json.dumps([{"name": name, "type": kind} for name, kind in schema]), encoding="utf-8"
+        )
+        np.save(path / "columns.npy", np.array([[1, 1.5, now], [2, 2.5, np.nan]]))
+        np.save(path / "integers.npy", np.array([[1, now], [2, 0]], dtype="<i8"))
+        for mmap in (False, True):
+            with self.subTest(mmap=mmap):
+                samples = load_npy_samples(path, mmap=mmap)
+                with patch.object(type(samples), "_decode_strings", side_effect=AssertionError):
+                    self.assertEqual(samples.column("price").tolist(), [1.5, 2.5])
+                    self.assertEqual(samples.column("now").tolist(), [now, None])
+                self.assertEqual(samples.column("key").tolist(), ["abc", None])
+                self.assertEqual(
+                    [a.tolist() for a in samples.arrays()],
+                    [["abc", None], [1, 2], [1.5, 2.5], [now, None]],
+                )
+
     def test_npy_readers_and_publishers_lock_the_directory(self) -> None:
         import fcntl
         import os
