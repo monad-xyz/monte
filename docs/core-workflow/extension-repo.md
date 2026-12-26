@@ -160,6 +160,9 @@ Your `monte` checkout stays completely clean (`git status` is untouched).
 
 ## 4. Build And Ship Releases
 
+Commit the extension’s `Cargo.lock` before deploying. Release builds use `--locked`.
+An administrator runs the build on a dedicated keyless builder.
+
 `scripts/deployment/build-release.sh` accepts `--extension-manifest PATH` (or
 reads `MONTE_CARGO_MANIFEST_PATH`):
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import hashlib
 import io
 import json
 import os
@@ -147,7 +148,7 @@ class ReleaseShipPlanTests(unittest.TestCase):
         )
         self.assertEqual(redirect, "/tmp/monte-deploy-test/release.tar.gz")
         self.assertEqual(
-            _service_user_command(as_service_user),
+            _service_user_command(as_service_user.split("sha256sum -c - && ", 1)[1]),
             "cd /srv/monte && " + install_bundle_script("main"),
         )
         self.assertIn("tar -xzf - -C target/ship-incoming", install_bundle_script("main"))
@@ -163,7 +164,7 @@ class ReleaseShipPlanTests(unittest.TestCase):
         # Each target checks the bundle against its own configured branch.
         self.assertEqual(
             _service_user_command(
-                plan.actions[7].argv[-1].split("; status=$?", 1)[0]
+                plan.actions[7].argv[-1].split("sha256sum -c - && ", 1)[1].split("; status=$?", 1)[0]
                 .removeprefix("(").removesuffix(")").rsplit(" < ", 1)[0]
             ),
             "cd /srv/monte && " + install_bundle_script("release"),
@@ -206,7 +207,7 @@ class ReleaseShipPlanTests(unittest.TestCase):
                 self.assertIn("is not in the control repo", err.getvalue())
 
 
-@unittest.skipUnless(shutil.which("ldd"), "needs ldd")
+@unittest.skipUnless(shutil.which("readelf"), "needs readelf")
 class InstallBundleScriptTests(unittest.TestCase):
     """Run the install script against a real checkout and bundle."""
 
@@ -248,6 +249,7 @@ class InstallBundleScriptTests(unittest.TestCase):
         self,
         commit: str,
         *,
+        executable: Path | None = None,
         include_sha256sums: bool = True,
         sha256sums_override: str | None = None,
         extra_unlisted_binary: str | None = None,
@@ -256,9 +258,9 @@ class InstallBundleScriptTests(unittest.TestCase):
         shutil.rmtree(stage, ignore_errors=True)
         (stage / "bin").mkdir(parents=True)
         (stage / "COMMIT").write_text(commit + "\n")
-        # A real dynamic executable, so the real ldd resolves it.
+        # A real dynamic executable, so readelf sees actual dependencies.
         bot = stage / "bin" / "monte_bot"
-        shutil.copy(shutil.which("true"), bot)
+        shutil.copy(executable or shutil.which("true"), bot)
         if include_sha256sums:
             manifest = (
                 sha256sums_override
@@ -370,13 +372,43 @@ class InstallBundleScriptTests(unittest.TestCase):
         self.assertEqual(_git(self.checkout, "rev-parse", "HEAD"), self.first)
         self.assertEqual(self._release("monte_bot").read_text(), "old")
 
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_refuses_unavailable_library_version_before_updating_checkout_or_binaries(self) -> None:
+        # Link against a build-only version of a library present on the target.
+        # The archive and the SONAME are valid, but the target lacks this version.
+        root = Path(self._tmp.name)
+        (root / "library.c").write_text("int example(void) { return 0; }\n")
+        (root / "versions.map").write_text("GLIBCXX_3.4.99 { global: example; };\n")
+        (root / "program.c").write_text("int example(void); int main(void) { return example(); }\n")
+        subprocess.run(
+            ["cc", "-shared", "-fPIC", "-Wl,-soname,libstdc++.so.6", "-Wl,--version-script=versions.map",
+             "-o", "library.so", "library.c"],
+            cwd=root, check=True,
+        )
+        subprocess.run(["cc", "program.c", "./library.so", "-o", "program"], cwd=root, check=True)
+        self._write_bundle(self.second, executable=root / "program")
+
+        result = self._install()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("libstdc++.so.6", result.stderr)
+        self.assertIn("GLIBCXX_3.4.99", result.stderr)
+        self.assertEqual(_git(self.checkout, "rev-parse", "HEAD"), self.first)
+        self.assertEqual((self.checkout / "file").read_text(), "one\n")
+        self.assertEqual(self._release("monte_bot").read_bytes(), b"old")
+        self.assertEqual(self._release("untouched").read_bytes(), b"keep")
+
     def test_refuses_a_binary_this_host_cannot_link(self) -> None:
         self._write_bundle(self.second)
-        fake_ldd = self.fake_bin / "ldd"
-        fake_ldd.write_text(
-            "#!/bin/sh\necho \"/lib/libc.so.6: version \\`GLIBC_2.99' not found\"\n"
+        fake_readelf = self.fake_bin / "readelf"
+        readelf = shlex.quote(shutil.which("readelf"))
+        fake_readelf.write_text(
+            "#!/bin/sh\n"
+            'if [ "$2" = target/ship-incoming/bin/monte_bot ]; then\n'
+            f"""  {readelf} "$@" | sed 's/Name: GLIBC_[0-9.]*/Name: GLIBC_2.99/g'\n"""
+            f'else exec {readelf} "$@"; fi\n'
         )
-        fake_ldd.chmod(0o755)
+        fake_readelf.chmod(0o755)
 
         result = self._install()
 
@@ -447,6 +479,13 @@ class BuildReleaseStageTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("uncommitted changes", result.stderr)
 
+    def test_refuses_local_cargo_config_when_staging(self) -> None:
+        (self.repo / ".cargo").mkdir()
+        (self.repo / ".cargo/config.toml").write_text("[build]\n")
+        result = self._stage()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("uncommitted changes", result.stderr)
+
     def test_refuses_a_tracked_change_anywhere(self) -> None:
         (self.repo / "README.md").write_text("changed")
 
@@ -490,6 +529,27 @@ class BuildReleaseStageTests(unittest.TestCase):
         self.assertNotIn("uncommitted changes", result.stderr)
         self.assertIn("produced no binaries", result.stderr)
 
+    def test_all_extension_builds_and_artifact_queries_use_the_lockfile(self) -> None:
+        ext = self._init_extension_repo()
+        binary = ext / "example"
+        binary.write_bytes(b"example")
+        binary.chmod(0o755)
+        cargo = self.home / ".cargo" / "bin" / "cargo"
+        cargo.write_text(
+            "#!/bin/sh\n"
+            'echo "$*" >> "$HOME/commands"\n'
+            f"""echo '{{"executable":"{binary}"}}'\n"""
+        )
+        result = self._stage("--extension-manifest", str(ext / "Cargo.toml"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        builds = [
+            line.split() for line in (self.home / "commands").read_text().splitlines()
+            if "--manifest-path" in line
+        ]
+        self.assertEqual(len(builds), 3)
+        for args in builds:
+            self.assertIn("--locked", args)
+
     def test_stage_writes_commit_and_verifiable_sha256sums(self) -> None:
         built_dir = self.repo / "target" / "release"
         built_dir.mkdir(parents=True)
@@ -530,6 +590,25 @@ class BuildReleaseStageTests(unittest.TestCase):
 
 
 class ExecuteReleaseShipPlanTests(unittest.TestCase):
+    def test_private_download_refuses_wrong_bytes_and_cleans_up(self) -> None:
+        plan = build_release_ship_plan(
+            build_host=HostDeployConfig.from_dict({"host": "build.example"}),
+            target_hosts=[HostDeployConfig.from_dict({"host": "prod.example"})],
+            services_config=DeploymentConfig.from_dict(SERVICES),
+        )
+        self.assertFalse(plan.local_bundle.parent.exists())
+
+        def runner(argv):
+            if argv[0] == "scp":
+                self.assertEqual(argv[-1], str(plan.local_bundle))
+                self.assertEqual(plan.local_bundle.parent.stat().st_mode & 0o777, 0o700)
+                plan.local_bundle.write_bytes(b"unexpected")
+            return subprocess.CompletedProcess(argv, 0, stdout="0" * 64 + "  target/ship-release.tar.gz\n")
+
+        with self.assertRaisesRegex(RuntimeError, "build host digest"):
+            execute_release_ship_plan(plan, runner=runner)
+        self.assertFalse(plan.local_bundle.parent.exists())
+
     def test_records_bundle_sha256_and_verifies_before_each_upload(self) -> None:
         services = DeploymentConfig.from_dict(SERVICES)
         build = HostDeployConfig.from_dict({"host": "build.example"})
@@ -552,11 +631,16 @@ class ExecuteReleaseShipPlanTests(unittest.TestCase):
                 seen.append(argv)
                 if argv[0] == "scp" and argv[-1] == str(bundle):
                     bundle.write_bytes(b"downloaded-bundle-bytes")
-                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+                digest = hashlib.sha256(b"downloaded-bundle-bytes").hexdigest()
+                return subprocess.CompletedProcess(argv, 0, stdout=f"build log\n{digest}  target/ship-release.tar.gz\n")
 
-            shipped = execute_release_ship_plan(plan, local_bundle=bundle, runner=fake_runner)
+            shipped = execute_release_ship_plan(plan, runner=fake_runner)
 
             self.assertEqual(shipped.bundle_sha256, file_sha256(bundle))
+            for index in (4, 7):
+                command = seen[index][-1]
+                self.assertLess(command.index(shipped.bundle_sha256), command.index("sha256sum -c -"))
+                self.assertLess(command.index("sha256sum -c -"), command.index("tar -xzf"))
             self.assertEqual(len(shipped.results), len(plan.actions))
             self.assertEqual(len(seen), len(plan.actions) + len(plan.cleanup))
 
@@ -583,13 +667,16 @@ class ExecuteReleaseShipPlanTests(unittest.TestCase):
                     bundle.write_bytes(b"original-bundle")
                 elif argv[0] == "ssh" and "mkdir -m 0700" in argv[-1]:
                     # Simulate tampering with the local bundle before upload.
-                    bundle.write_bytes(b"tampered-bundle-contents")
+                    stamp = bundle.stat().st_mtime_ns
+                    bundle.write_bytes(b"modified-bundle")
+                    os.utime(bundle, ns=(stamp, stamp))
                 elif argv[0] == "ssh" and "rm -rf /tmp/monte-deploy-tamper" in argv[-1]:
                     cleanup_ran.append(argv)
-                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+                digest = hashlib.sha256(b"original-bundle").hexdigest()
+                return subprocess.CompletedProcess(argv, 0, stdout=f"build log\n{digest}  target/ship-release.tar.gz\n")
 
-            with self.assertRaisesRegex(RuntimeError, "changed between download and upload"):
-                execute_release_ship_plan(plan, local_bundle=bundle, runner=fake_runner)
+            with self.assertRaisesRegex(RuntimeError, "build host digest"):
+                execute_release_ship_plan(plan, runner=fake_runner)
             self.assertEqual(len(cleanup_ran), 2)
 
 
