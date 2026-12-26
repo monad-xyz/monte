@@ -8,6 +8,8 @@ import unittest
 import numpy as np
 
 from monte.fitting import read_labeled_sample_table, read_sample_table
+from monte.signal_sampling import load_npy_samples
+from monte.signal_sampling.npy_output import concatenate_npy_shards
 
 
 class ReadSampleTableTests(unittest.TestCase):
@@ -74,6 +76,42 @@ class ReadSampleTableTests(unittest.TestCase):
         self.assertEqual(df["timestamp"].tolist(), [5, 6])
         self.assertEqual(df["price"][0], 1582.2599999999998)
         self.assertTrue(np.isnan(df["price"][1]))
+
+    def write_text_shard(self, name: str, ts: list[int], cells: list[str | None], column: str = "key") -> Path:
+        path = self.root / name
+        path.mkdir()
+        strings = [cell for cell in cells if cell is not None]
+        indices = [-1 if cell is None else strings.index(cell) for cell in cells]
+        encoded = [string.encode() for string in strings]
+        np.save(path / "ts.npy", np.array(ts, dtype="<u8"))
+        np.save(path / "columns.npy", np.empty((len(ts), 0)))
+        np.save(path / "text.npy", np.array(indices, dtype="<i8").reshape(-1, 1))
+        np.save(path / "text_offsets.npy", np.cumsum([0, *map(len, encoded)]).astype("<u8"))
+        np.save(path / "text_bytes.npy", np.frombuffer(b"".join(encoded), dtype="u1"))
+        (path / "columns.json").write_text(json.dumps([{"name": column, "type": "text"}]), encoding="utf-8")
+        return path
+
+    def test_joining_npy_shards_trims_rows_and_renumbers_text(self) -> None:
+        base = 1792421221000000001
+        shards = [
+            (self.write_text_shard("empty", [], []), base - 5, base),
+            (self.write_text_shard("a", [base, base + 1, base + 2], ["ab", None, "trimmed"]), base, base + 2),
+            (self.write_text_shard("blank", [base + 2], [None]), base + 2, base + 3),
+            (self.write_text_shard("b", [base + 2, base + 3, base + 4], ["early", "\u00e9\u00e9", "c"]), base + 3, base + 9),
+        ]
+        output = self.root / "out"
+        for _ in range(2):  # The second replaces the first.
+            self.assertEqual(concatenate_npy_shards(shards, output), 5)
+        for mmap in (False, True):
+            samples = load_npy_samples(output, mmap=mmap)
+            self.assertEqual(samples.ts.tolist(), [base + i for i in range(5)])
+            self.assertEqual(samples.column("key").tolist(), ["ab", None, None, "\u00e9\u00e9", "c"])
+
+        self.assertEqual(concatenate_npy_shards(shards[:1], output), 0)
+        self.assertEqual(load_npy_samples(output).column("key").tolist(), [])
+        other = self.write_text_shard("other", [base], ["x"], column="renamed")
+        with self.assertRaisesRegex(ValueError, "columns changed"):
+            concatenate_npy_shards([*shards, (other, base, base + 1)], output)
 
 
 if __name__ == "__main__":

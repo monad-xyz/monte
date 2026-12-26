@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
 from typing import Any
 
 # Rust's NpyOutput documents each file's layout. It puts columns.json in place
@@ -142,3 +144,72 @@ def publish_npy_output(staged: Path, output_path: Path) -> None:
         (output_path / name).unlink(missing_ok=True)
     for file in sorted(staged.iterdir(), key=lambda file: file.name == COLUMNS_FILENAME):
         file.replace(output_path / file.name)
+
+
+def concatenate_npy_shards(shards: Sequence[tuple[Path, int, int]], output_path: Path) -> int:
+    """Join runs over consecutive windows into one output, returning its rows.
+
+    Each shard is ``(directory, start_ns, end_ns)``, and contributes its rows
+    with ``start_ns <= ts < end_ns``.
+    """
+    import numpy as np
+
+    schema: list[tuple[str, str]] | None = None
+    parts: dict[str, list[Any]] = {}
+    rows, strings, byte_count = 0, 0, 0
+    for path, start_ns, end_ns in shards:
+        # Mapped, so joining long runs does not read them all into memory.
+        shard = load_npy_samples(path, mmap=True)
+        if schema is None:
+            schema = shard.schema
+        elif shard.schema != schema:
+            raise ValueError(f"sampling shard {path} columns changed")
+        # Rows are in time order, and searching for a uint64 keeps it exact.
+        bounds = np.array([start_ns, end_ns], dtype=np.uint64)
+        kept = slice(*np.searchsorted(shard.ts, bounds, side="left"))
+        rows += kept.stop - kept.start
+        arrays = {"ts.npy": shard.ts[kept], "columns.npy": shard.values[kept]}
+        if shard._integers is not None:
+            arrays["integers.npy"] = shard._integers[kept]
+        if shard._text is not None:
+            indices = np.array(shard._text[kept])
+            offsets, encoded = shard._strings
+            used = indices[indices >= 0]
+            # Keep the strings the kept rows span, numbered after earlier shards'.
+            first, last = (int(used.min()), int(used.max()) + 1) if used.size else (0, 0)
+            begin, end = int(offsets[first]), int(offsets[last])
+            indices[indices >= 0] += strings - first
+            ends = offsets[first + 1 : last + 1] - np.uint64(begin) + np.uint64(byte_count)
+            if not strings and "text_offsets.npy" not in parts:
+                ends = np.concatenate([np.zeros(1, np.uint64), ends])
+            arrays["text.npy"] = indices
+            arrays["text_offsets.npy"] = ends
+            arrays["text_bytes.npy"] = encoded[begin:end]
+            strings += last - first
+            byte_count += end - begin
+        for name, array in arrays.items():
+            parts.setdefault(name, []).append(array)
+    if schema is None:
+        raise ValueError("no sampling shards to join")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output_path.parent) as staged:
+        for name, arrays in parts.items():
+            _write_joined(Path(staged) / name, arrays)
+        shutil.copyfile(shards[0][0] / COLUMNS_FILENAME, Path(staged) / COLUMNS_FILENAME)
+        publish_npy_output(Path(staged), output_path)
+    return rows
+
+
+def _write_joined(path: Path, arrays: Sequence[Any]) -> None:
+    import numpy as np
+
+    header = {
+        "descr": np.lib.format.dtype_to_descr(arrays[0].dtype),
+        "fortran_order": False,
+        "shape": (sum(len(array) for array in arrays), *arrays[0].shape[1:]),
+    }
+    with path.open("wb") as file:
+        np.lib.format.write_array_header_1_0(file, header)
+        for array in arrays:
+            array.tofile(file)

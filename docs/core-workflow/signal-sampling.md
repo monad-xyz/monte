@@ -358,7 +358,18 @@ last digits can differ, such as `1582.2599999999998` for a CSV `1582.26`.
 A run fails, naming the column, if a Signal publishes a value of another type
 than it declares, or an integer that does not fit 64 bits.
 
-Remote sampling (`RemoteHistoricalResearchClient`) supports CSV only.
+### Sample on a research host
+
+`RemoteHistoricalResearchClient` runs the sampling on the host that holds the
+market data and copies the output back, in either format:
+
+- `sample_signals` runs the spec once.
+- `sample_signals_sharded` splits a long time range into shards, runs them
+  separately, and joins their rows into one output.
+
+For `npy`, give a directory as `output_path`. The host's `signal_sampling`
+must be recent enough to write it, or the run fails with `unknown output
+format npy`. See [Host Roles](../operations/host-roles.md) to set up a host.
 
 Next steps:
 
