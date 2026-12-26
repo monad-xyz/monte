@@ -62,6 +62,7 @@ test checks that the two agree.
 | | `venues` | Order entry shared by several venues |
 | | `market-data` | Prices, trades, and book data shared by several venues |
 | | `recorder`, `backfill` | Recording live data, or a past time range |
+| | `market-data-quality` | The [checks](../market-data-quality.md) that decide whether a recording is sound |
 | | `segments` | Recorded files after they are written: the segment index, upload, and download |
 | Tools | `live-viewer`, `signal-viewer`, `data-dashboard` | That tool |
 | | `deployment` | Deploying and operating Monte |
