@@ -29,6 +29,7 @@ mod level_avro_fast;
 mod lighter;
 mod okx;
 pub(crate) mod onchain;
+mod packet_cache;
 mod pendle_lob;
 mod phoenix;
 mod polymarket;
@@ -310,6 +311,7 @@ impl WindowReaders {
     fn spawn(replay: &HistoricalReplayRun, chunk_ns: Timestamp) -> Result<Self> {
         #[cfg(feature = "profiling")]
         let profiling_enabled = replay.profile.borrow().enabled();
+        let cache = packet_cache::Cache::configured();
         let mut feeds = Vec::with_capacity(replay.instruments.len());
         for instrument in &replay.instruments {
             let (sender, receiver) = mpsc::sync_channel(WINDOWS_READ_AHEAD);
@@ -317,12 +319,23 @@ impl WindowReaders {
             let instrument = instrument.clone();
             let (init_ns, end_ns) = (replay.init_ns, replay.end_ns);
             let require_end_coverage = replay.require_end_coverage;
+            let cache = cache.clone();
             thread::Builder::new()
                 .name(format!("replay {instrument}"))
                 .spawn(move || {
                     let mut continuation = ReplayContinuation::default();
-                    for (start_ns, window_end_ns) in replay_windows(init_ns, end_ns, chunk_ns) {
-                        let load = load_instrument_replay_stream(
+                    let mut stream = cache.and_then(|cache| {
+                        cache.stream(
+                            &instrument,
+                            init_ns,
+                            end_ns,
+                            chunk_ns,
+                            require_end_coverage,
+                            reader.feed_sources.get(&instrument),
+                        )
+                    });
+                    let mut source = |start_ns, window_end_ns| {
+                        load_instrument_replay_stream(
                             reader.clone(),
                             instrument.clone(),
                             start_ns,
@@ -331,7 +344,20 @@ impl WindowReaders {
                             Some(&mut continuation),
                             #[cfg(feature = "profiling")]
                             profiling_enabled,
-                        );
+                        )
+                    };
+                    for (start_ns, window_end_ns) in replay_windows(init_ns, end_ns, chunk_ns) {
+                        let load = match &mut stream {
+                            None => source(start_ns, window_end_ns),
+                            Some(stream) => stream.load(
+                                &instrument,
+                                start_ns,
+                                window_end_ns,
+                                &mut source,
+                                #[cfg(feature = "profiling")]
+                                profiling_enabled,
+                            ),
+                        };
                         let failed = load.is_err();
                         // A dropped consumer stops the reader.
                         if sender.send(load).is_err() || failed {

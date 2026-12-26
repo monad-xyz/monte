@@ -457,6 +457,34 @@ Python. A missing or mismatched scanner version stops staging before new
 observations are cached. Bump the detector version when changing observation
 or policy semantics. Use default replay channels and standard engine seeding.
 
+### Reuse normalized packets across batches
+
+Continuous replay can save each feed's normalized packets before merging
+feeds. This helps when a sweep needs multiple simulator processes over the
+same data. Each process still computes its own signals, orders and fills.
+Leave caching off for a single pass.
+
+The sweep runner must verify the inputs before **every** run and pass both
+settings to the simulator process only.
+
+- `MONTE_REPLAY_CACHE_DIR` points to an existing, private, absolute directory.
+  Give one process exclusive access at a time. Name the directory with a
+  fingerprint of the verified recordings (including seed history), approval,
+  source selection, colo, instrument metadata and simulator executable.
+  **Monte trusts this directory.** Reusing it for different inputs can
+  silently replay stale data. The reader checks the instrument, archive
+  settings and replay windows but does not rehash the underlying recordings.
+- `MONTE_REPLAY_CACHE_WRITE_BYTES` sets the process budget for new writes
+  in bytes. Zero allows reads only. The runner manages eviction and removes
+  abandoned `.part` files after the writer exits.
+
+The first pass checks that decoding reproduces the packets before publishing
+a complete feed file. Later passes check each window's timestamps and
+checksum. If a window is damaged, the reader reconstructs that feed from
+source up to the damaged window without emitting earlier packets twice.
+The cache is bypassed when `MARKET_DATA_PROVENANCE_PATH` is set so the
+reader can record all source spans.
+
 ## Evidence and limits
 
 | Check | Default behavior |
