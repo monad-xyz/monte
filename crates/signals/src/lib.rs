@@ -39,7 +39,7 @@ mod profile;
 mod signals;
 
 use context::SignalIndices;
-pub use context::{Dependency, SignalContext, SignalSnapshot, SignalUpdate, SignalValue};
+pub use context::{Dependency, SignalContext, SignalSnapshot, SignalUpdate, SignalValue, ValueType};
 pub use own_orders::{OwnLevel, OwnRestingOrders};
 use profile::SignalEventKind;
 #[cfg(feature = "profiling")]
@@ -211,6 +211,17 @@ pub trait Signal {
     /// follow topological order, so one insertion can shift the rest, and a
     /// stale index reads the wrong signal rather than panicking.
     fn resolve_dependencies(&mut self, _ctx: &SignalContext) {}
+
+    /// The type of every valid value this signal publishes. Override it for a
+    /// signal that publishes integers or text, or passes an input's value
+    /// through ([`SignalContext::dependency_value_type`]).
+    ///
+    /// The graph calls this once, after [`Self::resolve_dependencies`], so the
+    /// type cannot change during a run. Signal sampling's `npy` output fails on
+    /// a value of another type.
+    fn value_type(&self, _ctx: &SignalContext) -> ValueType {
+        ValueType::Number
+    }
 
     fn on_book_update(&mut self, _ctx: &SignalContext, _event: &FeedBookUpdate) -> SignalUpdate {
         SignalUpdate::none()
@@ -534,6 +545,8 @@ impl SignalGraph {
         let mut signals = Self::build_ordered_signals(signals, &order);
         for signal in &mut signals {
             signal.resolve_dependencies(&context);
+            // Topological order: every input's type is already known.
+            context.push_value_type(signal.value_type(&context));
             for instrument in signal.own_resting_order_subscriptions() {
                 context
                     .adjusted_books
@@ -605,6 +618,10 @@ impl SignalGraph {
 
     pub fn signal_snapshot_by_index(&self, index: usize) -> Option<&SignalSnapshot> {
         self.context.snapshot_by_index(index)
+    }
+
+    pub fn signal_value_type_by_index(&self, index: usize) -> Option<ValueType> {
+        self.context.value_type_by_index(index)
     }
 
     pub fn signal_value(&self, id: &SignalId) -> Option<SignalValue> {

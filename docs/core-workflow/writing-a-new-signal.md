@@ -253,6 +253,20 @@ Then read inputs in callbacks with:
   non-numeric values.
 - `ctx.dependency_is_valid(&self.input)`: validity alone.
 
+Most Signals publish numbers. One that publishes `SignalValue::Integer` or
+`SignalValue::Text` must say so, because sampling to NumPy arrays picks each
+column's storage before the run starts:
+
+```rust
+fn value_type(&self, _ctx: &SignalContext) -> ValueType {
+    ValueType::Text
+}
+```
+
+A Signal that copies an input's value, as `Hold` does, returns
+`ctx.dependency_value_type(&self.input)`. The type is fixed for the run. If a valid
+value has another type, `npy` sampling fails and names the column.
+
 For a parameter holding a list of Signal IDs, as in `LinearCombination`, use
 `required_signal_id_array_param`.
 

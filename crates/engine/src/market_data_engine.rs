@@ -1752,6 +1752,10 @@ impl MarketDataEngine {
         self.signal_graph.signal_snapshot_by_index(index)
     }
 
+    pub fn signal_value_type_by_index(&self, index: usize) -> Option<monte_signals::ValueType> {
+        self.signal_graph.signal_value_type_by_index(index)
+    }
+
     /// Snapshots of just `ids`, skipping any the graph does not have. Callers
     /// pass the signals they read rather than copying the whole graph, which
     /// on every update cost more than the reads themselves.

@@ -1196,3 +1196,56 @@ fn profiling_counts_candles_but_not_clock_ticks_for_a_clock_dependent() {
     assert_eq!(graph.profile().signals[&sum].signal_updates.count, 3);
     assert_eq!(graph.profile().signals[&sum].called_packets, 3);
 }
+
+#[test]
+fn signals_declare_the_type_they_publish_and_pass_through_inputs_types() {
+    let string = |value: &str| Value::String(value.to_owned());
+    let attr = |id: &str, signal_type: &str, attr: &str| {
+        signal_config(
+            id,
+            signal_type,
+            vec![("instrument", string("EX.A")), ("attr", string(attr))],
+        )
+    };
+    let copy = |id: &str, input: &str| {
+        signal_config(id, "PreviousPacket", vec![("input_signal", string(input))])
+    };
+    let graph = SignalGraph::from_configs(
+        &[
+            signal_config("Constant:one", "Constant", vec![("value", Value::from(1.0))]),
+            signal_config("Now:n", "Now", vec![]),
+            attr("BlockchainAttr:block", "BlockchainAttr", "BlockNumber"),
+            attr("BlockchainAttr:hash", "BlockchainAttr", "TransactionHash"),
+            attr("AggressorTradeImpulse:count", "AggressorTradeImpulse", "count"),
+            attr("AggressorTradeImpulse:key", "AggressorTradeImpulse", "aggressor_key"),
+            copy("PreviousPacket:number", "Constant:one"),
+            copy("PreviousPacket:a", "Hold:hash"),
+            signal_config(
+                "Hold:hash",
+                "Hold",
+                vec![
+                    ("input_signal", string("BlockchainAttr:hash")),
+                    ("update_signal", string("Constant:one")),
+                ],
+            ),
+            copy("PreviousPacket:now", "Now:n"),
+        ],
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+    for (id, expected) in [
+        ("Constant:one", ValueType::Number),
+        ("Now:n", ValueType::Integer),
+        ("BlockchainAttr:block", ValueType::Integer),
+        ("BlockchainAttr:hash", ValueType::Text),
+        ("AggressorTradeImpulse:count", ValueType::Number),
+        ("AggressorTradeImpulse:key", ValueType::Text),
+        ("PreviousPacket:number", ValueType::Number),
+        ("PreviousPacket:a", ValueType::Text),
+        ("Hold:hash", ValueType::Text),
+        ("PreviousPacket:now", ValueType::Integer),
+    ] {
+        let index = graph.signal_index(&SignalId::from(id)).unwrap();
+        assert_eq!(graph.signal_value_type_by_index(index), Some(expected), "{id}");
+    }
+}

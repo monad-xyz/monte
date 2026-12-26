@@ -28,7 +28,7 @@ use monte_feed::{
 };
 
 use crate::{
-    BuildError, MutableSignalState, Signal, SignalContext, SignalUpdate, SignalValue, required_id,
+    BuildError, MutableSignalState, Signal, SignalContext, SignalUpdate, SignalValue, ValueType, required_id,
     required_string_param,
 };
 
@@ -248,6 +248,13 @@ impl Signal for AggressorTradeImpulseSignal {
             }
         } else {
             self.set_number_and_validity(None)
+        }
+    }
+
+    fn value_type(&self, _ctx: &SignalContext) -> ValueType {
+        match self.attr {
+            AggressorTradeAttr::AggressorKey => ValueType::Text,
+            _ => ValueType::Number,
         }
     }
 
