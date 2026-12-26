@@ -418,7 +418,13 @@ titles merged to `main`.
 - Only `publish-release` can create `v*` tags: the Release PR job's GitHub App
   cannot.
 - A failed or rejected release does not restart on a later push: re-run the
-  Release PR merge's run.
+  Release PR merge's run. A re-run keeps that run's workflow file, so if the
+  release needs a workflow fix merged since, start it by hand instead:
+  `gh workflow run release-please.yml --ref main`. This builds the same release
+  commit with `main`'s current workflow and scripts, and still needs approval.
+  Only the person who merged the Release PR can start it, so that they cannot
+  approve their own merge. Its attestations name the `main` commit the run
+  started from; the archive's `COMMIT` file names the release commit.
 - No new Release PR opens while a merged one is unpublished; runs on later
   pushes show a warning naming the release they wait for. Once it is published,
   the `refresh-release-pr` job opens the next Release PR if anything releasable
