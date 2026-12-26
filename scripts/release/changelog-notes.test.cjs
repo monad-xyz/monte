@@ -2,10 +2,13 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
+const fs = require('node:fs');
+const path = require('node:path');
 const {buildChangelogNotes} = require('release-please/build/src/factories/changelog-notes-factory');
 const config = require('../../release-please-config.json');
 const {parseConventionalCommits} = require('release-please/build/src/commit');
-const {ByTopicChangelogNotes, onePerCommit, registerByTopic, topicOf} = require('./changelog-notes.cjs');
+const {ByTopicChangelogNotes, onePerCommit, registerByTopic} = require('./changelog-notes.cjs');
+const {topicOf, unknownScopes} = require('./topics.cjs');
 
 const parse = (message, sha = 'a'.repeat(40), number = 12) =>
   parseConventionalCommits([{sha, message, files: [], pullRequest: number && {number, body: ''}}]);
@@ -100,6 +103,7 @@ test('the first scope picks the topic', () => {
     'market_data,signals': 'Venues',
     'signals,market-data': 'Signals',
     'pendle-lob': 'Venues',
+    'segments': 'Venues',
     'engine': 'Signals',
     'execution': 'Strategy & Runtime',
     'nonsense': 'Other',
@@ -108,6 +112,26 @@ test('the first scope picks the topic', () => {
     assert.equal(topicOf({scope}), topic, scope);
   }
   assert.equal(topicOf({scope: null}), 'Other');
+});
+
+test('the commit scope guide lists each scope under its topic', () => {
+  const guide = path.join(__dirname, '../../docs/checklists/choosing-a-commit-scope.md');
+  const table = fs
+    .readFileSync(guide, 'utf8')
+    .split('| Topic | Scope | Use it for |\n| --- | --- | --- |\n')[1]
+    .split('\n\n')[0];
+  let topic;
+  let checked = 0;
+  for (const row of table.split('\n')) {
+    const [, topicCell, scopeCell] = row.split('|').map(cell => cell.trim());
+    topic = topicCell || topic; // A blank topic repeats the one above.
+    for (const [, scope] of scopeCell.matchAll(/`([^`]+)`/g)) {
+      assert.deepEqual(unknownScopes(scope), []);
+      assert.equal(topicOf({scope}), topic, scope);
+      checked += 1;
+    }
+  }
+  assert.ok(checked > 0, 'no scopes found in the guide');
 });
 
 test('the notes replace the default type, so the config names no custom type', () => {
