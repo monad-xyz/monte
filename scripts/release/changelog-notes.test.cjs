@@ -7,7 +7,8 @@ const path = require('node:path');
 const {buildChangelogNotes} = require('release-please/build/src/factories/changelog-notes-factory');
 const config = require('../../release-please-config.json');
 const {parseConventionalCommits} = require('release-please/build/src/commit');
-const {ByTopicChangelogNotes, onePerCommit, registerByTopic, topicOf} = require('./changelog-notes.cjs');
+const {ByTopicChangelogNotes, onePerCommit, registerByTopic} = require('./changelog-notes.cjs');
+const {topicOf, unknownScopes} = require('./topics.cjs');
 
 const parse = (message, sha = 'a'.repeat(40), number = 12) =>
   parseConventionalCommits([{sha, message, files: [], pullRequest: number && {number, body: ''}}]);
@@ -125,6 +126,7 @@ test('the commit scope guide lists each scope under its topic', () => {
     const [, topicCell, scopeCell] = row.split('|').map(cell => cell.trim());
     topic = topicCell || topic; // A blank topic repeats the one above.
     for (const [, scope] of scopeCell.matchAll(/`([^`]+)`/g)) {
+      assert.deepEqual(unknownScopes(scope), []);
       assert.equal(topicOf({scope}), topic, scope);
       checked += 1;
     }

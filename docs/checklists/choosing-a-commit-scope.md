@@ -39,8 +39,9 @@ The type decides whether a change is listed in the
 appears under. So `docs(agents): …` is not listed, but `fix(release): …` is
 listed under Other.
 
-`scripts/release/changelog-notes.cjs` does the grouping. This table repeats its
-topics for reference, and a test checks that the two agree.
+`scripts/release/topics.cjs` lists every scope and its topic. The release notes
+and the PR title check both read it. This table repeats the common ones, and a
+test checks that the two agree.
 
 | Topic | Scope | Use it for |
 | --- | --- | --- |
@@ -63,20 +64,22 @@ topics for reference, and a test checks that the two agree.
 | Tools | `live-viewer`, `signal-viewer`, `data-dashboard` | That tool |
 | | `deployment` | Deploying and operating Monte |
 | Other | `release`, `agents`, `changelog` | Release automation, `AGENTS.md` and its guides, `docs/changelog.md` |
+| | `docs`, `ci`, `deps`, `tests` | The docs site, CI workflows, dependency updates, or the test suites as a whole |
 
 Older commits use other spellings, such as `market_data`, `sim`, and
-`dashboard`. They still sort correctly in the release notes, but use the ones
-above for new work.
+`dashboard`. They still pass the title check and sort correctly in the release
+notes, but use the ones above for new work.
 
 ## Add a scope
 
 Prefer an existing scope. Add one only when the closest match would mislead
 readers and you expect more changes to the same part. Use a glossary term.
 
-A scope the release notes don't recognize goes under **Other**. In the same PR:
+The PR title check rejects a scope that isn't listed. To add one, in the same PR:
 
-1. Add the scope to a topic in `scripts/release/changelog-notes.cjs`. Venue
-   names need no entry: they come from the pages in `docs/venues/`.
+1. Add the scope to a topic in `scripts/release/topics.cjs`. Venue names need
+   no entry: they come from the pages in `docs/venues/`. So a PR that removes a
+   venue's page uses `venues`.
 2. Add it to the table above.
 3. Run `npm ci --ignore-scripts --prefix scripts/release`, then
    `npm --prefix scripts/release test`.
@@ -84,5 +87,5 @@ A scope the release notes don't recognize goes under **Other**. In the same PR:
 ## Before opening a PR
 
 The PR title becomes the commit title on `main`, so check its scope even if
-your branch's commits are right. CI checks the title's format, but not whether
-the scope is known or fits the change.
+your branch's commits are right. CI checks the title's format and that every
+scope is listed, but not whether the scope fits the change.

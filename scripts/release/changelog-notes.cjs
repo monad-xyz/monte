@@ -3,56 +3,15 @@
 // monte's by-topic release notes for release-please: one entry per commit on
 // main, under a heading for its topic, then Features, Bug Fixes and so on.
 //
-// The topic comes from the first scope in the commit title. A venue's scope is
-// the name of its page in docs/venues, so a new venue needs no change here.
+// The topic comes from the first scope in the commit title; see topics.cjs.
 //
 // One entry per commit: a squash commit's title is the PR title and its body is the branch's commit
 // messages. release-please also reads a body line such as `feat(x): ...` as a
 // change, so without this most single-commit PRs are listed twice.
 
-const fs = require('node:fs');
-const path = require('node:path');
 const {registerChangelogNotes} = require('release-please');
 const {DefaultChangelogNotes} = require('release-please/build/src/changelog-notes/default');
-
-const VENUE_DOCS = path.join(__dirname, '../../docs/venues');
-const OTHER = 'Other';
-
-// In the order the release notes list them, with `-` for `_` in scopes.
-const TOPICS = {
-  'Strategy & Runtime': `strategy runtime execution actors quoter live post-trade
-    valuation locks config core`,
-  Signals: `signals signal engine expression signal-sampling sampling fitting
-    fit-signals research`,
-  Simulator: 'simulator simulation sim replay feed-replay candles markouts',
-  Venues: `venues market-data segments recorder finalizer backfill market-data-backfill feed
-    historical-data funding stats market-stats evm onchain clmm contracts
-    afperps`,
-  Tools: `tools live-viewer signal-viewer market-data-viewer viewer
-    data-dashboard dashboard deployment deploy docker build-info examples demo
-    onboarding python scripts profiling`,
-};
-
-function venueScopes() {
-  return ['order-entry', 'market-data'].flatMap(dir =>
-    fs
-      .readdirSync(path.join(VENUE_DOCS, dir))
-      .filter(file => file.endsWith('.md') && file !== 'README.md')
-      .map(file => path.basename(file, '.md')),
-  );
-}
-
-const topicByScope = new Map(venueScopes().map(scope => [scope, 'Venues']));
-for (const [topic, scopes] of Object.entries(TOPICS)) {
-  for (const scope of scopes.split(/\s+/)) {
-    topicByScope.set(scope, topic);
-  }
-}
-
-function topicOf(commit) {
-  const scope = (commit.scope || '').split(',')[0].trim().toLowerCase().replace(/_/g, '-');
-  return topicByScope.get(scope) || OTHER;
-}
+const {TOPICS, topicOf} = require('./topics.cjs');
 
 // The entry parsed from the commit's title, which GitHub ends with the PR
 // number. release-please does not always put it first.
@@ -101,7 +60,7 @@ class ByTopicChangelogNotes extends DefaultChangelogNotes {
     // Breaking changes stay in one list above the topics. With no blocks, this
     // returns the heading alone, which release-please reads as nothing to release.
     const parts = [heading, ...blocks.filter(isBreaking)];
-    for (const topic of [...Object.keys(TOPICS), OTHER]) {
+    for (const topic of TOPICS) {
       const inTopic = entries.filter(entry => topicOf(entry) === topic);
       const topicBlocks = (await this.defaultBlocks(inTopic, options)).blocks
         .filter(block => !isBreaking(block))
@@ -121,4 +80,4 @@ function registerByTopic() {
   registerChangelogNotes('default', options => new ByTopicChangelogNotes(options));
 }
 
-module.exports = {ByTopicChangelogNotes, onePerCommit, registerByTopic, topicOf};
+module.exports = {ByTopicChangelogNotes, onePerCommit, registerByTopic};
