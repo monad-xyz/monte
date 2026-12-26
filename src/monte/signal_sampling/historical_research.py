@@ -501,13 +501,9 @@ class RemoteHistoricalResearchClient:
         if start is None or end is None:
             raise ValueError("remote sampling spec requires start_ts and end_ts")
 
-        # scp cannot take the directory lock while opening multiple files.
-        # Give this run a private source through the end of the transfer.
-        job_id = (
-            f"npy-{secrets.token_hex(16)}"
-            if npy
-            else _remote_sampling_job_id(payload, self.config)
-        )
+        # Give this run a private folder through the end of the transfer, so an
+        # overlapping run can neither replace its output nor delete it.
+        job_id = _remote_sampling_job_id(payload)
         remote_dir = _posix_join(str(self.config.remote_output_root), job_id)
         remote_spec_path = _posix_join(remote_dir, "spec.json")
         remote_output_path = _posix_join(remote_dir, "samples" if npy else "samples.csv")
@@ -578,8 +574,7 @@ class RemoteHistoricalResearchClient:
                     local_manifest,
                 )
             )
-        if npy:
-            runner(self._ssh_argv(f"rm -rf -- {shlex.quote(remote_dir)}"))
+        runner(self._ssh_argv(f"rm -rf -- {shlex.quote(remote_dir)}"))
         copy_elapsed = time.perf_counter() - copy_start
         print(
             f"remote sampling copied back to {local_output_path} "
@@ -1584,31 +1579,19 @@ def _concatenate_csv_shards(
     return rows_written
 
 
-def _remote_job_digest(config: RemoteHistoricalResearchConfig, **inputs: Any) -> str:
-    """Digest a run's inputs and the market data settings passed separately to
-    the replay command."""
-    fallback_root = config.fallback_market_data_root
-    return canonical_json_digest(
-        {
-            **inputs,
-            "colo": config.colo,
-            "fallback_colos": config.fallback_colos,
-            "fallback_market_data_root": str(fallback_root) if fallback_root is not None else None,
-        },
-        15,
-    )
+def _remote_sampling_job_id(spec: JsonObject) -> str:
+    """Name a new folder on the host for one run.
 
-
-def _remote_sampling_job_id(spec: JsonObject, config: RemoteHistoricalResearchConfig) -> str:
-    """Name the run's folder on the host.
-
-    Runs with one name can overlap, so it covers the whole spec.
+    The random token keeps overlapping runs apart, even of the same spec. The
+    spec's name only makes the folder recognizable, so it is cut to fit the
+    usual 255-byte limit on a folder name.
     """
-    digest = _remote_job_digest(config, spec=spec, market_data_root=str(config.market_data_root))
+    token = secrets.token_hex(16)
     name = spec.get("name")
     if isinstance(name, str) and name:
-        return f"{_safe_remote_name(name)}_{digest}"
-    return digest
+        prefix = _safe_remote_name(name).encode()[:200].decode(errors="ignore")
+        return f"{prefix}_{token}"
+    return token
 
 
 def _remote_simulation_job_id(
@@ -1617,9 +1600,20 @@ def _remote_simulation_job_id(
     """Name the run's folder on the host.
 
     Runs of one instrument and window can overlap, so the name covers the whole
-    spec and the strategies it may only name by path.
+    spec, the strategies it may only name by path, and the market data
+    settings passed separately to the replay command.
     """
-    digest = _remote_job_digest(config, spec=spec, strategies=strategies)
+    fallback_root = config.fallback_market_data_root
+    digest = canonical_json_digest(
+        {
+            "spec": spec,
+            "strategies": strategies,
+            "colo": config.colo,
+            "fallback_colos": config.fallback_colos,
+            "fallback_market_data_root": str(fallback_root) if fallback_root is not None else None,
+        },
+        15,
+    )
     simulator = spec.get("simulator")
     instrument = None
     if isinstance(simulator, dict):

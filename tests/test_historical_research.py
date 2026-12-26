@@ -323,7 +323,7 @@ class HistoricalResearchTests(unittest.TestCase):
             self.assertIsNotNone(uploaded_spec)
             assert uploaded_spec is not None
             remote_dir, _, table = str(uploaded_spec["output_path"]).rpartition("/")
-            self.assertRegex(remote_dir, r"^/data/historical_outputs/coinbase_demo_[0-9a-f]{15}$")
+            self.assertRegex(remote_dir, r"^/data/historical_outputs/coinbase_demo_[0-9a-f]{32}$")
             self.assertEqual(table, "samples.csv")
 
             raw_ssh_commands = [command[-1] for command in commands if command[0] == "ssh"]
@@ -367,36 +367,62 @@ class HistoricalResearchTests(unittest.TestCase):
                 f"MARKET_DATA_ROOT=/data/market_data/tok target/release/signal_sampling --spec {remote_dir}/spec.json",
                 remote_run,
             )
+            # The folder is removed only once the samples are copied back.
+            self.assertEqual(commands[-2][0], "scp")
+            self.assertEqual(_as_service_user(commands[-1][-1]), f"rm -rf -- {remote_dir}")
 
-    def test_samplings_with_one_name_get_their_own_remote_folders(self) -> None:
+    def test_each_sampling_gets_its_own_remote_folder(self) -> None:
         mid = Midpoint("COINBASE.MONUSD")
+        client = RemoteHistoricalResearchClient(RemoteHistoricalResearchConfig(host="research", colo="fal"))
 
-        def folder(name: str | None, *, start: int = 0, colo: str = "fal", **config) -> str:
+        def folder(name: str | None) -> str:
             spec = SignalSamplingSpec(
                 name=name,
                 signals=[mid],
                 output_signals=[mid],
                 samplers=[BookSampler("COINBASE.MONUSD")],
-                start_ts=start,
+                start_ts=0,
                 end_ts=100,
-            )
-            client = RemoteHistoricalResearchClient(
-                RemoteHistoricalResearchConfig(host="research", colo=colo, **config)
             )
             with patch.object(client, "_upload_remote_files", side_effect=StopIteration) as upload:
                 with self.assertRaises(StopIteration):
                     client.sample_signals(spec, output_path="samples.csv")
-            return upload.call_args.args[1][0]
+            remote_dir = upload.call_args.args[1][0]
+            parent, _, job_id = remote_dir.rpartition("/")
+            self.assertEqual(parent, "/data/historical_outputs")
+            return job_id
 
-        for name in ("baseline", None):
+        for name in ("baseline", None, "...", "n" * 300, "\u00e9" * 300):
             with self.subTest(name=name):
-                baseline = folder(name)
-                self.assertEqual(baseline, folder(name, market_data_root="/data/market_data/fal"))
-                self.assertNotEqual(baseline, folder(name, start=50))
-                self.assertNotEqual(baseline, folder(name, market_data_root="/other"))
-                self.assertNotEqual(
-                    baseline, folder(name, colo="tok", market_data_root="/data/market_data/fal")
+                first, second = folder(name), folder(name)
+                self.assertNotEqual(first, second)
+                self.assertLessEqual(len(first.encode()), 255)
+
+    def test_failed_remote_sampling_keeps_its_folder(self) -> None:
+        mid = Midpoint("COINBASE.MONUSD")
+        spec = SignalSamplingSpec(
+            name="baseline",
+            signals=[mid],
+            output_signals=[mid],
+            samplers=[BookSampler("COINBASE.MONUSD")],
+            start_ts=0,
+            end_ts=100,
+        )
+        client = RemoteHistoricalResearchClient(RemoteHistoricalResearchConfig(host="research", colo="fal"))
+        commands: list[list[str]] = []
+
+        def failing_copy(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            commands.append(argv)
+            if argv[0] == "scp" and str(argv[-1]).endswith("samples.csv"):
+                raise RuntimeError("copy failed")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "copy failed"):
+                client.sample_signals(
+                    spec, output_path=Path(tmp) / "samples.csv", prefetch=False, runner=failing_copy
                 )
+        self.assertFalse(any("rm -rf -- " in command[-1] for command in commands))
 
     def test_remote_sampling_can_skip_prefetch(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -458,7 +484,7 @@ class HistoricalResearchTests(unittest.TestCase):
             self.assertRegex(
                 remote_run,
                 "MARKET_DATA_ROOT=/data/market_data/fal target/release/signal_sampling "
-                "--spec /data/historical_outputs/coinbase_demo_[0-9a-f]{15}/spec.json",
+                "--spec /data/historical_outputs/coinbase_demo_[0-9a-f]{32}/spec.json",
             )
 
     def test_remote_npy_sampling_matches_a_local_run(self) -> None:

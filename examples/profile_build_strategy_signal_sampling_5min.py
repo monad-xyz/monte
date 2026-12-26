@@ -77,7 +77,7 @@ def main() -> int:
     ]
     print(f"local_build_spec: {spec_elapsed:.3f}s")
 
-    job_id = _remote_sampling_job_id(payload, remote_sampling.config)
+    job_id = _remote_sampling_job_id(payload)
     remote_dir = _posix_join(str(remote_sampling.config.remote_output_root), job_id)
     remote_spec_path = _posix_join(remote_dir, "spec.json")
     remote_output_path = _posix_join(remote_dir, "samples.csv")
@@ -164,6 +164,12 @@ def main() -> int:
             stderr_bytes=0,
         )
     )
+
+    _, timing = run_phase(
+        "remote_cleanup",
+        remote_sampling._ssh_argv(f"rm -rf -- {remote_dir!r}"),
+    )
+    timings.append(timing)
 
     print("\nphase,seconds,stdout_bytes,stderr_bytes")
     for timing in timings:
