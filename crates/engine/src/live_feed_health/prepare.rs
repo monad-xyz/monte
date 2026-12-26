@@ -6,6 +6,7 @@ use super::{
     PacketOrderDecision, UnexpectedSnapshotDrop, update_feed_age,
 };
 use crate::{MarketDataEngine, MarketDataPacket, MarketDataUpdate, SourceExchange};
+use monte_core::InstrumentId;
 
 /// Whether `packet` opens with a venue book snapshot that
 /// [`without_seeded_recorder_snapshots`] will drop as not from its recorder: a
@@ -85,10 +86,25 @@ pub fn without_seeded_recorder_snapshots(
 }
 
 /// Proof that a deferred preview passed out-of-order and age checks and awaits
-/// full decoding and final commit via [`complete_deferred_packet`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// full decoding and final commit via [`complete_deferred_packet`]. Carries the
+/// recovery the preview earned but has not applied.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "pass to complete_deferred_packet, or to fail_deferred_packet if decoding failed"]
 pub struct DeferredPacketToken {
     strictly_older: bool,
+    /// The feed's stale mark clears, with this report, only on completion.
+    fresh: Option<FeedAgeChange>,
+    /// When a `Some(false)` stale override re-arms silence tracking.
+    rearm_silence_at_ns: Option<u64>,
+}
+
+/// A fully decoded deferred packet after filtering and recovery.
+#[derive(Debug)]
+pub struct CompletedDeferredPacket {
+    pub packet: Option<MarketDataPacket>,
+    /// Set when completing the packet cleared the feed's stale mark.
+    pub age_change: Option<FeedAgeChange>,
+    pub unexpected_snapshots: Vec<UnexpectedSnapshotDrop>,
 }
 
 /// Result of pre-checking a deferred preview packet (such as a 1-level Binance
@@ -103,12 +119,15 @@ pub enum PrepareDeferredOutcome {
         age_change: Option<FeedAgeChange>,
         unexpected_snapshots: Vec<UnexpectedSnapshotDrop>,
     },
-    /// Preview survived pre-filtering and requires full decoding; no reseeding,
-    /// restart-gap, or post-gap book-repair state has been committed yet. Pass
-    /// `(token, decoded_packet)` to [`complete_deferred_packet`] once decoded,
-    /// or drop `token` on decode failure to preserve all recovery holds.
+    /// Preview survived pre-filtering and requires full decoding. Nothing that
+    /// could make the feed valid has been applied: stale, gap, reseeding, and
+    /// book-repair holds all remain. Pass `(token, decoded_packet)` to
+    /// [`complete_deferred_packet`] once decoded, or `token` to
+    /// [`fail_deferred_packet`] if decoding fails.
     DecodeNeeded {
         token: DeferredPacketToken,
+        /// Only ever [`FeedAgeChange::Stale`]; recovery is reported by
+        /// [`CompletedDeferredPacket::age_change`].
         age_change: Option<FeedAgeChange>,
     },
 }
@@ -129,29 +148,35 @@ pub enum PreparePacketOutcome {
     },
 }
 
-fn prepare_before_filter(
+/// Drop a strictly older packet before it can touch feed health.
+fn check_order(
+    market_data: &MarketDataEngine,
+    packet: &MarketDataPacket,
+    silence: &mut FeedSilence,
+) -> Result<(), Option<OutOfOrderDrop>> {
+    let feed_is_seeded = market_data
+        .feeds
+        .get(packet.instrument())
+        .is_some_and(monte_feed::Feed::is_valid);
+    match silence.check_packet_order(packet, feed_is_seeded) {
+        PacketOrderDecision::Keep => Ok(()),
+        PacketOrderDecision::DropOutOfOrder(report) => Err(report),
+    }
+}
+
+/// Mark the feed stale or fresh from `stale_override`, or else from the
+/// packet's age.
+fn apply_age(
     market_data: &mut MarketDataEngine,
     packet: &MarketDataPacket,
     envelope: Option<FeedEnvelopeRef<'_>>,
     stale_override: Option<bool>,
     now_ns: u64,
-    silence: &mut FeedSilence,
-) -> Result<Option<FeedAgeChange>, Option<OutOfOrderDrop>> {
-    let feed_is_seeded = market_data
-        .feeds
-        .get(packet.instrument())
-        .is_some_and(monte_feed::Feed::is_valid);
-    if let PacketOrderDecision::DropOutOfOrder(report) =
-        silence.check_packet_order(packet, feed_is_seeded)
-    {
-        return Err(report);
-    }
-    let age_change = if let Some(forced_stale) = stale_override {
+    silence: &FeedSilence,
+) -> Option<FeedAgeChange> {
+    if let Some(forced_stale) = stale_override {
         let instrument = packet.instrument().clone();
         let changed = market_data.set_feed_stale(&instrument, forced_stale);
-        if !forced_stale {
-            silence.rearm_if_silent(&instrument, now_ns);
-        }
         if changed {
             let (stale_limit_ns, fresh_limit_ns) =
                 silence.age_policy.stale_and_fresh_limits_ns(&instrument);
@@ -178,8 +203,29 @@ fn prepare_before_filter(
         (!skip_age)
             .then(|| update_feed_age(market_data, packet, envelope, now_ns, &silence.age_policy))
             .flatten()
-    };
-    Ok(age_change)
+    }
+}
+
+/// Hold a restarted Kraken Futures feed until its new session's image, unless a
+/// sequence-gap hold already covers it.
+fn hold_restarted_futures(
+    market_data: &mut MarketDataEngine,
+    instrument: &InstrumentId,
+    sequences: &FeedSequences,
+) {
+    if SourceExchange::from_instrument(instrument) == SourceExchange::KrakenFutures
+        && sequences.reseeding.contains(instrument)
+        && !has_timed_hold(sequences, instrument)
+    {
+        market_data.set_feed_gapped(instrument, true);
+    }
+}
+
+fn has_timed_hold(sequences: &FeedSequences, instrument: &InstrumentId) -> bool {
+    sequences
+        .feeds
+        .get(instrument)
+        .is_some_and(|feed| feed.hold_until_ns.is_some())
 }
 
 fn commit_filtered_packet(
@@ -199,10 +245,7 @@ fn commit_filtered_packet(
     let (packet, unexpected_snapshots) =
         without_seeded_recorder_snapshots(packet, market_data, sequences);
     if let Some(instrument) = restarting
-        && sequences
-            .feeds
-            .get(&instrument)
-            .is_none_or(|feed| feed.hold_until_ns.is_none())
+        && !has_timed_hold(sequences, &instrument)
     {
         market_data.set_feed_gapped(&instrument, sequences.reseeding.contains(&instrument));
     }
@@ -252,17 +295,20 @@ pub fn prepare_packet_with_stale_override(
     sequences: &mut FeedSequences,
     silence: &mut FeedSilence,
 ) -> PreparePacketOutcome {
-    let age_change = match prepare_before_filter(
+    if let Err(report) = check_order(market_data, &packet, silence) {
+        return PreparePacketOutcome::DroppedOutOfOrder(report);
+    }
+    let age_change = apply_age(
         market_data,
         &packet,
         envelope,
         stale_override,
         now_ns,
         silence,
-    ) {
-        Ok(change) => change,
-        Err(report) => return PreparePacketOutcome::DroppedOutOfOrder(report),
-    };
+    );
+    if stale_override == Some(false) {
+        silence.rearm_if_silent(packet.instrument(), now_ns);
+    }
     let strictly_older = silence.last_envelope_was_strictly_older(packet.instrument());
     let (packet, unexpected_snapshots) =
         commit_filtered_packet(market_data, packet, envelope, strictly_older, sequences);
@@ -274,13 +320,15 @@ pub fn prepare_packet_with_stale_override(
 }
 
 /// Phase 1 of deferred snapshot decoding: runs out-of-order and age checks on
-/// `preview` and determines whether any update would survive snapshot filtering
-/// **without** clearing `sequences.reseeding`, restart gap holds, or post-gap
-/// book-repair requirements.
+/// `preview` and determines whether any update would survive snapshot filtering.
+/// It can add a hold (mark the feed stale, or hold a restarted Kraken Futures
+/// feed), but when a decode is needed it **never** releases one.
 ///
 /// When [`PrepareDeferredOutcome::DecodeNeeded`] is returned, decode the full
-/// payload and commit it via [`complete_deferred_packet`]. If full decoding
-/// fails, drop the token and all recovery holds remain intact.
+/// payload and commit it via [`complete_deferred_packet`], or report the
+/// failure via [`fail_deferred_packet`]. Do either before handling another
+/// envelope or timer check for this feed: the token describes the feed as of
+/// this preview, so finishing it later could release a newer hold.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_deferred_preview(
     market_data: &mut MarketDataEngine,
@@ -291,17 +339,20 @@ pub fn prepare_deferred_preview(
     sequences: &mut FeedSequences,
     silence: &mut FeedSilence,
 ) -> PrepareDeferredOutcome {
-    let age_change = match prepare_before_filter(
+    if let Err(report) = check_order(market_data, preview, silence) {
+        return PrepareDeferredOutcome::DroppedOutOfOrder(report);
+    }
+    // Applied first because the filter below depends on whether the feed would
+    // be valid; undone if the packet still has to be decoded.
+    let age_change = apply_age(
         market_data,
         preview,
         envelope,
         stale_override,
         now_ns,
         silence,
-    ) {
-        Ok(change) => change,
-        Err(report) => return PrepareDeferredOutcome::DroppedOutOfOrder(report),
-    };
+    );
+    let rearm_silence_at_ns = (stale_override == Some(false)).then_some(now_ns);
     let would_keep_any = preview.updates().iter().any(|update| {
         if update.is_recorder_book_snapshot() {
             let instrument = update.instrument();
@@ -313,6 +364,10 @@ pub fn prepare_deferred_preview(
         }
     });
     if !would_keep_any {
+        // Nothing left to decode, so the preview's recovery is final.
+        if let Some(at_ns) = rearm_silence_at_ns {
+            silence.rearm_if_silent(preview.instrument(), at_ns);
+        }
         let mut unexpected_snapshots = Vec::new();
         for update in preview.updates() {
             if !update.is_recorder_book_snapshot()
@@ -339,14 +394,46 @@ pub fn prepare_deferred_preview(
             unexpected_snapshots,
         };
     }
+    hold_restarted_futures(market_data, preview.instrument(), sequences);
+    let (fresh, age_change) = match age_change {
+        Some(change @ FeedAgeChange::Fresh { .. }) => {
+            market_data.set_feed_stale(preview.instrument(), true);
+            (Some(change), None)
+        }
+        change => (None, change),
+    };
     let token = DeferredPacketToken {
         strictly_older: silence.last_envelope_was_strictly_older(preview.instrument()),
+        fresh,
+        rearm_silence_at_ns,
     };
     PrepareDeferredOutcome::DecodeNeeded { token, age_change }
 }
 
-/// Phase 2 of deferred snapshot decoding: commits snapshot filtering,
-/// publisher-restart reseeding/gap release, and strictly-older-guarded
+/// Phase 2 of deferred snapshot decoding when the full decode failed: treat the
+/// message as lost. Its sequence was already observed, so without this the next
+/// packet would look contiguous and could make the old book valid again.
+///
+/// Holds the feed gapped for `gap_hold_ns` and until a later book update, as
+/// after any skipped sequence. Returns whether the feed was newly marked. An
+/// unsequenced message has no gap tracking, so it only keeps existing holds.
+pub fn fail_deferred_packet(
+    market_data: &mut MarketDataEngine,
+    envelope: Option<FeedEnvelopeRef<'_>>,
+    _token: DeferredPacketToken,
+    now_ns: u64,
+    gap_hold_ns: u64,
+    sequences: &mut FeedSequences,
+) -> bool {
+    envelope
+        .filter(|meta| meta.publisher_sequence.is_some())
+        .is_some_and(|meta| {
+            sequences.hold_lost_message(market_data, meta.instrument, now_ns, gap_hold_ns)
+        })
+}
+
+/// Phase 2 of deferred snapshot decoding: commits stale recovery, snapshot
+/// filtering, publisher-restart reseeding/gap release, and strictly-older-guarded
 /// post-gap book-repair accounting on the fully decoded packet.
 pub fn complete_deferred_packet(
     market_data: &mut MarketDataEngine,
@@ -354,13 +441,25 @@ pub fn complete_deferred_packet(
     envelope: Option<FeedEnvelopeRef<'_>>,
     token: DeferredPacketToken,
     sequences: &mut FeedSequences,
-) -> (Option<MarketDataPacket>, Vec<UnexpectedSnapshotDrop>) {
-    commit_filtered_packet(
-        market_data,
+    silence: &mut FeedSilence,
+) -> CompletedDeferredPacket {
+    let DeferredPacketToken {
+        strictly_older,
+        fresh,
+        rearm_silence_at_ns,
+    } = token;
+    // Before filtering, as in `prepare_packet`: the filter reads validity.
+    if fresh.is_some() {
+        market_data.set_feed_stale(packet.instrument(), false);
+    }
+    if let Some(at_ns) = rearm_silence_at_ns {
+        silence.rearm_if_silent(packet.instrument(), at_ns);
+    }
+    let (packet, unexpected_snapshots) =
+        commit_filtered_packet(market_data, packet, envelope, strictly_older, sequences);
+    CompletedDeferredPacket {
         packet,
-        envelope,
-        token.strictly_older,
-        sequences,
-    )
+        age_change: fresh,
+        unexpected_snapshots,
+    }
 }
-

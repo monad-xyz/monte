@@ -210,7 +210,7 @@ fn stale_bbo_rejected_before_and_after_publisher_restart_while_recorder_images_p
     };
     market_data.on_packet(pkt2);
     assert!(
-        health.sequences().reseeding.is_empty(),
+        health.sequences().reseeding().is_empty(),
         "non-empty level BookSnapshot must clear reseeding"
     );
 

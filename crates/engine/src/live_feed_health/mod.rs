@@ -5,6 +5,8 @@
 //! strictly-older off-chain out-of-order packet guards, publisher-sequence gap
 //! holds (including post-gap book-repair requirements), publisher-session
 //! reseeding, and recorder snapshot filtering.
+//!
+//! See `docs/architecture/feed-validity.md`.
 
 use crate::{MarketDataEngine, MarketDataPacket, MarketDataUpdate, SourceExchange};
 use monte_config::DEFAULT_STALE_FEED_AGE_SECONDS;
@@ -261,7 +263,7 @@ pub struct FeedSequences {
     feeds: BTreeMap<InstrumentId, FeedSequence>,
     /// Feeds whose publisher session changed, until the new session's first
     /// recorder book snapshot (or non-empty level-venue snapshot) re-seeds them.
-    pub reseeding: BTreeSet<InstrumentId>,
+    reseeding: BTreeSet<InstrumentId>,
     /// How many book snapshots not from their recorder each order-by-order
     /// feed has dropped; reported on the 1st, 2nd, 4th, 8th, ...
     unexpected_snapshots: BTreeMap<InstrumentId, u64>,
@@ -364,6 +366,27 @@ impl FeedSequences {
         })
     }
 
+    /// Hold `instrument` as [`Self::observe`] does for a skipped sequence, for a
+    /// message that was observed but could not be decoded.
+    fn hold_lost_message(
+        &mut self,
+        market_data: &mut MarketDataEngine,
+        instrument: &InstrumentId,
+        now_ns: u64,
+        gap_hold_ns: u64,
+    ) -> bool {
+        let (Some(tracked), Some(feed)) = (
+            self.feeds.get_mut(instrument),
+            market_data.feeds.get(instrument),
+        ) else {
+            return false;
+        };
+        tracked.hold_until_ns = Some(now_ns.saturating_add(gap_hold_ns));
+        tracked.awaiting_book = !feed.seed_on_scalar();
+        tracked.recovery = BookRecovery::Ineligible;
+        market_data.set_feed_gapped(instrument, true)
+    }
+
     /// Only updates that survive packet filtering can satisfy a gap hold.
     pub fn note_packet(&mut self, packet: &MarketDataPacket, envelope: FeedEnvelopeRef<'_>) {
         let instrument = packet.instrument();
@@ -444,6 +467,11 @@ impl FeedSequences {
     /// fresh sequence baseline (used on deliberate backlog resynchronization).
     pub fn reset_instrument(&mut self, instrument: &InstrumentId) {
         self.feeds.remove(instrument);
+    }
+
+    /// Feeds still waiting for their new publisher session's first snapshot.
+    pub fn reseeding(&self) -> &BTreeSet<InstrumentId> {
+        &self.reseeding
     }
 
     /// Mark `instrument` as expecting a re-seeding snapshot.
@@ -912,8 +940,34 @@ impl LiveFeedHealth {
         packet: MarketDataPacket,
         envelope: Option<FeedEnvelopeRef<'_>>,
         token: DeferredPacketToken,
-    ) -> (Option<MarketDataPacket>, Vec<UnexpectedSnapshotDrop>) {
-        complete_deferred_packet(market_data, packet, envelope, token, &mut self.sequences)
+    ) -> CompletedDeferredPacket {
+        complete_deferred_packet(
+            market_data,
+            packet,
+            envelope,
+            token,
+            &mut self.sequences,
+            &mut self.silence,
+        )
+    }
+
+    /// Report that a deferred packet's full decode failed; see
+    /// [`fail_deferred_packet`].
+    pub fn fail_deferred_packet(
+        &mut self,
+        market_data: &mut MarketDataEngine,
+        envelope: Option<FeedEnvelopeRef<'_>>,
+        token: DeferredPacketToken,
+        now_ns: u64,
+    ) -> bool {
+        fail_deferred_packet(
+            market_data,
+            envelope,
+            token,
+            now_ns,
+            self.gap_hold_ns,
+            &mut self.sequences,
+        )
     }
 
     pub fn release_expired_holds(

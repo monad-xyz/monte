@@ -282,7 +282,7 @@ impl FeedSequences {
 
     #[cfg(test)]
     pub(super) fn reseeding(&self) -> &BTreeSet<InstrumentId> {
-        &self.inner.reseeding
+        self.inner.reseeding()
     }
 
     /// Run the shared live packet-preparation pipeline (strictly-older

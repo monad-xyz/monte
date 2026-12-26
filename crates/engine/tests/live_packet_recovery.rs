@@ -1,10 +1,10 @@
 use monte_core::signal_envelope::SignalOutputValue;
 use monte_core::{InstrumentId, MarketDataTrigger, Side};
 use monte_engine::live_feed_health::{
-    FeedEnvelopeRef, LiveFeedHealth, PrepareDeferredOutcome, PreparePacketOutcome,
+    FeedAgeChange, FeedEnvelopeRef, LiveFeedHealth, PrepareDeferredOutcome, PreparePacketOutcome,
 };
 use monte_engine::{BookSnapshot, MarketDataEngine, MarketDataPacket, MarketDataUpdate};
-use monte_feed::{FeedBookLevel, TradeUpdate};
+use monte_feed::{BookUpdate, FeedBookLevel, TradeUpdate};
 use monte_signals::{SignalRegistry, SignalValue};
 use std::sync::Arc;
 
@@ -77,11 +77,9 @@ fn deferring_a_recorder_image_preserves_the_order_guard() {
                 };
                 assert_eq!(h.next_hold_expiry_ns(), None);
                 let decoded = image(&id, ts);
-                let (Some(kept), _) = h.complete_deferred_packet(&mut md, decoded, Some(e), token)
-                else {
-                    panic!("expected decoded image to be kept")
-                };
-                kept
+                h.complete_deferred_packet(&mut md, decoded, Some(e), token)
+                    .packet
+                    .expect("expected decoded image to be kept")
             } else {
                 let PreparePacketOutcome::Processed {
                     packet: Some(kept), ..
@@ -159,7 +157,7 @@ fn a_preview_alone_cannot_release_a_restart_hold() {
         panic!("expected preview to require full decode")
     };
     assert!(
-        h.sequences().reseeding.contains(&id),
+        h.sequences().reseeding().contains(&id),
         "reseeding must remain set before full decode commits"
     );
     assert!(
@@ -169,11 +167,166 @@ fn a_preview_alone_cannot_release_a_restart_hold() {
 
     // Committing the decoded image releases the restart hold cleanly.
     let decoded = image(&id, START + 2);
-    let (Some(kept), _) = h.complete_deferred_packet(&mut md, decoded, Some(e), token) else {
-        panic!("expected decoded image to be kept")
-    };
+    let kept = h
+        .complete_deferred_packet(&mut md, decoded, Some(e), token)
+        .packet
+        .expect("expected decoded image to be kept");
     md.on_packet(kept);
-    assert!(!h.sequences().reseeding.contains(&id));
+    assert!(!h.sequences().reseeding().contains(&id));
+    assert!(!md.feed_is_gapped(&id));
+    assert!(md.feed_is_valid(&id));
+}
+
+#[test]
+fn a_failed_decode_keeps_the_stale_hold_until_an_image_completes() {
+    let id = InstrumentId::from("BINANCE.BTCUSDT");
+    for stale_override in [None, Some(false)] {
+        let (mut md, mut h) = setup(&id);
+        deliver(&mut md, &mut h, envelope(&id, "a", 0), image(&id, START));
+        let restart = START + 40 * SECOND;
+        assert_eq!(h.hold_silent_feeds(&mut md, restart).len(), 1);
+
+        // The recorder restarts; its first image previews but does not decode.
+        let e = envelope(&id, "b", 0);
+        let preview = image(&id, restart);
+        h.observe_envelope(&mut md, e, Some(&preview), restart);
+        let PrepareDeferredOutcome::DecodeNeeded { token, age_change } =
+            h.prepare_deferred_preview(&mut md, &preview, Some(e), stale_override, restart)
+        else {
+            panic!("expected preview to require full decode")
+        };
+        assert_eq!(age_change, None);
+        assert!(h.fail_deferred_packet(&mut md, Some(e), token, restart));
+        assert!(md.feed_is_stale(&id));
+        assert!(!md.feed_is_valid(&id), "the pre-outage book must stay held");
+
+        // The next image decodes, and only its completion clears the hold.
+        let now = restart + SECOND;
+        let e = envelope(&id, "b", 1);
+        let preview = image(&id, now);
+        h.observe_envelope(&mut md, e, Some(&preview), now);
+        let PrepareDeferredOutcome::DecodeNeeded { token, .. } =
+            h.prepare_deferred_preview(&mut md, &preview, Some(e), stale_override, now)
+        else {
+            panic!("expected preview to require full decode")
+        };
+        assert!(md.feed_is_stale(&id));
+        let done = h.complete_deferred_packet(&mut md, image(&id, now), Some(e), token);
+        assert!(matches!(done.age_change, Some(FeedAgeChange::Fresh { .. })));
+        md.on_packet(done.packet.expect("the image re-seeds the feed"));
+        h.release_expired_holds(&mut md, restart + 2 * SECOND);
+        assert!(md.feed_is_valid(&id));
+    }
+}
+
+#[test]
+fn a_failed_decode_is_a_lost_message_to_the_next_delta() {
+    let id = InstrumentId::from("BINANCE.BTCUSDT");
+    let (mut md, mut h) = setup(&id);
+    deliver(&mut md, &mut h, envelope(&id, "a", 0), image(&id, START));
+    let restart = START + 40 * SECOND;
+    h.hold_silent_feeds(&mut md, restart);
+
+    let e = envelope(&id, "b", 0);
+    let preview = image(&id, restart);
+    h.observe_envelope(&mut md, e, Some(&preview), restart);
+    let PrepareDeferredOutcome::DecodeNeeded { token, .. } =
+        h.prepare_deferred_preview(&mut md, &preview, Some(e), None, restart)
+    else {
+        panic!("expected preview to require full decode")
+    };
+    h.fail_deferred_packet(&mut md, Some(e), token, restart);
+
+    // Contiguous and fresh, so it clears the stale mark but not the gap hold.
+    let delta = MarketDataPacket::book_update(
+        id.clone(),
+        BookUpdate::new(restart + 1, Side::Buy, 100.5, 0.0, 1.0),
+    );
+    deliver(&mut md, &mut h, envelope(&id, "b", 1), delta);
+    assert!(!md.feed_is_stale(&id));
+    assert!(md.feed_is_gapped(&id));
+    assert!(!md.feed_is_valid(&id), "session b's book was never applied");
+}
+
+#[test]
+fn a_deferred_stale_override_rearms_silence_only_on_completion() {
+    let id = InstrumentId::from("BINANCE.BTCUSDT");
+    let (mut md, mut h) = setup(&id);
+    deliver(
+        &mut md,
+        &mut h,
+        FeedEnvelopeRef::direct(&id),
+        image(&id, START),
+    );
+    let now = START + 31 * SECOND;
+    h.hold_silent_feeds(&mut md, now);
+    h.sequences_mut().mark_reseeding(id.clone());
+
+    // A repeated timestamp does not itself end the silence.
+    let repeated = image(&id, START);
+    h.silence_mut().heard_direct(&md, &id, &repeated, now);
+    let PrepareDeferredOutcome::DecodeNeeded { token, .. } =
+        h.prepare_deferred_preview(&mut md, &repeated, None, Some(false), now)
+    else {
+        panic!("expected preview to require full decode")
+    };
+    assert_eq!(h.next_silence_check_ns(), None);
+    assert!(md.feed_is_stale(&id));
+    let done = h.complete_deferred_packet(&mut md, repeated, None, token);
+    md.on_packet(done.packet.expect("the image re-seeds the feed"));
+    assert!(md.feed_is_valid(&id));
+    assert!(h.next_silence_check_ns().is_some());
+}
+
+#[test]
+fn a_skipped_preview_still_clears_the_stale_hold() {
+    let id = InstrumentId::from("BINANCE.BTCUSDT");
+    let (mut md, mut h) = setup(&id);
+    deliver(&mut md, &mut h, envelope(&id, "a", 0), image(&id, START));
+    let now = START + 40 * SECOND;
+    h.hold_silent_feeds(&mut md, now);
+
+    let e = envelope(&id, "a", 1);
+    let preview = image(&id, now);
+    h.observe_envelope(&mut md, e, Some(&preview), now);
+    let outcome = h.prepare_deferred_preview(&mut md, &preview, Some(e), None, now);
+    assert!(matches!(
+        outcome,
+        PrepareDeferredOutcome::Skip {
+            age_change: Some(FeedAgeChange::Fresh { .. }),
+            ..
+        }
+    ));
+    assert!(md.feed_is_valid(&id));
+}
+
+#[test]
+fn a_failed_first_image_holds_a_restarted_kraken_futures_feed() {
+    let id = InstrumentId::from("KRAKEN.BTCUSDP");
+    let (mut md, mut h) = setup(&id);
+    deliver(&mut md, &mut h, envelope(&id, "a", 0), image(&id, START));
+    assert!(md.feed_is_valid(&id));
+
+    for (sequence, decodes) in [(0, false), (1, true)] {
+        let now = START + (sequence + 1) * SECOND;
+        let e = envelope(&id, "b", sequence);
+        let preview = image(&id, now);
+        h.observe_envelope(&mut md, e, Some(&preview), now);
+        let PrepareDeferredOutcome::DecodeNeeded { token, .. } =
+            h.prepare_deferred_preview(&mut md, &preview, Some(e), None, now)
+        else {
+            panic!("expected preview to require full decode")
+        };
+        assert!(md.feed_is_gapped(&id));
+        assert!(!md.feed_is_valid(&id));
+        if !decodes {
+            h.fail_deferred_packet(&mut md, Some(e), token, now);
+        } else {
+            let done = h.complete_deferred_packet(&mut md, preview, Some(e), token);
+            md.on_packet(done.packet.expect("the image re-seeds the feed"));
+        }
+    }
+    h.release_expired_holds(&mut md, START + 4 * SECOND);
     assert!(!md.feed_is_gapped(&id));
     assert!(md.feed_is_valid(&id));
 }
