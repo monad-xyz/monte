@@ -633,7 +633,15 @@ async fn process_chunk<T: Transport, S: Signer>(
         return;
     };
 
-    let mut lease = match gas.reserve(settings.gas_budget_mist) {
+    let mut reserved = gas.reserve(settings.gas_budget_mist);
+    // The wallet may have been topped up since the balance was read.
+    if reserved.is_err()
+        && let Ok(balance) = executor.sui_address_balance(sender).await
+    {
+        gas.set_balance(balance);
+        reserved = gas.reserve(settings.gas_budget_mist);
+    }
+    let mut lease = match reserved {
         Ok(lease) => lease,
         Err(err) => {
             time_batch_not_sent(&batch, untimed, output);
@@ -1200,6 +1208,32 @@ mod tests {
         }
         assert_eq!(*execute_calls.lock().unwrap(), 3, "the sweep was not sent");
         assert!(venue.check_health().is_err());
+    }
+
+    #[test]
+    fn an_order_goes_out_after_the_wallet_is_topped_up() {
+        let signer = Ed25519Signer::from_secret_key([0x77; 32]);
+        let transport = FakeTransport::new();
+        let oid = order_id(Side::Buy, 1_350_000_000, 7);
+        let market = fixtures::market().clearing_house.id.into_inner();
+        let posted = proto_event(
+            Deployment::mainnet().event_type("PostedOrder"),
+            posted_order(market, 7, oid, Some(100), 10_000_000_000),
+        );
+        let mut resp = ExecuteTransactionResponse::default();
+        resp.transaction = Some(executed_tx("post-tx", vec![posted]));
+        transport.push_execute(Ok(resp));
+
+        let mut settings = AftermathPerpsWorkerSettings::default();
+        settings.submit_policy = SubmitPolicy::Enabled;
+        let mut context = test_context();
+        context.initial_sui_balance_mist = settings.gas_budget_mist - 1;
+        let mut venue =
+            spawn_aftermath_perps_worker(test_adapter(), transport, signer, context, settings)
+                .unwrap();
+        venue.submit(submit_req("o1", 1.35, 10.0)).unwrap();
+        let evs = wait_events(&mut venue, 1);
+        assert!(matches!(evs.as_slice(), [OrderEvent::Accepted { .. }]), "{evs:?}");
     }
 
     /// Aftermath emits nothing when a resting order expires.
