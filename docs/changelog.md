@@ -9,44 +9,44 @@ Daily changes to **monte**, grouped by merge date. Each day starts at midnight P
 ### Strategy & Runtime
 
 #### Features
-- **[Default PnL marks](concepts/strategies/README.md#default-pnl-mark)** now use each traded instrument’s own `Microprice`, excluding the Strategy’s orders, instead of the first Actor’s valuation. If you leave `pnl_mark_signal` unset, the Strategy needs that instrument’s feed and book to start, and pauses when no one else is quoting on one side. On thin books, set `pnl_mark_signal` to a reference price ([#1195](https://github.com/monad-xyz/monte/pull/1195)).
-- **[Markouts](core-workflow/post-trade-analysis.md#fill-edge-vs-markouts)**, which measure how prices move after a fill, now use `pnl_mark_signal` when it is set, both live and in simulation. Simulation summaries and LiveViewer name the mark, so check that it matches before comparing Strategies ([#1205](https://github.com/monad-xyz/monte/pull/1205)).
+- **[Default PnL marks](concepts/strategies/README.md#default-pnl-mark)** now use the traded instrument’s own `Microprice` instead of the first Actor’s valuation. The Strategy pauses if no one else quotes on one side, so set `pnl_mark_signal` on thin books ([#1195](https://github.com/monad-xyz/monte/pull/1195)).
+- **[Markouts](core-workflow/post-trade-analysis.md#fill-edge-vs-markouts)** now use `pnl_mark_signal` when set. Only compare markouts that use the same mark ([#1205](https://github.com/monad-xyz/monte/pull/1205)).
 
 ### Signals
 
 #### Features
-- **[NumPy output](core-workflow/signal-sampling.md#npy-output)** is available for signal sampling with `--format npy` or `output_format="npy"`, while CSV remains the default. Update research hosts before using it remotely, and declare a `value_type` on custom Signals that publish integers or text ([#1219](https://github.com/monad-xyz/monte/pull/1219)).
-- **[`read_sample_table`](core-workflow/signal-sampling.md#read-a-sample-table-in-python)** loads CSV or NumPy sample tables into pandas without dropping digits. `read_labeled_sample_table` now reads CSVs exactly too, so refitting a model from an existing file can shift its coefficients very slightly ([#1219](https://github.com/monad-xyz/monte/pull/1219)).
+- **[NumPy output](core-workflow/signal-sampling.md#npy-output)** is available for signal sampling with `--format npy`. Update research hosts before using it remotely ([#1219](https://github.com/monad-xyz/monte/pull/1219)).
+- **[`read_sample_table`](core-workflow/signal-sampling.md#read-a-sample-table-in-python)** loads CSV or NumPy sample tables into pandas without dropping digits ([#1219](https://github.com/monad-xyz/monte/pull/1219)).
 
 #### Bug Fixes
-- **[The signal sampling cache](core-workflow/signal-sampling.md)** no longer returns another run’s rows after a remote download or explicit output path replaces a cached table. It now detects the replacement and resamples ([#1215](https://github.com/monad-xyz/monte/pull/1215)).
+- **[The signal sampling cache](core-workflow/signal-sampling.md)** no longer returns another run’s rows after its table is replaced ([#1215](https://github.com/monad-xyz/monte/pull/1215)).
 
 #### Performance Improvements
-- **Sample tables** load much faster as NumPy arrays than as CSV. In a benchmark with 180,000 rows and 22 numeric columns that changed on every row, loading fell from 855 to 7 ms and sampling from 1,154 to 801 ms ([#1219](https://github.com/monad-xyz/monte/pull/1219)).
+- **Sample tables** load faster as NumPy arrays: 7 ms instead of 855 ms for CSV in a benchmark with 180,000 rows and 22 columns ([#1219](https://github.com/monad-xyz/monte/pull/1219)).
 
 ### Simulator
 
 #### Bug Fixes
-- **[Simulated modifies](concepts/execution-and-simulator-semantics.md#do-fills-in-flight-reduce-the-replacement-size)** on OKX, Binance USD-M, and Based perpetuals now subtract fills that arrive while the modify is in flight. Previously, a modify to 10 units with 3 filled in flight left 10 resting instead of 7, so results can change for Strategies that modify orders on these venues ([#1203](https://github.com/monad-xyz/monte/pull/1203)).
+- **[Simulated modifies](concepts/execution-and-simulator-semantics.md#do-fills-in-flight-reduce-the-replacement-size)** on OKX, Binance USD-M, and Based perpetuals now subtract fills that arrive in flight, which can change results ([#1203](https://github.com/monad-xyz/monte/pull/1203)).
 
 ### Venues
 
 #### Features
-- **[Gum](venues/market-data/gum.md)** supports recording and replaying order books and trades for USDC perpetual futures, for use in live Signals and signal sampling. Order entry and execution simulation remain disabled ([#1130](https://github.com/monad-xyz/monte/pull/1130)).
+- **[Gum](venues/market-data/gum.md)** perpetual futures can be recorded and replayed for Signals. Order entry and simulation are not supported ([#1130](https://github.com/monad-xyz/monte/pull/1130)).
 
 ### Tools
 
 #### Features
-- **[The data dashboard](operations/dashboard.md)** has a **Colo** selector on the Availability page for switching between recording locations. You can also link to one directly, as in `/?colo=tok` ([#1139](https://github.com/monad-xyz/monte/pull/1139)).
-- **[Signal profiling](core-workflow/profiling.md)** reports how many packets called each Signal, which helps you find repeated work within a packet. Timings now include time-clock callbacks, so totals can be higher than before ([#1217](https://github.com/monad-xyz/monte/pull/1217)).
-- **[Release notes](operations/deployment.md#releases)** group changes by topic and list each change once ([#1196](https://github.com/monad-xyz/monte/pull/1196), [#1202](https://github.com/monad-xyz/monte/pull/1202)).
+- **[The data dashboard](operations/dashboard.md)** can switch between recording locations on the Availability page ([#1139](https://github.com/monad-xyz/monte/pull/1139)).
+- **[Signal profiling](core-workflow/profiling.md)** counts the packets that called each Signal and includes time-clock callbacks in timings ([#1217](https://github.com/monad-xyz/monte/pull/1217)).
+- **[Release notes](operations/deployment.md#releases)** group changes by topic and list each once ([#1196](https://github.com/monad-xyz/monte/pull/1196), [#1202](https://github.com/monad-xyz/monte/pull/1202)).
 
 #### Bug Fixes
-- **[Market data quality checks](market-data-quality.md)** no longer reject a sound recording when a large trade empties one side of a shallow book. They warn with `depleted_book` instead, and fail if the side stays empty for 60 seconds or longer by default. Earlier approvals are no longer valid, so rebuild the scanner and rerun the checks ([#1216](https://github.com/monad-xyz/monte/pull/1216)).
+- **[Market data quality checks](market-data-quality.md)** no longer reject sound recordings when trades briefly empty one side of a shallow book. Rebuild the scanner and rerun checks, since earlier approvals are no longer valid ([#1216](https://github.com/monad-xyz/monte/pull/1216)).
 
 ### Narrow fixes
-- **[The signal viewer](core-workflow/signal-viewer.md)** replays a simulation with the Strategy’s `feed_settings`. Previously, it could show a different archive or book depth than the simulation used ([#1152](https://github.com/monad-xyz/monte/pull/1152)).
-- **[Hourly statistics](operations/market-stats.md)** no longer lose the whole day when a new market has no data for the previous day. With `--keep-going`, a market whose download fails is skipped while the others still upload ([#1213](https://github.com/monad-xyz/monte/pull/1213)).
+- **[The signal viewer](core-workflow/signal-viewer.md)** replays simulations with the Strategy’s `feed_settings` ([#1152](https://github.com/monad-xyz/monte/pull/1152)).
+- **[Hourly statistics](operations/market-stats.md)** no longer lose the whole day when one market’s download fails under `--keep-going` or a new market has no previous day ([#1213](https://github.com/monad-xyz/monte/pull/1213)).
 
 ---
 
