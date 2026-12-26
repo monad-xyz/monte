@@ -331,7 +331,7 @@ contract MonteClmmExecutorUnitTest is TestBase {
         pm.setNextSwapOverride(int128(int256(2 ether)), -50000, INIT_SQRT + 9, -323100);
         vm.expectEmit(true, true, false, true, address(exec));
         emit SwapExecuted(v4NativeHash, 2, int256(2 ether), -50000, INIT_SQRT + 9, -323100);
-        exec.v4Swap(v4NativeKey, false, int256(2 ether), 0, 2);
+        exec.v4Swap(v4NativeKey, false, int256(2 ether), openLimit(false), 2);
         assertEq(address(exec).balance, ethBefore + 2 ether, "native MON take failed");
         assertEq(token1.balanceOf(address(exec)), t1Before - 50000, "token1 settle failed");
 
@@ -341,6 +341,39 @@ contract MonteClmmExecutorUnitTest is TestBase {
         exec.v4Swap(v4NativeKey, true, -int256(1 ether), 0, 3);
         assertEq(address(exec).balance, ethBefore - 1 ether, "native MON settle failed");
 
+        vm.stopPrank();
+    }
+
+    function test_swapWithAPassedLimit_reportsZeroWithoutReverting() public {
+        vm.startPrank(OWNER);
+        uint256 balance0 = token0.balanceOf(address(exec));
+        uint256 balance1 = token1.balanceOf(address(exec));
+        (, int24 tick,,,,,) = v3Pool.slot0();
+        for (uint64 i = 0; i < 4; i++) {
+            bool zeroForOne = i < 2;
+            // The pool's own price, then one step past it.
+            uint160 limit = INIT_SQRT;
+            if (i % 2 == 1) limit = zeroForOne ? limit + 1 : limit - 1;
+
+            vm.expectEmit(true, true, false, true, address(exec));
+            emit SwapExecuted(v3Hash, i, 0, 0, INIT_SQRT, tick);
+            (int256 a0, int256 a1) = exec.v3Swap(address(v3Pool), zeroForOne, 100, limit, i);
+            assertEq(a0, 0);
+            assertEq(a1, 0);
+
+            vm.expectEmit(true, true, false, true, address(exec));
+            emit SwapExecuted(v4Erc20Hash, i, 0, 0, INIT_SQRT, tick);
+            exec.v4Swap(v4Erc20Key, zeroForOne, -100, limit, i);
+        }
+        assertEq(token0.balanceOf(address(exec)), balance0, "token0 moved");
+        assertEq(token1.balanceOf(address(exec)), balance1, "token1 moved");
+
+        // One step before the pool's price still swaps.
+        (int256 filled0, int256 filled1) = exec.v3Swap(address(v3Pool), true, 100, INIT_SQRT - 1, 9);
+        assertEq(filled0, -100);
+        assertEq(filled1, 100);
+        exec.v4Swap(v4Erc20Key, true, -100, INIT_SQRT - 1, 9);
+        assertEq(token0.balanceOf(address(exec)), balance0 - 200, "v4 did not swap");
         vm.stopPrank();
     }
 
@@ -818,8 +851,9 @@ contract MonteClmmExecutorUnitTest is TestBase {
 
         vm.startPrank(OWNER);
         vm.recordLogs();
-        (int256 v3d0, int256 v3d1) = exec.v3Swap(address(v3Pool), zeroForOne, int256(uint256(amtRaw)), 0, 7);
-        exec.v4Swap(v4Erc20Key, zeroForOne, -int256(uint256(amtRaw)), 0, 7);
+        uint160 limit = openLimit(zeroForOne);
+        (int256 v3d0, int256 v3d1) = exec.v3Swap(address(v3Pool), zeroForOne, int256(uint256(amtRaw)), limit, 7);
+        exec.v4Swap(v4Erc20Key, zeroForOne, -int256(uint256(amtRaw)), limit, 7);
         Vm.Log[] memory logs = vm.getRecordedLogs();
         vm.stopPrank();
 

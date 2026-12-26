@@ -36,6 +36,11 @@ interface Vm {
 abstract contract TestBase {
     Vm internal constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
 
+    /// A swap price limit that no pool price reaches.
+    function openLimit(bool zeroForOne) internal pure returns (uint160) {
+        return zeroForOne ? 0 : type(uint160).max;
+    }
+
     function assertTrue(bool condition, string memory msg_) internal pure {
         require(condition, msg_);
     }

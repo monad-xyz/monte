@@ -78,6 +78,7 @@ Shutdown:
 | Condition | Severity | Behavior |
 | --- | --- | --- |
 | **Expected market-move refusals (`PostOnlyWouldCross`, `OrderNotLive`)** | Reject | Emitted as `LimitRejected` on confirmed receipts (never trigger revert escalation) |
+| **IOC limit already passed** | None | The executor checks the pool price first and reports a swap of zero, so the order ends `Expired`. An executor deployed without this check reverts, and the order is rejected as `Reverted` |
 | **Unexpected on-chain revert** | Reject | Mapped to `RejectReason::Reverted` |
 | **RPC poll failures** | Retry | Retried by shared [`evm::transport`](../../../crates/venues/src/evm/transport.rs) and [`evm::live`](../../../crates/venues/src/evm/live.rs) worker (off-thread reads, block-cursor polling) |
 | **External nonce move or unhealthy state** | Fatal | Runs `sweep_after_fatal` + `v3CancelAll` and stops |

@@ -215,6 +215,52 @@ fn ioc_swap_fills_and_reports_pre_fee_price_and_positive_fee() {
     }
 }
 
+#[test]
+fn ioc_swap_whose_limit_had_passed_expires() {
+    for params in [v3_params(), v4_params()] {
+        let pool_hash_hex = params.target.pool_key_hash_hex();
+        let instrument = params.instrument.clone();
+        let mut venue = ClmmExecutionVenue::new(FakeTransport::default(), params).unwrap();
+        venue
+            .submit(submit_req(
+                &instrument,
+                "passed",
+                Side::Sell,
+                TimeInForce::Ioc,
+                0.026,
+                100.0,
+                false,
+            ))
+            .unwrap();
+        let transaction_hash = venue.transport().sent[0].0.clone();
+        venue.transport_mut().push_receipt(ChainReceipt {
+            transaction_hash,
+            timestamp: 2_000,
+            success: true,
+            logs: vec![ChainLog {
+                address: address_hex(&EXECUTOR),
+                topics: vec![
+                    event_topic_hex(SWAP_EXECUTED_SIG),
+                    pool_hash_hex,
+                    topic_u64(1),
+                ],
+                data: words_hex(&[int_word(0), int_word(0), uint_word(1), int_word(-323_200)]),
+                log_index: "0x0".to_owned(),
+                removed: false,
+            }],
+        });
+
+        let events = venue.poll();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [OrderEvent::Accepted { .. }, OrderEvent::Expired { .. }]
+            ),
+            "{instrument}: {events:?}"
+        );
+    }
+}
+
 fn v4_swap(venue: &mut ClmmExecutionVenue<FakeTransport>, tx: &str, timestamp: u64, tick: i32) {
     let pool = venue.params().target.pool_key_hash_hex();
     venue.transport_mut().push_receipt(ChainReceipt {
