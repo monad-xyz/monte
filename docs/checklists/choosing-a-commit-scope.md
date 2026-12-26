@@ -49,6 +49,7 @@ test checks that the two agree.
 | | `actors`, `quoter` | Actors in general, or the Quoter alone |
 | | `runtime` | The live trading process |
 | | `execution` | Order tracking and requests shared by venues |
+| | `risk-monitor` | The separate process that watches strategies' drawdown, their loss from peak PnL |
 | | `post-trade` | Records of orders and fills, and their analysis |
 | Signals | `signals` | Signals and their calculations |
 | | `engine` | The engine that updates Signals |
