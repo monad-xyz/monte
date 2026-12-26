@@ -48,6 +48,7 @@ test checks that the two agree.
 | Strategy & Runtime | `strategy` | Strategy configuration and behavior |
 | | `actors`, `quoter` | Actors in general, or the Quoter alone |
 | | `runtime` | The live trading process |
+| | `nats` | The NATS messaging that recorders, strategies, and LiveViewer share: connections, logins, and server setup |
 | | `execution` | Order tracking and requests shared by venues |
 | | `risk-monitor` | The separate process that watches strategies' drawdown, their loss from peak PnL |
 | | `post-trade` | Records of orders and fills, and their analysis |
@@ -64,7 +65,8 @@ test checks that the two agree.
 | | `segments` | Recorded files after they are written: the segment index, upload, and download |
 | Tools | `live-viewer`, `signal-viewer`, `data-dashboard` | That tool |
 | | `deployment` | Deploying and operating Monte |
-| Other | `release`, `agents`, `changelog` | Release automation, `AGENTS.md` and its guides, `docs/changelog.md` |
+| Other | `release`, `changelog` | Release automation, or `docs/changelog.md` |
+| | `agents` | Anything that guides coding agents: `AGENTS.md` and its guides, `skills/`, and `.claude/` |
 | | `docs`, `ci`, `deps`, `tests` | The docs site, CI workflows, dependency updates, or the test suites as a whole |
 
 Older commits use other spellings, such as `market_data`, `sim`, and
