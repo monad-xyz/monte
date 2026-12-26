@@ -356,7 +356,6 @@ impl SourceExchange {
             | Self::Cdc
             | Self::HelloTrade
             | Self::Kraken
-            | Self::Lighter
             | Self::Okx
             | Self::Ondo
             | Self::Qfex => true,
@@ -375,6 +374,7 @@ impl SourceExchange {
             | Self::Kucoin
             | Self::Kuru
             | Self::Kuru2
+            | Self::Lighter
             | Self::Pendle
             | Self::PendleLob
             | Self::Phoenix
