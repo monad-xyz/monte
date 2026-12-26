@@ -97,6 +97,8 @@ pub struct SignalProfile {
     pub after_packet_callbacks: TimedCounter,
     pub after_packet_signal_changes: TimedCounter,
     pub time_clock_callbacks: TimedCounter,
+    /// Packets that called this signal, each counted once however many
+    /// callbacks it ran. Standalone clock ticks are not packets.
     pub called_packets: u64,
     last_packet_seq: u64,
 }
@@ -157,6 +159,8 @@ pub struct SignalGraphProfile {
     pub market_data_event: SignalEventPhaseProfile,
     pub signals: BTreeMap<SignalId, SignalProfile>,
     packet_seq: u64,
+    in_candle: bool,
+    in_clock_tick: bool,
 }
 
 #[cfg(feature = "profiling")]
@@ -169,8 +173,22 @@ impl SignalGraphProfile {
         self.enabled = enabled;
     }
 
-    pub(crate) fn advance_packet_seq(&mut self) {
+    /// The clock pulse that follows a candle belongs to the candle's packet.
+    pub(crate) fn begin_candle(&mut self) {
+        self.in_candle = true;
+    }
+
+    /// Outside a candle, callbacks from here to `end_packet` belong to a
+    /// clock tick and do not count toward `called_packets`.
+    pub(crate) fn begin_time_clock(&mut self) {
+        self.in_clock_tick = !self.in_candle;
+    }
+
+    /// Ends the current packet or clock tick.
+    pub(crate) fn end_packet(&mut self) {
         self.packet_seq = self.packet_seq.wrapping_add(1);
+        self.in_candle = false;
+        self.in_clock_tick = false;
     }
 
     pub(crate) fn record_book_update(&mut self, elapsed: Duration) {
@@ -246,7 +264,7 @@ impl SignalGraphProfile {
     fn signal_profile(&mut self, id: &SignalId) -> &mut SignalProfile {
         let seq = self.packet_seq.wrapping_add(1);
         let entry = self.signals.entry(id.clone()).or_default();
-        if entry.last_packet_seq != seq {
+        if !self.in_clock_tick && entry.last_packet_seq != seq {
             entry.last_packet_seq = seq;
             entry.called_packets += 1;
         }

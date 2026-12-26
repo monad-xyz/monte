@@ -1068,39 +1068,40 @@ fn profiling_counts_distinct_called_packets_across_multiple_callbacks_in_one_pac
 }
 
 #[cfg(feature = "profiling")]
-#[test]
-fn profiling_records_time_clock_callbacks_without_inflating_called_packets() {
-    struct TimeClockProbe {
-        id: SignalId,
-        interval_ns: u64,
-        ticks: f64,
-    }
+struct TimeClockProbe {
+    id: SignalId,
+    interval_ns: u64,
+    ticks: f64,
+}
 
-    impl Signal for TimeClockProbe {
-        fn id(&self) -> &SignalId {
-            &self.id
-        }
-        fn dependencies(&self) -> &[SignalId] {
-            &[]
-        }
-        fn time_clock_interval_ns(&self) -> Option<u64> {
-            Some(self.interval_ns)
-        }
-        fn on_time_clock(&mut self, _ctx: &SignalContext) -> SignalUpdate {
-            self.ticks += 1.0;
-            SignalUpdate {
-                value_dirty: true,
-                validity_changed: false,
-            }
-        }
-        fn value(&self) -> SignalValue {
-            SignalValue::Number(self.ticks)
-        }
-        fn is_valid(&self) -> bool {
-            true
+#[cfg(feature = "profiling")]
+impl Signal for TimeClockProbe {
+    fn id(&self) -> &SignalId {
+        &self.id
+    }
+    fn dependencies(&self) -> &[SignalId] {
+        &[]
+    }
+    fn time_clock_interval_ns(&self) -> Option<u64> {
+        Some(self.interval_ns)
+    }
+    fn on_time_clock(&mut self, _ctx: &SignalContext) -> SignalUpdate {
+        self.ticks += 1.0;
+        SignalUpdate {
+            value_dirty: true,
+            validity_changed: false,
         }
     }
+    fn value(&self) -> SignalValue {
+        SignalValue::Number(self.ticks)
+    }
+    fn is_valid(&self) -> bool {
+        true
+    }
+}
 
+#[cfg(feature = "profiling")]
+fn time_clock_probe_registry() -> SignalRegistry {
     let mut registry = SignalRegistry::with_builtins();
     registry.register("TimeClockProbe", |config| {
         Ok(Box::new(TimeClockProbe {
@@ -1109,9 +1110,14 @@ fn profiling_records_time_clock_callbacks_without_inflating_called_packets() {
             ticks: 0.0,
         }))
     });
+    registry
+}
 
+#[cfg(feature = "profiling")]
+#[test]
+fn profiling_records_time_clock_callbacks_without_inflating_called_packets() {
     let configs = vec![signal_config("clock_probe", "TimeClockProbe", vec![])];
-    let mut graph = SignalGraph::from_configs(&configs, &registry).unwrap();
+    let mut graph = SignalGraph::from_configs(&configs, &time_clock_probe_registry()).unwrap();
     graph.set_profiling_enabled(true);
 
     // Non-matching interval must not record a callback.
@@ -1128,3 +1134,65 @@ fn profiling_records_time_clock_callbacks_without_inflating_called_packets() {
     assert_eq!(prof.called_packets, 0);
 }
 
+#[cfg(feature = "profiling")]
+#[test]
+fn profiling_counts_candles_but_not_clock_ticks_for_a_clock_dependent() {
+    const INTERVAL_NS: u64 = 1_000_000_000;
+    let configs = vec![
+        signal_config("clock_probe", "TimeClockProbe", vec![]),
+        signal_config(
+            "mid",
+            "Midpoint",
+            vec![("instrument", Value::String("EX.A".to_owned()))],
+        ),
+        signal_config(
+            "sum",
+            "LinearCombination",
+            vec![
+                ("signals", serde_json::json!(["clock_probe", "mid"])),
+                ("weights", serde_json::json!([1, 1])),
+            ],
+        ),
+    ];
+    let new_graph = || {
+        let mut graph =
+            SignalGraph::from_configs(&configs, &time_clock_probe_registry()).unwrap();
+        graph.set_profiling_enabled(true);
+        graph
+    };
+    let sum = SignalId::from("sum");
+
+    // Clock ticks update the dependent without counting as packets.
+    let mut graph = new_graph();
+    for tick in 1..=3 {
+        let _ = graph.on_time_clock(tick * INTERVAL_NS, &[INTERVAL_NS]);
+        let _ = graph.on_time_clock_cleanup();
+        let _ = graph.on_after_packet();
+    }
+    assert_eq!(graph.profile().signals[&sum].signal_updates.count, 3);
+    assert_eq!(graph.profile().signals[&sum].called_packets, 0);
+
+    // A packet after a tick counts again.
+    apply_book(&mut graph, "EX.A", 99.0, 101.0);
+    let _ = graph.on_after_packet();
+    assert_eq!(graph.profile().signals[&sum].called_packets, 1);
+
+    // A candle and its clock pulse are one packet.
+    let mut graph = new_graph();
+    let instrument = monte_core::InstrumentId::from("EX.A");
+    for bar in 0..3 {
+        let candle = monte_core::Candle {
+            start_ns: bar * INTERVAL_NS,
+            open: 100.0,
+            high: 100.0,
+            low: 100.0,
+            close: 100.0,
+            volume: 1.0,
+        };
+        let _ = graph.on_candle(&instrument, &candle);
+        let _ = graph.on_time_clock((bar + 1) * INTERVAL_NS, &[INTERVAL_NS]);
+        let _ = graph.on_after_candle();
+    }
+    assert_eq!(graph.profile().signals[&sum].signal_updates.count, 3);
+    assert_eq!(graph.profile().signals[&sum].called_packets, 3);
+}

@@ -951,16 +951,10 @@ impl SignalGraph {
     pub fn on_after_packet_into(&mut self, notifications: &mut Vec<SignalNotification>) {
         if self.always_after_packet_subscribers.is_empty() && self.dirty_after_packet.is_empty() {
             #[cfg(feature = "profiling")]
-            if self.profile.enabled() {
-                self.profile.advance_packet_seq();
-            }
+            self.profile.end_packet();
             return;
         }
         self.finish_packet(false, notifications);
-        #[cfg(feature = "profiling")]
-        if self.profile.enabled() {
-            self.profile.advance_packet_seq();
-        }
     }
 
     fn finish_packet(&mut self, reset_clocks: bool, notifications: &mut Vec<SignalNotification>) {
@@ -1046,6 +1040,8 @@ impl SignalGraph {
         if let Some(start) = start {
             self.profile.record_after_packet(start.elapsed());
         }
+        #[cfg(feature = "profiling")]
+        self.profile.end_packet();
     }
 
     pub fn on_before_end_of_packet(&mut self) -> Vec<SignalNotification> {
@@ -1206,6 +1202,8 @@ impl SignalGraph {
     /// `intervals_ns` fire. Only the subscribers to one of those intervals
     /// get `on_time_clock`; the rest are not called.
     pub fn on_time_clock(&mut self, now_ns: u64, intervals_ns: &[u64]) -> Vec<SignalNotification> {
+        #[cfg(feature = "profiling")]
+        self.profile.begin_time_clock();
         let mut notifications = Vec::new();
         self.set_now_ns_into(now_ns, &mut notifications);
         let (mut value_pending, mut validity_pending) = self.take_pending();
