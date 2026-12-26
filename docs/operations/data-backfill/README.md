@@ -88,7 +88,9 @@ markets to record, by native ID. There is no "all".
 6. Update metadata and upload the finalized files.
 
 `backfill.py` supervises staging, finalization, and promotion. Run its `plan`
-command to inspect paths before `run`.
+command to inspect paths before `run`. With `--remote`, it keeps the segments
+each remote manifest already lists, and uploads nothing if one overlaps a
+local segment.
 
 ## Venue Summary
 

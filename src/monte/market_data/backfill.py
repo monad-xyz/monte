@@ -18,7 +18,13 @@ from typing import Any, Callable
 from monte.signal_sampling.historical_dispatch import parse_timestamp_ns
 from monte.market_data.catalog import CatalogBuildSummary, build_catalog
 from monte.market_data.segment_paths import parse_avro_window
-from monte.market_data.sync import ObjectStore, build_upload_plan, execute_upload_plan
+from monte.market_data.sync import (
+    ObjectStore,
+    build_upload_plan,
+    execute_upload_plan,
+    merge_manifest,
+    read_remote_manifest,
+)
 from monte._subprocess import run_checked as _run_checked
 
 JsonObject = dict[str, Any]
@@ -517,12 +523,22 @@ def execute_backfill_plan(
             closed_only=True,
         )
         if not plan.request.skip_upload and plan.request.remote is not None:
+            store = ObjectStore.for_colo(plan.request.remote, _upload_colo(plan.request))
             upload_plan = build_upload_plan(
                 market_data_root=plan.request.market_data_root,
                 catalog_root=plan.request.catalog_root,
-                store=ObjectStore.for_colo(plan.request.remote, _upload_colo(plan.request)),
+                store=store,
             )
-            execute_upload_plan(upload_plan, rclone_bin=plan.request.rclone_bin)
+            # Refuse an overlap before anything is uploaded.
+            for partition, local in upload_plan.manifest_payloads.items():
+                remote = read_remote_manifest(
+                    store.catalog_path(partition), rclone_bin=plan.request.rclone_bin
+                )
+                merge_manifest(remote, local)
+            # This tree can hold part of a day: a fetched window, or one of several backfills.
+            execute_upload_plan(
+                upload_plan, rclone_bin=plan.request.rclone_bin, keep_published=True
+            )
             uploaded_actions = len(upload_plan.actions)
 
     return BackfillResult(
