@@ -343,5 +343,5 @@ Profiling counters:
 
 - `replay_load_total` includes the lazy iterator reads.
 - `csv_total` and `csv_rows` measure incremental serialization during replay as
-  well as the final drain.
+  well as the final drain, for `npy` output too.
 - Packet/update counts are collected after replay completes.

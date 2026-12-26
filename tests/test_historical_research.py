@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import io
 import json
+from functools import partial
 from pathlib import Path
 import shlex
 import subprocess
@@ -295,6 +296,14 @@ class HistoricalResearchTests(unittest.TestCase):
                     output_path=output_path,
                     runner=fake_runner,
                 )
+
+            npy_spec = {**spec.to_dict(), "output_format": "npy"}
+            for sample in (
+                client.sample_signals,
+                partial(client.sample_signals_sharded, shard_duration_seconds=60),
+            ):
+                with self.assertRaisesRegex(ValueError, "csv output only"):
+                    sample(npy_spec, output_path=output_path, runner=fake_runner)
 
             self.assertEqual(result.returncode, 0)
             progress = stdout.getvalue()

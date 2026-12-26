@@ -357,8 +357,8 @@ configuration.
 | `start_ts` | no | Sampling start timestamp. |
 | `end_ts` | no | Sampling end timestamp. |
 | `name` | no | Stable sampling run name used by helper-managed output paths. |
-| `output_path` | no | Direct output CSV path; must lie inside `SIGNAL_SAMPLING_ROOT` unless overridden with `--output-path`. |
-| `output_format` | no | Currently only `csv` is supported. Omitted defaults to CSV. |
+| `output_path` | no | Direct output path, a CSV file or, for `npy`, a directory; must lie inside `SIGNAL_SAMPLING_ROOT` unless overridden with `--output-path`. |
+| `output_format` | no | `csv` (the default) or [`npy`](../core-workflow/signal-sampling.md#npy-output). `--format` on the `signal_sampling` command line overrides it. |
 
 Sampler and lookahead objects also use `id` and `type`. Common sampler fields:
 

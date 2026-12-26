@@ -21,6 +21,7 @@ from monte.signal_sampling._spec import (
     sampler_id as _sampler_id,
 )
 from monte.signal_sampling.lookaheads import Lookahead
+from monte.signal_sampling.npy_output import is_complete_npy_output, publish_npy_output
 from monte.signal_sampling.samplers import Sampler
 from monte.signals import Signal
 from monte._cargo import (
@@ -35,6 +36,7 @@ from monte._hashing import canonical_json_digest, file_sha256
 
 SIGNAL_SAMPLING_ROOT_ENV = "SIGNAL_SAMPLING_ROOT"
 SAMPLE_TABLE_FILENAME = "samples.csv"
+NPY_OUTPUT_DIRNAME = "samples"
 SAMPLING_METADATA_FILENAME = "sampling_metadata.json"
 SAMPLING_METADATA_VERSION = 2
 SAMPLING_SPEC_FILENAME = "spec.json"
@@ -266,7 +268,10 @@ def _collect_signal_closure_from_value(value: Any, signals: dict[str, Signal]) -
 
 
 class SignalSamplingResult(subprocess.CompletedProcess[str]):
-    """Sampling process result with one final CSV path per input spec, in order."""
+    """Sampling process result with one final output path per input spec, in order.
+
+    A path is a CSV file, or a directory for a spec with ``output_format="npy"``.
+    """
 
     def __init__(
         self,
@@ -298,7 +303,7 @@ class SignalSampling:
         binary_path: str | Path | Sequence[str | Path] | None = None,
         env: Mapping[str, str | Path] | None = None,
     ) -> SignalSamplingResult:
-        """Replay uncached specs together, with one distinct CSV per spec.
+        """Replay uncached specs together, with one distinct output per spec.
 
         Rust checks that replay times, ordered feeds, feed settings and clock
         schedules match across the specs it receives. The returned output_paths
@@ -327,7 +332,7 @@ class SignalSampling:
                 else:
                     pending.append(job)
 
-            # Rust renames CSVs individually. Keep managed batch outputs away
+            # Rust renames outputs individually. Keep managed batch outputs away
             # from existing cache entries until every rename has succeeded.
             outputs = []
             for job in pending or jobs:
@@ -358,7 +363,10 @@ class SignalSampling:
                     # A failure during publication must leave a cache miss.
                     job.metadata_path.unlink(missing_ok=True)
                     if output != job.output_path:
-                        output.replace(job.output_path)
+                        if output.is_dir():
+                            publish_npy_output(output, job.output_path)
+                        else:
+                            output.replace(job.output_path)
                     job.save_spec()
                     _write_sampling_metadata(job.metadata_path, job.metadata)
             return SignalSamplingResult(
@@ -678,7 +686,9 @@ def _sampling_output_path_value(
             f"{SIGNAL_SAMPLING_ROOT_ENV} is required when "
             "SignalSamplingSpec.output_path is not specified"
         )
-    return str(Path(sampling_root) / folder_name / SAMPLE_TABLE_FILENAME)
+    # Rust's sampling_output_path names the same paths.
+    filename = NPY_OUTPUT_DIRNAME if spec.output_format == "npy" else SAMPLE_TABLE_FILENAME
+    return str(Path(sampling_root) / folder_name / filename)
 
 
 def _sampling_metadata(
@@ -696,6 +706,7 @@ def _sampling_metadata(
         "sampling_id": sampling_id,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "output_path": str(output_path),
+        "output_format": json.loads(spec_json).get("output_format"),
         "hashes": {
             "spec": canonical_json_digest(json.loads(spec_json)),
             "sampling_params": canonical_json_digest(sampling_params),
@@ -780,7 +791,11 @@ def _sampling_reuse_check(
     expected_metadata: JsonObject,
     spec_path: Path,
 ) -> tuple[bool, list[str]]:
-    if not output_path.exists() or output_path.stat().st_size == 0:
+    if expected_metadata["output_format"] == "npy":
+        complete = is_complete_npy_output(output_path)
+    else:
+        complete = output_path.exists() and output_path.stat().st_size > 0
+    if not complete:
         return False, [f"sampling output missing or empty: {output_path}"]
     if not metadata_path.exists():
         return False, [f"sampling metadata missing: {metadata_path}"]

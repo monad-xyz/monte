@@ -14,7 +14,7 @@ build feature/target matrices for model fitting.
 - **Lookaheads are research targets, never live inputs:** each records a
   Signal's value at a later time, trade count, BBO (best bid and offer) change,
   or volume.
-- **Only a successful exit means a complete CSV;** a failed run can leave a
+- **Only a successful exit means complete output;** a failed run can leave a
   partial file.
 
 Trading concepts: [Trading & Market-Making Primer](../trading-primer.md).
@@ -127,7 +127,7 @@ cargo run --release -p monte-signal-sampling --bin signal_sampling -- \
 Use the same initialization, start and end times, feeds in the same order,
 feed settings and clock schedules. Clock samplers must have the same intervals
 and positions in the sampler list. Use distinct output paths. This option
-supports CSV only. Each file is published separately after all runs finish.
+works with CSV and [`npy`](#npy-output) output, not `--trace-json`. Each output is published separately after all runs finish.
 
 ## Samplers
 
@@ -266,7 +266,7 @@ The Rust `signal_sampling` binary consumes the JSON it produces.
   rows are written.
 - The shared `VenueEventLoop` delivers historical `MarketDataPacket`s and
   scheduled clock events to signal sampling's handler, which owns sampling,
-  lookaheads, and CSV output.
+  lookaheads, and output.
 - It infers the instruments to replay from signals, samplers, and lookaheads
   and emits them as the JSON `feeds` field; `feeds` is not a constructor
   argument.
@@ -285,7 +285,7 @@ Common output Signals, from `monte.signals` (grouped under
 
 ## Output
 
-CSV columns:
+CSV columns (for binary arrays, see [npy output](#npy-output)):
 
 - `timestamp`: nanoseconds since Unix epoch.
 - one per sampler: `1` when it fired, else `0`.
@@ -298,6 +298,67 @@ their lookaheads resolve; unresolved lookaheads can hold back later rows until
 the run finishes. A failed run may leave a partial CSV: only a successful exit
 means complete output. See
 [Signal sampling memory](profiling.md#signal-sampling-input-memory).
+
+### Read a sample table in Python
+
+Use `read_sample_table` to load either output format into a pandas DataFrame:
+
+```python
+from monte.fitting import read_sample_table
+
+df = read_sample_table("/tmp/kuru2-depth.csv")
+```
+
+Prefer it to a bare `pd.read_csv`, whose default parser can drop digits: it
+reads `-0.000000118675316066744` as `-0.000000118675316`. `read_sample_table`
+returns the exact number the file holds, and keeps large integers such as `Now`
+timestamps whole when their column has blank cells.
+`read_labeled_sample_table` reads the same way, then renames columns.
+
+### npy output
+
+To load a large sample table into Python for fitting, write NumPy arrays
+instead of CSV. Numbers go to disk as binary, so nothing is formatted as text
+in Rust or parsed in Python. Set `output_format="npy"` in the spec, or pass
+`--format npy` on the command line, which overrides every spec in the run.
+
+`output_path` then names a directory (`samples/` instead of `samples.csv` for a
+managed output):
+
+| File | Contents |
+| --- | --- |
+| `ts.npy` | `uint64` timestamps, one per row. |
+| `columns.npy` | `float64` matrix, one row per sample, of every column that is not text. Blank cells are `NaN`. |
+| `columns.json` | Every column's name and type (`number`, `integer` or `text`), in the CSV's order. Written last, so its presence means the set is complete. |
+| `integers.npy` | `int64` matrix of the integer columns, such as [`Now`](../signals/now.md) and block numbers, because a `float64` rounds integers above 2^53. |
+| `text.npy`, `text_offsets.npy`, `text_bytes.npy` | Text columns, such as transaction hashes. |
+
+The integer and text files exist only when a sampled Signal needs them. Each
+Signal [declares its type](writing-a-new-signal.md#dependencies), so the files
+depend on the spec and not on the data.
+
+`load_npy_samples` reads them all. It needs NumPy, which the `research` extra
+installs:
+
+```python
+from monte.signal_sampling import load_npy_samples
+
+samples = load_npy_samples("/tmp/kuru2-depth")
+samples.ts        # sample times
+samples.values    # the float64 matrix, ready for fitting
+samples.columns   # the matrix's column names
+samples.column(spec.output_signals[0].id)  # one column by name, exact for any type
+```
+
+Pass `mmap=True` to map a table larger than memory instead of reading it.
+
+Numbers are the exact `f64`, where CSV rounds to 15 significant digits. The
+last digits can differ, such as `1582.2599999999998` for a CSV `1582.26`.
+
+A run fails, naming the column, if a Signal publishes a value of another type
+than it declares, or an integer that does not fit 64 bits.
+
+Remote sampling (`RemoteHistoricalResearchClient`) supports CSV only.
 
 Next steps:
 

@@ -1478,7 +1478,7 @@ pub(crate) fn validate_output_format(
     errors: &mut Vec<ValidationError>,
 ) {
     match output_format {
-        Some("hdf5" | "csv") | None => {}
+        Some("hdf5" | "csv" | "npy") | None => {}
         Some(output_format) => errors.push(ValidationError::new(
             "output_format",
             format!("unknown output format {output_format}"),

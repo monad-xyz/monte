@@ -263,7 +263,8 @@ Name each activity by what it does, and qualify it with **replay** or
 - **Signal sampling**: replay through the Engine and signal graph, delivering
   callbacks to the signals; whenever a sampler fires, write a **sample**: one
   row with one column per output signal, plus lookahead columns. Its output is a
-  **sample table** (`samples.csv`). Signal sampling tests, market stats, and
+  **sample table** (`samples.csv`, or a `samples/` directory of NumPy
+  arrays with `npy` output). Signal sampling tests, market stats, and
   model fitting are all built on it.
   - In code: the `signal_sampling` binary, `SignalSamplingSpec`, and
     `SignalSampling.run(spec)`.

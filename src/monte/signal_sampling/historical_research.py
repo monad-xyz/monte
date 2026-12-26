@@ -482,6 +482,7 @@ class RemoteHistoricalResearchClient:
     ) -> subprocess.CompletedProcess[str]:
         runner = runner or _run_checked
         payload = signal_sampling_spec_dict(spec)
+        _require_csv_output(payload)
         local_output_path = _local_output_path(spec, payload, output_path)
         local_output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -588,6 +589,7 @@ class RemoteHistoricalResearchClient:
     ) -> subprocess.CompletedProcess[str]:
         validate_max_workers(max_workers)
         payload = signal_sampling_spec_dict(spec)
+        _require_csv_output(payload)
         local_output_path = _local_output_path(spec, payload, output_path)
 
         start = payload.get("start_ts")
@@ -1291,6 +1293,13 @@ def simulation_case_strategy_payloads(
             if path.exists():
                 payloads[name] = _read_json(path)
     return payloads
+
+
+def _require_csv_output(payload: JsonObject) -> None:
+    # Remote runs copy back, and shards concatenate, a single CSV file.
+    output_format = payload.get("output_format")
+    if output_format not in (None, "csv"):
+        raise ValueError(f"remote sampling supports csv output only, got {output_format}")
 
 
 def _local_output_path(
