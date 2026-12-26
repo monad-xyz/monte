@@ -4,12 +4,13 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
 from monte.fitting import read_labeled_sample_table, read_sample_table
 from monte.signal_sampling import load_npy_samples
-from monte.signal_sampling.npy_output import concatenate_npy_shards
+from monte.signal_sampling.npy_output import concatenate_npy_shards, publish_npy_output
 
 
 class ReadSampleTableTests(unittest.TestCase):
@@ -111,6 +112,46 @@ class ReadSampleTableTests(unittest.TestCase):
         np.save(path / "text_bytes.npy", np.frombuffer(b"".join(encoded), dtype="u1"))
         (path / "columns.json").write_text(json.dumps([{"name": column, "type": "text"}]), encoding="utf-8")
         return path
+
+    def test_npy_readers_and_publishers_lock_the_directory(self) -> None:
+        import fcntl
+        import os
+
+        path = self.write_text_shard("current", [1], ["old"])
+        staged = self.write_text_shard("next", [2], ["new"])
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        load, replace = np.load, Path.replace
+
+        def read_locked(*args, **kwargs):
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return load(*args, **kwargs)
+
+        def write_locked(source, target):
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return replace(source, target)
+
+        try:
+            with patch.object(np, "load", read_locked):
+                old = load_npy_samples(path, mmap=True)
+            with patch.object(Path, "replace", write_locked):
+                publish_npy_output(staged, path)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+        self.assertEqual(old.column("key").tolist(), ["old"])
+        self.assertEqual(load_npy_samples(path).column("key").tolist(), ["new"])
+
+    def test_joining_text_across_chunks(self) -> None:
+        a = self.write_text_shard("a", [1, 2], ["a", "b"])
+        b = self.write_text_shard("b", [3, 4, 5, 6, 7], ["skip", "c", None, "d", "c"])
+        output = self.root / "out"
+        with patch("monte.signal_sampling.npy_output._CHUNK_CELLS", 1):
+            concatenate_npy_shards([(a, 1, 3), (b, 4, 8)], output)
+        samples = load_npy_samples(output)
+        self.assertEqual(samples.column("key").tolist(), ["a", "b", "c", None, "d", "c"])
+        self.assertEqual(np.load(output / "text_offsets.npy").tolist(), [0, 1, 2, 3, 4])
 
     def test_joining_npy_shards_trims_rows_and_renumbers_text(self) -> None:
         base = 1792421221000000001

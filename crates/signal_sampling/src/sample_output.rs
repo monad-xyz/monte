@@ -131,7 +131,9 @@ impl SampleOutput {
 /// The integer and text files exist only when a column needs them.
 pub(crate) struct NpyOutput {
     directory: PathBuf,
-    batch: OutputBatch,
+    // Reserve even optional filenames until the batch has checked every
+    // destination. Publishing removes stale files even when we omit them.
+    optional: Option<[PendingFile; 4]>,
     timestamps: NpyFile,
     values: NpyFile,
     integers: Option<NpyFile>,
@@ -141,6 +143,8 @@ pub(crate) struct NpyOutput {
     /// Columns in the `f64`, integer and text matrices.
     widths: [usize; 3],
 }
+
+type PendingFile = (File, TempFileGuard);
 
 struct TextFiles {
     indices: NpyFile,
@@ -157,9 +161,14 @@ impl NpyOutput {
     fn create(directory: &Path, batch: &OutputBatch) -> io::Result<Self> {
         Ok(Self {
             directory: directory.to_owned(),
-            batch: *batch,
-            timestamps: NpyFile::create(&directory.join(TIMESTAMPS_FILENAME), batch)?,
-            values: NpyFile::create(&directory.join(VALUES_FILENAME), batch)?,
+            optional: Some([
+                batch.create(&directory.join(INTEGERS_FILENAME))?,
+                batch.create(&directory.join(TEXT_FILENAMES[0]))?,
+                batch.create(&directory.join(TEXT_FILENAMES[1]))?,
+                batch.create(&directory.join(TEXT_FILENAMES[2]))?,
+            ]),
+            timestamps: NpyFile::new(batch.create(&directory.join(TIMESTAMPS_FILENAME))?)?,
+            values: NpyFile::new(batch.create(&directory.join(VALUES_FILENAME))?)?,
             integers: None,
             text: None,
             names: batch.create(&directory.join(NAMES_FILENAME))?,
@@ -189,6 +198,10 @@ impl NpyOutput {
     /// The renames are not one atomic step, so `columns.json` marks a complete
     /// set: it is removed first and put back last.
     fn persist(self) -> Result<()> {
+        // Python readers and publishers flock the same directory. Keep it
+        // locked through the last rename, including removal of stale files.
+        let directory = File::open(&self.directory)?;
+        directory.lock()?;
         let path = |name: &str| self.directory.join(name);
         // An earlier run here may have had columns of other types.
         for name in [NAMES_FILENAME, INTEGERS_FILENAME]
@@ -227,12 +240,12 @@ impl SampleSink for NpyOutput {
         let count = |value_type| types.iter().filter(|other| **other == value_type).count();
         let (integers, text) = (count(ValueType::Integer), count(ValueType::Text));
         self.widths = [types.len() - text, integers, text];
+        let [integer, indices, offsets, bytes] = self.optional.take().expect("one header per output");
         if integers > 0 {
-            let path = self.directory.join(INTEGERS_FILENAME);
-            self.integers = Some(NpyFile::create(&path, &self.batch)?);
+            self.integers = Some(NpyFile::new(integer)?);
         }
         if text > 0 {
-            self.text = Some(TextFiles::create(&self.directory, &self.batch, text)?);
+            self.text = Some(TextFiles::new([indices, offsets, bytes], text)?);
         }
         let names: Vec<_> = columns
             .iter()
@@ -273,14 +286,13 @@ impl SampleSink for NpyOutput {
 }
 
 impl TextFiles {
-    fn create(directory: &Path, batch: &OutputBatch, columns: usize) -> io::Result<Self> {
-        let [indices, offsets, bytes] = TEXT_FILENAMES.map(|name| directory.join(name));
-        let mut offsets = NpyFile::create(&offsets, batch)?;
+    fn new([indices, offsets, bytes]: [PendingFile; 3], columns: usize) -> io::Result<Self> {
+        let mut offsets = NpyFile::new(offsets)?;
         offsets.write(0u64.to_le_bytes())?;
         Ok(Self {
-            indices: NpyFile::create(&indices, batch)?,
+            indices: NpyFile::new(indices)?,
             offsets,
-            bytes: NpyFile::create(&bytes, batch)?,
+            bytes: NpyFile::new(bytes)?,
             strings: 0,
             byte_count: 0,
             last: vec![None; columns],
@@ -316,8 +328,7 @@ struct NpyFile {
 }
 
 impl NpyFile {
-    fn create(path: &Path, batch: &OutputBatch) -> io::Result<Self> {
-        let (file, guard) = batch.create(path)?;
+    fn new((file, guard): PendingFile) -> io::Result<Self> {
         let mut writer = BufWriter::with_capacity(WRITE_BUFFER_BYTES, file);
         writer.write_all(&[0; NPY_HEADER_BYTES])?;
         Ok(Self { writer, guard })

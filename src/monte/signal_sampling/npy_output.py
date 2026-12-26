@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
-import shutil
 from tempfile import TemporaryDirectory
 from typing import Any
 
@@ -16,6 +17,21 @@ COLUMNS_FILENAME = "columns.json"
 _ALWAYS = ("ts.npy", "columns.npy")
 _FOR_INTEGERS = ("integers.npy",)
 _FOR_TEXT = ("text.npy", "text_offsets.npy", "text_bytes.npy")
+NPY_FILENAMES = (COLUMNS_FILENAME, *_ALWAYS, *_FOR_INTEGERS, *_FOR_TEXT)
+_CHUNK_CELLS = 131_072
+
+
+@contextmanager
+def _directory_lock(path: Path, *, exclusive: bool = False) -> Iterator[None]:
+    # Rust's NpyOutput::persist locks the same directory through its last rename.
+    import fcntl
+
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -87,10 +103,15 @@ def load_npy_samples(output_path: str | Path, *, mmap: bool = False) -> NpySampl
 
     ``mmap=True`` maps the arrays read-only instead of reading them into memory.
     """
+    path = Path(output_path)
+    # Once opened, mappings keep referring to the same files across renames.
+    with _directory_lock(path):
+        return _load_arrays(path, mmap)
+
+
+def _load_arrays(path: Path, mmap: bool) -> NpySamples:
     import numpy as np
 
-    path = Path(output_path)
-    # Read first: without it the arrays are missing or half replaced.
     schema = _read_schema(path)
 
     def load(name: str) -> Any:
@@ -124,13 +145,14 @@ def _read_schema(path: Path) -> list[tuple[str, str]]:
 
 def is_complete_npy_output(path: Path) -> bool:
     try:
-        kinds = {kind for _, kind in _read_schema(path)}
+        with _directory_lock(path):
+            kinds = {kind for _, kind in _read_schema(path)}
+            names = [*_ALWAYS]
+            names += _FOR_INTEGERS if "integer" in kinds else ()
+            names += _FOR_TEXT if "text" in kinds else ()
+            return all((path / name).is_file() for name in names)
     except (OSError, ValueError, KeyError, TypeError):
         return False
-    names = [*_ALWAYS]
-    names += _FOR_INTEGERS if "integer" in kinds else ()
-    names += _FOR_TEXT if "text" in kinds else ()
-    return all((path / name).is_file() for name in names)
 
 
 def publish_npy_output(staged: Path, output_path: Path) -> None:
@@ -140,10 +162,13 @@ def publish_npy_output(staged: Path, output_path: Path) -> None:
     with columns.json gone until the arrays it describes are in place.
     """
     output_path.mkdir(exist_ok=True)
-    for name in (COLUMNS_FILENAME, *_ALWAYS, *_FOR_INTEGERS, *_FOR_TEXT):
-        (output_path / name).unlink(missing_ok=True)
-    for file in sorted(staged.iterdir(), key=lambda file: file.name == COLUMNS_FILENAME):
-        file.replace(output_path / file.name)
+    with _directory_lock(output_path, exclusive=True):
+        for name in NPY_FILENAMES:
+            (output_path / name).unlink(missing_ok=True)
+        for name in NPY_FILENAMES[1:]:
+            if (staged / name).exists():
+                (staged / name).replace(output_path / name)
+        (staged / COLUMNS_FILENAME).replace(output_path / COLUMNS_FILENAME)
 
 
 def concatenate_npy_shards(shards: Sequence[tuple[Path, int, int]], output_path: Path) -> int:
@@ -152,64 +177,108 @@ def concatenate_npy_shards(shards: Sequence[tuple[Path, int, int]], output_path:
     Each shard is ``(directory, start_ns, end_ns)``, and contributes its rows
     with ``start_ns <= ts < end_ns``.
     """
+    if not shards:
+        raise ValueError("no sampling shards to join")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output_path.parent) as tmp:
+        staged = Path(tmp)
+        with ExitStack() as stack:
+            rows = _join_shards(shards, staged, stack)
+        publish_npy_output(staged, output_path)
+    return rows
+
+
+class _JoinedArray:
+    """Append one shard at a time and fill in the final row count at the end."""
+
+    def __init__(self, file: Any, array: Any):
+        import numpy as np
+
+        self.file = file
+        self.header = {
+            "descr": np.lib.format.dtype_to_descr(array.dtype),
+            "fortran_order": False,
+            "shape": (0, *array.shape[1:]),
+        }
+        self.rows = 0
+        np.lib.format.write_array_header_1_0(file, self.header)
+        self.start = file.tell()
+
+    def append(self, array: Any) -> None:
+        array.tofile(self.file)
+        self.rows += len(array)
+
+    def finish(self) -> None:
+        import numpy as np
+
+        self.header["shape"] = (self.rows, *self.header["shape"][1:])
+        self.file.seek(0)
+        np.lib.format.write_array_header_1_0(self.file, self.header)
+        if self.file.tell() != self.start:
+            raise ValueError("joined npy header changed size")
+
+
+def _join_shards(shards: Sequence[tuple[Path, int, int]], staged: Path, stack: ExitStack) -> int:
     import numpy as np
 
-    schema: list[tuple[str, str]] | None = None
-    parts: dict[str, list[Any]] = {}
-    rows, strings, byte_count = 0, 0, 0
+    outputs: dict[str, _JoinedArray] = {}
+
+    def append(name: str, array: Any) -> None:
+        if name not in outputs:
+            file = stack.enter_context((staged / name).open("wb"))
+            outputs[name] = _JoinedArray(file, array)
+        outputs[name].append(array)
+
+    schema = None
+    strings = byte_count = 0
     for path, start_ns, end_ns in shards:
-        # Mapped, so joining long runs does not read them all into memory.
         shard = load_npy_samples(path, mmap=True)
         if schema is None:
             schema = shard.schema
         elif shard.schema != schema:
             raise ValueError(f"sampling shard {path} columns changed")
-        # Rows are in time order, and searching for a uint64 keeps it exact.
         bounds = np.array([start_ns, end_ns], dtype=np.uint64)
         kept = slice(*np.searchsorted(shard.ts, bounds, side="left"))
-        rows += kept.stop - kept.start
-        arrays = {"ts.npy": shard.ts[kept], "columns.npy": shard.values[kept]}
+        append("ts.npy", shard.ts[kept])
+        append("columns.npy", shard.values[kept])
         if shard._integers is not None:
-            arrays["integers.npy"] = shard._integers[kept]
-        if shard._text is not None:
-            indices = np.array(shard._text[kept])
-            offsets, encoded = shard._strings
-            used = indices[indices >= 0]
-            # Keep the strings the kept rows span, numbered after earlier shards'.
-            first, last = (int(used.min()), int(used.max()) + 1) if used.size else (0, 0)
-            begin, end = int(offsets[first]), int(offsets[last])
-            indices[indices >= 0] += strings - first
-            ends = offsets[first + 1 : last + 1] - np.uint64(begin) + np.uint64(byte_count)
-            if not strings and "text_offsets.npy" not in parts:
-                ends = np.concatenate([np.zeros(1, np.uint64), ends])
-            arrays["text.npy"] = indices
-            arrays["text_offsets.npy"] = ends
-            arrays["text_bytes.npy"] = encoded[begin:end]
-            strings += last - first
-            byte_count += end - begin
-        for name, array in arrays.items():
-            parts.setdefault(name, []).append(array)
-    if schema is None:
-        raise ValueError("no sampling shards to join")
+            append("integers.npy", shard._integers[kept])
+        if shard._text is None:
+            continue
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=output_path.parent) as staged:
-        for name, arrays in parts.items():
-            _write_joined(Path(staged) / name, arrays)
-        shutil.copyfile(shards[0][0] / COLUMNS_FILENAME, Path(staged) / COLUMNS_FILENAME)
-        publish_npy_output(Path(staged), output_path)
-    return rows
+        indices = shard._text[kept]
+        offsets, encoded = shard._strings
+        # Repeated strings can refer back to any earlier row. Find the span
+        # needed by this window before shifting its indices into the joined file.
+        first, last = len(offsets), 0
+        for chunk in _chunks(indices):
+            used = chunk[chunk >= 0]
+            if used.size:
+                first = min(first, int(used.min()))
+                last = max(last, int(used.max()) + 1)
+        if not last:
+            first = 0
+        begin, end = int(offsets[first]), int(offsets[last])
+        if "text_offsets.npy" not in outputs:
+            append("text_offsets.npy", offsets[:1])
+        for chunk in _chunks(indices):
+            append("text.npy", np.where(chunk < 0, -1, chunk + (strings - first)))
+        for chunk in _chunks(offsets[first + 1 : last + 1]):
+            append("text_offsets.npy", chunk - np.uint64(begin) + np.uint64(byte_count))
+        append("text_bytes.npy", encoded[begin:end])
+        strings += last - first
+        byte_count += end - begin
+
+    for output in outputs.values():
+        output.finish()
+    columns = [{"name": name, "type": kind} for name, kind in schema]
+    (staged / COLUMNS_FILENAME).write_text(json.dumps(columns), encoding="utf-8")
+    return outputs["ts.npy"].rows
 
 
-def _write_joined(path: Path, arrays: Sequence[Any]) -> None:
-    import numpy as np
-
-    header = {
-        "descr": np.lib.format.dtype_to_descr(arrays[0].dtype),
-        "fortran_order": False,
-        "shape": (sum(len(array) for array in arrays), *arrays[0].shape[1:]),
-    }
-    with path.open("wb") as file:
-        np.lib.format.write_array_header_1_0(file, header)
-        for array in arrays:
-            array.tofile(file)
+def _chunks(array: Any) -> Iterator[Any]:
+    # Yield even an empty slice so an entirely trimmed run gets its array files.
+    width = array.shape[1] if array.ndim == 2 else 1
+    rows = max(1, _CHUNK_CELLS // width)
+    for start in range(0, max(1, len(array)), rows):
+        yield array[start : start + rows]

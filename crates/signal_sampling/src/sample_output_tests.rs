@@ -185,6 +185,22 @@ fn shared_replay_writes_each_spec_in_its_own_format() {
             "{name}"
         );
     }
+    // Even a numeric run owns optional files because it removes stale arrays.
+    let mut numeric: serde_json::Value = serde_json::from_str(&spec("npy", "BlockNumber")).unwrap();
+    numeric["output_signals"] = json!(["BookField:bid"]);
+    numeric["lookaheads"] = json!([]);
+    fs::write(&npy_spec, numeric.to_string()).unwrap();
+    for name in [INTEGERS_FILENAME].into_iter().chain(TEXT_FILENAMES) {
+        let csv = dir.join("b").join(name);
+        fs::write(&csv, "original").unwrap();
+        let error = run(&[
+            "--spec", &csv_spec, "--output-path", csv.to_str().unwrap(),
+            "--also-sample", &npy_spec, &path("b"),
+        ])
+        .unwrap_err();
+        assert!(error.to_string().contains("duplicate"), "{error:#}");
+        assert_eq!(fs::read_to_string(csv).unwrap(), "original");
+    }
     // --format applies to every spec, and one directory cannot hold two outputs.
     run(&[
         "--spec", &csv_spec, "--output-path", &path("c"), "--format", "npy",

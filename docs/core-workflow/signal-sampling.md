@@ -337,8 +337,15 @@ The integer and text files exist only when a sampled Signal needs them. Each
 Signal [declares its type](writing-a-new-signal.md#dependencies), so the files
 depend on the spec and not on the data.
 
-`load_npy_samples` reads them all. It needs NumPy, which the `research` extra
-installs:
+Reserve all the filenames above for the run, even when it has no integer or
+text columns. A new run removes unused arrays from the previous run.
+If a writer might replace the output while you read it, use
+`load_npy_samples`. It takes a shared lock on the directory while opening the
+files. Writers take an exclusive lock while replacing them. Opening arrays
+individually without a lock can mix rows from different runs.
+
+Install the `research` extra for NumPy, then read the table with
+`load_npy_samples`:
 
 ```python
 from monte.signal_sampling import load_npy_samples
@@ -367,7 +374,9 @@ market data and copies the output back, in either format:
 - `sample_signals_sharded` splits a long time range into shards, runs them
   separately, and joins their rows into one output.
 
-For `npy`, give a directory as `output_path`. The host's `signal_sampling`
+For `npy`, give a directory as `output_path`. Each run uses its own temporary
+directory on the host so overlapping transfers cannot mix files. The client
+removes that directory after a successful copy. The host's `signal_sampling`
 must be recent enough to write it, or the run fails with `unknown output
 format npy`. See [Host Roles](../operations/host-roles.md) to set up a host.
 

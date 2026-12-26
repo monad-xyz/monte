@@ -1074,6 +1074,14 @@ class SignalSamplingSpecTests(unittest.TestCase):
                 "MARKET_DATA_ROOT": self.FIXTURES / "market_data",
                 "SIGNAL_SAMPLING_ROOT": root,
             }
+            # Staging hides the final array paths from Rust's batch checks.
+            managed = spec("bid", "npy", name="bid")
+            for name in ("integers.npy", "text_offsets.npy", "columns.json"):
+                csv_path = root / "bid" / "samples" / name
+                with self.assertRaisesRegex(ValueError, "duplicate sampling destination"):
+                    SignalSampling.run_many([spec("ask", "csv", output_path=csv_path), managed], env=env)
+                self.assertFalse(csv_path.exists())
+
             # A batch stages its outputs, a lone run does not.
             jobs = [spec("bid", "npy", name="bid"), spec("ask", "npy", name="ask"), spec("bid", "csv")]
             result = SignalSampling.run_many(jobs, env=env)

@@ -21,7 +21,7 @@ from monte.signal_sampling._spec import (
     sampler_id as _sampler_id,
 )
 from monte.signal_sampling.lookaheads import Lookahead
-from monte.signal_sampling.npy_output import is_complete_npy_output, publish_npy_output
+from monte.signal_sampling.npy_output import NPY_FILENAMES, is_complete_npy_output, publish_npy_output
 from monte.signal_sampling.samplers import Sampler
 from monte.signals import Signal
 from monte._cargo import (
@@ -554,9 +554,12 @@ class _SamplingJob:
         return self.output_path.parent / SAMPLING_METADATA_FILENAME
 
     def destinations(self) -> tuple[Path, ...]:
-        if self.metadata is None:
-            return (self.output_path,)
-        return self.output_path, self.cached_spec_path, self.metadata_path
+        paths = [self.output_path]
+        if json.loads(self.spec_json).get("output_format") == "npy":
+            paths.extend(self.output_path / name for name in NPY_FILENAMES)
+        if self.metadata is not None:
+            paths.extend((self.cached_spec_path, self.metadata_path))
+        return tuple(paths)
 
     def save_spec(self) -> None:
         self.cached_spec_path.parent.mkdir(parents=True, exist_ok=True)

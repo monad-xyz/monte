@@ -10,6 +10,7 @@ import json
 import os
 import posixpath
 from pathlib import Path
+import secrets
 import shutil
 import shlex
 import subprocess
@@ -497,7 +498,9 @@ class RemoteHistoricalResearchClient:
         if start is None or end is None:
             raise ValueError("remote sampling spec requires start_ts and end_ts")
 
-        job_id = _remote_sampling_job_id(payload)
+        # scp cannot take the directory lock while opening multiple files.
+        # Give this run a private source through the end of the transfer.
+        job_id = f"npy-{secrets.token_hex(16)}" if npy else _remote_sampling_job_id(payload)
         remote_dir = _posix_join(str(self.config.remote_output_root), job_id)
         remote_spec_path = _posix_join(remote_dir, "spec.json")
         remote_output_path = _posix_join(remote_dir, "samples" if npy else "samples.csv")
@@ -568,6 +571,8 @@ class RemoteHistoricalResearchClient:
                     local_manifest,
                 )
             )
+        if npy:
+            runner(self._ssh_argv(f"rm -rf -- {shlex.quote(remote_dir)}"))
         copy_elapsed = time.perf_counter() - copy_start
         print(
             f"remote sampling copied back to {local_output_path} "

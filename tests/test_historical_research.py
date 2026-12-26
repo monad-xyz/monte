@@ -486,6 +486,7 @@ class HistoricalResearchTests(unittest.TestCase):
                     runner=run_locally,
                 )
 
+            self.assertEqual(list((root / "remote").iterdir()), [])
             files = {path.name: path.read_bytes() for path in local_path.iterdir()}
             self.assertEqual(len(files), 7)
             self.assertEqual({path.name: path.read_bytes() for path in remote_path.iterdir()}, files)
