@@ -12,9 +12,9 @@ in for the venue, replaying recorded market data and answering with the same
 - **Fills come only from recorded market data:** passive orders fill from
   recorded trades once their queue ahead clears; crossing orders fill against
   visible liquidity.
-- **Venue rules and rejects match live:** pre-ack cancels, native modifies,
-  post-only rejects, and submit-reject escalation follow the same venue
-  capability table as live trading.
+- **Venue rules and rejects match live:** [venue rules](#venue-rules-in-simulation)
+  determine when a Strategy can cancel or modify an order and what happens
+  if a replacement is rejected.
 - **Fees and gas:** simulated fills charge each venue's default fee tier
   (override with `fees_bps`), and gas only where `gas` lists the instrument.
 - **Isolated batch cases:** `StrategySimulationBatch` replays data and Signals
@@ -31,6 +31,14 @@ Order IDs, states, and modifies: [Order Management](order-management.md).
 - [Latency Parameters](#latency-parameters)
 - [Venue Time](#venue-time)
 - [Submit, Cancel, Modify, And Fill Behavior](#submit-cancel-modify-and-fill-behavior)
+- [Venue Rules In Simulation](#venue-rules-in-simulation)
+  - [Post-only quotes](#must-a-quote-be-post-only)
+  - [Early cancels](#can-a-cancel-precede-the-submit-acknowledgment)
+  - [Modify support](#can-a-quoter-reprice-with-one-modify)
+  - [Rejected modifies](#does-a-rejected-post-only-modify-leave-the-parent-resting)
+  - [Fills in flight](#do-fills-in-flight-reduce-the-replacement-size)
+  - [Pipelined modifies](#can-another-modify-target-a-pending-replacement)
+- [Fills And Queue Priority](#fills-and-queue-priority)
 - [Batch And Multi-Instrument Simulation](#batch-and-multi-instrument-simulation)
 - [Outputs](#outputs)
 
@@ -105,7 +113,7 @@ delay, after applying any venue speed bumps. There is no separate modify setting
 | `cancel_latency_ms` | required | Delay for a cancel. With shared timing only, Lighter adds its tier’s cancel speed bump. |
 | `fill_delta_vs_md_ms` | `0` | Shift of the fill response timestamp relative to the market-data event that caused the fill. May be negative. |
 | `level_queue_model` | `"power"` | On a level venue, how unexplained cancellations are split between ahead and behind a simulated order: `"power"` (default) or `"risk_averse"`. See [Cancels](simulator-fill-model/level-venues.md#cancels). |
-| `level_cancel_ahead_exponent` | `2` | On a level venue, the exponent `k` used by `"power"` (`(ahead / level) ^ k`). Cannot be set with `"risk_averse"`. See [fills](#submit-cancel-modify-and-fill-behavior). |
+| `level_cancel_ahead_exponent` | `2` | On a level venue, the exponent `k` used by `"power"` (`(ahead / level) ^ k`). Cannot be set with `"risk_averse"`. See [fills](#fills-and-queue-priority). |
 | `clock` | `"receive"` | The clock the simulator matches on: `"receive"`, the recorder's receive time, or `"venue"`, the venue's own time. See [Venue Time](#venue-time). |
 | `response_latency_ms` | `0` | Venue time only: delay from the venue stamping a response (an ack, reject, cancel response, or fill) to the Strategy receiving it. |
 | `account_type` | `"premium"` (Lighter only) | Sets the default fee tier and automatic speed bumps. Explicit ALO and non-ALO timings already include speed bumps. |
@@ -325,103 +333,156 @@ burst. A fill or reject in that window is not simulated.
 
 ## Submit, Cancel, Modify, And Fill Behavior
 
-Submits ([GTC](../trading-primer.md#7-quant-jargon-cheat-sheet) — Good-Til-Canceled
-resting limit — and IOC):
+To understand why a quote stayed on the book, first check when the request
+[became visible](#latency-parameters). Then check the venue rules below.
+For example, a rejected replacement can leave the old order available to
+fill on OKX but remove it on Binance.
 
-- Scheduled at `request.timestamp` plus the applicable submit latency.
-- Duplicate local order IDs are rejected.
-- Post-only orders (maker-only limits) that would cross (immediately match
-  against) real resting liquidity are rejected. These rejects feed the same
-  submit-reject policy as live trading, so repeated rejects can block a side or
-  stop the Strategy mid-replay; see
-  [Submit Rejects](../architecture/prod-strategy-architecture.md#submit-rejects).
-- Otherwise `Accepted` is emitted at visibility time, and the order is attached
-  behind the last real order known at its price level.
-- A crossing order matches real resting liquidity immediately at visibility
-  time. An IOC then emits `Expired` for any unfilled remainder.
+### How requests change the book
 
-Cancels:
+- **Submit.** A good-til-canceled (GTC) limit order can rest until it fills
+  or is canceled. An immediate-or-cancel (IOC) order takes what it can at
+  its limit price or better and expires any remainder. The simulator rejects
+  duplicate local order IDs. At visibility it emits `Accepted` for a valid
+  order, matches any crossing quantity against visible liquidity and queues
+  any resting remainder behind existing orders at that price.
+- **Cancel.** A cancel of a resting or pending order takes effect after the
+  cancel delay. An unknown order gets `CancelRejected` immediately. If the
+  order disappears in transit, the rejection comes at visibility. A fully
+  filled order gets `ORDER_ALREADY_FILLED_REASON` so the order manager can
+  wait in `PendingFill` for the fill report. Other missing orders get
+  `unknown_simulated_order`.
+- **Modify.** One request replaces the old order (the parent) with a new
+  order (the child). On success the simulator emits `CancelAccepted` for the
+  parent and `Accepted` for the child. The child gets a new internal order ID,
+  keeps the simulated exchange order ID and loses the parent's queue priority.
+  It can match immediately. If the parent has already left the book, the
+  simulator rejects only the child with `replaced order already left the book`.
 
-- For an order that is resting or pending submission, scheduled at
-  `request.timestamp + cancel_latency_ms`.
-- Arriving before a pending submit is visible: the submit is removed and
-  `CancelAccepted` is emitted.
-  The simulator takes such a cancel on any instrument. Strategy simulation
-  never sends one on a Kuru, KURU2, or Coinbase instrument, because its
-  runtime options give each simulated instrument its live venue's cancel rule
-  (see [Order Management](order-management.md#one-cancel-in-flight)). Another
-  harness gets the same rule only when it sets it.
-- Unknown order at request time: `CancelRejected` immediately.
-- Order gone before the cancel arrives: `CancelRejected` at cancel visibility
-  time.
-- An order that has fully filled is refused with the already-filled reason
-  (`ORDER_ALREADY_FILLED_REASON`), as a live venue refuses it, so the order
-  manager waits in `PendingFill` for the fill. Any other order that is not
-  resting is refused as `unknown_simulated_order`.
+## Venue Rules In Simulation
 
-Modifies (a new order with its own internal order ID and the old order's
-exchange order ID) follow the instrument's venue, from the venue capability
-table (`monte_core::venue_capabilities`):
+Strategy validation, the order manager and the exchange simulator use
+`monte_core::venue_capabilities` to answer different questions. The sections
+below name each rule so you can look up another venue in the same table.
+[Order Management](order-management.md) explains how the Strategy tracks
+orders while it waits for responses.
 
-- At visibility time the old order leaves the book (`CancelAccepted`) and the
-  new one rests at the back of its price level (`Accepted`). A crossing
-  replacement can match immediately.
-- A post-only replacement that would cross is rejected. Where the venue does
-  both or neither (Crystal, Kalshi, OKX, and venues without an order adapter)
-  the old order stays resting: `CancelRejected` with the batch rollback reason,
-  then `Rejected`. On KURU2, Hyperliquid, and Binance the old order is
-  canceled anyway: `CancelAccepted`, then `Rejected`.
-- If the old order is already gone (e.g. fully filled), only the new order is
-  rejected, with `replaced order already left the book`.
-- On Kalshi, OKX, Binance USD-M, and Based, a modify names the order's new
-  total quantity, fills included. The simulator adds fills known at send time
-  to the requested resting size to set that total. If a modify requests 5 and
-  a fill for 3 arrives while it is in flight, only 2 can rest. If the sender
-  already knew about the 3, all 5 can rest. When fills in flight use up the
-  total, each venue ends the modify its own way:
+### Must a quote be post-only?
 
-  | Venue | Fills equal the total | Fills exceed the total |
-  | --- | --- | --- |
-  | Kalshi | New order accepted, then expired | Modify rejected; the old order keeps its remaining size |
-  | OKX | New order accepted, then expired | Same |
-  | Binance USD-M, Based | Old order canceled, new order rejected | Same |
+A post-only order may add liquidity but cannot immediately trade against a
+resting order. A Quoter, the Actor that maintains resting quotes, defaults to
+`post_only: false`. On Crystal, UNIV3 and UNIV4, `requires_post_only` makes
+`post_only: true` mandatory for a Quoter.
 
-- On a venue that pipelines modifies (Hyperliquid), a modify can name the new
-  order of a modify not yet visible; it applies once that one has. Elsewhere
-  the old order must be resting when the modify is sent.
-- A cancel of the new order that arrives before the modify cancels both, and
-  on Hyperliquid every order of a chain of pending modifies.
+Even where the setting is optional, a post-only submit that would cross
+when it reaches the book is rejected. Repeated rejects can block a side or
+stop the Strategy mid-replay under the same
+[submit-reject policy](../architecture/prod-strategy-architecture.md#submit-rejects)
+as live trading.
 
-Fills are driven by market data:
+### Can a cancel precede the submit acknowledgment?
+
+On venues with `client_order_ids`, such as Binance and Hyperliquid, Monte
+can name the order as soon as it sends it. If a cancel reaches the simulator
+before the submit, the simulator removes the pending submit and emits
+`CancelAccepted`. The order never rests.
+
+On venues such as Kuru, KURU2, Coinbase and Kalshi, the Strategy must first
+receive the venue order ID in the acknowledgment. The order can fill while
+the Strategy waits. The [order manager](order-management.md#one-cancel-in-flight)
+enforces this restriction. A harness calling the simulator directly can send
+an early cancel on any instrument.
+
+### Can a Quoter reprice with one modify?
+
+The `modify` capability controls whether a Quoter can use
+`price_change_mode: modify`. Config validation checks this before replay.
+
+| Support | Examples | Quoter setting |
+| --- | --- | --- |
+| Supported | Binance, Hyperliquid, OKX, Kalshi, Based perpetuals | `modify` is available |
+| Post-only only | KURU2 | `modify` requires `post_only: true` |
+| Unsupported | Kuru, Coinbase, Lighter, Based Spot | Use `cancel_then_submit`, `cancel_and_submit` or `submit_then_cancel` |
+
+Based has an additional instrument check that rules out Spot. For venues
+without an order adapter the capability table defaults to allowing modifies.
+The instrument still needs a supported simulation model.
+
+### Does a rejected post-only modify leave the parent resting?
+
+If the child would cross at visibility, `rejected_modify_keeps_parent`
+determines whether the parent can still fill. This rule assumes the parent
+is still resting and the child has quantity left to place.
+
+| Parent outcome | Examples | Events in order |
+| --- | --- | --- |
+| Keeps resting | Crystal, Kalshi, OKX, Based perpetuals, venues without an order adapter | `CancelRejected` with the batch rollback reason, then `Rejected` |
+| Canceled | KURU2, Hyperliquid, Binance, Extended | `CancelAccepted`, then `Rejected` |
+
+### Do fills in flight reduce the replacement size?
+
+Suppose a Quoter asks to rest 5 units and the parent fills 3 before the
+modify arrives. On Kalshi, OKX, Binance USD-M and Based perpetuals,
+`modify_total_rule` makes the request specify a total including fills.
+The simulator adds fills already known at send time to the requested size.
+If the 3 units were unknown at send time, only 2 rest. If the Quoter already
+knew about them, all 5 rest. Binance Spot cancels and places a separate
+order, so it requests 5 in either case.
+
+If the parent is still resting but its cumulative fills have reached the
+new total, the venue determines how the modify ends.
+
+| Venue | Fills equal the total | Fills exceed the total |
+| --- | --- | --- |
+| Kalshi | Child accepted, then expired | Child rejected, parent keeps its remaining size |
+| OKX | Child accepted, then expired | Child accepted, then expired |
+| Binance USD-M, Based perpetuals | Parent canceled, child rejected | Parent canceled, child rejected |
+
+### Can another modify target a pending replacement?
+
+Hyperliquid allows [pipelined modifies](order-management.md#pipelined-modifies)
+through `modify_pipelining`. The Strategy can send a second modify naming the
+first child before the first modify is acknowledged. The simulator applies
+the second modify only after the first becomes visible. Elsewhere the
+Strategy waits for the replacement to rest before modifying it again.
+
+A cancel targeting the child that arrives before the modify cancels both
+parent and child. On Hyperliquid it cancels the entire pending chain.
+
+## Fills And Queue Priority
+
+Market data determines which resting orders fill. The
+[Simulator Fill Model](simulator-fill-model/README.md) describes the
+supported instruments and how the simulator estimates the quantity ahead
+of each order.
 
 - [Trades through](simulator-fill-model/README.md#trade-throughs) a simulated
   limit price fill eligible simulated orders.
 - Trades at the order's price fill it once its queue attachment is no longer
   ahead of it.
-- Order-by-order venues (Kuru, KURU2, Crystal): the simulated
+- On order-by-order venues such as Kuru, KURU2 and Crystal, the simulated
   order queues behind the venue's named orders.
-- Level venues (Binance, Bitget, Bybit, Coinbase, Gate, HelloTrade, Hyperliquid,
-  Kraken, Lighter, OKX) send levels, as images of every level or as changes to
-  the levels that moved. A simulated order keeps an estimate of the real
-  quantity ahead of it:
+- Level venues such as Binance and OKX send snapshots or changes to the
+  quantity at each price. A simulated order keeps an estimate of the real
+  quantity ahead of it.
   - Trades at its price take from that first.
   - A level drop that trades do not explain is a cancel, split by
     `level_queue_model` (default `"power"` with `level_cancel_ahead_exponent`);
     a rise joins behind.
-  - On Coinbase, Gate, and Hyperliquid, whose book can show a trade before the
-    trade arrives, a trade that follows the drop it explains takes the front of
-    the queue instead.
+  - On feeds where the book can update before the trade arrives, the
+    simulator can match a later trade to the earlier drop and take that
+    quantity from the front of the queue.
   - A level an image stops reaching is out of view, not empty: it holds what it
     last showed, and an order on it keeps its queue place. A trade priced
     through it fills it only up to the trade's quantity.
   - Full rules and each venue's measurements:
     [Simulator Fill Model](simulator-fill-model/level-venues.md).
-- Strategy simulation rejects a simulator on any other venue, including
-  Databento.
+- Strategy simulation rejects instruments without a supported model, including
+  Databento instruments.
 - A fully filled order is removed from the simulator, along with its pending
   cancels.
 - A passive fill pays the instrument's maker fee and any other fill its taker
-  fee, in bps of the fill's notional (quote value, `price × quantity`).
+  fee, in basis points of the fill's notional (quote value, `price × quantity`).
 
 ## Batch And Multi-Instrument Simulation
 
