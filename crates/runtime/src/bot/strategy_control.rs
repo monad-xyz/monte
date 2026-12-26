@@ -67,6 +67,10 @@ pub(crate) struct PendingControlCommand {
 pub(crate) enum StrategyControlCommand {
     SetMode {
         mode: String,
+        /// Why the mode changes, for the mode-change log. A control process
+        /// such as the risk monitor names itself here.
+        #[serde(default)]
+        reason: Option<String>,
     },
     SetDrawdownParams {
         drawdown_reduce: f64,
@@ -210,11 +214,11 @@ pub(crate) fn apply_control_command(
     command: &StrategyControlCommand,
 ) -> Result<&'static str, String> {
     match command {
-        StrategyControlCommand::SetMode { mode } => {
-            engine
-                .strategy
-                .state
-                .set_mode(parse_settable_mode(mode)?, "set by control command");
+        StrategyControlCommand::SetMode { mode, reason } => {
+            engine.strategy.state.set_mode(
+                parse_settable_mode(mode)?,
+                reason.as_deref().unwrap_or("set by control command"),
+            );
             Ok("mode updated")
         }
         StrategyControlCommand::SetDrawdownParams {
@@ -812,7 +816,7 @@ mod tests {
             .expect("matching control command is dispatched");
         assert!(matches!(
             pending.command,
-            StrategyControlCommand::SetMode { ref mode } if mode == "Stopped"
+            StrategyControlCommand::SetMode { ref mode, reason: None } if mode == "Stopped"
         ));
         pending
             .response_tx
@@ -837,6 +841,24 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         drop((reader, writer));
         listener_thread.join().unwrap();
+    }
+
+    /// `reason` is optional: an older client sends `set_mode` without it.
+    #[test]
+    fn set_mode_parses_with_and_without_a_reason() {
+        let parse = |payload: &[u8]| match parse_control_message(payload, "Strategy:test") {
+            ParsedControlMessage::Dispatch(command) => command,
+            _ => panic!("not dispatched"),
+        };
+        assert!(matches!(
+            parse(br#"{"strategy_id":"Strategy:test","command":"set_mode","mode":"Stopped"}"#),
+            StrategyControlCommand::SetMode { ref mode, reason: None } if mode == "Stopped"
+        ));
+        assert!(matches!(
+            parse(br#"{"strategy_id":"Strategy:test","command":"set_mode","mode":"Stopped","reason":"risk_monitor: drawdown"}"#),
+            StrategyControlCommand::SetMode { ref mode, reason: Some(ref reason) }
+                if mode == "Stopped" && reason == "risk_monitor: drawdown"
+        ));
     }
 
     #[test]

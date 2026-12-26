@@ -205,6 +205,9 @@ Controls are deliberately narrower than telemetry:
 - Drawdown parameter changes and the high-water mark reset are in-memory only.
   A raised `drawdown_reduce` or `drawdown_shutdown` is lost on restart unless
   the strategy artifact is regenerated.
+- An external [Risk Monitor](../operations/risk-monitor.md) process can also
+  put a strategy in `Stopped` mode through its control subject when cumulative
+  drawdown breaches the monitor's own limit.
 
 ## LiveViewer
 
