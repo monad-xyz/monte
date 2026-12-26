@@ -345,6 +345,20 @@ class QualityTests(unittest.TestCase):
             [(x["start_ns"], x["end_ns"], x["trades"]) for x in issues],
             [(a + (i + 3) * S, a + (i + 10) * S, 1) for i in ticks],
         )
+
+        # Deeper bids keep arriving, but nothing restores the ask until `end`.
+        def depletion(end):
+            deeper = [row(i, depth=True) for i in range(10, end, 10)]
+            return [row(0), row(0, trade=True, price=102), *deeper, *[row(i) for i in range(end, 600, 10)]]
+
+        with patch.object(avro, "_encode_canonical_event", lambda data: data):
+            avro._write_avro_ocf(path, {"avro.schema": schema}, depletion(59))
+        report = self.stage()
+        self.assertTrue(report["approved"], report)
+        (issue,) = report["feeds"][name]["issues"]
+        self.assertEqual((issue["kind"], issue["severity"], issue["end_ns"]), ("depleted_book", "warning", a + 59 * S))
+        check(depletion(60), "depleted_book", a + 60 * S)
+
         one_sided = [row(0, invalid=True), row(5, trade=True, price=102), *[row(i) for i in ticks if i]]
         check(one_sided, "invalid_book", a + 10 * S)
 

@@ -194,8 +194,9 @@ def _classify(spec, results):
                 severity="failure",
                 decision="reject",
             )
-            if issue["kind"] == "depleted_book":
-                # Trades outran the recorded depth. The recording is sound.
+            if issue["kind"] == "depleted_book" and b - a < policy["gap_ns"]:
+                # Trades outran the recorded depth. A working feed restores
+                # the side soon after, so a longer gap means it stalled.
                 issue.update(severity="warning", decision="review")
             if issue["kind"] != "unchanged_bbo":
                 continue

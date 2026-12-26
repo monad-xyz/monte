@@ -464,7 +464,7 @@ or policy semantics. Use default replay channels and standard engine seeding.
 | `segment_gap` | Check every primary. Allow up to five seconds between segments and less than one second at each edge for rotation timing. Replacements need uninterrupted coverage. |
 | `packet_gap` | Fail if no packets arrive or silence exceeds `gap_ns` (60 seconds), including the edges. |
 | `invalid_book` | Require a valid starting book and valid state after each packet. Both sides need finite positive prices and quantities, with bid below ask. Judged on the recorded book, before the engine applies trades to it. |
-| `depleted_book` | Warn when the recorded book is valid but trades took every recorded level on one side, as a sweep can on a shallow feed. Signals and strategies see no best price there until the next book update. |
+| `depleted_book` | Warn when the recorded book is valid but trades took every recorded level on one side, as a sweep can on a shallow feed. Signals and strategies see no best price there until a book update restores that side. Fail if that takes `gap_ns` (60 seconds) or longer, since the book feed has probably stalled. |
 | `stale_book_packet` | Check the last timestamped book update against receipt in both directions using `gap_ns`. Check the seed at initialization. A deeper update alone cannot clear a stale best quote. |
 | `time_regression` or `reader_error` | Fail if replay time moves backward or the recording cannot be read. |
 | `unchanged_bbo` | Check whether both best prices and both quantities stay fixed for at least `flat_ns` (300 seconds). BBO means best bid and offer, another name for best bid and ask. |
