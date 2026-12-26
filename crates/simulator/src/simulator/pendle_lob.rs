@@ -42,6 +42,9 @@ const YEAR_NS: f64 = 365.0 * 86_400.0 * 1_000_000_000.0;
 const APY_BUCKET_SCALE: f64 = 100_000.0;
 /// Minimum positive quantized APY bucket (`0.001%`) so keys stay strictly in `(0, 1)`.
 const MIN_QUANTIZED_APY: f64 = 1.0 / APY_BUCKET_SCALE;
+/// How old a book image's prices can be on receipt. Images arrive up to about
+/// 9 s apart, so a refreshed clock reaches us that late.
+const MAX_PRICE_AGE_NS: Timestamp = 10_000_000_000;
 /// Saturated lower bound in `(0, 1)` when implied APY overflows `f64` near
 /// maturity on `PT`. Strictly below every finite APY key.
 const MIN_SATURATED_KEY: f64 = f64::MIN_POSITIVE;
@@ -174,6 +177,20 @@ impl PendleLobModel {
             PendleLobKind::Pt => pt_at_to,
             PendleLobKind::Yt => 1.0 - pt_at_to,
         }
+    }
+
+    /// Whether a trade printed at `print` has the implied APY of a `price` shown
+    /// at `from_ts`, which the server computed up to [`MAX_PRICE_AGE_NS`] earlier.
+    pub(super) fn prints_at(
+        self,
+        price: f64,
+        from_ts: Timestamp,
+        print: f64,
+        ts: Timestamp,
+    ) -> bool {
+        let newest = self.implied_price_at(price, from_ts, ts);
+        let oldest = self.implied_price_at(price, from_ts.saturating_sub(MAX_PRICE_AGE_NS), ts);
+        print >= newest.min(oldest) - f64::EPSILON && print <= newest.max(oldest) + f64::EPSILON
     }
 }
 
@@ -426,10 +443,11 @@ impl PendleLobState {
         for slice in &bucket.slices {
             let visible = (slice.quantity - skip.max(0.0)).max(0.0);
             skip -= slice.quantity;
-            let projected = model.implied_price_at(slice.price, self.pricing_timestamp(ts), ts);
-            if slice.price == print || (projected - print).abs() <= f64::EPSILON {
+            let pricing_ts = self.pricing_timestamp(ts);
+            if slice.price == print || model.prints_at(slice.price, pricing_ts, print, ts) {
                 return (removed + size.min(visible), Some(slice.price));
             }
+            let projected = model.implied_price_at(slice.price, pricing_ts, ts);
             if !limit_price_crosses_resting(key.side(), projected, print) {
                 break;
             }

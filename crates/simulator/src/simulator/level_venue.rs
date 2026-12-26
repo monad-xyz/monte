@@ -432,15 +432,10 @@ impl OrderBookExchangeSimulator {
             .map(|(id, order)| {
                 let limit = match (self.queue_model, pendle_print) {
                     (QueueModel::PendleLob(model), Some((print, ts))) => {
-                        let projected =
-                            model.implied_price_at(order.price, order.queue_pricing_ts, ts);
-                        // Independently rounded PT prices (and their YT complements)
-                        // can differ by a last bit after projecting the same rate.
-                        if ts != order.queue_pricing_ts && (projected - print).abs() <= f64::EPSILON
-                        {
+                        if model.prints_at(order.price, order.queue_pricing_ts, print, ts) {
                             print
                         } else {
-                            projected
+                            model.implied_price_at(order.price, order.queue_pricing_ts, ts)
                         }
                     }
                     _ => price,

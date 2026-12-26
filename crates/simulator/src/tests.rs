@@ -6999,6 +6999,68 @@ mod pendle_lob_priority {
     fn control_prompt_print() {
         check_delay(0);
     }
+
+    /// The sUSDe book of 16 December 2026: priced at `PRICED`, received 3.9 s later.
+    #[test]
+    fn prints_match_a_level_priced_before_its_receipt() {
+        const EXPIRY: Timestamp = 1_801_094_400 * SEC;
+        const PRICED: Timestamp = 1_797_428_167 * SEC;
+        const RECEIVED: Timestamp = 1_797_428_170_915_219_357;
+        let (bid, ask) = (0.994180022700931, 0.994597456466263);
+        let filled = [
+            ("PT", Side::Buy, bid),
+            ("PT", Side::Sell, ask),
+            ("YT", Side::Buy, 1.0 - ask),
+            ("YT", Side::Sell, 1.0 - bid),
+        ]
+        .map(|(kind, side, level)| {
+            let id = InstrumentId::from(format!("PENDLELOB.143.{kind}_SUSDE_28JAN2027_9BF15C"));
+            let config = OrderBookExchangeSimulatorConfig::new(0, 0)
+                .with_fees(monte_execution::FeeBps::new(0.0, 5.0).unwrap());
+            let mut sim = OrderBookExchangeSimulator::new(id.clone(), config);
+            let (bid, ask) = if kind == "PT" {
+                (bid, ask)
+            } else {
+                (1.0 - ask, 1.0 - bid)
+            };
+            sim.on_book_snapshot(&BookSnapshot {
+                instrument: id.clone(),
+                timestamp: RECEIVED,
+                bids: vec![monte_core::BookLevel::new(bid, 1000.0).into()],
+                asks: vec![monte_core::BookLevel::new(ask, 1000.0).into()],
+                curves: None,
+            });
+            let print = |block: Timestamp, size| {
+                let years = (EXPIRY - block) as f64 / (EXPIRY - PRICED) as f64;
+                let price = match kind {
+                    "PT" => libm::pow(level, years),
+                    _ => 1.0 - libm::pow(1.0 - level, years),
+                };
+                let taker = if side == Side::Buy {
+                    Side::Sell
+                } else {
+                    Side::Buy
+                };
+                let trade = TradeUpdate::new(block + SEC, taker, price, size);
+                let mut update = MarketDataUpdate::trade_update(id.clone(), trade);
+                update.header.venue_timestamp_ns = Some(block);
+                update
+            };
+            sim.on_market_data_update(&print(PRICED + 20 * SEC, 100.0));
+            let mut order = submit_request("behind-900", id.as_str(), side);
+            order.timestamp = PRICED + 22 * SEC;
+            order.price = level;
+            order.quantity = 50.0;
+            order.post_only = true;
+            sim.submit(order).unwrap();
+            sim.advance_to(PRICED + 22 * SEC);
+            let _ = sim.poll_order_events();
+            sim.on_market_data_update(&print(PRICED + 30 * SEC, 925.0));
+            fills(&mut sim).iter().map(|(_, size)| size).sum::<f64>()
+        });
+        assert_eq!(filled, [25.0; 4]);
+    }
+
     #[test]
     fn delayed_print_preserves_queue() {
         check_delay(10 * SEC);
