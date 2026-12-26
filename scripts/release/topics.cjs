@@ -16,11 +16,11 @@ const OTHER = 'Other';
 
 // In the order the release notes list them, with `-` for `_` in scopes.
 const SCOPES_BY_TOPIC = {
-  'Strategy & Runtime': `strategy runtime execution actors quoter live post-trade
+  'Strategy & Runtime': `strategy runtime execution actors quoter live post-trade markouts
     valuation risk-monitor nats locks config core`,
   Signals: `signals signal engine expression signal-sampling sampling fitting
     fit-signals`,
-  Simulator: 'simulator simulation sim replay feed-replay candles markouts',
+  Simulator: 'simulator simulation sim replay feed-replay candles',
   Venues: `venues market-data market-data-quality segments recorder finalizer backfill market-data-backfill feed
     historical-data funding stats market-stats evm onchain clmm contracts
     afperps`,

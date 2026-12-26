@@ -4,7 +4,10 @@ const assert = require('node:assert/strict');
 const {spawnSync} = require('node:child_process');
 const path = require('node:path');
 const test = require('node:test');
-const {titleError} = require('./check-pr-title.cjs');
+const {parseConventionalCommits} = require('release-please/build/src/commit');
+const config = require('../../release-please-config.json');
+const {ByTopicChangelogNotes} = require('./changelog-notes.cjs');
+const {releaseNotesPlace, titleError} = require('./check-pr-title.cjs');
 
 test('accepts Conventional Commit titles with listed scopes', () => {
   for (const title of [
@@ -30,6 +33,44 @@ test('rejects a scope that is not listed, wherever it comes', () => {
   assert.match(titleError('fix(README): x'), /^Unknown scope: "readme"\n/);
 });
 
+test('requires a scope on the types the release notes list', () => {
+  for (const type of ['feat', 'fix', 'perf']) {
+    assert.match(titleError(`${type}: x`), /needs a scope/, type);
+    assert.match(titleError(`${type}!: x`), /needs a scope/, type);
+  }
+});
+
+test('says where the release notes list a title, as they do', async () => {
+  const places = {
+    'feat(okx): x': {topic: 'Venues', section: 'Features'},
+    'fix(markouts): x': {topic: 'Strategy & Runtime', section: 'Bug Fixes'},
+    'perf(replay,okx): x': {topic: 'Simulator', section: 'Performance'},
+    'revert(signals): x': {topic: 'Signals', section: 'Reverts'},
+    'feat(live-viewer)!: x': {topic: 'Tools', section: 'Features'},
+    'refactor(signals)!: x': {topic: 'Signals', section: 'Refactoring'},
+    'docs(okx): x': null,
+    'test: x': null,
+    'Revert "feat(okx): x"': null,
+  };
+  for (const [title, place] of Object.entries(places)) {
+    assert.deepEqual(releaseNotesPlace(title), place, title);
+    const commits = parseConventionalCommits([{sha: 'a'.repeat(40), message: title, files: []}]);
+    const notes = commits.length
+      ? await new ByTopicChangelogNotes().buildNotes(commits, {
+          owner: 'o',
+          repository: 'r',
+          version: '1.0.0',
+          previousTag: 'v0.9.0',
+          currentTag: 'v1.0.0',
+          targetBranch: 'main',
+          changelogSections: config['changelog-sections'],
+        })
+      : '';
+    const headings = [...notes.matchAll(/^###+ (?!⚠)(.*)$/gm)].map(match => match[1]);
+    assert.deepEqual(headings, place ? [place.topic, place.section] : [], title);
+  }
+});
+
 test('rejects titles that are not Conventional Commits', () => {
   for (const title of [
     '',
@@ -51,7 +92,9 @@ test('the command reads PR_TITLE and fails on a bad one', () => {
       env: {...process.env, PR_TITLE: title},
       encoding: 'utf8',
     });
-  assert.equal(run('fix(segments): x').status, 0);
+  const passed = run('fix(segments): x');
+  assert.equal(passed.status, 0);
+  assert.match(passed.stdout, /^::notice title=Release notes::Listed under Venues → Bug Fixes\./m);
   const failed = run('fix(sync): x');
   assert.equal(failed.status, 1);
   assert.match(failed.stderr, /choosing-a-commit-scope\.md[^]*Received: "fix\(sync\): x"/);

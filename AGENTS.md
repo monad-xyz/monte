@@ -7,6 +7,7 @@
 - Use common types such as `feat`, `fix`, `docs`, `test`, `refactor`, `chore`, `perf`, `ci`, and `build`.
 - To choose the scope for a commit or PR title, follow
   [Choosing a commit scope](docs/checklists/choosing-a-commit-scope.md).
+  `feat`, `fix`, and `perf` PR titles must have one.
 - Include extra detail in the commit body when useful.
 - Favor bullet points on subsequent lines.
 - Explain both what changed and why when the context is not obvious.

@@ -26,8 +26,19 @@ tracks finished uploads could be titled:
    important first: `fix(strategy,post-trade): …`. Don't add a space after the
    comma: the PR title check rejects it. If you need three, use a broader scope
    or split the PR.
-4. **Leave the scope out** if nothing fits and the change won't appear in the
-   release notes, as in `test: …`.
+4. **Leave the scope out** only if nothing fits and the change won't appear in
+   the release notes, as in `test: …`. The PR title check requires a scope on
+   `feat`, `fix`, and `perf`.
+
+Some scopes are easy to confuse. The code's location often points to the wrong
+one:
+
+| The change affects | Use | Not |
+| --- | --- | --- |
+| Only simulation, including code in `crates/runtime` | `simulator` | `runtime` |
+| Only one or two venues, including code shared by all of them | Their names, such as `bybit,bitget` | `runtime`, `live` |
+| Only how recorded data is read back, even for one venue | `replay` | The venue's name |
+| Only recorders | `recorder` | `live` |
 
 Write scopes in lowercase with hyphens: `market-data`, not `market_data`.
 
@@ -35,8 +46,8 @@ Write scopes in lowercase with hyphens: `market-data`, not `market_data`.
 
 The type decides whether a change is listed in the
 [release notes](../operations/deployment.md#releases): only `feat`, `fix`,
-`perf`, and `revert` are. The first scope decides its topic, the heading it
-appears under. So `docs(agents): …` is not listed, but `fix(release): …` is
+`perf`, and `revert` are, plus any breaking change (`!`). The first scope
+decides its topic, the heading it appears under. So `docs(agents): …` is not listed, but `fix(release): …` is
 listed under Other.
 
 `scripts/release/topics.cjs` lists every scope and its topic. The release notes
@@ -47,11 +58,12 @@ test checks that the two agree.
 | --- | --- | --- |
 | Strategy & Runtime | `strategy` | Strategy configuration and behavior |
 | | `actors`, `quoter` | Actors in general, or the Quoter alone |
-| | `runtime` | The live trading process |
+| | `runtime` | The live trading process, for any venue |
 | | `nats` | The NATS messaging that recorders, strategies, and LiveViewer share: connections, logins, and server setup |
 | | `execution` | Order tracking and requests shared by venues |
 | | `risk-monitor` | The separate process that watches strategies' drawdown, their loss from peak PnL |
 | | `post-trade` | Records of orders and fills, and their analysis |
+| | `markouts` | How far the price moves after a fill, a measure of fill quality ([markout](../core-workflow/post-trade-analysis.md#fill-edge-vs-markouts)) |
 | Signals | `signals` | Signals and their calculations |
 | | `engine` | The engine that updates Signals |
 | | `signal-sampling` | The tool that writes Signal values to a table |
@@ -93,4 +105,6 @@ The PR title check rejects a scope that isn't listed. To add one, in the same PR
 
 The PR title becomes the commit title on `main`, so check its scope even if
 your branch's commits are right. CI checks the title's format and that every
-scope is listed, but not whether the scope fits the change.
+scope is listed, but not whether the scope fits the change. When it passes, its
+summary page shows where the release notes will list the PR, such as
+**Venues → Bug Fixes**. If that looks wrong, change the first scope.
