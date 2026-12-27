@@ -3329,7 +3329,7 @@ class StrategySimulationTests(unittest.TestCase):
         self,
         output: SimulationOutput,
         *,
-        latency_model: ConstantReceive | ConstantVenue = receive_latency(0),
+        latency_model: ConstantReceive | ConstantVenue | None = None,
         baseline_edge_bps: float = 0.5,
         pnl_mark_resume_delay_seconds: float = 0,
         iterations_max: int = 3,
@@ -3370,7 +3370,7 @@ class StrategySimulationTests(unittest.TestCase):
             output=output,
             simulator=SimulatorConfig(
                 "KURU2.MONUSDC",
-                latency_model=latency_model,
+                latency_model=latency_model or receive_latency(0),
             ),
             instruments=["KURU2.MONUSDC", "COINBASE.MONUSD"],
             tick_sizes={"KURU2.MONUSDC": 0.000001},
