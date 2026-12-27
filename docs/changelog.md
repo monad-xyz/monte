@@ -35,7 +35,7 @@ Daily changes to **monte**, grouped by merge date. Each day starts at midnight P
 - **[Pendle yield and maturity](core-workflow/build-a-strategy.md#yield-in-pendle-simulations)** count toward simulated PnL when you set `include_yield=True` ([#1163](https://github.com/monad-xyz/monte/pull/1163)).
 
 #### Bug Fixes
-- **[Pendle simulations](venues/market-data/pendle.md#simulation)** now fill resting orders and use up liquidity as the contracts do. Rerun earlier Pendle backtests, since their results are not comparable ([#1135](https://github.com/monad-xyz/monte/pull/1135)).
+- **[`PENDLELOB`](venues/market-data/pendle-lob.md#simulation) simulations** now fill resting orders as the contracts do. Both `PENDLELOB` and [`PENDLE` AMM](venues/market-data/pendle.md#simulation) simulations now track consumed liquidity more accurately. Rerun earlier Pendle backtests, since their results are not comparable ([#1135](https://github.com/monad-xyz/monte/pull/1135)).
 - **[Relative output directories](core-workflow/build-a-strategy.md#outputs)** now work from any working directory. Previously, a simulation started outside the repo could return an earlier run’s results ([#1210](https://github.com/monad-xyz/monte/pull/1210)).
 - **Simulation runs** no longer fail with a fill count mismatch when they end before a fill reaches the Strategy. One such case could lose the summaries of a whole batch ([#1257](https://github.com/monad-xyz/monte/pull/1257)).
 
@@ -79,6 +79,7 @@ Daily changes to **monte**, grouped by merge date. Each day starts at midnight P
 - **[Aftermath](venues/order-entry/aftermath-perps.md)** resumes trading after a gas top-up without a restart ([#1169](https://github.com/monad-xyz/monte/pull/1169)).
 - **[Quoter](concepts/actors/quoter.md) levels** with a `level_spacing` such as 0.03 or 0.3 now land exactly on venue prices, which corrects their simulated queue position ([#1258](https://github.com/monad-xyz/monte/pull/1258)).
 - **[QFEX simulations](venues/order-entry/qfex.md)** now refuse to modify partially filled orders, as the venue does ([#1227](https://github.com/monad-xyz/monte/pull/1227)).
+- **[Extended](venues/market-data/extended.md)** recorders no longer stop before recording anything when they have nine or more markets ([#1255](https://github.com/monad-xyz/monte/pull/1255)).
 - **[Databento](venues/market-data/databento.md)** recorders keep running when a record arrives late ([#1174](https://github.com/monad-xyz/monte/pull/1174)).
 - **[Remote signal sampling](core-workflow/signal-sampling.md#samplers)** rejects `EndSampler` in sharded runs, which previously returned no row ([#1224](https://github.com/monad-xyz/monte/pull/1224)).
 - **[Funding collection](operations/data-backfill/README.md#collection-health)** keeps QFEX days whose rates repeat only because of rounding. Its health check no longer fails on gaps older than a week ([#1263](https://github.com/monad-xyz/monte/pull/1263), [#1264](https://github.com/monad-xyz/monte/pull/1264)).
