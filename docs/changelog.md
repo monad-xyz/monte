@@ -49,7 +49,7 @@ Changes from before the first release, `v0.1.0`, are grouped by the day they mer
 ### Simulator
 
 #### Features
-- **[Pendle limit order fees](venues/market-data/pendle-lob.md#simulation)** can now follow the contract’s formula. Set `fees_bps` to the market’s annual rate, such as `{"taker_per_year": 20.16}`. Fills also settle in whole token units on markets with 6 decimals ([#1292](https://github.com/monad-xyz/monte/pull/1292)).
+- **[Pendle limit order fees](venues/market-data/pendle-lob.md#simulation)** can now follow the contract’s formula. In the instrument’s `fees_bps` entry, set `taker_per_year` to the market’s annual rate, such as `20.16`. Fills also settle in whole token units on markets with 6 decimals ([#1292](https://github.com/monad-xyz/monte/pull/1292)).
 - **[`PendleFrontQueue`](concepts/simulator-fill-model/level-venues.md#pendle-lob-apy-keyed-levels)** puts simulated `PENDLELOB` orders ahead of others at the same rate. Compare it with the default, which puts them behind, to see how much a result depends on queue position ([#1291](https://github.com/monad-xyz/monte/pull/1291)).
 
 #### Bug Fixes
@@ -200,7 +200,7 @@ Changes from before the first release, `v0.1.0`, are grouped by the day they mer
 - **[Bullet](venues/market-data/bullet.md)** perpetual futures can be recorded and replayed for Signals. Order entry and simulation are not supported ([#1234](https://github.com/monad-xyz/monte/pull/1234)).
 
 #### Bug Fixes
-- **[Lighter](venues/market-data/lighter.md) books** no longer subtract trades that the book already shows, which can change Signal values and simulation results ([#1229](https://github.com/monad-xyz/monte/pull/1229)).
+- **[Lighter](venues/market-data/lighter.md) books** no longer subtract trades that the book already shows, which can change Signal values and simulation results. Set [`trades_lead_the_book: true`](concepts/strategies/config.md#trades_lead_the_book) to replay monte recordings from before 2026-12-13 ([#1229](https://github.com/monad-xyz/monte/pull/1229)).
 - **[Polymarket](venues/order-entry/polymarket.md) taker fills** across several prices are now booked at their average price ([#1133](https://github.com/monad-xyz/monte/pull/1133)).
 - **[Binance USD-M](venues/order-entry/binance.md), [Bybit](venues/order-entry/bybit.md), and [Based](venues/order-entry/based.md) cancels** now wait for the fill when the venue says the order is already gone. Repeated cancels could previously shut down the Strategy ([#1241](https://github.com/monad-xyz/monte/pull/1241)).
 - **[Uniswap v3](venues/order-entry/univ3.md) and [v4](venues/order-entry/univ4.md) IOCs** now expire when the pool has already passed their limit, and so does the unfilled part of a partial fill. Redeploy `MonteClmmExecutor` to get the first fix ([#1226](https://github.com/monad-xyz/monte/pull/1226), [#1228](https://github.com/monad-xyz/monte/pull/1228)).
