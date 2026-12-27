@@ -58,6 +58,7 @@ impl BookSidePricer for RestingQuantityPricer {
         BookReach {
             levels: self.levels,
             bps: self.max_depth_bps,
+            ..BookReach::BEST
         }
     }
 }

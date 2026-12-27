@@ -222,6 +222,8 @@ that tries fails to load, with an error that names the Signal:
   until they fill their target, however far that is, so they need every level.
 - **A number of levels** can't be more than 20, the number that is never
   trimmed.
+  With `exclude_own_orders`, a `BookField` skips levels that hold only your own
+  orders, up to 15 of them, so its `level` can't be more than 4 (the fifth best).
 
 To fix it, limit the Signal, raise `max_book_depth_bps`, or set it to `0`.
 Prefer limiting the Signal: it keeps the book small, and a stray order far from

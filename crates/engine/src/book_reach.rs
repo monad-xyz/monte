@@ -47,11 +47,18 @@ impl fmt::Display for BookReachError {
                     reach.bps
                 )?;
             } else {
+                write!(f, "{} levels deep", reach.levels)?;
+                if reach.own_levels > 0 {
+                    write!(
+                        f,
+                        " (up to {} of them in place of levels that hold only our own orders)",
+                        reach.own_levels
+                    )?;
+                }
                 write!(
                     f,
-                    "{} levels deep, but the feed keeps only {kept_bps} bps from the midpoint, \
-                     which can be as few as {MIN_RETAINED_LEVELS} levels: read fewer levels, or set",
-                    reach.levels
+                    ", but the feed keeps only {kept_bps} bps from the midpoint, \
+                     which can be as few as {MIN_RETAINED_LEVELS} levels: read fewer levels, or set"
                 )?;
             }
             write!(
@@ -190,6 +197,32 @@ mod tests {
              or set feed_settings.COINBASE.BTCUSD.max_book_depth_bps (0 keeps every level)"
         );
         assert_eq!(check(field(20), json!({"max_book_depth_bps": 0})), Ok(()));
+    }
+
+    #[test]
+    fn excluding_our_orders_counts_the_levels_they_may_fill() {
+        let excluding = |mut signal: Value| {
+            signal["instrument"] = json!("COINBASE.BTCUSD");
+            signal["exclude_own_orders"] = json!(true);
+            signal
+        };
+        let field = |level: usize| {
+            excluding(json!({
+                "type": "BookField", "side": "bid", "field": "price", "level": level,
+            }))
+        };
+        for kind in ["Midpoint", "Microprice"] {
+            assert_eq!(check(excluding(json!({"type": kind})), json!({})), Ok(()));
+        }
+        assert_eq!(check(field(4), json!({})), Ok(()));
+        assert_eq!(
+            check(field(5), json!({})).unwrap_err(),
+            "signal Signal:x reads the COINBASE.BTCUSD book 21 levels deep (up to 15 of them in \
+             place of levels that hold only our own orders), but the feed keeps only 200 bps from \
+             the midpoint, which can be as few as 20 levels: read fewer levels, or set \
+             feed_settings.COINBASE.BTCUSD.max_book_depth_bps (0 keeps every level)"
+        );
+        assert_eq!(check(field(5), json!({"max_book_depth_bps": 0})), Ok(()));
     }
 
     #[test]

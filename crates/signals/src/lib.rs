@@ -120,6 +120,9 @@ impl MarketDataUpdateFilter {
 pub struct BookReach {
     /// Levels from the best price, so `1` reads the best level only.
     pub levels: usize,
+    /// How many of `levels` are there only to replace levels that hold
+    /// nothing but our own orders.
+    pub own_levels: usize,
     /// Distance from the best price, in basis points. Infinite for a signal
     /// that walks the book until it fills its target.
     pub bps: f64,
@@ -128,6 +131,7 @@ pub struct BookReach {
 impl BookReach {
     pub const BEST: Self = Self {
         levels: 1,
+        own_levels: 0,
         bps: 0.0,
     };
 

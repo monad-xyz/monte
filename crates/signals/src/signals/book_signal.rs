@@ -5,7 +5,7 @@ use monte_config::SignalConfig;
 use monte_core::{InstrumentId, SignalId};
 use monte_feed::{Feed, FeedBookUpdate, FeedMultiLevelBookUpdate};
 
-use crate::own_orders::AdjustedBook;
+use crate::own_orders::{AdjustedBook, raw_depth};
 use crate::{
     BookReach, BuildError, Signal, SignalContext, SignalUpdate, SignalValue, required_id,
     required_string_param,
@@ -104,7 +104,15 @@ impl<R: BookReader, const EXCLUDE_OWN: bool> Signal for BookSignal<R, EXCLUDE_OW
 
     fn book_reach(&self) -> BookReach {
         let [bid, ask] = self.reader.adjusted_depth();
-        BookReach::levels(bid.max(ask))
+        let levels = bid.max(ask);
+        if EXCLUDE_OWN {
+            BookReach {
+                own_levels: raw_depth(levels) - levels,
+                ..BookReach::levels(raw_depth(levels))
+            }
+        } else {
+            BookReach::levels(levels)
+        }
     }
 
     fn on_book_update(&mut self, ctx: &SignalContext, event: &FeedBookUpdate) -> SignalUpdate {

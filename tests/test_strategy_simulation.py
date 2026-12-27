@@ -15,6 +15,7 @@ import unittest
 from unittest import mock
 from typing import Any
 
+from monte.fitting import load_signal
 from monte.signal_sampling import (
     BookSampler,
     SignalSampling,
@@ -1994,6 +1995,10 @@ class StrategySimulationTests(unittest.TestCase):
             self.skipTest("cargo is required to run the Rust simulation backend")
 
         expected_dir = self.FIXTURES / "simulations/kuru2_monusdc_20261204_multi_strategy"
+        for strategy_path in sorted(expected_dir.glob("*/strategy.json")):
+            # The simulator takes any signal ID, but the signal viewer rejects
+            # one that does not match its parameters.
+            load_signal(strategy_path)
         expected_config = json.loads((expected_dir / "simulation.json").read_text())
         self.assertEqual(expected_config["start_ns"], 1_796_396_400_000_000_000)
         self.assertEqual(expected_config["end_ns"], 1_796_396_700_000_000_000)
