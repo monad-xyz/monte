@@ -62,11 +62,7 @@ impl HistoricalSignalSamplingRun {
         market_data.apply_feed_settings(&config.feed_settings);
         market_data.check_book_reach()?;
         #[cfg(feature = "profiling")]
-        let market_data = {
-            let mut market_data = market_data;
-            market_data.set_profiling_enabled(profiling_enabled);
-            market_data
-        };
+        market_data.set_profiling_enabled(profiling_enabled);
         let mut signal_sampling = SignalSamplingProcess::new(&config, start_ns, end_ns)?;
         signal_sampling.resolve_signal_indices(&market_data)?;
         // The graph builds a notification for every changed signal it emits, so
