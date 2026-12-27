@@ -157,7 +157,7 @@ fn check_order(
     let feed_is_seeded = market_data
         .feeds
         .get(packet.instrument())
-        .is_some_and(monte_feed::Feed::is_valid);
+        .is_some_and(monte_feed::Feed::is_seeded);
     match silence.check_packet_order(packet, feed_is_seeded) {
         PacketOrderDecision::Keep => Ok(()),
         PacketOrderDecision::DropOutOfOrder(report) => Err(report),

@@ -1,7 +1,8 @@
 //! Shared shape of the signals that price a side of the book
 //! (`PriceForSize`, `PriceForNotional`, `PriceForRestingQuantity`): they
 //! subscribe to one instrument's book and emit the bid price, the ask price,
-//! or their mean, differing only in how one side is priced.
+//! or their mean, differing only in how one side is priced. Each is invalid
+//! while the runtime holds its feed stale or gapped (`Feed::is_marked`).
 
 use monte_config::SignalConfig;
 use monte_core::{InstrumentId, Side, SignalId};
@@ -59,6 +60,9 @@ impl<P: BookSidePricer> BookPriceSignal<P> {
     }
 
     fn update_from_book(&mut self, ctx: &SignalContext, feed: &Feed) -> SignalUpdate {
+        if feed.is_marked() {
+            return self.set_number_and_validity(None);
+        }
         let bid_price = || self.pricer.price(ctx, feed, Side::Buy);
         let ask_price = || self.pricer.price(ctx, feed, Side::Sell);
         let next = match self.metric {

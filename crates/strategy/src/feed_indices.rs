@@ -157,8 +157,16 @@ impl FeedIndices {
         (self.in_engine(market_data).iter())
             .zip(&self.requires_book)
             .any(|(index, &requires_book)| {
-                requires_book && index.is_some_and(|index| !market_data.feeds.at(index).is_valid())
+                requires_book && index.is_some_and(|index| !market_data.feeds.at(index).is_seeded())
             })
+    }
+
+    /// Whether a feed of the strategy's is marked stale or gapped in
+    /// `market_data`: held by the runtime for late data, silence or lost
+    /// messages, rather than unseeded or crossed.
+    pub(crate) fn any_marked(&self, market_data: &MarketDataEngine) -> bool {
+        (self.in_engine(market_data).iter())
+            .any(|index| index.is_some_and(|index| market_data.feeds.at(index).is_marked()))
     }
 
     /// Whether every feed lets the Actors run in `market_data`, the
@@ -198,7 +206,7 @@ impl FeedIndices {
                     && market_data
                         .feeds
                         .get(instrument)
-                        .is_none_or(|feed| !feed.is_valid() || feed.is_crossed())
+                        .is_none_or(|feed| !feed.is_seeded() || feed.is_crossed())
             })
             .collect()
     }

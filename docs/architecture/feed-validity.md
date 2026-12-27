@@ -54,7 +54,15 @@ While any feed blocks the strategy, the following rules apply.
 
 - The engine skips quote evaluation and handles cancellations itself.
 - The strategy continues to estimate profit and loss (PnL) on positions
-  it already holds, even if the underlying market data is stale.
+  it already holds, even if the underlying market data is stale. A Signal
+  that reads the held feed's book, such as the `Midpoint` or `Microprice`
+  a strategy marks PnL with, is invalid while the feed is stale or gapped.
+  A feed hold therefore values the
+  position at the marks of the last cycle that had them, instead of
+  pausing for missing mark coverage as an invalid mark does on its own
+  (see [`pnl_mark_resume_delay_seconds`](../concepts/strategies/config.md#pnl-monitor)):
+  the hold has cancelled every order already, and the pause would only
+  hold the requote back once the feed recovers.
 - The strategy keeps its mode. On the first cycle after all requirements
   are met, it evaluates Actors without waiting for a change in a Signal
   (an input to an Actor's decision). This lets it resume quoting immediately
@@ -455,9 +463,11 @@ that feed:
 - Neither not yet seeded nor crossed holds the strategy back, nor cancels
   anything, and the feed is not listed as unseeded. Order events keep waking
   Actors.
-- Its updates are still applied, and its Signals read the book as it is. A
-  Signal that needs both sides is invalid while one is missing, and an Actor
-  valued by it acts as on any invalid valuation.
+- Its updates are still applied, and its Signals read the book as it is,
+  unless the feed is marked stale or gapped, which holds the strategy and
+  takes those Signals invalid. A Signal that needs both sides is invalid
+  while one is missing, and an Actor valued by it acts as on any invalid
+  valuation.
 - An Actor quoting its instrument runs while the book has no levels, against
   an empty book, once the feed has shown any book data, which a snapshot
   with no levels counts as. The first frame wakes the Actor even when its
@@ -472,6 +482,15 @@ that feed:
 
 ## Where validity shows
 
+- **Signals**: a Signal that reads a feed's book (`Midpoint`, `Microprice`,
+  `BookField`, the `PriceFor*` family, the passive flow Signals) is invalid
+  while the feed is marked stale or gapped, and so is whatever is built on
+  it, under the usual [validity rules](../signals/README.md#validity-as-a-first-class-output).
+  An unseeded or crossed book is left to the Signal: it reads an unseeded
+  book as it is, which [a book the strategy does not need](#a-book-the-strategy-does-not-need)
+  relies on, and a `Midpoint` of a crossed book is invalid where a
+  `BookField` still reads its level. The signal runner's outputs and a
+  strategy's reported PnL marks are blank through a hold.
 - **Strategy status** (`strategy.<id>.status`): `feeds_valid`, and a `feeds`
   list with `requires_book`, `valid`, `stale`, `crossed`, and `gapped` per instrument.
 - **Viewer**: a held strategy is badged `crossed`, `stale`, `gapped`, or

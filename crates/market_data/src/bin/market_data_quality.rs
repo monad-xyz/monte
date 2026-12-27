@@ -241,7 +241,7 @@ fn scan(q: &Request) -> Result<Value> {
         }
         let top = match (actual, quoted) {
             ([Some(b), Some(a)], [Some(bid), Some(ask)])
-                if recorded.feeds.get(&id).unwrap().is_valid()
+                if recorded.feeds.get(&id).unwrap().is_seeded()
                     && b[0] < a[0]
                     && b.iter().chain(&a).all(|v| v.is_finite() && *v > 0.) =>
             {

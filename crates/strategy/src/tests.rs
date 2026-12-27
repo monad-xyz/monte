@@ -5885,6 +5885,8 @@ fn seeded_packet_probe() -> (StrategyEngine, SignalId) {
         crossed_feeds: BTreeSet::new(),
         feeds_seen_valid: false,
         feed_invalid_since_seen_valid: false,
+        pnl_marks_held: false,
+        last_valid_pnl_mark_values: None,
         submit_reject_policy: None,
         cancel_recovery: Default::default(),
         rate_limit_backoff: Default::default(),
@@ -7081,6 +7083,54 @@ fn an_update_that_moves_nothing_restores_quotes_after_every_feed_was_held() {
             BookUpdate::new(9, Side::Buy, 90.0, 0.0, 10_000.0),
         )
         .unwrap();
+    assert_eq!(submits(&back.order_requests), 2);
+}
+
+/// The hold takes the PnL mark's Signal invalid with the feed it reads.
+/// The position stays valued at the marks of the last cycle that had them,
+/// in the hold's own cycle and in an order event's during it, rather than
+/// pausing the strategy for missing mark coverage: the hold has cancelled
+/// everything already, and the pause would only hold the requote back. The
+/// marks a cycle reports are blank meanwhile, as the Signal is.
+#[test]
+fn a_feed_hold_values_the_position_at_the_last_valid_marks() {
+    let (mut runner, quotes) = runner_with_two_resting_quotes(true);
+    let mode = runner.engine.strategy.state.mode;
+    let reference = InstrumentId::from("REF.MONUSDC");
+    let traded = InstrumentId::from("KURU1.MONUSDC");
+
+    assert!(runner.engine.market_data.set_feed_stale(&reference, true));
+    assert!(!runner.engine.market_data.feed_is_valid(&reference));
+    let held = runner
+        .cancel_all_for_invalid_feed(7, ActionTriggerType::StaleFeed)
+        .unwrap();
+    assert_eq!(held.order_requests.len(), 2);
+    assert!(held.pnl_mark_values.is_none(), "the mark is invalid while held");
+    let metrics = held.metrics.expect("valued at the last marks");
+    assert_eq!((metrics.fair_value, metrics.mode), (100.5, mode));
+
+    for id in &quotes {
+        runner.venue.push_event(OrderEvent::CancelAccepted {
+            timestamp: 8,
+            internal_order_id: id.clone(),
+            transaction_hash: None,
+        });
+    }
+    runner.poll_venue().unwrap();
+    assert_eq!(runner.engine.strategy.state.mode, mode);
+
+    assert!(runner.engine.market_data.set_feed_stale(&reference, false));
+    let back = runner
+        .on_book_update(
+            "REF.MONUSDC",
+            BookUpdate::new(9, Side::Buy, 100.0, 10_000.0, 9_000.0),
+        )
+        .unwrap();
+    assert_eq!(
+        back.pnl_mark_values.as_ref().and_then(|marks| marks.get(&traded)),
+        Some(&100.5)
+    );
+    assert_eq!(back.metrics.unwrap().mode, mode);
     assert_eq!(submits(&back.order_requests), 2);
 }
 

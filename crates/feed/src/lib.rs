@@ -527,6 +527,14 @@ pub struct Feed {
     scalars: FeedScalars,
     subscriptions: FeedSubscriptions,
     valid: bool,
+    /// Marked when the feed's data arrives too old to price against (live
+    /// only) or the feed goes silent (live and strategy simulation). Held
+    /// apart from `valid`, which says whether the book is seeded: a stale
+    /// book is old, not missing.
+    stale: bool,
+    /// Marked by the live runtime when the feed lost messages on the way
+    /// here. Replay reads whole segments and never marks it.
+    gapped: bool,
     seen_book_snapshot: bool,
     /// Whether any book data has been applied: a snapshot, an empty one
     /// included, or a level or order update. Unlike `has_book_data()`, which
@@ -567,6 +575,8 @@ impl Feed {
             scalars: FeedScalars::default(),
             subscriptions: FeedSubscriptions::default(),
             valid: false,
+            stale: false,
+            gapped: false,
             seen_book_snapshot: false,
             book_data_received: false,
             seen_finite_scalar: false,
@@ -660,6 +670,8 @@ impl Feed {
             scalars: FeedScalars::default(),
             subscriptions: FeedSubscriptions::default(),
             valid,
+            stale: false,
+            gapped: false,
             seen_book_snapshot: true,
             book_data_received: true,
             seen_finite_scalar: false,
@@ -1220,7 +1232,8 @@ impl Feed {
         self.book_data_received
     }
 
-    /// Whether the book is complete enough to price against.
+    /// Whether the book is seeded: complete enough to price against, before
+    /// any mark the runtime puts on the feed (see [`is_valid`](Self::is_valid)).
     ///
     /// A snapshot settles it outright: it carries the whole book. Failing
     /// that, `LEVEL_UPDATES_TO_SEED` level updates do, which is how a feed
@@ -1244,12 +1257,52 @@ impl Feed {
     /// Scalar-only feeds (with `seed_on_scalar` enabled and no book updates
     /// seen) seed once at least one finite scalar update has arrived; a leading
     /// `None` invalidation never seeds the feed.
-    pub fn is_valid(&self) -> bool {
+    pub fn is_seeded(&self) -> bool {
         self.valid
             || (self.seed_on_scalar
                 && !self.seen_book_snapshot
                 && self.level_updates == 0
                 && self.seen_finite_scalar)
+    }
+
+    /// Whether the feed can be priced against: [seeded](Self::is_seeded) and
+    /// not [marked](Self::is_marked). A crossed book is not part of it: the
+    /// Signals that cannot price one go invalid on their own, and the
+    /// strategy checks [`is_crossed`](Self::is_crossed) itself. See
+    /// docs/architecture/feed-validity.md.
+    pub fn is_valid(&self) -> bool {
+        self.is_seeded() && !self.is_marked()
+    }
+
+    /// Whether the runtime has marked the feed stale or gapped: held for
+    /// late data, silence or lost messages. A Signal reading the book checks
+    /// this, so a held feed takes its Signals invalid with it; it reads an
+    /// unseeded book as it is, which a strategy that does not need the book
+    /// relies on.
+    pub fn is_marked(&self) -> bool {
+        self.stale || self.gapped
+    }
+
+    /// Whether the feed is marked stale: its data arrived too old, or
+    /// nothing arrived for too long.
+    pub fn is_stale(&self) -> bool {
+        self.stale
+    }
+
+    /// Whether the feed is held invalid for messages lost on the way here.
+    pub fn is_gapped(&self) -> bool {
+        self.gapped
+    }
+
+    /// Mark the feed stale or fresh. Returns whether the mark changed.
+    pub fn set_stale(&mut self, stale: bool) -> bool {
+        std::mem::replace(&mut self.stale, stale) != stale
+    }
+
+    /// Hold the feed invalid for lost messages, or release it. Returns
+    /// whether the mark changed.
+    pub fn set_gapped(&mut self, gapped: bool) -> bool {
+        std::mem::replace(&mut self.gapped, gapped) != gapped
     }
 }
 
@@ -2720,6 +2773,35 @@ mod tests {
             Vec::new(),
         );
         assert!(seeded.is_valid());
+    }
+
+    /// A mark holds a seeded feed invalid without unseeding it, and lifts
+    /// again. An unseeded feed is invalid either way.
+    #[test]
+    fn a_stale_or_gapped_mark_holds_a_seeded_feed_invalid() {
+        let levels = || vec![FeedBookLevel::aggregate(100.0, 5.0)];
+        let mut feed = Feed::from_levels("BINANCE.BTCUSDTP", levels(), levels());
+        assert!(feed.is_seeded() && feed.is_valid());
+
+        assert!(!feed.is_marked());
+        assert!(feed.set_stale(true));
+        assert!(!feed.set_stale(true));
+        assert!(feed.is_stale() && feed.is_marked());
+        assert!(feed.is_seeded() && !feed.is_valid());
+        assert!(feed.set_stale(false));
+        assert!(feed.is_valid());
+
+        assert!(feed.set_gapped(true));
+        assert!(feed.is_gapped() && feed.is_marked());
+        assert!(feed.is_seeded() && !feed.is_valid());
+        assert!(feed.set_gapped(false));
+        assert!(feed.is_valid());
+
+        let mut unseeded = Feed::new("BINANCE.BTCUSDTP");
+        assert!(unseeded.set_stale(true));
+        assert!(unseeded.is_marked() && !unseeded.is_seeded() && !unseeded.is_valid());
+        assert!(unseeded.set_stale(false));
+        assert!(!unseeded.is_marked() && !unseeded.is_valid());
     }
 
     /// A recorder that has lost its place sends an empty book to say so. It
