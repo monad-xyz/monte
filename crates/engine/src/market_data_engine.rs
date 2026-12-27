@@ -20,7 +20,7 @@ use monte_signals::{
     write_indented_profile_counter_line, write_profile_counter_line as write_counter_line,
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "profiling")]
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1757,6 +1757,12 @@ impl MarketDataEngine {
 
     pub fn signal_index(&self, id: &SignalId) -> Option<usize> {
         self.signal_graph.signal_index(id)
+    }
+
+    /// The instruments `id` reads, itself or through a Signal it depends
+    /// on; empty for an unknown `id`.
+    pub fn required_instruments_for(&self, id: &SignalId) -> BTreeSet<InstrumentId> {
+        self.signal_graph.required_instruments_for(id)
     }
 
     pub fn signal_snapshot_by_index(&self, index: usize) -> Option<&SignalSnapshot> {

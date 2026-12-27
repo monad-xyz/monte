@@ -5887,6 +5887,7 @@ fn seeded_packet_probe() -> (StrategyEngine, SignalId) {
         feed_invalid_since_seen_valid: false,
         pnl_marks_held: false,
         last_valid_pnl_mark_values: None,
+        pnl_mark_feeds: BTreeMap::new(),
         submit_reject_policy: None,
         cancel_recovery: Default::default(),
         rate_limit_backoff: Default::default(),
@@ -7134,30 +7135,42 @@ fn a_feed_hold_values_the_position_at_the_last_valid_marks() {
     assert_eq!(submits(&back.order_requests), 2);
 }
 
-/// The hold values the position at the last marks only while marks alone
-/// hold the strategy. A needed book crossed at the same time is a failure
-/// of its own, so the strategy pauses for missing mark coverage as before.
+/// The hold values the position at the last marks only while feed marks
+/// explain the invalid marks. The mark's own feed crossed as another feed
+/// goes stale is a failure of its own, so the strategy pauses for missing
+/// mark coverage as before; a crossed book the mark does not read changes
+/// nothing about it.
 #[test]
-fn an_unrelated_book_failure_still_pauses_during_a_feed_hold() {
-    let (mut runner, _quotes) = runner_with_two_resting_quotes(true);
+fn an_unrelated_mark_failure_still_pauses_during_a_feed_hold() {
+    let traded = InstrumentId::from("KURU1.MONUSDC");
     let reference = InstrumentId::from("REF.MONUSDC");
-    runner
-        .engine
-        .market_data
-        .on_book_snapshot(BookSnapshot::new(
-            7,
-            "KURU1.MONUSDC",
+    let crossed = |instrument: &str, timestamp| {
+        BookSnapshot::new(
+            timestamp,
+            instrument,
             vec![FeedBookLevel::aggregate(101.0, 1.0)],
             vec![FeedBookLevel::aggregate(100.0, 1.0)],
-        ));
-    assert!(runner.engine.market_data.feed_is_crossed(&InstrumentId::from("KURU1.MONUSDC")));
+        )
+    };
 
+    let (mut runner, _quotes) = runner_with_two_resting_quotes(true);
+    runner.engine.market_data.on_book_snapshot(crossed("REF.MONUSDC", 7));
+    assert!(runner.engine.market_data.feed_is_crossed(&reference));
+    assert!(runner.engine.market_data.set_feed_stale(&traded, true));
+    let held = runner
+        .cancel_all_for_invalid_feed(8, ActionTriggerType::StaleFeed)
+        .unwrap();
+    assert!(held.pnl_mark_values.is_none());
+    assert!(held.metrics.is_none(), "a crossed mark feed pauses, hold or not");
+
+    let (mut runner, _quotes) = runner_with_two_resting_quotes(true);
+    runner.engine.market_data.on_book_snapshot(crossed("KURU1.MONUSDC", 7));
     assert!(runner.engine.market_data.set_feed_stale(&reference, true));
     let held = runner
         .cancel_all_for_invalid_feed(8, ActionTriggerType::StaleFeed)
         .unwrap();
     assert!(held.pnl_mark_values.is_none());
-    assert!(held.metrics.is_none(), "a crossed needed book pauses, hold or not");
+    assert_eq!(held.metrics.map(|metrics| metrics.fair_value), Some(100.5));
 }
 
 /// A fill still reaches its Actor while a book the strategy does not need

@@ -161,26 +161,6 @@ impl FeedIndices {
             })
     }
 
-    /// Whether marks alone hold the strategy in `market_data`: a feed of
-    /// its is marked stale or gapped, held by the runtime for late data,
-    /// silence or lost messages, and every book it needs is seeded and
-    /// uncrossed. An unseeded or crossed book, or a feed the engine lacks,
-    /// is a failure of its own that no mark explains.
-    pub(crate) fn held_only_by_marks(&self, market_data: &MarketDataEngine) -> bool {
-        let mut any_marked = false;
-        for (index, &requires_book) in self.in_engine(market_data).iter().zip(&self.requires_book) {
-            let Some(index) = *index else {
-                return false;
-            };
-            let feed = market_data.feeds.at(index);
-            any_marked |= feed.is_marked();
-            if requires_book && (!feed.is_seeded() || feed.is_crossed()) {
-                return false;
-            }
-        }
-        any_marked
-    }
-
     /// Whether every feed lets the Actors run in `market_data`, the
     /// strategy's own engine or the shared engine `index_in` last mapped.
     pub(crate) fn needs_met(&self, market_data: &MarketDataEngine) -> bool {
