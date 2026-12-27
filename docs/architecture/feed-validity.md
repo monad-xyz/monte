@@ -62,7 +62,9 @@ While any feed blocks the strategy, the following rules apply.
   pausing for missing mark coverage as an invalid mark does on its own
   (see [`pnl_mark_resume_delay_seconds`](../concepts/strategies/config.md#pnl-monitor)):
   the hold has cancelled every order already, and the pause would only
-  hold the requote back once the feed recovers.
+  hold the requote back once the feed recovers. That holds while marks
+  alone hold the strategy; a needed book unseeded or crossed at the same
+  time is a failure of its own, and the strategy pauses for it as ever.
 - The strategy keeps its mode. On the first cycle after all requirements
   are met, it evaluates Actors without waiting for a change in a Signal
   (an input to an Actor's decision). This lets it resume quoting immediately

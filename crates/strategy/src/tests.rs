@@ -7134,6 +7134,32 @@ fn a_feed_hold_values_the_position_at_the_last_valid_marks() {
     assert_eq!(submits(&back.order_requests), 2);
 }
 
+/// The hold values the position at the last marks only while marks alone
+/// hold the strategy. A needed book crossed at the same time is a failure
+/// of its own, so the strategy pauses for missing mark coverage as before.
+#[test]
+fn an_unrelated_book_failure_still_pauses_during_a_feed_hold() {
+    let (mut runner, _quotes) = runner_with_two_resting_quotes(true);
+    let reference = InstrumentId::from("REF.MONUSDC");
+    runner
+        .engine
+        .market_data
+        .on_book_snapshot(BookSnapshot::new(
+            7,
+            "KURU1.MONUSDC",
+            vec![FeedBookLevel::aggregate(101.0, 1.0)],
+            vec![FeedBookLevel::aggregate(100.0, 1.0)],
+        ));
+    assert!(runner.engine.market_data.feed_is_crossed(&InstrumentId::from("KURU1.MONUSDC")));
+
+    assert!(runner.engine.market_data.set_feed_stale(&reference, true));
+    let held = runner
+        .cancel_all_for_invalid_feed(8, ActionTriggerType::StaleFeed)
+        .unwrap();
+    assert!(held.pnl_mark_values.is_none());
+    assert!(held.metrics.is_none(), "a crossed needed book pauses, hold or not");
+}
+
 /// A fill still reaches its Actor while a book the strategy does not need
 /// (`requires_book: false`) has been emptied, so the Actor requotes; were
 /// the book needed, emptying it would cancel every order, and the fill

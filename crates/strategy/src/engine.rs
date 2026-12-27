@@ -215,13 +215,15 @@ pub struct StrategyEngine {
     /// waking Actors; see docs/architecture/feed-validity.md.
     pub(crate) feeds_seen_valid: bool,
     pub(crate) feed_invalid_since_seen_valid: bool,
-    /// Whether a feed marked stale or gapped holds the strategy, as of the
-    /// last cycle or hold. Such a mark takes the Signals reading the feed's
-    /// book invalid, the PnL mark among them, and the position is valued
-    /// at `last_valid_pnl_mark_values` meanwhile: the hold has cancelled
-    /// every order already, so pausing for missing mark coverage, as a mark
+    /// Whether marks alone hold the strategy, as of the last cycle or hold:
+    /// a feed marked stale or gapped, and every book it needs seeded and
+    /// uncrossed. Such a mark takes the Signals reading the feed's book
+    /// invalid, the PnL mark among them, and the position is valued at
+    /// `last_valid_pnl_mark_values` meanwhile: the hold has cancelled every
+    /// order already, so pausing for missing mark coverage, as a mark
     /// invalid on its own does, would only hold the requote back. An
-    /// unseeded or crossed book pauses as before: its Signals read it.
+    /// unseeded or crossed book pauses as before, during a hold too: its
+    /// Signals read it, so a mark elsewhere does not explain its marks.
     pub(crate) pnl_marks_held: bool,
     /// The PnL marks of the last cycle that had them all; see
     /// `pnl_marks_held`. `None` until a cycle has had them.
@@ -878,22 +880,27 @@ impl StrategyEngine {
     ) -> Result<StrategyEngineCycle, OrderManagerError> {
         self.feed_invalid_since_seen_valid = self.feeds_seen_valid;
         self.held_for_unseeded_feeds = true;
-        self.pnl_marks_held = held_by_marks(trigger);
+        self.pnl_marks_held =
+            held_by_marks(trigger) && self.feed_indices.held_only_by_marks(&self.market_data);
         self.cancel_all_open_orders(timestamp, trigger)
     }
 
     /// [`Self::cancel_all_for_invalid_feed`] for a strategy in a batch run,
-    /// against the signals and books it shares with the others.
+    /// against the signals and books it shares with the others, held in
+    /// `market_data`.
     pub fn cancel_all_for_invalid_feed_with_context(
         &mut self,
         timestamp: Timestamp,
         trigger: ActionTriggerType,
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
+        market_data: &MarketDataEngine,
     ) -> Result<StrategyEngineCycle, OrderManagerError> {
         self.feed_invalid_since_seen_valid = self.feeds_seen_valid;
         self.held_for_unseeded_feeds = true;
-        self.pnl_marks_held = held_by_marks(trigger);
+        self.feed_indices.index_in(&self.market_data, market_data);
+        self.pnl_marks_held =
+            held_by_marks(trigger) && self.feed_indices.held_only_by_marks(market_data);
         let with_empty = self.with_empty_books(books).into_owned();
         self.cancel_all_open_orders_from(timestamp, trigger, fair_values, &with_empty)
     }
@@ -1386,9 +1393,9 @@ impl StrategyEngine {
             ),
             CycleBooks::Deferred => (None, None, None, &self.market_data),
         };
-        // Before the marks, which a hold by a marked feed values at the last
+        // Before the marks, which a hold by marks alone values at the last
         // valid ones.
-        let pnl_marks_held = !feeds_valid && self.feed_indices.any_marked(market_data);
+        let pnl_marks_held = !feeds_valid && self.feed_indices.held_only_by_marks(market_data);
         self.pnl_marks_held = pnl_marks_held;
         let pnl_mark_values = if shared_marks.is_some() {
             None

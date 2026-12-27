@@ -1147,6 +1147,7 @@ impl MultiSimulationReplayHandler {
                     ActionTriggerType::StaleFeed,
                     &fair_values,
                     &books,
+                    &self.market_data,
                 )
                 .map_err(|error| {
                     anyhow!(
