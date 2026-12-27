@@ -111,49 +111,28 @@ across the transition. Read [Recording](../architecture/recording.md) first.
 
 ### RPI trades
 
-An RPI order is a market maker's quote that mainly retail traders can take.
-Venues often leave these orders out of the public book but still report their
-trades. Suppose the recorded book is 99 bid, 101 ask, and a retail trader buys
-at 100.5 from an RPI order. Treated as an ordinary trade, that print changes
-the visible book and simulated queues, although no visible order traded.
-Dropping it hides real volume from trade Signals.
+A Retail Price Improvement (RPI) order is a market maker's quote that mainly
+retail traders can take. Venues often leave these orders out of the public book
+but still report their trades, so an RPI trade must not change the visible book.
 
-1. **Find out whether the venue has them.** Search its API docs and changelog
-   for "RPI" and "retail price improvement". Check order types, trade fields
-   and book channels. Then look at raw trades: a flag, an unfamiliar trade
-   type, or prints inside the spread are all signs. Check spot and futures
-   separately, and several symbols, since many have no RPI trades.
-2. **Find out whether the recorded book shows RPI orders.** Some venues offer
-   channels with and without them. Record the book without them where there is
-   a choice, because our API orders usually cannot take them. If the recorded
-   book does include them, the rules below do not fit as written: settle and
-   document the handling before continuing.
-3. **Archive the venue's flag** on each trade. A recording made without it
-   cannot be corrected later. Make sure no trade-type filter drops RPI trades
-   along with records that are not real trades.
-4. **Deliver flagged trades as `PublicTradeUpdate::Rpi`**, both live and in
-   replay. Do not add a variant per venue. This gives the shared behavior:
-   trade Signals see the trade, the visible book does not change, and in
-   simulation it fills only orders priced better than it and clears the queue
-   ahead of them.
-5. **Keep each live trade's own venue time.** One taker order can fill ordinary
-   and RPI orders. If only its RPI fills carry their own time, Signals that
-   group fills by venue time split the order live but not in replay. When
-   overriding `TradeExtra::live_public_trade`, return a full update for every
-   trade, not only the flagged ones.
-6. **Test live and replay against each other.** Use one taker order with both
-   ordinary and RPI fills. Both paths should give the same updates, order and
-   venue times, and `AggressorTradeImpulse` should see one order. Also check
-   that `PassiveOFIImpulse` and visible depth ignore the RPI fills, and add the
-   case to the signal sampling tests.
-7. **When adding the flag to an existing venue**, deploy the programs that read
-   the live stream, including LiveViewer, before the recorder if they predate
-   `PublicTradeUpdate::Rpi`. Older readers cannot decode it and lose the whole
-   message. Say on the venue page when the flag starts: earlier recordings
-   replay these trades as ordinary ones.
-
-Record the answer on the venue page even when it is "none" or "unknown". Give
-the date and the evidence, so the next reader does not have to guess.
+1. **Look for them** in the venue's API docs and raw trades, for spot and
+   futures separately. Record the book without RPI orders if there is a choice.
+   If the only book includes them, agree on the handling first.
+2. **Archive the venue's flag**, and don't let a trade-type filter drop these
+   trades.
+3. **Deliver them as `PublicTradeUpdate::Rpi`** live and in replay, not as a new
+   variant.
+4. **Keep each live trade's own venue time.** If you override
+   `TradeExtra::live_public_trade`, return an update for every trade, not only
+   RPI ones. Otherwise one order with both kinds of fill is split live but not
+   in replay.
+5. **Test such a mixed order** through live and replay. Updates and venue times
+   should match, and `AggressorTradeImpulse` should see one order.
+6. **On an existing venue**, deploy live stream readers, including LiveViewer,
+   before the recorder if they predate `PublicTradeUpdate::Rpi`: they lose any
+   message containing it.
+7. **State the answer on the venue page**, even if it is "none" or "unknown",
+   and when the recorded flag starts.
 
 ## Recording and integration
 
