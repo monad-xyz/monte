@@ -884,8 +884,13 @@ impl OrderBookExchangeSimulator {
                 | QueueModel::PendleLob(_)
         ) {
             match &update.payload {
-                // Off-book prints neither consume depth nor cross resting orders.
-                MarketDataUpdatePayload::PublicTrade(trade) if !trade.is_book_trade() => return,
+                // Off-book prints never consume depth or move a queue.
+                MarketDataUpdatePayload::PublicTrade(trade) if !trade.is_book_trade() => {
+                    if trade.is_rpi_trade() {
+                        self.fill_orders_better_than_rpi_trade(trade.trade_update());
+                    }
+                    return;
+                }
                 MarketDataUpdatePayload::Level(LevelUpdate::BookUpdate(change)) => {
                     self.apply_level_changes(
                         change.timestamp,
@@ -1049,6 +1054,18 @@ impl OrderBookExchangeSimulator {
             update.size,
         );
         self.fill_front_orders(update.timestamp, resting_side, update.price, remaining);
+    }
+
+    /// A taker that filled an RPI order would have met any better-priced order
+    /// of ours first. The visible book never showed the RPI order, so its
+    /// depth and our queue estimates stay as they are.
+    fn fill_orders_better_than_rpi_trade(&mut self, trade: &TradeUpdate) {
+        let resting_side = opposite_side(trade.side);
+        if self.level_book.awaiting_seed(resting_side) || !(trade.price > 0.0 && trade.size > 0.0) {
+            return;
+        }
+        self.advance_to(trade.timestamp);
+        self.fill_trade_through_orders(trade.timestamp, resting_side, trade.price, trade.size);
     }
 
     fn on_trade_order_update(&mut self, update: &MarketDataUpdate) -> bool {

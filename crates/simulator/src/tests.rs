@@ -2824,6 +2824,121 @@ fn bybit_off_book_prints_do_not_consume_the_queue() {
     }
 }
 
+fn off_book_trade(
+    simulator: &mut OrderBookExchangeSimulator,
+    trade_update: TradeUpdate,
+    block: bool,
+) {
+    let instrument = simulator.instrument().clone();
+    let trade = if instrument.as_str().starts_with("OKX.") {
+        monte_feed::PublicTradeUpdate::Okx(monte_feed::OkxTradeUpdate {
+            trade_update,
+            count: None,
+            rpi: Some(true),
+        })
+    } else {
+        monte_feed::PublicTradeUpdate::Bybit(monte_feed::BybitTradeUpdate {
+            trade_update,
+            block_trade: Some(block),
+            rpi: Some(!block),
+        })
+    };
+    simulator.on_market_data_update(&MarketDataUpdate::public_trade_update(instrument, trade));
+}
+
+/// An RPI print fills orders priced better than it, best first and up to its
+/// size, and never one at its own price.
+#[test]
+fn rpi_prints_fill_only_better_priced_orders() {
+    for instrument in [BYBIT, "OKX.BTCUSDTP"] {
+        for (resting, taker, best, middle, at_print) in [
+            (Side::Buy, Side::Sell, 100.75, 100.5, 100.25),
+            (Side::Sell, Side::Buy, 100.25, 100.5, 100.75),
+        ] {
+            let mut simulator =
+                OrderBookExchangeSimulator::new(instrument, explicit_latencies(0, 0, 0));
+            level_changes(
+                &mut simulator,
+                MS,
+                &[(Side::Buy, 100.0, 5.0), (Side::Sell, 101.0, 5.0)],
+            );
+            // Worst first, so that price and not arrival decides who fills.
+            for (id, price) in [("at", at_print), ("middle", middle), ("best", best)] {
+                simulator
+                    .submit_order(2 * MS, GenericOrder::new(id, resting, price, 2.0))
+                    .unwrap();
+            }
+            simulator.advance_to(2 * MS);
+            simulator.poll_events();
+
+            // Three units fill all of the best order and half of the next.
+            let print = |ts, size| TradeUpdate::new(ts * MS, taker, at_print, size);
+            off_book_trade(&mut simulator, print(3, 3.0), false);
+            let fills = simulator
+                .poll_events()
+                .iter()
+                .filter_map(|event| match event {
+                    OrderEvent::Filled {
+                        internal_order_id,
+                        price,
+                        quantity,
+                        ..
+                    } => Some((internal_order_id.to_string(), *price, *quantity)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                fills,
+                [("best".into(), best, 2.0), ("middle".into(), middle, 1.0)]
+            );
+
+            // A larger print still leaves the order at its own price alone.
+            off_book_trade(&mut simulator, print(4, 10.0), false);
+            assert_eq!(
+                filled_quantities(&simulator.poll_events()),
+                [("middle".into(), 1.0)]
+            );
+        }
+    }
+}
+
+#[test]
+fn off_book_prints_through_an_order_leave_depth_and_its_queue_alone() {
+    for block in [false, true] {
+        let mut simulator = bid_behind_five(BYBIT);
+        let print = TradeUpdate::new(3 * MS, Side::Sell, 99.5, 1.0);
+        off_book_trade(&mut simulator, print, block);
+        // The taker of an RPI order would have met our bid first. A block
+        // trade was negotiated away from the book, so it fills nothing.
+        let expected = if block {
+            vec![]
+        } else {
+            vec![("bid".to_owned(), 1.0)]
+        };
+        assert_eq!(filled_quantities(&simulator.poll_events()), expected);
+        assert_eq!(ahead(&simulator, "bid"), Some(5.0));
+
+        // The visible five units are still there for an IOC to take.
+        simulator
+            .submit(SubmitOrderRequest {
+                timestamp: 4 * MS,
+                price: 100.0,
+                quantity: 9.0,
+                time_in_force: TimeInForce::Ioc,
+                order_type: OrderType::Ioc,
+                ..submit_request("ioc", BYBIT, Side::Sell)
+            })
+            .unwrap();
+        simulator.advance_to(4 * MS);
+        let taken: f64 = filled_quantities(&simulator.poll_events())
+            .iter()
+            .filter(|(id, _)| id == "ioc")
+            .map(|(_, quantity)| quantity)
+            .sum();
+        assert_eq!(taken, 5.0);
+    }
+}
+
 #[test]
 fn kalshi_only_book_trades_consume_the_queue_in_either_message_order() {
     for instrument in ["KALSHI.KXBTC-26DEC31-T100000", "KALSHI.PERP.XRPUSDP"] {
