@@ -117,6 +117,11 @@ orders on, so the choice affects fills as well as delays:
 | `ConstantReceive` | `"constant_receive"` | The time the recorder received each update | The market data showing its effect |
 | `ConstantVenue` | `"constant_venue"` | The [venue's own time](#venue-time), where the recording has it | The venue stamping it |
 
+Start with `ConstantReceive`, which works on every simulated venue. Use
+`ConstantVenue` when the recording has reliable venue timestamps and the delay
+from the venue to the recorder varies. [Venue Time](#venue-time) explains what
+to check first.
+
 Measure each request latency from the Strategy sending the request. Use integer
 milliseconds. Every field but `fill_delta_vs_md_ms` is required, so use `0`
 explicitly for no latency.
@@ -131,13 +136,18 @@ explicitly for no latency.
 
 **Include speed bumps.** Some venues hold certain requests back before matching
 them, to protect resting orders. Monte does not add these speed bumps, so
-include them in each latency. For example, with 50 ms to reach the venue:
+include them in each latency. For example, with `ConstantVenue` and 50 ms to
+reach the venue:
 
 | Venue | `alo_submit_ms` | `non_alo_submit_ms` | `cancel_ms` |
 | --- | --- | --- | --- |
 | Lighter Premium (+140 ms on non-ALO) | 50 | 190 | 50 |
 | Lighter Standard or Plus (+300 ms on non-ALO and cancels) | 50 | 350 | 350 |
 | QFEX (+500 ms on non-ALO) | 50 | 550 | 50 |
+
+`ConstantReceive` latencies run on to the market data, so they also include the
+delay from the venue to the recorder. If that delay is 100 ms, add 100 ms to
+every number above: Lighter Premium becomes 150, 290 and 150.
 
 **Fill delta.** On receive time nothing says when the venue filled an order, so
 `fill_delta_vs_md_ms` times the fill from the market data that shows it:
@@ -164,14 +174,6 @@ latency. With 5 ms ALO, 50 ms non-ALO and 10 ms cancel, an ALO modify takes
 10 ms and a non-ALO modify takes 50 ms. A pipelined modify also waits for its
 parent. There is no separate modify setting.
 
-**Moving older configs.** `latency_model` replaces `clock`,
-`response_latency_ms`, the simulator's own `fill_delta_vs_md_ms`, and every
-`*_submit_latency_ms`, `submit_latency_ms`, `cancel_latency_ms` and
-`*_latency_to_md_ms` setting, which are now refused. On Lighter,
-`submit_latency_ms` and `cancel_latency_ms` used to add the speed bumps for you;
-add them yourself as above. `--live-sim` keeps [its own
-settings](../operations/live-strategies.md).
-
 The other simulator settings are:
 
 | Field | Default | Meaning |
@@ -194,6 +196,42 @@ Choosing values:
 - Positive submit and cancel latency: the Strategy experiences queue risk
   (arriving later and joining further back in line) and cancellation risk
   (getting filled while a cancel is in flight) on the replay timeline.
+
+### Moving Older Configs
+
+Simulator configs written before `latency_model` are refused. Move each old
+setting as follows:
+
+| Old setting | New setting |
+| --- | --- |
+| `clock: "receive"`, or no `clock` | `ConstantReceive` |
+| `clock: "venue"` | `ConstantVenue` |
+| `submit_latency_ms` or `submit_latency_to_md_ms` | Both `alo_submit_ms` and `non_alo_submit_ms`, plus any Lighter speed bump |
+| `alo_submit_latency_ms`, `non_alo_submit_latency_ms` | `alo_submit_ms`, `non_alo_submit_ms`, with the same values |
+| `cancel_latency_ms` or `cancel_latency_to_md_ms` | `cancel_ms`, plus any Lighter speed bump if the config used a shared submit latency |
+| `fill_delta_vs_md_ms` | The same name, inside `ConstantReceive` |
+| `response_latency_ms` | `response_ms`, inside `ConstantVenue` |
+
+**On Lighter, a shared submit latency used to add the speed bumps for you.**
+Copying the old number across makes simulated orders arrive too early, with no
+error. To keep the same timing on a Premium account, add its 140 ms to non-ALO
+submits:
+
+```python
+# Before: Monte added 140 ms to non-ALO submits.
+SimulatorConfig("LIGHTER.BTCUSDCP", submit_latency_ms=50, cancel_latency_ms=50)
+
+# After: include it yourself.
+SimulatorConfig(
+    "LIGHTER.BTCUSDCP",
+    ConstantReceive(alo_submit_ms=50, non_alo_submit_ms=190, cancel_ms=50),
+)
+```
+
+On Standard and Plus, add 300 ms to both non-ALO submits and cancels.
+
+`--live-sim` does not use `latency_model`, but its `--sim-config` files need
+[a similar change](../operations/live-strategies.md#moving-older-sim-config-files).
 
 ## Venue Time
 

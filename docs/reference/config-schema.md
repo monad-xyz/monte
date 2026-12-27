@@ -493,11 +493,13 @@ looks ahead in the market data, so each request latency must be at least
 `-fill_delta_vs_md_ms`.
 
 `"constant_venue"` needs a venue with a fill model and a feed that can supply
-venue timestamps. Check clock alignment
-and timestamp coverage for your recording. See
-[Venue Time](../concepts/execution-and-simulator-semantics.md#venue-time), and
-[latency parameters](../concepts/execution-and-simulator-semantics.md#latency-parameters)
-for examples and for moving older configs.
+venue timestamps. Check clock alignment and timestamp coverage for your
+recording; see [Venue Time](../concepts/execution-and-simulator-semantics.md#venue-time).
+
+See [Latency Parameters](../concepts/execution-and-simulator-semantics.md#latency-parameters)
+for choosing a model and for examples, and
+[Moving Older Configs](../concepts/execution-and-simulator-semantics.md#moving-older-configs)
+if a config is refused for using an old latency setting.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
