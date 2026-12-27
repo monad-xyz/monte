@@ -353,7 +353,7 @@ class MarketDataMetadataDbTests(unittest.TestCase):
             f"WHERE {ready} AND updated_at >= now() - interval '7 days') ORDER BY",
             script(updated_days=7),
         )
-        for days in ({}, {"date": "2026-06-20", "updated_days": 7}):
+        for days in ({}, {"date": "2026-06-20", "updated_days": 7}, {"updated_days": 0}):
             with self.assertRaises(ValueError):
                 script(**days)
 

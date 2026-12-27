@@ -764,6 +764,8 @@ def build_manifest_export_query_script(
     """Select one UTC `date`, or every past day with a row updated in `updated_days`."""
     if (date is None) == (updated_days is None):
         raise ValueError("pass either date or updated_days")
+    if updated_days is not None and updated_days < 1:
+        raise ValueError("updated_days must be at least 1")
     table = quote_table_name(table_name)
     columns = ", ".join(SEGMENT_COLUMNS)
     ready = (
@@ -1037,6 +1039,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
     if args.command == "export-manifests":
+        if args.updated_days is not None and args.updated_days < 1:
+            parser.error("--updated-days must be at least 1")
         database_url = require_database_url(parser, args.database_url_env)
         summary = export_manifests_from_database(
             catalog_root=args.catalog_root,
