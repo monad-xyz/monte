@@ -55,7 +55,8 @@
   Code does this through a hook, so skip it there.
 - Do not delete `target/debug/incremental` or set `CARGO_INCREMENTAL=0`
   locally: rebuilding the tests after an edit then takes about 4x as long.
-- If space is still short, delete `target/release` before `target/debug`.
+- If space is still short, delete `target/release` before `target/debug`, unless
+  services run from this checkout: they use the binaries in `target/release`.
 
 ## Running Tests
 

@@ -11,6 +11,9 @@ Keep two copies unless space is very short. `cargo test` and `cargo build` can
 resolve dependencies differently, giving two copies that are both in use but
 look the same here; `--keep 1` deletes the older one.
 
+"Newest" means last compiled, not last used: Cargo does not record reusing a
+build. Returning to an older branch can therefore cost a rebuild after pruning.
+
     python3 scripts/prune_target.py            # keep the 2 newest copies
     python3 scripts/prune_target.py --if-below 25    # only if under 25 GB is free
     python3 scripts/prune_target.py --keep 1 --dry-run
@@ -114,7 +117,12 @@ def superseded_paths(root, debug, keep):
     if (debug / "incremental").is_dir():
         crates = defaultdict(list)
         for path in (debug / "incremental").iterdir():
-            crates[path.name.rpartition("-")[0]].append((path.stat().st_mtime, path))
+            # `cargo check` and clippy write no object files. Count them
+            # separately, so that running them does not push out the test
+            # build's directories, which save the most time.
+            compiled = any(path.glob("*/*.o"))
+            crate = path.name.rpartition("-")[0]
+            crates[crate, compiled].append((path.stat().st_mtime, path))
         for copies in crates.values():
             copies.sort(reverse=True)
             for _, path in copies[keep * INCREMENTAL_VARIANTS :]:

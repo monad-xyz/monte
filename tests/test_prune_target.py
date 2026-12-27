@@ -94,6 +94,22 @@ class PruneTargetTests(unittest.TestCase):
         self.assertEqual(self._exist(directories[:2]), {False})
         self.assertEqual(self._exist(directories[2:]), {True})
 
+    def test_checks_do_not_push_out_incremental_test_builds(self) -> None:
+        compiled, checked = [], []
+        for age in range(8):
+            path = self.debug / "incremental" / f"monte_core-{age}abc"
+            session = path / "s-session"
+            session.mkdir(parents=True)
+            (session / "dep-graph.bin").touch()
+            if age < 2:
+                (session / "unit.o").touch()
+            os.utime(path, (age, age))
+            (compiled if age < 2 else checked).append(path)
+        prune_target.prune(self.root, keep=2)
+        self.assertEqual(self._exist(compiled), {True})
+        self.assertEqual(self._exist(checked[:2]), {False})
+        self.assertEqual(self._exist(checked[2:]), {True})
+
     def test_dry_run_deletes_nothing(self) -> None:
         paths = [*self._unit(1), *self._unit(2)]
         self.assertGreater(prune_target.prune(self.root, keep=1, dry_run=True), 0)
