@@ -1340,16 +1340,16 @@ mod tests {
         assert!(!hyperliquid.trades_lead_the_book());
     }
 
-    /// Coinbase and Bybit are both capped but split on leading trades, so
+    /// Coinbase and Binance are both capped but split on leading trades, so
     /// neither question follows from the other.
     #[test]
-    fn coinbase_and_bybit_are_capped_but_split_on_leading_trades() {
+    fn coinbase_and_binance_are_capped_but_split_on_leading_trades() {
         let coinbase = exchange("COINBASE.ETHUSD");
-        let bybit = exchange("BYBIT.MONUSDTP");
+        let binance = exchange("BINANCE.MONUSDTP");
         assert!(coinbase.caps_book_depth());
-        assert!(bybit.caps_book_depth());
-        assert!(!coinbase.trades_lead_the_book());
-        assert!(bybit.trades_lead_the_book());
+        assert!(binance.caps_book_depth());
+        assert!(coinbase.trades_lead_the_book());
+        assert!(!binance.trades_lead_the_book());
     }
 
     /// A venue this build has no variant for answers no to everything: it

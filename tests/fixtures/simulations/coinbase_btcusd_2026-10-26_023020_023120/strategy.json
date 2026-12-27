@@ -28,6 +28,11 @@
       "instrument": "COINBASE.BTCUSD"
     }
   ],
+  "feed_settings": {
+    "COINBASE.BTCUSD": {
+      "trades_lead_the_book": false
+    }
+  },
   "pnl_monitor_params": {
     "drawdown_reduce": 50,
     "drawdown_shutdown": 100,

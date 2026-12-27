@@ -27,7 +27,8 @@ refresh immediately from the cleaned `Feed`.
   BTC/USD and ETH/USD (see [Kraken](#kraken)), `CDC`, measured on BTC spot
   and perpetual (see [CDC](#cdc)), and `QFEX`, where real-time `trade` prints
   arrive 167–497 ms before the next 500 ms pulsed `level2` snapshot (see
-  [QFEX](../venues/market-data/qfex.md#trades-and-book-alignment)),
+  [QFEX](../venues/market-data/qfex.md#trades-and-book-alignment)), `COINBASE`
+  since its trades come from Exchange `matches` (see [Coinbase](#coinbase)),
   `EDGEX` (see [EdgeX](#edgex)) and `ONDO` (see [Ondo Perps](#ondo-perps)).
 - **Sequence-gated** for `ATLAS` (`trades_lead_the_book: false`,
   `trades_lead_the_book_by_sequence: true`; see [ATLAS](#atlas)), where
@@ -41,8 +42,7 @@ refresh immediately from the cleaned `Feed`.
   [Binance](#binance-exact-batch-examples)), `BITGET` since its book includes
   `books1` (see
   [Bitget](../venues/market-data/bitget.md#trades-and-book-alignment)),
-  `COINBASE` (trades have led since we switched to Exchange `matches`, and
-  subtracting them would help; see [Coinbase](#coinbase)), `EXTENDED` (see
+  `EXTENDED` (see
   [Extended](../venues/market-data/extended.md#trades-and-book-alignment)),
   `GATE` (see [Gate](../venues/market-data/gate.md#trades-and-book-alignment)),
   `GUM` (see [Gum Perps](../venues/market-data/gum.md#trades-and-book-alignment)),
@@ -88,7 +88,7 @@ the time with subtraction. A sample is one recording file, usually 15 minutes.
 | --- | --- | --- | --- |
 | Bybit | 78–98% | On | Better in 48 of 50 samples |
 | CDC | 86–94% | On | Better in all 34 |
-| Coinbase | 82–97% | Off | Better in all 64; see [Coinbase](#coinbase) |
+| Coinbase | 82–97% | On (was off) | Better in all 64; see [Coinbase](#coinbase) |
 | HelloTrade | 99% | On | Better in 26 of 29 that differed |
 | Kraken spot | 99% | On | Better in all 32 |
 | OKX | 88–97% | On | Better in 44 of 48 |
@@ -331,9 +331,8 @@ also checked `fal`: across seven markets on 2026-12-15 and 2026-12-17, 83–99% 
 matched trades came first and subtraction gave the better book in 81 of 84
 recordings. On BTC it cut the wrong share from 10.5% to 3.9%.
 
-`SourceExchange::trades_lead_the_book` is still `false` for `COINBASE`, so these
-measurements favor turning it on. Until then, you can set it for one instrument
-in `feed_settings`. Leave it off for recordings that hold `market_trades`; see
+`SourceExchange::trades_lead_the_book` is therefore `true` for `COINBASE`.
+Recordings that still hold `market_trades` need it set to `false`; see
 [Coinbase Market Data](../venues/market-data/coinbase.md#trades-and-book-alignment).
 
 ### HelloTrade

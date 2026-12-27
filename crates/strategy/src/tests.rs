@@ -3287,7 +3287,7 @@ fn market_data_engine_cleans_supported_feed_books_on_trade_with_synthetic_book_c
 
 #[test]
 fn market_data_engine_does_not_clean_unsupported_feed_books_on_trade() {
-    let instrument = InstrumentId::from("COINBASE.MONUSD");
+    let instrument = InstrumentId::from("BINANCE.MONUSDTP");
     let mut engine = MarketDataEngine::from_signal_configs(
         &[],
         vec![instrument.clone()],
@@ -3414,7 +3414,7 @@ fn market_data_engine_removes_orders_a_trade_crosses_on_order_by_order_venues() 
 /// `market_data_engine_removes_levels_a_level_update_crosses`.
 #[test]
 fn market_data_engine_leaves_level_venue_books_to_the_crossed_book_hold() {
-    let instrument = InstrumentId::from("COINBASE.MONUSD");
+    let instrument = InstrumentId::from("BINANCE.MONUSDTP");
     let mut engine = engine_with_stale_orders(&instrument);
     engine.record_stale_order_removals();
 

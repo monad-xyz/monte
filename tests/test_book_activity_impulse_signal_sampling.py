@@ -9,7 +9,7 @@ import unittest
 
 from monte.signal_sampling import BookSampler, SignalSampling, SignalSamplingSpec, TradeSampler
 from monte.signals import BookActivityImpulse, PassiveOFIImpulse, deserialize_signal_closure
-from tests.signal_sampling_fixture import assert_matches_fixture, trades_lead
+from tests.signal_sampling_fixture import assert_matches_fixture, book_leads, trades_lead
 from tests.venue_sampling import FIXTURES_DIR, MARKET_DATA_ROOT, book_level_fields, trade_fields
 
 INSTRUMENT = "COINBASE.BTCUSD"
@@ -29,6 +29,7 @@ def sampling_spec(output, extra):
         end_ts="2026-10-22T13:57:10 GMT",
         output_path=str(output),
         output_format="csv",
+        feed_settings=book_leads(INSTRUMENT),
     )
 
 

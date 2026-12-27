@@ -303,14 +303,14 @@ mod tests {
     fn trades_lead_the_book_override_changes_only_targeted_instruments() {
         let bybit_off = InstrumentId::from("BYBIT.BTCUSDT");
         let bybit_default = InstrumentId::from("BYBIT.ETHUSDT");
-        let coinbase_on = InstrumentId::from("COINBASE.MONUSD");
-        let coinbase_default = InstrumentId::from("COINBASE.ETHUSD");
+        let binance_on = InstrumentId::from("BINANCE.BTCUSDT");
+        let binance_default = InstrumentId::from("BINANCE.ETHUSDT");
 
         let mut engine = engine_for(&[
             "BYBIT.BTCUSDT",
             "BYBIT.ETHUSDT",
-            "COINBASE.MONUSD",
-            "COINBASE.ETHUSD",
+            "BINANCE.BTCUSDT",
+            "BINANCE.ETHUSDT",
         ])
         .with_feed_policy_overrides(BTreeMap::from([
             (
@@ -321,7 +321,7 @@ mod tests {
                 },
             ),
             (
-                coinbase_on.clone(),
+                binance_on.clone(),
                 FeedPolicyOverride {
                     trades_lead_the_book: Some(true),
                     ..FeedPolicyOverride::default()
@@ -332,8 +332,8 @@ mod tests {
         for instr in [
             "BYBIT.BTCUSDT",
             "BYBIT.ETHUSDT",
-            "COINBASE.MONUSD",
-            "COINBASE.ETHUSD",
+            "BINANCE.BTCUSDT",
+            "BINANCE.ETHUSDT",
         ] {
             engine.on_book_snapshot(snapshot(instr, 100.0, 101.0));
             engine.on_trade_update(instr, TradeUpdate::new(2_000, Side::Buy, 101.0, 4.0));
@@ -345,10 +345,10 @@ mod tests {
             engine.feeds[&bybit_default].best_ask().unwrap().quantity,
             6.0
         );
-        // Coinbase default leaves ask at 10; overridden deducts (10 -> 6).
-        assert_eq!(engine.feeds[&coinbase_on].best_ask().unwrap().quantity, 6.0);
+        // Binance default leaves ask at 10; overridden deducts (10 -> 6).
+        assert_eq!(engine.feeds[&binance_on].best_ask().unwrap().quantity, 6.0);
         assert_eq!(
-            engine.feeds[&coinbase_default].best_ask().unwrap().quantity,
+            engine.feeds[&binance_default].best_ask().unwrap().quantity,
             10.0
         );
     }
@@ -414,7 +414,7 @@ mod tests {
     fn apply_feed_settings_and_merge_precedence_with_runtime_overrides() {
         let btc = InstrumentId::from("BINANCE.BTCUSDT");
         let eth = InstrumentId::from("BINANCE.ETHUSDT");
-        let coinbase = InstrumentId::from("COINBASE.MONUSD");
+        let bitget = InstrumentId::from("BITGET.MONUSDT");
 
         let feed_settings = BTreeMap::from([
             (
@@ -437,7 +437,7 @@ mod tests {
             ),
         ]);
 
-        let mut engine = engine_for(&["BINANCE.BTCUSDT", "BINANCE.ETHUSDT", "COINBASE.MONUSD"]);
+        let mut engine = engine_for(&["BINANCE.BTCUSDT", "BINANCE.ETHUSDT", "BITGET.MONUSDT"]);
         engine.apply_feed_settings(&feed_settings);
         assert_eq!(engine.seeding_for(&btc), (true, 1));
         assert!(!engine.trades_lead_the_book_for(&btc));
@@ -458,7 +458,7 @@ mod tests {
                 },
             ),
             (
-                coinbase.clone(),
+                bitget.clone(),
                 FeedRuntimeOverride {
                     trades_lead_the_book: Some(true),
                     ..FeedRuntimeOverride::default()
@@ -483,8 +483,8 @@ mod tests {
         assert_eq!(engine.seeding_for(&eth), (true, 1));
         assert!(!engine.trades_lead_the_book_for(&eth));
 
-        // Coinbase: added by runtime_overrides.
-        assert!(engine.trades_lead_the_book_for(&coinbase));
+        // Bitget: added by runtime_overrides.
+        assert!(engine.trades_lead_the_book_for(&bitget));
     }
 
     #[test]

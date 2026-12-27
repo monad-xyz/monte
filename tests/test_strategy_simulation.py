@@ -45,6 +45,7 @@ from monte.strategy import (
     TradingHours,
 )
 from monte.strategy.simulation import run_strategy_simulation_binary
+from tests.signal_sampling_fixture import book_leads
 from tests.simulator_latency import receive_latency, venue_latency
 
 
@@ -3782,6 +3783,11 @@ class StrategySimulationTests(unittest.TestCase):
     ) -> StrategySimulation:
         if valuation is None:
             valuation = Midpoint("COINBASE.MONUSD")
+        feed_settings: dict[str, dict[str, Any]] = {}
+        if "COINBASE.MONUSD" in valuation.required_instruments:
+            feed_settings.update(book_leads("COINBASE.MONUSD"))
+        for instrument, seconds in (silence or {}).items():
+            feed_settings.setdefault(instrument, {})["max_feed_silence_seconds"] = seconds
         quoter = Quoter(
             valuation=valuation,
             instrument="KURU2.MONUSDC",
@@ -3804,10 +3810,7 @@ class StrategySimulationTests(unittest.TestCase):
             },
             max_short_position=max_short_position,
             trading_hours=trading_hours,
-            feed_settings={
-                instrument: {"max_feed_silence_seconds": seconds}
-                for instrument, seconds in (silence or {}).items()
-            },
+            feed_settings=feed_settings,
         )
         return StrategySimulation(
             strategy=strategy,
@@ -3859,6 +3862,7 @@ class StrategySimulationTests(unittest.TestCase):
                 "pnl_mark_resume_delay_seconds": 0,
             },
             max_short_position=40_000,
+            feed_settings=book_leads("COINBASE.MONUSD"),
         )
         return StrategySimulation(
             strategy=strategy,
@@ -3903,6 +3907,7 @@ class StrategySimulationTests(unittest.TestCase):
                 "pnl_mark_resume_delay_seconds": 0,
             },
             max_short_position=max_short_position,
+            feed_settings=book_leads("COINBASE.MONUSD"),
         )
         return StrategySimulation(
             strategy=strategy,

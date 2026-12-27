@@ -53,8 +53,8 @@ anchored_blend                -2.35      17       55,468    -49,985
 === Part 2: Edge Sweep on anchored_blend (with skew) ===
 Case                        PnL ($)   Fills     Pass Vol    End Pos
 -------------------------------------------------------------------
-skew_edge_2bps                -3.74      31       75,468    -75,516
-skew_edge_4bps                -2.84      14       55,615    -50,131
+skew_edge_2bps                -3.89      32       75,468    -79,411
+skew_edge_4bps                -2.83      15       45,685    -44,097
 skew_edge_6bps                -1.05      10       36,035    -10,897
 skew_edge_8bps                -0.67       8       16,035    -10,897
 ```
@@ -88,7 +88,7 @@ skew_edge_8bps                -0.67       8       16,035    -10,897
   resting orders whenever the local spread widens past `30 bps`.
 - **Edge trades volume for safety:** in Part 2, widening `baseline_edge_bps`
   from `2` to `8` bps cuts `Pass Vol` from `75,468` to `16,035`, shrinks ending
-  inventory from `-75,516` to `-10,897`, and improves PnL from `-$3.74` to
+  inventory from `-79,411` to `-10,897`, and improves PnL from `-$3.89` to
   `-$0.67`.
 
 ## 2. How the valuations are built
