@@ -187,8 +187,15 @@ low-priority background service:
 - **Rows are untouched:** each Avro block is decompressed and recompressed, and
   the header keeps its schema and metadata plus `archive_zstd_level`. A segment
   already at that level is forwarded without being rewritten.
-- **Unreadable segments** stay in the compaction spool and are retried on each
-  pass with an error in the journal; other segments proceed.
+- **Corrupt segments**, such as one left damaged by a full disk, are renamed to
+  `<start>_<end>.avro.corrupt` and logged as `CORRUPT segment set aside`. The
+  rows before the damage are saved as `<start>_<last row>.avro` and registered
+  under that name, so the lost time shows as a gap. If no row is readable,
+  nothing is registered. Nothing uploads the `.corrupt` file: delete
+  it once you have looked at it.
+- **Other failures**, such as a full disk, leave the event in the compaction
+  spool to be retried on each pass, with an error in the journal. Other
+  segments proceed.
 - **Level 9 vs. 19:** on the busiest 15-minute window measured (118 segments,
   402 MB at level 3), two workers took 57 seconds (99 CPU seconds) to reach
   level 9 (370 MB), and 405 seconds (702 CPU seconds) to reach level 19 (325 MB).

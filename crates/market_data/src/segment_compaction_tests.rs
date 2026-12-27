@@ -173,26 +173,135 @@ fn queued_segments_are_compacted_then_forwarded_unchanged() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// A segment that cannot be read stays queued and does not hold up others;
-/// a segment that is gone is forwarded for ingestion to report.
+/// A segment that cannot be compacted for a reason that may pass stays queued
+/// and does not hold up others; one that is gone is forwarded for ingestion
+/// to report.
 #[test]
-fn a_bad_segment_stays_queued_and_a_missing_one_is_forwarded() {
+fn a_failing_segment_stays_queued_and_a_missing_one_is_forwarded() {
     let root = temp_root("bad");
     let config = config(&root);
-    let corrupt = config.market_data_root.join("corrupt.avro");
-    fs::create_dir_all(&config.market_data_root).unwrap();
-    fs::write(&corrupt, b"not avro").unwrap();
+    // Reading a directory fails without saying anything about its bytes.
+    let failing = config.market_data_root.join("failing.avro");
+    fs::create_dir_all(&failing).unwrap();
     write_segment(&config.market_data_root.join("good.avro"), 10);
-    let bad = event(&config.input_spool, "segment-1-2-9-1.json", "corrupt.avro");
+    let bad = event(&config.input_spool, "segment-1-2-9-1.json", "failing.avro");
     event(&config.input_spool, "segment-1-2-9-2.json", "good.avro");
     event(&config.input_spool, "segment-1-2-9-3.json", "gone.avro");
 
     assert_eq!(compact_queued(&config).unwrap(), 2);
-    assert!(bad.exists());
-    assert_eq!(fs::read(&corrupt).unwrap(), b"not avro");
+    assert!(bad.exists() && failing.exists());
     assert!(!config.output_spool.join("segment-1-2-9-1.json").exists());
     assert!(config.output_spool.join("segment-1-2-9-2.json").exists());
     assert!(config.output_spool.join("segment-1-2-9-3.json").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Damage the last block of a segment with several, and return its rows
+/// before the damage and its damaged bytes.
+fn damage_last_block(path: &Path) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let mut bytes = fs::read(path).unwrap();
+    let container = Container::parse(&bytes).unwrap();
+    let (last, whole) = container.blocks.split_last().unwrap();
+    let kept: i64 = whole.iter().map(|block| block.rows).sum();
+    assert!(kept > 0 && last.rows > 0);
+    let mut before = rows(path);
+    before.truncate(kept as usize);
+    let end = bytes.len();
+    bytes[end - 1] ^= 0xff;
+    fs::write(path, &bytes).unwrap();
+    (before, bytes)
+}
+
+/// The rows before the damage become a segment named for the last of them,
+/// the event names that segment, and the damaged file is kept.
+#[test]
+fn a_corrupt_segment_is_set_aside_and_its_readable_rows_forwarded() {
+    let root = temp_root("salvage");
+    let config = config(&root);
+    let damaged = config.market_data_root.join("okx/BTC/1_999999999.avro");
+    write_segment(&damaged, 200_000);
+    let (before, bytes) = damage_last_block(&damaged);
+    let name = "segment-1-2-9-1.json";
+    let queued = event(&config.input_spool, name, "okx/BTC/1_999999999.avro");
+    let queued_bytes = fs::read(&queued).unwrap();
+    // Rows are stamped 1_000 onwards.
+    let end_ns = 1_000 + before.len() as i64 - 1;
+    let relative = format!("okx/BTC/1_{end_ns}.avro");
+    let salvaged = config.market_data_root.join(&relative);
+    let corrupt = damaged.with_extension("avro.corrupt");
+
+    // The second pass stands for one interrupted before it removed the event.
+    for _ in 0..2 {
+        assert_eq!(compact_queued(&config).unwrap(), 1);
+        assert!(!queued.exists() && !damaged.exists());
+        assert_eq!(fs::read(&corrupt).unwrap(), bytes);
+        assert_eq!(rows(&salvaged), before);
+        assert_eq!(
+            metadata(&salvaged, "instrument").as_deref(),
+            Some("BINANCE.BTCUSDTP")
+        );
+        assert_eq!(
+            metadata(&salvaged, ARCHIVE_LEVEL_KEY).as_deref(),
+            Some("19")
+        );
+        let forwarded: serde_json::Value =
+            serde_json::from_slice(&fs::read(config.output_spool.join(name)).unwrap()).unwrap();
+        assert_eq!(forwarded["local_path"], relative);
+        assert_eq!(forwarded["segment_start_ns"], 1);
+        assert_eq!(forwarded["segment_end_ns"], end_ns);
+        assert_eq!(forwarded["created_at"], "x");
+        fs::write(&queued, &queued_bytes).unwrap();
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A corrupt segment with no readable row leaves the queue with nothing to
+/// register, and is kept.
+#[test]
+fn a_corrupt_segment_with_no_readable_rows_is_only_set_aside() {
+    let root = temp_root("unreadable");
+    let config = config(&root);
+    let damaged = config.market_data_root.join("1_2.avro");
+    fs::create_dir_all(&config.market_data_root).unwrap();
+    fs::write(&damaged, b"not avro").unwrap();
+    let queued = event(&config.input_spool, "segment-1-2-9-1.json", "1_2.avro");
+
+    assert_eq!(compact_queued(&config).unwrap(), 1);
+    assert!(!queued.exists() && !damaged.exists());
+    let corrupt = damaged.with_extension("avro.corrupt");
+    assert_eq!(fs::read(&corrupt).unwrap(), b"not avro");
+    assert!(!config.output_spool.join("segment-1-2-9-1.json").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Salvaging never overwrites another segment or an earlier damaged file.
+#[test]
+fn setting_a_corrupt_segment_aside_overwrites_nothing() {
+    let root = temp_root("collision");
+    let config = config(&root);
+    let damaged = config.market_data_root.join("1_999999999.avro");
+    write_segment(&damaged, 200_000);
+    let (before, bytes) = damage_last_block(&damaged);
+    let queued = event(
+        &config.input_spool,
+        "segment-1-2-9-1.json",
+        "1_999999999.avro",
+    );
+    let corrupt = damaged.with_extension("avro.corrupt");
+    fs::write(&corrupt, b"earlier").unwrap();
+    assert_eq!(compact_queued(&config).unwrap(), 0);
+    assert_eq!(fs::read(&corrupt).unwrap(), b"earlier");
+    assert_eq!(fs::read(&damaged).unwrap(), bytes);
+
+    fs::remove_file(&corrupt).unwrap();
+    let end_ns = 1_000 + before.len() as i64 - 1;
+    let other = config.market_data_root.join(format!("1_{end_ns}.avro"));
+    write_segment(&other, 5);
+    let other_bytes = fs::read(&other).unwrap();
+    assert_eq!(compact_queued(&config).unwrap(), 0);
+    assert!(queued.exists());
+    assert_eq!(fs::read(&other).unwrap(), other_bytes);
+    assert_eq!(fs::read(&corrupt).unwrap(), bytes);
     let _ = fs::remove_dir_all(&root);
 }
 
