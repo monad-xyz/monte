@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -54,13 +55,15 @@ def cargo_is_running():
     Cargo releases its lock before running the tests it built, so the lock
     alone does not protect test binaries that have yet to start.
     """
-    for comm in Path("/proc").glob("[0-9]*/comm"):
-        try:
-            if comm.read_text().strip() in ("cargo", "cargo-nextest"):
-                return True
-        except OSError:
-            continue
-    return False
+    try:
+        # `ps` rather than /proc, which macOS does not have.
+        result = subprocess.run(
+            ["ps", "-axo", "comm="], capture_output=True, text=True, check=True
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return True  # Cannot tell, so do not delete anything.
+    names = {os.path.basename(line.strip()) for line in result.stdout.splitlines()}
+    return bool(names & {"cargo", "cargo-nextest"})
 
 
 def superseded_units(debug, packages, keep):

@@ -115,6 +115,26 @@ class PruneTargetTests(unittest.TestCase):
         self.assertEqual(prune_target.prune(self.root, keep=1), 0)
 
 
+class CargoIsRunningTests(unittest.TestCase):
+    def _with_ps(self, **result) -> bool:
+        with mock.patch.object(prune_target.subprocess, "run", **result):
+            return prune_target.cargo_is_running()
+
+    def test_reads_process_names(self) -> None:
+        for output, expected in (
+            ("bash\ncargo\n", True),
+            # macOS prints the full path.
+            ("/bin/zsh\n/Users/me/.cargo/bin/cargo\n", True),
+            ("bash\ncargo-watcher\n", False),
+        ):
+            with self.subTest(output=output):
+                process = mock.Mock(stdout=output)
+                self.assertEqual(self._with_ps(return_value=process), expected)
+
+    def test_assumes_a_build_when_processes_cannot_be_listed(self) -> None:
+        self.assertTrue(self._with_ps(side_effect=FileNotFoundError))
+
+
 class DiskGuardTests(unittest.TestCase):
     def _run(self, command: str, block_gb: int, warn_gb: int) -> tuple[str, list[str]]:
         """Run the hook against a stub prune script; return its output and calls."""
