@@ -9,6 +9,7 @@ use super::EvmError;
 use super::hex::decode_secret_hex;
 use secp256k1::{Message, PublicKey, SECP256K1, SecretKey};
 use sha3::{Digest, Keccak256};
+use zeroize::Zeroizing;
 
 #[derive(Clone)]
 pub(crate) struct EvmLocalSigner {
@@ -26,13 +27,15 @@ impl EvmLocalSigner {
     pub(crate) fn from_private_key_hex(private_key_hex: &str) -> Result<Self, EvmError> {
         // Never quote the key in an error.
         let private_key = decode_secret_hex(private_key_hex)?;
-        let bytes: [u8; 32] = private_key.as_slice().try_into().map_err(|_| {
-            EvmError::new(format!(
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        if private_key.len() != bytes.len() {
+            return Err(EvmError::new(format!(
                 "invalid EVM private key: {} bytes, not 32",
                 private_key.len()
-            ))
-        })?;
-        let secret_key = SecretKey::from_byte_array(bytes)
+            )));
+        }
+        bytes.copy_from_slice(&private_key);
+        let secret_key = SecretKey::from_byte_array(*bytes)
             .map_err(|error| EvmError::new(format!("invalid EVM private key: {error}")))?;
         let point = PublicKey::from_secret_key(SECP256K1, &secret_key).serialize_uncompressed();
         let hash = Keccak256::digest(&point[1..]);
