@@ -370,11 +370,12 @@ The check reads `/var/lib/monte-funding-sync/status.json` and exits nonzero
 if a run failed, a report is missing or two hours behind, today's coverage
 is incomplete, or a gap has remained unresolved for 24 hours. Registry,
 collection, snapshot upload and current coverage failures also fail the
-systemd job. Historical
-gaps appear in the journal at error priority after 24 hours and remain in
-the check until reconciliation clears them or the market is deregistered.
-Some venues have permanent history gaps. Inspect the reported days before
-retrying a backfill.
+systemd job. A gap appears in the journal at error priority once it has been
+open for 24 hours. It stops failing the check when the day is a week old,
+because some venues have permanent history gaps. Each run logs how many
+older days are still withheld, and the status file lists them until
+reconciliation clears them or the market is deregistered. Inspect those days
+before retrying a backfill.
 
 ### Coverage
 
