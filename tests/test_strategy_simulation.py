@@ -2066,25 +2066,25 @@ class StrategySimulationTests(unittest.TestCase):
                 expected_summary["strategies"]["edge_3"]["instr_stats"]["KURU2.MONUSDC"][
                     "num_submit_attempts"
                 ],
-                957,
+                1218,
             )
             self.assertEqual(
                 expected_summary["strategies"]["edge_3_prop_improve_0_5"]["instr_stats"][
                     "KURU2.MONUSDC"
                 ]["num_submit_attempts"],
-                913,
+                1151,
             )
             self.assertEqual(
                 expected_summary["strategies"]["edge_3_submit_then_cancel"]["instr_stats"][
                     "KURU2.MONUSDC"
                 ]["num_submit_attempts"],
-                944,
+                1179,
             )
             self.assertEqual(
                 expected_summary["strategies"]["edge_5"]["instr_stats"]["KURU2.MONUSDC"][
                     "num_submit_attempts"
                 ],
-                930,
+                1191,
             )
             for case_name in [
                 "edge_3",

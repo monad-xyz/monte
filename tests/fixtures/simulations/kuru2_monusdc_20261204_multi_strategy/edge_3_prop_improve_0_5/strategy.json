@@ -81,6 +81,7 @@
       "id": "PriceForNotional:ea27243cc87b6404",
       "instrument": "COINBASE.MONUSD",
       "invalid_if_out_of_size": false,
+      "max_depth_bps": 200,
       "metric": "mean",
       "target_notional": 10000,
       "type": "PriceForNotional"
@@ -111,6 +112,7 @@
       "id": "PriceForNotional:33aae975a6ee629f",
       "instrument": "BINANCE.MONUSDTP",
       "invalid_if_out_of_size": false,
+      "max_depth_bps": 200,
       "metric": "mean",
       "target_notional": 10000,
       "type": "PriceForNotional"
@@ -137,6 +139,7 @@
       "id": "PriceForNotional:877e602ed80baf7a",
       "instrument": "BYBIT.MONUSDT",
       "invalid_if_out_of_size": false,
+      "max_depth_bps": 200,
       "metric": "mean",
       "target_notional": 250000,
       "type": "PriceForNotional"
@@ -145,6 +148,7 @@
       "id": "PriceForNotional:334b4f2bed467e2d",
       "instrument": "BYBIT.MONUSDTP",
       "invalid_if_out_of_size": false,
+      "max_depth_bps": 200,
       "metric": "mean",
       "target_notional": 10000,
       "type": "PriceForNotional"
@@ -201,6 +205,7 @@
       "id": "PriceForNotional:1913149cd4d70797",
       "instrument": "COINBASE.MONUSD",
       "invalid_if_out_of_size": false,
+      "max_depth_bps": 200,
       "metric": "mean",
       "target_notional": 250000,
       "type": "PriceForNotional"
