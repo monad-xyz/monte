@@ -6,7 +6,7 @@ Live-only incremental whole-book level and trade feed for Coinbase spot products
 | --- | --- |
 | **Products & IDs** | Spot products (`COINBASE.MONUSD`, `COINBASE.BTCUSD`) |
 | **Book** | Whole-book incremental diffs (`level2`) with a single venue snapshot on subscribe and no periodic images; capped at `max_book_depth_bps` (200 bps default) |
-| **Trades vs. book** | **Trades usually first (82–97% of matched trades by market on 2026-12-23 and 12-26) on Exchange `matches`, ~73% book-first on pre-switch `market_trades`** — local trade book-cleaning is **off**. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none in the venue's API docs on 2026-12-27 |
+| **Trades vs. book** | **Trades lead** (82–97% of matched trades by market on 2026-12-23 and 12-26, typically by 50–75 ms) — the Engine subtracts each trade from the book on arrival. Older `market_trades` recordings are ~73% book-first and need this turned off. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none in the venue's API docs on 2026-12-27 |
 | **Per-event updates** | **No** for book (Advanced Trade `level2` batches level changes into conflated updates); **Yes** for trades (Exchange WS `matches` emits one message per fill). |
 | **Same-event correlation** | **Yes for trades; no for book** — Exchange `matches` archives `takerOrderId` and `makerOrderId` UUIDs (`null` in pre-switch `market_trades` archives), so equal `takerOrderId` links all fills of one aggressive taker order; `level2` (`sequence_num`) and `matches` (`sequence`) come from separate endpoints with disjoint sequence spaces and no order IDs on book rows. |
 | **Venue time ⇒ distinct event** | **No** — `level2` updates store `max(envelope.timestamp, max(event_time))` over batched changes while `matches` store microsecond `trade.time`, so the same match routinely has different timestamps across book and trade rows (and microsecond `trade.time` is not guaranteed identical across fills of one sweep). |
@@ -19,7 +19,7 @@ Live-only incremental whole-book level and trade feed for Coinbase spot products
 
 ::: warning Watch out
 - **No periodic book images:** Coinbase sends a single full-book snapshot on subscribe and no later images. Consumers joining between recorder restarts build the book from level updates alone (`LEVEL_UPDATES_TO_SEED`), so quiet markets take longer to seed and start with shallower depth.
-- **Trades sit on the book until `level2` catches up:** Exchange `matches` trades usually arrive 50–75 ms before `level2` shows them, but `SourceExchange::trades_lead_the_book` is off, so the Engine's best bid or ask can be out of date in between. Older recordings hold Advanced Trade `market_trades`, which mostly arrive after the book. Simulation uses a 100 ms book lead for both.
+- **Older recordings need an override:** recordings made before the recorder took trades from Exchange `matches` hold Advanced Trade `market_trades`, which mostly arrive after the book has shown them. Set `trades_lead_the_book: false` for those; see [Trades and book alignment](#trades-and-book-alignment).
 - **Maker side on the wire:** Coinbase stamps each trade's `side` as the maker side; the archive keeps it verbatim and replay/live convert it to aggressor side (`coinbase::TRADE_SIDE`).
 - **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
 :::
@@ -54,7 +54,15 @@ Live-only incremental whole-book level and trade feed for Coinbase spot products
 - **Trade-vs-book timing:**
   - **Exchange `matches`:** we matched trades to `level2` drops of the same size in 16 Tokyo recordings per market from 2026-12-23 and 2026-12-26. Trades came first on 95% of 114,424 matches on BTC, 94% on ETH, 97% on SOL and 82% on MON. After allowing for chance matches, about 4% of trades arrive up to 200 ms after the book shows them. An earlier BTC recording (2026-12-13) gave 247 of 275 trades first.
   - **Historical `market_trades` archives:** 436 of 598 (~73%) matched `BTC-USD` trades came after the book change that showed them (by 14 ms at the median, and under 90 ms for 99 in 100). In the older fixtures, 29% and 40% did in 70 seconds of `BTC-USD` and `ETH-USD`. The other 162 trades came first, with their book changes up to 600 ms after.
-- **No local trade book-cleaning:** `SourceExchange::trades_lead_the_book` is `false`, so a trade stays on the Engine's book until `level2` shows it. Replaying the recordings above both ways, subtracting trades gave the better book in all 64: on BTC the best bid or ask was wrong 2.3% of the time instead of 6.2%. To turn it on for one instrument, set `trades_lead_the_book: true` in `feed_settings`, but not for recordings that hold `market_trades`. A segment holds those if its trades' `takerOrderId` values are all `null`. See [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades) and [Handling Leading Trades](../../analysis/leading-trades.md#coinbase).
+- **The Engine subtracts trades:** `SourceExchange::trades_lead_the_book` is `true`, so a trade comes off the local book when it arrives, before `level2` shows it. This made the best bid or ask right more often in all 64 recordings: on BTC it was wrong 2.3% of the time instead of 6.2%. The few trades that arrive late are subtracted twice until the level next changes. See [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades) and [Handling Leading Trades](../../analysis/leading-trades.md#coinbase).
+- **Replaying older recordings:** a segment holds `matches` trades if its trades have a `takerOrderId`, and `market_trades` if they are all `null`. For the older kind, turn subtraction off:
+
+  ```json
+  {"feed_settings": {"COINBASE.BTCUSD": {"trades_lead_the_book": false}}}
+  ```
+
+  The setting covers a whole run, so split a date range that spans the switch into two runs. It changes only the Engine's book; the simulator keeps its 100 ms book lead.
+- **[Tardis](tardis.md) recordings are unmeasured:** Tardis collects Coinbase separately, so its trades may arrive in a different order against the book. Check that before relying on the default for them.
 
 ### Clock and latency
 

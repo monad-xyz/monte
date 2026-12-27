@@ -2438,6 +2438,7 @@ mod now_ns_tests {
         let cycles = engine.on_packet(packet);
 
         // The change leads the packet's first cycle, and only that cycle.
+        // The fourth is the synthetic book cycle: Coinbase trades lead the book.
         let now_id = SignalId::from("Now");
         let now_notifications = |cycle: &MarketDataEngineCycle| {
             let notifications = match cycle {
@@ -2465,7 +2466,7 @@ mod now_ns_tests {
         };
         assert_eq!(
             cycles.iter().map(now_notifications).collect::<Vec<_>>(),
-            vec![1, 0, 0]
+            vec![1, 0, 0, 0]
         );
         assert_eq!(engine.now_ns(), 1_000);
         assert_eq!(now_signal(&engine), Some(1_000));

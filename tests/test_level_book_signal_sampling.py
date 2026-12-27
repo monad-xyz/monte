@@ -132,6 +132,8 @@ def sample_level_book(output_path: Path, instrument, init_ts, start_ts, end_ts) 
             # Recorded before `@bookTicker` and `ticker`, when trades led the book.
             **({'trades_lead_the_book': True}
                if instrument in ('BINANCE.MONUSDTP', 'LIGHTER.MONUSDCP') else {}),
+            # Recorded before Coinbase's `matches` trades, when the book led them.
+            **({'trades_lead_the_book': False} if instrument == 'COINBASE.MONUSD' else {}),
         }},
     )
     SignalSampling.run(spec, env={'MARKET_DATA_ROOT': FIXTURES / 'market_data'})

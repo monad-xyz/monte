@@ -198,8 +198,10 @@ const HYPERLIQUID_BOOK_LEAD_NS: Timestamp = 5 * NS_PER_MS;
 /// Binance's `@bookTicker` and Bitget's `books1` show many trades first, 99 in
 /// 100 of them by under 7.5 ms on 2026-12-26.
 const BBO_BOOK_LEAD_NS: Timestamp = 10 * NS_PER_MS;
-/// Coinbase's book shows most trades before the trade arrives: by 14 ms at the
-/// median, and under 90 ms for 99 in 100.
+/// Coinbase's `matches` trades mostly arrive first, but about 4 in 100 arrive
+/// after the book showed them, 3 in 4 of those by under 100 ms (2026-12-23 and
+/// 12-26). Older recordings hold `market_trades`, which the book showed first by
+/// 14 ms at the median and under 90 ms for 99 in 100.
 const COINBASE_BOOK_LEAD_NS: Timestamp = 100 * NS_PER_MS;
 /// Gate's OBU stream stays at ~47 ms delay while its trade stream lags in
 /// bursts, so 28-49% of trades arrive after the OBU update that showed them

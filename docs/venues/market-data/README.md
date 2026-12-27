@@ -23,7 +23,7 @@ recorder.
 | [Bitget](bitget.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs + BBO) | No local cleaning | Yes ([Tardis](tardis.md)) | Yes (Levels) | No |
 | [Bullet](bullet.md) | Bullet (Solana rollup) | Tokyo | Levels (top 100 diffs + snapshots) | Trades lead | Yes (`data.bullet.xyz`) | Yes (Levels) | No |
 | [Bybit](bybit.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/bybit.md) |
-| [Coinbase](coinbase.md) | CEX | N. Virginia (AWS `us-east-1`) | Levels (diffs) | No local cleaning | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/coinbase.md) |
+| [Coinbase](coinbase.md) | CEX | N. Virginia (AWS `us-east-1`) | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/coinbase.md) |
 | [Crypto.com (CDC)](cdc.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md)) | Yes (Levels) | No |
 | [EdgeX](edgex.md) | Off-chain | Unknown | Levels (depth 200) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/edgex.md) |
 | [Extended](extended.md) | Off-chain (Arc) | Tokyo (AWS `ap-northeast-1`) | Levels (diffs + BBO) | No local cleaning | Live-only | Yes (Levels) | [Yes](../order-entry/extended.md) |

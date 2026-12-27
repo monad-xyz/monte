@@ -60,7 +60,7 @@ from monte.signals import (
     Now,
 )
 from monte.fitting import read_sample_table
-from tests.signal_sampling_fixture import assert_matches_fixture, trades_lead
+from tests.signal_sampling_fixture import assert_matches_fixture, book_leads, trades_lead
 from tests.venue_sampling import book_level_fields, trade_fields
 
 
@@ -1625,7 +1625,9 @@ output_path.write_text("timestamp,value\\n1,2\\n")
             start_ts="2026-06-03T09:49:48 GMT",
             end_ts="2026-06-03T09:49:54 GMT",
             # The notional walk has no depth limit.
-            feed_settings={instrument: {"max_book_depth_bps": 0}},
+            feed_settings={
+                instrument: {"max_book_depth_bps": 0, "trades_lead_the_book": False}
+            },
         )
         self.assert_matches_fixture(output, fixture_stem)
 
@@ -2145,7 +2147,10 @@ output_path.write_text("timestamp,value\\n1,2\\n")
             samplers=samplers,
             start_ts="2026-06-29T06:00:00 GMT",
             end_ts="2026-06-29T06:01:00 GMT",
-            feed_settings=trades_lead("BINANCE.ETHUSDTP", "BINANCE.ETHUSDT"),
+            feed_settings={
+                **trades_lead("BINANCE.ETHUSDTP", "BINANCE.ETHUSDT"),
+                **book_leads("COINBASE.ETHUSD"),
+            },
         )
         self.assert_matches_fixture(output, fixture_stem)
 

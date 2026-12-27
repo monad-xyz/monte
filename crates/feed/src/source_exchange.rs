@@ -360,20 +360,21 @@ impl SourceExchange {
             | Self::Bybit
             | Self::EdgeX
             | Self::Cdc
+            | Self::Coinbase
             | Self::HelloTrade
             | Self::Kraken
             | Self::Okx
             | Self::Ondo
             | Self::Qfex => true,
             // ATLAS uses sequence-gated cleaning (`trades_lead_the_book_by_sequence`);
-            // Based and Kalshi are not measured yet.
+            // Aster and Phoenix trades lead too, but on most markets subtracting
+            // them made Aster's best bid or ask, and Phoenix's best price, worse.
             Self::AftermathPerps
             | Self::Aster
             | Self::Atlas
             | Self::Based
             | Self::Binance
             | Self::Bitget
-            | Self::Coinbase
             | Self::Extended
             | Self::Gate
             | Self::Gum

@@ -25,6 +25,12 @@ def trades_lead(*instruments: str) -> dict[str, dict[str, bool]]:
     return {instrument: {"trades_lead_the_book": True} for instrument in instruments}
 
 
+def book_leads(*instruments: str) -> dict[str, dict[str, bool]]:
+    """Feed settings for Coinbase recordings older than its `matches` trades, when
+    the book showed most trades first."""
+    return {instrument: {"trades_lead_the_book": False} for instrument in instruments}
+
+
 def assert_matches_fixture(
     test: unittest.TestCase,
     produced: str,

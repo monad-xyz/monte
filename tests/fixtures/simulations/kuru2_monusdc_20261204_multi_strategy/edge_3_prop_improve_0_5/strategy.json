@@ -36,6 +36,9 @@
   "feed_settings": {
     "BINANCE.MONUSDTP": {
       "trades_lead_the_book": true
+    },
+    "COINBASE.MONUSD": {
+      "trades_lead_the_book": false
     }
   },
   "pnl_monitor_params": {

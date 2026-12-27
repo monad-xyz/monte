@@ -287,9 +287,9 @@ trade callback:
 
 | Applies | Venues | Why |
 | --- | --- | --- |
-| **On** | Bullet, Bybit, CDC, EdgeX, HelloTrade, Kraken, OKX, Ondo Perps, QFEX | Measured over recorded data: most trades arrive before the matching book reduction. |
+| **On** | Bullet, Bybit, CDC, Coinbase, EdgeX, HelloTrade, Kraken, OKX, Ondo Perps, QFEX | Measured over recorded data: most trades arrive before the matching book reduction. Coinbase recordings that still hold its older `market_trades` need the setting turned off; see [Coinbase](../venues/market-data/coinbase.md#trades-and-book-alignment). |
 | **Sequence-gated** | ATLAS | `trades_lead_the_book_by_sequence`: applies a trade only when its `core:<seq>:<idx>` sequence exceeds the book's `updateId` and its venue timestamp exceeds the book's latest venue timestamp, cleaning leading trades without double-subtracting book-first or `bbo`-first fills. |
-| **Off** | Aster, Based, Binance, Bitget, Coinbase, Extended, Gate, Gum, Hyperliquid, Kalshi, Kraken Futures, KuCoin, Lighter, Pendle LOB, Phoenix, Polymarket, Travix, Upbit | The book often shows a trade first (e.g. Binance, Gum, Lighter, Polymarket), or trades lead but subtracting them made the best bid or ask worse on most markets (Aster, Phoenix), or the order is mixed or not yet measured. Coinbase trades have led since the recorder switched to a faster trade channel, but its setting is still off; see [Coinbase](../analysis/leading-trades.md#coinbase). |
+| **Off** | Aster, Based, Binance, Bitget, Extended, Gate, Gum, Hyperliquid, Kalshi, Kraken Futures, KuCoin, Lighter, Pendle LOB, Phoenix, Polymarket, Travix, Upbit | The book often shows a trade first (e.g. Binance, Gum, Lighter, Polymarket), or trades lead but subtracting them made the best bid or ask worse on most markets (Aster, Phoenix), or the order is mixed or not yet measured. |
 | **Off** | Pyth Pro | Resolves to `SourceExchange::Other`, and publishes no trades. |
 | **Off** | Databento | Non-MBO (`Other`) and MBO (`DatabentoMbo`) do not apply trades to the book. |
 | **Not needed** | `AFPERPS`, Crystal, KURU2, Kuru (retired) | Order-by-order updates already carry the book change with each fill. |
