@@ -12,6 +12,7 @@ resolve dependencies differently, giving two copies that are both in use but
 look the same here; `--keep 1` deletes the older one.
 
     python3 scripts/prune_target.py            # keep the 2 newest copies
+    python3 scripts/prune_target.py --if-below 25    # only if under 25 GB is free
     python3 scripts/prune_target.py --keep 1 --dry-run
 
 Runs on Python 3.9, the system Python on the hosts that need it.
@@ -158,12 +159,21 @@ def prune(root, keep, dry_run=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--keep", type=int, default=2, help="copies to keep (default 2)")
+    parser.add_argument(
+        "--if-below", type=float, metavar="GB", help="do nothing with more disk space free"
+    )
     parser.add_argument("--dry-run", action="store_true", help="only report the size")
     args = parser.parse_args()
     if args.keep < 1:
         parser.error("--keep must be at least 1")
+    root = Path(__file__).resolve().parent.parent
+    if args.if_below is not None:
+        free = shutil.disk_usage(root).free / 2**30
+        if free >= args.if_below:
+            print(f"prune_target: nothing to do, {free:.0f} GB free")
+            return 0
     try:
-        freed = prune(Path(__file__).resolve().parent.parent, args.keep, args.dry_run)
+        freed = prune(root, args.keep, args.dry_run)
     except BlockingIOError:
         print("prune_target: skipped, a build or test is running", file=sys.stderr)
         return 1

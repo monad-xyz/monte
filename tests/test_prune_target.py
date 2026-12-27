@@ -110,6 +110,22 @@ class PruneTargetTests(unittest.TestCase):
             prune_target.prune(self.root, keep=1)
         self.assertEqual(self._exist(paths), {True})
 
+    def test_if_below_checks_free_space(self) -> None:
+        for free_gb, pruned in ((30, False), (20, True)):
+            with (
+                self.subTest(free_gb=free_gb),
+                mock.patch("sys.argv", ["prune_target.py", "--if-below", "25"]),
+                mock.patch("builtins.print"),
+                mock.patch.object(prune_target, "prune", return_value=0) as prune,
+                mock.patch.object(
+                    prune_target.shutil,
+                    "disk_usage",
+                    return_value=mock.Mock(free=free_gb * 2**30),
+                ),
+            ):
+                self.assertEqual(prune_target.main(), 0)
+                self.assertEqual(prune.called, pruned)
+
     def test_without_a_build_directory(self) -> None:
         shutil.rmtree(self.root / "target")
         self.assertEqual(prune_target.prune(self.root, keep=1), 0)
@@ -172,6 +188,23 @@ class DiskGuardTests(unittest.TestCase):
         self.assertEqual(calls, ["2", "1"])
         decision = json.loads(output)["hookSpecificOutput"]
         self.assertEqual(decision["permissionDecision"], "deny")
+
+    def test_codex_runs_it_from_a_subdirectory(self) -> None:
+        config = json.loads((REPO / ".codex/hooks.json").read_text())
+        command = config["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"}
+        # A huge block threshold, and a command that lets the build through, so
+        # that this never prunes the real target directory.
+        env["DISK_GUARD_BLOCK_GB"] = str(10**6)
+        result = subprocess.run(
+            ["bash", "-c", command],
+            input=json.dumps({"tool_input": {"command": "DISK_GUARD_OK=1 cargo test"}}),
+            cwd=REPO / "tests",
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
 
     def test_ignores_other_commands(self) -> None:
         self.assertEqual(self._run("git status", 10**6, 10**6), ("", []))

@@ -8,6 +8,10 @@
 #                        WARN_GB, then deny below BLOCK_GB
 #   disk-guard.sh warn   PostToolUse / UserPromptSubmit: add a warning below WARN_GB
 #
+# Claude Code runs this from .claude/settings.json, and Codex runs `pre` from
+# .codex/hooks.json once the user trusts that hook. AGENTS.md covers agents that
+# run neither.
+#
 # A command containing DISK_GUARD_OK=1 is let through, for when space
 # cannot be freed and the build is still worth trying.
 set -u
@@ -16,7 +20,8 @@ mode="${1:-warn}"
 event="${2:-PostToolUse}"
 block_gb="${DISK_GUARD_BLOCK_GB:-15}"
 warn_gb="${DISK_GUARD_WARN_GB:-25}"
-root="${CLAUDE_PROJECT_DIR:-$(pwd)}"
+# Only Claude Code sets CLAUDE_PROJECT_DIR.
+root="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 
 input="$(cat)"
 
