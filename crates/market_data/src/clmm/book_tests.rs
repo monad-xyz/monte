@@ -809,6 +809,7 @@ fn redrawing_touched_ticks_matches_drawing_the_whole_book() {
         state ^= state << 17;
         (state % bound as u64) as i64
     };
+    let mut best_levels_emptied = 0;
     for case in 0..12 {
         let fees = [
             Fees::Univ4 { lp_fee: 500 },
@@ -820,7 +821,11 @@ fn redrawing_touched_ticks_matches_drawing_the_whole_book() {
             inverted: case % 2 == 1,
             ..mon_usdc()
         };
-        let mut book = PoolBook::new(market.clone(), pool_at(TICK, L)).unwrap();
+        // Half the cases have no liquidity but the positions added below, so
+        // removing one can empty the best level.
+        let base = if case < 6 { L } else { 0 };
+        let mut book = PoolBook::new(market.clone(), pool_at(TICK, base)).unwrap();
+        let mut positions: Vec<(i32, i32, i128)> = Vec::new();
         for step in 0..150 {
             let before = PoolBook::new(market.clone(), book.pool().clone()).unwrap();
             let tick = book.pool().tick;
@@ -849,13 +854,23 @@ fn redrawing_touched_ticks_matches_drawing_the_whole_book() {
                         tick: to,
                     }
                 }
+                6..=8 if !positions.is_empty() && random(2) == 0 => {
+                    let at = random(positions.len() as i64) as usize;
+                    let (lower, upper, held) = positions[at];
+                    let removed = if random(3) == 0 { held / 2 } else { held };
+                    if removed == held {
+                        positions.swap_remove(at);
+                    } else {
+                        positions[at].2 -= removed;
+                    }
+                    PoolChange::Liquidity { lower, upper, delta: -removed }
+                }
                 6..=8 => {
                     let lower = tick + random(1400) as i32 - 700;
-                    PoolChange::Liquidity {
-                        lower,
-                        upper: lower + 1 + random(300) as i32,
-                        delta: (1 + random(1_000)) as i128 * 1_000_000_000_000_000,
-                    }
+                    let upper = lower + 1 + random(300) as i32;
+                    let delta = (1 + random(1_000)) as i128 * 1_000_000_000_000_000;
+                    positions.push((lower, upper, delta));
+                    PoolChange::Liquidity { lower, upper, delta }
                 }
                 _ => PoolChange::ProtocolFee([0, 1 | (2 << 12), 1000][random(3) as usize]),
             };
@@ -873,6 +888,16 @@ fn redrawing_touched_ticks_matches_drawing_the_whole_book() {
             let mut expected = diff(Side::Buy, &before.bids, &after.bids, at, &attrs);
             expected.extend(diff(Side::Sell, &before.asks, &after.asks, at, &attrs));
             assert_eq!(level_changes(&updates), expected, "case {case} step {step} {change:?}");
+            if matches!(change, PoolChange::Liquidity { delta, .. } if delta < 0) {
+                let best_bid = before.bids.keys().next_back();
+                let best_ask = before.asks.keys().next();
+                if best_bid.is_some_and(|key| !after.bids.contains_key(key))
+                    || best_ask.is_some_and(|key| !after.asks.contains_key(key))
+                {
+                    best_levels_emptied += 1;
+                }
+            }
         }
     }
+    assert!(best_levels_emptied > 0, "no removal emptied a best level");
 }
