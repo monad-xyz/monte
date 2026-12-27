@@ -66,6 +66,8 @@ const KALSHI_DATA_DIR_NAME: &str = "kalshi";
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const MINUTE_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(60);
 const RESYNC_TIMEOUT: Duration = Duration::from_secs(15);
+/// Old deltas ignored in a row before concluding that `seq` moved backwards.
+const MAX_REPEATED_DELTAS: u32 = 10;
 
 pub async fn run_from_env() -> Result<()> {
     dotenv().ok();
@@ -414,6 +416,9 @@ struct MarketRuntime {
     contract_size: f64,
     writer: BackgroundAvroWriter,
     book: KalshiLocalBook,
+    /// The last `seq` whose change the book did not take. An older snapshot
+    /// would seed a book without that change.
+    missed_seq: Option<i64>,
     live: LiveBatcher,
     archive_seq: i64,
 }
@@ -475,6 +480,7 @@ impl MarketRuntime {
             contract_size: market.contract_size,
             writer,
             book: KalshiLocalBook::default(),
+            missed_seq: None,
             live,
             archive_seq: 0,
         })
@@ -717,6 +723,11 @@ struct App {
     markets: HashMap<String, MarketRuntime>,
     last_seq_by_sid: HashMap<u64, i64>,
     gap_log: GapLog,
+    repeat_log: GapLog,
+    /// Old deltas ignored since `seq` last advanced.
+    repeated_deltas: u32,
+    /// A snapshot was too old to seed its book, so another must be requested.
+    retry_snapshots: bool,
     orderbook_sid: Option<u64>,
     next_cmd_id: u64,
 }
@@ -750,6 +761,9 @@ impl App {
             markets,
             last_seq_by_sid: HashMap::new(),
             gap_log: GapLog::default(),
+            repeat_log: GapLog::default(),
+            repeated_deltas: 0,
+            retry_snapshots: false,
             orderbook_sid: None,
             next_cmd_id: 1,
         })
@@ -807,6 +821,15 @@ impl App {
                         } else if Instant::now() >= deadline {
                             bail!("Kalshi resync snapshot timed out after {RESYNC_TIMEOUT:?}");
                         }
+                    }
+                    // Retried here, at most once a second, so that old replies
+                    // cannot each trigger another request. The deadline is not
+                    // extended: if retries keep failing, the recorder restarts.
+                    if std::mem::take(&mut self.retry_snapshots)
+                        && self.markets.values().any(|rt| !rt.book.seeded)
+                    {
+                        self.request_resync_snapshots(&mut ws).await?;
+                        resync_deadline.get_or_insert(Instant::now() + RESYNC_TIMEOUT);
                     }
                     let now_ns = now_timestamp_ns()?;
                     for rt in self.markets.values_mut() {
@@ -941,15 +964,36 @@ impl App {
                 if let Some(seq) = env.seq {
                     if let Some(&prev) = self.last_seq_by_sid.get(&sid) {
                         repeated = seq <= prev;
-                        if seq > prev.saturating_add(1) {
-                            if let Some(gaps) = self.gap_log.record(rx_ns) {
+                        if repeated {
+                            if let Some(repeats) = self.repeat_log.record(rx_ns) {
                                 eprintln!(
-                                    "Kalshi orderbook seq gaps={gaps} since last logged (latest sid={sid}: expected {}, got {seq}); each unseeds the books and requests snapshots",
-                                    prev + 1
+                                    "Kalshi orderbook repeats={repeats} since last logged (latest sid={sid}: last seq {prev}, got {seq})"
                                 );
                             }
+                            if env.msg_type == "orderbook_delta" {
+                                self.repeated_deltas += 1;
+                            }
+                        }
+                        // A long run of old deltas means the numbering restarted.
+                        // Ignoring them would freeze the books.
+                        let restarted = self.repeated_deltas >= MAX_REPEATED_DELTAS;
+                        if restarted {
+                            eprintln!(
+                                "Kalshi orderbook seq restarted on sid={sid}: last {prev}, now {seq}; unseeding the books and requesting snapshots"
+                            );
+                            repeated = false;
+                        }
+                        let skipped = seq > prev.saturating_add(1);
+                        if skipped && let Some(gaps) = self.gap_log.record(rx_ns) {
+                            eprintln!(
+                                "Kalshi orderbook seq gaps={gaps} since last logged (latest sid={sid}: expected {}, got {seq}); each unseeds the books and requests snapshots",
+                                prev + 1
+                            );
+                        }
+                        if skipped || restarted {
                             for rt in self.markets.values_mut() {
                                 rt.book.clear();
+                                rt.missed_seq = Some(seq);
                                 rt.record_event(KalshiEventRow {
                                     source_sequence: Some(seq),
                                     exchange_clock: None,
@@ -965,6 +1009,7 @@ impl App {
                                 });
                             }
                             self.last_seq_by_sid.insert(sid, seq);
+                            self.repeated_deltas = 0;
                             *need_resync = true;
                             if env.msg_type == "orderbook_delta" {
                                 return Ok(());
@@ -972,6 +1017,7 @@ impl App {
                         }
                     }
                     if !repeated {
+                        self.repeated_deltas = 0;
                         self.last_seq_by_sid.insert(sid, seq);
                     }
                 }
@@ -995,6 +1041,11 @@ impl App {
                 // An old snapshot can still reseed an empty book, but would
                 // take a seeded one back in time.
                 if repeated && rt.book.seeded {
+                    return Ok(());
+                }
+                // Unless it predates a change the empty book missed.
+                if repeated && env.seq < rt.missed_seq {
+                    self.retry_snapshots = true;
                     return Ok(());
                 }
                 let bids = parse_price_qty_pairs(m.yes_dollars_fp.as_deref().unwrap_or(&[]), false)?;
@@ -1026,6 +1077,11 @@ impl App {
                 if repeated && rt.book.seeded {
                     return Ok(());
                 }
+                // Unless it predates a change the empty book missed.
+                if repeated && env.seq < rt.missed_seq {
+                    self.retry_snapshots = true;
+                    return Ok(());
+                }
                 let bids = parse_price_qty_pairs(m.bids.as_deref().unwrap_or(&[]), false)?;
                 let asks = parse_price_qty_pairs(m.asks.as_deref().unwrap_or(&[]), false)?;
                 rt.book.apply_snapshot_levels(bids, asks, rx_ns);
@@ -1051,6 +1107,7 @@ impl App {
                     return Ok(());
                 };
                 if !rt.book.seeded {
+                    rt.missed_seq = env.seq;
                     return Ok(());
                 }
                 let raw_ticks = parse_price_ticks(m.price_dollars).map_err(|e| anyhow!(e))?;
@@ -1071,6 +1128,7 @@ impl App {
                             rt.ticker, m.delta_fp
                         );
                         rt.book.clear();
+                        rt.missed_seq = env.seq;
                         rt.record_event(KalshiEventRow {
                             source_sequence: env.seq,
                             exchange_clock: m.clock,
@@ -1113,6 +1171,7 @@ impl App {
                     return Ok(());
                 };
                 if !rt.book.seeded {
+                    rt.missed_seq = env.seq;
                     return Ok(());
                 }
                 let price_ticks = parse_price_ticks(m.price).map_err(|e| anyhow!(e))?;
@@ -1133,6 +1192,7 @@ impl App {
                             rt.ticker, m.delta
                         );
                         rt.book.clear();
+                        rt.missed_seq = env.seq;
                         rt.record_event(KalshiEventRow {
                             source_sequence: env.seq,
                             exchange_clock: None,
@@ -1394,7 +1454,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_skipped_seq_clears_the_books() {
+    fn seq_repeats_gaps_and_restarts() {
         let dir =
             std::env::temp_dir().join(format!("kalshi-seq-{}", now_timestamp_ns().unwrap()));
         let schema =
@@ -1431,11 +1491,12 @@ mod tests {
                 r#"{{"type":"orderbook_snapshot","sid":1,"seq":{seq},"msg":{{"market_ticker":"{ticker}","bid":[["1.0000","{size}"]],"ask":[["2.0000","5.00"]]}}}}"#
             )
         };
-        let delta = |seq: i64| {
+        let delta_for = |seq: i64, ticker: &str| {
             format!(
-                r#"{{"type":"orderbook_delta","sid":1,"seq":{seq},"msg":{{"market_ticker":"A","price":"1.0000","delta":"1.00","side":"bid"}}}}"#
+                r#"{{"type":"orderbook_delta","sid":1,"seq":{seq},"msg":{{"market_ticker":"{ticker}","price":"1.0000","delta":"1.00","side":"bid"}}}}"#
             )
         };
+        let delta = |seq: i64| delta_for(seq, "A");
         // Handles a message; returns whether it asked for snapshots.
         let send = |app: &mut App, text: String| {
             let mut need_resync = false;
@@ -1469,6 +1530,37 @@ mod tests {
         assert_eq!((bid(&app, "A"), bid(&app, "B")), (Some(30.0), Some(40.0)));
         assert!(!send(&mut app, delta(8)));
         assert_eq!(bid(&app, "A"), Some(31.0));
+
+        // 9 is missing, and B misses 11 while it waits for its snapshot. A
+        // snapshot from before 11 would leave that change out for good.
+        assert!(send(&mut app, delta(10)));
+        assert!(!send(&mut app, delta_for(11, "B")));
+        assert!(!send(&mut app, snapshot(10, "B", "40.00")));
+        assert_eq!(bid(&app, "B"), None);
+        assert!(app.retry_snapshots);
+        assert!(!send(&mut app, snapshot(12, "A", "50.00")));
+        assert!(!send(&mut app, snapshot(13, "B", "41.00")));
+        assert!(!send(&mut app, delta_for(14, "B")));
+        assert_eq!((bid(&app, "A"), bid(&app, "B")), (Some(50.0), Some(42.0)));
+
+        // Numbering restarts at 1. A run of old deltas clears the books, and
+        // the new numbering then works as usual.
+        let run = i64::from(MAX_REPEATED_DELTAS);
+        for seq in 1..run {
+            assert!(!send(&mut app, delta(seq)));
+        }
+        assert_eq!(bid(&app, "A"), Some(50.0));
+        assert!(send(&mut app, delta(run)));
+        assert_eq!((bid(&app, "A"), bid(&app, "B")), (None, None));
+        assert!(!send(&mut app, snapshot(run + 1, "A", "60.00")));
+        assert!(!send(&mut app, delta(run + 2)));
+        assert_eq!(bid(&app, "A"), Some(61.0));
+        // A new seq ends a run, so scattered repeats never clear the books.
+        for seq in run + 3..run * 3 {
+            assert!(!send(&mut app, delta(seq)));
+            assert!(!send(&mut app, delta(seq)));
+        }
+        assert!(bid(&app, "A").is_some());
         app.close_all().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
