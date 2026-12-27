@@ -48,7 +48,8 @@ across the transition. Read [Recording](../architecture/recording.md) first.
   visible depth and simulated queue position stay unchanged. If its taker
   could also have matched ordinary orders, as with Retail Price Improvement
   (RPI) trades, classify it in `PublicTradeUpdate::is_rpi_trade` too. It then
-  fills simulated orders priced better than the print. Other off-book prints,
+  fills simulated orders priced better than the print and clears the queue
+  ahead of them. Other off-book prints,
   such as block trades, fill nothing. See
   [Off-book trades](../concepts/simulator-fill-model/level-venues.md#off-book-trades).
 - If subscribing returns recent trades, test adding a market after the

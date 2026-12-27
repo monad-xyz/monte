@@ -94,8 +94,9 @@ How they move:
   [Trade-throughs](README.md#trade-throughs)). It also leaves nothing ahead of
   them: the taker took what rested at those prices on the way, whether or not
   it had quantity left to fill ours.
-- **Trade the visible book never showed:** changes neither number, and fills
-  an order only in the case described in [Off-book trades](#off-book-trades).
+- **Trade the visible book never showed:** changes neither number and fills
+  nothing, except for orders priced better than a Retail Price Improvement
+  (RPI) trade; see [Off-book trades](#off-book-trades).
 - **Book message, level dropped:** the part trades since the last message do
   not explain was canceled; see [Cancels](#cancels).
 - **Book message, level rose:** orders joined behind ours.
@@ -224,18 +225,19 @@ a venue that sends changes, the next change to that level.
 ## Off-book trades
 
 Some trades fill orders the recorded book never showed. When the venue flags
-them, the simulator leaves the visible levels and every queue estimate alone.
-Whether such a trade can fill our order depends on its kind:
+them, the simulator leaves the visible levels alone. Whether such a trade can
+fill our order, or move it up its queue, depends on its kind:
 
 - **Retail Price Improvement (RPI) trades on Bybit and OKX** fill our orders
   priced better than the trade, at our own prices, best price first and up to
   the trade's quantity. An RPI order is a market maker's quote that mainly
   retail traders can take. That taker could have taken our order too, and the
-  venue would have matched our better price first.
-- **An RPI trade at exactly our price** does not fill us. Venues such as
+  venue would have matched our better price first. The trade also leaves
+  nothing ahead of those orders, as any trade priced through them does.
+- **An RPI trade at exactly our price** does not fill us or move our queue. Venues such as
   [OKX](https://www.okx.com/help/okx-retail-price-improvement-program-rpi) put
   ordinary orders ahead of RPI orders at the same price, so this can miss fills.
-- **Block trades on Bybit and Kalshi** fill nothing. Two parties negotiated
+- **Block trades on Bybit and Kalshi** fill nothing and move no queue. Two parties negotiated
   them away from the book, so our order could not have taken part.
 
 For example, the best bid is 99 and we bid 100. A retail trader sells 3 units to

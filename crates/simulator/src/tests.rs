@@ -2903,7 +2903,7 @@ fn rpi_prints_fill_only_better_priced_orders() {
 }
 
 #[test]
-fn off_book_prints_through_an_order_leave_depth_and_its_queue_alone() {
+fn off_book_prints_through_an_order_leave_visible_depth_alone() {
     for block in [false, true] {
         let mut simulator = bid_behind_five(BYBIT);
         let print = TradeUpdate::new(3 * MS, Side::Sell, 99.5, 1.0);
@@ -2916,7 +2916,8 @@ fn off_book_prints_through_an_order_leave_depth_and_its_queue_alone() {
             vec![("bid".to_owned(), 1.0)]
         };
         assert_eq!(filled_quantities(&simulator.poll_events()), expected);
-        assert_eq!(ahead(&simulator, "bid"), Some(5.0));
+        let expected_ahead = if block { 5.0 } else { 0.0 };
+        assert_eq!(ahead(&simulator, "bid"), Some(expected_ahead));
 
         // The visible five units are still there for an IOC to take.
         simulator
@@ -2936,6 +2937,42 @@ fn off_book_prints_through_an_order_leave_depth_and_its_queue_alone() {
             .map(|(_, quantity)| quantity)
             .sum();
         assert_eq!(taken, 5.0);
+    }
+}
+
+/// An RPI print's taker took everything ahead of the orders it passed, so the
+/// next trade at their price reaches them, including one the print had no size
+/// left to fill. A book message still showing the level puts nothing back.
+#[test]
+fn rpi_prints_clear_the_queue_ahead_of_orders_they_pass() {
+    for shown_after in [None, Some(3.0), Some(5.0)] {
+        let mut simulator = bid_behind_five(BYBIT);
+        simulator
+            .submit_order(2 * MS, GenericOrder::new("later", Side::Buy, 100.0, 2.0))
+            .unwrap();
+        simulator.advance_to(2 * MS);
+        simulator.poll_events();
+
+        let print = TradeUpdate::new(3 * MS, Side::Sell, 99.5, 1.0);
+        off_book_trade(&mut simulator, print, false);
+        assert_eq!(
+            filled_quantities(&simulator.poll_events()),
+            [("bid".to_owned(), 1.0)]
+        );
+        if let Some(quantity) = shown_after {
+            level_changes(&mut simulator, 200 * MS, &[(Side::Buy, 100.0, quantity)]);
+        }
+        assert_eq!(ahead(&simulator, "bid"), Some(0.0));
+        assert_eq!(ahead(&simulator, "later"), Some(0.0));
+
+        simulator.on_trade_update(
+            &InstrumentId::from(BYBIT),
+            &TradeUpdate::new(400 * MS, Side::Sell, 100.0, 3.0),
+        );
+        assert_eq!(
+            filled_quantities(&simulator.poll_events()),
+            [("bid".to_owned(), 1.0), ("later".to_owned(), 2.0)]
+        );
     }
 }
 
