@@ -20,7 +20,7 @@ use monte_signals::{
     write_indented_profile_counter_line, write_profile_counter_line as write_counter_line,
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "profiling")]
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -616,6 +616,9 @@ pub struct MarketDataEngine {
     /// Recycled `Vec<SignalNotification>` buffers reused across updates to avoid
     /// per-update heap allocation and deallocation.
     notification_buf_pool: Vec<Vec<SignalNotification>>,
+    /// The synthetic book cycles feed marks dispatched since the last
+    /// `take_validity_cycles` or applied event; see `set_feed_stale`.
+    validity_cycles: Vec<MarketDataEngineCycle>,
     #[cfg(feature = "profiling")]
     profile: MarketDataEngineProfile,
 }
@@ -634,6 +637,7 @@ impl MarketDataEngine {
             feed_policy_overrides: BTreeMap::new(),
             live_now_ns: None,
             notification_buf_pool: Vec::new(),
+            validity_cycles: Vec::new(),
             #[cfg(feature = "profiling")]
             profile: MarketDataEngineProfile::default(),
         };
@@ -896,6 +900,7 @@ impl MarketDataEngine {
     }
 
     fn apply_update(&mut self, update: MarketDataUpdate, out: &mut CycleSink<'_>) {
+        self.discard_validity_cycles();
         // Advanced before the update is applied, so its callbacks and the
         // packet's tail all read this update's timestamp, or live, the time
         // this process received its packet.
@@ -1227,6 +1232,7 @@ impl MarketDataEngine {
         let level_updates_seed = existing.level_updates_seed();
         let level_updates_to_seed = existing.level_updates_to_seed();
         let seed_on_scalar = existing.seed_on_scalar();
+        let (stale, gapped) = (existing.is_stale(), existing.is_gapped());
         let scalars = std::mem::take(existing.scalars_mut());
         let mut feed = Feed::from_levels(instrument.clone(), snapshot.bids, snapshot.asks)
             .with_curves(snapshot.curves.as_deref())
@@ -1235,7 +1241,9 @@ impl MarketDataEngine {
             .with_level_updates_seed(level_updates_seed)
             .with_level_updates_to_seed(level_updates_to_seed)
             .with_seed_on_scalar(seed_on_scalar);
-        let seeded = feed.is_valid();
+        feed.set_stale(stale);
+        feed.set_gapped(gapped);
+        let seeded = feed.is_seeded();
         if seeded {
             feed = feed.with_last_book_timestamp(Some(timestamp));
         }
@@ -1695,6 +1703,7 @@ impl MarketDataEngine {
     /// Advances `now_ns` for a clock event that carries no packet, such as a
     /// signal sampling `ClockSampler` tick, and propagates the change.
     pub fn set_now_ns(&mut self, now_ns: Timestamp) -> Vec<SignalNotification> {
+        self.discard_validity_cycles();
         self.signal_graph.set_now_ns(now_ns)
     }
 
@@ -1733,6 +1742,7 @@ impl MarketDataEngine {
         timestamp_ns: Timestamp,
         intervals_ns: &[Timestamp],
     ) -> Vec<SignalNotification> {
+        self.discard_validity_cycles();
         let now_ns = self.cycle_timestamp(timestamp_ns);
         self.signal_graph.on_time_clock(now_ns, intervals_ns)
     }
@@ -1747,6 +1757,12 @@ impl MarketDataEngine {
 
     pub fn signal_index(&self, id: &SignalId) -> Option<usize> {
         self.signal_graph.signal_index(id)
+    }
+
+    /// The instruments `id` reads, itself or through a Signal it depends
+    /// on; empty for an unknown `id`.
+    pub fn required_instruments_for(&self, id: &SignalId) -> BTreeSet<InstrumentId> {
+        self.signal_graph.required_instruments_for(id)
     }
 
     pub fn signal_snapshot_by_index(&self, index: usize) -> Option<&SignalSnapshot> {
@@ -1844,10 +1860,10 @@ impl MarketDataEngine {
         books
     }
 
-    /// Whether `instrument`'s feed can be priced against: seeded, not marked
-    /// stale, not marked gapped, and not crossed. An unknown instrument has no
-    /// feed, so it is not valid. docs/architecture/feed-validity.md lists every
-    /// way a feed is invalid.
+    /// Whether `instrument`'s feed can be priced against: `Feed::is_valid`
+    /// (seeded, not marked stale, not marked gapped) and not crossed. An
+    /// unknown instrument has no feed, so it is not valid.
+    /// docs/architecture/feed-validity.md lists every way a feed is invalid.
     pub fn feed_is_valid(&self, instrument: &InstrumentId) -> bool {
         self.feeds
             .index_of(instrument)
@@ -1877,10 +1893,34 @@ impl MarketDataEngine {
 
     /// Mark `instrument`'s feed stale or fresh. Returns whether that changed
     /// anything; an instrument with no feed is never marked.
+    ///
+    /// A mark that changes `Feed::is_marked` runs the feed's book Signals at
+    /// once, through a synthetic book cycle, so a Signal reading the book
+    /// goes invalid with the feed and valid again with it rather than
+    /// keeping its last value as valid. The cycle waits in
+    /// `take_validity_cycles` for a consumer that samples it.
     pub fn set_feed_stale(&mut self, instrument: &InstrumentId, stale: bool) -> bool {
-        self.feeds
-            .index_of(instrument)
-            .is_some_and(|index| self.feeds.set_stale_at(index, stale))
+        self.set_feed_stale_at(instrument, stale, self.now_ns())
+    }
+
+    /// `set_feed_stale` for a check made at `now_ns` between events, such as
+    /// a silence timer's: the cycle is stamped there, and the Signals' clock
+    /// moves up to it first.
+    pub fn set_feed_stale_at(
+        &mut self,
+        instrument: &InstrumentId,
+        stale: bool,
+        now_ns: Timestamp,
+    ) -> bool {
+        let Some(index) = self.feeds.index_of(instrument) else {
+            return false;
+        };
+        let was_marked = self.feeds.at(index).is_marked();
+        let changed = self.feeds.set_stale_at(index, stale);
+        if changed {
+            self.on_feed_mark_change(index, was_marked, now_ns);
+        }
+        changed
     }
 
     /// Whether `instrument`'s feed is held invalid for messages lost on the
@@ -1893,11 +1933,62 @@ impl MarketDataEngine {
 
     /// Hold `instrument`'s feed invalid for lost messages, or release it.
     /// Returns whether that changed anything; an instrument with no feed is
-    /// never marked.
+    /// never marked. Runs the feed's book Signals as `set_feed_stale` does.
     pub fn set_feed_gapped(&mut self, instrument: &InstrumentId, gapped: bool) -> bool {
-        self.feeds
-            .index_of(instrument)
-            .is_some_and(|index| self.feeds.set_gapped_at(index, gapped))
+        let Some(index) = self.feeds.index_of(instrument) else {
+            return false;
+        };
+        let now_ns = self.now_ns();
+        let was_marked = self.feeds.at(index).is_marked();
+        let changed = self.feeds.set_gapped_at(index, gapped);
+        if changed {
+            self.on_feed_mark_change(index, was_marked, now_ns);
+        }
+        changed
+    }
+
+    /// After a mark changed: when it changed `Feed::is_marked`, moves the
+    /// Signals' clock up to the time of the event being applied (live, this
+    /// process's clock; for a check between events, `now_ns`), runs the
+    /// feed's book subscribers on a synthetic book update stamped with it,
+    /// and keeps the cycle, the clock's notifications included, for
+    /// `take_validity_cycles`. Seeding plays no part: a Signal reads an
+    /// unseeded book as it is, so it hears of a mark on one too.
+    fn on_feed_mark_change(&mut self, index: FeedIndex, was_marked: bool, now_ns: Timestamp) {
+        if self.feeds.at(index).is_marked() == was_marked {
+            return;
+        }
+        let timestamp = self.cycle_timestamp(now_ns.max(self.now_ns()));
+        let mut signal_notifications = self.notification_buf_pool.pop().unwrap_or_default();
+        self.signal_graph
+            .set_now_ns_into(timestamp, &mut signal_notifications);
+        let update = FeedBookUpdate::synthetic(self.feeds.at(index), timestamp);
+        self.signal_graph
+            .on_book_update_into(&update, &mut signal_notifications);
+        self.validity_cycles.push(MarketDataEngineCycle::Book {
+            update: update.into(),
+            signal_notifications,
+        });
+    }
+
+    /// Appends to `cycles`, oldest first, the synthetic book cycles feed
+    /// marks dispatched since the last call or applied event; see
+    /// `set_feed_stale`. A consumer that samples Signals takes them where
+    /// it takes a packet's cycles. One that does not loses nothing but the
+    /// cycles: the Signals have already run.
+    pub fn take_validity_cycles(&mut self, cycles: &mut Vec<MarketDataEngineCycle>) {
+        cycles.append(&mut self.validity_cycles);
+    }
+
+    /// Drops the validity cycles nobody took before the next event, keeping
+    /// their buffers for the pool.
+    fn discard_validity_cycles(&mut self) {
+        if self.validity_cycles.is_empty() {
+            return;
+        }
+        let mut cycles = std::mem::take(&mut self.validity_cycles);
+        self.recycle_cycles(&mut cycles);
+        self.validity_cycles = cycles;
     }
 
     /// Keep every stale order removal from now on, for
@@ -2649,6 +2740,111 @@ mod feed_index_tests {
         assert!(!engine.set_feed_stale(&unknown, true));
         assert!(!engine.feed_is_stale(&unknown) && !engine.feed_is_valid(&unknown));
     }
+
+    /// A mark runs the feed's book Signals at once, through a synthetic
+    /// book cycle, so a Midpoint of a held feed is invalid rather than
+    /// frozen at its last value. A mark that changes nothing runs none,
+    /// and a cycle nobody takes goes with the next event.
+    #[test]
+    fn a_feed_mark_runs_its_book_signals_and_keeps_the_cycle() {
+        let mut engine = engine();
+        let okx = InstrumentId::from(OKX);
+        let b = monte_core::SignalId::from("B");
+        let valid = |engine: &MarketDataEngine| engine.signal_snapshot(&b).unwrap().is_valid;
+        let mut cycles = Vec::new();
+
+        // Unseeded, the feed's Signals still hear of a mark, since they read
+        // an unseeded book as it is; an empty one leaves B invalid anyway.
+        assert!(engine.set_feed_stale(&okx, true));
+        engine.take_validity_cycles(&mut cycles);
+        assert_eq!(cycles.len(), 1);
+        assert!(!valid(&engine));
+        engine.recycle_cycles(&mut cycles);
+        assert!(engine.set_feed_stale(&okx, false));
+        engine.take_validity_cycles(&mut cycles);
+        assert_eq!(cycles.len(), 1);
+        engine.recycle_cycles(&mut cycles);
+
+        engine.on_update(snapshot(OKX, 2, 100.0, 101.0));
+        assert!(valid(&engine));
+
+        assert!(engine.set_feed_stale(&okx, true));
+        let snap = engine.signal_snapshot(&b).unwrap();
+        assert!(!snap.is_valid);
+        assert_eq!(snap.value, monte_signals::SignalValue::Number(100.5));
+        engine.take_validity_cycles(&mut cycles);
+        let [MarketDataEngineCycle::Book {
+            update,
+            signal_notifications,
+        }] = cycles.as_slice()
+        else {
+            panic!("one synthetic book cycle, got {}", cycles.len());
+        };
+        assert!(update.is_synthetic && update.update.is_none());
+        assert_eq!((&update.instrument, update.timestamp), (&okx, 2));
+        assert_eq!(signal_notifications.len(), 1);
+        assert_eq!(signal_notifications[0].id, b);
+        engine.recycle_cycles(&mut cycles);
+
+        // Gapped on top of stale, then fresh while still gapped, leave the
+        // feed marked.
+        assert!(engine.set_feed_gapped(&okx, true));
+        assert!(engine.set_feed_stale(&okx, false));
+        assert!(!valid(&engine));
+        engine.take_validity_cycles(&mut cycles);
+        assert!(cycles.is_empty());
+
+        // Live, the cycle is stamped with this process's clock, and the
+        // Signals' clock moves up to it rather than staying at the last
+        // packet's time.
+        assert_eq!(engine.set_live_now_ns(5), 5);
+        assert_eq!(engine.now_ns(), 2);
+        assert!(engine.set_feed_gapped(&okx, false));
+        assert!(valid(&engine));
+        engine.take_validity_cycles(&mut cycles);
+        let [MarketDataEngineCycle::Book { update, .. }] = cycles.as_slice() else {
+            panic!("one synthetic book cycle, got {}", cycles.len());
+        };
+        assert_eq!((update.timestamp, engine.now_ns()), (5, 5));
+        engine.recycle_cycles(&mut cycles);
+
+        // A cycle nobody takes goes with the next event; the mark stays, and
+        // the snapshot the event brings is read as a held feed's.
+        assert!(engine.set_feed_stale(&okx, true));
+        engine.on_update(snapshot(OKX, 3, 100.0, 103.0));
+        engine.take_validity_cycles(&mut cycles);
+        assert!(cycles.is_empty());
+        assert!(engine.feed_is_stale(&okx) && !valid(&engine));
+
+        assert!(engine.set_feed_stale(&okx, false));
+        let snap = engine.signal_snapshot(&b).unwrap();
+        assert!(snap.is_valid);
+        assert_eq!(snap.value, monte_signals::SignalValue::Number(101.5));
+    }
+
+    /// A book with both best prices from level updates, not seeded yet,
+    /// prices its Signals as it is; a mark takes them invalid all the same,
+    /// and its release gives them back.
+    #[test]
+    fn a_mark_reaches_the_signals_of_an_unseeded_feed() {
+        use monte_core::Side;
+        use monte_feed::BookUpdate;
+        let mut engine = engine();
+        let okx = InstrumentId::from(OKX);
+        let b = monte_core::SignalId::from("B");
+        let valid = |engine: &MarketDataEngine| engine.signal_snapshot(&b).unwrap().is_valid;
+        for (side, price) in [(Side::Buy, 100.0), (Side::Sell, 101.0)] {
+            let update = BookUpdate::new(1, side, price, 0.0, 1.0);
+            engine.on_update(MarketDataUpdate::book_update(OKX, update));
+        }
+        assert!(!engine.feeds.at(index(&engine, OKX)).is_seeded());
+        assert!(valid(&engine));
+
+        assert!(engine.set_feed_stale(&okx, true));
+        assert!(!valid(&engine));
+        assert!(engine.set_feed_stale(&okx, false));
+        assert!(valid(&engine));
+    }
 }
 
 #[cfg(test)]
@@ -2790,8 +2986,9 @@ mod scalar_feed_tests {
         assert!(snap.is_valid);
         assert_eq!(snap.value, SignalValue::Number(0.025));
 
-        // Feed-level stale/gapped marks gate `feed_is_valid` uniformly (without
-        // mutating signal validity directly), matching book and trade signals.
+        // A stale or gapped mark holds `feed_is_valid`. A scalar signal keeps
+        // its own validity through it, unlike one reading the book: the
+        // scalar is a value of its own, with its own invalidation.
         assert!(engine.set_feed_stale(&instrument, true));
         assert!(!engine.feed_is_valid(&instrument));
         assert!(engine.signal_snapshot(&signal_id).unwrap().is_valid);

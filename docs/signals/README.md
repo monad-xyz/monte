@@ -173,7 +173,9 @@ Invalidity is not just a pandas cleaning step: Actors, PnL mark signals,
 signal sampling, and strategy simulation all see it. Patterns:
 
 - A book-derived price should be invalid when the relevant side or depth is
-  missing.
+  missing. The built-in ones (`Midpoint`, `Microprice`, `BookField`, the
+  `PriceFor*` family) are also invalid while the runtime holds their feed
+  stale or gapped; see [Feed validity](../architecture/feed-validity.md).
 - A fair value should be invalid when a reference venue is too wide, empty, or
   otherwise not trustworthy.
 - A [`Cond`](cond.md) is valid only when its condition and selected branch are

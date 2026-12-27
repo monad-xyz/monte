@@ -213,7 +213,7 @@ impl ReplayFeedSilence {
             .map(|(instrument, _)| instrument.clone())
             .collect();
         for instrument in &released {
-            market_data.set_feed_stale(instrument, false);
+            market_data.set_feed_stale_at(instrument, false, now_ns);
             self.reset_until_snapshot(market_data, instrument, now_ns);
             self.end_hold(instrument, now_ns);
         }

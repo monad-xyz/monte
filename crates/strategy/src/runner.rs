@@ -442,12 +442,14 @@ where
         trigger: ActionTriggerType,
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
+        market_data: &MarketDataEngine,
     ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
         let cycle = self.engine.cancel_all_for_invalid_feed_with_context(
             timestamp,
             trigger,
             fair_values,
             books,
+            market_data,
         )?;
         self.handle_market_data_cycle_outputs(&cycle)?;
         Ok(cycle)

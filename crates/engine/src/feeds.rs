@@ -25,13 +25,8 @@ impl FeedIndex {
 
 #[derive(Debug, PartialEq)]
 struct FeedSlot {
+    /// The feed, which carries its own stale and gapped marks.
     feed: Feed,
-    /// Marked when the feed's data arrives too old to price against (live
-    /// only) or the feed goes silent (live and strategy simulation).
-    stale: bool,
-    /// Marked by the live runtime when the feed lost messages on the way
-    /// here. Replay reads whole segments and never marks it.
-    gapped: bool,
     /// Whether the venue sends orders rather than levels. An order-by-order
     /// feed removes the resting orders a trade or a new order proves stale
     /// (`Feed::remove_stale_orders`); a level feed instead drops a level left
@@ -106,19 +101,19 @@ impl Feeds {
         self.values().map(|feed| (feed.instrument(), feed))
     }
 
-    /// Whether the feed can be priced against; see
-    /// `MarketDataEngine::feed_is_valid`.
+    /// Whether the feed can be priced against: `Feed::is_valid` and not
+    /// crossed; see `MarketDataEngine::feed_is_valid`.
     pub fn is_valid_at(&self, index: FeedIndex) -> bool {
-        let slot = self.slot(index);
-        !slot.stale && !slot.gapped && slot.feed.is_valid() && !slot.feed.is_crossed()
+        let feed = self.at(index);
+        feed.is_valid() && !feed.is_crossed()
     }
 
     pub fn is_stale_at(&self, index: FeedIndex) -> bool {
-        self.slot(index).stale
+        self.at(index).is_stale()
     }
 
     pub fn is_gapped_at(&self, index: FeedIndex) -> bool {
-        self.slot(index).gapped
+        self.at(index).is_gapped()
     }
 
     pub(crate) fn order_by_order_at(&self, index: FeedIndex) -> bool {
@@ -128,7 +123,7 @@ impl Feeds {
     /// Whether the feed is keyed by order and has been seeded.
     pub(crate) fn is_seeded_order_by_order_at(&self, index: FeedIndex) -> bool {
         let slot = self.slot(index);
-        slot.order_by_order && slot.feed.is_valid()
+        slot.order_by_order && slot.feed.is_seeded()
     }
 
     /// Whether a public trade should be applied to the local book on arrival.
@@ -230,14 +225,12 @@ impl Feeds {
 
     /// Whether the mark changed.
     pub(crate) fn set_stale_at(&mut self, index: FeedIndex, stale: bool) -> bool {
-        let slot = &mut self.slots[index.get()];
-        std::mem::replace(&mut slot.stale, stale) != stale
+        self.at_mut(index).set_stale(stale)
     }
 
     /// Whether the mark changed.
     pub(crate) fn set_gapped_at(&mut self, index: FeedIndex, gapped: bool) -> bool {
-        let slot = &mut self.slots[index.get()];
-        std::mem::replace(&mut slot.gapped, gapped) != gapped
+        self.at_mut(index).set_gapped(gapped)
     }
 
     pub(crate) fn at_mut(&mut self, index: FeedIndex) -> &mut Feed {
@@ -267,8 +260,6 @@ impl Feeds {
             .expect_err("a feed is built once per instrument");
         self.slots.push(FeedSlot {
             feed,
-            stale: false,
-            gapped: false,
             order_by_order: source.is_order_by_order(),
             trades_lead_the_book: policy.trades_lead_the_book,
             trades_lead_the_book_by_sequence: policy.trades_lead_the_book_by_sequence,

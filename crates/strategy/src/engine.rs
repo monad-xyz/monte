@@ -195,6 +195,9 @@ pub struct StrategyEngine {
     pub order_manager: OrderManager,
     pub prod_strategy_id: u64,
     pub pnl_mark_signals: BTreeMap<InstrumentId, SignalId>,
+    /// The feeds each PnL mark Signal reads, itself or through a Signal it
+    /// depends on; see `pnl_marks_held`.
+    pub(crate) pnl_mark_feeds: BTreeMap<SignalId, BTreeSet<InstrumentId>>,
     /// What a matured instrument redeems for, in quote. It replaces the PnL
     /// mark signal, whose book is gone. Only simulations fill it in.
     pub redemption_prices: BTreeMap<InstrumentId, f64>,
@@ -215,6 +218,20 @@ pub struct StrategyEngine {
     /// waking Actors; see docs/architecture/feed-validity.md.
     pub(crate) feeds_seen_valid: bool,
     pub(crate) feed_invalid_since_seen_valid: bool,
+    /// Whether feed marks alone explain the invalid PnL marks, as of the
+    /// last cycle or hold: each invalid mark Signal reads a feed marked
+    /// stale or gapped, and every feed it reads is seeded and uncrossed.
+    /// Such a mark takes the Signals reading the feed's book invalid, the
+    /// PnL mark among them, and the position is valued at
+    /// `last_valid_pnl_mark_values` meanwhile: the hold has cancelled every
+    /// order already, so pausing for missing mark coverage, as a mark
+    /// invalid on its own does, would only hold the requote back. A mark
+    /// whose book is empty or crossed, or that is invalid on its own,
+    /// pauses as before, during a hold too: no mark explains it.
+    pub(crate) pnl_marks_held: bool,
+    /// The PnL marks of the last cycle that had them all; see
+    /// `pnl_marks_held`. `None` until a cycle has had them.
+    pub(crate) last_valid_pnl_mark_values: Option<BTreeMap<InstrumentId, f64>>,
     pub(crate) submit_reject_policy: Option<SubmitRejectPolicy>,
     pub(crate) rate_limit_backoff: RateLimitBackoff,
     pub(crate) cancel_recovery: crate::cancel_recovery::CancelRecovery,
@@ -391,6 +408,10 @@ impl StrategyEngine {
                 ));
             }
         }
+        let pnl_mark_feeds = pnl_mark_signals
+            .values()
+            .map(|id| (id.clone(), market_data.required_instruments_for(id)))
+            .collect();
 
         let feed_indices =
             FeedIndices::new(&market_data, |instrument| config.feed_requires_book(instrument));
@@ -406,6 +427,7 @@ impl StrategyEngine {
             order_manager: order_manager_from_options(options),
             prod_strategy_id: options.prod_strategy_id,
             pnl_mark_signals,
+            pnl_mark_feeds,
             redemption_prices: BTreeMap::new(),
             resting_order_sync: RestingOrderSync::Full,
             held_for_unseeded_feeds: false,
@@ -414,6 +436,8 @@ impl StrategyEngine {
             crossed_feeds: BTreeSet::new(),
             feeds_seen_valid: false,
             feed_invalid_since_seen_valid: false,
+            pnl_marks_held: false,
+            last_valid_pnl_mark_values: None,
             cancel_recovery: Default::default(),
             rate_limit_backoff: RateLimitBackoff::default(),
             last_deadline_ns: None,
@@ -865,20 +889,28 @@ impl StrategyEngine {
     ) -> Result<StrategyEngineCycle, OrderManagerError> {
         self.feed_invalid_since_seen_valid = self.feeds_seen_valid;
         self.held_for_unseeded_feeds = true;
-        self.cancel_all_open_orders(timestamp, trigger)
+        let fair_values = self.signal_snapshots();
+        let books = self.aggregate_books();
+        self.pnl_marks_held =
+            held_by_marks(trigger) && self.pnl_marks_held_by(&fair_values, &self.market_data);
+        self.cancel_all_open_orders_from(timestamp, trigger, &fair_values, &books)
     }
 
     /// [`Self::cancel_all_for_invalid_feed`] for a strategy in a batch run,
-    /// against the signals and books it shares with the others.
+    /// against the signals and books it shares with the others, held in
+    /// `market_data`.
     pub fn cancel_all_for_invalid_feed_with_context(
         &mut self,
         timestamp: Timestamp,
         trigger: ActionTriggerType,
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
+        market_data: &MarketDataEngine,
     ) -> Result<StrategyEngineCycle, OrderManagerError> {
         self.feed_invalid_since_seen_valid = self.feeds_seen_valid;
         self.held_for_unseeded_feeds = true;
+        self.pnl_marks_held =
+            held_by_marks(trigger) && self.pnl_marks_held_by(fair_values, market_data);
         let with_empty = self.with_empty_books(books).into_owned();
         self.cancel_all_open_orders_from(timestamp, trigger, fair_values, &with_empty)
     }
@@ -1362,12 +1394,19 @@ impl StrategyEngine {
         #[cfg(feature = "profiling")]
         let cycle_start = profile_start(self.profile.enabled());
         let prior_mode = self.strategy.state.mode;
-        let (shared_marks, actor_valuation_changed, cached) = match &books {
-            CycleBooks::Shared { feeds, .. } => {
-                (feeds.marks, feeds.actor_valuation_changed, feeds.cached_metrics)
-            }
-            CycleBooks::Deferred => (None, None, None),
+        let (shared_marks, actor_valuation_changed, cached, market_data) = match &books {
+            CycleBooks::Shared { feeds, .. } => (
+                feeds.marks,
+                feeds.actor_valuation_changed,
+                feeds.cached_metrics,
+                feeds.data,
+            ),
+            CycleBooks::Deferred => (None, None, None, &self.market_data),
         };
+        // Before the marks, which a hold by marks alone values at the last
+        // valid ones.
+        let pnl_marks_held = !feeds_valid && self.pnl_marks_held_by(fair_values, market_data);
+        self.pnl_marks_held = pnl_marks_held;
         let pnl_mark_values = if shared_marks.is_some() {
             None
         } else {
@@ -1793,6 +1832,15 @@ impl StrategyEngine {
     ) -> Option<StrategyMetrics> {
         #[cfg(feature = "profiling")]
         let mark_start = profile_start(self.profile.enabled());
+        let pnl_mark_values = match pnl_mark_values {
+            Some(values) => {
+                remember_pnl_marks(&mut self.last_valid_pnl_mark_values, values);
+                Some(values)
+            }
+            // A marked feed took a mark with it; see `pnl_marks_held`.
+            None if self.pnl_marks_held => self.last_valid_pnl_mark_values.as_ref(),
+            None => None,
+        };
         // Resolve both inventories before marking so missing coverage follows
         // the same pause and resume rules as an unavailable PnL mark signal.
         let values = pnl_mark_values.and_then(|valuations| {
@@ -1859,6 +1907,45 @@ impl StrategyEngine {
             .market_data
             .signal_snapshots_for(self.pnl_mark_signals.values());
         self.pnl_mark_values_from(&snapshots)
+    }
+
+    /// Whether feed marks alone explain the PnL marks invalid in
+    /// `fair_values`, read from `market_data`; see `pnl_marks_held`.
+    fn pnl_marks_held_by(
+        &self,
+        fair_values: &BTreeMap<SignalId, SignalSnapshot>,
+        market_data: &MarketDataEngine,
+    ) -> bool {
+        let mut held = false;
+        for (instrument, signal_id) in &self.pnl_mark_signals {
+            if self.redemption_prices.contains_key(instrument) {
+                continue;
+            }
+            let valid = fair_values.get(signal_id).is_some_and(|snapshot| {
+                snapshot.is_valid && snapshot.value.as_f64().is_some_and(f64::is_finite)
+            });
+            if valid {
+                continue;
+            }
+            let Some(feeds) = self.pnl_mark_feeds.get(signal_id) else {
+                return false;
+            };
+            let mut marked = false;
+            for instrument in feeds {
+                let Some(feed) = market_data.feeds.get(instrument) else {
+                    return false;
+                };
+                if !feed.is_seeded() || feed.is_crossed() {
+                    return false;
+                }
+                marked |= feed.is_marked();
+            }
+            if !marked {
+                return false;
+            }
+            held = true;
+        }
+        held
     }
 
     pub fn pnl_mark_values_from(
@@ -2439,3 +2526,30 @@ mod deadline;
 #[cfg(test)]
 #[path = "engine_own_orders_tests.rs"]
 mod own_orders_tests;
+
+/// Whether a hold with this trigger is for a feed marked stale or gapped;
+/// see `StrategyEngine::pnl_marks_held`.
+fn held_by_marks(trigger: ActionTriggerType) -> bool {
+    matches!(
+        trigger,
+        ActionTriggerType::StaleFeed | ActionTriggerType::FeedGap
+    )
+}
+
+/// Keeps `last` equal to `values` without reallocating once the marks' keys
+/// have settled, which they do at the first cycle: a strategy's PnL mark
+/// instruments never change.
+fn remember_pnl_marks(
+    last: &mut Option<BTreeMap<InstrumentId, f64>>,
+    values: &BTreeMap<InstrumentId, f64>,
+) {
+    match last {
+        Some(last) if last.len() == values.len() && last.keys().eq(values.keys()) => {
+            for (slot, value) in last.values_mut().zip(values.values()) {
+                *slot = *value;
+            }
+        }
+        Some(last) => last.clone_from(values),
+        None => *last = Some(values.clone()),
+    }
+}

@@ -805,7 +805,7 @@ fn out_of_order_guard_preserves_unseed_markers_and_deltas_and_checks_seeded_stat
     market_data.on_packet(pkt);
     assert!(market_data.feed_is_valid(&btc));
 
-    // Mark feed stale (feed_is_valid() == false, Feed::is_valid() == true):
+    // Mark feed stale (feed_is_valid() == false, Feed::is_seeded() == true):
     // strictly older non-empty BBO snapshot must STILL be dropped.
     market_data.set_feed_stale(&btc, true);
     assert!(!market_data.feed_is_valid(&btc));

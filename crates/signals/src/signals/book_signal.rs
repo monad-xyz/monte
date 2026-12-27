@@ -1,5 +1,7 @@
 //! Numeric signals that read either the feed or the graph's shared book
-//! with the strategy's own orders removed.
+//! with the strategy's own orders removed. Each is invalid while the runtime
+//! holds its feed stale or gapped (`Feed::is_marked`); it reads an unseeded
+//! book as it is.
 
 use monte_config::SignalConfig;
 use monte_core::{InstrumentId, SignalId};
@@ -28,6 +30,9 @@ struct BookSignal<R, const EXCLUDE_OWN: bool> {
     reader: R,
     value: f64,
     valid: bool,
+    /// `!Feed::is_marked` at the last book update, for an own-order update,
+    /// which brings no feed to ask.
+    feed_valid: bool,
 }
 
 pub(super) fn build<R: BookReader + 'static>(
@@ -50,11 +55,15 @@ impl<R: BookReader, const EXCLUDE_OWN: bool> BookSignal<R, EXCLUDE_OWN> {
             reader,
             value: 0.0,
             valid: false,
+            feed_valid: false,
         })
     }
 
     fn update(&mut self, ctx: &SignalContext, feed: &Feed) -> SignalUpdate {
-        let next = if EXCLUDE_OWN {
+        self.feed_valid = !feed.is_marked();
+        let next = if !self.feed_valid {
+            None
+        } else if EXCLUDE_OWN {
             self.reader
                 .read_adjusted(&ctx.adjusted_books[&self.instrument])
         } else {
@@ -132,7 +141,12 @@ impl<R: BookReader, const EXCLUDE_OWN: bool> Signal for BookSignal<R, EXCLUDE_OW
         ctx: &SignalContext,
         instrument: &InstrumentId,
     ) -> SignalUpdate {
-        self.set_number(self.reader.read_adjusted(&ctx.adjusted_books[instrument]))
+        let next = if self.feed_valid {
+            self.reader.read_adjusted(&ctx.adjusted_books[instrument])
+        } else {
+            None
+        };
+        self.set_number(next)
     }
 
     fn value(&self) -> SignalValue {
@@ -149,6 +163,7 @@ mod tests {
     use crate::test_support::{apply_book_from_levels, assert_notification, signal_config};
     use crate::{SignalGraph, SignalRegistry, SignalValue};
     use monte_core::SignalId;
+    use monte_feed::{Feed, FeedBookLevel, FeedBookUpdate};
     use serde_json::json;
 
     #[test]
@@ -197,5 +212,66 @@ mod tests {
             assert_notification(&restored, id, false, true);
         }
         assert!(update(&mut graph, bids()).is_empty());
+    }
+
+    /// A feed the runtime holds stale or gapped takes its book Signals
+    /// invalid with it, those reading the shared book included, through the
+    /// synthetic book update the engine sends for the mark. The value stays,
+    /// as through any invalidation, and the release restores validity.
+    #[test]
+    fn book_signals_are_invalid_while_their_feed_is_marked() {
+        let instrument = ("instrument", json!("EX.A"));
+        let mut graph = SignalGraph::from_configs(
+            &[
+                signal_config("Midpoint:m", "Midpoint", vec![instrument.clone()]),
+                signal_config(
+                    "Microprice:own",
+                    "Microprice",
+                    vec![instrument.clone(), ("exclude_own_orders", json!(true))],
+                ),
+                signal_config(
+                    "PriceForSize:p",
+                    "PriceForSize",
+                    vec![instrument, ("target_qty", json!(1.0))],
+                ),
+            ],
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+        let ids = ["Midpoint:m", "Microprice:own", "PriceForSize:p"];
+        let mut feed = Feed::from_levels(
+            "EX.A",
+            vec![FeedBookLevel::aggregate(100., 1.)],
+            vec![FeedBookLevel::aggregate(102., 1.)],
+        );
+        graph.apply_feed_subscriptions(&mut feed);
+        let synthetic = |graph: &mut SignalGraph, feed: &Feed| {
+            graph.on_book_update(&FeedBookUpdate::synthetic(feed, 1))
+        };
+        synthetic(&mut graph, &feed);
+        for id in ids {
+            assert!(graph.is_valid(&SignalId::from(id)), "{id}");
+        }
+
+        for mark in [Feed::set_stale, Feed::set_gapped] {
+            assert!(mark(&mut feed, true));
+            let held = synthetic(&mut graph, &feed);
+            for id in ids {
+                assert_notification(&held, id, false, true);
+                assert_eq!(
+                    graph.signal_value(&SignalId::from(id)),
+                    Some(SignalValue::Number(101.)),
+                    "{id}"
+                );
+            }
+            assert!(synthetic(&mut graph, &feed).is_empty());
+
+            assert!(mark(&mut feed, false));
+            let released = synthetic(&mut graph, &feed);
+            for id in ids {
+                assert_notification(&released, id, false, true);
+                assert!(graph.is_valid(&SignalId::from(id)), "{id}");
+            }
+        }
     }
 }

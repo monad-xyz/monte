@@ -1150,6 +1150,7 @@ impl MultiSimulationReplayHandler {
                     ActionTriggerType::StaleFeed,
                     &fair_values,
                     &books,
+                    &self.market_data,
                 )
                 .map_err(|error| {
                     anyhow!(
@@ -1163,6 +1164,43 @@ impl MultiSimulationReplayHandler {
         Ok(())
     }
 
+    /// Hand the notifications of the synthetic cycles the feed marks at
+    /// `timestamp` produced to every case for its next cycle, against the
+    /// starting values captured before the marks. A case not waiting on a
+    /// deadline yet starts waiting here, so its next cycle resolves them.
+    fn defer_validity_notifications(&mut self, timestamp: Timestamp) {
+        let mut cycles = Vec::new();
+        self.market_data.take_validity_cycles(&mut cycles);
+        let notifications: Vec<SignalNotification> = cycles
+            .iter()
+            .flat_map(|cycle| cycle.signal_notifications().iter().cloned())
+            .collect();
+        self.market_data.recycle_cycles(&mut cycles);
+        if notifications.is_empty() {
+            return;
+        }
+        for batch in self.deferred.values_mut() {
+            batch.notifications.extend_from_slice(&notifications);
+        }
+        let Self {
+            cases,
+            deferred,
+            valuation_batch,
+            ..
+        } = self;
+        for case in cases.iter_mut().filter(|case| case.pending_since.is_none()) {
+            let batch = deferred
+                .entry(timestamp)
+                .or_insert_with(|| DeferredNotifications {
+                    before: valuation_batch.clone(),
+                    notifications: notifications.clone(),
+                    waiting: 0,
+                });
+            batch.waiting += 1;
+            case.pending_since = Some(timestamp);
+        }
+    }
+
     /// Settle all cases against the same pre-cycle marks, then run the
     /// shared deadline cycle just as each case would run alone.
     fn run_deadline_cycles(&mut self, timestamp: Timestamp) -> Result<()> {
@@ -1173,6 +1211,14 @@ impl MultiSimulationReplayHandler {
             }
         }
         self.mark_markouts_before(timestamp);
+        // A hold or release runs the shared Signals outside any cycle, the
+        // clock's among them, which can move a `TimeLag` a case reads
+        // without reading the held feed. Capture the starting values first,
+        // and after the marks hand what changed to every case.
+        let silence_due = self.feed_silence.is_due(timestamp, |_| true);
+        if silence_due {
+            self.valuation_batch.capture(&self.market_data);
+        }
         let mut released = self
             .feed_silence
             .release_on_snapshot(&mut self.market_data, timestamp);
@@ -1188,6 +1234,9 @@ impl MultiSimulationReplayHandler {
             released.iter().any(|instrument| case.reads_feed(instrument))
         };
         self.hold_silent_feeds(timestamp)?;
+        if silence_due {
+            self.defer_validity_notifications(timestamp);
+        }
         let settled = self.settlements.remove(&timestamp);
         let due = self
             .cases

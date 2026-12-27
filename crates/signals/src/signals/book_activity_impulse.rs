@@ -488,8 +488,9 @@ impl Signal for Output {
 
     fn on_book_update(&mut self, ctx: &SignalContext, event: &FeedBookUpdate) -> SignalUpdate {
         self.apply(ctx, |b| {
-            if event.is_synthetic && b.passive && b.seeded {
-                // The trade callback already compared and advanced the windows.
+            if event.is_synthetic && b.passive && b.seeded && !event.feed.is_marked() {
+                // The trade callback already compared and advanced the
+                // windows; a mark on the feed must reach `valid_book_bbo`.
                 return;
             }
             let touched = event.update.as_ref().map(|u| (u.side, u.price));
@@ -637,6 +638,22 @@ mod tests {
         g.on_after_packet();
         g.set_now_ns(2);
         (g, f)
+    }
+
+    /// A mark on the feed takes every view invalid, the passive ones through
+    /// the synthetic callback they otherwise skip; its release restores them.
+    #[test]
+    fn a_marked_feed_takes_the_views_invalid() {
+        let (mut g, mut f) = build(2);
+        f.set_stale(true);
+        g.on_book_update(&FeedBookUpdate::synthetic(&f, 3));
+        for id in ["cancel", "all"] {
+            assert!(!g.is_valid(&SignalId::from(id)), "{id} valid while the feed is marked");
+        }
+        f.set_stale(false);
+        g.on_book_update(&FeedBookUpdate::synthetic(&f, 4));
+        assert_eq!(num(&g, "cancel"), 0.);
+        assert_eq!(num(&g, "all"), 0.);
     }
 
     fn num(g: &SignalGraph, id: &str) -> f64 {

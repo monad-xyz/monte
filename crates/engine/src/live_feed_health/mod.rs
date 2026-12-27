@@ -815,7 +815,7 @@ impl FeedSilence {
                 continue;
             }
             feed.silent = true;
-            if market_data.set_feed_stale(instrument, true) {
+            if market_data.set_feed_stale_at(instrument, true, now_ns) {
                 holds.push(SilentFeedHold {
                     instrument: instrument.clone(),
                     silence_ns,

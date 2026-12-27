@@ -157,7 +157,7 @@ impl FeedIndices {
         (self.in_engine(market_data).iter())
             .zip(&self.requires_book)
             .any(|(index, &requires_book)| {
-                requires_book && index.is_some_and(|index| !market_data.feeds.at(index).is_valid())
+                requires_book && index.is_some_and(|index| !market_data.feeds.at(index).is_seeded())
             })
     }
 
@@ -198,7 +198,7 @@ impl FeedIndices {
                     && market_data
                         .feeds
                         .get(instrument)
-                        .is_none_or(|feed| !feed.is_valid() || feed.is_crossed())
+                        .is_none_or(|feed| !feed.is_seeded() || feed.is_crossed())
             })
             .collect()
     }
