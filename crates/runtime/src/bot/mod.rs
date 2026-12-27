@@ -2938,6 +2938,71 @@ mod tests {
         assert!(open_orders(&runtime) > 0, "the strategy quotes again");
     }
 
+    /// A runner that keeps its own graph gets notifications only for what the
+    /// strategy reads, and trades the same with them.
+    #[test]
+    fn a_strategys_own_graph_notifies_only_valuations_and_pnl_marks() {
+        use monte_engine::{BookSnapshot, MarketDataUpdate};
+        let mut config = RuntimeConfig::from_json(runtime_config_json()).unwrap();
+        for id in ["Midpoint:reference", "Midpoint:mark"] {
+            config.strategy.signals.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "type": "Midpoint", "instrument": "KURU2.XAUT0USDC"
+                }))
+                .unwrap(),
+            );
+        }
+        config.strategy.pnl_mark_signal = Some(monte_config::PnlMarkSignalConfig::single("Midpoint:mark"));
+        let run = |configure: bool| {
+            let mut engine = crate::build_strategy_engine_with_prod_strategy_id(
+                &config,
+                &SignalRegistry::with_builtins(),
+                1,
+            )
+            .unwrap();
+            if configure {
+                crate::configure_signal_graph(&mut engine);
+            }
+            let snapshot = |timestamp, instrument, price| {
+                MarketDataPacket::single(MarketDataUpdate::book_snapshot(BookSnapshot::new(
+                    timestamp,
+                    instrument,
+                    vec![monte_feed::FeedBookLevel::aggregate(price, 1.0)],
+                    vec![monte_feed::FeedBookLevel::aggregate(price + 1.0, 1.0)],
+                )))
+            };
+            let mut notified = BTreeSet::new();
+            let mut outcomes = Vec::new();
+            for (timestamp, instrument, price) in [
+                (1, "OKX.XAUUSDTP", 2400.0),
+                (2, "BINANCE.XAUTUSDTP", 2400.0),
+                (3, "KURU2.XAUT0USDC", 2400.0),
+                (4, "KURU2.XAUT0USDC", 2450.0),
+            ] {
+                let cycle = engine
+                    .on_market_data_packet(snapshot(timestamp, instrument, price))
+                    .unwrap();
+                notified.extend(
+                    cycle
+                        .signal_notifications
+                        .iter()
+                        .map(|notification| notification.id.to_string()),
+                );
+                outcomes.push((cycle.metrics, cycle.pnl_mark_values, cycle.order_intents));
+            }
+            (notified, outcomes)
+        };
+        let (all, expected) = run(false);
+        let (read, outcomes) = run(true);
+        assert!(all.contains("Midpoint:reference"));
+        assert_eq!(
+            read.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["Midpoint:fair", "Midpoint:mark"]
+        );
+        assert_eq!(outcomes, expected);
+        assert!(outcomes.iter().any(|(_, _, intents)| !intents.is_empty()));
+    }
+
     /// Live clocks fire on the wall clock, not with packets: a packet that
     /// arrives after a tick is due leaves it for the loop, which fires it
     /// stamped with when it did, off the grid, and `TimeClock` pulses.
