@@ -29,7 +29,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 HASHED = re.compile(r"^(?P<name>.+)-(?P<hash>[0-9a-f]{16})(?:\..*)?$")
@@ -129,16 +129,20 @@ def superseded_paths(root, debug, keep):
                 yield path
 
 
-def disk_usage(path, seen):
-    """Bytes freed by deleting `path`, counting hard-linked files once."""
+def disk_usage(path, links):
+    """Bytes freed by deleting `path`, given the `links` counted so far.
+
+    Cargo hard-links some artifacts, so a file only frees its space once all of
+    its links are deleted.
+    """
     files = [path]
     if path.is_dir():
         files = [Path(top) / name for top, _, names in os.walk(path) for name in names]
     total = 0
     for file in files:
         stat = file.lstat()
-        if stat.st_ino not in seen:
-            seen.add(stat.st_ino)
+        links[stat.st_ino] += 1
+        if links[stat.st_ino] == stat.st_nlink:
             total += stat.st_blocks * 512
     return total
 
@@ -153,10 +157,11 @@ def prune(root, keep, dry_run=False):
     with open(debug / ".cargo-lock", "a") as lock:
         # The lock Cargo holds while it builds.
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        freed, seen = 0, set()
-        for path in list(superseded_paths(root, debug, keep)):
-            freed += disk_usage(path, seen)
-            if not dry_run:
+        paths, links = list(superseded_paths(root, debug, keep)), Counter()
+        # Add up first: deleting a file lowers the link count of its other links.
+        freed = sum(disk_usage(path, links) for path in paths)
+        if not dry_run:
+            for path in paths:
                 if path.is_dir():
                     shutil.rmtree(path)
                 else:

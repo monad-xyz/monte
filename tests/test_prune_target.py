@@ -115,6 +115,21 @@ class PruneTargetTests(unittest.TestCase):
         self.assertGreater(prune_target.prune(self.root, keep=1, dry_run=True), 0)
         self.assertEqual(self._exist(paths), {True})
 
+    def test_counts_hard_links_only_when_all_are_deleted(self) -> None:
+        old = self._unit(1)
+        self._unit(2)
+        # Like Cargo's copy of a binary directly under target/debug.
+        kept = self.debug / "monte_core"
+        os.link(old[2], kept)
+        with_link = prune_target.prune(self.root, keep=1, dry_run=True)
+        size = kept.stat().st_blocks * 512
+        kept.unlink()
+        os.link(old[2], self.debug / "deps" / f"extra-{1:016x}")
+        # Deleting frees nothing until the last link goes, and counts it once.
+        for dry_run in (True, False):
+            freed = prune_target.prune(self.root, keep=1, dry_run=dry_run)
+            self.assertEqual(freed, with_link + size)
+
     def test_does_nothing_during_a_build_or_test(self) -> None:
         paths = [*self._unit(1), *self._unit(2)]
         with open(self.debug / ".cargo-lock", "w") as lock:
