@@ -41,17 +41,15 @@ across the transition. Read [Recording](../architecture/recording.md) first.
   ordering rules. Distinguish absolute quantities from deltas. Normalize
   trades to aggressor side. On the visible book, buys consume asks
   and sells consume bids.
-- Identify prints that bypass displayed liquidity. Preserve their flags
-  through recording and replay and classify them in
-  `PublicTradeUpdate::is_book_trade`. Test an off-book print large enough
-  to sweep the best level at its price. Trade Signals should see it, while
-  visible depth and simulated queue position stay unchanged. If its taker
-  could also have matched ordinary orders, as with Retail Price Improvement
-  (RPI) trades, classify it in `PublicTradeUpdate::is_rpi_trade` too. It then
-  fills simulated orders priced better than the print and clears the queue
-  ahead of them. Other off-book prints,
-  such as block trades, fill nothing. See
-  [Off-book trades](../concepts/simulator-fill-model/level-venues.md#off-book-trades).
+- Identify off-book trades: prints that bypass displayed liquidity, such as
+  block trades. Preserve their flags through recording and replay and classify
+  them in `PublicTradeUpdate::is_book_trade`. Test an off-book print large
+  enough to sweep the best level at its price. Trade Signals should see it,
+  while visible depth stays unchanged. See
+  [Off-book trades](../concepts/simulator-fill-model/level-venues.md#off-book-trades)
+  for what each kind does to simulated orders.
+- Check every venue for Retail Price Improvement (RPI) trades and follow
+  [RPI trades](#rpi-trades), even if you expect none.
 - If subscribing returns recent trades, test adding a market after the
   recorder starts. Include a print between recorder startup and the new
   market's recording start. Exclude it from both archive and live output.
@@ -110,6 +108,52 @@ across the transition. Read [Recording](../architecture/recording.md) first.
   after applying each event to the book. This keeps snapshots consistent
   with
   [feed cleanup](../architecture/market-update-types.md#removal-of-stale-orders-and-levels).
+
+### RPI trades
+
+An RPI order is a market maker's quote that mainly retail traders can take.
+Venues often leave these orders out of the public book but still report their
+trades. Suppose the recorded book is 99 bid, 101 ask, and a retail trader buys
+at 100.5 from an RPI order. Treated as an ordinary trade, that print changes
+the visible book and simulated queues, although no visible order traded.
+Dropping it hides real volume from trade Signals.
+
+1. **Find out whether the venue has them.** Search its API docs and changelog
+   for "RPI" and "retail price improvement". Check order types, trade fields
+   and book channels. Then look at raw trades: a flag, an unfamiliar trade
+   type, or prints inside the spread are all signs. Check spot and futures
+   separately, and several symbols, since many have no RPI trades.
+2. **Find out whether the recorded book shows RPI orders.** Some venues offer
+   channels with and without them. Record the book without them where there is
+   a choice, because our API orders usually cannot take them. If the recorded
+   book does include them, the rules below do not fit as written: settle and
+   document the handling before continuing.
+3. **Archive the venue's flag** on each trade. A recording made without it
+   cannot be corrected later. Make sure no trade-type filter drops RPI trades
+   along with records that are not real trades.
+4. **Deliver flagged trades as `PublicTradeUpdate::Rpi`**, both live and in
+   replay. Do not add a variant per venue. This gives the shared behavior:
+   trade Signals see the trade, the visible book does not change, and in
+   simulation it fills only orders priced better than it and clears the queue
+   ahead of them.
+5. **Keep each live trade's own venue time.** One taker order can fill ordinary
+   and RPI orders. If only its RPI fills carry their own time, Signals that
+   group fills by venue time split the order live but not in replay. When
+   overriding `TradeExtra::live_public_trade`, return a full update for every
+   trade, not only the flagged ones.
+6. **Test live and replay against each other.** Use one taker order with both
+   ordinary and RPI fills. Both paths should give the same updates, order and
+   venue times, and `AggressorTradeImpulse` should see one order. Also check
+   that `PassiveOFIImpulse` and visible depth ignore the RPI fills, and add the
+   case to the signal sampling tests.
+7. **When adding the flag to an existing venue**, deploy the programs that read
+   the live stream, including LiveViewer, before the recorder if they predate
+   `PublicTradeUpdate::Rpi`. Older readers cannot decode it and lose the whole
+   message. Say on the venue page when the flag starts: earlier recordings
+   replay these trades as ordinary ones.
+
+Record the answer on the venue page even when it is "none" or "unknown". Give
+the date and the evidence, so the next reader does not have to guess.
 
 ## Recording and integration
 
@@ -474,7 +518,7 @@ capability is absent or unknown.
 | --- | --- |
 | **Products & IDs** | Supported products and an instrument ID example for each. |
 | **Book** | Book model, streams, cadence, snapshot source, depth limits and overlays. |
-| **Trades vs. book** | Which stream leads, how the Engine applies trades to the book and which prints bypass visible depth. |
+| **Trades vs. book** | Which stream leads, how the Engine applies trades to the book and which prints bypass visible depth. State whether the venue has [RPI trades](#rpi-trades), how they are flagged and whether the recorded book shows RPI orders. |
 | **Per-event updates** | Separately for book and trades, whether updates represent individual events, batches or sampled state. |
 | **Same-event correlation** | Which IDs or sequence ranges link rows within or across streams, and where matching is ambiguous. |
 | **Venue time ⇒ distinct event** | Whether a venue timestamp identifies a single event and where batching, precision or fallback clocks break that assumption. |
