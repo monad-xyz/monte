@@ -348,13 +348,13 @@ different mark changes the numbers even for identical fills. See
 ### Compare strategies without drawdown limits
 
 A Strategy's [drawdown limits](../concepts/strategies/README.md#drawdown-thresholds)
-protect a live account: after a large enough loss from its highest PnL, the
-Strategy only reduces its position, then stops. In a simulation they can hide
-what you want to measure. Suppose two similar Strategies replay the same
-volatile day, and one touches its limit at 06:30. It misses the rest of the
-day, so the results compare 6 hours of trading with 24. The replay also starts
-its drawdown from zero at whatever time you chose for `start_ns`, while a live
-Strategy keeps its high from launch.
+are mainly a production safeguard: after a large enough loss from its highest
+PnL, the Strategy only reduces its position, then stops. In production, a
+person can look at what happened and restart it. Nobody does that in a
+simulation, so one early loss can cut short the rest of the replay. Suppose two
+similar Strategies replay the same volatile day, and one touches its limit at
+06:30. It misses the rest of the day, so the results compare 6 hours of trading
+with 24.
 
 Set `ignore_drawdown_limits=True` on `StrategySimulation` or
 `StrategySimulationBatch` to turn both limits off for every case:
@@ -370,7 +370,9 @@ print(result.summary["max_drawdown"])
 
 The Strategy JSON files keep their limits, and `max_drawdown` reports the
 largest drawdown over the whole window, so you can still reject a Strategy
-that loses too much.
+that loses too much. The summary also has `ignore_drawdown_limits: true`, so a
+saved result shows that its limits were off: its PnL can include a recovery
+that a live Strategy would have missed after stopping.
 
 | You want to | `ignore_drawdown_limits` |
 | --- | --- |

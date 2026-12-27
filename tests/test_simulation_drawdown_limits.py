@@ -101,7 +101,9 @@ class SimulationDrawdownLimitsTest(unittest.TestCase):
             limited["instr_stats"]["KURU2.MONUSDC"]["num_fills"],
             ignored["instr_stats"]["KURU2.MONUSDC"]["num_fills"],
         )
-        self.assertEqual(ignored, unreached)
+        # The summary says the limits were off, and is otherwise the same.
+        self.assertNotIn("ignore_drawdown_limits", limited)
+        self.assertEqual(ignored, {**unreached, "ignore_drawdown_limits": True})
         self.assertEqual(ignored_csvs, unreached_csvs)
         self.assertGreater(ignored["max_drawdown"], 0.1)
         for name in ("tight", "wide"):

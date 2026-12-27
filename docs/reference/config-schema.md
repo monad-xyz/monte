@@ -582,6 +582,7 @@ has:
 | `pnl` | Profit or loss, with any open position valued at its ending mark. |
 | `closed_usd` | `pnl` without the value of open positions: the net cash from trading. |
 | `max_drawdown` | The largest drawdown during the run. |
+| `ignore_drawdown_limits` | `true` when the run turned the drawdown limits off; otherwise left out. |
 | `num_actions` | Requests sent, over all instruments. A modify counts once. |
 | `funding_quote`, `yield_quote` | Only with `include_funding` or `include_yield`. |
 | `gas_quote`, `pnl_after_gas` | Only with `gas`. `pnl` itself doesn't include gas. |

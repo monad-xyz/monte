@@ -104,6 +104,7 @@ pub(crate) struct SimulationSpec {
     pub(crate) include_yield: bool,
     pub(crate) settlements: Schedule,
     pub(crate) include_markouts: bool,
+    pub(crate) ignore_drawdown_limits: bool,
     pub(crate) strategy_cases: Vec<SimulationStrategyCaseSpec>,
     pub(crate) market_data_root: PathBuf,
     pub(crate) instruments: Vec<InstrumentId>,
@@ -168,6 +169,7 @@ impl SimulationSpec {
             include_yield: raw.include_yield,
             settlements: Schedule::new(),
             include_markouts: raw.include_markouts,
+            ignore_drawdown_limits: raw.ignore_drawdown_limits,
             strategy_cases,
             kraken_futures: BTreeMap::new(),
             market_data_root: raw.market_data_root,
@@ -229,7 +231,7 @@ impl SimulationSpec {
             );
         }
         spec.validate_with_registry(validation_registry)?;
-        if raw.ignore_drawdown_limits {
+        if spec.ignore_drawdown_limits {
             for case in &mut spec.strategy_cases {
                 let limits = &mut case.strategy.pnl_monitor_params;
                 limits.drawdown_reduce = None;
