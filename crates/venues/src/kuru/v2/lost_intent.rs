@@ -151,7 +151,7 @@ fn last_seen_nonce(
     anchor: u64,
     give_up: Instant,
 ) -> Result<u128, KuruClientError> {
-    let data = hex_data(&function_selector("lastSeenOrderNonce()"));
+    let data = hex_data(function_selector("lastSeenOrderNonce()"));
     let word: String = read_until(
         rpc,
         "eth_call",
