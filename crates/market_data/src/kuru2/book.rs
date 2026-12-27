@@ -19,6 +19,7 @@ use monte_engine::{BookSnapshot, Kuru2SourceEventType, Kuru2TradeOrderUpdate, Ma
 use monte_feed::OrderKeyedBook;
 use monte_feed::{
     BlockchainAttrs, BookOrder, BookUpdate, FeedBookLevel, OrderBookUpdate, TradeUpdate,
+    kuru2_passive_band_id,
 };
 use monte_venues::kuru2::packed::{
     BookRecord, BookRecordKind, PPS_DENOMINATOR, PassiveBand, TradeRecord,
@@ -64,13 +65,6 @@ fn opposite(side: Side) -> Side {
 
 fn side_of(is_buy: bool) -> Side {
     if is_buy { Side::Buy } else { Side::Sell }
-}
-
-fn passive_order_id(side: Side, low_price: u32) -> String {
-    match side {
-        Side::Buy => format!("passive-bid-{low_price}"),
-        Side::Sell => format!("passive-ask-{low_price}"),
-    }
 }
 
 fn attrs(ctx: &LogContext) -> BlockchainAttrs {
@@ -403,7 +397,7 @@ impl Kuru2Book {
                 side,
                 price,
                 level_before,
-                passive_order_id(side, band.low_price),
+                kuru2_passive_band_id(side, band.low_price),
                 after,
             );
             let source_event_type = match before {
@@ -487,7 +481,7 @@ impl Kuru2Book {
                 bids.entry(depth.bid_price)
                     .or_default()
                     .push(BookOrder::new(
-                        passive_order_id(Side::Buy, *low_price),
+                        kuru2_passive_band_id(Side::Buy, *low_price),
                         self.market.size(depth.bid_size),
                     ));
             }
@@ -495,7 +489,7 @@ impl Kuru2Book {
                 asks.entry(depth.ask_price)
                     .or_default()
                     .push(BookOrder::new(
-                        passive_order_id(Side::Sell, *low_price),
+                        kuru2_passive_band_id(Side::Sell, *low_price),
                         self.market.size(depth.ask_size),
                     ));
             }

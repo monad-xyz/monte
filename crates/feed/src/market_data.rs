@@ -3,7 +3,7 @@ pub use crate::aftermath_perps::{
     AftermathPerpsTradeOrderUpdate, AftermathPerpsUnheldOrderFillUpdate,
 };
 pub use crate::source_exchange::SourceExchange;
-use monte_core::{InstrumentId, Side, Timestamp};
+use monte_core::{InstrumentId, OrderId, Side, Timestamp};
 use crate::{
     BookCurves, BookUpdate, CrossingEvidence, FeedBookLevel, MultiLevelBookUpdate, OrderBookUpdate,
     ScalarUpdate, TradeUpdate,
@@ -462,6 +462,25 @@ pub struct KuruTradeOrderUpdate {
     pub remaining_size_raw: String,
     pub remaining_size: f64,
     pub notional: f64,
+}
+
+const KURU2_PASSIVE_BID: &str = "passive-bid-";
+const KURU2_PASSIVE_ASK: &str = "passive-ask-";
+
+/// The synthetic order ID under which a KURU2 passive band's depth on `side`
+/// rests. Real KURU2 order IDs are numbers, so they never collide.
+pub fn kuru2_passive_band_id(side: Side, low_price: u32) -> String {
+    match side {
+        Side::Buy => format!("{KURU2_PASSIVE_BID}{low_price}"),
+        Side::Sell => format!("{KURU2_PASSIVE_ASK}{low_price}"),
+    }
+}
+
+/// Whether `order_id` is a KURU2 passive band's depth. A band trades only
+/// after every active order at its price, whenever either was posted.
+pub fn is_kuru2_passive_band(order_id: &OrderId) -> bool {
+    let id = order_id.as_str();
+    id.starts_with(KURU2_PASSIVE_BID) || id.starts_with(KURU2_PASSIVE_ASK)
 }
 
 /// One active `TradesPacked` record: a resting KURU2 order filled by a taker.

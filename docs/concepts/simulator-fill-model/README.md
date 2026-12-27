@@ -65,8 +65,14 @@ queues; incremental updates insert, resize, move, or remove individual real
 orders.
 
 - **Joining.** An accepted simulated limit order attaches behind the last real
-  order at its price, or at the front of the level if there is none. Simulated
-  orders with the same attachment keep their submission order.
+  order at its price (not counting passive bands, below), or at the front of
+  the level if there is none. Simulated orders with the same attachment keep
+  their submission order.
+- **KURU2 passive bands.** A passive band is depth from an automated market
+  maker built into KURU2's book. It trades only after every ordinary order at
+  its price, whenever it was posted, so real and simulated orders all queue
+  ahead of it. With `10` resting and a band of `100`, our order has `10`
+  ahead of it, and a trade that reaches the band fills us first.
 - **Reanchoring.** When a real order is removed, simulated orders behind it
   move behind the previous real order at that level, or to the front if there
   is none.
@@ -126,9 +132,9 @@ it.
   Simulated orders before that order eat the trade and fill; real orders
   before it consume size without filling ours. The walk stops once the named
   order consumes the rest.
-- **Generic trades** that name no resting order fill only simulated
-  front-of-level orders: without the order ID, the simulator cannot tell which
-  deeper positions were reached.
+- **Generic trades** that name no resting order, including fills of a KURU2
+  passive band, fill only simulated front-of-level orders: without the order
+  ID, the simulator cannot tell which deeper positions were reached.
 
 ### Same-Price Corner Case
 

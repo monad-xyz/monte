@@ -32,7 +32,8 @@ use monte_execution::{
     ExecutionError, FillLiquidity, GenericCancel, GenericOrder, GenericReplace, OrderEvent,
 };
 use monte_feed::{
-    BookOrder, FeedBookLevel, OrderBookUpdate, TradeUpdate, remove_orders_crossed_by,
+    BookOrder, FeedBookLevel, OrderBookUpdate, TradeUpdate, is_kuru2_passive_band,
+    remove_orders_crossed_by,
 };
 pub(crate) use level_queue::LevelQueuePosition;
 use level_queue::{LevelBook, LevelFeed, QueueModel};
@@ -173,6 +174,27 @@ enum QueueEntry {
 enum CrossedRealLiquidity {
     MarketData,
     SimulatedOnly,
+}
+
+/// How many orders lead a level's queue ahead of its KURU2 passive bands,
+/// which trade after every other order at their price and so stay at the back.
+fn active_order_count(queue: &VecDeque<OrderId>) -> usize {
+    let bands = queue.iter().rev().take_while(|id| is_kuru2_passive_band(id));
+    queue.len() - bands.count()
+}
+
+/// The order a new order of ours rests behind, if any.
+fn last_active_order(queue: &VecDeque<OrderId>) -> Option<OrderId> {
+    let last = active_order_count(queue).checked_sub(1)?;
+    queue.get(last).cloned()
+}
+
+fn join_real_queue(queue: &mut VecDeque<OrderId>, order_id: OrderId) {
+    if is_kuru2_passive_band(&order_id) {
+        queue.push_back(order_id);
+    } else {
+        queue.insert(active_order_count(queue), order_id);
+    }
 }
 
 pub struct OrderBookExchangeSimulator {
@@ -1161,10 +1183,7 @@ impl OrderBookExchangeSimulator {
         if remaining_size <= QTY_EPSILON {
             return;
         }
-        self.real_queues
-            .entry(key)
-            .or_default()
-            .push_back(order_id.clone());
+        join_real_queue(self.real_queues.entry(key).or_default(), order_id.clone());
         self.real_order_locations.insert(order_id.clone(), key);
         self.real_orders.insert(
             order_id.clone(),
@@ -1301,7 +1320,7 @@ impl OrderBookExchangeSimulator {
                 let attachment = self
                     .real_queues
                     .get(&key)
-                    .and_then(|queue| queue.back().cloned());
+                    .and_then(last_active_order);
                 (local_order_id.clone(), attachment)
             })
             .collect::<Vec<_>>();
@@ -1315,7 +1334,7 @@ impl OrderBookExchangeSimulator {
     fn insert_real_order_id_if_missing(&mut self, key: LevelKey, order_id: OrderId) {
         let queue = self.real_queues.entry(key).or_default();
         if !queue.iter().any(|queued_id| queued_id == &order_id) {
-            queue.push_back(order_id);
+            join_real_queue(queue, order_id);
         }
     }
 
@@ -2148,9 +2167,7 @@ impl OrderBookExchangeSimulator {
     ) -> (Option<OrderId>, Option<LevelQueuePosition>) {
         match self.queue_model {
             QueueModel::OrderByOrder => (
-                self.real_queues
-                    .get(&key)
-                    .and_then(|queue| queue.back().cloned()),
+                self.real_queues.get(&key).and_then(last_active_order),
                 None,
             ),
             QueueModel::PendleLob(model) => (

@@ -10001,3 +10001,163 @@ fn bullet_feed_gap_does_not_create_fill() {
     assert_eq!(ahead(&sim, "bid"), Some(4.));
     assert!(filled_quantities(&sim.poll_events()).is_empty());
 }
+
+/// KURU2 passive bands: AMM depth that trades only once every active order at
+/// its price is gone, however early the band was posted.
+mod kuru2_passive_bands {
+    use super::*;
+    use monte_feed::{Kuru2SourceEventType, Kuru2TradeOrderUpdate, kuru2_passive_band_id};
+
+    const KURU2: &str = "KURU2.MONUSDC";
+    const PRICE: f64 = 100.0;
+
+    fn band(side: Side) -> String {
+        kuru2_passive_band_id(side, 100)
+    }
+
+    fn order(sim: &mut OrderBookExchangeSimulator, at: Timestamp, side: Side, id: &str, qty: f64) {
+        sim.on_market_data_update(&MarketDataUpdate::kuru2_order_update(
+            KURU2,
+            match id.starts_with("passive-") {
+                true => Kuru2SourceEventType::PassiveBandUpdated,
+                false => Kuru2SourceEventType::OrderPlaced,
+            },
+            OrderBookUpdate::new(BookUpdate::new(at, side, PRICE, 0.0, qty), id, qty),
+        ));
+    }
+
+    /// A fill of the band: its new depth, then a trade that names no order.
+    fn band_fill(
+        sim: &mut OrderBookExchangeSimulator,
+        at: Timestamp,
+        side: Side,
+        traded: f64,
+        left: f64,
+    ) {
+        order(sim, at, side, &band(side), left);
+        sim.on_market_data_update(&MarketDataUpdate::trade_update(
+            KURU2,
+            TradeUpdate::new(at, opposite_side(side), PRICE, traded),
+        ));
+    }
+
+    fn active_fill(
+        sim: &mut OrderBookExchangeSimulator,
+        at: Timestamp,
+        side: Side,
+        id: &str,
+        traded: f64,
+        left: f64,
+    ) {
+        sim.on_market_data_update(&MarketDataUpdate::kuru2_trade_order(
+            KURU2,
+            Kuru2TradeOrderUpdate {
+                order_book_update: OrderBookUpdate::new(
+                    BookUpdate::new(at, side, PRICE, 0.0, left),
+                    id,
+                    left,
+                ),
+                trade_update: TradeUpdate::new(at, opposite_side(side), PRICE, traded),
+                trade_id: at,
+                order_id: 1,
+                maker_account_id: 1,
+                taker_account_id: 2,
+                maker_side: side,
+                taker_side: opposite_side(side),
+                price_raw: 100,
+                price: PRICE,
+                filled_size_raw: traded as u128,
+                filled_size: traded,
+                remaining_size_raw: left as u128,
+                remaining_size: left,
+                notional: PRICE * traded,
+                maker_fee_pps: 0,
+                maker_fee_quote: 0.0,
+            },
+        ));
+    }
+
+    fn joins(sim: &mut OrderBookExchangeSimulator, at: Timestamp, side: Side, qty: f64) {
+        sim.submit_order(
+            at,
+            GenericOrder::new(InternalOrderId::from("ours"), side, PRICE, qty),
+        )
+        .unwrap();
+        sim.advance_to(at);
+        sim.poll_order_events();
+    }
+
+    fn simulator() -> OrderBookExchangeSimulator {
+        OrderBookExchangeSimulator::new(KURU2, OrderBookExchangeSimulatorConfig::new(0, 0))
+    }
+
+    fn filled(sim: &mut OrderBookExchangeSimulator) -> f64 {
+        let events = sim.poll_order_events();
+        filled_quantities(&events).iter().map(|(_, qty)| qty).sum()
+    }
+
+    #[test]
+    fn our_order_fills_before_a_band_posted_earlier() {
+        for side in [Side::Buy, Side::Sell] {
+            let mut sim = simulator();
+            order(&mut sim, 1, side, &band(side), 100.0);
+            joins(&mut sim, 2, side, 5.0);
+            // Bounded by the trade, then by our size.
+            band_fill(&mut sim, 3, side, 2.0, 98.0);
+            assert_eq!(filled(&mut sim), 2.0, "{side:?}");
+            band_fill(&mut sim, 4, side, 40.0, 58.0);
+            assert_eq!(filled(&mut sim), 3.0, "{side:?}");
+        }
+    }
+
+    #[test]
+    fn our_order_waits_for_active_orders_but_not_the_band() {
+        for side in [Side::Buy, Side::Sell] {
+            let mut sim = simulator();
+            order(&mut sim, 1, side, &band(side), 100.0);
+            order(&mut sim, 2, side, "1", 10.0);
+            joins(&mut sim, 3, side, 5.0);
+            order(&mut sim, 4, side, "2", 7.0);
+            assert_eq!(
+                sim.real_queue(side, PRICE),
+                [
+                    OrderId::from("1"),
+                    OrderId::from("2"),
+                    OrderId::from(band(side))
+                ]
+            );
+            active_fill(&mut sim, 5, side, "1", 10.0, 0.0);
+            assert_eq!(filled(&mut sim), 0.0, "{side:?}");
+            // The next order in line rested after ours, so ours fills first.
+            active_fill(&mut sim, 6, side, "2", 7.0, 0.0);
+            assert_eq!(filled(&mut sim), 5.0, "{side:?}");
+        }
+    }
+
+    #[test]
+    fn a_snapshot_keeps_our_order_ahead_of_the_band() {
+        for side in [Side::Buy, Side::Sell] {
+            let mut sim = simulator();
+            order(&mut sim, 1, side, "1", 10.0);
+            joins(&mut sim, 2, side, 5.0);
+            let level = vec![FeedBookLevel::new(
+                PRICE,
+                vec![BookOrder::new("1", 10.0), BookOrder::new(band(side), 100.0)],
+            )];
+            let (bids, asks) = match side {
+                Side::Buy => (level, Vec::new()),
+                Side::Sell => (Vec::new(), level),
+            };
+            sim.on_book_snapshot(&BookSnapshot::new(3, KURU2, bids, asks));
+            assert_eq!(
+                sim.live_order(&InternalOrderId::from("ours"))
+                    .unwrap()
+                    .attached_behind_order_id,
+                Some(OrderId::from("1"))
+            );
+            active_fill(&mut sim, 4, side, "1", 10.0, 0.0);
+            band_fill(&mut sim, 4, side, 40.0, 60.0);
+            assert_eq!(filled(&mut sim), 5.0, "{side:?}");
+        }
+    }
+}
