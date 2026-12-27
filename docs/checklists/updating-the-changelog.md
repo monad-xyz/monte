@@ -35,9 +35,15 @@ release, `v0.1.0`, stay grouped by the day they merged.
 
 ## Organize each release
 
-Use one `## vX.Y.Z (YYYY-MM-DD)` heading per release, newest first. The date is
-when the release was published, in Pacific time (`America/Los_Angeles`). This
-command prints it for `v0.10.0`:
+Use one heading per release, newest first, with the version linked to its tag on
+GitHub:
+
+```md
+## [v0.10.0](https://github.com/monad-xyz/monte/releases/tag/v0.10.0) (2026-12-27)
+```
+
+The date is when the release was published, in Pacific time
+(`America/Los_Angeles`). This command prints it for `v0.10.0`:
 
 ```sh
 TZ=America/Los_Angeles date -d "$(gh release view v0.10.0 --json publishedAt -q .publishedAt)" +%F

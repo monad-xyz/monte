@@ -6,7 +6,7 @@ Changes from before the first release, `v0.1.0`, are grouped by the day they mer
 
 ---
 
-## v0.12.0 (2026-12-27)
+## [v0.12.0](https://github.com/monad-xyz/monte/releases/tag/v0.12.0) (2026-12-27)
 
 ### Signals
 
@@ -36,7 +36,7 @@ Changes from before the first release, `v0.1.0`, are grouped by the day they mer
 
 ---
 
-## v0.11.0 (2026-12-27)
+## [v0.11.0](https://github.com/monad-xyz/monte/releases/tag/v0.11.0) (2026-12-27)
 
 ### Signals
 
@@ -73,7 +73,7 @@ Changes from before the first release, `v0.1.0`, are grouped by the day they mer
 
 ---
 
-## v0.10.0 (2026-12-27)
+## [v0.10.0](https://github.com/monad-xyz/monte/releases/tag/v0.10.0) (2026-12-27)
 
 ### Simulator
 
@@ -109,7 +109,7 @@ Changes from before the first release, `v0.1.0`, are grouped by the day they mer
 
 ---
 
-## v0.9.0 (2026-12-26)
+## [v0.9.0](https://github.com/monad-xyz/monte/releases/tag/v0.9.0) (2026-12-26)
 
 ### Strategy & Runtime
 
@@ -169,7 +169,7 @@ Changes from before the first release, `v0.1.0`, are grouped by the day they mer
 
 ---
 
-## v0.8.0 (2026-12-26)
+## [v0.8.0](https://github.com/monad-xyz/monte/releases/tag/v0.8.0) (2026-12-26)
 
 ### Strategy & Runtime
 
@@ -229,7 +229,7 @@ Changes from before the first release, `v0.1.0`, are grouped by the day they mer
 
 ---
 
-## v0.7.0 (2026-12-26)
+## [v0.7.0](https://github.com/monad-xyz/monte/releases/tag/v0.7.0) (2026-12-26)
 
 ### Signals
 
@@ -261,7 +261,7 @@ Changes from before the first release, `v0.1.0`, are grouped by the day they mer
 
 ---
 
-## v0.6.0 (2026-12-25)
+## [v0.6.0](https://github.com/monad-xyz/monte/releases/tag/v0.6.0) (2026-12-25)
 
 ### Strategy & Runtime
 
@@ -291,7 +291,7 @@ Changes from before the first release, `v0.1.0`, are grouped by the day they mer
 
 ---
 
-## v0.5.0 (2026-12-25)
+## [v0.5.0](https://github.com/monad-xyz/monte/releases/tag/v0.5.0) (2026-12-25)
 
 ### Signals
 
@@ -340,7 +340,7 @@ Changes from before the first release, `v0.1.0`, are grouped by the day they mer
 
 ---
 
-## v0.4.0 (2026-12-24)
+## [v0.4.0](https://github.com/monad-xyz/monte/releases/tag/v0.4.0) (2026-12-24)
 
 ### Simulator
 
@@ -356,7 +356,7 @@ Changes from before the first release, `v0.1.0`, are grouped by the day they mer
 
 ---
 
-## v0.3.0 (2026-12-23)
+## [v0.3.0](https://github.com/monad-xyz/monte/releases/tag/v0.3.0) (2026-12-23)
 
 ### Strategy & Runtime
 
@@ -406,7 +406,7 @@ Changes from before the first release, `v0.1.0`, are grouped by the day they mer
 
 ---
 
-## v0.2.0 (2026-12-23)
+## [v0.2.0](https://github.com/monad-xyz/monte/releases/tag/v0.2.0) (2026-12-23)
 
 ### Strategy & Runtime
 
@@ -463,7 +463,7 @@ Changes from before the first release, `v0.1.0`, are grouped by the day they mer
 
 ---
 
-## v0.1.0 (2026-12-22)
+## [v0.1.0](https://github.com/monad-xyz/monte/releases/tag/v0.1.0) (2026-12-22)
 
 ### Signals
 
