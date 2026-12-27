@@ -52,6 +52,8 @@ percent_b     = 0.5 + residual / (2 * num_std * effective_std)
   getting that narrow. For example, with `num_std = 2` and a `min_std` of one
   tick, `percent_b` cannot leave `0` to `1` until `input` is more than two ticks
   from the mean. The floor has no effect while `sqrt(variance)` is above it.
+  Pass the same `min_std` to every output you use together; otherwise they
+  describe different bands.
 - While `clock` stays nonzero, such as a [`Constant`](constant.md) clock, a change
   in `num_std` or `min_std` also takes a sample. Bands with a changing
   `min_std` can then differ from the `EMA`. A [`TimeClock`](time-clock.md)
@@ -82,8 +84,8 @@ length = Constant(60)
 num_std = Constant(2.0)
 min_std = Expression("s0 * 5e-4", [mid])  # 5 bps, so the band is at least ±10 bps wide
 
-upper = BollingerBand(mid, clock, length, num_std, output="upper")
-lower = BollingerBand(mid, clock, length, num_std, output="lower")
+upper = BollingerBand(mid, clock, length, num_std, output="upper", min_std=min_std)
+lower = BollingerBand(mid, clock, length, num_std, output="lower", min_std=min_std)
 pct_b = BollingerBand(mid, clock, length, num_std, output="percent_b", min_std=min_std)
 ```
 
