@@ -16,7 +16,7 @@ Changes from before the first release, `v0.1.0`, are grouped by the day they mer
 ### Signals
 
 #### Features
-- **[`RealizedApy`](signals/realized-apy.md)** reports the annual yield an asset actually earned over a window you choose. Compare it with `ImpliedApy` to see how a Pendle market’s expected yield differs from the recent one ([#1322](https://github.com/monad-xyz/monte/pull/1322)).
+- **[`RealizedApy`](signals/realized-apy.md)** is a new Signal for Pendle markets. It reports the annual yield a Pendle market’s underlying asset actually earned over a window you choose, to compare with the yield the market expects, from `ImpliedApy` ([#1322](https://github.com/monad-xyz/monte/pull/1322)).
 
 #### Performance Improvements
 - **Signals with a clock**, such as `EMA`, are no longer woken while their clock is idle. In signal sampling benchmarks with about 600 extra EMAs, run time fell by 30% to 32% ([#1319](https://github.com/monad-xyz/monte/pull/1319)).
