@@ -2939,20 +2939,28 @@ mod tests {
     }
 
     /// A runner that keeps its own graph gets notifications only for what the
-    /// strategy reads, and trades the same with them.
+    /// strategy reads, and trades the same with them. That holds too when a
+    /// packet's updates are batched into one evaluation of the valuation.
     #[test]
     fn a_strategys_own_graph_notifies_only_valuations_and_pnl_marks() {
         use monte_engine::{BookSnapshot, MarketDataUpdate};
-        let mut config = RuntimeConfig::from_json(runtime_config_json()).unwrap();
-        for id in ["Midpoint:reference", "Midpoint:mark"] {
-            config.strategy.signals.push(
-                serde_json::from_value(serde_json::json!({
-                    "id": id, "type": "Midpoint", "instrument": "KURU2.XAUT0USDC"
-                }))
-                .unwrap(),
-            );
-        }
-        config.strategy.pnl_mark_signal = Some(monte_config::PnlMarkSignalConfig::single("Midpoint:mark"));
+        let mut config: serde_json::Value = serde_json::from_str(runtime_config_json()).unwrap();
+        let strategy = &mut config["strategy"];
+        // Only a reduction such as `LinearCombination` starts a batch.
+        strategy["signals"] = serde_json::json!([
+            {"id": "Midpoint:traded", "type": "Midpoint", "instrument": "KURU2.XAUT0USDC"},
+            {"id": "Midpoint:reference", "type": "Midpoint", "instrument": "OKX.XAUUSDTP"},
+            {"id": "Midpoint:mark", "type": "Midpoint", "instrument": "KURU2.XAUT0USDC"},
+            {
+                "id": "LinearCombination:fair",
+                "type": "LinearCombination",
+                "signals": ["Midpoint:traded", "Midpoint:reference"],
+                "weights": [0.5, 0.5]
+            }
+        ]);
+        strategy["actors"][0]["valuation"] = "LinearCombination:fair".into();
+        strategy["pnl_mark_signal"] = "Midpoint:mark".into();
+        let config = RuntimeConfig::from_json(&config.to_string()).unwrap();
         let run = |configure: bool| {
             let mut engine = crate::build_strategy_engine_with_prod_strategy_id(
                 &config,
@@ -2964,29 +2972,36 @@ mod tests {
                 crate::configure_signal_graph(&mut engine);
             }
             let snapshot = |timestamp, instrument, price| {
-                MarketDataPacket::single(MarketDataUpdate::book_snapshot(BookSnapshot::new(
+                MarketDataUpdate::book_snapshot(BookSnapshot::new(
                     timestamp,
                     instrument,
                     vec![monte_feed::FeedBookLevel::aggregate(price, 1.0)],
                     vec![monte_feed::FeedBookLevel::aggregate(price + 1.0, 1.0)],
-                )))
+                ))
             };
-            let mut notified = BTreeSet::new();
+            let mut notified = Vec::new();
             let mut outcomes = Vec::new();
-            for (timestamp, instrument, price) in [
-                (1, "OKX.XAUUSDTP", 2400.0),
-                (2, "BINANCE.XAUTUSDTP", 2400.0),
-                (3, "KURU2.XAUT0USDC", 2400.0),
-                (4, "KURU2.XAUT0USDC", 2450.0),
+            for (timestamp, books) in [
+                (1, vec![("OKX.XAUUSDTP", 2400.0)]),
+                (2, vec![("BINANCE.XAUTUSDTP", 2400.0)]),
+                (3, vec![("KURU2.XAUT0USDC", 2400.0)]),
+                (4, vec![("KURU2.XAUT0USDC", 2450.0)]),
+                // Both move the valuation, so it is batched.
+                (5, vec![("OKX.XAUUSDTP", 2500.0), ("KURU2.XAUT0USDC", 2500.0)]),
             ] {
+                let updates = books
+                    .into_iter()
+                    .map(|(instrument, price)| snapshot(timestamp, instrument, price))
+                    .collect();
                 let cycle = engine
-                    .on_market_data_packet(snapshot(timestamp, instrument, price))
+                    .on_market_data_packet(MarketDataPacket::new(updates))
                     .unwrap();
-                notified.extend(
+                notified.push(
                     cycle
                         .signal_notifications
                         .iter()
-                        .map(|notification| notification.id.to_string()),
+                        .map(|notification| notification.id.to_string())
+                        .collect::<Vec<_>>(),
                 );
                 outcomes.push((cycle.metrics, cycle.pnl_mark_values, cycle.order_intents));
             }
@@ -2994,13 +3009,21 @@ mod tests {
         };
         let (all, expected) = run(false);
         let (read, outcomes) = run(true);
-        assert!(all.contains("Midpoint:reference"));
+        assert!(all.iter().flatten().any(|id| id == "Midpoint:reference"));
         assert_eq!(
-            read.iter().map(String::as_str).collect::<Vec<_>>(),
-            ["Midpoint:fair", "Midpoint:mark"]
+            read.iter().flatten().map(String::as_str).collect::<BTreeSet<_>>(),
+            BTreeSet::from(["LinearCombination:fair", "Midpoint:mark"])
         );
+        let valuations = |packet: &[String]| {
+            packet
+                .iter()
+                .filter(|id| *id == "LinearCombination:fair")
+                .count()
+        };
+        assert_eq!(valuations(&all[4]), 2, "evaluated for each update");
+        assert_eq!(valuations(&read[4]), 1, "evaluated once for the packet");
         assert_eq!(outcomes, expected);
-        assert!(outcomes.iter().any(|(_, _, intents)| !intents.is_empty()));
+        assert!(!outcomes[4].2.is_empty(), "the batched packet requotes");
     }
 
     /// Live clocks fire on the wall clock, not with packets: a packet that
