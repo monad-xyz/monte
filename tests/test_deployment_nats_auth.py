@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr
 import io
 import json
 from pathlib import Path
@@ -441,7 +441,7 @@ class TestNatsAuthUnit(unittest.TestCase):
                 self.subTest(flag=flag),
                 patch.object(nats_auth_rollout.DeploymentConfig, "from_file"),
                 patch.object(nats_auth_rollout, "prepare_rollout", return_value={}) as prepare,
-                redirect_stdout(io.StringIO()),
+                patch("builtins.print"),
             ):
                 self.assertEqual(nats_auth_rollout.main([*argv, flag]), 0)
                 for name in ("rotate_non_strategies", "rotate_strategies"):
