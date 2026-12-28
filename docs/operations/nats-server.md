@@ -23,6 +23,7 @@ Related docs:
   - [Measuring on a host](#measuring-on-a-host)
 - [Authentication](#authentication)
   - [Server config](#server-config)
+  - [Rotating passwords](#rotating-passwords)
   - [Client credentials](#client-credentials)
   - [Failures](#failures)
 
@@ -278,6 +279,38 @@ authorization {
      `systemctl reload nats-server` (keeping all credentialed clients connected
      and enforcing their subject permissions immediately), and probes that an
      unauthenticated connection is rejected with `Authorization Violation`.
+
+### Rotating passwords
+
+Rotate passwords if one may have leaked. Unlike the first rollout, this
+interrupts clients: NATS accepts only one password per user, so once
+authentication is enforced it rejects a new password until `enforce` installs
+it, and then disconnects any client still using the old one. Live strategies
+lose market data while the recorders are rejected, so stop them even when you
+rotate only the recorders.
+
+`prepare` keeps existing passwords unless you pass one or both of these flags:
+
+| Flag | Replaces the passwords of |
+| --- | --- |
+| `--rotate-non-strategies` | Recorders, LiveViewer, and `dev-readonly` if included |
+| `--rotate-strategies` | Every included strategy |
+
+1. Set each live strategy to `Stopped` in LiveViewer, confirm zero active
+   orders, and stop its unit.
+2. Write the new passwords, here for every client. Leave out `--execute` first
+   to preview the affected users under `rotate_users`:
+   ```sh
+   sudo python3 /srv/monte/scripts/deployment/nats-auth.py prepare \
+     --services-config /etc/monte/production-services.json \
+     --rotate-non-strategies --rotate-strategies \
+     --restart-non-strategies --execute
+   ```
+3. Run `enforce` right away, as in step 3 of the rollout above. Until then,
+   recorders keep writing to disk but can't publish. If you provisioned
+   `dev-readonly`, pass `--include-dev-readonly` to both commands.
+4. Confirm that the recorders reconnected (they retry at least every 10 s), as
+   in [Restarting](#restarting), then start the strategy units.
 
 ### Client credentials
 

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -328,6 +328,86 @@ class TestNatsAuthUnit(unittest.TestCase):
                 )
             self.assertEqual(code, 1)
             self.assertIn(f"error: {broken}", stderr.getvalue())
+
+    def test_prepare_rotates_only_the_requested_group(self) -> None:
+        # The second unit's name doesn't mark it as a strategy.
+        strategies = [
+            nats_auth.StrategyAuthSpec(strategy_id="a", unit_name="monte-strategy-a.service"),
+            nats_auth.StrategyAuthSpec(strategy_id="b", unit_name="other.service"),
+        ]
+        strategy_users = {"strategy-a", "strategy-b"}
+        other_users = {
+            "recorder-binance-spot", "recorder-databento-xnas", "live-viewer", "dev-readonly"
+        }
+        ran: list[list[str]] = []
+
+        def fake_run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            ran.append(command)
+            return subprocess.CompletedProcess(command, 0)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(nats_auth_rollout, "validate_nats_conf"),
+            patch.object(nats_auth_rollout, "hash_password", return_value="$2b$" + "x" * 56),
+            patch.object(nats_auth_rollout.subprocess, "run", side_effect=fake_run),
+            patch.object(nats_auth_rollout.os, "geteuid", return_value=1000),
+        ):
+            def prepare(**kwargs: bool) -> tuple[dict[str, str], list[str]]:
+                summary = nats_auth_rollout.prepare_rollout(
+                    _sample_config(),
+                    strategies=strategies,
+                    env_dir=f"{tmp}/env",
+                    systemd_dir=f"{tmp}/systemd",
+                    include_dev_readonly=True,
+                    execute=True,
+                    **kwargs,
+                )
+                contents = {
+                    u["user"]: Path(u["env_file"]).read_text(encoding="utf-8")
+                    for u in summary["users"]
+                }
+                return contents, summary["rotate_users"]
+
+            before, _ = prepare()
+            self.assertEqual(set(before), strategy_users | other_users)
+            for kwargs, expected in (
+                ({}, set()),
+                ({"rotate_non_strategies": True}, other_users),
+                ({"rotate_strategies": True}, strategy_users),
+                (
+                    {"rotate_non_strategies": True, "rotate_strategies": True},
+                    strategy_users | other_users,
+                ),
+            ):
+                with self.subTest(**kwargs):
+                    after, reported = prepare(**kwargs)
+                    self.assertEqual({u for u in after if after[u] != before[u]}, expected)
+                    self.assertEqual(set(reported), expected)
+                    before = after
+
+            ran.clear()
+            prepare(restart_non_strategies=True)
+            restarted = {command[2] for command in ran if command[1] == "restart"}
+            self.assertEqual(len(restarted), 3)
+            self.assertTrue(restarted.isdisjoint({s.unit_name for s in strategies}))
+
+    def test_prepare_passes_each_rotate_flag_and_rejects_the_old_one(self) -> None:
+        argv = ["prepare", "--services-config", "unused", "--no-discover-strategies"]
+        for flag in ("--rotate-non-strategies", "--rotate-strategies"):
+            with (
+                self.subTest(flag=flag),
+                patch.object(nats_auth_rollout.DeploymentConfig, "from_file"),
+                patch.object(nats_auth_rollout, "prepare_rollout", return_value={}) as prepare,
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(nats_auth_rollout.main([*argv, flag]), 0)
+                for name in ("rotate_non_strategies", "rotate_strategies"):
+                    self.assertEqual(
+                        prepare.call_args.kwargs[name], f"--{name}".replace("_", "-") == flag
+                    )
+        with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+            nats_auth_rollout.main([*argv, "--rotate"])
+        self.assertIn("--rotate-strategies", stderr.getvalue())
 
     def test_discover_strategy_units_refuses_unit_without_readable_strategy_id(
         self,
