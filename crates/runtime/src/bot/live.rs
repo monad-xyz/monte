@@ -104,7 +104,8 @@ pub(super) fn run_live<V: LiveVenue>(
 ) -> Result<String, CliError> {
     install_shutdown_signal_handlers();
     let sink = open_post_trade_sink(config, &output)?;
-    let subjects = shadow_subjects(config, &settings.subjects)?;
+    let resolved = resolved_shadow_subjects(config, &settings.subjects)?;
+    let subjects = &resolved.subscribe;
     let mut runtime = build(sink)?;
     runtime.apply_initial_mode(settings.initial_strategy_mode);
 
@@ -146,7 +147,14 @@ pub(super) fn run_live<V: LiveVenue>(
         &output,
         runtime.runner.venue.starts_wallet_monitors(),
     )?;
-    drive_live(&mut runtime, &mut client, &comms, &settings, &startup_line)
+    drive_live(
+        &mut runtime,
+        &mut client,
+        &comms,
+        &settings,
+        &startup_line,
+        Some(&resolved.expected_by_instrument),
+    )
 }
 
 pub(super) trait LiveFeed {
@@ -176,6 +184,7 @@ pub(super) fn drive_live<V: LiveVenue>(
     comms: &strategy_control::StrategyComms,
     settings: &ShadowLiveSettings,
     startup_line: &str,
+    expected_subjects: Option<&BTreeMap<InstrumentId, String>>,
 ) -> Result<String, CliError> {
     let mut stats = ShadowLiveStats::default();
     runtime.strategy_log.attach(comms);
@@ -186,7 +195,7 @@ pub(super) fn drive_live<V: LiveVenue>(
     pin_loop_thread(settings.pin_cpu)?;
 
     shut_down_on_panic(runtime, &mut stats, |runtime, stats| {
-        live_loop(runtime, &mut *feed, comms, stats, settings)
+        live_loop(runtime, &mut *feed, comms, stats, settings, expected_subjects)
     })
 }
 
@@ -230,9 +239,11 @@ fn live_loop<V: LiveVenue>(
     comms: &strategy_control::StrategyComms,
     stats: &mut ShadowLiveStats,
     settings: &ShadowLiveSettings,
+    expected_subjects: Option<&BTreeMap<InstrumentId, String>>,
 ) -> Result<String, CliError> {
     const MAX_CONSECUTIVE_BAD_ENVELOPES: u64 = 50;
     let mut consecutive_bad_envelopes: u64 = 0;
+    let mut unexpected_subject_drops: u64 = 0;
     let mut parser = monte_market_data::live_consume::MarketDataParser::default();
     loop {
         if shutdown_requested() {
@@ -316,6 +327,22 @@ fn live_loop<V: LiveVenue>(
             || parser.parse(&message.payload),
             |e| Ok(Some(e)),
         ) {
+            Ok(Some(envelope))
+                if expected_subjects.is_some_and(|subjects| {
+                    subjects.get(&envelope.meta.instrument).map(String::as_str)
+                        != Some(message.subject.as_str())
+                }) =>
+            {
+                unexpected_subject_drops += 1;
+                if unexpected_subject_drops.is_power_of_two() {
+                    eprintln!(
+                        "live bot ignored envelope for {} on unexpected subject {} \
+                         ({unexpected_subject_drops} so far)",
+                        envelope.meta.instrument, message.subject,
+                    );
+                }
+                consecutive_bad_envelopes = 0;
+            }
             Ok(Some(envelope)) => {
                 let instrument = envelope.meta.instrument.clone();
                 let recovery = match runtime.backlog_delivery_gate(&envelope, packet_receive_ts) {

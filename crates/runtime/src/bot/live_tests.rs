@@ -388,7 +388,7 @@ fn consecutive_malformed_envelopes_trigger_shutdown_and_sweep() {
         pin_cpu: None,
         disable_kuru2_reconcile: false,
     };
-    let error = live_loop(&mut runtime, &mut MalformedFeed, &comms, &mut stats, &settings)
+    let error = live_loop(&mut runtime, &mut MalformedFeed, &comms, &mut stats, &settings, None)
         .unwrap_err();
     let msg = error.to_string();
     assert!(
@@ -451,11 +451,72 @@ fn heartbeat_resets_consecutive_malformed_envelope_counter() {
         disable_kuru2_reconcile: false,
     };
     let mut feed = InterruptedMalformedFeed { sent: 0 };
-    let summary = live_loop(&mut runtime, &mut feed, &comms, &mut stats, &settings)
+    let summary = live_loop(&mut runtime, &mut feed, &comms, &mut stats, &settings, None)
         .expect("heartbeat between two 49-message bursts should not trip breaker");
     assert!(summary.contains("max_messages"), "{summary}");
     assert_eq!(stats.bad_envelopes, 98);
     assert_eq!(stats.heartbeats, 1);
+}
+
+/// A publisher allowed on one subject cannot make the live bot apply an
+/// envelope that claims another feed's instrument.
+#[test]
+fn live_loop_ignores_an_envelope_on_another_feeds_subject() {
+    struct ForgedSubjectFeed(Vec<u8>);
+    impl LiveFeed for ForgedSubjectFeed {
+        fn has_pending_data(&mut self) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+
+        fn next_message(
+            &mut self,
+            _timeout: Duration,
+            _busy_poll: bool,
+        ) -> anyhow::Result<LiveRead> {
+            Ok(LiveRead::Message(monte_market_data::live_consume::NatsMessage {
+                subject: "md.okx.xauusdtp.default".to_owned(),
+                subscription_id: 1,
+                reply: None,
+                payload: self.0.clone(),
+            }))
+        }
+    }
+
+    let payload = BITGET_MINUTE_IMAGE_RUN
+        .lines()
+        .next()
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    let envelope = parse_market_data_envelope(&payload).unwrap().unwrap();
+    assert!(envelope.packet.is_some());
+    let mut expected = BTreeMap::new();
+    expected.insert(
+        envelope.meta.instrument.clone(),
+        market_data_subject_for_instrument(&envelope.meta.instrument, "default"),
+    );
+
+    let venue = ThreadedVenue::default();
+    let mut runtime = quoting_runtime(&venue);
+    let comms = strategy_control::StrategyComms::offline("Strategy:test");
+    let mut stats = ShadowLiveStats::default();
+    let settings = ShadowLiveSettings {
+        max_messages: Some(1),
+        ..ShadowLiveSettings::default()
+    };
+    let summary = live_loop(
+        &mut runtime,
+        &mut ForgedSubjectFeed(payload),
+        &comms,
+        &mut stats,
+        &settings,
+        Some(&expected),
+    )
+    .unwrap();
+    assert!(summary.contains("max_messages"), "{summary}");
+    assert_eq!(stats.messages, 1);
+    assert_eq!(stats.packets, 0);
+    assert_eq!(stats.bad_envelopes, 0);
 }
 
 /// A run that ends without a panic passes its result through untouched.

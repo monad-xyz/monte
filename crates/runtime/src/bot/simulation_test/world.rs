@@ -223,7 +223,7 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
             count(remaining, "message"),
         ));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drive_live(&mut runtime, &mut feed, &comms, &settings, "simulation")
+            drive_live(&mut runtime, &mut feed, &comms, &settings, "simulation", None)
         }));
         let outcome = match result {
             Err(payload) if payload.is::<Crashed>() => {
