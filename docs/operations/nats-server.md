@@ -240,12 +240,17 @@ authorization {
   (and `systemctl reload nats-server` cannot add `no_auth_user` from an empty
   value, whereas it *can* add `authorization { users = [...] }` without
   dropping credentialed connections). Use `scripts/deployment/nats-auth.py` on
-  the host (dry-run by default; pass `--execute` to apply):
+  the host (dry-run by default; pass `--execute` to apply). `prepare` and
+  `enforce` include every `monte-strategy-*.service` unit on the host, stopped
+  ones too. If a unit's strategy ID can't be read from its config, they stop and
+  name the unit; pass `--strategy UNIT.service:STRATEGY_ID` to supply it, or to
+  add a unit with another name. `--no-discover-strategies` includes only the
+  strategies you pass, so any other strategy loses access once auth is enforced:
   1. **Install per-unit credentials while NATS stays open:**
      ```sh
      sudo python3 /srv/monte/scripts/deployment/nats-auth.py prepare \
        --services-config /etc/monte/production-services.json \
-       --discover-strategies --restart-non-strategies --execute
+       --restart-non-strategies --execute
      ```
      This writes `/etc/monte/nats-<unit>.env` (`0600 root:root`, read by
      systemd PID 1 before dropping privileges to `monte`) and
@@ -266,7 +271,7 @@ authorization {
      ```sh
      sudo python3 /srv/monte/scripts/deployment/nats-auth.py enforce \
        --services-config /etc/monte/production-services.json \
-       --discover-strategies --execute
+       --execute
      ```
      This re-verifies `/connz?auth=1`, writes `/etc/nats-server.conf` (`0640
      root:nats`), validates with `nats-server -t`, runs

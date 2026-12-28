@@ -6,6 +6,7 @@ See ``docs/operations/nats-server.md`` and ``monte.deployment.nats_auth``.
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import grp
 import json
 import os
@@ -287,17 +288,37 @@ def enforce_rollout(
 
 
 def _collect_strategies(args: argparse.Namespace) -> list[StrategyAuthSpec]:
-    strategies: list[StrategyAuthSpec] = []
-    if getattr(args, "discover_strategies", False):
-        strategies.extend(discover_strategy_units(args.systemd_dir))
-    if getattr(args, "strategies_json", None):
+    """Combine discovered units with explicit ones, which win for the same unit."""
+    explicit: list[StrategyAuthSpec] = []
+    if args.strategies_json:
         raw = json.loads(Path(args.strategies_json).read_text(encoding="utf-8"))
         if not isinstance(raw, list):
             raise ValueError("--strategies-json must contain a JSON array")
-        strategies.extend(StrategyAuthSpec.from_dict(item) for item in raw)
-    for item in getattr(args, "strategy", None) or []:
-        strategies.append(_parse_strategy_flag(item))
-    return strategies
+        explicit.extend(StrategyAuthSpec.from_dict(item) for item in raw)
+    explicit.extend(_parse_strategy_flag(item) for item in args.strategy)
+    if not args.discover_strategies:
+        return explicit
+
+    discovered = {
+        spec.unit_name: spec
+        for spec in discover_strategy_units(
+            args.systemd_dir,
+            strategy_ids={spec.unit_name: spec.strategy_id for spec in explicit},
+        )
+    }
+    strategies: list[StrategyAuthSpec] = []
+    for spec in explicit:
+        unit = discovered.pop(spec.unit_name, None)
+        if unit is not None:
+            # Keep what the explicit entry leaves out, such as custom subjects.
+            spec = replace(
+                unit,
+                strategy_id=spec.strategy_id,
+                status_subject=spec.status_subject or unit.status_subject,
+                control_subject=spec.control_subject or unit.control_subject,
+            )
+        strategies.append(spec)
+    return [*discovered.values(), *strategies]
 
 
 def _add_common_config_args(parser: argparse.ArgumentParser) -> None:
@@ -310,7 +331,7 @@ def _add_common_config_args(parser: argparse.ArgumentParser) -> None:
         "--strategy",
         action="append",
         default=[],
-        help="Strategy unit and ID as UNIT.service:STRATEGY_ID (repeatable)",
+        help="Strategy unit and ID as UNIT.service:STRATEGY_ID, overriding the discovered ID (repeatable)",
     )
     parser.add_argument(
         "--strategies-json",
@@ -318,8 +339,9 @@ def _add_common_config_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--discover-strategies",
-        action="store_true",
-        help="Discover monte-strategy-*.service units under --systemd-dir",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include every monte-strategy-*.service unit under --systemd-dir (default: on)",
     )
     parser.add_argument(
         "--conf-path",
@@ -426,7 +448,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if report.ok else 1
 
     config = DeploymentConfig.from_file(args.services_config)
-    strategies = _collect_strategies(args)
+    try:
+        strategies = _collect_strategies(args)
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
 
     if args.command == "prepare":
         result = prepare_rollout(

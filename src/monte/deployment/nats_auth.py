@@ -652,14 +652,20 @@ def probe_unauthenticated_rejected(
 
 def discover_strategy_units(
     systemd_dir: str | Path = DEFAULT_SYSTEMD_DIR,
+    *,
+    strategy_ids: Mapping[str, str] | None = None,
 ) -> list[StrategyAuthSpec]:
-    """Discover ``monte-strategy-*.service`` units and parse their subjects."""
+    """Discover ``monte-strategy-*.service`` units and parse their subjects.
+
+    ``strategy_ids`` maps a unit name to the strategy ID to use instead of
+    reading it from the unit's config, which may be missing or unreadable.
+    """
     root = Path(systemd_dir)
     if not root.is_dir():
         return []
     specs: list[StrategyAuthSpec] = []
     for unit_path in sorted(root.glob("monte-strategy-*.service")):
-        spec = _parse_strategy_unit(unit_path)
+        spec = _parse_strategy_unit(unit_path, (strategy_ids or {}).get(unit_path.name))
         if spec is not None:
             specs.append(spec)
     return specs
@@ -708,7 +714,9 @@ def _read_strategy_id_from_json(path_str: str | None) -> str | None:
     return None
 
 
-def _parse_strategy_unit(unit_path: Path) -> StrategyAuthSpec | None:
+def _parse_strategy_unit(
+    unit_path: Path, strategy_id: str | None = None
+) -> StrategyAuthSpec | None:
     text = unit_path.read_text(encoding="utf-8")
     exec_start: str | None = None
     for line in _unfold_systemd_lines(text):
@@ -757,8 +765,10 @@ def _parse_strategy_unit(unit_path: Path) -> StrategyAuthSpec | None:
 
     # Matches `crates/runtime/src/bot/mod.rs::strategy_id_for_config`:
     # `strategy_id` comes from `--config <RUNTIME_JSON>` (never `--prod-strategy-id`).
-    strategy_id = _read_strategy_id_from_json(config_json_path) or _read_strategy_id_from_json(
-        strategy_json_path
+    strategy_id = (
+        strategy_id
+        or _read_strategy_id_from_json(config_json_path)
+        or _read_strategy_id_from_json(strategy_json_path)
     )
     if not strategy_id:
         raise ValueError(

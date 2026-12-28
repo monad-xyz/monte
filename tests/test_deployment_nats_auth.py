@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import redirect_stderr
+import io
 import json
 from pathlib import Path
 import shutil
@@ -9,8 +11,9 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
-from monte.deployment import nats_auth
+from monte.deployment import nats_auth, nats_auth_rollout
 from monte.deployment.recorded_instruments import NATIVE_ID_RECORDERS
 from monte.deployment.services import (
     DATABENTO_DATASETS,
@@ -260,6 +263,71 @@ class TestNatsAuthUnit(unittest.TestCase):
             self.assertEqual(spec.status_subject, "custom.demo.status")
             self.assertEqual(spec.control_subject, "custom.demo.control")
             self.assertTrue(spec.has_cli_nats_url)
+
+    def test_collect_strategies_discovers_by_default_and_explicit_entries_win(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "alpha.json").write_text('{"strategy_id": "alpha"}', encoding="utf-8")
+            alpha, broken = "monte-strategy-alpha.service", "monte-strategy-broken.service"
+            (root / alpha).write_text(
+                f"[Service]\nExecStart=/bin/monte_bot --config {root}/alpha.json\n",
+                encoding="utf-8",
+            )
+
+            def collect(*flags: str) -> dict[str, nats_auth.StrategyAuthSpec]:
+                args = nats_auth_rollout.build_parser().parse_args(
+                    ["enforce", "--services-config", "unused", "--systemd-dir", tmp, *flags]
+                )
+                strategies = nats_auth_rollout._collect_strategies(args)
+                nats_auth.users_for_deployment(_sample_config(), strategies)
+                return {spec.unit_name: spec for spec in strategies}
+
+            self.assertEqual(collect()[alpha].strategy_id, "alpha")
+            self.assertEqual(collect("--no-discover-strategies"), {})
+            self.assertEqual(
+                collect("--strategy", f"{alpha}:renamed")[alpha].strategy_id, "renamed"
+            )
+            self.assertEqual(
+                set(collect("--strategy", "other.service:other")), {alpha, "other.service"}
+            )
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                collect("--strategy", f"{alpha}:a", "--strategy", f"{alpha}:b")
+
+            # An unreadable ID can be supplied, and the unit's other settings are kept.
+            (root / broken).write_text(
+                "[Service]\nExecStart=/bin/monte_bot --config /missing.json "
+                "--strategy-status-subject custom.status --nats-url nats://127.0.0.1:4222\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, f"pass --strategy {broken}"):
+                collect()
+            specs = collect("--strategy", f"{broken}:fixed")
+            self.assertEqual(set(specs), {alpha, broken})
+            self.assertEqual(specs[broken].strategy_id, "fixed")
+            self.assertEqual(specs[broken].status_subject, "custom.status")
+            self.assertTrue(specs[broken].has_cli_nats_url)
+
+            overrides = root / "strategies.json"
+            overrides.write_text(
+                json.dumps(
+                    [{"unit_name": broken, "strategy_id": "x", "status_subject": "json.status"}]
+                ),
+                encoding="utf-8",
+            )
+            specs = collect("--strategies-json", str(overrides))
+            self.assertEqual(specs[broken].status_subject, "json.status")
+
+            with (
+                patch.object(
+                    nats_auth_rollout.DeploymentConfig, "from_file", return_value=_sample_config()
+                ),
+                redirect_stderr(io.StringIO()) as stderr,
+            ):
+                code = nats_auth_rollout.main(
+                    ["prepare", "--services-config", "unused", "--systemd-dir", tmp]
+                )
+            self.assertEqual(code, 1)
+            self.assertIn(f"error: {broken}", stderr.getvalue())
 
     def test_discover_strategy_units_refuses_unit_without_readable_strategy_id(
         self,
