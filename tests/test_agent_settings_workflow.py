@@ -36,6 +36,7 @@ class AgentSettingsWorkflowTests(unittest.TestCase):
             "docs/CLAUDE.md",
             ".mcp.json",
             "docs/.mcp.json",
+            ".codex/hooks.json",
             ".github/copilot-instructions.md",
             ".github/instructions/venue.instructions.md",
             ".github/workflows/agent-settings.yml",

@@ -193,7 +193,7 @@ class DiskGuardTests(unittest.TestCase):
                 f"open({str(root / 'calls')!r}, 'a').write(sys.argv[2] + '\\n')\n"
             )
             result = subprocess.run(
-                [str(REPO / ".claude/hooks/disk-guard.sh"), "pre"],
+                [str(REPO / "examples/maintainer-hooks/disk-guard.sh"), "pre"],
                 input=json.dumps({"tool_input": {"command": command}}),
                 env={
                     **os.environ,
@@ -220,9 +220,8 @@ class DiskGuardTests(unittest.TestCase):
         decision = json.loads(output)["hookSpecificOutput"]
         self.assertEqual(decision["permissionDecision"], "deny")
 
-    def test_codex_runs_it_from_a_subdirectory(self) -> None:
-        config = json.loads((REPO / ".codex/hooks.json").read_text())
-        command = config["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    def test_guard_runs_from_a_subdirectory(self) -> None:
+        command = f'"{REPO / "examples/maintainer-hooks/disk-guard.sh"}" pre'
         env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"}
         # A huge block threshold, and a command that lets the build through, so
         # that this never prunes the real target directory.
