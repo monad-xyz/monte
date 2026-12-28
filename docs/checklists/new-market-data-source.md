@@ -92,8 +92,7 @@ across the transition. Read [Recording](../architecture/recording.md) first.
     the price left the snapshot's range.
   - Apply updates at every price, including beyond the snapshot. Dropping them
     removes the levels this approach relies on.
-  - Still clear the book on a sequence gap, an empty side, or a best bid at or
-    above the best ask.
+  - Still clear the book on the standard conditions.
   - State the snapshot's depth on the venue page, and that levels far from the
     price can be missing. This matters most to Signals that add up size over
     many levels.
