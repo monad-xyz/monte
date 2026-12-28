@@ -317,6 +317,22 @@ class BatchCaseIsolationTest(unittest.TestCase):
         )
         self.assertEqual(changed, {})
 
+    def test_a_peers_lookahead_does_not_extend_a_venue_time_case(self) -> None:
+        """The peer's lookahead loads packets received after the run ends. Their
+        venue times can be before it."""
+        latencies = {
+            "venue": venue_latency(45, response_ms=5),
+            "ahead": replace(receive_latency(400), fill_delta_vs_md_ms=-400),
+        }
+        cases = {
+            "venue": strategy(Microprice(BYBIT), BYBIT),
+            "ahead": strategy(Midpoint(BYBIT), BYBIT),
+        }
+        changed = self.changed_by_batching(
+            cases, [BYBIT], latencies, tick_sizes={BYBIT: 0.00001}
+        )
+        self.assertEqual(changed, {})
+
     def test_a_silent_feed_holds_only_the_cases_that_read_it(self) -> None:
         def silent_after(instrument: str, seconds: float) -> dict[str, Any]:
             return {"feed_settings": {instrument: {"max_feed_silence_seconds": seconds}}}

@@ -221,7 +221,7 @@ fn run_single_simulation(
             profile.updates_loaded = packets.iter().map(|packet| packet.len() as u64).sum();
             record_profile_counter(&mut profile.replay_load_total, replay_load_start);
         }
-        let mut cursor = timelines.cursor(&packets);
+        let mut cursor = timelines.cursor(&packets, spec.end_ns);
         #[cfg(feature = "profiling")]
         let event_loop_start = profile_start(profile.enabled());
         let run_summary = run_replay_with_simulator_lookahead(
@@ -559,7 +559,7 @@ fn run_multi_simulation(
             .iter()
             .zip(&event_groups.events)
             .map(|(timelines, events)| {
-                let cursor = timelines.cursor(&packets);
+                let cursor = timelines.cursor(&packets, spec.end_ns);
                 match &*event_groups.events {
                     [_] => cursor,
                     _ => cursor.with_feeds(events.feeds.clone(), &packets),
@@ -1017,15 +1017,19 @@ impl SimulatorTimelines {
             .unwrap_or(0)
     }
 
-    fn cursor(&self, packets: &[MarketDataPacket]) -> SimulatorLookaheadCursor {
+    /// A cursor over `packets`, which are in receive order, for a run ending at
+    /// `end_ns`.
+    fn cursor(&self, packets: &[MarketDataPacket], end_ns: Timestamp) -> SimulatorLookaheadCursor {
         let venue_time = if self.venue_time_instruments.is_empty() {
             Vec::new()
         } else {
-            venue_time_packets(packets, |instrument| {
+            // Another timeline's lookahead can load packets received later.
+            let received = packets.partition_point(|packet| packet.timestamp() < end_ns);
+            venue_time_packets(&packets[..received], |instrument| {
                 self.venue_time_instruments.contains(instrument)
             })
         };
-        SimulatorLookaheadCursor::new(self.timelines.clone(), venue_time)
+        SimulatorLookaheadCursor::new(self.timelines.clone(), venue_time).ending_at(end_ns)
     }
 
     fn venue_feeds(&self, instruments: &[InstrumentId]) -> Vec<InstrumentId> {

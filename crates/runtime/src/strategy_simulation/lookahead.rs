@@ -70,6 +70,8 @@ pub(crate) struct SimulatorLookaheadCursor {
 struct SimulatorLookaheadGroupCursor {
     timeline: SimulatorTimeline,
     next_packet_index: usize,
+    /// The group matches nothing received from this time on.
+    end_ns: Timestamp,
 }
 
 /// The index of the first packet of `feeds` in `packets` from `from` on.
@@ -101,11 +103,24 @@ impl SimulatorLookaheadCursor {
                 .map(|timeline| SimulatorLookaheadGroupCursor {
                     timeline,
                     next_packet_index: 0,
+                    end_ns: Timestamp::MAX,
                 })
                 .collect(),
             venue_time_packets,
             feeds: None,
         }
+    }
+
+    /// Match only what a run ending at `end_ns` loads for each timeline alone.
+    /// A longer lookahead makes replay load more, which the others must not see.
+    /// `venue_time_packets` must already leave out what is received later.
+    pub(crate) fn ending_at(mut self, end_ns: Timestamp) -> Self {
+        for group in &mut self.groups {
+            if let SimulatorTimeline::Receive { lookahead_ns } = group.timeline {
+                group.end_ns = end_ns.saturating_add(lookahead_ns);
+            }
+        }
+        self
     }
 
     /// Follow only the packets of `feeds`, of all those in `packets`.
@@ -139,6 +154,7 @@ impl SimulatorLookaheadCursor {
                     SimulatorTimeline::Receive { lookahead_ns: 0 } => None,
                     SimulatorTimeline::Receive { lookahead_ns } => packets
                         .get(index)
+                        .filter(|packet| packet.timestamp() < group.end_ns)
                         .map(|packet| packet.timestamp().saturating_sub(lookahead_ns)),
                 }
             })
@@ -163,7 +179,7 @@ impl SimulatorLookaheadCursor {
                     let cutoff = public_timestamp.saturating_add(lookahead_ns);
                     while group.next_packet_index < packets.len() {
                         let packet = &packets[group.next_packet_index];
-                        if packet.timestamp() > cutoff {
+                        if packet.timestamp() > cutoff || packet.timestamp() >= group.end_ns {
                             break;
                         }
                         if packet.timestamp() == public_timestamp
