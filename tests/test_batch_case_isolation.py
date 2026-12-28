@@ -93,6 +93,7 @@ def strategy(
 class BatchCaseIsolationTest(unittest.TestCase):
     REPO_ROOT = Path(__file__).resolve().parents[1]
     START_NS = 1_796_396_400_000_000_000
+    SCALARS_TRADED, SCALARS = "BYBIT.BTCUSDTP", "EXT_SYNTH.FAIR"
 
     def changed_by_batching(
         self,
@@ -327,10 +328,13 @@ class BatchCaseIsolationTest(unittest.TestCase):
         changed = self.changed_by_batching(cases, [BINANCE, COINBASE, KURU2])
         self.assertEqual(changed, {})
 
-    def test_a_peers_book_subscription_does_not_delay_a_scalar_feed(self) -> None:
-        """The feed publishes a scalar every second, but no book until 20
-        seconds into the run."""
-        traded, scalars = "BYBIT.BTCUSDTP", "EXT_SYNTH.FAIR"
+    def changed_with_scalars(
+        self, peer: Signal, fair: Signal, key: str = "fair"
+    ) -> dict[str, list[str]]:
+        """Batch a case that values with `fair` and a `peer`, over a feed that
+        publishes the scalar `key` every second, but no book until 20 seconds
+        into the run."""
+        traded = self.SCALARS_TRADED
         start = 1_792_981_820 * SECOND
         init, end = start - 10 * SECOND, start + 30 * SECOND
 
@@ -355,11 +359,11 @@ class BatchCaseIsolationTest(unittest.TestCase):
             )
             write(
                 root,
-                scalars,
+                self.SCALARS,
                 [
                     (
                         init + i * SECOND + 7,
-                        [_scalar_update("fair", 80_000.0 + i % 3)]
+                        [_scalar_update(key, 80_000.0 + i % 3)]
                         + ([book(79_999)] if i == 30 else []),
                     )
                     for i in range(41)
@@ -370,19 +374,31 @@ class BatchCaseIsolationTest(unittest.TestCase):
                 quantity=0.001,
                 feed_settings={traded: {"archive_source": "external"}},
             )
-            changed = self.changed_by_batching(
-                {
-                    "scalar": strategy(ExternalScalar(scalars, "fair"), **settings),
-                    "peer": strategy(Midpoint(scalars), **settings),
-                },
-                [traded, scalars],
+            return self.changed_by_batching(
+                {"scalar": strategy(fair, **settings), "peer": strategy(peer, **settings)},
+                [traded, self.SCALARS],
                 market_data_root=root,
                 start_ns=start,
                 end_ns=end,
                 init_ns=init,
-                tick_sizes={traded: 0.1, scalars: 0.1},
+                tick_sizes={traded: 0.1, self.SCALARS: 0.1},
             )
+
+    def test_a_peers_book_subscription_does_not_delay_a_scalar_feed(self) -> None:
+        changed = self.changed_with_scalars(
+            peer=Midpoint(self.SCALARS), fair=ExternalScalar(self.SCALARS, "fair")
+        )
         self.assertEqual(changed, {})
+
+    def test_a_scalar_key_may_match_the_id_of_a_copied_signal(self) -> None:
+        """A peer's clock gives `Now` a copy per group, with its own ID. A
+        scalar whose key is the original ID still reads that key."""
+        key = Now().id
+        fair = ExternalScalar(self.SCALARS, key)
+        valuation = LinearCombination([1.0, 1e-15], [fair, Now()])
+        average = EMA(fair, TimeClock(1), Constant(5))
+        peer = LinearCombination([1.0, 1e-15], [average, Now()])
+        self.assertEqual(self.changed_with_scalars(peer, valuation, key), {})
 
 
 if __name__ == "__main__":

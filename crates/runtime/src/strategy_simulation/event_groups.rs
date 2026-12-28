@@ -40,8 +40,9 @@ const COPY_SEPARATOR: char = '#';
 
 struct CaseEvents {
     events: GroupEvents,
-    /// The signals that events outside `events` would change.
-    unshareable: BTreeSet<SignalId>,
+    /// The signals that events outside `events` would change, with the inputs
+    /// of each.
+    unshareable: BTreeMap<SignalId, Vec<SignalId>>,
 }
 
 impl CaseEvents {
@@ -55,16 +56,16 @@ impl CaseEvents {
             &strategy.feeds,
             registry,
         )?;
-        let mut unshareable = BTreeSet::new();
+        let mut unshareable = BTreeMap::new();
         // Evaluation order: every input comes before the signals that read it.
         for signal in engine.signal_graph.signals() {
             if signal.sees_every_event()
                 || signal
                     .dependencies()
                     .iter()
-                    .any(|id| unshareable.contains(id))
+                    .any(|id| unshareable.contains_key(id))
             {
-                unshareable.insert(signal.id().clone());
+                unshareable.insert(signal.id().clone(), signal.dependencies().to_vec());
             }
         }
         Ok(Self {
@@ -128,9 +129,9 @@ impl EventGroups {
         for ((strategy, &group), &case) in
             strategies.iter_mut().zip(&groups.of_case).zip(&case_events)
         {
-            let copies: BTreeMap<_, _> = cases[case]
-                .unshareable
-                .iter()
+            let unshareable = &cases[case].unshareable;
+            let copies: BTreeMap<_, _> = unshareable
+                .keys()
                 .map(|id| {
                     (
                         id.clone(),
@@ -138,7 +139,10 @@ impl EventGroups {
                     )
                 })
                 .collect();
-            strategy.rename_signals(&copies);
+            // A signal with a copied input is itself copied, so its inputs are here.
+            strategy.rename_signals(&copies, |signal, input| {
+                (unshareable.get(signal)).is_some_and(|inputs| inputs.contains(input))
+            });
             groups.copies[group].extend(copies.into_iter().map(|(id, copy)| (copy, id)));
         }
         Ok(groups)

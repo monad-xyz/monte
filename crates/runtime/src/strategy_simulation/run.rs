@@ -26,6 +26,7 @@ use super::{
 use crate::markouts::FillMarkouts;
 use monte_config::{ArchiveSource, FeedSettings, SignalConfig, StrategyConfig};
 use monte_core::{InstrumentId, SignalId, Timestamp};
+use monte_engine::live_feed_health::independent_depth;
 use monte_engine::{
     EventLoopClockConfig, FeedPolicyOverride, MarketDataEngine, MarketDataPacket,
     ResolvedFeedPolicy, VenueEventLoop, feed_policy_overrides_from_settings,
@@ -400,6 +401,7 @@ fn run_multi_simulation(
     market_data.set_profiling_enabled(profile.enabled());
 
     let mut book_depths = BTreeMap::new();
+    let mut scalar_only = BTreeMap::new();
     let mut groups: Vec<_> = event_groups
         .events
         .iter()
@@ -412,6 +414,7 @@ fn run_multi_simulation(
         let engine = StrategyEngine::from_config(strategy, &options, registry)
             .with_context(|| format!("failed to build strategy case {}", case.name))?;
         add_book_depths(&mut book_depths, &case.name, &engine)?;
+        check_freshness_rules(&mut scalar_only, &case.name, &engine)?;
         for instrument in engine.strategy.traded_instruments() {
             market_data.set_feed_seed_on_scalar(&instrument, false);
         }
@@ -1103,6 +1106,38 @@ fn add_book_depths(
     Ok(())
 }
 
+/// Refuse cases that would judge a feed's freshness by different updates. On
+/// some venues only a book update shows the feed is current, except to a
+/// strategy that reads only its scalars, and a batch keeps one silence timer
+/// per feed.
+fn check_freshness_rules(
+    scalar_only: &mut BTreeMap<InstrumentId, (String, bool)>,
+    case: &str,
+    engine: &StrategyEngine,
+) -> Result<()> {
+    for (instrument, feed) in engine.market_data.feeds.iter() {
+        if !independent_depth(instrument) {
+            continue;
+        }
+        let only_scalars = feed.seed_on_scalar();
+        let (first_case, first) = scalar_only
+            .entry(instrument.clone())
+            .or_insert_with(|| (case.to_owned(), only_scalars));
+        if *first != only_scalars {
+            let (scalars, other) = match only_scalars {
+                true => (case, first_case.as_str()),
+                false => (first_case.as_str(), case),
+            };
+            bail!(
+                "strategy case {scalars} reads only scalars from {instrument}, but strategy case \
+                 {other} does not: a batch keeps one silence timer per feed, and only {other} \
+                 needs book updates to reset it, so run them in separate batches"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn case_instruments(
     case: &SimulationStrategyCaseSpec,
     spec_instruments: &[InstrumentId],
@@ -1417,6 +1452,42 @@ mod tests {
             engine.market_data.feeds[&btc].best_ask().unwrap().quantity,
             10.0
         );
+    }
+
+    #[test]
+    fn a_batch_refuses_cases_that_judge_freshness_by_different_updates() {
+        let check = |instrument: &str| -> Result<(), String> {
+            let reads_book = make_case("book", &["KURU2.MONUSDC", instrument], json!({}));
+            let mut reads_scalar = make_case("scalar", &["KURU2.MONUSDC"], json!({}));
+            let scalar = json!({
+                "id": "ExternalScalar:fair", "type": "ExternalScalar",
+                "instrument": instrument, "key": "fair",
+            });
+            let strategy = &mut reads_scalar.strategy;
+            strategy.signals.push(serde_json::from_value(scalar).unwrap());
+            let feed = json!({"instrument": instrument});
+            strategy.feeds.push(serde_json::from_value(feed).unwrap());
+            let mut rules = BTreeMap::new();
+            for case in [&reads_scalar, &reads_scalar, &reads_book] {
+                let options = RuntimeBuildOptions::new(0.01);
+                let registry = SignalRegistry::with_builtins();
+                let engine =
+                    StrategyEngine::from_config(&case.strategy, &options, &registry).unwrap();
+                check_freshness_rules(&mut rules, &case.name, &engine)
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        };
+        let error = check("ASTER.MONUSDTP").unwrap_err();
+        assert!(
+            error.starts_with(
+                "strategy case scalar reads only scalars from ASTER.MONUSDTP, but strategy case \
+                 book does not"
+            ),
+            "{error}"
+        );
+        // Any update shows this venue's feed is current.
+        assert_eq!(check("COINBASE.MONUSD"), Ok(()));
     }
 
     #[test]

@@ -8,18 +8,29 @@ use std::collections::BTreeMap;
 impl StrategyConfig {
     /// Give each Signal in `renames` its new ID, where it is defined and
     /// everywhere the strategy refers to it.
-    pub fn rename_signals(&mut self, renames: &BTreeMap<SignalId, SignalId>) {
+    ///
+    /// `reads` says whether the first Signal takes the second as an input. A
+    /// param can also hold plain text that matches an ID, such as the `key` of
+    /// an `ExternalScalar`, which must stay as it is.
+    pub fn rename_signals(
+        &mut self,
+        renames: &BTreeMap<SignalId, SignalId>,
+        reads: impl Fn(&SignalId, &SignalId) -> bool,
+    ) {
         let rename = |id: &mut SignalId| {
             if let Some(new) = renames.get(id) {
                 *id = new.clone();
             }
         };
         for signal in &mut self.signals {
-            signal.id.iter_mut().for_each(rename);
-            signal
-                .params
-                .values_mut()
-                .for_each(|value| rename_references(value, renames));
+            let Some(id) = &mut signal.id else {
+                continue;
+            };
+            let new_input = |input: &SignalId| renames.get(input).filter(|_| reads(id, input));
+            for value in signal.params.values_mut() {
+                rename_inputs(value, &new_input);
+            }
+            rename(id);
         }
         for actor in &mut self.actors {
             let (valuation, sides, edge) = match actor {
@@ -51,21 +62,21 @@ impl StrategyConfig {
 }
 
 /// A Signal's params name its inputs by ID, at any depth.
-fn rename_references(value: &mut Value, renames: &BTreeMap<SignalId, SignalId>) {
+fn rename_inputs<'a>(value: &mut Value, new_input: &impl Fn(&SignalId) -> Option<&'a SignalId>) {
     match value {
         Value::String(id) => {
-            if let Some(new) = renames.get(&SignalId::from(id.as_str())) {
+            if let Some(new) = new_input(&SignalId::from(id.as_str())) {
                 *id = new.to_string();
             }
         }
         Value::Array(values) => {
             for value in values {
-                rename_references(value, renames);
+                rename_inputs(value, new_input);
             }
         }
         Value::Object(values) => {
             for value in values.values_mut() {
-                rename_references(value, renames);
+                rename_inputs(value, new_input);
             }
         }
         _ => {}
@@ -78,13 +89,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn renames_every_reference() {
+    fn renames_every_reference_but_not_matching_text() {
         let config = |id: &str| -> StrategyConfig {
             serde_json::from_value(json!({
                 "signals": [
                     {"id": "Midpoint:m", "type": "Midpoint", "instrument": "KURU2.MONUSDC"},
                     {"id": id, "type": "TimeLag", "input": "Midpoint:m"},
                     {"id": "Sum:s", "type": "LinearCombination", "nested": [{"input": id}]},
+                    {"id": "Scalar:e", "type": "ExternalScalar", "key": "TimeLag:l"},
                 ],
                 "actors": [{
                     "id": "a",
@@ -106,10 +118,10 @@ mod tests {
             .unwrap()
         };
         let mut renamed = config("TimeLag:l");
-        renamed.rename_signals(&BTreeMap::from([(
-            "TimeLag:l".into(),
-            "TimeLag:other".into(),
-        )]));
+        renamed.rename_signals(
+            &BTreeMap::from([("TimeLag:l".into(), "TimeLag:other".into())]),
+            |signal, input| *signal == "Sum:s".into() && *input == "TimeLag:l".into(),
+        );
         assert_eq!(renamed, config("TimeLag:other"));
     }
 }

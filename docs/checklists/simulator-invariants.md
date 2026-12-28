@@ -76,6 +76,9 @@ first case nor makes its `TimeLag` take a sample.
 - [ ] A Signal that events other than its inputs can change must return `true`
   from `sees_every_event`. The default covers Signals that subscribe to time or
   to the end of every packet.
+- [ ] Refuse cases that need different values of something the batch keeps once.
+  For example, only book updates show that a Kalshi feed is current, unless a
+  Strategy reads only its scalars, so a batch refuses to mix the two.
 
 ## Can the same liquidity fill twice?
 
