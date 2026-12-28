@@ -400,6 +400,18 @@ class BatchCaseIsolationTest(unittest.TestCase):
         peer = LinearCombination([1.0, 1e-15], [average, Now()])
         self.assertEqual(self.changed_with_scalars(peer, valuation, key), {})
 
+    def test_a_peers_scalar_does_not_seed_a_feed_whose_book_is_needed(self) -> None:
+        """The case reads only trades from the feed, through a signal that
+        subscribes to neither its book nor its scalars, and waits for its book."""
+        changed = self.changed_with_scalars(
+            peer=ExternalScalar(self.SCALARS, "fair"),
+            fair=LinearCombination(
+                [1.0, 1e-9],
+                [Midpoint(self.SCALARS_TRADED), AggressorTradeImpulse(self.SCALARS, "notional")],
+            ),
+        )
+        self.assertEqual(changed, {})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,7 +20,7 @@ struct FeedNeeds {
 
 impl FeedNeeds {
     fn seeded(self, feed: &Feed) -> bool {
-        feed.is_valid_for(self.seed_on_scalar || feed.seed_on_scalar())
+        feed.is_valid_for(self.seed_on_scalar)
     }
 }
 
@@ -30,8 +30,7 @@ impl FeedNeeds {
 fn lets_actors_run(needs: FeedNeeds, feeds: &Feeds, index: Option<FeedIndex>) -> bool {
     index.is_some_and(|index| {
         if needs.book {
-            let seed_on_scalar = needs.seed_on_scalar || feeds.at(index).seed_on_scalar();
-            feeds.is_valid_for_at(index, seed_on_scalar)
+            feeds.is_valid_for_at(index, needs.seed_on_scalar)
         } else {
             !feeds.is_stale_at(index) && !feeds.is_gapped_at(index)
         }

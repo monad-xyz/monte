@@ -415,8 +415,12 @@ fn run_multi_simulation(
             .with_context(|| format!("failed to build strategy case {}", case.name))?;
         add_book_depths(&mut book_depths, &case.name, &engine)?;
         check_freshness_rules(&mut scalar_only, &case.name, &engine)?;
-        for instrument in engine.strategy.traded_instruments() {
-            market_data.set_feed_seed_on_scalar(&instrument, false);
+        // A scalar seeds a shared feed only when it would for every case that
+        // has the feed, so a feed valid here is valid for each of them.
+        for (instrument, feed) in engine.market_data.feeds.iter() {
+            if !feed.seed_on_scalar() {
+                market_data.set_feed_seed_on_scalar(instrument, false);
+            }
         }
         #[cfg(feature = "profiling")]
         let engine = {
