@@ -34,15 +34,26 @@ impl HelloTradeOrders {
             .orders
             .get_mut(&trader_order_id)
             .expect("settled orders are open");
+        // Whether the history still counts a cancelled trade is not documented.
+        // Either total is the fills already reported, and the position check
+        // that follows catches anything else.
+        let executed = order.live.executed();
+        let reversed = order.reversed;
+        let with_reversed = |filled: u64| {
+            if reversed > 0 && filled + reversed == executed {
+                executed
+            } else {
+                filled
+            }
+        };
         if !terminal {
             if record["filledQuantity"].is_string() {
-                order
-                    .live
-                    .report("", quantity("filledQuantity")?, None, None, &mut Vec::new())?;
+                let filled = with_reversed(quantity("filledQuantity")?);
+                order.live.report("", filled, None, None, &mut Vec::new())?;
             }
             return Ok(None);
         }
-        let venue_filled = quantity("filledQuantity")?;
+        let venue_filled = with_reversed(quantity("filledQuantity")?);
         let mut events = Vec::new();
         let at = Stamp::Local(now);
         if !order.live.accepted()

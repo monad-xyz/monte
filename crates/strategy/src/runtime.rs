@@ -904,7 +904,12 @@ impl StrategyRuntime {
         let evaluate_all = mode_changed
             || events
                 .iter()
-                .any(|event| matches!(event.event, ActorOrderEventKind::Filled { .. }));
+                .any(|event| {
+                    matches!(
+                        event.event,
+                        ActorOrderEventKind::Filled { .. } | ActorOrderEventKind::FillReversed { .. }
+                    )
+                });
         let allows_only_cancels = self.effective_mode().allows_only_cancels();
 
         self.collect_actor_intents_phase(

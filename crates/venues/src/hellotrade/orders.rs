@@ -76,6 +76,21 @@ struct Order {
     cancel: CancelState,
     matches: HashMap<u64, u64>,
     filled_notional: f64,
+    /// Quantity units of `matches` the venue has since cancelled.
+    reversed: u64,
+}
+
+/// A fill already reported to the strategy, kept so that the venue cancelling
+/// its trade can be undone.
+struct ReportedFill {
+    trader_order_id: u64,
+    internal_order_id: InternalOrderId,
+    side: Side,
+    lots: u64,
+    price: f64,
+    quantity: f64,
+    fee_quote: f64,
+    reversed: bool,
 }
 
 /// What a venue message implies: order events, and requests now due.
@@ -85,6 +100,9 @@ pub(crate) struct Reaction {
     pub events: Vec<VenueEvent>,
     /// Each with the order it is for.
     pub send: Vec<(InternalOrderId, String)>,
+    /// Why the session must cancel its orders and confirm the account's
+    /// position before it trades on.
+    pub recover: Option<String>,
 }
 
 /// A signed `placeOrder` ready to send, paired with its trader order ID.
@@ -129,6 +147,8 @@ pub(crate) struct HelloTradeOrders {
     orders: HashMap<u64, Order>,
     trader_order_ids: HashMap<InternalOrderId, u64>,
     closed: Recent<u64, FinalReport>,
+    /// By match ID. Fills settled from the order history have none.
+    fills: Recent<u64, ReportedFill>,
     next_trader_order_id: u64,
     /// The account's signed position, in quantity units: as read at startup,
     /// then moved by every fill reported.
@@ -154,6 +174,7 @@ impl HelloTradeOrders {
             orders: HashMap::new(),
             trader_order_ids: HashMap::new(),
             closed: Recent::default(),
+            fills: Recent::default(),
             next_trader_order_id: first,
             position: 0,
         }
@@ -334,6 +355,7 @@ impl HelloTradeOrders {
                 cancel: CancelState::None,
                 matches: HashMap::new(),
                 filled_notional: 0.,
+                reversed: 0,
             },
         );
         Ok(Placement {
@@ -451,8 +473,8 @@ impl HelloTradeOrders {
 
     /// Apply one message from the trading websocket. An error is fatal: the
     /// venue did something this state cannot account for, such as filling an
-    /// order this strategy did not place or busting a fill. Tests build
-    /// messages as `Value`s; this sends them through the live parser.
+    /// order this strategy did not place. Tests build messages as `Value`s;
+    /// this sends them through the live parser.
     #[cfg(test)]
     pub(crate) fn on_message(
         &mut self,
@@ -565,12 +587,7 @@ impl HelloTradeOrders {
         match kind {
             "Add" | "Modified" | "Suspended" | "OrderStatus" | "Executed" | "Cancelled" => {}
             "TradeCancel" if ours => {
-                return Err(fatal(format!(
-                    "HelloTrade busted a fill (match {}); the position no longer matches the venue",
-                    report
-                        .match_id
-                        .map_or_else(|| "null".to_owned(), |id| id.to_string())
-                )));
+                return self.reverse_fill(report, now, reaction);
             }
             "Liquidation" | "ManualLiquidation" => {
                 return Err(fatal(format!(
@@ -679,7 +696,18 @@ impl HelloTradeOrders {
                         None,
                         &mut reaction.events,
                     )?;
+                    let reported = ReportedFill {
+                        trader_order_id,
+                        internal_order_id: order.live.id().clone(),
+                        side: fill.side,
+                        lots,
+                        price: fill.price,
+                        quantity: fill.quantity,
+                        fee_quote: fill.fee_quote,
+                        reversed: false,
+                    };
                     order.live.execute(&client, fill, &mut reaction.events)?;
+                    self.fills.remember(match_id, reported);
                     order.matches.insert(match_id, lots);
                     order.filled_notional += notional;
                     self.position += signed(order.live.side(), lots);
@@ -700,6 +728,49 @@ impl HelloTradeOrders {
         if self.orders.contains_key(&trader_order_id) {
             self.placement_done(trader_order_id, now, reaction);
         }
+        Ok(())
+    }
+
+    /// The venue cancelled a trade it had reported: take the fill back and
+    /// ask the session to confirm the position. The report does not say what
+    /// became of the order, so nothing trades until the account agrees. A
+    /// trade this state cannot name is fatal: its size and price are unknown.
+    fn reverse_fill(
+        &mut self,
+        report: &ReportView<'_>,
+        now: Timestamp,
+        reaction: &mut Reaction,
+    ) -> Result<(), ExecutionError> {
+        let Some((match_id, fill)) = report
+            .match_id
+            .and_then(|id| Some((id, self.fills.get_mut(&id)?)))
+        else {
+            return Err(fatal(format!(
+                "HelloTrade cancelled a trade this strategy has no fill for: {}",
+                report.raw
+            )));
+        };
+        if std::mem::replace(&mut fill.reversed, true) {
+            return Ok(());
+        }
+        let at = report
+            .event_timestamp
+            .filter(|&ts| ts > 0)
+            .map_or(Stamp::Local(now), Stamp::Venue);
+        reaction.events.push(at.event(OrderEvent::FillReversed {
+            timestamp: at.timestamp(),
+            internal_order_id: fill.internal_order_id.clone(),
+            fill_id: match_id.to_string(),
+            side: fill.side,
+            price: fill.price,
+            quantity: fill.quantity,
+            fee_quote: fill.fee_quote,
+        }));
+        self.position -= signed(fill.side, fill.lots);
+        if let Some(order) = self.orders.get_mut(&fill.trader_order_id) {
+            order.reversed += fill.lots;
+        }
+        reaction.recover = Some(format!("it cancelled a trade: {}", report.raw));
         Ok(())
     }
 

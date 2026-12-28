@@ -637,8 +637,8 @@ fn what_the_order_state_cannot_explain_is_fatal() {
 
     let foreign = executed(5, "0.015", "0", 77);
     assert!(orders.on_message(&foreign, NOW).is_err());
-    let bust = json!({"type": "executionReport", "messageType": "TradeCancel", "instrument": "BTC", "matchId": 77});
-    assert!(orders.on_message(&bust, NOW).is_err());
+    // Nothing says what size or price a trade it never reported had.
+    assert!(orders.on_message(&trade_cancel(77), NOW).is_err());
     let liquidation =
         json!({"type": "executionReport", "messageType": "Liquidation", "message": {}});
     assert!(orders.on_message(&liquidation, NOW).is_err());
@@ -654,6 +654,69 @@ fn what_the_order_state_cannot_explain_is_fatal() {
     assert!(events(&mut orders, other).is_empty());
     let funding = json!({"type": "executionReport", "messageType": "FundingRates", "message": {}});
     assert!(events(&mut orders, funding).is_empty());
+}
+
+fn trade_cancel(match_id: u64) -> Value {
+    json!({"type": "executionReport", "messageType": "TradeCancel", "instrument": "BTC", "matchId": match_id})
+}
+
+#[test]
+fn a_cancelled_trade_takes_its_fill_back_once() {
+    let mut orders = orders();
+    let id = placed(&mut orders, "o1");
+    events(&mut orders, executed(id, "0.005", "0.01", 77));
+    events(&mut orders, executed(id, "0.004", "0.006", 78));
+    assert_eq!(orders.position(), 900_000);
+
+    let reaction = orders.on_message(&trade_cancel(77), NOW).unwrap();
+    assert!(reaction.recover.is_some());
+    assert!(matches!(
+        &reaction.events[..],
+        [event] if matches!(&event.event, OrderEvent::FillReversed {
+            internal_order_id, fill_id, side: Side::Buy, price, quantity, ..
+        } if internal_order_id.as_str() == "o1" && fill_id == "77"
+            && *price == 65000.5 && *quantity == 0.005)
+    ));
+    assert_eq!(orders.position(), 400_000);
+
+    // A repeat of either report changes nothing.
+    assert_eq!(
+        orders.on_message(&trade_cancel(77), NOW).unwrap(),
+        Default::default()
+    );
+    assert!(events(&mut orders, executed(id, "0.005", "0.01", 77)).is_empty());
+    assert_eq!(orders.position(), 400_000);
+
+    // An order that has since ended is still known.
+    events(&mut orders, report("Cancelled", id, json!({})));
+    assert!(!orders.has_open_orders());
+    assert_eq!(events(&mut orders, trade_cancel(78)).len(), 1);
+    assert_eq!(orders.position(), 0);
+
+    // Another instrument's cancelled trade is not this strategy's business.
+    let mut other = trade_cancel(5);
+    other["instrument"] = json!("ETH");
+    assert!(events(&mut orders, other).is_empty());
+}
+
+/// The order history may or may not still count a cancelled trade.
+#[test]
+fn settling_accepts_a_history_with_or_without_the_cancelled_trade() {
+    for filled in ["0.009", "0.004"] {
+        let mut orders = orders();
+        let id = placed(&mut orders, "o1");
+        events(&mut orders, executed(id, "0.005", "0.01", 77));
+        events(&mut orders, executed(id, "0.004", "0.006", 78));
+        events(&mut orders, trade_cancel(77));
+        let live = history(id, "Active", filled, "65000.5", "0.006");
+        assert_eq!(orders.settle(id, &live, NOW).unwrap(), None);
+        let ended = history(id, "Cancelled", filled, "65000.5", "0");
+        assert!(matches!(
+            orders.settle(id, &ended, NOW).unwrap().unwrap().as_slice(),
+            [OrderEvent::Expired { .. }]
+        ));
+        assert_eq!(orders.position(), 400_000);
+    }
 }
 
 /// An order's record in the REST order history.
@@ -1274,6 +1337,83 @@ fn a_lost_connection_reconnects_and_settles_the_missed_fills() {
     let placed = placed.expect("the venue trades again once it has recovered");
     assert!(placed["traderOrderId"].as_u64().unwrap() > id);
     assert!(venue.check_health().is_ok());
+}
+
+/// The venue cancels two trades of one order. The fills are taken back, every
+/// order is cancelled, and trading resumes once the account agrees.
+#[test]
+fn cancelled_trades_are_taken_back_and_trading_resumes() {
+    let mock = MockVenue::start();
+    let rest = RestMock::start();
+    let (mut venue, id) = trading_with_a_partial_fill(&mock, &rest, Duration::from_secs(5));
+    mock.send(executed(id, "0.004", "0.006", 78));
+    wait_for_events(&mut venue, |events| !events.is_empty());
+    // The account is flat again, and the history no longer counts the trades.
+    rest.reply(
+        "historic/orders",
+        json!({"orders": [history(id, "Cancelled", "0", "0", "0")]}),
+    );
+    mock.send(trade_cancel(77));
+    mock.send(trade_cancel(78));
+    let events = wait_for_events(&mut venue, |events| events.len() >= 3);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                OrderEvent::FillReversed { fill_id: first, .. },
+                OrderEvent::FillReversed { fill_id: second, .. },
+                OrderEvent::Expired { .. },
+            ] if first == "77" && second == "78"
+        ),
+        "{events:?}"
+    );
+    mock.expect("subscribeTrading");
+    mock.expect("cancelAll");
+
+    let mut placed = None;
+    for index in 2..6 {
+        venue
+            .submit(submit(&format!("o{index}"), Side::Buy, 65000.0, 0.01))
+            .unwrap();
+        placed = mock.try_expect("placeOrder", Duration::from_secs(1));
+        if placed.is_some() {
+            break;
+        }
+    }
+    assert!(placed.is_some(), "the venue trades again once it has recovered");
+    assert!(venue.check_health().is_ok());
+}
+
+/// The account still holds what the cancelled trade bought, so the fills no
+/// longer explain it.
+#[test]
+fn a_cancelled_trade_the_account_still_shows_stops_the_venue() {
+    let mock = MockVenue::start();
+    let rest = RestMock::start();
+    let (mut venue, id) = trading_with_a_partial_fill(&mock, &rest, Duration::from_millis(200));
+    rest.reply(
+        "historic/orders",
+        json!({"orders": [history(id, "Cancelled", "0.005", "65000.5", "0")]}),
+    );
+    rest.reply(
+        "account_summary",
+        json!({"assetPositions": [{"instrument": "BTC", "szi": "0.005"}]}),
+    );
+    mock.send(trade_cancel(77));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let error = loop {
+        venue.poll();
+        if let Err(error) = venue.check_health() {
+            break error;
+        }
+        assert!(Instant::now() < deadline, "the venue stayed healthy");
+        thread::sleep(Duration::from_millis(2));
+    };
+    assert!(error.message().contains("position is 0.005"), "{error}");
+    // The recovery's cancel-all, then the fatal's own on a fresh session.
+    mock.expect("cancelAll");
+    mock.expect("cancelAll");
 }
 
 /// A position the reported fills do not add up to means a fill went missing,

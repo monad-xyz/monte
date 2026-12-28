@@ -6497,7 +6497,7 @@ fn engine_applies_order_events_to_execution_and_strategy_state() {
     let stale_cancel_reject_cycle = engine
         .on_order_event(OrderEvent::CancelRejected {
             timestamp: 9,
-            internal_order_id: buy_order_id,
+            internal_order_id: buy_order_id.clone(),
             reason: RejectReason::OrderAlreadyFilled,
             transaction_hash: Some("0xcancel".to_owned()),
         })
@@ -6510,6 +6510,31 @@ fn engine_applies_order_events_to_execution_and_strategy_state() {
     ));
     assert!(stale_cancel_reject_cycle.order_intents.is_empty());
     assert!(stale_cancel_reject_cycle.order_requests.is_empty());
+
+    // The venue cancels the trade: position, cash and fee go back, once.
+    for applied in [true, false] {
+        let cycle = engine
+            .on_order_event(OrderEvent::FillReversed {
+                timestamp: 9,
+                internal_order_id: buy_order_id.clone(),
+                fill_id: "fill-1".to_owned(),
+                side: Side::Buy,
+                price: buy_price,
+                quantity: 100.0,
+                fee_quote: 0.10,
+            })
+            .unwrap();
+        assert_eq!(cycle.applied_order_event.is_some(), applied);
+        assert!(cycle.fill_record.is_none());
+        assert_close(cycle.metrics.unwrap().pnl, 0.0);
+        assert_close(engine.strategy.state.quote_pnl, 0.0);
+        assert_eq!(
+            engine
+                .strategy
+                .position_for_instrument(&InstrumentId::from("KURU1.MONUSDC")),
+            0.0
+        );
+    }
 }
 
 #[test]

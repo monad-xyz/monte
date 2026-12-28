@@ -14,7 +14,8 @@
 //!
 //! A lost or silent connection is recovered: the worker reconnects, cancels
 //! every order, and settles them from the venue's order history and account
-//! (see [`recovery`]). Anything the order state cannot account for is fatal,
+//! (see [`recovery`]). The same recovery runs when the venue cancels a trade it
+//! had reported as a fill, once the fill is taken back. Anything the order state cannot account for is fatal,
 //! and so is a recovery that fails. On a fatal, the worker cancels every order
 //! on the instrument, over a fresh session if the old one is gone, so nothing
 //! is left resting while the strategy shuts down.
@@ -55,6 +56,10 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 /// No frame at all for this long means the connection is dead.
 const SILENCE_LIMIT: Duration = Duration::from_secs(30);
+/// How long to keep reading reports after the venue cancels a trade, before
+/// dropping the connection to recover: one order can trade with several of
+/// ours, and each of those trades is cancelled in a report of its own.
+const TRADE_CANCEL_WINDOW: Duration = Duration::from_millis(250);
 /// How long a closing cancel-all waits for its acknowledgment.
 const CANCEL_ALL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -354,12 +359,35 @@ impl Session {
         &mut self,
         frame: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
     ) -> Result<(), SessionEnd> {
+        let Some(reason) = self.read_report(frame).await? else {
+            return Ok(());
+        };
+        let window = tokio::time::sleep(TRADE_CANCEL_WINDOW);
+        tokio::pin!(window);
+        loop {
+            tokio::select! {
+                () = &mut window => break,
+                frame = self.socket.next() => match self.read_report(frame).await {
+                    Ok(_) => {}
+                    Err(SessionEnd::Disconnected(_)) => break,
+                    Err(end) => return Err(end),
+                }
+            }
+        }
+        Err(disconnected(reason))
+    }
+
+    /// Apply one frame. Returns why the session must recover, if it must.
+    async fn read_report(
+        &mut self,
+        frame: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+    ) -> Result<Option<String>, SessionEnd> {
         self.last_frame = Instant::now();
         let Some(text) = read_frame(&mut self.socket, frame, VENUE)
             .await
             .map_err(disconnected)?
         else {
-            return Ok(());
+            return Ok(None);
         };
         let reaction = self
             .orders
@@ -375,7 +403,7 @@ impl Session {
                 .into_iter()
                 .map(|(internal_order_id, message)| (message, None, vec![internal_order_id])),
         );
-        Ok(())
+        Ok(reaction.recover)
     }
 
     async fn flush(&mut self) -> Result<(), SessionEnd> {
