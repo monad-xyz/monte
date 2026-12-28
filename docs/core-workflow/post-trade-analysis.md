@@ -53,9 +53,17 @@ missing, the run is from an older build that wrote fills as `fill` rows in
 `responses.csv`. To read runs of either age, use `fills.csv` if it exists and
 otherwise the `fill` rows in `responses.csv`.
 
-To follow every response in order, concatenate `responses.csv` and `fills.csv`
-and sort by `timestamp`. `internal_order_id` names the same order in
-`actions.csv`, `responses.csv`, and `fills.csv`.
+To follow every response in order, concatenate `responses.csv` and `fills.csv`,
+then sort:
+
+- **Live:** by `response_apply_ts`, when the Strategy applied each response. Do
+  not sort by `timestamp`: it mixes the venue's clock with the local one, so a
+  fill can appear to come before its own order's accept.
+- **Simulation:** by `timestamp`, since `response_apply_ts` is empty. When a row
+  in each file has the same `timestamp`, the files do not say which came first.
+
+`internal_order_id` names the same order in `actions.csv`, `responses.csv`, and
+`fills.csv`.
 
 ### Which file answers which question?
 
