@@ -260,6 +260,24 @@ def random_valuation(
     return valuation, f"{kind}({reference} {source})"
 
 
+def random_edge(rng: random.Random, market: Market, traded: str) -> tuple[float | s.Signal, str]:
+    """An edge in basis points, sometimes one that follows the traded price and
+    can turn negative, which pulls the quotes."""
+    if rng.random() < 0.7:
+        edge = rng.choice([0.05, 0.5, 2])
+        return edge, f"{edge} bps"
+    price = s.Midpoint(traded)
+    choices: dict[str, s.Signal] = {
+        "lag": s.TimeLag(price, 0.7),
+        "previous_packet": s.PreviousPacket(price),
+        "ema": s.EMA(price, s.TimeClock(rng.choice([0.3, 1])), s.Constant(5)),
+    }
+    kind = rng.choice(sorted(choices))
+    per_tick = 0.1 / market.tick_sizes[traded]
+    edge = s.LinearCombination([1.0, per_tick, -per_tick], [s.Constant(2), price, choices[kind]])
+    return edge, f"{kind} signal"
+
+
 def random_latency(rng: random.Random, timeline: str) -> tuple[LatencyModel, str]:
     if timeline == "mixed":
         timeline = rng.choice(["receive", "lookahead", "venue"])
@@ -283,6 +301,7 @@ def random_case(
 ) -> Case:
     traded = rng.choice(traded_instruments)
     valuation, described = random_valuation(rng, market, traded, bookless)
+    edge, edge_label = random_edge(rng, market, traded)
     actor_types = ["quoter", "quoter", "aggressor"]
     if traded.startswith("KURU2."):
         actor_types.append("modifying quoter")
@@ -292,7 +311,7 @@ def random_case(
         instrument=traded,
         quantity=market.traded[traded],
         iterations_max=3,
-        baseline_edge_bps=rng.choice([0.05, 0.5, 2]),
+        baseline_edge_bps=edge,
         prop_skew_entry=0.1,
         prop_skew_exit=0.1,
     )
@@ -339,7 +358,8 @@ def random_case(
     strategy = build(sorted(read))
     latency, latency_label = random_latency(rng, timeline)
     label = (
-        f"{actor_type} on {traded}, {described}, {latency_label}, trades in seconds {hours}, "
+        f"{actor_type} on {traded}, {described}, edge {edge_label}, {latency_label}, "
+        f"trades in seconds {hours}, "
         f"drawdown {drawdown}, resume {resume_s} s, marks valuation {marks_valuation}"
     )
     simulators = [SimulatorConfig(x, latency_model=latency) for x in traded_instruments]
