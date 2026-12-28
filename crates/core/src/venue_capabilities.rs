@@ -243,6 +243,7 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             rejected_modify_keeps_parent: false,
             modify_pipelining: ModifyPipelining::None,
             requires_post_only: false,
+            min_notional_covers_ioc: true,
             fills_report_fees: true,
             cancel_all: false,
         },
