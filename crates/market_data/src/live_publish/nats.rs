@@ -7,7 +7,7 @@ use crate::instrument_list::{
 use crate::nats_auth;
 use std::{
     collections::BTreeMap,
-    io::{BufRead, BufReader, ErrorKind, Write},
+    io::{BufReader, ErrorKind, Write},
     net::{TcpStream, ToSocketAddrs},
     os::fd::AsRawFd,
     sync::{
@@ -521,7 +521,7 @@ fn connect_nats(
 mod tests {
     use super::super::*;
     use super::*;
-    use std::io::Read;
+    use std::io::{BufRead, Read};
     use std::net::TcpListener;
 
     /// Read lines from the publisher until one satisfies `done`, failing the
