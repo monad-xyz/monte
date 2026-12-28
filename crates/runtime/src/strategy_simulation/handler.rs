@@ -1967,10 +1967,7 @@ impl CaseGroup {
 /// timestamp: zero-latency requests that keep answering each other would
 /// otherwise loop.
 fn next_venue_work_ns(runner: &SimulationRunner, last_wakeup_ns: Timestamp) -> Option<Timestamp> {
-    runner
-        .venue
-        .next_work_timestamp()
-        .filter(|&timestamp| timestamp > last_wakeup_ns)
+    runner.venue.next_work_after(last_wakeup_ns)
 }
 
 /// Whether a strategy's deadline has come due by `timestamp`.
