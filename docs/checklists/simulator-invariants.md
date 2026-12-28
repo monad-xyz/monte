@@ -62,13 +62,20 @@ this: an order can move by milliseconds and leave PnL unchanged.
   `states.csv`. Its timestamp usually matches the packet, clock tick or
   deadline that leaked.
 
-Known violations, each recorded by a test in that file:
+How a batch keeps the invariant: cases are grouped by the feeds they read and
+the `TimeClock` intervals they use, and each packet or clock tick runs only the
+groups that would have seen it alone. The groups still share one replay and
+every Signal that changes only with its inputs. Signals that react to every
+event, such as `TimeLag`, are computed once per group. For example, with one
+case reading Coinbase and another Binance, a Binance packet neither runs the
+first case nor makes its `TimeLag` take a sample.
 
-| A case's result changes when | Why | Until fixed |
-| --- | --- | --- |
-| The run replays a feed the case does not read | Every case runs on every packet. A solo run skips feeds its Strategy does not read | Batch only cases that read the same feeds, and list only those in `instruments` |
-| A peer has a `TimeClock` interval the case lacks | Every case runs on every clock tick | Batch only cases with the same intervals |
-| It reads only scalars from a feed whose book or trades a peer reads | The peer's subscription makes the shared feed wait for a book before it counts as valid | Run the two separately |
+- [ ] Let nothing a group reads depend on an event it does not take. State that
+  every packet or tick updates belongs to the group (`CaseGroup`), not to the
+  shared engine.
+- [ ] A Signal that events other than its inputs can change must return `true`
+  from `sees_every_event`. The default covers Signals that subscribe to time or
+  to the end of every packet.
 
 ## Can the same liquidity fill twice?
 

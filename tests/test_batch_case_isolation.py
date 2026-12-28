@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import csv
+from dataclasses import replace
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
@@ -15,18 +16,26 @@ from typing import Any
 import unittest
 
 from monte.signals import (
+    Accumulator,
+    Aggregate,
+    AggressorTradeImpulse,
     Constant,
     EMA,
     ExternalScalar,
+    ImpliedApy,
+    LinearCombination,
     Microprice,
     Midpoint,
+    Now,
     PreviousPacket,
     Signal,
     TimeClock,
     TimeLag,
+    TimeToExpiry,
 )
 from monte.strategy import (
     Aggressor,
+    LatencyModel,
     Quoter,
     SIMULATION_CSVS,
     SimulationCase,
@@ -42,12 +51,13 @@ from tests.fixtures.market_data.external.generate_synthetic import (
     _scalar_update,
     _write_avro_ocf,
 )
-from tests.simulator_latency import receive_latency
+from tests.simulator_latency import receive_latency, venue_latency
 
 SECOND = 1_000_000_000
 KURU2 = "KURU2.MONUSDC"
 COINBASE = "COINBASE.MONUSD"
 BINANCE = "BINANCE.MONUSDTP"
+BYBIT = "BYBIT.MONUSDT"
 
 
 def strategy(
@@ -88,7 +98,7 @@ class BatchCaseIsolationTest(unittest.TestCase):
         self,
         strategies: Mapping[str, Strategy],
         instruments: Sequence[str],
-        latency_ms: Mapping[str, int] | None = None,
+        latencies: Mapping[str, LatencyModel] | None = None,
         **settings: Any,
     ) -> dict[str, list[str]]:
         """The output files that differ between each case's solo run and one
@@ -105,7 +115,7 @@ class BatchCaseIsolationTest(unittest.TestCase):
             cases = []
             for name in names:
                 traded = strategies[name].actors[0].instrument
-                latency = receive_latency((latency_ms or {}).get(name, 50))
+                latency = (latencies or {}).get(name, receive_latency(50))
                 cases.append(
                     SimulationCase(
                         name,
@@ -155,7 +165,9 @@ class BatchCaseIsolationTest(unittest.TestCase):
             ),
         }
         changed = self.changed_by_batching(
-            cases, [COINBASE, KURU2], latency_ms={"microprice": 0, "lagged": 400}
+            cases,
+            [COINBASE, KURU2],
+            {"microprice": receive_latency(0), "lagged": receive_latency(400)},
         )
         self.assertEqual(changed, {})
 
@@ -230,28 +242,92 @@ class BatchCaseIsolationTest(unittest.TestCase):
         prices = [float(row["price"]) for row in rows if row["action_type"] == "submit"]
         self.assertEqual(prices, [79_984, 80_016, 79_920, 80_080], rows)
 
-    # The tests below record known violations, so that a fix has to update
-    # them: change assertIn to assertEqual(changed, {}), and remove the row
-    # from the table in docs/checklists/simulator-invariants.md.
-
-    def test_known_violation_an_unread_feed_runs_every_case(self) -> None:
+    def test_a_feed_only_the_run_lists_does_not_run_a_case(self) -> None:
         cases = {
             "lagged": strategy(TimeLag(Midpoint(COINBASE), 0.7)),
             "peer": strategy(Midpoint(COINBASE)),
         }
         changed = self.changed_by_batching(cases, [BINANCE, COINBASE, KURU2])
-        self.assertIn("actions.csv", changed.get("lagged", []))
+        self.assertEqual(changed, {})
 
-    def test_known_violation_a_peers_clock_runs_every_case(self) -> None:
+    def test_a_peers_clock_does_not_run_a_case(self) -> None:
         midpoint = Midpoint(COINBASE)
         cases = {
             "lagged": strategy(TimeLag(midpoint, 0.7)),
             "peer": strategy(EMA(midpoint, TimeClock(0.1), Constant(5))),
         }
         changed = self.changed_by_batching(cases, [COINBASE, KURU2])
-        self.assertIn("actions.csv", changed.get("lagged", []))
+        self.assertEqual(changed, {})
 
-    def test_known_violation_a_peers_book_subscription_delays_a_scalar_feed(self) -> None:
+    def test_a_peers_clock_does_not_change_an_edge(self) -> None:
+        midpoint = Midpoint(COINBASE)
+        moved = LinearCombination([1.0, -1.0], [midpoint, TimeLag(midpoint, 0.7)])
+        edge = LinearCombination([1.0, 1e4], [Constant(5), moved])
+        cases = {
+            "edge": strategy(midpoint, edge=edge),
+            "peer": strategy(EMA(midpoint, TimeClock(0.1), Constant(5))),
+        }
+        self.assertEqual(self.changed_by_batching(cases, [COINBASE, KURU2]), {})
+
+    def test_signals_that_see_every_event_ignore_a_peers_events(self) -> None:
+        """Each of these changes on events that change none of its inputs, so
+        a peer's clock and feed would show in it."""
+        midpoint = Midpoint(COINBASE)
+        expiry_s = self.START_NS // SECOND + 20
+        now_offset = Constant(-self.START_NS * 1e-15)
+
+        def near(signal: Signal, weight: float) -> Signal:
+            return LinearCombination([1.0, weight], [midpoint, signal])
+
+        valuations = {
+            "previous_packet": PreviousPacket(midpoint),
+            "aggregate": Aggregate(TimeLag(midpoint, 0.7), "mean"),
+            "accumulator": near(
+                Accumulator(
+                    AggressorTradeImpulse(COINBASE, "notional"), PreviousPacket(midpoint)
+                ),
+                1e-7,
+            ),
+            "now": LinearCombination([1.0, 1e-15, 1.0], [midpoint, Now(), now_offset]),
+            "time_to_expiry": near(TimeToExpiry(expiry_s, "seconds"), 1e-6),
+            "implied_apy": near(ImpliedApy(midpoint, expiry_s + 10_000_000), 1e-6),
+        }
+        cases = {name: strategy(valuation) for name, valuation in valuations.items()}
+        cases["peer"] = strategy(EMA(Midpoint(BINANCE), TimeClock(0.1), Constant(5)))
+        changed = self.changed_by_batching(cases, [BINANCE, COINBASE, KURU2])
+        self.assertEqual(changed, {})
+
+    def test_cases_on_different_timelines_match_their_solo_runs(self) -> None:
+        """Venue time, lookahead and receive time each show the simulators
+        packets the strategies have yet to see, on each case's own feeds."""
+        ahead = replace(receive_latency(40), fill_delta_vs_md_ms=-40)
+        latencies = {
+            "venue": venue_latency(45, response_ms=5),
+            "ahead": ahead,
+            "receive": receive_latency(10),
+        }
+        cases = {
+            "venue": strategy(TimeLag(Midpoint(COINBASE), 0.4), BYBIT),
+            "ahead": strategy(TimeLag(Midpoint(BINANCE), 0.4), BYBIT),
+            "receive": strategy(EMA(Midpoint(COINBASE), TimeClock(0.3), Constant(5)), BYBIT),
+        }
+        changed = self.changed_by_batching(
+            cases, [BINANCE, BYBIT, COINBASE], latencies, tick_sizes={BYBIT: 0.00001}
+        )
+        self.assertEqual(changed, {})
+
+    def test_a_silent_feed_holds_only_the_cases_that_read_it(self) -> None:
+        def silent_after(instrument: str, seconds: float) -> dict[str, Any]:
+            return {"feed_settings": {instrument: {"max_feed_silence_seconds": seconds}}}
+
+        cases = {
+            "coinbase": strategy(Midpoint(COINBASE), **silent_after(COINBASE, 0.5)),
+            "binance": strategy(TimeLag(Midpoint(BINANCE), 0.7), **silent_after(BINANCE, 1)),
+        }
+        changed = self.changed_by_batching(cases, [BINANCE, COINBASE, KURU2])
+        self.assertEqual(changed, {})
+
+    def test_a_peers_book_subscription_does_not_delay_a_scalar_feed(self) -> None:
         """The feed publishes a scalar every second, but no book until 20
         seconds into the run."""
         traded, scalars = "BYBIT.BTCUSDTP", "EXT_SYNTH.FAIR"
@@ -306,7 +382,7 @@ class BatchCaseIsolationTest(unittest.TestCase):
                 init_ns=init,
                 tick_sizes={traded: 0.1, scalars: 0.1},
             )
-        self.assertIn("actions.csv", changed.get("scalar", []))
+        self.assertEqual(changed, {})
 
 
 if __name__ == "__main__":
