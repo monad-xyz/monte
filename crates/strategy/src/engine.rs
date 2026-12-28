@@ -1325,6 +1325,10 @@ impl StrategyEngine {
                     &order.instrument,
                     Fill::new(opposite, *price, *quantity, -*fee_quote),
                 );
+                // Before the marks, so a drawdown limit still stops it.
+                self.strategy
+                    .state
+                    .resume_reducing_after_reversal(timestamp);
             }
             fill_record = self.fill_record_for(applied_order_event, &order, fair_values, books);
             debug_assert!(

@@ -1407,6 +1407,27 @@ fn cancelled_trades_are_taken_back_and_trading_resumes() {
     assert!(venue.check_health().is_ok());
 }
 
+/// Quotes come off the book over the connection that reported the cancelled
+/// trade, without waiting for the reconnect.
+#[test]
+fn a_cancelled_trade_cancels_all_orders_before_reconnecting() {
+    let mock = MockVenue::start();
+    let rest = RestMock::start();
+    let (mut venue, _) = trading_with_a_partial_fill(&mock, &rest, Duration::from_secs(5));
+    mock.send(trade_cancel(77));
+    wait_for_events(&mut venue, |events| !events.is_empty());
+    let requests: Vec<String> = (0..4)
+        .map(|_| {
+            let request = mock.received.recv_timeout(Duration::from_secs(5)).unwrap();
+            request["type"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(
+        requests,
+        ["cancelAll", "authenticate", "subscribeTrading", "cancelAll"]
+    );
+}
+
 /// The account still holds what the cancelled trade bought, so the fills no
 /// longer explain it.
 #[test]
@@ -1434,7 +1455,8 @@ fn a_cancelled_trade_the_account_still_shows_stops_the_venue() {
         thread::sleep(Duration::from_millis(2));
     };
     assert!(error.message().contains("position is 0.005"), "{error}");
-    // The recovery's cancel-all, then the fatal's own on a fresh session.
+    // One at once, the recovery's, then the fatal's own on a fresh session.
+    mock.expect("cancelAll");
     mock.expect("cancelAll");
     mock.expect("cancelAll");
 }

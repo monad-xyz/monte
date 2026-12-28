@@ -56,8 +56,8 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 /// No frame at all for this long means the connection is dead.
 const SILENCE_LIMIT: Duration = Duration::from_secs(30);
-/// How long to keep reading reports after the venue cancels a trade, before
-/// dropping the connection to recover: one order can trade with several of
+/// How long to keep reading reports after the venue cancels a trade and the
+/// cancel-all goes out, before dropping the connection to recover: one order can trade with several of
 /// ours, and each of those trades is cancelled in a report of its own.
 const TRADE_CANCEL_WINDOW: Duration = Duration::from_millis(250);
 /// How long a closing cancel-all waits for its acknowledgment.
@@ -362,6 +362,17 @@ impl Session {
         let Some(reason) = self.read_report(frame).await? else {
             return Ok(());
         };
+        // This connection still works, so quotes come off the book now rather
+        // than after the reconnect, whose own cancel-all is then a backstop.
+        // Its acknowledgment is read below, as waiting for it here would
+        // discard the reports that arrive first.
+        let message = self
+            .orders
+            .cancel_all(now_timestamp_ns())
+            .map_err(disconnected)?;
+        send_text(&mut self.socket, message)
+            .await
+            .map_err(|error| disconnected(format!("HelloTrade send failed: {error}")))?;
         let window = tokio::time::sleep(TRADE_CANCEL_WINDOW);
         tokio::pin!(window);
         loop {

@@ -80,7 +80,7 @@ Shutdown:
 | **Insufficient margin** (`4100`) | Reject | Order rejection when notional exceeds `free collateral * leverage` (not enough free collateral to reserve `notional / leverage`) |
 | **Auth `4015` / `region_restricted`** | Startup failure | Missing invite code on wallet / disallowed host region |
 | **Lost or silent connection** | Recoverable | Rejects unsent placements, refuses new submits as `Reconnecting`, reconnects (retrying for up to 60 s), sends `cancelAll`, settles each open order from `historic/orders`, and verifies the position. Fatal if any of that fails |
-| **Cancelled trade** (`TradeCancel`: HelloTrade voids a trade it already reported as a fill) | Recoverable | Takes the fill back out of position, PnL, and fees, then recovers as from a lost connection: `cancelAll`, settle open orders, verify the position. Fatal if the account's position does not match, or the trade is not a fill this run reported |
+| **Cancelled trade** (`TradeCancel`: HelloTrade voids a trade it already reported as a fill) | Recoverable | Takes the fill back out of position, PnL, and fees, sends `cancelAll` at once, then recovers as from a lost connection: reconnect, `cancelAll` again, settle open orders, verify the position. Fatal if the account's position does not match, or the trade is not a fill this run reported |
 | **Unknown fill** (of an order this run did not place) | Fatal | Sends `cancelAll` for the instrument and stops |
 | **Liquidation** | Fatal | Sends `cancelAll` for the instrument and stops |
 | **Orderless error** (a WS error frame with no `trader_order_id` tying it to an order) | Fatal | Sends `cancelAll` for the instrument and stops |

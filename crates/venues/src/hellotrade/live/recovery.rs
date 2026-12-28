@@ -1,7 +1,8 @@
 //! Recovering a lost trading connection without stopping the strategy.
 //!
 //! The venue cancelling a trade it had reported recovers the same way, over a
-//! new connection, because it too leaves the orders and position uncertain.
+//! new connection, because it too leaves the orders and position uncertain. The old connection
+//! still works then, so a first cancel-all goes out on it before it is dropped.
 //!
 //! Execution reports sent while the connection was down are gone: a new
 //! session's snapshot lists only the orders still resting, not the fills in
