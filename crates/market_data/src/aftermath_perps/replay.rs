@@ -16,7 +16,6 @@ use serde::Deserialize;
 use serde::de::{IgnoredAny, Visitor};
 
 use crate::avro_decode::RawBytes;
-use crate::onchain::files::SnapshotTime;
 use crate::replay::continuation::ReplayContinuation;
 use crate::replay::onchain::{OnchainReplay, Seeded, load_packets as load_onchain_packets};
 use crate::replay::recorded_markets::{RecordedMarket, recorded_market};
@@ -106,13 +105,8 @@ impl OnchainReplay for AftermathPerpsReplay {
         segments.rows(path)
     }
 
-    fn newest_snapshot(
-        &self,
-        root: &Path,
-        target_ns: i64,
-        time: SnapshotTime,
-    ) -> Result<Option<Self::Snapshot>> {
-        newest_snapshot(root, &self.config.clearing_house_id, target_ns, time)
+    fn newest_snapshot(&self, root: &Path, target_ns: i64) -> Result<Option<Self::Snapshot>> {
+        newest_snapshot(root, &self.config.clearing_house_id, target_ns)
     }
 
     fn seed(&self, snapshot: Self::Snapshot) -> Result<Seeded<Self::Book, Self::Position>> {

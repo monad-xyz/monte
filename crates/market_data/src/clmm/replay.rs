@@ -9,7 +9,6 @@ use super::venue::{
     ClmmPool, ClmmProtocol, incremental_root, legacy_incremental_root, legacy_snapshot_root,
     read_snapshots, snapshot_root,
 };
-use crate::onchain::files::SnapshotTime;
 use crate::replay::continuation::ReplayContinuation;
 use crate::replay::onchain::{OnchainReplay, Seeded, load_packets};
 use crate::replay::recorded_markets::{RecordedMarket, recorded_market};
@@ -33,8 +32,6 @@ impl<P: ClmmProtocol> OnchainReplay for PoolReplay<P> {
     type Log = (i64, i64);
 
     const VENUE: &'static str = P::VENUE;
-    /// No event reports a dynamic fee's changes.
-    const RECORDS_HOLD_BOOK: bool = !P::HAS_DYNAMIC_FEES;
 
     fn incremental_root(&self, root: &Path) -> PathBuf {
         incremental_root::<P>(root, &self.market)
@@ -54,30 +51,19 @@ impl<P: ClmmProtocol> OnchainReplay for PoolReplay<P> {
             .with_context(|| format!("invalid {} event row", P::VENUE))
     }
 
-    fn newest_snapshot(
-        &self,
-        root: &Path,
-        target_ns: i64,
-        time: SnapshotTime,
-    ) -> Result<Option<P::Snapshot>> {
-        let time_of = |snapshot: &P::Snapshot| {
-            time.of(
-                P::snapshot_timestamp_ns(snapshot),
-                P::snapshot_received_timestamp_ns(snapshot),
-            )
-        };
+    fn newest_snapshot(&self, root: &Path, target_ns: i64) -> Result<Option<P::Snapshot>> {
         let mut best = crate::onchain::files::newest_snapshot_at_or_before(
             &snapshot_root::<P>(root, &self.market),
             target_ns,
             read_snapshots::<P>,
-            time_of,
+            P::snapshot_timestamp_ns,
         )?;
         if self.market.chain_id() == monte_venues::clmm::MONAD_CHAIN_ID {
             let legacy = crate::onchain::files::newest_snapshot_at_or_before(
                 &legacy_snapshot_root::<P>(root, &self.market),
                 target_ns,
                 read_snapshots::<P>,
-                time_of,
+                P::snapshot_timestamp_ns,
             )?;
             if let Some(candidate) = legacy {
                 let replace = best.as_ref().is_none_or(|current| {
@@ -152,7 +138,7 @@ impl<P: ClmmProtocol> OnchainReplay for PoolReplay<P> {
         let Some(last_pos) = *last_position else {
             return Ok(None);
         };
-        let Some(snapshot) = self.newest_snapshot(root, start_ns, SnapshotTime::Block)? else {
+        let Some(snapshot) = self.newest_snapshot(root, start_ns)? else {
             return Ok(None);
         };
         let snap_block = u64::try_from(P::snapshot_block(&snapshot))?;

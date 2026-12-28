@@ -7,7 +7,6 @@ use super::store::{
     StoredEventType, StoredSide, StoredSnapshot, incremental_partition_root,
     newest_snapshot_at_or_before,
 };
-use crate::onchain::files::SnapshotTime;
 use crate::replay::continuation::ReplayContinuation;
 use crate::replay::onchain::{OnchainReplay, Seeded, load_packets};
 use crate::replay::recorded_markets::{RecordedMarket, recorded_market};
@@ -268,13 +267,8 @@ impl OnchainReplay for Kuru2Replay {
             .context("invalid Kuru2MarketEvent")
     }
 
-    fn newest_snapshot(
-        &self,
-        root: &Path,
-        target_ns: i64,
-        time: SnapshotTime,
-    ) -> Result<Option<StoredSnapshot>> {
-        newest_snapshot_at_or_before(root, &self.address, target_ns, time)
+    fn newest_snapshot(&self, root: &Path, target_ns: i64) -> Result<Option<StoredSnapshot>> {
+        newest_snapshot_at_or_before(root, &self.address, target_ns)
     }
 
     fn seed(&self, snapshot: StoredSnapshot) -> Result<Seeded<Kuru2Book, Self::Position>> {

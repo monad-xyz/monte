@@ -10,7 +10,6 @@
 use super::events::{DecodedRecord, Kuru2Event};
 #[cfg(test)]
 use super::events::{LogContext, TradeFees};
-use crate::onchain::files::SnapshotTime;
 use monte_core::Side;
 use monte_venues::kuru2::packed::BookRecordKind;
 #[cfg(test)]
@@ -349,19 +348,17 @@ fn read_rows<T: for<'de> Deserialize<'de>>(path: &Path, label: &str) -> Result<V
     crate::avro_decode::read_all(path).with_context(|| format!("invalid {label}"))
 }
 
-/// `market_address`'s newest archived snapshot at or before `target_ns`, going
-/// by `time`.
+/// `market_address`'s newest archived snapshot at or before `target_ns`.
 pub(crate) fn newest_snapshot_at_or_before(
     root: &Path,
     market_address: &str,
     target_ns: i64,
-    time: SnapshotTime,
 ) -> Result<Option<StoredSnapshot>> {
     crate::onchain::files::newest_snapshot_at_or_before(
         &snapshot_partition_root(root, market_address),
         target_ns,
         read_snapshot_file,
-        |snapshot| time.of(snapshot.snapshot_timestamp_ns, snapshot.received_timestamp_ns),
+        |snapshot| snapshot.snapshot_timestamp_ns,
     )
 }
 

@@ -533,9 +533,8 @@ fn a_continuous_replay_runs_on_receive_time() {
 }
 
 /// A snapshot is stamped on block time but can hold a block received after its
-/// stamp. A replay starting there must not show that block sooner: it starts
-/// from the snapshot before, or, without the files for that, shows the book
-/// only once it was received.
+/// stamp. A replay starting there must not show that block sooner: it shows the
+/// book once it was received, whether or not the segment before is there too.
 #[test]
 fn replay_never_starts_from_a_book_not_yet_received() {
     use super::store::{
@@ -556,7 +555,7 @@ fn replay_never_starts_from_a_book_not_yet_received() {
     // Each packet's time after `base`, in ms, and how many bids it leaves,
     // replaying from `base`. Order 1 is known all along. Order 2 is in a block
     // stamped 1s before `base` and received 500ms after it.
-    let replay = |name: &str, received_ms: Option<i64>, earlier: bool, earlier_events: bool| {
+    let replay = |name: &str, received_ms: Option<i64>, earlier: bool| {
         let dir = std::env::temp_dir().join(format!("crystal-seed-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         write_sidecars(&dir, &config);
@@ -601,8 +600,6 @@ fn replay_never_starts_from_a_book_not_yet_received() {
             let received = received_ms.map(|_| base - MINUTE + 200 * MS);
             let row = snapshot(base - MINUTE, 1_000, received, &["1"]);
             write_test_file(&dir, "snapshot", &address, &[row], before);
-        }
-        if earlier_events {
             let row = placed(base - 1_000 * MS, 1_010, received_timestamp_ns, "2");
             write_test_file(&dir, "incremental", &address, &[row], before);
         }
@@ -641,19 +638,14 @@ fn replay_never_starts_from_a_book_not_yet_received() {
         packets
     };
 
-    // The book as of the start lacks order 2, which arrives when received.
-    assert_eq!(
-        replay("earlier", Some(500), true, true),
-        [(-59_800, 1), (500, 2), (11_500, 3)]
-    );
-    // Without the snapshot before, or the events since: no book until then.
+    // No book until the snapshot was received, whatever else is on disk.
     let late = [(500, 2), (11_500, 3)];
-    assert_eq!(replay("alone", Some(500), false, false), late);
-    assert_eq!(replay("gap", Some(500), true, false), late);
+    assert_eq!(replay("alone", Some(500), false), late);
+    assert_eq!(replay("earlier", Some(500), true), late);
     // Received by the start, or never received live: used as it is.
     let whole = |at| [(at, 2), (11_500, 3)];
-    assert_eq!(replay("received", Some(0), true, true), whole(0));
-    assert_eq!(replay("backfill", None, true, true), [(0, 2), (10_000, 3)]);
+    assert_eq!(replay("received", Some(0), true), whole(0));
+    assert_eq!(replay("backfill", None, true), [(0, 2), (10_000, 3)]);
 }
 
 /// Write each of `config`'s markets' sidecar into its market directory under

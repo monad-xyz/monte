@@ -19,25 +19,6 @@ pub(crate) fn codec_from_env() -> Result<Codec> {
     Ok(crate::recorder_common::AvroCodecChoice::from_env()?.codec())
 }
 
-/// Which of an archived snapshot's times a search goes by.
-#[derive(Clone, Copy)]
-pub(crate) enum SnapshotTime {
-    /// The minute of block time it is stamped on.
-    Block,
-    /// When the recorder had received every block in it, or its block time
-    /// when it was not received live.
-    Received,
-}
-
-impl SnapshotTime {
-    pub(crate) fn of(self, block_ns: i64, received_ns: Option<i64>) -> i64 {
-        match self {
-            Self::Block => block_ns,
-            Self::Received => received_ns.map_or(block_ns, |received| received.max(block_ns)),
-        }
-    }
-}
-
 /// The newest snapshot at or before `target_ns` in the snapshot stream at
 /// `partition`, which is where both recording and replay resume a book
 /// from. Files come back newest first, so the first one holding a snapshot

@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use crate::avro_decode::read_all;
-use crate::onchain::files::{SnapshotTime, newest_snapshot_at_or_before};
+use crate::onchain::files::newest_snapshot_at_or_before;
 use crate::sui_onchain::{Seed, SeedBlock};
 
 use super::DATA_DIR_NAME;
@@ -84,19 +84,18 @@ impl ArchivedSnapshot {
 }
 
 /// The newest archived snapshot for `clearing_house_id` at or before
-/// `target_ns`, going by `time`.
+/// `target_ns`.
 pub(crate) fn newest_snapshot(
     root: &Path,
     clearing_house_id: &str,
     target_ns: i64,
-    time: SnapshotTime,
 ) -> Result<Option<RecoveredSnapshot>> {
     let partition = market_data_partition_root(root, "orderbook_snapshots", clearing_house_id);
     let found = newest_snapshot_at_or_before(
         &partition,
         target_ns,
         read_all::<ArchivedSnapshot>,
-        |snapshot| time.of(snapshot.snapshot_timestamp_ns, snapshot.received_timestamp_ns),
+        |snapshot| snapshot.snapshot_timestamp_ns,
     )?;
     found.map(ArchivedSnapshot::into_recovered).transpose()
 }
@@ -111,7 +110,7 @@ pub(crate) fn recover(
     let mut books = Vec::with_capacity(configs.len());
     let mut checkpoints = Vec::with_capacity(configs.len());
     for config in configs {
-        match newest_snapshot(root, &config.clearing_house_id, target_ns, SnapshotTime::Block)? {
+        match newest_snapshot(root, &config.clearing_house_id, target_ns)? {
             Some(recovered) => {
                 books.push(recovered.book);
                 checkpoints.push(Some(SeedBlock::At(recovered.checkpoint)));

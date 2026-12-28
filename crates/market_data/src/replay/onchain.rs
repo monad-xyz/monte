@@ -1,11 +1,13 @@
 //! The replay half every order-by-order on-chain venue shares.
 //!
 //! They all replay the same way: seed the book from the newest archived
-//! snapshot received by the requested start, then apply the archived records
-//! after it in chain order (see [`choose_seed`]). What differs is the record
-//! and snapshot types and what applying one does. What does not differ is the bookkeeping, and that
-//! is the part worth having once:
+//! snapshot stamped at or before the requested start, then apply the archived
+//! records after it in chain order. What differs is the record and snapshot
+//! types and what applying one does. What does not differ is the bookkeeping,
+//! and that is the part worth having once:
 //!
+//! - a snapshot is stamped on block time but shows when it was received, so a
+//!   segment is enough to start from and never shows a book nobody had yet,
 //! - a record the seed snapshot already reflects must not be applied again,
 //! - a restart can re-cut a window from the same block, so two files can hold
 //!   the same log, and a log's records always publish together,
@@ -14,8 +16,7 @@
 use super::continuation::ReplayContinuation;
 use super::segments::Segments;
 use super::{collect_packets, mark_received};
-use crate::avro_files::{avro_files_cover, discover_avro_files, ensure_partition_covers_end};
-use crate::onchain::files::SnapshotTime;
+use crate::avro_files::{discover_avro_files, ensure_partition_covers_end};
 use monte_core::{InstrumentId, Timestamp};
 use monte_engine::{MarketDataPacket, MarketDataUpdate};
 use anyhow::{Context, Result, ensure};
@@ -72,10 +73,6 @@ pub(crate) trait OnchainReplay {
 
     /// Named when an instrument has no archive.
     const VENUE: &'static str;
-    /// Whether the records alone carry a book forward from any snapshot. False
-    /// where a snapshot also holds state no record reports, such as a fee: an
-    /// older snapshot would then start the replay on a stale value.
-    const RECORDS_HOLD_BOOK: bool = true;
 
     fn incremental_root(&self, root: &Path) -> PathBuf;
     /// All directories holding incremental segments for this instrument (defaults
@@ -87,14 +84,8 @@ pub(crate) trait OnchainReplay {
     /// Every record in the segment at `path`, in file order, decoded through
     /// `segments`.
     fn read_rows<'s>(&self, segments: &'s mut Segments, path: &Path) -> Result<&'s [Self::Row]>;
-    /// The newest snapshot whose time, going by `time`, is at or before
-    /// `target_ns`.
-    fn newest_snapshot(
-        &self,
-        root: &Path,
-        target_ns: i64,
-        time: SnapshotTime,
-    ) -> Result<Option<Self::Snapshot>>;
+    /// The newest snapshot stamped at or before `target_ns`.
+    fn newest_snapshot(&self, root: &Path, target_ns: i64) -> Result<Option<Self::Snapshot>>;
 
     fn seed(&self, snapshot: Self::Snapshot) -> Result<Seeded<Self::Book, Self::Position>>;
     /// Feed scalars that go with the seeded book, published in its packet.
@@ -123,45 +114,6 @@ pub(crate) trait OnchainReplay {
     ) -> Result<Option<MarketDataPacket>> {
         Ok(None)
     }
-}
-
-/// The book to start a replay at `start_ns` from: the newest snapshot the
-/// recorder had received in full by then.
-///
-/// A snapshot is stamped on block time, so the newest one stamped by the start
-/// can hold blocks received after it. The one before it, carried forward by
-/// the records, then gives the book as a live consumer had it. Where that is
-/// not possible, for want of files or of [`OnchainReplay::RECORDS_HOLD_BOOK`],
-/// the newest one is used anyway, and shows only once it was received.
-fn choose_seed<V: OnchainReplay>(
-    venue: &V,
-    root: &Path,
-    start_ns: i64,
-) -> Result<Option<Seeded<V::Book, V::Position>>> {
-    let find = |time| {
-        venue
-            .newest_snapshot(root, start_ns, time)?
-            .map(|snapshot| venue.seed(snapshot))
-            .transpose()
-    };
-    let Some(newest) = find(SnapshotTime::Block)? else {
-        return Ok(None);
-    };
-    if !V::RECORDS_HOLD_BOOK || newest.received_ns.is_none_or(|received| received <= start_ns) {
-        return Ok(Some(newest));
-    }
-    let Some(received) = find(SnapshotTime::Received)? else {
-        return Ok(Some(newest));
-    };
-    let (from, to) = (received.timestamp_ns, newest.timestamp_ns);
-    let mut files = Vec::new();
-    for dir in venue.incremental_roots(root) {
-        files.extend(discover_avro_files(&dir, from, to)?);
-    }
-    Ok(Some(match avro_files_cover(&files, from, to) {
-        true => received,
-        false => newest,
-    }))
 }
 
 /// The packets `venue` replays over `start_ns..end_ns`.
@@ -195,8 +147,9 @@ pub(crate) fn load_packets<V: OnchainReplay>(
 
     let mut incremental_start = start;
     if !continuing {
-        match choose_seed(venue, root, start)? {
-            Some(seeded) => {
+        match venue.newest_snapshot(root, start)? {
+            Some(snapshot) => {
+                let seeded = venue.seed(snapshot)?;
                 let mut updates = vec![seeded.snapshot];
                 updates.extend(V::seed_scalars(&seeded.book, seeded.timestamp_ns)?);
                 mark_received(&mut updates, seeded.received_ns);

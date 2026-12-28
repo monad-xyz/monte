@@ -337,6 +337,7 @@ impl OnchainVenue for CrystalVenue {
             .iter()
             .map(|market| self.walk_one(market, &at.hash, MAX_VERIFY_WALK_ORDERS));
         let results = futures_util::future::join_all(checks).await;
+        let mut outcome = super::super::onchain::VerifyOutcome::default();
         for ((market, book), result) in self
             .config
             .markets
@@ -354,6 +355,7 @@ impl OnchainVenue for CrystalVenue {
                             market.symbol, at.number
                         );
                         *book = CrystalBookState::from_orders(market.clone(), &walk.orders);
+                        outcome.state_changed = true;
                     }
                 }
                 Err(error) => eprintln!(
@@ -362,7 +364,7 @@ impl OnchainVenue for CrystalVenue {
                 ),
             }
         }
-        Ok(Default::default())
+        Ok(outcome)
     }
 }
 

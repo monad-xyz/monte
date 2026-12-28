@@ -547,12 +547,17 @@ impl<V: OnchainVenue> Engine<V> {
                                 if outcome.state_changed {
                                     self.verify_generation += 1;
                                 }
-                                if self.live && !outcome.updates.is_empty() {
+                                // A repair is received once made, not with the
+                                // block it follows, so the snapshot below must
+                                // not show it sooner.
+                                let received_ns = (self.live
+                                    && (outcome.state_changed || !outcome.updates.is_empty()))
+                                .then(|| self.receive_now());
+                                if let Some(received_ns) = received_ns {
                                     let mut by_market: BTreeMap<usize, Vec<_>> = BTreeMap::new();
                                     for (index, update) in outcome.updates {
                                         by_market.entry(index).or_default().push(update);
                                     }
-                                    let received_ns = self.receive_now();
                                     let block_number = self.last_block.number;
                                     let timestamp_ns = self.last_block.timestamp_ns;
                                     let (exchange, kind) =

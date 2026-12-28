@@ -237,7 +237,7 @@ fn replay_never_starts_from_a_book_not_yet_received() {
         times
     };
 
-    assert_eq!(replay("earlier", Some(500), true), [-60_000, 500, 10_000]);
+    assert_eq!(replay("earlier", Some(500), true), [500, 10_000]);
     assert_eq!(replay("alone", Some(500), false), [500, 10_000]);
     assert_eq!(replay("received", Some(0), true), [0, 10_000]);
     assert_eq!(replay("backfill", None, true), [0, 10_000]);

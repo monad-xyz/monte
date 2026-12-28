@@ -529,24 +529,6 @@ pub fn discover_avro_files(
     Ok(files.into_iter().map(|window| window.path).collect())
 }
 
-/// Whether `files` leave no gap in `[start_ns, end_ns)`, going by their names.
-pub(crate) fn avro_files_cover(files: &[PathBuf], start_ns: i64, end_ns: i64) -> bool {
-    let mut windows: Vec<(i64, i64)> = files
-        .iter()
-        .filter_map(|path| parse_avro_file_name(path))
-        .map(|window| (window.start_ns, window.stop_ns.unwrap_or(i64::MAX)))
-        .collect();
-    windows.sort_unstable();
-    let mut covered = start_ns;
-    for (start, stop) in windows {
-        if covered >= end_ns || start > covered {
-            break;
-        }
-        covered = covered.max(stop);
-    }
-    covered >= end_ns
-}
-
 pub fn ensure_avro_files_cover_start(
     files: &[PathBuf],
     start_ns: i64,

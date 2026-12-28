@@ -12,7 +12,6 @@ use super::store::{
 };
 use super::{Kuru2Config, Kuru2Market};
 use crate::evm_rpc::{EvmRpcClient, RpcLog};
-use crate::onchain::files::SnapshotTime;
 use crate::onchain::{
     BlockOutput, BlockRef, DatasetSpec, Datasets, HeldMarkets, MarketKey, OnchainVenue, Seed,
     SeedBlock, block_is_recent_for_verify,
@@ -82,12 +81,7 @@ fn newest_snapshot(
     market: &Kuru2Market,
     target_ns: i64,
 ) -> Result<Option<StoredSnapshot>> {
-    newest_snapshot_at_or_before(
-        root,
-        &market.address.to_ascii_lowercase(),
-        target_ns,
-        SnapshotTime::Block,
-    )
+    newest_snapshot_at_or_before(root, &market.address.to_ascii_lowercase(), target_ns)
 }
 
 /// Every market's book, each from its own newest archived snapshot at or

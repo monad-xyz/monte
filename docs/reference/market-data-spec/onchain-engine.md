@@ -119,28 +119,30 @@ one.
 
 **The minute is block time, but the last block arrives later**, usually by about
 2 seconds. So each snapshot also has a `receivedTimestampNs`: when the recorder
-received the last block in it, or the minute itself if that is later. It is null
-when the blocks were not received live, as in a backfill or a catch-up after a
-restart.
+had everything in it, or the minute itself if that is later. That is when the
+last block arrived, or when the recorder finished repairing the book, if a check
+against the chain found it wrong. It is null when the blocks were not received
+live, as in a backfill or a catch-up after a restart.
 
-Replay uses it so that a run never starts from a book nobody had yet. Suppose a
-run starts at 15:00:00, and the 15:00 snapshot was received at 15:00:01.5:
-
-- **Normally**, replay starts from the 14:59 snapshot and applies the events
-  since. The book at 15:00:00 is what a live Strategy had then.
-- **If the recorded files don't reach back to 14:59 without a gap**, as when only
-  one day was downloaded, replay uses the 15:00 snapshot but shows it at
-  15:00:01.5. The book is invalid until then.
-- **PENDLE and SLIPSTREAM always do the second.** Their snapshots also carry fees
-  or an index that can change without an event, so an older one could be wrong.
+**A segment is enough to start from by itself. Its book becomes valid when its
+first snapshot was received, not at the segment's start time.** Suppose a run
+starts at 15:00:00, and the 15:00 snapshot was received at 15:00:01.5. Replay
+starts from that snapshot but shows it at 15:00:01.5, so the run never sees a
+book nobody had yet. The book is invalid until then. The result is the same
+whether or not the segment before is there too.
 
 To have a book from the first moment, start the run earlier, with
-[warmup](../../core-workflow/signal-sampling.md#signal-sampling-specs).
+[warmup](../../core-workflow/signal-sampling.md#signal-sampling-specs). That
+needs the segment before.
+
+One exception: the `PENDLE` rates and `pyIndex` that a simulation uses for maker
+rewards and `YT` interest need an opening value. If none was received by the
+start, they open on the snapshot stamped at or before it.
 
 A null receive time leaves the snapshot on its minute. In a backfill the events
 are on block time too, so the two agree. After a recorder restart, or in files
 from before snapshots had the field, a run that starts on a snapshot's minute can
-still see its last blocks early. Warmup avoids that as well.
+still see its last blocks early. Warmup avoids that.
 
 A venue can decline snapshots outside a time range. Only Kuru does, using
 `WRITE_START_NS` and `WRITE_END_NS`.
