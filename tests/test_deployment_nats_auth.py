@@ -284,14 +284,15 @@ class TestNatsAuthUnit(unittest.TestCase):
 
             self.assertEqual(collect()[alpha].strategy_id, "alpha")
             self.assertEqual(collect("--no-discover-strategies"), {})
-            self.assertEqual(
-                collect("--strategy", f"{alpha}:renamed")[alpha].strategy_id, "renamed"
-            )
+            # The bot uses its config's ID, so a different one can't be right.
+            self.assertEqual(set(collect("--strategy", f"{alpha}:alpha")), {alpha})
+            with self.assertRaisesRegex(ValueError, f"{alpha}: .*'renamed'.*'alpha'"):
+                collect("--strategy", f"{alpha}:renamed")
             self.assertEqual(
                 set(collect("--strategy", "other.service:other")), {alpha, "other.service"}
             )
-            with self.assertRaisesRegex(ValueError, "duplicate"):
-                collect("--strategy", f"{alpha}:a", "--strategy", f"{alpha}:b")
+            with self.assertRaisesRegex(ValueError, f"duplicate systemd unit '{alpha}'"):
+                collect("--strategy", f"{alpha}:alpha", "--strategy", f"{alpha}:alpha")
 
             # An unreadable ID can be supplied, and the unit's other settings are kept.
             (root / broken).write_text(
@@ -328,6 +329,48 @@ class TestNatsAuthUnit(unittest.TestCase):
                 )
             self.assertEqual(code, 1)
             self.assertIn(f"error: {broken}", stderr.getvalue())
+
+    def test_unusable_strategy_units_are_named_without_a_traceback(self) -> None:
+        first, second = "monte-strategy-a.service", "monte-strategy-b.service"
+
+        def same_id(root: Path) -> None:
+            (root / "same.json").write_text('{"strategy_id": "same"}', encoding="utf-8")
+            for unit in (first, second):
+                (root / unit).write_text(
+                    f"[Service]\nExecStart=/bin/monte_bot --config {root}/same.json\n",
+                    encoding="utf-8",
+                )
+
+        def dangling_symlink(root: Path) -> None:
+            (root / first).symlink_to(root / "missing")
+
+        def unbalanced_quote(root: Path) -> None:
+            (root / first).write_text("[Service]\nExecStart=/bin/x 'oops\n", encoding="utf-8")
+
+        for setup, units in (
+            (same_id, (first, second)),
+            (dangling_symlink, (first,)),
+            (unbalanced_quote, (first,)),
+        ):
+            for command in ("prepare", "enforce"):
+                with (
+                    self.subTest(setup=setup.__name__, command=command),
+                    tempfile.TemporaryDirectory() as tmp,
+                    patch.object(
+                        nats_auth_rollout.DeploymentConfig,
+                        "from_file",
+                        return_value=_sample_config(),
+                    ),
+                    redirect_stderr(io.StringIO()) as stderr,
+                ):
+                    setup(Path(tmp))
+                    code = nats_auth_rollout.main(
+                        [command, "--services-config", "unused", "--systemd-dir", tmp]
+                    )
+                    self.assertEqual(code, 1)
+                    self.assertTrue(stderr.getvalue().startswith("error: "))
+                    for unit in units:
+                        self.assertIn(unit, stderr.getvalue())
 
     def test_prepare_rotates_only_the_requested_group(self) -> None:
         # The second unit's name doesn't mark it as a strategy.

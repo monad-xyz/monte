@@ -295,7 +295,7 @@ def enforce_rollout(
 
 
 def _collect_strategies(args: argparse.Namespace) -> list[StrategyAuthSpec]:
-    """Combine discovered units with explicit ones, which win for the same unit."""
+    """Combine discovered units with explicit ones, whose subjects win for the same unit."""
     explicit: list[StrategyAuthSpec] = []
     if args.strategies_json:
         raw = json.loads(Path(args.strategies_json).read_text(encoding="utf-8"))
@@ -338,7 +338,7 @@ def _add_common_config_args(parser: argparse.ArgumentParser) -> None:
         "--strategy",
         action="append",
         default=[],
-        help="Strategy unit and ID as UNIT.service:STRATEGY_ID, overriding the discovered ID (repeatable)",
+        help="Strategy unit and ID as UNIT.service:STRATEGY_ID, for a unit that discovery misses or whose config has no readable ID (repeatable)",
     )
     parser.add_argument(
         "--strategies-json",
@@ -462,28 +462,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     config = DeploymentConfig.from_file(args.services_config)
     try:
         strategies = _collect_strategies(args)
-    except ValueError as error:
-        print(f"error: {error}", file=sys.stderr)
-        return 1
-
-    if args.command == "prepare":
-        result = prepare_rollout(
-            config,
-            strategies=strategies,
-            conf_path=args.conf_path,
-            env_dir=args.env_dir,
-            systemd_dir=args.systemd_dir,
-            include_dev_readonly=args.include_dev_readonly,
-            rotate_non_strategies=args.rotate_non_strategies,
-            rotate_strategies=args.rotate_strategies,
-            restart_non_strategies=args.restart_non_strategies,
-            execute=args.execute,
-        )
-        print(json.dumps(result, indent=2))
-        return 0
-
-    if args.command == "enforce":
-        try:
+        if args.command == "prepare":
+            result = prepare_rollout(
+                config,
+                strategies=strategies,
+                conf_path=args.conf_path,
+                env_dir=args.env_dir,
+                systemd_dir=args.systemd_dir,
+                include_dev_readonly=args.include_dev_readonly,
+                rotate_non_strategies=args.rotate_non_strategies,
+                rotate_strategies=args.rotate_strategies,
+                restart_non_strategies=args.restart_non_strategies,
+                execute=args.execute,
+            )
+        else:
             result = enforce_rollout(
                 config,
                 strategies=strategies,
@@ -495,11 +487,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 force=args.force,
                 execute=args.execute,
             )
-        except RuntimeError as error:
-            print(f"error: {error}", file=sys.stderr)
-            return 1
-        print(json.dumps(result, indent=2))
-        return 0
-
-    parser.error(f"unknown command: {args.command}")
-    return 2
+    except (RuntimeError, ValueError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2))
+    return 0
