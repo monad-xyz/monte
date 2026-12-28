@@ -1046,12 +1046,12 @@ class StrategySimulationTests(unittest.TestCase):
             )
             self.assert_summary_pnl_identity(result.summary)
             stats = result.summary["instr_stats"]["KURU2.MONUSDC"]
-            self.assertEqual(stats["num_submit_attempts"], 2578)
-            self.assertEqual(stats["num_cancel_successes"], 2524)
-            self.assertEqual(stats["num_fills"], 62)
-            self.assertEqual(stats["ending_position"], 1_784.4718707161992)
+            self.assertEqual(stats["num_submit_attempts"], 2235)
+            self.assertEqual(stats["num_cancel_successes"], 2186)
+            self.assertEqual(stats["num_fills"], 54)
+            self.assertEqual(stats["ending_position"], -694.9117205233997)
             self.assertEqual(stats["ending_mark_price"], 0.0082245)
-            self.assertAlmostEqual(result.summary["pnl"], 0.12233075129130988)
+            self.assertAlmostEqual(result.summary["pnl"], 0.20155809297954796)
             self.assert_matches_path(output.actions_csv, expected_dir / "actions.csv")
             self.assert_matches_path(output.responses_csv, expected_dir / "responses.csv")
             self.assert_matches_path(output.fills_csv, expected_dir / "fills.csv")
@@ -1070,9 +1070,11 @@ class StrategySimulationTests(unittest.TestCase):
                 self.assertEqual(row["trigger_source_sequence"], "")
             # KURU2 cancels by venue order ID, so an order waiting for its ack
             # is left alone and the Quoter reconsiders when the ack arrives.
+            # An ack that arrives with a cancel confirmation shares its cycle
+            # and takes cancel_accepted as the trigger.
             self.assertEqual(
                 {row["trigger_type"] for row in action_rows},
-                {"market_data", "fill", "accepted"},
+                {"market_data", "fill", "accepted", "cancel_accepted"},
             )
             submit_ids = [
                 row["internal_order_id"]
@@ -1091,9 +1093,9 @@ class StrategySimulationTests(unittest.TestCase):
 
             response_rows = self.read_responses_and_fills(output.directory)
             response_types = [row["response_type"] for row in response_rows]
-            self.assertEqual(response_types.count("accepted"), 2576)
-            self.assertEqual(response_types.count("cancel_accepted"), 2524)
-            self.assertEqual(response_types.count("fill"), 62)
+            self.assertEqual(response_types.count("accepted"), 2233)
+            self.assertEqual(response_types.count("cancel_accepted"), 2186)
+            self.assertEqual(response_types.count("fill"), 54)
             accepted = next(
                 row for row in response_rows if row["response_type"] == "accepted"
             )
@@ -1656,10 +1658,10 @@ class StrategySimulationTests(unittest.TestCase):
             moves,
             {
                 (0, 3): 2,  # the opening ladders
-                (1, 0): 189,  # out by one, a sell pulled at a limit, or a cancel
+                (1, 0): 185,  # out by one, a quote pulled at a limit, or a cancel
                 # whose submit waits for it to be confirmed
-                (0, 1): 197,  # back in from num_levels - 1, a refill, or that submit
-                (1, 1): 152,  # in by one from a full ladder
+                (0, 1): 193,  # back in from num_levels - 1, a refill, or that submit
+                (1, 1): 143,  # in by one from a full ladder
             },
         )
         # The depth quoter only moves when its grid level changes, so it
@@ -1667,8 +1669,8 @@ class StrategySimulationTests(unittest.TestCase):
         cancels = Counter(
             row["actor_id"] for row in action_rows if row["action_type"] == "cancel"
         )
-        self.assertEqual(cancels[depth_id], 341)
-        self.assertEqual(sum(cancels.values()) - cancels[depth_id], 2728)
+        self.assertEqual(cancels[depth_id], 328)
+        self.assertEqual(sum(cancels.values()) - cancels[depth_id], 2664)
 
     def test_a_paused_strategy_resumes_at_its_pnl_mark_resume_deadline(self) -> None:
         """The run starts paused until Coinbase's midpoint is valid, then waits
@@ -2337,7 +2339,7 @@ class StrategySimulationTests(unittest.TestCase):
         """A Quoter on HELLOTRADE.BTCUSDCP, a level venue, with a 0.5 bp edge
         so that it meets HelloTrade's own offers.
 
-        The minute is inside a burst of 0.0002 BTC buys. Six print through
+        The minute is inside a burst of 0.0002 BTC buys. Seven print through
         our asks and fill each for the 0.0002 or 0.00021 traded rather than
         its whole size; the first, at 13:56:46.008, prints at 81635.82,
         through our ask at 81634.5. No bid fills, and no post-only order is
@@ -2368,8 +2370,8 @@ class StrategySimulationTests(unittest.TestCase):
         ):
             stats = expected_result["instr_stats"]["HELLOTRADE.BTCUSDCP"]
             self.assertEqual(stats["num_submit_rejects"], 0)
-            self.assertEqual(stats["num_fills"], 6)
-            self.assertAlmostEqual(stats["pass_volume"], 0.00123)
+            self.assertEqual(stats["num_fills"], 7)
+            self.assertAlmostEqual(stats["pass_volume"], 0.00144)
             self.assertEqual(stats["aggr_volume"], 0.0)
             self.assert_simulation_csvs(tmp_path, expected_dir)
             responses = self.read_responses_and_fills(tmp_path)
@@ -2377,7 +2379,7 @@ class StrategySimulationTests(unittest.TestCase):
             self.assertEqual(rejects, [])
             fills = [row for row in responses if row["response_type"] == "fill"]
             asks = [row for row in fills if row["side"] == "sell"]
-            self.assertEqual(len(asks), 6)
+            self.assertEqual(len(asks), 7)
             for ask in asks:
                 self.assertIn(ask["quantity"], {"0.0002", "0.00021"})
                 self.assertGreater(float(ask["remaining_quantity"]), 0)
@@ -2512,7 +2514,7 @@ class StrategySimulationTests(unittest.TestCase):
         and 5 printing through it. At 13:35:52 an ask at 81867.9 joins behind
         0.001 BTC; a 0.021 trade there takes the quantity ahead of it and
         fills it. The perpetual moves faster than the 50 ms request latency
-        often enough that three post-only orders arrive already crossed and
+        often enough that two post-only orders arrive already crossed and
         are rejected.
         """
         cargo = shutil.which("cargo")
@@ -2543,7 +2545,7 @@ class StrategySimulationTests(unittest.TestCase):
             self.assertEqual(stats["num_fills"], 23)
             self.assertAlmostEqual(stats["pass_volume"], 0.023)
             self.assertEqual(stats["aggr_volume"], 0.0)
-            self.assertEqual(stats["num_submit_rejects"], 3)
+            self.assertEqual(stats["num_submit_rejects"], 2)
             self.assert_simulation_csvs(tmp_path, expected_dir)
             responses = self.read_responses_and_fills(tmp_path)
             accepted = {
@@ -2577,7 +2579,7 @@ class StrategySimulationTests(unittest.TestCase):
         The recording sends changes every 100 ms and an image of the whole
         book each minute, so the simulator reads it as a feed of changes
         rather than images. Replay seeds from the 13:30:00 image; the
-        Quoter's 17 fills are all passive, at its orders' prices.
+        Quoter's 15 fills are all passive, at its orders' prices.
         """
         cargo = shutil.which("cargo")
         if cargo is None:
@@ -2600,8 +2602,8 @@ class StrategySimulationTests(unittest.TestCase):
             expected_result,
         ):
             stats = expected_result["instr_stats"][instrument]
-            self.assertEqual(stats["num_fills"], 17)
-            self.assertAlmostEqual(stats["pass_volume"], 0.15)
+            self.assertEqual(stats["num_fills"], 15)
+            self.assertAlmostEqual(stats["pass_volume"], 0.14)
             self.assertEqual(stats["aggr_volume"], 0.0)
             self.assert_simulation_csvs(tmp_path, expected_dir)
             responses = self.read_responses_and_fills(tmp_path)
@@ -2711,14 +2713,14 @@ class StrategySimulationTests(unittest.TestCase):
         """BYBIT.BTCUSDT, a level venue that sends changes to its levels after
         the trades that move them.
 
-        16 fills, 13 orders filled in full (0.013 BTC). Its 16 post-only
+        15 fills, 12 orders filled in full (0.012 BTC). Its 12 post-only
         crosses hold sides but never stop the strategy: expected rejects stop
         it only by their own run.
         """
         stats, responses = self.run_level_venue_quoter("bybit_btcusdt", "BYBIT.BTCUSDT")
-        self.assertEqual(stats["num_fills"], 16)
-        self.assertAlmostEqual(stats["pass_volume"], 0.013)
-        self.assertEqual(stats["num_submit_rejects"], 16)
+        self.assertEqual(stats["num_fills"], 15)
+        self.assertAlmostEqual(stats["pass_volume"], 0.012)
+        self.assertEqual(stats["num_submit_rejects"], 12)
         (first,) = self.fills_at(responses, "79587.6")
         self.assertEqual((first["side"], first["quantity"]), ("sell", "0.001"))
 
@@ -3093,7 +3095,7 @@ class StrategySimulationTests(unittest.TestCase):
             for case in config["strategy_cases"]:
                 for output in case["output"].values():
                     actual = Path(output)
-                    self.assertEqual(actual.read_bytes(), (fixture / actual.name).read_bytes())
+                    self.assert_matches_path(actual, fixture / actual.name)
 
     def test_bybit_btcusdtp_venue_time_simulation_matches_fixtures(self) -> None:
         """The BYBIT.BTCUSDTP Quoter on venue time: the simulator matches on
@@ -3477,11 +3479,7 @@ class StrategySimulationTests(unittest.TestCase):
             self.assertEqual(stats["num_cancel_attempts"], 23)
             self.assertEqual(stats["num_cancel_successes"], 23)
             for name in ("actions.csv", "responses.csv", "fills.csv", "states.csv"):
-                self.assertEqual(
-                    (tmp / name).read_text(encoding="utf-8"),
-                    (fixture / name).read_text(encoding="utf-8"),
-                    f"Phoenix simulation fixture mismatch in {name}",
-                )
+                self.assert_matches_fixture(tmp, fixture, name)
 
     def test_lighter_account_type_standard_applies_zero_fees_and_given_latency(self) -> None:
         fixture = self.FIXTURES / "simulations" / "lighter_btcusdcp_2026-10-26_023020_023120"

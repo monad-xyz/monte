@@ -125,27 +125,27 @@ class SimulationMarkoutsTest(unittest.TestCase):
             (
                 reference,
                 midpoint.id,
-                0.232407,
+                0.22927663330041526,
                 [
-                    (0.017366, -0.1750),
-                    (0.001291, -0.9387),
-                    (-0.006804, -1.3233),
-                    (-0.004536, -1.2155),
-                    (-0.034672, -2.6472),
-                    (-0.109322, -6.7392),
+                    (0.010930653805739812, -0.5818519289899681),
+                    (0.00777102427866525, -0.7313241486289781),
+                    (-0.0005832517219793655, -1.1265388934568117),
+                    (0.0016194834646940785, -1.0223343609925666),
+                    (-0.028538242162244147, -2.4490023137054715),
+                    (-0.10307919592127304, -6.495391405634777),
                 ],
             ),
             (
                 replace(reference, pnl_mark_signal=None),
                 "Microprice:pnl_mark_KURU2_MONUSDC",
-                0.239482,
+                0.23643066601570695,
                 [
-                    (0.017997, -0.1450),
-                    (-0.005099, -1.2423),
-                    (-0.012131, -1.5763),
-                    (0.003171, -0.8494),
-                    (-0.050915, -3.4189),
-                    (-0.131515, -7.9044),
+                    (0.011032083736956726, -0.5770535952527652),
+                    (0.0013811237249585773, -1.033610416955947),
+                    (-0.00590975232192917, -1.3785190261783107),
+                    (0.009326330772477822, -0.6577474486212479),
+                    (-0.04479199054221179, -3.2179164623389473),
+                    (-0.12537392955381887, -7.660337306461863),
                 ],
             ),
         ]
@@ -176,9 +176,15 @@ class SimulationMarkoutsTest(unittest.TestCase):
                     )
                     self.assertEqual(row["num_fills"] + row["num_unmarked"], stats["num_fills"])
                     last = row["horizon_seconds"] == 16
-                    self.assertAlmostEqual(row["fee_quote"], 0.019048 if last else 0.021049, places=6)
                     self.assertAlmostEqual(
-                        row["notional_quote"], 190.481212 if last else 210.486958, places=6
+                        row["fee_quote"],
+                        0.021229599126583544 if last else 0.023230173674127386,
+                        places=6,
+                    )
+                    self.assertAlmostEqual(
+                        row["notional_quote"],
+                        191.37999126583537 if last else 211.3857367412738,
+                        places=6,
                     )
                     self.assertAlmostEqual(row["markout_quote"], markout, places=6)
                     self.assertAlmostEqual(row["net_markout_bps"], bps, places=4)

@@ -4,8 +4,8 @@ use monte_core::{ActorId, Side};
 
 use self::levels::side_orders;
 use crate::helpers::{
-    edge_bps, order_quantity, round_down_to_tick, round_up_to_tick, side_allowed, skewed_edges,
-    tradable,
+    edge_bps, order_quantity, overlap_fits, round_down_to_tick, round_up_to_tick, side_allowed,
+    skewed_edges, tradable,
 };
 use crate::{
     Actor, ActorContext, ActorOrderEvent, ActorOrderEventKind, ActorOrderStatus, ActorParams,
@@ -100,8 +100,49 @@ impl Quoter {
             ctx.mode,
             ctx.instrument_position,
             ctx.global_position,
-            0.0,
+            ctx.other_open_quantity.signed_on_side(side),
         )
+    }
+
+    fn can_submit_side(&self, ctx: &ActorContext, side: Side, desired_quantity: f64) -> bool {
+        let already_open = ctx.other_open_quantity.on_side(side) + own_open_quantity(ctx, side);
+        self.can_submit_with_open(ctx, side, already_open, desired_quantity)
+    }
+
+    pub(super) fn can_submit_with_open(
+        &self,
+        ctx: &ActorContext,
+        side: Side,
+        already_open: f64,
+        desired_quantity: f64,
+    ) -> bool {
+        let signed_open = match side {
+            Side::Buy => already_open,
+            Side::Sell => -already_open,
+        };
+        if !side_allowed(
+            side,
+            &self.params,
+            ctx.mode,
+            ctx.instrument_position,
+            ctx.global_position,
+            signed_open,
+        ) {
+            return false;
+        }
+        if ctx.mode == crate::StrategyMode::ReducePosition {
+            let reducible = match side {
+                Side::Buy if ctx.instrument_position < 0.0 => -ctx.instrument_position,
+                Side::Sell if ctx.instrument_position > 0.0 => ctx.instrument_position,
+                _ => 0.0,
+            };
+            if already_open + desired_quantity > reducible + 1e-9 * reducible.max(1.0) {
+                return false;
+            }
+        } else if already_open > 0.0 {
+            return overlap_fits(ctx, &self.params, side, already_open + desired_quantity);
+        }
+        true
     }
 
     /// Whether a limit order can rest at `price`. A `PENDLELOB` order rests at
@@ -295,14 +336,7 @@ impl Actor for Quoter {
                     intents
                 }
             }
-            ActorOrderEventKind::Accepted => self.on_signal_update(ctx),
-            ActorOrderEventKind::CancelAccepted
-                if matches!(
-                    self.price_change_mode,
-                    QuoterPriceChangeMode::CancelThenSubmit
-                        | QuoterPriceChangeMode::SubmitThenCancel
-                ) =>
-            {
+            ActorOrderEventKind::Accepted | ActorOrderEventKind::CancelAccepted => {
                 self.on_signal_update(ctx)
             }
             // A refused cancel can leave the old order resting beside its
@@ -353,12 +387,14 @@ impl Quoter {
             self.cancel_side(ctx, side, intents);
             return;
         }
+        let effective_position =
+            ctx.instrument_position + ctx.other_open_quantity.signed_on_side(side);
         let quantity = tradable(
             order_quantity(
                 side,
                 self.params.quantity,
                 ctx.mode,
-                ctx.instrument_position,
+                effective_position,
                 &ctx.order_rules,
             ),
             price,
@@ -409,7 +445,9 @@ impl Quoter {
             orders => (preferred_resting_order(orders, side), false),
         };
         let Some(mut resting) = preferred else {
-            self.submit_limit_side(ctx, side, desired_price, desired_quantity, intents);
+            if self.can_submit_side(ctx, side, desired_quantity) {
+                self.submit_limit_side(ctx, side, desired_price, desired_quantity, intents);
+            }
             return;
         };
         let must_wait_for_ack = |order: &RestingOrder| {
@@ -541,10 +579,14 @@ impl Quoter {
                     instrument: self.params.instrument.clone(),
                     side,
                 });
-                self.submit_limit_side(ctx, side, desired_price, desired_quantity, intents);
+                if self.can_submit_side(ctx, side, desired_quantity) {
+                    self.submit_limit_side(ctx, side, desired_price, desired_quantity, intents);
+                }
             }
             QuoterPriceChangeMode::SubmitThenCancel => {
-                if self.post_only && post_only_price_crosses_book(ctx, side, desired_price) {
+                if (self.post_only && post_only_price_crosses_book(ctx, side, desired_price))
+                    || !self.can_submit_side(ctx, side, desired_quantity)
+                {
                     intents.push(OrderIntent::Cancel {
                         actor_id: self.params.id.clone(),
                         instrument: self.params.instrument.clone(),
@@ -709,4 +751,8 @@ fn improves_quote(side: Side, resting_price: f64, desired_price: f64) -> bool {
         Side::Buy => desired_price > resting_price,
         Side::Sell => desired_price < resting_price,
     }
+}
+
+pub(super) fn own_open_quantity(ctx: &ActorContext, side: Side) -> f64 {
+    crate::open_quantity_of(&ctx.resting_orders, side)
 }

@@ -1,7 +1,8 @@
 use monte_core::{ActorId, BookLevel, Side};
 
 use crate::helpers::{
-    executable_buy, executable_sell, order_quantity, side_allowed, skewed_edges, tradable,
+    executable_buy, executable_sell, order_quantity, overlap_fits, side_allowed, skewed_edges,
+    tradable,
 };
 use crate::{Actor, ActorContext, ActorParams, OrderIntent};
 
@@ -39,13 +40,10 @@ impl Actor for Aggressor {
             ctx.instrument_position,
             ctx.global_position,
         );
-        // An IOC the venue has not answered can still fill. Entering stops at
-        // iterations_max_with_inflights of the position plus that side's
-        // in-flight quantity (local and global), and a reduce-only size counts
-        // it in full, so a burst of IOCs sent before the first fill arrives
-        // cannot carry the position past the limit, or past flat.
-        let buy_in_flight = ctx.in_flight_ioc.buy;
-        let sell_in_flight = -ctx.in_flight_ioc.sell;
+        // Unanswered IOCs and sibling actors' open orders on this instrument
+        // can still fill, so include both in exposure and reduce-only checks.
+        let buy_in_flight = ctx.in_flight_ioc.buy + ctx.other_open_quantity.buy;
+        let sell_in_flight = -(ctx.in_flight_ioc.sell + ctx.other_open_quantity.sell);
         let buy_limit = fair_value * (1.0 - edges.buy_edge_bps / 10_000.0);
         let sell_limit = fair_value * (1.0 + edges.sell_edge_bps / 10_000.0);
         let mut intents = Vec::new();
@@ -120,7 +118,16 @@ impl Actor for Aggressor {
         intents
             .into_iter()
             .filter(|intent| match intent {
-                OrderIntent::SubmitIoc { quantity, .. } => *quantity > 0.0,
+                OrderIntent::SubmitIoc { side, quantity, .. } => {
+                    let open = match side {
+                        Side::Buy => buy_in_flight,
+                        Side::Sell => -sell_in_flight,
+                    };
+                    *quantity > 0.0
+                        && (ctx.mode != crate::StrategyMode::Normal
+                            || ctx.other_open_quantity.on_side(*side) == 0.0
+                            || overlap_fits(ctx, &self.params, *side, open + quantity))
+                }
                 _ => true,
             })
             .collect()

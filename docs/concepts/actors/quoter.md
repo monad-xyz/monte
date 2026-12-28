@@ -11,7 +11,12 @@
   side, but wider** by `prop_skew_entry_widen` (default `0`: no widening). At
   `iterations_max` that side stops.
 - **`price_change_mode` sequences a reprice** (default `cancel_and_submit`).
-  `modify` needs a venue with a native modify (Crystal, Hyperliquid,
+  When quotes overlap, the Quoter counts the full new order along with all
+same-side open orders, including those awaiting a cancel. For example, with
+a position of 5, a bid for 10 and a limit of 20, another bid for 10 could
+bring the position to 25. The Quoter waits for the first bid to be canceled.
+
+`modify` needs a venue with a native modify (Crystal, Hyperliquid,
   OKX, Binance), or KURU2 with `post_only`, and a single level.
 - **`num_levels > 1` rests a ladder** spaced by `level_spacing`. The band
   applies to the innermost order; while it holds, the ladder holds.
@@ -148,8 +153,8 @@ entry side, but wider:
 | Mode | Behavior | Tradeoff |
 | --- | --- | --- |
 | `cancel_then_submit` | Cancel the old order; submit the new one once the cancel is accepted. | Zero double-fill risk, but leaves an unquoted gap during the cancel round trip. |
-| `cancel_and_submit` | Send the cancel and the new order together. | Fast repricing without waiting a round trip, but both orders can briefly rest and double-fill if the submit lands before the cancel. |
-| `submit_then_cancel` | Submit the new order first. The old one stays resting, and no other replacement is sent while the new one is pending. Once it is accepted, cancel stale same-side orders by internal order ID. | Continuous quoting with no gap even if the new order rejects, at the cost of higher double-fill risk while both orders rest. |
+| `cancel_and_submit` | Send the cancel and submit the new order together when position plus open orders stay within `iterations_max`; otherwise cancel first and submit once the cancel is accepted. | Fast repricing without waiting a round trip, but both orders can briefly rest and double-fill if the submit lands before the cancel. |
+| `submit_then_cancel` | Submit the new order first if both orders fit within the limits. Otherwise cancel first. When they overlap, the old one stays resting, and no other replacement is sent while the new one is pending. Once it is accepted, cancel stale same-side orders by internal order ID. | When both orders fit, continuous quoting even if the new order rejects, at the cost of higher double-fill risk while both orders rest. |
 | `modify` | One request cancels the old order and submits the new price and size as a new order. Until the venue answers, the old order cannot be canceled or modified again. | Atomic single request with no double-fill gap, saving venue rate-limit budget and on-chain gas where supported. |
 
 `modify` needs a venue with a native modify: Crystal, Hyperliquid,

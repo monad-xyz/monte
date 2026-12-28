@@ -80,8 +80,11 @@ ShortExposure = max(0, WorkingSellQuantity - Position)
   - IOC sells the venue has not answered yet, from any cycle, until their
     fill, expiry, or reject. This holds whatever the Aggressor's
     `iterations_max_with_inflights` is.
-- A modify in flight counts once, as the larger of its two orders (see
-  [Order Management](../order-management.md#what-actors-see)).
+- A modify in flight counts both the parent (`PendingCancel`) and new order
+  (`PendingSubmit`) in full until the parent reaches a confirmed terminal state
+  (see [Order Management](../order-management.md#what-actors-see)). If counting
+  both orders would exceed `max_short_position`, a sell `ModifyLimit` degrades
+  to `Cancel` and requotes once the cancel is accepted.
 
 ### Objective
 

@@ -199,10 +199,10 @@ ask_price = round_up_to_tick(fair_value * (1 + ask_edge_bps / 10,000))
 - **Short `iterations_max` or more:** no asks or sells, symmetrically.
 - **The limit wins over edge.** A Quoter cancels a position-increasing order
   even if it still has enough edge; an Aggressor skips IOCs on that side.
-- **It stops new entry orders; it does not shrink them.** Orders already
-  resting can still fill, so a [ladder of `num_levels` bids](quoter.md#levels)
-  can carry the position past `iterations_max` in one sweep (one large incoming
-  sell filling multiple levels at once).
+- A standalone order can take the position past the threshold because the
+  Actor sends its full quantity. When a Quoter overlaps orders or an Actor
+  trades alongside a sibling on the same side, the entire new order must fit
+  alongside the open quantity, including orders awaiting cancellation.
 - **An Aggressor also counts its unanswered IOCs**; see
   [In-flight IOCs](aggressor.md#in-flight-iocs).
 - **The Strategy adds `max_short_position`** on top; see
