@@ -52,6 +52,10 @@ this: an order can move by milliseconds and leave PnL unchanged.
 
 - [ ] Run `PYTHONPATH=src python3 -m unittest tests.test_batch_case_isolation`.
   For new shared state, add a test there with a peer that exercises it.
+- [ ] Run `python3 scripts/simulation/fuzz_batch_isolation.py --batches 200`,
+  which takes a few minutes. It makes the same comparison on random Strategies,
+  and is not part of CI. It finds only leaks that its Strategies can show, so
+  extend it when you add a Signal or a kind of shared state it does not cover.
 - [ ] Make the peer different. Two copies of one Strategy need the same things
   from the shared state, so they can agree with each other and both be wrong.
   Vary the feeds read, `TimeClock` intervals, trading hours, latency and
