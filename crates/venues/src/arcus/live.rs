@@ -45,6 +45,11 @@ const RECOVERY_LIMIT: Duration = Duration::from_secs(60);
 const RECOVERY_POLL: Duration = Duration::from_millis(250);
 /// Limits the cancels sent when stopping.
 const CLEANUP_LIMIT: Duration = Duration::from_secs(10);
+/// Limits settling the orders those cancels ended.
+#[cfg(not(test))]
+const SETTLE_LIMIT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const SETTLE_LIMIT: Duration = Duration::from_secs(2);
 /// How long stopping waits for placements still without an outcome.
 const LAST_REPORTS: Duration = Duration::from_secs(2);
 /// How long reconnecting waits for replies still due on the old connection.
@@ -675,15 +680,19 @@ impl Session {
         Ok(())
     }
 
+    /// How far back the account's records may hold something unreported.
+    fn history_start(&self) -> u64 {
+        let waiting = self.orders.longest_wait().unwrap_or_default().as_micros() as u64;
+        self.connection
+            .last_heard_us
+            .min(wall_us().saturating_sub(waiting))
+            .saturating_sub(HISTORY_OVERLAP_US)
+    }
+
     /// Reconnect and settle every order from the account's own records. Both
     /// a resting order and an unanswered placement are kept, never resent.
     async fn recover(&mut self, deadline: Instant) -> Result<(), Interrupt> {
-        let waiting = self.orders.longest_wait().unwrap_or_default().as_micros() as u64;
-        let since = self
-            .connection
-            .last_heard_us
-            .min(wall_us().saturating_sub(waiting))
-            .saturating_sub(HISTORY_OVERLAP_US);
+        let since = self.history_start();
         let mut recovery = Recovery::start(&self.orders, deadline).map_err(Interrupt::Failed)?;
         let mut streamed = Streamed::default();
         let Self { rest, orders, commands, output, market_id, .. } = self;
@@ -704,6 +713,9 @@ impl Session {
                 for update in connection.early.drain(..) {
                     streamed.push(update).map_err(Interrupt::Failed)?;
                 }
+                // Nothing since the old connection is settled yet, which
+                // matters if recovery is cut short.
+                connection.last_heard_us = self.connection.last_heard_us;
                 self.connection = connection;
                 recovery
                     .reply(Reply::Connected, orders, output)
@@ -720,22 +732,7 @@ impl Session {
                         commands,
                         output,
                         VENUE,
-                        // Open orders first: one that ends during the reads is
-                        // then in the history.
-                        async || {
-                            let open = rest.open_orders().await?;
-                            let open = match orders.remember_open(open) {
-                                Ok(open) => open,
-                                Err(error) => return Ok(Err(error)),
-                            };
-                            for row in rest.orders_since(since).await? {
-                                if let Err(error) = orders.remember(row) {
-                                    return Ok(Err(error));
-                                }
-                            }
-                            let fills = rest.fills_since(since).await?;
-                            Ok(Ok(Read { open, fills }))
-                        },
+                        async || read_account(rest, orders, since).await,
                     );
                     match streamed.during(socket, settled(read)).await? {
                         Some(read) => {
@@ -834,8 +831,8 @@ impl Session {
         }
     }
 
-    /// Cancel everything in the market, confirm the book is empty, and only
-    /// then disarm the switch.
+    /// Cancel everything in the market, confirm the book is empty, report how
+    /// each order ended, and disarm the switch unless one may still arrive.
     async fn clean_up(&mut self, switch: Switch) {
         let known = self
             .orders
@@ -852,18 +849,126 @@ impl Session {
         .await;
         if swept.is_err() {
             self.output.cleanup_failed(ExecutionError::new(format!(
-                "Arcus orders may still be open until the dead-man switch cancels them: {problem}"
+                "Arcus orders may still be open until the dead-man switch cancels them, \
+                 and their last fills are unreported: {problem}"
             )));
             return;
         }
-        if self.orders.uncertain() {
-            eprintln!("Arcus may still accept an unanswered order: leaving the dead-man switch armed");
-            return;
+        // The sweep cannot vouch for a placement that may arrive after it.
+        let unanswered = self.orders.uncertain();
+        if let Err(error) = self.settle_last().await {
+            self.output.cleanup_failed(ExecutionError::new(format!(
+                "Arcus did not confirm how the last orders ended, so fills may be unreported: {error}"
+            )));
+            if unanswered {
+                eprintln!("Arcus may still accept an unanswered order: leaving the dead-man switch armed");
+                return;
+            }
         }
         switch.stop().await;
         if let Err(error) = self.rest.set_switch(self.market_id, None).await {
             eprintln!("Arcus dead-man switch was not disarmed, and will fire on no orders: {error}");
         }
+    }
+
+    /// Report how the orders just canceled ended. An order can fill before its
+    /// cancel arrives, and nobody reads the connection's reports any more, so
+    /// this settles them from the account's records as [`Self::recover`] does.
+    async fn settle_last(&mut self) -> Result<(), String> {
+        if self.orders.orders.values().all(|order| order.core.accounted()) {
+            return Ok(());
+        }
+        let since = self.history_start();
+        let deadline = Instant::now() + SETTLE_LIMIT;
+        let mut problem = String::from("no answer");
+        let settling = settle_canceled(
+            &self.rest,
+            &mut self.orders,
+            &self.output,
+            since,
+            deadline,
+            &mut problem,
+        );
+        match timeout_at(deadline, Box::pin(settling)).await {
+            Ok(result) => result.map_err(|error| error.to_string()),
+            Err(_) => Err(problem),
+        }
+    }
+}
+
+/// Read what happened to the account since `since`. The inner error is one no
+/// retry can fix.
+async fn read_account(
+    rest: &Rest,
+    orders: &mut Orders,
+    since: u64,
+) -> Result<Result<Read, ExecutionError>, String> {
+    // Open orders first: one that ends during the reads is then in the history.
+    let open = match orders.remember_open(rest.open_orders().await?) {
+        Ok(open) => open,
+        Err(error) => return Ok(Err(error)),
+    };
+    for row in rest.orders_since(since).await? {
+        if let Err(error) = orders.remember(row) {
+            return Ok(Err(error));
+        }
+    }
+    let fills = rest.fills_since(since).await?;
+    Ok(Ok(Read { open, fills }))
+}
+
+/// Read the account until every order has ended, its fills are all reported
+/// and the position agrees with them. `problem` says what is still missing.
+async fn settle_canceled(
+    rest: &Rest,
+    orders: &mut Orders,
+    output: &WorkerOutput,
+    since: u64,
+    deadline: Instant,
+    problem: &mut String,
+) -> Result<(), ExecutionError> {
+    let market_id = orders.market_id;
+    let mut recovery = Recovery::start(orders, deadline)?;
+    recovery.reply(Reply::Connected, orders, output)?;
+    loop {
+        match read_account(rest, orders, since).await {
+            Ok(read) => {
+                let read = read?;
+                // A placement that arrived after the sweep.
+                let late: Vec<_> = read
+                    .open
+                    .iter()
+                    .filter_map(|id| orders.orders[id].venue.clone())
+                    .collect();
+                recovery.reconcile(read, &mut Streamed::default(), orders, output)?;
+                if !late.is_empty() {
+                    *problem = format!("{} orders are still open", late.len());
+                    if let Err(error) = cancel_each(rest, market_id, &late).await {
+                        *problem = error;
+                    }
+                } else if recovery.driver.step == Some(Step::Position) {
+                    match rest.position(market_id).await {
+                        Ok(position) => {
+                            let position =
+                                orders.rules.signed_steps(&position).map_err(ExecutionError::new)?;
+                            recovery.reply(Reply::Position(position), orders, output)?;
+                            if recovery.driver.step == Some(Step::Arm) {
+                                return Ok(());
+                            }
+                            *problem = "the position does not match the fills".into();
+                        }
+                        Err(error) => *problem = error,
+                    }
+                } else {
+                    *problem = "an order or fill is missing from Arcus's records".into();
+                }
+            }
+            Err(error) => *problem = error,
+        }
+        if recovery.driver.step != Some(Step::Read) {
+            recovery.driver.invalidate()?;
+        }
+        sleep(RECOVERY_POLL).await;
     }
 }
 

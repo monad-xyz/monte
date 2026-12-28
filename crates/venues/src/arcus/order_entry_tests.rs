@@ -709,6 +709,118 @@ fn stopping_cancels_everything_then_disarms() {
     assert_eq!(venue.switch, None);
 }
 
+/// The last cancels go over REST with nobody reading the reports, so what an
+/// order traded before its cancel arrived comes from the account's records.
+#[test]
+fn a_fill_that_beats_the_last_cancel_is_reported() {
+    for (size, expected) in [
+        (0.0005, vec!["filled a 0.0005", "expired a"]),
+        (0.002, vec!["filled a 0.002 done"]),
+    ] {
+        let (server, mut worker) = connected();
+        rest(&mut worker, "a");
+        {
+            let mut venue = server.venue();
+            venue.fill_before_rest_cancel = Some(size);
+            // Settling retries a failed read.
+            venue.failing = [("fills", 1), ("positions", 1)].into();
+        }
+        worker.verify_shutdown().unwrap();
+        let events = worker.poll();
+        assert_eq!(events.iter().map(brief).collect::<Vec<_>>(), expected, "{events:?}");
+        assert_eq!(server.venue().switch, None);
+    }
+}
+
+/// The same, when a fatal error is what stops the worker.
+#[test]
+fn a_fatal_stop_reports_the_last_fills() {
+    let (server, mut worker) = connected();
+    rest(&mut worker, "a");
+    {
+        let mut venue = server.venue();
+        venue.fill_before_rest_cancel = Some(0.0005);
+        venue.raw("{\"type\":\"channel_data\",\"channel\":\"orders\"}".into());
+    }
+    fatal(&mut worker);
+    worker.verify_shutdown().unwrap_err();
+    let events = worker.poll();
+    let seen: Vec<_> = events.iter().map(brief).collect();
+    assert_eq!(seen, ["filled a 0.0005", "expired a"], "{events:?}");
+}
+
+/// Shutdown can cut a recovery short, after the new connection has opened but
+/// before anything from the gap is settled.
+#[test]
+fn stopping_during_recovery_still_reports_the_gap() {
+    let (server, mut worker) = connected();
+    rest(&mut worker, "a");
+    {
+        let mut venue = server.venue();
+        venue.failing = [("openOrders", 2)].into();
+        venue.fill(0, 0.0005, "MAKER");
+        venue.drop_connection();
+    }
+    server.wait("a reconnect", |venue| venue.connections == 2);
+    worker.verify_shutdown().unwrap();
+    let events = worker.poll();
+    let seen: Vec<_> = events.iter().map(brief).collect();
+    assert_eq!(seen, ["filled a 0.0005", "expired a"], "{events:?}");
+}
+
+/// A lost placement can reach the book after the last cancels found it empty.
+/// Settling cancels it too, or leaves it to the switch.
+#[test]
+fn an_order_that_arrives_after_the_last_cancels_is_not_left_open() {
+    for refused in [false, true] {
+        let (server, mut worker) = connected();
+        server.venue().on_place.push_back(Fault::LoseRequest);
+        worker.submit(order("a")).unwrap();
+        server.wait("the lost placement", |venue| !venue.requests.is_empty());
+        let reads = |venue: &Venue| {
+            venue.reads.iter().filter(|(path, _)| path == "/v1/openOrders").count()
+        };
+        worker.request_verified_shutdown();
+        // Settling has begun: only it reads history without a new connection.
+        let before = reads(&server.venue());
+        server.wait("settling", |venue| reads(venue) >= before + 3);
+        {
+            let mut venue = server.venue();
+            let client = venue.requests[0].rsplit(' ').next().unwrap().to_owned();
+            venue.open_order(&client, 1);
+            if refused {
+                venue.failing = [("cancelOrder", usize::MAX)].into();
+            }
+        }
+        assert_eq!(worker.verify_shutdown().is_err(), refused);
+        assert_eq!(server.venue().switch.is_some(), refused);
+        assert_eq!(server.venue().open().len(), usize::from(refused));
+        let seen: Vec<_> = worker.poll().iter().map(brief).collect();
+        let expected = if refused { vec!["accepted a"] } else { vec!["accepted a", "expired a"] };
+        assert_eq!(seen, expected);
+    }
+}
+
+/// An order whose end or fills cannot be confirmed is a failed shutdown.
+#[test]
+fn an_unconfirmed_ending_is_a_failed_shutdown() {
+    let missing_fill = |venue: &mut Venue| {
+        venue.fill_before_rest_cancel = Some(0.0005);
+        venue.hide_fills = true;
+    };
+    let missing_order = |venue: &mut Venue| venue.hide_orders = true;
+    let wrong_position = |venue: &mut Venue| venue.position = 5;
+    for fault in [missing_fill as fn(&mut Venue), missing_order, wrong_position] {
+        let (server, mut worker) = connected();
+        rest(&mut worker, "a");
+        fault(&mut server.venue());
+        let error = worker.verify_shutdown().unwrap_err().to_string();
+        assert!(error.contains("fills may be unreported"), "{error}");
+        // Nothing is open, so there is nothing for the switch to cancel.
+        assert_eq!(server.venue().switch, None);
+    }
+}
+
 #[test]
 fn a_failed_cleanup_is_reported_and_leaves_the_switch_armed() {
     let (server, mut worker) = connected();

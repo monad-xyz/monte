@@ -234,6 +234,7 @@ impl SequencedObuVenue for Arcus {
     const BOOK_SILENCE_WARNING: Option<Duration> = Some(Duration::from_secs(60));
     // `trades` sends no history on subscribe.
     const FILTER_SUBSCRIPTION_HISTORY: bool = false;
+    const MAX_MARKETS: usize = MAX_MARKETS;
     const LABEL: &'static str = "Arcus";
     const VENUE_ID: &'static str = arcus::VENUE;
     const EXCHANGE_KEY: &'static str = "arcus";

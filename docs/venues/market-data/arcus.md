@@ -15,7 +15,7 @@ Live recording of the order book and public trades for Arcus perpetual futures: 
 | **Seeding & backfill** | Seeds from an `l2Orderbook` image. Live-only, no backfill |
 | **Simulation & trading** | `Levels` queue model, incremental changes, 50 ms book lead · [Arcus Order Entry](../order-entry/arcus.md) |
 | **Units** | Base quantities, no `instrument-metadata.json` multiplier |
-| **Config hot-reload** | Yes for additions, checked every 60 s by default. Restart to remove markets |
+| **Config hot-reload** | Yes for additions, checked every 60 s by default. Restart to remove markets. Removed markets count toward the 33-market limit until then, and additions that would pass it are refused |
 
 ::: warning Watch out
 - **The book is at most 100 levels a side.** The recorder keeps only levels it can vouch for, usually 80 to 100 a side. A level that leaves this window is sent as size 0, although its orders may still be resting on Arcus. Don't read a zero far from the best price as a cancel.

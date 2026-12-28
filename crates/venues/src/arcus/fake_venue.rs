@@ -114,6 +114,8 @@ pub(super) struct Venue {
     /// Leave fills or history out of what REST returns.
     pub(super) hide_fills: bool,
     pub(super) hide_orders: bool,
+    /// Fill this much of an order just before its REST cancel arrives.
+    pub(super) fill_before_rest_cancel: Option<f64>,
     pub(super) refuse_connections: usize,
     pub(super) connections: usize,
     pub(super) mute: bool,
@@ -149,6 +151,7 @@ impl Default for Venue {
             reads: vec![],
             hide_fills: false,
             hide_orders: false,
+            fill_before_rest_cancel: None,
             refuse_connections: 0,
             connections: 0,
             mute: false,
@@ -519,6 +522,12 @@ impl Venue {
                     && account.open
                 {
                     account.cancel(&venue, false);
+                }
+                if let Some(size) = self.fill_before_rest_cancel
+                    && let Some(index) =
+                        self.orders.iter().position(|order| order.id == venue && order.status == "OPEN")
+                {
+                    self.fill(index, size, "MAKER");
                 }
                 self.take_off(&venue);
                 json!({"orderId": venue, "status": "CANCELED"})

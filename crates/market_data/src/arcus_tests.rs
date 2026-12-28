@@ -362,6 +362,37 @@ fn a_reconnect_clears_the_book_and_seeds_from_the_new_connection_only() {
     );
 }
 
+/// Markets taken out of the config stay subscribed, so replacing entries can
+/// pass the limit even though every config is within it.
+#[test]
+fn a_refresh_counts_the_markets_already_subscribed() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let rest = runtime.block_on(serve_json(|_, _| (200, listed())));
+    let env = [("ARCUS_REST_URL", Some(rest.as_str()))];
+    with_recorder_env("arcus_refresh", &[json!({"market": "BTC-USD"})], &env, |_| {
+        let schema = Box::leak(Box::new(apache_avro::Schema::parse_str(Arcus::AVRO_SCHEMA).unwrap()));
+        let initial = runtime.block_on(config()).unwrap();
+        let mut app = CategoryApp::<Arcus>::from_config(initial.clone(), schema).unwrap().remove(0);
+        let mut refresh = |pairs: std::ops::Range<usize>| {
+            let mut updated = initial.clone();
+            updated.markets = pairs
+                .map(|n| MarketConfig { pair: format!("M{n}-USD"), ..initial.markets[0].clone() })
+                .collect();
+            let mut sent = Vec::new();
+            let sink = futures_util::sink::unfold(&mut sent, |sent: &mut Vec<_>, message| async {
+                sent.push(message);
+                Ok::<_, tokio_tungstenite::tungstenite::Error>(sent)
+            });
+            runtime.block_on(app.refresh_config(&mut Box::pin(sink), updated)).unwrap();
+            sent.len()
+        };
+        // Beside BTC, 32 more fill the connection: three subscriptions each
+        // while their books seed.
+        assert_eq!(refresh(0..32), 96);
+        assert_eq!(refresh(1..33), 0, "one replaced market would make 34");
+    });
+}
+
 #[test]
 fn consecutive_gaps_stop_the_recorder() {
     let runtime = tokio::runtime::Runtime::new().unwrap();

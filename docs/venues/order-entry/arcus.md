@@ -14,7 +14,7 @@ Live trading of Arcus perpetual futures over one signed WebSocket, with REST for
 | **Fees** | Reported per fill (`fills_report_fees: true`; fee config keys refused) |
 | **Position & margin** | Account position in the market. Leverage stays as set on Arcus |
 | **Startup** | Cancels resting orders in its own market. Orders in another market stop startup |
-| **Shutdown** | Cancels each order over REST until none is listed (up to 10 s) |
+| **Shutdown** | Cancels each order over REST until none is listed (up to 10 s), then reports how each ended, including last-moment fills (up to 5 s) |
 | **Dead-man switch** | Always on: cancels the market's orders after 60 s, postponed every 20 s |
 | **Reconnect & recovery** | Resting orders stay. Order history, fills and the position must agree before trading resumes, within 60 s |
 | **Market data** | [Arcus Market Data](../market-data/arcus.md#simulation) |
@@ -89,9 +89,10 @@ Shutdown, and any fatal error:
 
 1. On shutdown only, waits up to 2 s for an outcome on orders just sent, so they can be canceled by ID.
 2. Cancels every order it knows of and every order Arcus lists in the market, and repeats until none is listed.
-3. Disarms the switch only if the list was empty and no order's outcome was unknown.
+3. Reads order history, fills and the position, and reports how each of those orders ended. An order can trade just before its cancel arrives, so this catches fills that would otherwise be missing from the strategy's trades and position.
+4. Disarms the switch only if the list was empty and no order's outcome was unknown.
 
-If orders may remain after 10 s, the worker reports a failed shutdown and leaves the switch armed, which cancels them within 60 s.
+If orders may remain after 10 s, the worker reports a failed shutdown and leaves the switch armed, which cancels them within 60 s. If the records don't agree with the position within a further 5 s, it also reports a failed shutdown, since fills may be missing. Compare the account's fills with the strategy's before restarting.
 
 ### Dead-man switch
 
@@ -210,7 +211,7 @@ The last hop is the network and Arcus itself. Expect it to shrink on a host near
 - Startup checks, resting an order, canceling it, a post-only order that would cross, an IOC that found nothing, and an order refused for lack of collateral.
 - A connection cut just after an order was sent: recovery found it resting and nothing was sent twice.
 - A connection cut just after a cancel was sent (`CancelAccepted`), and just before one was (`CancelRejected`, order still open).
-- Shutdown with orders resting: all canceled and the switch disarmed.
+- Shutdown with orders resting: all canceled, each order's end read back from history and reported, and the switch disarmed.
 
 **Only against the fake venue:** fills, partial fills, fees, funding, positions, missed fills during a disconnect, rate limits, and Arcus's 24-hour disconnect. The exact form of a rate limit reply on the WebSocket is taken from the docs. Run a small position on testnet or mainnet and check its fills, fees and position before trading size.
 :::

@@ -299,6 +299,10 @@ pub(crate) trait SequencedObuVenue: Send + Sync + 'static {
     /// Only apply the initial lookback to venues that can send historical prints.
     const FILTER_SUBSCRIPTION_HISTORY: bool = true;
     const RECONNECT: bool = true;
+    /// The most markets one connection's subscription limit has room for.
+    /// Checked here when a refresh adds markets, and by [`Self::load_config`]
+    /// for the config alone.
+    const MAX_MARKETS: usize = usize::MAX;
     const FIRST_SEQ_LABEL: &'static str;
     const LAST_SEQ_LABEL: &'static str;
     /// The venue's own trade fields; its schema's `TradePayload` must list
@@ -655,7 +659,7 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
             .with_context(|| format!("failed to send {} {} request", V::LABEL, self.category))
     }
 
-    async fn refresh_config<S>(&mut self, ws: &mut S, new_config: ObuConfig) -> Result<()>
+    pub(crate) async fn refresh_config<S>(&mut self, ws: &mut S, new_config: ObuConfig) -> Result<()>
     where
         S: Sink<Message, Error = WsError> + Unpin,
     {
@@ -675,6 +679,18 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
             .filter(|m| m.category == self.category && !self.markets.contains_key(&m.pair))
             .collect();
         if new_markets.is_empty() {
+            return Ok(());
+        }
+        // Removed markets stay subscribed, so they still count.
+        let total = self.markets.len() + new_markets.len();
+        if total > V::MAX_MARKETS {
+            eprintln!(
+                "{} allows {} markets per connection, and adding {} would make {total} with those \
+                 removed since the recorder started; restart required to apply the new list",
+                V::LABEL,
+                V::MAX_MARKETS,
+                new_markets.len()
+            );
             return Ok(());
         }
         let recording_start_ns = now_timestamp_ns()?;
