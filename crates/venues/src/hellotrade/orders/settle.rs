@@ -35,25 +35,31 @@ impl HelloTradeOrders {
             .get_mut(&trader_order_id)
             .expect("settled orders are open");
         // Whether the history still counts a cancelled trade is not documented.
-        // Either total is the fills already reported, and the position check
-        // that follows catches anything else.
+        // A live record can lag, so there only the exact difference counts as
+        // leaving it out. An ended one cannot: a total below the fills already
+        // reported leaves it out, whatever fills were missed since. The
+        // position check that follows catches a total that reads either way.
         let executed = order.live.executed();
         let reversed = order.reversed;
-        let with_reversed = |filled: u64| {
-            if reversed > 0 && filled + reversed == executed {
-                executed
-            } else {
-                filled
-            }
-        };
         if !terminal {
             if record["filledQuantity"].is_string() {
-                let filled = with_reversed(quantity("filledQuantity")?);
+                let filled = match quantity("filledQuantity")? {
+                    filled if filled + reversed == executed => executed,
+                    filled => filled,
+                };
                 order.live.report("", filled, None, None, &mut Vec::new())?;
             }
             return Ok(None);
         }
-        let venue_filled = with_reversed(quantity("filledQuantity")?);
+        let history_filled = quantity("filledQuantity")?;
+        let (venue_filled, reported_notional) = if reversed > 0 && history_filled < executed {
+            (
+                history_filled + reversed,
+                order.filled_notional - order.reversed_notional,
+            )
+        } else {
+            (history_filled, order.filled_notional)
+        };
         let mut events = Vec::new();
         let at = Stamp::Local(now);
         if !order.live.accepted()
@@ -91,10 +97,10 @@ impl HelloTradeOrders {
                     .expect("decimal text");
                 let total = self
                     .units
-                    .quantity_text(venue_filled)
+                    .quantity_text(history_filled)
                     .parse::<f64>()
                     .expect("decimal text");
-                let price = (total * average - order.filled_notional) / quantity;
+                let price = (total * average - reported_notional) / quantity;
                 if !price.is_finite() || price <= 0.0 {
                     return Err(fatal(format!(
                         "HelloTrade order history implies a fill price of {price} for order {}: {record}",

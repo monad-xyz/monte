@@ -719,6 +719,29 @@ fn settling_accepts_a_history_with_or_without_the_cancelled_trade() {
     }
 }
 
+/// A fill missed after a cancelled trade settles at its own price, even
+/// when the history's total leaves the cancelled trade out.
+#[test]
+fn settling_finds_a_missed_fill_beside_a_cancelled_trade() {
+    let mut orders = orders();
+    let id = placed(&mut orders, "o1");
+    events(&mut orders, executed(id, "0.005", "0.01", 77));
+    events(&mut orders, executed(id, "0.004", "0.006", 78));
+    events(&mut orders, trade_cancel(77));
+    // 0.004 at 65000.5 is left, and 0.001 at 64990.5 was missed.
+    let ended = history(id, "Cancelled", "0.005", "64998.5", "0");
+    let settled = orders.settle(id, &ended, NOW).unwrap().unwrap();
+    assert!(
+        matches!(
+            settled.as_slice(),
+            [OrderEvent::Filled { price, quantity, .. }, OrderEvent::Expired { .. }]
+                if (*price - 64990.5).abs() < 1e-6 && *quantity == 0.001
+        ),
+        "{settled:?}"
+    );
+    assert_eq!(orders.position(), 500_000);
+}
+
 /// An order's record in the REST order history.
 fn history(
     trader_order_id: u64,

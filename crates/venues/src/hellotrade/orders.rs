@@ -78,6 +78,7 @@ struct Order {
     filled_notional: f64,
     /// Quantity units of `matches` the venue has since cancelled.
     reversed: u64,
+    reversed_notional: f64,
 }
 
 /// A fill already reported to the strategy, kept so that the venue cancelling
@@ -356,6 +357,7 @@ impl HelloTradeOrders {
                 matches: HashMap::new(),
                 filled_notional: 0.,
                 reversed: 0,
+                reversed_notional: 0.,
             },
         );
         Ok(Placement {
@@ -769,6 +771,7 @@ impl HelloTradeOrders {
         self.position -= signed(fill.side, fill.lots);
         if let Some(order) = self.orders.get_mut(&fill.trader_order_id) {
             order.reversed += fill.lots;
+            order.reversed_notional += fill.price * fill.quantity;
         }
         reaction.recover = Some(format!("it cancelled a trade: {}", report.raw));
         Ok(())
