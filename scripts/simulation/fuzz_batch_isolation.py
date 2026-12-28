@@ -189,12 +189,18 @@ def synthetic_market(rng: random.Random, root: Path, seconds: int) -> Market:
 # --- Strategies ---
 
 
-def random_valuation(rng: random.Random, market: Market, traded: str) -> tuple[s.Signal, str]:
-    """A valuation near the traded price, and what it is."""
-    reference = rng.choice(market.references)
+def random_valuation(
+    rng: random.Random, market: Market, traded: str, bookless: str | None
+) -> tuple[s.Signal, str]:
+    """A valuation near the traded price, and what it is. With `bookless`, it
+    reads that feed's scalars or trades, but not its book."""
+    reference = bookless or rng.choice(market.references)
+    only_trades = bookless is not None and rng.random() < 0.5
     price: s.Signal = s.Midpoint(reference)
     source = "book"
-    if reference in market.scalars and rng.random() < 0.5:
+    if only_trades:
+        source = "trades"
+    elif bookless or (reference in market.scalars and rng.random() < 0.5):
         source = rng.choice(SCALAR_KEYS)
         price = s.ExternalScalar(reference, source)
     clock = s.TimeClock(rng.choice([0.3, 1]))
@@ -241,7 +247,12 @@ def random_valuation(rng: random.Random, market: Market, traded: str) -> tuple[s
         # Reads the reference's trades but neither its book nor its scalars.
         "only_trades": near(own, 1e-7, buys),
     }
-    kind = rng.choice(sorted(choices))
+    if only_trades:
+        kind = "only_trades"
+    else:
+        # These read more of a feed than its scalars.
+        reads_more = {"microprice", "packets", "passive_ofi", "only_trades"}
+        kind = rng.choice(sorted(choices.keys() - (reads_more if bookless else set())))
     valuation = choices[kind]
     if source == s.Now().id and kind != "now":
         # Config validation takes the key for a reference to this signal.
@@ -268,9 +279,10 @@ def random_case(
     timeline: str,
     traded_instruments: Sequence[str],
     silence_s: Mapping[str, float],
+    bookless: str | None,
 ) -> Case:
     traded = rng.choice(traded_instruments)
-    valuation, described = random_valuation(rng, market, traded)
+    valuation, described = random_valuation(rng, market, traded, bookless)
     actor_types = ["quoter", "quoter", "aggressor"]
     if traded.startswith("KURU2."):
         actor_types.append("modifying quoter")
@@ -413,8 +425,12 @@ def check_seed(seed: int, seconds: int, scratch: Path) -> tuple[Counter[str], li
         silence_s = {
             x: rng.choice([0.5, 1.5, 4]) for x in market.instruments if rng.random() < 0.35
         }
+        # Whether a scalar makes a feed ready depends on what else reads it, which
+        # shows only when no case reads its book. Chance rarely gives such a batch.
+        # The other scalar feed's venue refuses to mix these cases.
+        bookless = "EXT_SYNTH.FAIR" if market.scalars and rng.random() < 0.4 else None
         cases = {
-            f"case{i}": random_case(rng, market, timeline, traded, silence_s)
+            f"case{i}": random_case(rng, market, timeline, traded, silence_s, bookless)
             for i in range(rng.choice([2, 2, 3, 4]))
         }
         batch: dict[str, dict[str, bytes]] = {}
