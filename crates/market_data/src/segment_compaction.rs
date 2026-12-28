@@ -24,9 +24,15 @@
 //!   become a segment named for the last of them, so the gap shows in its
 //!   name, and the event is forwarded naming that segment. Other failures,
 //!   such as a full disk, leave the event queued to try again.
+//! - **A damaged on-chain segment is left in place**, its event queued. Its
+//!   recorder refuses to resume from a segment that ends partway through a
+//!   window, and replay does not notice a missing one, so it would build a
+//!   wrong book where the damaged file makes it fail.
 use crate::avro_files::salvage_readable_rows;
 use anyhow::{Context, Result, bail, ensure};
 use apache_avro::{Codec, Reader, ZstandardSettings};
+use monte_core::InstrumentId;
+use monte_feed::SourceExchange;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -102,9 +108,20 @@ pub fn compact_segment(path: &Path, level: u8) -> Result<Compaction> {
         file.sync_all()?;
     }
     // The header and framing must read back as Avro before the rename.
-    if let Err(error) = readable(&compacted) {
+    let read_back = File::open(&compacted)
+        .map_err(anyhow::Error::from)
+        .and_then(|file| readable(BufReader::new(file)))
+        .with_context(|| format!("failed to read back {}", compacted.display()));
+    if let Err(error) = read_back {
         let _ = fs::remove_file(&compacted);
-        return Err(error);
+        // Only rows that do not decode from the segment's own bytes, already
+        // in memory, are its damage. Otherwise the new copy is at fault.
+        return Err(match readable(input.as_slice()) {
+            Ok(()) => error,
+            Err(damage) => damage
+                .context(CorruptSegment)
+                .context(format!("failed to decode {}", path.display())),
+        });
     }
     fs::rename(&compacted, path).with_context(|| {
         format!(
@@ -272,16 +289,11 @@ fn write_bytes(output: &mut Vec<u8>, value: &[u8]) {
     output.extend_from_slice(value);
 }
 
-/// Read every row of `path` back, which checks its header, codec, and
+/// Read every row of a segment back, which checks its header, codec, and
 /// framing as a reader will see them.
-fn readable(path: &Path) -> Result<()> {
-    let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    let reader = Reader::new(BufReader::new(file))
-        .context(CorruptSegment)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    for row in reader {
-        row.context(CorruptSegment)
-            .with_context(|| format!("failed to decode {}", path.display()))?;
+fn readable(source: impl std::io::Read) -> Result<()> {
+    for row in Reader::new(source)? {
+        row?;
     }
     Ok(())
 }
@@ -308,8 +320,8 @@ pub struct CompactorConfig {
 
 /// Compact every segment queued in the input spool and forward its event.
 /// Returns how many events left the queue. A segment that fails stays queued
-/// for the next pass, so one bad file does not hold up the rest. A corrupt one
-/// is set aside instead, and what it still holds is forwarded.
+/// for the next pass, so one bad file does not hold up the rest. A corrupt
+/// off-chain one is set aside instead, and what it still holds is forwarded.
 pub fn compact_queued(config: &CompactorConfig) -> Result<usize> {
     let events = queued_events(&config.input_spool)?;
     let workers = config.workers.max(1);
@@ -383,11 +395,12 @@ fn compact_event(config: &CompactorConfig, event_path: &Path) -> Result<()> {
         path if path.is_absolute() => path.to_path_buf(),
         path => config.market_data_root.join(path),
     };
+    let salvageable = is_offchain_segment(&config.market_data_root, &segment);
     let corrupt = segment.with_extension("avro.corrupt");
     if segment.exists()
         && let Err(error) = compact_and_log(&segment, config.level)
     {
-        if error.downcast_ref::<CorruptSegment>().is_none() {
+        if !salvageable || error.downcast_ref::<CorruptSegment>().is_none() {
             return Err(error);
         }
         ensure!(
@@ -406,7 +419,7 @@ fn compact_event(config: &CompactorConfig, event_path: &Path) -> Result<()> {
         );
     }
     // Also where a pass interrupted after the rename picks up again.
-    if !segment.exists() && corrupt.exists() {
+    if salvageable && !segment.exists() && corrupt.exists() {
         let start_ns = event
             .get("segment_start_ns")
             .and_then(|value| value.as_i64())
@@ -438,6 +451,27 @@ fn compact_event(config: &CompactorConfig, event_path: &Path) -> Result<()> {
     }
     forward(&config.output_spool, event_path, &bytes)?;
     remove_event(event_path)
+}
+
+/// Whether `segment` is known to be from an off-chain venue, read off its
+/// venue directory under `root` because a damaged segment's own header may be
+/// unreadable. A segment outside `root` is not known to be.
+fn is_offchain_segment(root: &Path, segment: &Path) -> bool {
+    let Some(directory) = segment
+        .strip_prefix(root)
+        .ok()
+        .and_then(|relative| relative.iter().next())
+        .and_then(|name| name.to_str())
+    else {
+        return false;
+    };
+    // Venue directories are the instrument prefix in lower case, but for KURU1.
+    let venue = match directory {
+        "kuru" => "KURU1".to_owned(),
+        other => other.to_ascii_uppercase(),
+    };
+    let instrument = InstrumentId::from(format!("{venue}."));
+    !SourceExchange::from_instrument(&instrument).is_onchain()
 }
 
 fn compact_and_log(segment: &Path, level: u8) -> Result<()> {

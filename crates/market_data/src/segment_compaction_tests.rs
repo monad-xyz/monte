@@ -274,6 +274,113 @@ fn a_corrupt_segment_with_no_readable_rows_is_only_set_aside() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// A damaged segment from an on-chain venue, or from outside the market data
+/// root, keeps its name and bytes, and its event stays queued.
+#[test]
+fn a_corrupt_segment_not_known_to_be_offchain_is_left_in_place() {
+    let root = temp_root("onchain");
+    let config = config(&root);
+    let segments = [
+        config
+            .market_data_root
+            .join("kuru2/incremental/MONUSDC/1_999999999.avro"),
+        root.join("elsewhere/okx/BTC/1_999999999.avro"),
+    ];
+    for (n, damaged) in segments.iter().enumerate() {
+        write_segment(damaged, 200_000);
+        let (_, bytes) = damage_last_block(damaged);
+        let name = format!("segment-1-2-9-{n}.json");
+        let queued = event(&config.input_spool, &name, damaged.to_str().unwrap());
+
+        assert_eq!(compact_queued(&config).unwrap(), 0);
+        assert!(queued.exists());
+        assert_eq!(fs::read(damaged).unwrap(), bytes);
+        assert_eq!(
+            fs::read_dir(damaged.parent().unwrap()).unwrap().count(),
+            1,
+            "nothing was written beside the damaged segment"
+        );
+        assert!(!config.output_spool.join(&name).exists());
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Every on-chain venue's archive directory is recognized, and an off-chain
+/// venue with a similar name is not mistaken for one.
+#[test]
+fn onchain_archive_directories_are_recognized() {
+    let root = Path::new("/data/market_data");
+    let offchain = |directory: &str| {
+        is_offchain_segment(
+            root,
+            &root.join(directory).join("events/X/2026/12/27/1_2.avro"),
+        )
+    };
+    for directory in [
+        "afperps",
+        "kuru2",
+        "pendle",
+        "crystal",
+        "kuru",
+        "slipstream",
+        "univ3",
+        "univ4",
+    ] {
+        assert!(!offchain(directory), "{directory}");
+    }
+    for directory in ["binance", "okx", "pendlelob", "phoenix", "pyth", "tardis"] {
+        assert!(offchain(directory), "{directory}");
+    }
+}
+
+/// Rows that do not decode are damage even when every block is framed and
+/// decompresses cleanly.
+#[test]
+fn a_segment_whose_rows_do_not_decode_is_corrupt() {
+    let root = temp_root("undecodable");
+    let config = config(&root);
+    let damaged = config.market_data_root.join("okx/BTC/1_999999999.avro");
+    write_segment(&damaged, 10);
+    let mut bytes = fs::read(&damaged).unwrap();
+    let sync = Container::parse(&bytes).unwrap().sync;
+    // A block claiming one row, whose bytes end inside it.
+    let block = zstd::bulk::compress(&[0x02], 1).unwrap();
+    write_long(&mut bytes, 1);
+    write_bytes(&mut bytes, &block);
+    bytes.extend_from_slice(&sync);
+    fs::write(&damaged, &bytes).unwrap();
+    let relative = "okx/BTC/1_999999999.avro";
+    event(&config.input_spool, "segment-1-2-9-1.json", relative);
+
+    assert_eq!(compact_queued(&config).unwrap(), 1);
+    let corrupt = damaged.with_extension("avro.corrupt");
+    assert_eq!(fs::read(&corrupt).unwrap(), bytes);
+    // Rows are stamped 1_000 onwards.
+    assert_eq!(rows(&damaged.with_file_name("1_1009.avro")).len(), 10);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Failing to read a segment set aside says nothing about its rows, so its
+/// event stays queued rather than being dropped as holding none.
+#[test]
+fn a_read_failure_while_salvaging_stays_queued() {
+    let root = temp_root("salvage-read");
+    let config = config(&root);
+    // Reading a directory opens it, then fails.
+    let corrupt = config.market_data_root.join("okx/BTC/1_2.avro.corrupt");
+    fs::create_dir_all(&corrupt).unwrap();
+    let queued = event(
+        &config.input_spool,
+        "segment-1-2-9-1.json",
+        "okx/BTC/1_2.avro",
+    );
+
+    assert_eq!(compact_queued(&config).unwrap(), 0);
+    assert!(queued.exists() && corrupt.exists());
+    assert!(!config.output_spool.join("segment-1-2-9-1.json").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// Salvaging never overwrites another segment or an earlier damaged file.
 #[test]
 fn setting_a_corrupt_segment_aside_overwrites_nothing() {

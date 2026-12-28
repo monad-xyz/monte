@@ -185,8 +185,10 @@ struct ReadableRows {
 }
 
 fn readable_rows(path: &Path) -> Result<ReadableRows> {
-    let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    let Ok(reader) = Reader::new(file) else {
+    // Read whole before decoding, so a disk error is returned rather than
+    // taken for the end of the readable rows.
+    let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let Ok(reader) = Reader::new(bytes.as_slice()) else {
         // Not even the header made it to disk.
         return Ok(ReadableRows {
             rows: 0,
