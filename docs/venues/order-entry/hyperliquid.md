@@ -64,7 +64,7 @@ Every startup reconciles the account before allowing new orders.
 
 1. Reads coin from `meta` (perps) or `outcomeMeta` (HIP-4 outcomes), checks instrument ID, USDC quote (outcomes), leverage (perps), and `tick_size` (for perps, checked against `allMids`; for outcomes, any tick in `(0, 1)` with ≤ 5 decimals is valid without requiring a mid).
 2. Lists `openOrders`, cancels orders on this coin by `oid`, and confirms they are gone. Orders on other coins stop startup.
-3. Sets cross-margin leverage for perps, logs the request budget, and warns if the [account mode](#account-funding) makes orders slower.
+3. Sets cross-margin leverage for perps, logs the request budget, and warns if the [account mode](#account--funding) makes orders slower.
 4. Opens the WebSocket and subscribes to `orderUpdates` and `userFills`.
 5. Repeats the open-order check and cancellation to catch orders that became visible during setup.
 6. Reads the current position as the new session's starting position (`clearinghouseState` for perps, `spotClearinghouseState` under `+<encoding>` for outcomes). A failed position read stops startup.
