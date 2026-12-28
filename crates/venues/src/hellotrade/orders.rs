@@ -76,15 +76,11 @@ struct Order {
     cancel: CancelState,
     matches: HashMap<u64, u64>,
     filled_notional: f64,
-    /// Quantity units of `matches` the venue has since cancelled.
-    reversed: u64,
-    reversed_notional: f64,
 }
 
 /// A fill already reported to the strategy, kept so that the venue cancelling
 /// its trade can be undone.
 struct ReportedFill {
-    trader_order_id: u64,
     internal_order_id: InternalOrderId,
     side: Side,
     lots: u64,
@@ -101,9 +97,6 @@ pub(crate) struct Reaction {
     pub events: Vec<VenueEvent>,
     /// Each with the order it is for.
     pub send: Vec<(InternalOrderId, String)>,
-    /// Why the session must cancel its orders and confirm the account's
-    /// position before it trades on.
-    pub recover: Option<String>,
 }
 
 /// A signed `placeOrder` ready to send, paired with its trader order ID.
@@ -356,8 +349,6 @@ impl HelloTradeOrders {
                 cancel: CancelState::None,
                 matches: HashMap::new(),
                 filled_notional: 0.,
-                reversed: 0,
-                reversed_notional: 0.,
             },
         );
         Ok(Placement {
@@ -699,7 +690,6 @@ impl HelloTradeOrders {
                         &mut reaction.events,
                     )?;
                     let reported = ReportedFill {
-                        trader_order_id,
                         internal_order_id: order.live.id().clone(),
                         side: fill.side,
                         lots,
@@ -733,10 +723,13 @@ impl HelloTradeOrders {
         Ok(())
     }
 
-    /// The venue cancelled a trade it had reported: take the fill back and
-    /// ask the session to confirm the position. The report does not say what
-    /// became of the order, so nothing trades until the account agrees. A
-    /// trade this state cannot name is fatal: its size and price are unknown.
+    /// The venue cancelled a trade it had reported, because the trade failed
+    /// to settle on chain: take the fill back, as an opposite fill would. The
+    /// order book does not change, so the order rests on with the quantity it
+    /// had left, and still counts the trade as filled.
+    ///
+    /// A trade this state has no fill for, or a report that does not fit the
+    /// fill, is fatal: the position can no longer be known.
     fn reverse_fill(
         &mut self,
         report: &ReportView<'_>,
@@ -752,9 +745,33 @@ impl HelloTradeOrders {
                 report.raw
             )));
         };
-        if std::mem::replace(&mut fill.reversed, true) {
+        if fill.reversed {
             return Ok(());
         }
+        let text = report.raw.to_string();
+        let cancelled: CancelledTrade<'_> = serde_json::from_str(&text)
+            .map_err(|error| fatal(format!("HelloTrade trade cancel ({error}): {text}")))?;
+        let side = match fill.side {
+            Side::Buy => "Buy",
+            Side::Sell => "Sell",
+        };
+        let lots = cancelled
+            .quantity
+            .map(|quantity| self.units.reported_quantity(&quantity))
+            .transpose()
+            .map_err(fatal)?;
+        // The venue's docs do not say whether `quantity` is the trade's or,
+        // as on a fill's report, the whole order's. Either covers the fill.
+        if report.side.is_some_and(|reported| reported != side)
+            || lots.is_some_and(|lots| lots < fill.lots)
+        {
+            return Err(fatal(format!(
+                "HelloTrade cancelled a trade that does not match its fill ({side} {} at {}): {text}",
+                fill.quantity, fill.price
+            )));
+        }
+        eprintln!("HelloTrade cancelled a trade; taking its fill back: {text}");
+        fill.reversed = true;
         let at = report
             .event_timestamp
             .filter(|&ts| ts > 0)
@@ -769,11 +786,6 @@ impl HelloTradeOrders {
             fee_quote: fill.fee_quote,
         }));
         self.position -= signed(fill.side, fill.lots);
-        if let Some(order) = self.orders.get_mut(&fill.trader_order_id) {
-            order.reversed += fill.lots;
-            order.reversed_notional += fill.price * fill.quantity;
-        }
-        reaction.recover = Some(format!("it cancelled a trade: {}", report.raw));
         Ok(())
     }
 
@@ -892,6 +904,14 @@ struct WsIncoming<'a> {
     remaining_open_quantity: Option<std::borrow::Cow<'a, str>>,
     #[serde(default, borrow)]
     maker_taker: Option<std::borrow::Cow<'a, str>>,
+}
+
+/// What a `TradeCancel` says of the trade, read apart from [`WsIncoming`] as
+/// it is rare.
+#[derive(serde::Deserialize)]
+struct CancelledTrade<'a> {
+    #[serde(default, borrow)]
+    quantity: Option<std::borrow::Cow<'a, str>>,
 }
 
 struct ReportView<'a> {

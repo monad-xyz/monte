@@ -1,9 +1,5 @@
 //! Recovering a lost trading connection without stopping the strategy.
 //!
-//! The venue cancelling a trade it had reported recovers the same way, over a
-//! new connection, because it too leaves the orders and position uncertain. The old connection
-//! still works then, so a first cancel-all goes out on it before it is dropped.
-//!
 //! Execution reports sent while the connection was down are gone: a new
 //! session's snapshot lists only the orders still resting, not the fills in
 //! between. So recovery first makes the account's orders final, then reads
@@ -166,7 +162,7 @@ impl Session {
     /// Reconnect and settle every open order. An error ends the session.
     pub(super) async fn recover(&mut self, reason: String) -> Result<(), SessionEnd> {
         eprintln!(
-            "HelloTrade recovering ({reason}); reconnecting to settle {} open orders",
+            "HelloTrade connection lost ({reason}); reconnecting to settle {} open orders",
             self.orders.open_orders().len()
         );
         // What is still queued never went out: those placements never

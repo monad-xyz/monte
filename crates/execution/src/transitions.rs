@@ -390,13 +390,19 @@ pub(crate) fn apply_fill_reversed(
         return Err(invalid("fill_id", "reversed fill was never applied"));
     }
     if order.side != side {
-        return Err(invalid("side", "reversed fill side does not match order side"));
+        return Err(invalid(
+            "side",
+            "reversed fill side does not match order side",
+        ));
     }
     if order.reversed_fill_ids.contains(fill_id) {
         return Ok(false);
     }
     if quantity > order.filled_quantity + fill_slack(order.quantity) {
-        return Err(invalid("quantity", "reversal exceeds the order's filled quantity"));
+        return Err(invalid(
+            "quantity",
+            "reversal exceeds the order's filled quantity",
+        ));
     }
     order.reversed_fill_ids.insert(fill_id.to_owned());
     order.filled_quantity = (order.filled_quantity - quantity).max(0.0);

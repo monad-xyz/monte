@@ -1,6 +1,7 @@
 use crate::transitions::{
     add_better_price_shares, apply_accepted, apply_cancel_accepted, apply_cancel_rejected,
-    apply_expired, apply_fill, apply_fill_reversed, apply_left_book, apply_rejected, validate_positive_finite,
+    apply_expired, apply_fill, apply_fill_reversed, apply_left_book, apply_rejected,
+    validate_positive_finite,
 };
 use crate::{
     CancelOrderIdentifier, CancelOrderRequest, LiveOrder, OrderEvent, OrderManagerError,
