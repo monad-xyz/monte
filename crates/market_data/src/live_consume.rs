@@ -1,5 +1,6 @@
 use crate::live_publish::market_data_subject;
 use crate::nats_auth;
+use crate::nats_auth::MAX_NATS_PROTOCOL_LINE_BYTES;
 use monte_core::{InstrumentId, Side, Timestamp};
 use monte_engine::{BookSnapshot, MarketDataPacket, MarketDataUpdate, SourceExchange};
 use monte_feed::{BookUpdate, FeedBookLevel, MultiLevelBookUpdate, ScalarUpdate, TradeUpdate};
@@ -41,7 +42,6 @@ const DEFAULT_PAYLOAD_READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// The production server accepts at most 8 MB per message. Keep a client-side
 /// ceiling even when a replacement server advertises a larger limit.
 const MAX_NATS_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
-const MAX_NATS_PROTOCOL_LINE_BYTES: usize = 16 * 1024;
 
 /// How long a busy-polling read waits once bytes have arrived. Bytes that
 /// complete a message return at once; this only bounds the wait when they
@@ -416,7 +416,10 @@ impl NatsClient {
             if !self.reader.buffer().contains(&b'\n') {
                 self.set_read_timeout(idle_timeout)?;
             }
-            let bytes = match read_bounded_protocol_line(&mut self.reader, &mut self.pending_line) {
+            let bytes = match nats_auth::read_bounded_protocol_line(
+                &mut self.reader,
+                &mut self.pending_line,
+            ) {
                 Ok(bytes) => bytes,
                 Err(error) if idle_timeout.is_some() && is_timeout_error(&error) => {
                     return Ok(None);
@@ -505,7 +508,7 @@ impl NatsClient {
 
     fn read_info_line(&mut self) -> Result<String> {
         let mut line = String::new();
-        read_bounded_protocol_line(&mut self.reader, &mut line)
+        nats_auth::read_bounded_protocol_line(&mut self.reader, &mut line)
             .context("failed to read NATS INFO line")?;
         if !line.starts_with("INFO ") {
             bail!("expected NATS INFO line, received {}", line.trim_end());
@@ -596,36 +599,6 @@ fn parse_msg_header(line: &str) -> Result<Option<MsgHeader>> {
         reply,
         size,
     }))
-}
-
-fn read_bounded_protocol_line(
-    reader: &mut impl BufRead,
-    line: &mut String,
-) -> std::io::Result<usize> {
-    use std::io::{Error, ErrorKind};
-    let remaining = MAX_NATS_PROTOCOL_LINE_BYTES
-        .saturating_add(1)
-        .saturating_sub(line.len());
-    if remaining == 0 {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "NATS protocol line too long",
-        ));
-    }
-    let read = reader.take(remaining as u64).read_line(line)?;
-    if line.len() > MAX_NATS_PROTOCOL_LINE_BYTES {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "NATS protocol line too long",
-        ));
-    }
-    if read > 0 && !line.ends_with('\n') {
-        return Err(Error::new(
-            ErrorKind::UnexpectedEof,
-            "NATS server closed an incomplete protocol line",
-        ));
-    }
-    Ok(read)
 }
 
 /// Whether bytes have arrived that are not read yet, buffered or on the

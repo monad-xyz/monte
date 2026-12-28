@@ -16,7 +16,7 @@ const MAX_RPC_ERROR_TEXT_BYTES: usize = 1024;
 #[derive(Debug)]
 enum BodyReadError {
     TooLarge,
-    ReadFailed,
+    ReadFailed(std::io::ErrorKind),
 }
 
 fn read_bounded_body(
@@ -33,7 +33,7 @@ fn read_bounded_body(
     response
         .take(limit as u64 + 1)
         .read_to_end(&mut body)
-        .map_err(|_| BodyReadError::ReadFailed)?;
+        .map_err(|error| BodyReadError::ReadFailed(error.kind()))?;
     if body.len() > limit {
         return Err(BodyReadError::TooLarge);
     }
@@ -127,7 +127,9 @@ pub(crate) fn post_json_rpc_with_timeout<T: for<'de> Deserialize<'de>>(
             BodyReadError::TooLarge => {
                 format!("rpc {method} response exceeds the {MAX_RPC_RESPONSE_BYTES}-byte limit")
             }
-            BodyReadError::ReadFailed => format!("rpc {method} body read failed"),
+            BodyReadError::ReadFailed(kind) => {
+                format!("rpc {method} body read failed ({kind:?})")
+            }
         };
         error(message, true, true)
     })?;
@@ -335,6 +337,27 @@ mod tests {
             read_bounded_body(response, 4),
             Err(BodyReadError::TooLarge)
         ));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn json_rpc_body_read_error_keeps_a_url_safe_cause() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nab")
+                .unwrap();
+        });
+
+        let rpc = JsonRpc::new(format!("http://{addr}"), Some(Duration::from_secs(2))).unwrap();
+        let error = post_json_rpc::<Value>(&rpc.http, &rpc.url, "eth_call", json!([])).unwrap_err();
+        assert!(error.message.contains("body read failed ("), "{error:?}");
+        assert!(!error.message.contains(&addr.to_string()));
+        assert!(error.may_be_live);
         server.join().unwrap();
     }
 }
