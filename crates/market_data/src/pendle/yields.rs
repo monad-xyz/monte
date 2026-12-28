@@ -158,11 +158,12 @@ fn read_index(
         for StoredSnapshot {
             snapshot_timestamp_ns,
             py_index,
+            received_timestamp_ns,
             ..
         } in read_snapshots(&path)?
         {
             readings.push(Reading {
-                at: snapshot_timestamp_ns,
+                at: received_timestamp_ns.unwrap_or(snapshot_timestamp_ns),
                 block: snapshot_timestamp_ns - 1,
                 index: py_index.parse()?,
                 call: false,

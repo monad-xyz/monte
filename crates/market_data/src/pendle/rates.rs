@@ -34,10 +34,12 @@ pub fn implied_apys(
             for StoredSnapshot {
                 snapshot_timestamp_ns,
                 last_ln_implied_rate,
+                received_timestamp_ns,
                 ..
             } in read_snapshots(&path)?
             {
-                rates.push((snapshot_timestamp_ns, last_ln_implied_rate.parse()?));
+                let at = received_timestamp_ns.unwrap_or(snapshot_timestamp_ns);
+                rates.push((at, last_ln_implied_rate.parse()?));
             }
         }
         for path in discover_avro_files(&incremental_root(root, &market), from, end)? {

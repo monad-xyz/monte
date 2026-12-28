@@ -13,9 +13,11 @@ use super::store::{StoredEvent, StoredSnapshot, from_stored_event, from_stored_s
 use super::venue::{ROOT_DIR, incremental_root, read_snapshots, snapshot_root};
 use crate::avro_files::{discover_avro_files, ensure_partition_covers_end};
 use crate::clmm::replay::instrument_chain_segment;
+use crate::onchain::files::SnapshotTime;
 use crate::replay::continuation::ReplayContinuation;
 use crate::replay::onchain::{OnchainReplay, Seeded, load_packets};
 use crate::replay::recorded_markets::{RecordedMarket, recorded_market};
+use crate::replay::mark_received;
 use crate::replay::segments::Segments;
 use anyhow::{Context, Result, bail};
 use monte_core::{InstrumentId, Timestamp};
@@ -37,6 +39,8 @@ impl OnchainReplay for PendleReplay {
     type Log = (i64, i64);
 
     const VENUE: &'static str = VENUE;
+    /// Only a snapshot reports a change of `pyIndex` or fee that no event made.
+    const RECORDS_HOLD_BOOK: bool = false;
 
     fn incremental_root(&self, root: &Path) -> PathBuf {
         incremental_root(root, &self.market)
@@ -48,15 +52,20 @@ impl OnchainReplay for PendleReplay {
             .with_context(|| format!("invalid {VENUE} event row"))
     }
 
-    fn newest_snapshot(&self, root: &Path, target_ns: i64) -> Result<Option<StoredSnapshot>> {
-        if let Some(snapshot) = self.snapshots.get(&target_ns) {
+    fn newest_snapshot(
+        &self,
+        root: &Path,
+        target_ns: i64,
+        time: SnapshotTime,
+    ) -> Result<Option<StoredSnapshot>> {
+        if let (SnapshotTime::Block, Some(snapshot)) = (time, self.snapshots.get(&target_ns)) {
             return Ok(Some(snapshot.clone()));
         }
         crate::onchain::files::newest_snapshot_at_or_before(
             &snapshot_root(root, &self.market),
             target_ns,
             read_snapshots,
-            |snap| snap.snapshot_timestamp_ns,
+            |snap| time.of(snap.snapshot_timestamp_ns, snap.received_timestamp_ns),
         )
     }
 
@@ -69,6 +78,7 @@ impl OnchainReplay for PendleReplay {
             snapshot: MarketDataUpdate::recorder_book_snapshot(book.book_snapshot(ts_u64)),
             book,
             timestamp_ns,
+            received_ns: snapshot.received_timestamp_ns,
             position: (u64::try_from(snapshot.block_number)?, u64::MAX),
         })
     }
@@ -130,13 +140,15 @@ impl OnchainReplay for PendleReplay {
             *last_position = Some(seeded.position);
             let mut updates = vec![seeded.snapshot];
             updates.extend(book.index_update(u64::try_from(start_ns)?));
+            mark_received(&mut updates, snapshot.received_timestamp_ns);
             return Ok(Some(MarketDataPacket::new(updates)));
         }
         let snap_state = from_stored_snapshot(snapshot)?;
         let emit_ts = u64::try_from(start_ns)?;
         let snap_pos = (snap_block, u64::MAX);
         *last_position = Some(last_position.map_or(snap_pos, |prev| prev.max(snap_pos)));
-        let updates = book.reconcile(snap_state, emit_ts, snap_block);
+        let mut updates = book.reconcile(snap_state, emit_ts, snap_block);
+        mark_received(&mut updates, snapshot.received_timestamp_ns);
         Ok((!updates.is_empty()).then(|| MarketDataPacket::new(updates)))
     }
 }

@@ -473,6 +473,9 @@ impl<V: OnchainVenue> Engine<V> {
     /// of the open window is never republished.
     pub(crate) fn start_live(&mut self, sink: &mut impl LiveSink) {
         self.live = true;
+        // The books so far are caught up on, not received block by block, so
+        // they count as received now.
+        self.receive_now();
         let at = self.last_block.timestamp_ns;
         // No subscribers yet. Only the refreshed seed is needed.
         self.venue
@@ -654,13 +657,17 @@ impl<V: OnchainVenue> Engine<V> {
     /// Snapshot every market at `timestamp_ns` into the open window and
     /// schedule the next snapshot.
     fn boundary(&mut self, settings: &EngineSettings<'_>, timestamp_ns: i64) -> Result<()> {
+        // When a live consumer had everything in these books: replay must not
+        // show one sooner. Not before the minute itself, for a quiet chain.
+        let received_ns = self.live.then(|| self.last_received_ns.max(timestamp_ns));
         for index in 0..self.venue.markets().len() {
-            let Some(row) =
+            let Some(mut row) =
                 self.venue
                     .snapshot(&self.state, index, &self.last_block, timestamp_ns)?
             else {
                 continue;
             };
+            set_received_timestamp(&mut row, received_ns)?;
             let Self { venue, window, .. } = self;
             let key = &venue.markets()[index];
             window
@@ -822,11 +829,11 @@ impl<V: OnchainVenue> Engine<V> {
     }
 }
 
-/// Stamp an incremental row with when its block was received, or null when it
-/// was not received live, whatever its venue wrote.
-fn set_received_timestamp(row: &mut AvroValue, received_ns: Option<i64>) -> Result<()> {
+/// Stamp a row with when its block, or a snapshot's last block, was received, or
+/// null when it was not received live, whatever its venue wrote.
+pub(crate) fn set_received_timestamp(row: &mut AvroValue, received_ns: Option<i64>) -> Result<()> {
     let AvroValue::Record(fields) = row else {
-        bail!("an incremental row must be an Avro record");
+        bail!("an archive row must be an Avro record");
     };
     let value = match received_ns {
         Some(received_ns) => AvroValue::Union(1, Box::new(AvroValue::Long(received_ns))),

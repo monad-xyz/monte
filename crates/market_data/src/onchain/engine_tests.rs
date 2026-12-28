@@ -29,7 +29,8 @@ static SNAPSHOT: LazyLock<Schema> = LazyLock::new(|| {
         r#"{"type":"record","name":"Snap","fields":[
             {"name":"timestampNs","type":"long"},
             {"name":"block","type":"long"},
-            {"name":"events","type":"long"}]}"#,
+            {"name":"events","type":"long"},
+            {"name":"receivedTimestampNs","type":["null","long"],"default":null}]}"#,
     )
     .unwrap()
 });
@@ -942,6 +943,36 @@ async fn live_blocks_archive_the_receive_time_they_are_published_with() {
         live.iter().all(|received| published.contains(received)),
         "each row carries the receive time its block was published with"
     );
+
+    // A snapshot carries when its last block was received: not before any row
+    // it holds, nor after any it does not.
+    let mut live_snapshots = 0;
+    for snapshot in files(&root, "snapshot").into_iter().flat_map(|(_, rows)| rows) {
+        let AvroValue::Record(fields) = snapshot else {
+            panic!("snapshots are records");
+        };
+        let field = |name: &str| match &fields.iter().find(|(field, _)| field == name).unwrap().1 {
+            AvroValue::Long(value) => Some(*value),
+            AvroValue::Union(_, value) => match value.as_ref() {
+                AvroValue::Long(value) => Some(*value),
+                _ => None,
+            },
+            other => panic!("unexpected {name} {other:?}"),
+        };
+        let through = field("block").unwrap();
+        let received = field("receivedTimestampNs");
+        assert_eq!(received.is_some(), through > 1_500, "snapshot of block {through}");
+        let Some(received) = received else {
+            continue;
+        };
+        live_snapshots += 1;
+        for (block, row_received) in &rows {
+            if let Some(row_received) = row_received {
+                assert_eq!(*row_received <= received, *block <= through);
+            }
+        }
+    }
+    assert!(live_snapshots > 0);
     let _ = fs::remove_dir_all(&root);
 }
 

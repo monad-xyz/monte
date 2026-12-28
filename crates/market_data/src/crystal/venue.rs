@@ -307,6 +307,7 @@ impl OnchainVenue for CrystalVenue {
             block_number: i64::try_from(at.number)?,
             block_hash: at.hash.clone(),
             orders,
+            received_timestamp_ns: None,
         };
         apache_avro::to_value(snapshot)
             .context("failed to encode Crystal snapshot")

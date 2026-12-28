@@ -4,9 +4,10 @@ use super::continuation::ReplayContinuation;
 use super::segments::Segments;
 use crate::avro_decode::{Hex, UnscaledDecimal, read_rows_while};
 use crate::avro_files::{
-    discover_avro_files, discover_avro_files_at_or_before, ensure_avro_files_cover_start,
-    ensure_partition_covers_end,
+    avro_files_cover, discover_avro_files, discover_avro_files_at_or_before,
+    ensure_avro_files_cover_start, ensure_partition_covers_end,
 };
+use crate::onchain::files::SnapshotTime;
 use crate::kuru::normalize::{
     KuruBookEventKind, KuruBookState, KuruIncrementalAction, KuruOrderCanceledAction,
     KuruOrderCreatedAction, KuruRestingOrder, KuruTradeAction,
@@ -50,7 +51,7 @@ impl KuruHistoricalSource {
         let seed_snapshot = if continuing {
             None
         } else {
-            self.latest_snapshot(market_data_root, &address, start_ns_i64)?
+            self.choose_seed(market_data_root, &address, start_ns_i64)?
         };
         #[cfg(feature = "profiling")]
         record_replay_avro_read(
@@ -77,12 +78,13 @@ impl KuruHistoricalSource {
         #[cfg(feature = "profiling")]
         let seed_normalize_start = replay_profile_start(profile.as_deref());
         if let Some(raw_event) = seed_snapshot {
-            let updates = book.apply_to_updates(
+            let mut updates = book.apply_to_updates(
                 raw_event.kind,
                 raw_event.timestamp_ns,
                 raw_event.blockchain_attrs,
                 instrument.clone(),
             )?;
+            mark_received(&mut updates, raw_event.received_timestamp_ns);
             if !updates.is_empty() {
                 packets.push(MarketDataPacket::new(updates));
             }
@@ -140,17 +142,47 @@ impl KuruHistoricalSource {
         Ok(packets)
     }
 
+    /// The snapshot to start from, chosen as the other on-chain venues choose
+    /// theirs (see `choose_seed` in [`super::onchain`]).
+    fn choose_seed(
+        &self,
+        market_data_root: &Path,
+        market_address: &str,
+        start_ns: i64,
+    ) -> Result<Option<KuruRawBookEvent>> {
+        let find = |time| self.latest_snapshot(market_data_root, market_address, start_ns, time);
+        let Some(newest) = find(SnapshotTime::Block)? else {
+            return Ok(None);
+        };
+        if newest.received_timestamp_ns.is_none_or(|received| received <= start_ns) {
+            return Ok(Some(newest));
+        }
+        let Some(received) = find(SnapshotTime::Received)? else {
+            return Ok(Some(newest));
+        };
+        let from = replay_incremental_start_ns(received.chain_position, received.timestamp_ns);
+        let to = newest.timestamp_ns;
+        let partition_root =
+            market_data_partition_root(market_data_root, "incremental", market_address);
+        let files = discover_avro_files(&partition_root, from, to)?;
+        Ok(Some(match avro_files_cover(&files, from, to) {
+            true => received,
+            false => newest,
+        }))
+    }
+
     fn latest_snapshot(
         &self,
         market_data_root: &Path,
         market_address: &str,
         target_ns: i64,
+        time: SnapshotTime,
     ) -> Result<Option<KuruRawBookEvent>> {
         let mut latest = None;
         let partition_root =
             market_data_partition_root(market_data_root, "snapshot", market_address);
         for path in discover_avro_files_at_or_before(&partition_root, target_ns)? {
-            read_latest_snapshot_file(&path, i64::MIN, target_ns, &mut latest)?;
+            read_latest_snapshot_file(&path, i64::MIN, target_ns, time, &mut latest)?;
             if latest.is_some() {
                 break;
             }
@@ -215,6 +247,7 @@ fn read_latest_snapshot_file(
     path: &Path,
     start_ns: i64,
     target_ns: i64,
+    time: SnapshotTime,
     latest: &mut Option<KuruRawBookEvent>,
 ) -> Result<()> {
     read_rows_while(path, |row: ArchivedSnapshot| {
@@ -222,7 +255,7 @@ fn read_latest_snapshot_file(
         if timestamp_ns < start_ns {
             return Ok(true);
         }
-        if timestamp_ns > target_ns {
+        if time.of(timestamp_ns, row.received_timestamp_ns) > target_ns {
             return Ok(false);
         }
         let chain_position = row
@@ -241,7 +274,7 @@ fn read_latest_snapshot_file(
         orders.extend(snapshot_orders(row.asks, Side::Sell)?);
         *latest = Some(KuruRawBookEvent {
             timestamp_ns,
-            received_timestamp_ns: None,
+            received_timestamp_ns: row.received_timestamp_ns,
             blockchain_attrs: None,
             chain_position,
             kind: KuruBookEventKind::Snapshot { orders },
@@ -262,6 +295,9 @@ struct ArchivedSnapshot {
     last_log_index: Option<i64>,
     bids: Vec<ArchivedSnapshotOrder>,
     asks: Vec<ArchivedSnapshotOrder>,
+    /// Absent from rows written before the field existed.
+    #[serde(default)]
+    received_timestamp_ns: Option<i64>,
 }
 
 #[derive(Deserialize)]

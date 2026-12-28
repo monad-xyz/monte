@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use crate::avro_decode::read_all;
-use crate::onchain::files::newest_snapshot_at_or_before;
+use crate::onchain::files::{SnapshotTime, newest_snapshot_at_or_before};
 use crate::sui_onchain::{Seed, SeedBlock};
 
 use super::DATA_DIR_NAME;
@@ -35,6 +35,8 @@ struct ArchivedSnapshot {
     snapshot_timestamp_ns: i64,
     checkpoint: i64,
     #[serde(default)]
+    received_timestamp_ns: Option<i64>,
+    #[serde(default)]
     orders: Vec<ArchivedSnapshotOrder>,
 }
 
@@ -52,6 +54,8 @@ pub(crate) struct RecoveredSnapshot {
     pub(crate) book: PerpsBook,
     pub(crate) checkpoint: u64,
     pub(crate) timestamp_ns: i64,
+    /// When the recorder had received every checkpoint in it, if live.
+    pub(crate) received_ns: Option<i64>,
 }
 
 impl ArchivedSnapshot {
@@ -74,23 +78,25 @@ impl ArchivedSnapshot {
             book,
             checkpoint,
             timestamp_ns: self.snapshot_timestamp_ns,
+            received_ns: self.received_timestamp_ns,
         })
     }
 }
 
 /// The newest archived snapshot for `clearing_house_id` at or before
-/// `target_ns`.
+/// `target_ns`, going by `time`.
 pub(crate) fn newest_snapshot(
     root: &Path,
     clearing_house_id: &str,
     target_ns: i64,
+    time: SnapshotTime,
 ) -> Result<Option<RecoveredSnapshot>> {
     let partition = market_data_partition_root(root, "orderbook_snapshots", clearing_house_id);
     let found = newest_snapshot_at_or_before(
         &partition,
         target_ns,
         read_all::<ArchivedSnapshot>,
-        |snapshot| snapshot.snapshot_timestamp_ns,
+        |snapshot| time.of(snapshot.snapshot_timestamp_ns, snapshot.received_timestamp_ns),
     )?;
     found.map(ArchivedSnapshot::into_recovered).transpose()
 }
@@ -105,7 +111,7 @@ pub(crate) fn recover(
     let mut books = Vec::with_capacity(configs.len());
     let mut checkpoints = Vec::with_capacity(configs.len());
     for config in configs {
-        match newest_snapshot(root, &config.clearing_house_id, target_ns)? {
+        match newest_snapshot(root, &config.clearing_house_id, target_ns, SnapshotTime::Block)? {
             Some(recovered) => {
                 books.push(recovered.book);
                 checkpoints.push(Some(SeedBlock::At(recovered.checkpoint)));

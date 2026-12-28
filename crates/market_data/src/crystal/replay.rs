@@ -11,6 +11,7 @@ use super::store::{
     StoredEvent, StoredSnapshot, from_stored_event, incremental_partition_root, read_snapshot_file,
     snapshot_partition_root,
 };
+use crate::onchain::files::SnapshotTime;
 use crate::replay::continuation::ReplayContinuation;
 use crate::replay::onchain::{OnchainReplay, Seeded, load_packets};
 use crate::replay::recorded_markets::{RecordedMarket, recorded_market};
@@ -48,8 +49,13 @@ impl OnchainReplay for CrystalReplay {
         segments.rows(path).context("invalid CrystalMarketEvent")
     }
 
-    fn newest_snapshot(&self, root: &Path, target_ns: i64) -> Result<Option<StoredSnapshot>> {
-        latest_snapshot(root, &self.address, target_ns)
+    fn newest_snapshot(
+        &self,
+        root: &Path,
+        target_ns: i64,
+        time: SnapshotTime,
+    ) -> Result<Option<StoredSnapshot>> {
+        latest_snapshot(root, &self.address, target_ns, time)
     }
 
     fn seed(&self, snapshot: StoredSnapshot) -> Result<Seeded<CrystalBookState, Self::Position>> {
@@ -59,6 +65,7 @@ impl OnchainReplay for CrystalReplay {
             book: CrystalBookState::from_orders(self.market.clone(), &orders),
             snapshot: MarketDataUpdate::crystal_order_book_snapshot(seed),
             timestamp_ns: snapshot.snapshot_timestamp_ns,
+            received_ns: snapshot.received_timestamp_ns,
             // The snapshot already reflects every event through its block.
             position: (snapshot.block_number as u64, u64::MAX),
         })
@@ -148,12 +155,17 @@ impl CrystalHistoricalSource {
     }
 }
 
-fn latest_snapshot(root: &Path, address: &str, target_ns: i64) -> Result<Option<StoredSnapshot>> {
+fn latest_snapshot(
+    root: &Path,
+    address: &str,
+    target_ns: i64,
+    time: SnapshotTime,
+) -> Result<Option<StoredSnapshot>> {
     crate::onchain::files::newest_snapshot_at_or_before(
         &snapshot_partition_root(root, address),
         target_ns,
         read_snapshot_file,
-        |snapshot| snapshot.snapshot_timestamp_ns,
+        |snapshot| time.of(snapshot.snapshot_timestamp_ns, snapshot.received_timestamp_ns),
     )
 }
 
